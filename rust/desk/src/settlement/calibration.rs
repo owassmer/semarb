@@ -52,38 +52,11 @@ impl CalibrationStep {
         {
             return Err("missing grade coordinate or lookahead".into());
         }
-        let observed = domain.observed(&self.resolved, cut)?;
-        let compatible = observed.rows;
-        let compatible = if let Some(residual) = self
-            .issue
-            .manifest
-            .observation
-            .as_ref()
-            .and_then(|o| o.menu.as_ref()?.residual_grade)
-        {
-            if residual >= domain.rows.len() {
-                return Err("missing adverse scoring grade".into());
-            }
-            // A partial determination may rule out every ordinary cell, but
-            // it cannot release the calibration stake before the last grade.
-            if compatible.is_empty() {
-                vec![residual]
-            } else {
-                compatible
-            }
-        } else if compatible.is_empty() {
+        let observed = self.issue.manifest.observed(&self.resolved, cut)?;
+        if observed.rows.is_empty() {
             return Err("settlement outside native domain".into());
-        } else {
-            compatible
-        };
-        // A deterministic, empty payout assignment is known at issue.
-        // No keeper's execution or delivery is thereby observed.
-        let release = if domain.factors.is_empty() {
-            Some(self.issue.seq)
-        } else {
-            observed.release
-        };
-        Ok((compatible, release))
+        }
+        Ok((observed.rows, observed.release))
     }
 }
 
@@ -295,7 +268,9 @@ impl ShadowAssessment {
             for (h, process) in test.hypotheses.iter().zip(&mut evidence) {
                 // Validate even pending bets, zero stakes and excluded hypotheses.
                 let bet = Test::read(h, m.domain.rows.len())?;
-                if process.survives_at(m.cut, &risk) {
+                // Keep every issue in the chain and process prior releases.
+                // A delivery-only issue has no settlement bet to place.
+                if process.survives_at(m.cut, &risk) && !m.domain.factors.is_empty() {
                     process.commit(&bet, &compatible, release)?;
                 }
             }

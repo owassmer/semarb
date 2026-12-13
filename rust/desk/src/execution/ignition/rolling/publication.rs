@@ -131,15 +131,11 @@ fn public_frontier_publication_requires_open_claim_and_original_image() -> Resul
                 seq,
                 &manifest.domain,
             );
-            if native {
-                let checked = check?;
-                assert_eq!(checked.survivors.len(), 1);
-                assert_eq!(checked.survivors[0].settled_stakes, 0);
-            } else {
-                assert!(
-                    matches!(check,Err(reason) if reason=="aggregate scoring partition is not a native cash law")
-                );
-            }
+            let checked = check?;
+            assert_eq!(checked.survivors.len(), 1);
+            assert_eq!(checked.survivors[0].settled_stakes, 0);
+            let menu = manifest.observation.as_ref().unwrap().menu.as_ref().unwrap();
+            assert_eq!(menu.residual_grade, (!native).then_some(1));
             // Controlled receipt order, not a trading timestamp.
             report(2, at + NS);
             journal.catch_up()?;

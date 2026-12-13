@@ -239,6 +239,11 @@ fn a_non_knot_close_grades_the_whole_series_without_rewriting_cash() -> Result<(
     let mut extra = d.clone();
     extra.rows.push(vec![0; 2]);
     assert!(extra.verify_grading(v, None).is_err());
+    let mut stripped = d.clone();
+    for f in &mut stripped.factors {
+        f.grading = None;
+    }
+    assert!(stripped.verify_grading(v, None).is_err());
     let mut stale = d;
     stale.factors[0].grading.as_mut().unwrap().records.push(seq);
     assert!(stale.verify_grading(v, None).is_err());

@@ -95,7 +95,8 @@ fn a_recorded_spot_declaration_binds_assets_without_a_payout_column() -> Result<
         .realize_roster(&menu, &domain, "limit_ioc")?
         .ok_or("missing delivery response")?;
     // A genuine declaration alone supplies neither an order book nor a fill.
-    let unavailable = design.unavailable(fold.view(), &domain)?;
+    let (receipts, unavailable) = design.bind_books(fold.view(), &domain)?;
+    assert!(receipts.is_empty());
     assert_eq!(unavailable.len(), 1);
     assert!(domain.claims().next().is_none());
     Ok(())
@@ -115,7 +116,13 @@ fn schedule_plan(first: u64) -> serde_json::Value {
 }
 
 fn schedule(first: u64) -> Result<(Program, std::path::PathBuf, TapeWriter), String> {
-    let bytes = serde_json::to_vec(&schedule_plan(first)).unwrap();
+    schedule_with_plan(schedule_plan(first))
+}
+
+fn schedule_with_plan(
+    plan: serde_json::Value,
+) -> Result<(Program, std::path::PathBuf, TapeWriter), String> {
+    let bytes = serde_json::to_vec(&plan).unwrap();
     let program = Program::parse(&bytes)?;
     let dir = std::env::temp_dir().join(format!(
         "windows-{}-{}",
@@ -123,6 +130,7 @@ fn schedule(first: u64) -> Result<(Program, std::path::PathBuf, TapeWriter), Str
         tape::clock::now().monotonic_ns
     ));
     let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).unwrap();
+    writer.blob_store().put(&bytes).unwrap();
     Ok((program, dir, writer))
 }
 
@@ -157,6 +165,176 @@ fn weather(writer: &TapeWriter, wall_ns: u64) {
         "https://weather.com/kalshi/api/climate/primary?date=2026-12-04",
         include_bytes!("../../../../../reading/tests/fixtures/2026-12-04.json").to_vec(),
     );
+}
+
+#[test]
+fn standalone_delivery_replays_without_settlement_evidence() -> Result<(), String> {
+    use crate::settlement::journal::{recorded_observation, Issuer};
+    use crate::settlement::score::Score;
+    use intake::provenance::{load_scoped_bundle, DOCUMENT_ORIGIN};
+
+    let first = 1_796_961_337_917_580_000;
+    let eth: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("../../../bin/zstar/eth_leg.json")).unwrap();
+    let mixed = eth[0]["receipt"]["recorded"].as_u64().unwrap();
+    let mut plan = schedule_plan(first);
+    plan["windows_per_period"] = json!(2);
+    plan["period_ns"] = json!(mixed - first);
+    plan["rank_drift"] = json!("1");
+    let (program, dir, writer) = schedule_with_plan(plan)?;
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows");
+    for f in load_scoped_bundle(&root.join("sources"), |_| false)
+        .unwrap()
+        .frames
+    {
+        if f.origin == "coinbase" || f.origin == "kalshi" || f.origin == DOCUMENT_ORIGIN {
+            append(&writer, first - NS, &f.origin, &f.channel, f.payload);
+        }
+    }
+    let product: serde_json::Value = serde_json::from_slice(include_bytes!(
+        "../../../../../../rows/evidence/fixtures/coinbase/rest_product_spot.json"
+    ))
+    .unwrap();
+    append(
+        &writer,
+        first - NS,
+        "coinbase",
+        "rest/product",
+        serde_json::to_vec(&product["payload"]).unwrap(),
+    );
+    let book = append(
+        &writer,
+        first,
+        "coinbase",
+        "ws/advanced",
+        include_bytes!(
+            "../../../../../../rows/evidence/fixtures/coinbase/ws_l2_snapshot_spot.json"
+        )
+        .to_vec(),
+    ) - 1;
+    // A manual request cannot use an unbounded deadline for an empty product.
+    let mut issuer = Issuer::open(&dir, latent::Latent::new(43), None)?;
+    issuer.advance()?;
+    let request = program.derive(
+        issuer.desk(),
+        program.identity,
+        "public:0",
+        b"BTC-USD",
+        None,
+    )?;
+    assert_eq!(
+        issuer.submit_observation(request, u64::MAX).unwrap_err(),
+        "requested close mismatch"
+    );
+    drop(issuer);
+    let mut journal = Journal::open(&dir, latent::Latent::new(43), None)?;
+    for at in [first, first + 10 * NS, mixed] {
+        if at == mixed {
+            quoted_market(&writer, at, 1, "KXETH15M", &eth_response(0));
+        } else if at > first {
+            weather(&writer, at);
+        }
+        let (_, trained, due) = program.advance_rolling(&mut journal)?;
+        assert_eq!(trained, 0);
+        let Some(forecast) = due else {
+            return Err(program.inspect_rolling(journal.desk().view())?.to_string());
+        };
+        let m = recorded_observation(journal.desk(), forecast)?;
+        assert_eq!(m.calibration.as_ref().unwrap().risk, "1/80");
+        let obs = m.observation.as_ref().unwrap();
+        assert_eq!(obs.before_ns, at + 10 * NS);
+        let menu = obs.menu.as_ref().unwrap();
+        assert_eq!(menu.deliveries.len(), 1);
+        assert!(menu.residual_grade.is_none());
+        assert!(!menu.alternatives.is_empty());
+        let claims = m.domain.claims().count();
+        if at == mixed {
+            assert_eq!(claims, 1);
+            assert!(m.close_wall_ns > obs.before_ns);
+            assert!(menu.orders.iter().any(|o| o.claim == 0));
+        } else {
+            assert!(m.domain.factors.is_empty());
+            assert_eq!(m.domain.rows, [Vec::<usize>::new()]);
+            assert_eq!(m.probabilities, ["1"]);
+            assert_eq!(m.close_wall_ns, obs.before_ns);
+        }
+        assert!(menu
+            .orders
+            .iter()
+            .any(|o| o.claim == claims && o.book_seq == book));
+        let encoded = serde_json::to_vec(&m).unwrap();
+        let digest = writer.blob_store().put(&encoded).unwrap();
+        let stamp = Stamp {
+            wall_ns: at + 1,
+            monotonic_ns: writer.next_seq().0,
+        };
+        let record = m.record((digest, u64::try_from(encoded.len()).unwrap()));
+        writer
+            .append_batch_stamped(vec![(stamp, record, StorageClass::Permanent)])
+            .unwrap();
+        journal.catch_up()?;
+    }
+
+    let mut cold = Journal::audit(&dir, None)?;
+    cold.catch_up()?;
+    for replay in [&journal, &cold] {
+        assert_eq!(replay.entries().len(), 3);
+        for entry in replay.entries() {
+            assert!(entry.grades().is_none());
+            assert!(entry.scoring_grade()?.is_none());
+            assert!(entry.revealed(u64::MAX)?.release.is_none());
+        }
+        let issue = replay.binding(2)?;
+        let role = &issue.manifest.observation.as_ref().unwrap().role;
+        let (trials, receipts) =
+            program.rank_trials(replay.desk(), role, Some(issue.manifest_sha256))?;
+        assert_eq!(trials, 0);
+        assert!(receipts.is_empty());
+        for i in [1, 2] {
+            let issue = replay.binding(i)?;
+            let checked = replay.at_economic_cut(
+                replay.tape_identity(),
+                issue.manifest.cut,
+                issue.seq,
+                &issue.manifest.domain,
+            )?;
+            assert_eq!(checked.survivors.len(), 1);
+            let law = &checked.survivors[0];
+            assert_eq!(law.settled_stakes, 0);
+            assert!(law.pending_stake.is_zero());
+            assert!(law.wealth == Q::one());
+        }
+    }
+    // Only the ETH payout supplies a rank trial and a learning receipt.
+    let release = append(
+        &writer,
+        eth[1]["receipt"]["recorded"].as_u64().unwrap(),
+        "kalshi",
+        "rest/markets",
+        eth_response(1),
+    ) - 1;
+    assert_eq!(journal.train_through_tail(0.001)?, 1);
+    assert_eq!(journal.learn(0.001)?, 0);
+    cold.catch_up()?;
+    for replay in [&journal, &cold] {
+        for entry in &replay.entries()[..2] {
+            assert!(entry.grades().is_none());
+            assert!(Score::joint(&entry.forecast, &[], 8).is_err());
+        }
+        let settled = &replay.entries()[2];
+        let grade = settled.grades().unwrap();
+        assert!(grade == vec![Q::one()]);
+        Score::joint(&settled.forecast, &grade, 8)?;
+        let issue = replay.binding(2)?;
+        let role = &issue.manifest.observation.as_ref().unwrap().role;
+        assert_eq!(
+            program.rank_trials(replay.desk(), role, Some(issue.manifest_sha256))?,
+            (1, BTreeSet::from([release]))
+        );
+    }
+    writer.close("test").unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    Ok(())
 }
 
 #[test]
@@ -277,6 +455,41 @@ fn recorded_response(fixture: &str, index: usize) -> Vec<u8> {
     bytes.to_vec()
 }
 
+fn quoted_market(writer: &TapeWriter, wall_ns: u64, sequence: usize, series: &str, raw: &[u8]) {
+    let body: serde_json::Value = serde_json::from_slice(raw).unwrap();
+    let market = &body["markets"][0];
+    let record = |channel, data| {
+        append(
+            writer,
+            wall_ns,
+            "kalshi",
+            channel,
+            serde_json::to_vec(&data).unwrap(),
+        );
+    };
+    record(
+        "rest/series",
+        json!({
+            "series":{"ticker":series,"fee_type":"quadratic","fee_multiplier":1}
+        }),
+    );
+    record(
+        "rest/events",
+        json!({"events":[{
+            "event_ticker":market["event_ticker"],"series_ticker":series,"markets":[market]
+        }]}),
+    );
+    record(
+        "ws/v2",
+        json!({
+            "type":"orderbook_snapshot","sid":1,"seq":sequence,"sending_ts_ms":wall_ns/1_000_000,
+            "msg":{"market_ticker":market["ticker"],
+                "yes_dollars_fp":[[market["yes_bid_dollars"],market["yes_bid_size_fp"]]],
+                "no_dollars_fp":[[market["no_bid_dollars"],market["yes_ask_size_fp"]]]}
+        }),
+    );
+}
+
 #[test]
 fn inspection_prices_each_signed_cohort_at_its_own_market() -> Result<(), String> {
     let first = (1_797_046_200 - 170) * NS;
@@ -298,38 +511,7 @@ fn inspection_prices_each_signed_cohort_at_its_own_market() -> Result<(), String
     .into_iter()
     .enumerate()
     {
-        let body: serde_json::Value = serde_json::from_slice(&raw).unwrap();
-        let market = &body["markets"][0];
-        let record = |channel, data| {
-            append(
-                &writer,
-                first,
-                "kalshi",
-                channel,
-                serde_json::to_vec(&data).unwrap(),
-            );
-        };
-        record(
-            "rest/series",
-            json!({
-                "series":{"ticker":series,"fee_type":"quadratic","fee_multiplier":1}
-            }),
-        );
-        record(
-            "rest/events",
-            json!({"events":[{
-                "event_ticker":market["event_ticker"],"series_ticker":series,"markets":[market]
-            }]}),
-        );
-        record(
-            "ws/v2",
-            json!({
-                "type":"orderbook_snapshot","sid":1,"seq":i+1,"sending_ts_ms":first/1_000_000,
-                "msg":{"market_ticker":market["ticker"],
-                    "yes_dollars_fp":[[market["yes_bid_dollars"],market["yes_bid_size_fp"]]],
-                    "no_dollars_fp":[[market["no_bid_dollars"],market["yes_ask_size_fp"]]]}
-            }),
-        );
+        quoted_market(&writer, first, i + 1, series, &raw);
     }
     let mut journal = Journal::audit(&dir, None)?;
     journal.catch_up()?;

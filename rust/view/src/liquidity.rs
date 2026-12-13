@@ -293,6 +293,11 @@ pub fn retired(view: &View, origin: &str, listing: &Listing, at: &UtcInstant) ->
     if view.is_in_maintenance(origin) || view.payout_fix(&listing.agreement).is_some() {
         return true;
     }
+    match listing.scheduled_trading_close() {
+        crate::ScheduledTradingClose::Declared(close) if !at.strictly_before(&close) => return true,
+        crate::ScheduledTradingClose::Conflicting(_) => return true,
+        crate::ScheduledTradingClose::Declared(_) | crate::ScheduledTradingClose::Absent => {}
+    }
     let mut targets = vec![scoped_key(listing.agreement.id())];
     for param in &listing.params {
         if let ParamValue::Agreement { agreement } = &param.value {

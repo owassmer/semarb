@@ -20,7 +20,7 @@ use reading::{
             grade::{Feedback, Panel},
             Change, Index,
         },
-        Basis, Delta, Public,
+        Basis, Conditional, Delta, Public,
     },
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -45,7 +45,7 @@ pub struct Valuation {
     cut: u64,
     public: Public,
     faults: BTreeMap<Key, String>,
-    candidates: BTreeMap<Key, Graph>,
+    candidates: BTreeMap<Key, Conditional>,
     ports: BTreeMap<String, BTreeSet<Key>>,
     bases: BTreeMap<Key, Basis>,
 }
@@ -60,13 +60,16 @@ impl Valuation {
         &self.faults
     }
     pub fn inquiry(&self, key: &Key) -> Option<(&Graph, &str)> {
-        Some((self.candidates.get(key)?, self.faults.get(key)?.as_str()))
+        Some((
+            &self.candidates.get(key)?.graph,
+            self.faults.get(key)?.as_str(),
+        ))
     }
     fn remove(&mut self, key: &Key) {
         self.faults.remove(key);
         self.bases.remove(key);
-        if let Some(g) = self.candidates.remove(key) {
-            for port in g.ports() {
+        if let Some(candidate) = self.candidates.remove(key) {
+            for port in candidate.graph.ports() {
                 if let Some(group) = self.ports.get_mut(port) {
                     group.remove(key);
                     if group.is_empty() {
@@ -87,14 +90,14 @@ impl Valuation {
         }
         self.bases.extend(delta.bases);
         self.faults.extend(delta.faults);
-        for (k, g) in delta.conditional {
-            for port in g.ports() {
+        for (k, candidate) in delta.conditional {
+            for port in candidate.graph.ports() {
                 self.ports
                     .entry(port.to_owned())
                     .or_default()
                     .insert(k.clone());
             }
-            self.candidates.insert(k, g);
+            self.candidates.insert(k, candidate);
         }
     }
     /// Advance a uniquely held working projection from the changed public
@@ -151,7 +154,7 @@ impl Valuation {
         self.public
             .get(key)
             .map(|r| &r.graph)
-            .or_else(|| self.candidates.get(key))
+            .or_else(|| self.candidates.get(key).map(|c| &c.graph))
     }
     fn affected(&self, port: &str) -> impl Iterator<Item = &Key> {
         self.public
@@ -387,19 +390,7 @@ impl Cursor {
         let mut sources = if let Some(r) = self.valuation.filed().get(k) {
             r.sources.clone()
         } else {
-            let mut src = vec![];
-            for p in graph
-                .flows
-                .iter()
-                .flat_map(|f| &f.evidence)
-                .chain(graph.requirements.iter().flat_map(|r| &r.evidence))
-            {
-                let v = &p.original().version;
-                if !src.contains(v) {
-                    src.push(v.clone());
-                }
-            }
-            src
+            self.valuation.candidates.get(k)?.sources.clone()
         };
         let mut receipts = BTreeSet::new();
         let mut effects = vec![];
@@ -508,6 +499,7 @@ impl Cursor {
         self.revisions.clear();
         self.repriced = false;
         let mut roots = vec![];
+        let mut term_origins = BTreeSet::new();
         let mut sources = BTreeSet::new();
         let mut fixes = BTreeSet::new();
         for event in &step.events {
@@ -553,12 +545,15 @@ impl Cursor {
                     self.repriced |= self.challenged.contains(&scoped_key(listing.id()));
                     fixes.insert(scoped_key(listing.id()));
                 }
+                Event::VenueTermDeclared(term) => {
+                    term_origins.insert(term.origin.as_str());
+                    self.repriced |= !self.challenged.is_empty();
+                }
                 Event::BookSnapshot { listing, .. } | Event::BookUpdates { listing, .. } => {
                     self.repriced |= self.challenged.contains(&scoped_key(listing.id()));
                 }
                 Event::AccountTerms { .. }
                 | Event::AccountLifecycle { .. }
-                | Event::VenueTermDeclared(_)
                 | Event::TradePrint { .. }
                 | Event::RfqSignal { .. }
                 | Event::StreamTick { .. }
@@ -582,6 +577,16 @@ impl Cursor {
                     self.repriced |= !self.challenged.is_empty() && event.is_permanent();
                 }
             }
+        }
+        // A replacement can change the scope itself, including removing a
+        // rule from an existing member. Revisit the affected origins once
+        // per declaration receipt, even when no document bytes changed.
+        if !term_origins.is_empty() {
+            roots.extend(
+                view.resolved_listings()
+                    .filter(|l| term_origins.iter().any(|origin| l.belongs_to(origin)))
+                    .map(|l| l.agreement),
+            );
         }
         // Freeze the full previous panel before installing *any* graph,
         // observation or changed term from the determining receipt.

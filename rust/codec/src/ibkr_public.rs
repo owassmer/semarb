@@ -9,7 +9,6 @@ use exact::{
     name::{Agreement, Quantity, Scoped, Source},
     num::Q,
     schema::{Param, ParamValue},
-    text::Text,
 };
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -534,10 +533,6 @@ pub fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>
                 events.push(
                     RetainedSourceDocument::from_bytes(source.clone(), body.clone()).into_event(),
                 );
-                let question_source = Source::of(Scoped::of(
-                    b"ibkr contract question",
-                    native.to_string().as_bytes(),
-                ));
                 let mut params = vec![
                     integer("paired conid", other),
                     param("contract list", ParamValue::Source { source }),
@@ -546,13 +541,6 @@ pub fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>
                         "event",
                         ParamValue::Agreement {
                             agreement: group.clone(),
-                        },
-                    ),
-                    param(
-                        "question",
-                        ParamValue::Inline {
-                            source: question_source,
-                            text: Text::from_bytes(question.as_bytes()),
                         },
                     ),
                     param(
@@ -572,6 +560,7 @@ pub fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>
                         },
                     ),
                 ];
+                params.extend(crate::ibkr::question_terms(native, question));
                 if !strike.is_empty() {
                     params.push(label("strike label", strike));
                 }

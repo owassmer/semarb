@@ -345,6 +345,13 @@ impl Tree {
                 *v = v.add(&weight.mul(d));
             }
         }
+        let root = self.roll_up(&mut totals, choices)?;
+        q_div(&root, &self.horizon)
+    }
+
+    /// Replace each column's immediate reward with its best attainable
+    /// subtree sum, keeping the full reach of every distinct observation.
+    fn roll_up(&self, totals: &mut [Q], choices: &BTreeMap<usize, usize>) -> Result<Q> {
         let mut root = Q::zero();
         for (i, f) in self.flows.iter().enumerate().rev() {
             let best = f
@@ -360,7 +367,7 @@ impl Tree {
                 None => root = root.add(&best),
             }
         }
-        q_div(&root, &self.horizon)
+        Ok(root)
     }
 }
 

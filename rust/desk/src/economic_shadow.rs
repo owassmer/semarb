@@ -172,6 +172,20 @@ pub(crate) fn book_groups(books: &[(String, NameKey, Option<NameKey>)]) -> Vec<u
     }).collect()
 }
 
+/// Marketable limits consume one canonical book. Resting orders
+/// originate strictly on their own side, so a bid and an ask can stand
+/// together. Mirrored claims must be compared in physical coordinates.
+pub(crate) fn book_choice(
+    group: usize, passive: bool, native_buy: bool, mirrored: bool,
+) -> Result<usize, String> {
+    if !passive {
+        return Ok(group);
+    }
+    group.checked_mul(2)
+        .and_then(|base| base.checked_add(usize::from(native_buy != mirrored)))
+        .ok_or_else(|| "physical side index overflow".to_owned())
+}
+
 #[test]
 fn a_late_shared_book_declaration_joins_both_prior_ladders() {
     let key = |x| (b"book".to_vec(), vec![x]);
@@ -323,8 +337,45 @@ pub fn native_domain(
     })
 }
 
-pub(super) struct JointValuation<'a> {
+/// Monetary image of every issued score. In particular the last score of
+/// a composite prediction means *any* vector outside the exact ordinary
+/// rows. Its placeholder outcome has no authority over custody balances.
+pub(super) struct Payments<'a> {
     pub domain: &'a NativeDomain,
+    pub rows: Arc<[Vec<intake::forecast::measured::Cash>]>,
+}
+
+impl<'a> Payments<'a> {
+    pub(super) fn at(
+        view: &View,
+        domain: &'a NativeDomain,
+        menu: Option<&intake::forecast::PublicMenu>,
+    ) -> Result<Self, String> {
+        let mut rows = domain.cash_bounds()?;
+        if let Some(slot) = menu.and_then(|m| m.residual_grade) {
+            if slot == 0 || slot.checked_add(1) != Some(rows.len())
+                || domain.factors.iter().any(|f| f.grading.is_some())
+            {
+                return Err("invalid composite scoring cell".into());
+            }
+            for (cash, id) in rows[slot].iter_mut().zip(domain.claims()) {
+                let listing = view.listing(&id).ok_or("unbound composite claim")?;
+                let law = settlement(view, &listing)?;
+                cash.low = Q::zero();
+                cash.high = law.full;
+            }
+        }
+        Ok(Self { domain, rows: rows.into() })
+    }
+
+    pub(super) fn issued(a: &'a ShadowAssessment) -> Result<Self, String> {
+        let m = &a.issue().manifest;
+        Self::at(a.view(), &m.domain, m.observation.as_ref().and_then(|o| o.menu.as_ref()))
+    }
+}
+
+pub(super) struct JointValuation<'a> {
+    pub payments: Payments<'a>,
     pub survivors: &'a [Survivor],
 }
 
@@ -387,16 +438,20 @@ pub(super) fn condition_problem(
     problem: &mut CompiledProblem,
     law: &JointValuation<'_>,
 ) -> Result<(), String> {
-    let payouts = law.domain.cash_bounds()?;
+    let payouts = &law.payments.rows;
     let columns: BTreeMap<_, _> = law
+        .payments
         .domain
         .claims()
         .enumerate()
         .map(|(i, c)| (scoped_key(c.id()), i))
         .collect();
-    let original_base = problem.growth.base_cash[0].clone();
-    let original_flow = problem.growth.cash_flow[0].clone();
-    for world in &payouts {
+    let Objective::Growth(growth) = &mut problem.objective else {
+        return Err("joint log-growth needs positive opening cash".into());
+    };
+    let original_base = growth.base_cash[0].clone();
+    let original_flow = growth.cash_flow[0].clone();
+    for world in payouts.iter() {
         let mut base = original_base.clone();
         let mut flow = original_flow.clone();
         for (i, factor) in input.factors.iter().enumerate() {
@@ -430,16 +485,15 @@ pub(super) fn condition_problem(
                 }
             }
         }
-        problem.growth.base_cash.push(base);
-        problem.growth.cash_flow.push(flow);
-        problem.growth.fixed_cost.push(Q::zero());
-        problem
-            .growth
+        growth.base_cash.push(base);
+        growth.cash_flow.push(flow);
+        growth.fixed_cost.push(Q::zero());
+        growth
             .unit_cost
-            .push(vec![Q::zero(); problem.growth.portfolio_a.columns]);
-        problem.growth.continuation.push(Q::zero());
+            .push(vec![Q::zero(); growth.portfolio_a.columns]);
+        growth.continuation.push(Q::zero());
     }
-    problem.growth.credal = static_domain(law.survivors, payouts.len())?;
+    growth.credal = static_domain(law.survivors, payouts.len())?;
     Ok(())
 }
 
@@ -474,7 +528,7 @@ pub(crate) fn decide(
         return Err("assessment differs from the compiled public native domain".into());
     }
     let law = JointValuation {
-        domain: &domain,
+        payments: Payments::issued(assessment)?,
         survivors: assessment.survivors(),
     };
     let mut decision = super::decide_input_conditioned(input, Some(&law));
@@ -500,4 +554,4 @@ pub(crate) fn decide(
 
 #[cfg(test)]
 #[path = "economic_shadow_tests.rs"]
-mod tests;
+pub(super) mod tests;

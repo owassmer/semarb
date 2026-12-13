@@ -216,6 +216,7 @@ pub fn recompute_wire_order_bounds_at(
         return Err("sell_prohibited_by_contract_terms");
     }
 
+    let schedules = terms.fee_schedules(wire.immediate, wire.post_only)?;
     match wire.qty {
         OrderQtyWire::QuoteBuy { quote_size } => {
             if !matches!(wire.side, Side::Buy) {
@@ -224,7 +225,7 @@ pub fn recompute_wire_order_bounds_at(
             match quote_buy_order_bounds(
                 &quote_size,
                 &terms.balance_grid,
-                &[terms.taker_fee],
+                &schedules,
                 &terms.balance_grid,
             ) {
                 Opt::Some { value } => Ok((value.worst_debit, value.worst_loss)),
@@ -241,10 +242,6 @@ pub fn recompute_wire_order_bounds_at(
                 return Err("invalid_order_body_bounds");
             }
             let full = terms.binary_unit()?.clone();
-            let mut schedules = vec![terms.taker_fee];
-            if let Some(mf) = terms.maker_fee {
-                schedules.push(mf);
-            }
             let mut worst: Option<Q> = None;
             for bid in [yes_bid, no_bid] {
                 if !bid.is_positive() {
@@ -300,8 +297,6 @@ pub fn recompute_wire_order_bounds_at(
         } => {
             if terms.cash_claim() {
                 let funding = terms.award_funding()?;
-                let mut schedules = vec![terms.taker_fee];
-                schedules.extend(terms.maker_fee);
                 let spec = OrderSpec {
                     side: wire.side,
                     quantity: qty,
@@ -343,7 +338,7 @@ pub fn recompute_wire_order_bounds_at(
                     &max_px,
                     false,
                     &Opt::None,
-                    &[terms.taker_fee],
+                    &schedules,
                     &terms.balance_grid,
                 ) {
                     Opt::Some { value } => Ok((value.worst_debit, value.worst_loss)),

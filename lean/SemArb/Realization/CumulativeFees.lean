@@ -418,15 +418,18 @@ theorem eval_cumulative_cap_order_fees_bounded
                 obtain ⟨hr0, _, hfq0, hfp0, hfpF, hFpos, hrwwf, hrwlc, hrwv⟩ := horaw
                 have hraw_nn : 0 ≤ absQ raw := by rw [hrwv]; exact quadRaw_nonneg hr0 hfq0 hfp0 hfpF hFpos
                 have hraw_lc : qLimbs raw ≤ 6 * B + 1 := by omega
+                simp only [fees.cumulative_step, Aeneas.Std.bind_assoc, ok_bind]
                 apply WP.spec_bind (q_add_spec cr1 raw hcr1w hrwwf (by omega))
                 intro next_cum ⟨hncv, hncwf, hnclc⟩
                 apply WP.spec_bind (rounding_apply_spec mode quantum raw hwfqm hrwwf (by omega))
                 intro per_fill ⟨hpfv, hpfwf, hpflc⟩
                 apply WP.spec_bind (rounding_apply_spec mode quantum next_cum hwfqm hncwf (by omega))
                 intro cap_t ⟨hctv, hctwf, hctlc⟩
+                apply WP.spec_bind q_zero_spec
+                intro empty ⟨hemp, hempwf, hemplc⟩
                 apply WP.spec_bind (q_sub_spec cap_t cc hctwf hccw (by omega))
                 intro qd ⟨hqdv, hqdwf, hqdlc⟩
-                apply WP.spec_bind (q_max_spec cr0 qd hcr0wf hqdwf (by omega))
+                apply WP.spec_bind (q_max_spec empty qd hempwf hqdwf (by omega))
                 intro room ⟨hrmv, hrmwf, hrmlc⟩
                 apply WP.spec_bind (q_min_spec per_fill room hpfwf hrmwf (by omega))
                 intro posted ⟨hpv, hpwf, hplc⟩
@@ -443,7 +446,7 @@ theorem eval_cumulative_cap_order_fees_bounded
                   rw [hctv, hncv]
                   exact le_trans hccle (rounding_apply_mono (absRounding mode) (absQuantum quantum hwfqm) (by linarith))
                 have hrm_eq : absQ room = absQ cap_t - absQ cc := by
-                  rw [hrmv, hcr0v, hqdv]; exact max_eq_right (by linarith)
+                  rw [hrmv, hemp, hqdv]; exact max_eq_right (by linarith)
                 obtain ⟨kct, hkct⟩ := rounding_apply_is_multiple (absRounding mode) (absQuantum quantum hwfqm) (absQ next_cum)
                 obtain ⟨kpf, hkpf⟩ := rounding_apply_is_multiple (absRounding mode) (absQuantum quantum hwfqm) (absQ raw)
                 obtain ⟨kcc, hkcc⟩ := hccm

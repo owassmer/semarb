@@ -757,6 +757,7 @@ impl ExecutionJournal {
                 // queued clocks into its identity. The writer rechecks time.
                 let blocked = !classified || feed.through().is_some_and(|through| {
                     self.index.pending_trials.first().is_some_and(|(end,_)|through.monotonic_ns>*end)
+                    || self.index.feedback.policies.pending_blocks(through.monotonic_ns)
                     || ctx.pending_blocks(self.desk.view(),through,|id|feed.blocks(id))
                 });
                 if !blocked && ctx.publications_ready(self.desk.view())? {
@@ -807,6 +808,7 @@ impl ExecutionJournal {
                 self.index.last = None;
             }
             if matches!(e.record, Record::Began { .. } | Record::Stopped { .. }) {
+                self.index.feedback.policies.interrupt();
                 self.index
                     .feedback
                     .interrupt(&mut self.index.pending_trials, self.audit.next)
@@ -838,7 +840,8 @@ impl ExecutionJournal {
                     })?;
                 let key=&self.audit.decisions[&e.seq.0].key;
                 self.index.feedback.capital.committed(key);
-                self.index.feedback.policies.record(&approval.standing,key,&approval.manifest,&approval.commands);
+                self.index.feedback.policies.record(&approval.standing,key,&approval.manifest,&approval.commands)
+                    .map_err(DeskError::Evidence)?;
                 if approval.opens_trial() {
                 self.index.feedback.consume(&approval.sources, e.seq.0).map_err(DeskError::Evidence)?;
                 self.index.pending_trials.insert((end, e.seq.0));
@@ -970,6 +973,14 @@ impl ExecutionJournal {
             .last
             .filter(|t| t.seq == out.cut)
             .ok_or("missing physical receipt")?;
+        if out.events.iter().any(|e| matches!(e, Event::WordStated { .. })) {
+            self.index.feedback.policies.interrupt();
+        }
+        if self.index.feedback.policies.observe(self.desk.view(), t) {
+            if let Some(issue) = self.production.as_ref().and_then(|c| c.issue()) {
+                self.latest_issue = Some(issue);
+            }
+        }
         if self.desk.view().last_capital_change() == Some(t.seq) {
             self.index.stamps.insert(t.seq, t);
         }

@@ -70,69 +70,45 @@ impl Group {
     fn orders(
         &self,
         b: &Binder<'_>,
+        registration: Registration,
         key: &Key,
         delivery: Option<&str>,
         report: &mut Vec<Value>,
         incomplete: &mut Option<String>,
     ) -> Vec<(Request, u64)> {
         let mut orders = Vec::new();
-        let mut seen = BTreeSet::new();
-        let mut excluded = BTreeMap::<&str, usize>::new();
-        for offer in b.offers(key) {
-            if delivery.is_some_and(|origin| origin != offer.origin) {
+        for (origin, slots) in b.registrations(key, registration) {
+            if delivery.is_some_and(|source| source != origin) {
                 continue;
             }
-            let buy = offer.side == Side::Buy;
-            let quantity = match offer.marketable_size((!self.sweep).then_some(self.lots)) {
-                Ok(Some(q)) => q,
-                Ok(None) => {
-                    *excluded
-                        .entry("outside order size or displayed depth")
-                        .or_default() += 1;
-                    continue;
-                }
+            let slots = match slots {
+                Ok(slots) => slots,
                 Err(reason) => {
                     if delivery.is_some() {
-                        incomplete.get_or_insert_with(|| reason.to_owned());
+                        incomplete.get_or_insert_with(|| reason.clone());
                     }
-                    *excluded.entry(reason).or_default() += 1;
+                    report.push(json!({"stage":"offer","listing":key,"origin":origin,"refused":reason}));
                     continue;
                 }
             };
-            let price = self.sweep.then(|| ratio(&offer.limit));
-            if !seen.insert((&offer.origin, buy, price)) {
-                continue;
-            }
-            let request = Request {
-                listing: key.clone(),
-                origin: offer.origin.clone(),
-                side: offer.side,
-                quantity,
-                limit: offer.limit.clone(),
-            };
-            if delivery.is_some() {
-                // Binder::offers already checked the exchange grid against
-                // the physical route. Its cash payout binder needs a claim.
-                if offer.limit.is_positive() {
-                    orders.push((request, offer.book_seq));
-                } else {
-                    incomplete.get_or_insert_with(|| "nonpositive exchange price".into());
-                    report.push(json!({"stage":"offer","listing":key,"refused":"nonpositive exchange price"}));
+            for (request, book) in slots {
+                if delivery.is_some() {
+                    // A physical grid is public even when the rate is
+                    // available only to the account that would fund it.
+                    if request.limit.is_positive() {
+                        orders.push((request, book));
+                    } else {
+                        incomplete.get_or_insert_with(|| "nonpositive exchange price".into());
+                        report.push(json!({"stage":"offer","listing":key,"refused":"nonpositive exchange price"}));
+                    }
+                    continue;
                 }
-                continue;
-            }
-            match b.bind(std::slice::from_ref(&request)) {
-                Ok(bound) if bound.books == [offer.book_seq] => {
-                    orders.push((request, offer.book_seq))
+                match b.roster(std::slice::from_ref(&request), registration.mode) {
+                    Ok(bound) if bound.books == [book] => orders.push((request, book)),
+                    Ok(_) => report.push(json!({"stage":"offer","listing":key,"refused":"book changed"})),
+                    Err(e) => report.push(json!({"stage":"offer","listing":key,"refused":e})),
                 }
-                Ok(_) => {
-                    report.push(json!({"stage":"offer","listing":key,"refused":"book changed"}))
-                }
-                Err(e) => report.push(json!({"stage":"offer","listing":key,"refused":e})),
             }
-        }
-        for (reason, levels) in excluded {
-            report.push(json!({"stage":"offer","listing":key,"refused":reason,"levels":levels}));
         }
         if orders.is_empty() {
             report.push(json!({"stage":"offer","listing":key,"refused":"no authoritative depth at registered quantity","settlement_member":true}));
@@ -149,6 +125,7 @@ impl Group {
         end: u64,
         report: &mut Vec<Value>,
     ) -> Result<Cohorts, String> {
+        let registration = self.registration(plan)?;
         let frontier = Frontier::at(view)?;
         let binder = Binder::new(view, &frontier)?;
         let mut result = Cohorts::default();
@@ -179,7 +156,7 @@ impl Group {
                     result.depends_on_depth = true;
                     let origin = &delivery.origin;
                     let requests =
-                        self.orders(&binder, key, Some(origin), report, &mut result.incomplete);
+                        self.orders(&binder, registration, key, Some(origin), report, &mut result.incomplete);
                     if requests.is_empty() {
                         let id = Agreement::of(Scoped::of(&key.0, &key.1));
                         let listing = view.listing(&id).ok_or("missing delivery declaration")?;
@@ -219,7 +196,7 @@ impl Group {
             };
             match bind() {
                 Ok((listing, law)) => {
-                    let requests = self.orders(&binder, key, None, report, &mut result.incomplete);
+                    let requests = self.orders(&binder, registration, key, None, report, &mut result.incomplete);
                     members.insert(
                         key.clone(),
                         Member {
@@ -516,7 +493,9 @@ impl Group {
                     .map(|r| orders.iter().map(|o| r[o.claim].clone()).collect())
                     .collect()
             };
-            b.portfolios(&requests, &columns, &mut records, &mut details)?
+            let group = plan.group.as_ref().ok_or("missing native group")?;
+            b.portfolios_for(&requests, &columns, &mut records, &mut details,
+                group.registration(plan)?.mode)?
         };
         let ordinary = rows.len();
         // A later ruling may refute the inference. Retain the original

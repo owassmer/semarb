@@ -7,6 +7,120 @@ use proposer::qmath::verdict_to_result;
 use proposer::qmath::{q_div, q_gt, q_lt};
 
 #[test]
+fn cash_inverse_covers_the_interior_and_checks_both_witnesses() {
+    use proposer::growth::surface::{CompletionCut, Surface};
+    // Replay the opening, exact charges and actual filled quantity. A
+    // controlled second award changes the tail above the recorded payoff.
+    let (m, _, _) = model();
+    let cash = &m.states[0].pools[0].opening_cash;
+    let after = |path: usize| {
+        &m.states[m.actions[1].outcomes[path].next_state].pools[0].opening_cash
+    };
+    let debit = cash.sub(after(3));
+    let one = after(1).sub(after(3));
+    assert!(one == qu(1037, 100));
+    let credits = [Q::zero(), one.clone(), one.add(&one)];
+    let laws = vec![
+        vec![Q::zero(), Q::one(), Q::zero()],
+        vec![qu(1, 3), Q::zero(), qu(2, 3)],
+    ];
+    let surface = Surface::price(cash, &debit, &Q::zero(), &credits).unwrap();
+    let bracket = surface.completion(&credits, &laws, &Q::zero()).unwrap();
+    let mean = CompletionCut::mean(&credits, &laws, &debit).unwrap();
+    // Mix the zero-paid-cost third of the high-award law with a
+    // mass debit/one of the certain single award.
+    let closed = qu(1, 3).add(&qu(2, 3).mul(&q_div(&debit,&one).unwrap()));
+    assert!(mean.mass == closed && q_lt(&mean.mass, &bracket.lower.mass));
+    let cut = &bracket.upper;
+    assert!(cut.left.vertex != cut.right.vertex);
+    for vertex in &laws {
+        let pure = surface.completion(&credits, std::slice::from_ref(vertex), &Q::zero()).unwrap();
+        assert!(q_gt(&bracket.lower.mass, &pure.upper.mass));
+    }
+    let credit_mass = cut.left_weight.clone();
+    let mix = |v: usize| if v == cut.left.vertex {
+        credit_mass.clone()
+    } else {
+        Q::one().sub(&credit_mass)
+    };
+    let second = mix(1).mul(&qu(2, 3));
+    let tails = [mix(0).add(&second), second];
+    let at = surface.adverse_rate(&tails, &cut.mass, &Q::one()).unwrap();
+    assert!(at.lower.is_zero());
+    let verify = |b: &proposer::growth::surface::Boundary| {
+        surface.verify_completion(&credits, &laws, &Q::zero(), b)
+    };
+    verify(&bracket).unwrap();
+    let mut bad = bracket.clone();
+    bad.lower.left_weight = Q::one();
+    assert!(verify(&bad).is_err());
+    bad = bracket.clone();
+    bad.upper.slope = Q::zero();
+    assert!(verify(&bad).is_err());
+    bad = bracket;
+    // The right vertex has zero mass at the largest credit. Including
+    // that grade is the very same paid submeasure.
+    bad.upper.right.steps += 1;
+    verify(&bad).unwrap();
+    bad.upper.right.steps = 0;
+    assert!(verify(&bad).is_err());
+    let high = surface.completion(&credits, &laws, &Q::one()).unwrap();
+    assert!(high.lower.mass == Q::one() && high.upper.slope.is_zero());
+    assert!(surface.completion(&credits, &[], &Q::zero()).is_err());
+    assert!(surface.completion(&credits[..2], &laws, &Q::zero()).is_err());
+    assert!(surface.completion(&credits, &laws, &Q::one().neg()).is_err());
+}
+
+#[test]
+fn one_adverse_recovery_measure_prices_all_tickets_and_book_aliases() {
+    use proposer::growth::completion::{Column, Exposure};
+    let (m, _, _) = model();
+    let cash = &m.states[0].pools[0].opening_cash;
+    let after = |i: usize| &m.states[m.actions[1].outcomes[i].next_state].pools[0].opening_cash;
+    let debit = cash.sub(after(3));
+    let award = after(1).sub(after(3));
+    let ticket = |book| Column {
+        book, debit: debit.clone(),
+        credit: vec![Q::zero(), award.clone(), award.add(&award)],
+    };
+    let laws = [
+        vec![Q::zero(), Q::one(), Q::zero()],
+        vec![qu(1, 3), Q::zero(), qu(2, 3)],
+    ];
+    let columns = [ticket(0), ticket(0), ticket(1)];
+    let mixed = Exposure { columns: &columns, hypotheses: &[&laws] };
+    let mass = qu(2, 3);
+    let cut = mixed.separate(&mass).unwrap();
+    mixed.verify(&mass, &cut).unwrap();
+    assert!(cut.upper.is_zero());
+    assert!(cut.weights[0].iter().all(Q::is_positive));
+    let complete = mixed.separate(&Q::one()).unwrap();
+    assert!(complete.upper == award.sub(&debit).mul(&Q::from_u64(2)));
+    // Across competing hypotheses each one must pay at least 2/3.
+    // Mixing their *credits* is valid; mixing their required masses is not.
+    let distinct = Exposure { columns: &columns, hypotheses: &[&laws[..1], &laws[1..]] };
+    let independent = distinct.separate(&mass).unwrap();
+    assert!(independent.upper == mass.mul(&award).sub(&debit).mul(&Q::from_u64(2)));
+    assert!(independent.upper.is_positive());
+    let mut bad = independent;
+    bad.weights = vec![vec![qu(1,2)], vec![qu(1,2)]];
+    bad.paid = vec![vec![Q::zero(), qu(1,2), Q::zero()], vec![qu(1,6), Q::zero(), Q::zero()]];
+    bad.upper = Q::zero();
+    assert!(distinct.verify(&mass, &bad).is_err());
+    let mut bad = cut.clone();
+    bad.paid[0].fill(Q::zero());
+    assert!(mixed.verify(&mass, &bad).is_err());
+    bad = cut.clone();
+    bad.paid[0][0] = Q::one();
+    assert!(mixed.verify(&mass, &bad).is_err());
+    bad = cut;
+    bad.upper = Q::one();
+    assert!(mixed.verify(&mass, &bad).is_err());
+    assert!(mixed.separate(&Q::zero()).unwrap().upper.is_zero());
+    assert!(mixed.separate(&Q::from_u64(2)).is_err());
+}
+
+#[test]
 fn adverse_joint_execution_reaches_the_sharp_boundary() {
     let (m, s, no) = model();
     let outer = solve(&m, &no, &no, 0, 12, &s).unwrap();

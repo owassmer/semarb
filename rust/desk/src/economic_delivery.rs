@@ -11,8 +11,9 @@ use intake::forecast::{PublicDelivery, PublicOrder};
 pub(in crate::economic) struct Exchange<'a> {
     view: &'a View,
     listing: view::Listing,
-    source: Delivery,
+    pub(super) source: Delivery,
     opportunity: &'a Q,
+    mode: LimitMode,
 }
 
 impl<'a> Exchange<'a> {
@@ -21,6 +22,7 @@ impl<'a> Exchange<'a> {
         id: &Agreement,
         public: &PublicDelivery,
         opportunity: &'a Q,
+        mode: LimitMode,
     ) -> Result<Self, String> {
         let listing = view.listing(id).ok_or("retired physical listing")?;
         let source = crate::economic::shadow::delivery(view, &listing)?
@@ -35,6 +37,7 @@ impl<'a> Exchange<'a> {
             listing,
             source,
             opportunity,
+            mode,
         })
     }
 
@@ -53,7 +56,18 @@ impl<'a> Exchange<'a> {
         {
             return Err("account terms disagree with registered delivery".into());
         }
-        physical_threshold(terms, &d.exchange, side, qty, limit, self.opportunity)
+        physical_threshold(terms, &d.exchange, side, qty, limit, self.opportunity, self.mode)
+    }
+
+    pub(super) fn minimum(&self, order: &PublicOrder) -> Result<Q, String> {
+        let conditions =
+            view::terms::OrderConditions::read(&self.listing, &self.source.exchange.units)?;
+        let lot = &self.source.lot;
+        let range = conditions.lots(lot, &number(&order.limit)?, &number(&order.quantity)?)?;
+        if !range.contains(&range.last) {
+            return Err("no admissible delivery size at this limit".into());
+        }
+        Ok(range.first.mul(&lot.to_q()))
     }
 
     fn account(
@@ -78,12 +92,12 @@ impl<'a> Exchange<'a> {
             &terms,
             &d.exchange,
             &order_spec(&terms, side, qty, limit),
-            false,
+            self.mode,
         )?;
         row["available_quote"] = json!(qs(&cash));
         row["quote_shortfall"] = json!(qs(&partition.reserve.quote.sub(&cash).max(&Q::zero())));
         row["quote_attestation"] = json!(ledger.attested_cut);
-        row["terms"] = json!(terms.term_ids_used);
+        row["terms"] = json!(crate::economic::funding_terms(&terms, self.mode)?);
         let wallet = funding_basis(self.view, &d.exchange.base).and_then(|ledgers| {
             let base = ledgers
                 .into_iter()
@@ -117,7 +131,7 @@ impl<'a> Exchange<'a> {
             return Err("foreign or inadmissible physical ticket".into());
         }
         let conditions = view::terms::OrderConditions::read(&self.listing, &x.units)?;
-        conditions.limit_mode(false, true)?;
+        conditions.limit_mode(self.mode.post_only, self.mode.immediate())?;
         conditions.check_limit(&d.lot, &limit, qty)?;
         let lots = opt(least_fills(qty, &d.lot), "off-grid exchange quantity")?;
         let movement = opt(

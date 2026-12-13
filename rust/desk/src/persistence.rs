@@ -845,6 +845,11 @@ impl DecisionCursor {
             .ok_or_else(|| "wrong replay view".to_owned())
     }
 
+    pub(crate) fn verified_clock(&self, cut: u64) -> Result<tape::clock::Stamp, String> {
+        self.verified_view(cut)?;
+        self.context.clock.ok_or_else(|| "missing replay clock".to_owned())
+    }
+
     pub(crate) fn select(
         &mut self,
         cut: u64,

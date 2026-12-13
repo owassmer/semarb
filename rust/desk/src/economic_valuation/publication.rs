@@ -104,6 +104,104 @@ pub struct Ordinary {
     pub sources: Vec<SourceVersion>,
 }
 
+#[test]
+fn ordinary_publication_retains_the_contract_fixing_and_answer() -> Result<(), String> {
+    use crate::economic::valuation::Cursor;
+    use intake::provenance::{load_scoped_bundle, SourceFrame, DOCUMENT_ORIGIN};
+    use tape::{
+        clock::Stamp,
+        record::{Direction, Envelope, Record, Seq},
+    };
+
+    fn push(
+        fold: &mut intake::Fold,
+        cursor: &mut Cursor,
+        frame: SourceFrame,
+    ) -> Result<(), String> {
+        let seq = fold.view().cut_u64();
+        let outcome = fold.take(&Envelope {
+            seq: Seq(seq),
+            stamp: Stamp {
+                wall_ns: 1_797_134_400_000_000_000 + seq,
+                monotonic_ns: seq,
+            },
+            record: Record::Frame {
+                origin: frame.origin,
+                channel: frame.channel,
+                stream_id: 1,
+                account: String::new(),
+                direction: Direction::In,
+                kind: 200,
+                payload: frame.payload,
+            },
+        });
+        if let Some(e) = outcome.decode_error {
+            return Err(e.to_string());
+        }
+        cursor.advance(fold.view(), &outcome)
+    }
+
+    let mut fold = intake::Fold::new();
+    fold.subscribe_publications()?;
+    let mut cursor = Cursor::default();
+    push(
+        &mut fold,
+        &mut cursor,
+        SourceFrame {
+            origin: "ibkr".into(),
+            channel: "tws/v228".into(),
+            payload: include_bytes!("../../../../rows/evidence/fixtures/ibkr/cfbtc-contract.pb")
+                .to_vec(),
+        },
+    )?;
+    let dir = intake::terms::locate_sources_dir().ok_or("missing term directory")?;
+    let bundle = load_scoped_bundle(&dir, |_| false).map_err(|e| e.to_string())?;
+    // The listing predates the rule and the cited documents precede their
+    // declaration. No repeat of the listing triggers the live re-read.
+    for frame in bundle.frames.into_iter().rev() {
+        if frame.origin == "ibkr" || frame.origin == DOCUMENT_ORIGIN {
+            push(&mut fold, &mut cursor, frame)?;
+        }
+    }
+    let view = fold.view();
+    let listing = view.resolved_listings().next().ok_or("missing contract")?;
+    assert_eq!(
+        intake::forecast::close(view, &listing.agreement)?,
+        1_797_141_600_000_000_000
+    );
+    let key = scoped_key(listing.agreement.id());
+    let state = cursor.get(&key).ok_or("missing live declaration")?;
+    let image = Publications::new(view)
+        .ordinary(std::slice::from_ref(&key))?
+        .ok_or("missing ordinary image")?;
+    assert_eq!(image.rows.len(), 2);
+    for name in ["forecastex_cfbtc", "ibkr_api_event_contracts"] {
+        let code = name.as_bytes();
+        let mut versions = image.sources.iter().filter(|s| s.code == code);
+        let receipt = versions.next().ok_or("missing field publication")?;
+        assert!(versions.next().is_none());
+        assert!(state
+            .sources
+            .iter()
+            .any(|v| { v.source.id().code() == code && v.digest.bytes() == receipt.sha256 }));
+        assert!(receipt.seq < cursor.cut());
+    }
+    push(
+        &mut fold,
+        &mut cursor,
+        SourceFrame {
+            origin: DOCUMENT_ORIGIN.into(),
+            channel: "ibkr_api_event_contracts".into(),
+            payload: b"superseded mapping".to_vec(),
+        },
+    )?;
+    assert!(cursor.get(&key).is_none());
+    assert!(
+        matches!(Publications::new(fold.view()).ordinary(&[key]), Err(e) if e == "missing side")
+    );
+    Ok(())
+}
+
 fn canonical_sources(sources: &mut Vec<SourceVersion>, cut: u64) -> Result<(), String> {
     sources.sort_by(|a, b| {
         (a.seq, &a.registry, &a.code, a.sha256).cmp(&(b.seq, &b.registry, &b.code, b.sha256))
@@ -207,7 +305,10 @@ impl<'a> Publications<'a> {
         scope: &reading::corpus::Closure<'_>,
     ) -> Result<Vec<SourceVersion>, String> {
         let view = self.view;
-        let mut sources = vec![];
+        let mut sources = book
+            .field_publications()
+            .map(|r| receipt(&r.version, r.observed_cut))
+            .collect::<Result<Vec<_>, _>>()?;
         for doc in &scope.documents {
             let v = doc.version();
             let hash = v.digest.bytes().try_into().map_err(|_| "source digest")?;

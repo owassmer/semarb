@@ -1,5 +1,5 @@
 //! Simultaneous inference on every native quantity through a price limit.
-//! At each physical issue, observe one minimum surviving depth per singleton.
+//! Observe surviving depth for a take or strict through-flow for a post.
 //! The outcome for a vector of sizes is the conjunction on that same issue.
 //! No interpolation of probabilities across sizes or multiplication of fills.
 use super::*;
@@ -101,13 +101,12 @@ impl Panel {
             let book = native
                 .get(label)
                 .ok_or("sweep ticket lacks physical authority")?;
-            if !books.insert(book) || arm.observation_ns != c.transfer.observation_ns() {
+            if !books.insert(book) {
                 return Err("sweep overlaps physical liquidity".into());
             }
-            let [(original, Liquidity::Marketable)] =
-                arm.binding.as_ref().map_err(Clone::clone)?.as_slice()
+            let [(original, liquidity)] = arm.binding.as_ref().map_err(Clone::clone)?.as_slice()
             else {
-                return Err("sweep requires one marketable ticket".into());
+                return Err("sweep requires one bound ticket".into());
             };
             let mut expected = original.clone();
             let qty = number(raw)?;
@@ -115,7 +114,7 @@ impl Panel {
                 return Err("quantity beyond issued limit".into());
             }
             expected.quantity = qty.clone();
-            if expected != Instruction::from(leg) || leg.liquidity != Liquidity::Marketable {
+            if expected != Instruction::from(leg) || &leg.liquidity != liquidity {
                 return Err("changed sweep instruction".into());
             }
             let ordinal = menu
@@ -157,6 +156,7 @@ impl Panel {
                 .map_err(|e| e.to_string())?,
         );
         let labels = inputs.into_iter().map(|(tag, _)| tag).collect::<Vec<_>>();
+        let observation_ns = c.joint_clock(&labels)?;
         let trials = self.intersection(issue.seq, &labels, c, id, Some(&quantities))?;
         let mut result = c.price(
             &trials,
@@ -165,7 +165,7 @@ impl Panel {
             Sample {
                 id: &id,
                 weight: &weight,
-                observation_ns: &c.transfer.observation_ns(),
+                observation_ns: &observation_ns,
                 rules: action.legs.iter().map(|l| &l.liquidity).collect(),
                 discount: c
                     .transfer

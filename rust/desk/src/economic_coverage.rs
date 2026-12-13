@@ -11,9 +11,11 @@ fn retired_authority_removes_only_its_own_ticket_sets() -> Result<(), String> {
     let stamp = original.last_stamp().ok_or("no time")?;
     let spec = json!({"schema":3,"role":"joint","first_ns":stamp.wall_ns,"period_ns":60000000000_u64,"width_ns":5000000000_u64,"cadence_ns":60000000000_u64,"windows_per_period":1,"risk":"1/20","floor":"1/2","contamination":"1/20","learning_rate":0.001,"claims":[],"payouts":[],"group":{"native":true,"unit":["asset","USD"],"buy":true,"lots":1,"condition":"limit_ioc"},"portfolio":{"estimator_sha256":vec![4u8;32],"horizon_ns":600000000000_u64,"orders":[],"groups":[],"scenarios":[]}});
     let plan = Program::parse(&serde_json::to_vec(&spec).unwrap())?;
+    verify_passive_registration(&original, &spec)?;
     let mut sweep = spec.clone();
     sweep["group"]["sweep"] = json!(true);
     let sweep = Program::parse(&serde_json::to_vec(&sweep).unwrap())?;
+    let fixed = plan.registration()?.ok_or("missing recorded conditions")?;
     let inspected = plan.inspect_rolling(&original)?;
     let domain: NativeDomain = serde_json::from_value(inspected["domain"].clone())
         .map_err(|e| format!("{e}: {inspected}"))?;
@@ -21,7 +23,7 @@ fn retired_authority_removes_only_its_own_ticket_sets() -> Result<(), String> {
     assert_eq!(menu.orders.len(), 4);
     let ordinary = serde_json::from_value(inspected["ordinary_grades"].clone()).unwrap();
     let surface = crate::economic::surface::at(
-        &original, &domain, &menu, &ordinary, 600_000_000_000, Some("0"), Some("1/2"),
+        &original, &domain, &menu, &ordinary, (fixed, 600_000_000_000), Some("0"), Some("1/2"),
     )?;
     assert_eq!(surface["cut"], original.cut_u64());
     assert_eq!(surface["orders"].as_array().unwrap().len(), menu.orders.len());
@@ -81,14 +83,14 @@ fn retired_authority_removes_only_its_own_ticket_sets() -> Result<(), String> {
     };
     changed.apply(changed.cut_u64(), stamp, &replacement);
     let after = crate::economic::surface::at(
-        &changed, &domain, &menu, &ordinary, 600_000_000_000, Some("0"), Some("1/2"),
+        &changed, &domain, &menu, &ordinary, (fixed, 600_000_000_000), Some("0"), Some("1/2"),
     )?;
     assert_ne!(surface["market_sha256"], after["market_sha256"]);
     assert!(after["orders"].as_array().unwrap().iter().any(|r| r["requires"].is_string()));
     assert!(after["orders"].as_array().unwrap().iter().any(|r| r["points"].is_array()));
     for (current, n) in [(&original, "8"), (&changed, "2")] {
         let mut row = json!({});
-        let mut family = Family::new(&original, &domain, Some(&menu), true, false, &mut row)?;
+        let mut family = Family::new(&original, &domain, Some((&menu, fixed)), true, &mut row)?;
         family.refresh(&original, current, &domain, &menu, &mut row)?;
         let mut visits = Vec::new();
         while let Some(batch) = family.next(|_, _, _| Ok(None))? {
@@ -114,6 +116,7 @@ fn retired_authority_removes_only_its_own_ticket_sets() -> Result<(), String> {
     let inspected = sweep.inspect_rolling(&original)?;
     let menu: PublicMenu = serde_json::from_value(inspected["menu"].clone()).unwrap();
     let domain: NativeDomain = serde_json::from_value(inspected["domain"].clone()).unwrap();
+    crate::economic::surface::check_recorded(&original, &changed, &domain, &menu)?;
     let closed = |v: &View, m: &PublicMenu| {
         crate::economic::surface::sweep(&original, v, &domain, m, "0")
     };
@@ -174,7 +177,7 @@ fn retired_authority_removes_only_its_own_ticket_sets() -> Result<(), String> {
         let covered = |key: &str| number(receipt[key].as_str().expect("count"));
         assert!(covered("additional_bounded")?.add(&covered("declared_bounded")?) == covered("current")?);
         let mut row = json!({});
-        let mut f = Family::new(&original, &domain, Some(&menu), true, true, &mut row)?;
+        let mut f = Family::new(&original, &domain, Some((&menu, Registration::SWEEP)), true, &mut row)?;
         f.refresh(&original, current, &domain, &menu, &mut row)?;
         let mut actual = Vec::new();
         while let Some(batch) = f.next(|_, _, _| Ok(None))? {
@@ -227,8 +230,78 @@ fn retired_authority_removes_only_its_own_ticket_sets() -> Result<(), String> {
         );
         let mut bad = menu.clone();
         bad.orders[0].quantity = "1/2".into();
-        assert!(Family::new(&original, &domain, Some(&bad), true, true, &mut row).is_err());
+        assert!(Family::new(&original, &domain, Some((&bad, Registration::SWEEP)), true, &mut row).is_err());
     }
+    Ok(())
+}
+
+#[cfg(test)]
+fn verify_passive_registration(original: &View, spec: &Value) -> Result<(), String> {
+    use crate::settlement::observation::Program;
+    use intake::admission::LimitMode;
+    let mut passive = spec.clone();
+    passive["group"]["sweep"] = json!(true);
+    passive["group"]["condition"] = json!("limit_post_only");
+    passive["group"]["lots"] = json!(37);
+    passive["portfolio"]["rest_until_ns"] = json!(30_000_000_000_u64);
+    let parse = |plan: &Value| Program::parse(&serde_json::to_vec(plan).unwrap());
+    let program = parse(&passive)?;
+    let rule = program.registration()?.ok_or("missing passive rule")?;
+    assert_eq!(rule.mode, LimitMode::POST_ONLY);
+    let inspected = program.inspect_rolling(original)?;
+    let domain: NativeDomain = serde_json::from_value(inspected["domain"].clone())
+        .map_err(|e| format!("{e}: {inspected}"))?;
+    let menu: PublicMenu = serde_json::from_value(inspected["menu"].clone()).unwrap();
+    crate::settlement::response::check_roster_evidence(
+        &passive["portfolio"], original, &domain, &menu, "limit_post_only",
+    )?;
+    let at = original.current_utc().ok_or("missing test clock")?;
+    let frontier = Frontier::at(original)?;
+    let binder = Binder::new(original, &frontier)?;
+    let mut exceeded = false;
+    for order in &menu.orders {
+        assert!(order.buy);
+        let id = domain.claims().nth(order.claim).unwrap();
+        let book = original.execution_book(&order.origin, &id, &at).unwrap();
+        let (bid, waiting) = book.touch(Side::Buy).unwrap();
+        let (ask, _) = book.touch(Side::Sell).unwrap();
+        let limit = number(&order.limit)?;
+        assert!(!limit.sub(&bid).is_positive() && ask.sub(&limit).is_positive());
+        let quantity = number(&order.quantity)?;
+        assert!(quantity == Q::from_u64(37));
+        exceeded |= quantity.sub(&waiting).is_positive();
+        let mut request = Request {
+            listing: scoped_key(id.id()), origin: order.origin.clone(),
+            side: Side::Buy, quantity, limit,
+        };
+        let one = std::slice::from_ref(&request);
+        assert!(binder.bind(one).is_err());
+        let resting = binder.roster(one, rule.mode)?;
+        assert_eq!(resting.books, [order.book_seq]);
+        assert_eq!(resting.receipt["orders"][0]["undisplayed"], "37");
+        request.limit = ask;
+        assert!(binder.roster(&[request], rule.mode).is_err());
+    }
+    assert!(exceeded, "queue size became a ceiling on the posted size");
+    let price = |menu: &PublicMenu| crate::economic::surface::sweep_for(
+        original, original, &domain, menu, rule, "0", None,
+    );
+    let report = price(&menu)?;
+    // Each mirrored pair exposes two distinct passive sides. Both can
+    // coexist with no self-cross: 38 choices (including skip) per side.
+    assert_eq!(report["physical_books"], 2);
+    assert_eq!(report["coverage"]["original"], (38_u64.pow(4) - 1).to_string());
+    let mut shifted = menu.clone();
+    shifted.orders[0].quantity = "36".into();
+    assert!(price(&shifted).is_err());
+    let mut crossing = menu;
+    crossing.orders[0].limit = "1".into();
+    assert!(price(&crossing).is_err());
+    passive["group"]["condition"] = json!("limit_ioc");
+    assert!(parse(&passive).is_err());
+    passive["group"]["condition"] = json!("limit_gtc");
+    passive["portfolio"]["rest_until_ns"] = passive["portfolio"]["horizon_ns"].clone();
+    assert!(parse(&passive).is_err());
     Ok(())
 }
 
@@ -258,6 +331,11 @@ fn one_prospective_family_across_measurement_dates() -> Result<(), String> {
     let domain: NativeDomain = serde_json::from_value(new["domain"].clone()).unwrap();
     let menu: PublicMenu = serde_json::from_value(new["menu"].clone()).unwrap();
     assert_eq!(menu.orders.len(), 6);
+    crate::settlement::response::check_roster_evidence(
+        &json!({"estimator_sha256":vec![4u8;32],"horizon_ns":600_000_000_000_u64,
+            "orders":[], "groups":[], "scenarios":[]}),
+        &view, &domain, &menu, "limit_ioc",
+    )?;
     // Neither measurement can identify the other day's outcome. Compare
     // payout vectors, not row counts: the two mirrors always sum to one.
     let claims = domain.claims().collect::<Vec<_>>();
@@ -272,7 +350,7 @@ fn one_prospective_family_across_measurement_dates() -> Result<(), String> {
     let expected = [false,true].into_iter().flat_map(|a| [[a,false,false],[a,true,false],[a,true,true]]).collect::<BTreeSet<_>>();
     assert_eq!(outcomes,expected);
     let mut report = json!({});
-    let mut f = Family::new(&view,&domain,Some(&menu),true,true,&mut report)?;
+    let mut f = Family::new(&view,&domain,Some((&menu,Registration::SWEEP)),true,&mut report)?;
     f.refresh(&view,&view,&domain,&menu,&mut report)?;
     let mut crossed = false;
     while let Some(batch) = f.next(|_,_,_| Ok(None))? {
@@ -387,7 +465,7 @@ impl Family {
         }
         Ok(n)
     }
-    pub(in crate::economic::policy) fn finish(self, row: &mut Value) -> Result<(), String> {
+    pub(in crate::economic) fn finish(self, row: &mut Value) -> Result<(), String> {
         if self.book.is_empty() {
             return Ok(());
         }
@@ -419,7 +497,7 @@ impl Family {
         if covered != active || unavailable.is_negative() {
             return Err("portfolio family coverage mismatch".into());
         }
-        row["family"]["coverage"] = json!({"scope":"issued quantity vectors, one ticket per canonical book; visited includes explicit pricing refusals, not proof of profitability", "original":ratio(&original), "retired":ratio(&original.sub(&active)), "current":ratio(&active), "declared":ratio(&declared),"additional_visited":ratio(&self.visited),"additional_bounded":ratio(&self.bounded),"additional_without_transfer":ratio(&unavailable)});
+        row["family"]["coverage"] = json!({"scope":"issued quantity vectors under the registered physical book and direction rule. Visits include explicit pricing refusals.", "original":ratio(&original), "retired":ratio(&original.sub(&active)), "current":ratio(&active), "declared":ratio(&declared),"additional_visited":ratio(&self.visited),"additional_bounded":ratio(&self.bounded),"additional_without_transfer":ratio(&unavailable)});
         if !self.exclusions.is_empty() {
             row["family"]["exclusions"] = json!(self.exclusions);
         }

@@ -2,9 +2,21 @@
   "schema_version": 2,
   "generated_utc": "2026-12-07T22:15:55+00:00",
   "note": "Every file in sources/ is the exact whole issuer document as fetched, named by its SHA-256 digest. Cited passages in rows.json are [byte_start, byte_end) spans of these exact bytes.",
-  "document_count": 390,
-  "total_bytes": 21864520,
+  "document_count": 391,
+  "total_bytes": 22056525,
   "documents": [
+    {
+      "doc_key": "forecastex_cfbtc",
+      "sha256": "d0918abfc43ad458efb40ffb72b0b1c8cc8b08d9343fc6590430121d62e1a40d",
+      "file": "d0918abfc43ad458efb40ffb72b0b1c8cc8b08d9343fc6590430121d62e1a40d.pdf",
+      "origin": "ibkr",
+      "issuer": "ForecastEx",
+      "url": "https://data.forecastex.com/regulatory/CFBTCTermsandConditions.pdf",
+      "fetched_utc": "2026-12-13T07:46:51.772635+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "application/pdf",
+      "bytes": 192005
+    },
     {
       "doc_key": "cboe_xsp_specification",
       "sha256": "4df876757b16ee38d60fafdb09f9464ce1c61764e2a7ec8930bf2ad075d1fdea",

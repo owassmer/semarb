@@ -251,7 +251,7 @@ fn original_ladders_reject_equal_count_substitution_and_overlapping_bounds() -> 
     let domain = serde_json::from_value(inspected["domain"].clone()).map_err(|e| e.to_string())?;
     let menu = serde_json::from_value(inspected["menu"].clone()).map_err(|e| e.to_string())?;
     let mut row = json!({});
-    let mut f = Family::new(&view, &domain, Some(&menu), true, true, &mut row)?;
+    let mut f = Family::new(&view, &domain, Some((&menu, crate::economic::interval::Registration::SWEEP)), true, &mut row)?;
     f.refresh(&view, &view, &domain, &menu, &mut row)?;
     let mut items = Vec::new();
     // Deliberately partition through both the support and quantity stages.

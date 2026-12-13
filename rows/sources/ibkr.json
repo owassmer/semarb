@@ -724,6 +724,13 @@
           "file": "sources/a0a5373ead9857c309361ec153e1d51463df5d6eac3592cf6d78cbc21f5df5b5.html",
           "from": "At the contract&#x27;s expiration, it will settle at either $1.00",
           "through": "or $0 if the contract&#x27;s answer is not correct."
+        },
+        {
+          "doc_key": "ibkr_api_event_contracts",
+          "sha256": "04b7a8801af501dfc5a81701b7be3e62e2e3ce51d72cebf4bea16bc4f3ea1dda",
+          "file": "sources/04b7a8801af501dfc5a81701b7be3e62e2e3ce51d72cebf4bea16bc4f3ea1dda.html",
+          "from": "SecType should be set to “OPT”",
+          "through": "“Yes” or “No” contracts are “Call” and “Put” respectively."
         }
       ],
       "why": "ForecastEx Rule 603(a), Rule 401(i), and Rule 401(d) define fully collateralized buy-only binary contracts settling at $1.00 or $0.00 (multiplier=1, direct SELL prohibited — IBKR Error 10343; short exposure is entered by buying the complementary NO contract).",
@@ -738,8 +745,53 @@
         "is_binary": true,
         "full_payout": "1",
         "contract_size": "1",
+        "answer_side": [
+          { "value": "YES", "when": [
+            { "term": "sec_type", "in": ["OPT"] },
+            { "term": "right", "in": ["C"] }
+          ] },
+          { "value": "NO", "when": [
+            { "term": "sec_type", "in": ["OPT"] },
+            { "term": "right", "in": ["P"] }
+          ] }
+        ],
         "short_unbounded": false,
         "admits_sell": false
+      }
+    },
+    {
+      "id": "ibkr.cfbtc_trading_close",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "forecastex_cfbtc",
+          "sha256": "d0918abfc43ad458efb40ffb72b0b1c8cc8b08d9343fc6590430121d62e1a40d",
+          "file": "sources/d0918abfc43ad458efb40ffb72b0b1c8cc8b08d9343fc6590430121d62e1a40d.pdf",
+          "from": "Underlying: The Bitcoin Price Forecast Contract",
+          "through": "immediately preceding the Resolution Time specified in the Contract."
+        },
+        {
+          "doc_key": "forecastex_cfbtc",
+          "sha256": "d0918abfc43ad458efb40ffb72b0b1c8cc8b08d9343fc6590430121d62e1a40d",
+          "file": "sources/d0918abfc43ad458efb40ffb72b0b1c8cc8b08d9343fc6590430121d62e1a40d.pdf",
+          "from": "Last Trading Time: Same as Resolution Time.",
+          "through": "Resolution Time: The time listed in the Contract."
+        }
+      ],
+      "why": "ForecastEx CFBTC terms, page 2. The time in the issued question sets scheduled resolution and the end of order entry.",
+      "scope": {
+        "role": null,
+        "when": [
+          { "term": "exchange", "in": ["FORECASTX"] },
+          { "term": "sec_type", "in": ["OPT"] },
+          { "term": "symbol", "in": ["CFBTC"] }
+        ]
+      },
+      "rule": {
+        "kind": "trading_close",
+        "field": "question_time",
+        "fixing_underlier": "underlying_conid"
       }
     },
     {

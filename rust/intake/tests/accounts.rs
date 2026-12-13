@@ -2387,6 +2387,26 @@ fn order_intent_projects_four_way_intent_wire_digest_and_governing_term_sources_
     let mut reader = TapeReader::open(&dir).expect("reader");
     let mut fold = Fold::new();
     fold.load_default_venue_terms().expect("load terms");
+    // The straight maker and taker citations usually share a document.
+    // Bind the same Tier 1 row in the later archive to the maker alone,
+    // so the WAL's retained documents distinguish the two roles.
+    let term =
+        |id: &str| seed_view.venue_terms()[&("polymarket-us".to_owned(), id.to_owned())].clone();
+    let mut maker = term("pmus.maker_fee_straight_tier1");
+    let mut citation = term("pmus.maker_fee_combo").provenance[0].clone();
+    citation.through = maker.provenance[0].through.clone();
+    citation.from = citation.through.clone();
+    let bytes = fs::read_to_string(sources_dir.join("../evidence").join(&citation.file)).unwrap();
+    assert_eq!(bytes.lines().filter(|row| *row == citation.through).count(), 1);
+    let maker_source = fold
+        .view()
+        .term_publication(&citation)
+        .unwrap()
+        .version
+        .clone();
+    maker.provenance = vec![citation];
+    fold.view_mut()
+        .apply(0, zero_stamp, &view::Event::VenueTermDeclared(maker));
     let mut replies = 0;
     while let Some(env) = reader.read_next().expect("read") {
         if matches!(&env.record, Record::Frame {channel,..} if channel == intake::entry::CHANNEL) {
@@ -2419,6 +2439,25 @@ fn order_intent_projects_four_way_intent_wire_digest_and_governing_term_sources_
     );
     assert!(reserve.body_sha256.as_ref() == Some(&expected_digest));
     assert_eq!(reserve.body_bytes, expected_len);
+    let terms = fold
+        .view()
+        .resolve_venue_terms(
+            &outbound.origin,
+            &outbound.account,
+            &outbound.listing_code,
+            None,
+            &[("order_entry".into(), "api".into())],
+            &at,
+        )
+        .unwrap();
+    let sources = |immediate| {
+        let ids = terms.reachable_term_ids(immediate, false).unwrap();
+        fold.view()
+            .governing_sources_for_terms(&outbound.origin, &ids)
+    };
+    assert!(sources(false).contains(&maker_source));
+    assert!(!reserve.governing_term_sources.contains(&maker_source));
+    assert!(reserve.governing_term_sources == sources(true));
     assert!(
         !reserve.governing_term_sources.is_empty(),
         "reserve must carry retained governing term revisions active at submission"

@@ -147,22 +147,18 @@ fn public_frontier_first_issue_replays_without_prior_stakes() -> Result<(), Stri
         let result = live::commit(&mut current, &dir, choice.as_ref(), false, false)?;
         let status = live::policy(Some(issue.seq), None, current.desk().view().cut_u64(), &rows, &result);
         assert_eq!(status["evaluations"], 0);
-        assert!(
-            matches!(journal.at_economic_cut(journal.tape_identity(),m.cut,issue.seq,&m.domain),Err(reason) if reason=="aggregate scoring partition is not a native cash law")
-        );
+        let checked = journal.at_economic_cut(journal.tape_identity(),m.cut,issue.seq,&m.domain)?;
+        assert_eq!(checked.survivors.len(), 1);
+        assert_eq!(checked.survivors[0].settled_stakes, 0);
         let r = &rows[usize::try_from(j).unwrap()];
         assert_eq!(r["public_population"]["settled_stakes"], json!([0]), "{r}");
-        assert_eq!(
-            r["refused"],
-            "aggregate scoring partition is not a native cash law"
-        );
-        assert!(r["conditional"].is_null());
-        assert!(r["alternatives"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|a| a["native"]["orders"].is_array() && a["horizon"].is_null()));
+        assert_eq!(r["public_population"]["residual_grade"], json!(menu.residual_grade));
+        if j == 0 {
+            assert_eq!(r["refused"], "settlement forecast only: no executable public roster");
+        }
         if j == 1 {
+            assert_eq!(r["break_even"]["cash_families"]["units"][0]["nonpositive_even_at_full_recovery"], true,
+                "{} / {} / {}",r["refused"], r["break_even"]["cash_families"], r["break_even"]["requires"]);
             assert_eq!(
                 r["alternatives"].as_array().map(Vec::len),
                 Some(3),

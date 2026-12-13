@@ -11,6 +11,7 @@ mod inverse;
 pub(crate) struct Envelope {
     pub model: PolicyModel,
     pub law: Support,
+    pub survivors: Vec<[u8; 32]>,
     pub review: Option<Value>,
     flags: Vec<Vec<bool>>,
     event: Vec<Vec<bool>>,
@@ -215,17 +216,16 @@ pub(crate) fn opening(native: &NativePool) -> Result<Q, String> {
     ))
 }
 
-/// A fixed marginal per persistent hypothesis, or its complete convex
-/// support. Review is an additional adverse cash bound, not a scored row.
-pub(crate) struct Settlement {
-    pub marginals: Vec<Vec<Q>>,
-    pub mixtures: BTreeMap<usize, Vec<Vec<Q>>>,
-    pub review: Option<Value>,
+/// Each registered hypothesis licenses one convex hull. Distinct
+/// hypotheses compete separately, even if some of their vertices agree.
+pub(crate) struct Hypothesis {
+    pub id: [u8; 32],
+    pub vertices: Vec<Vec<Q>>,
 }
-impl From<Vec<Vec<Q>>> for Settlement {
-    fn from(marginals: Vec<Vec<Q>>) -> Self {
-        Self { marginals, mixtures:BTreeMap::new(), review:None }
-    }
+
+pub(crate) struct Settlement {
+    pub families: Vec<Hypothesis>,
+    pub review: Option<Value>,
 }
 
 /// Use the publisher-derived hold payout for each grade, not an independently
@@ -236,10 +236,22 @@ pub(crate) fn build(
     domain: &NativeDomain,
     index: usize,
     (seconds, opportunity): (Q, &Q),
-    settlement: impl Into<Settlement>,
+    settlement: Settlement,
     recovered: &[(Vec<Q>, Q)],
 ) -> Result<Envelope, String> {
-    let Settlement {marginals, mixtures, mut review}=settlement.into();
+    let Settlement { families, mut review } = settlement;
+    let mut survivors = Vec::new();
+    let mut marginals = Vec::new();
+    let mut mixtures = BTreeMap::new();
+    for family in families {
+        let mut vertices = family.vertices.into_iter();
+        let first = vertices.next().ok_or("missing settlement vertex")?;
+        if vertices.len() != 0 {
+            mixtures.insert(marginals.len(), vertices.collect());
+        }
+        survivors.push(family.id);
+        marginals.push(first);
+    }
     let basis = &p.policy.model;
     let hold = &basis.actions[p.hold];
     let paths = &p.grades[p.hold];
@@ -335,8 +347,7 @@ pub(crate) fn build(
     let mut quantities = vec![None, Some(bindings.iter().map(|(leg, ..)| leg.quantity.clone()).collect())];
     quantities.extend(recovered.iter().map(|(amounts, _)| Some(amounts.clone())));
     let width = quantities.len();
-    let payouts = domain.cash_bounds()?;
-    for (grade, payout) in payouts.iter().enumerate() {
+    for (grade, payout) in p.payouts.iter().enumerate() {
         let mut upper = empty.clone();
         let mut found = false;
         for (_, o) in paths
@@ -483,6 +494,7 @@ pub(crate) fn build(
     let (terms, widths) = precision(&model, p.policy.log_terms, &seconds, &p.policy.maximum_gap)?;
     Ok(Envelope {
         model,
+        survivors,
         opportunity: opportunity.clone(),
         law: Support {
             grades: vec![grades, expanded],

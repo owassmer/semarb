@@ -374,17 +374,18 @@ impl Entry {
     }
 
     pub fn grades(&self) -> Option<Vec<Q>> {
+        // A delivery has a single possible empty assignment, but no
+        // settlement receipt to complete a grade.
+        if self.resolved.is_empty() {
+            return None;
+        }
         self.resolved
             .iter()
             .map(|s| s.as_ref().map(|(_, q)| q.clone()))
             .collect()
     }
     pub fn revealed(&self, cut: u64) -> Result<latent::Revelation, String> {
-        let domain = &self.issue.manifest.domain;
-        if domain.factors.iter().all(|f| f.grading.is_none()) {
-            return self.forecast.domain.revealed(&self.resolved, cut).map_err(|e| e.to_string());
-        }
-        let observed = domain.observed(&self.resolved, cut)?;
+        let observed = self.issue.manifest.observed(&self.resolved, cut)?;
         self.forecast.domain.revealed_rows(&observed.rows, observed.release).map_err(|e| e.to_string())
     }
 
@@ -394,23 +395,19 @@ impl Entry {
         let Some(scores) = self.grades() else {
             return Ok(None);
         };
-        if self.issue.manifest.domain.factors.iter().any(|f| f.grading.is_some()) {
+        let manifest = &self.issue.manifest;
+        if manifest.domain.factors.iter().any(|f| f.grading.is_some())
+            || manifest.observation.as_ref().is_some_and(|o| o.menu.as_ref().is_some_and(|m| m.residual_grade.is_some()))
+        {
             let visible = self.revealed(u64::MAX)?;
-            let row = visible.rows().next().ok_or("no compatible measured score")?;
+            let mut rows = visible.rows();
+            let row = rows.next().ok_or("no compatible score")?;
+            if rows.next().is_some() {
+                return Err("ambiguous completed score".into());
+            }
             return Ok(Some(self.forecast.domain.outcomes[row].clone()));
         }
-        let residual = self
-            .issue
-            .manifest
-            .observation
-            .as_ref()
-            .and_then(|o| o.menu.as_ref()?.residual_grade);
-        match residual {
-            Some(i) if !self.forecast.domain.outcomes.contains(&scores) => {
-                Ok(Some(self.forecast.domain.outcomes.get(i).ok_or("missing residual score")?.clone()))
-            }
-            _ => Ok(Some(scores)),
-        }
+        Ok(Some(scores))
     }
 }
 
@@ -451,10 +448,14 @@ impl Issuer {
     pub fn submit_observation(
         &self,
         f: super::observation::Forecast,
+        requested_close_ns: u64,
     ) -> Result<(u64, Manifest), String> {
         let prepared = prepare(
             &self.desk, f.domain, Some(f.calibration), None, None, Some(f.observation), None,
         )?;
+        if prepared.manifest.close_wall_ns != requested_close_ns {
+            return Err("requested close mismatch".into());
+        }
         Self::publish(&self.desk, &self.dir, prepared, |_| Ok(()))
     }
 
@@ -1091,14 +1092,6 @@ impl Journal {
             })
         {
             return Err("unbound public authority".into());
-        }
-        if current
-            .manifest
-            .observation
-            .as_ref()
-            .is_some_and(|o| o.menu.as_ref().is_some_and(|m| m.residual_grade.is_some()))
-        {
-            return Err("aggregate scoring partition is not a native cash law".into());
         }
         let survivors = witness.invert_with_reading(compiled, evidence_cut, reading)?;
         // A public group has a replay-verified, issuer-derived settlement

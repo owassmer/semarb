@@ -139,6 +139,105 @@ theorem spot_loss_spec (r : funding.spot.SpotReserve) (basis : opt.Opt num.Q)
     rw [spec_ok]
     exact ⟨⟨hquote, pos, le_of_not_gt fun n => bad (h.mpr n)⟩, hvalid, amount_eq⟩
 
+/-! ## Quote reservation and spendable recovery -/
+
+def reserve (count first rest : ℚ) : ℚ :=
+  max first 0 + (count - 1) * max rest 0
+
+/-- One order ticket can occur anywhere in the prefix. Once that
+fragment is singled out, all other fragments retain their variable
+charges. No reservation relies on a later credit. -/
+theorem prefix_covered {count k first rest debit : ℚ}
+    (hk : 1 ≤ k) (hcount : k ≤ count) (bound : debit ≤ first + (k - 1) * rest) :
+    debit ≤ reserve count first rest := by
+  exact bound.trans (add_le_add (le_max_left _ _)
+    ((mul_le_mul_of_nonneg_left (le_max_left rest 0) (sub_nonneg.mpr hk)).trans
+      (mul_le_mul_of_nonneg_right (sub_le_sub_right hcount 1) (le_max_right rest 0))))
+
+theorem net_sale_reconciles (count first rest : ℚ) (hc : 1 ≤ count) :
+    0 ≤ reserve count first rest - (first + (count - 1) * rest) ∧
+    reserve count first rest - (reserve count first rest - (first + (count - 1) * rest)) =
+      first + (count - 1) * rest := by
+  exact ⟨sub_nonneg.mpr (prefix_covered hc le_rfl le_rfl), by ring⟩
+
+def Settled (side : schema.Side) (net : Bool) (units quantity count first rest proceeds : ℚ)
+    (part : funding.spot.SpotPartition) : Prop :=
+  QWF part.reserve.quote ∧ QWF part.reserve.base ∧ QWF part.recovered_quote ∧
+  absQ part.reserve.quote = reserve count first rest ∧
+  match side with
+  | .Buy => absQ part.reserve.base = 0 ∧ absQ part.recovered_quote = 0
+  | .Sell => absQ part.reserve.base = quantity * units ∧
+      absQ part.recovered_quote = if net then reserve count first rest - (first + (count - 1) * rest)
+        else count * proceeds
+
+theorem settlement_spec (o : funding.OrderSpec) (units count lot first rest : num.Q)
+    (grid : num.PosQ) (net : Bool) (hg : PosQWF grid)
+    (hq : QWF o.quantity) (hl : QWF o.limit) (hu : QWF units) (hn : QWF count)
+    (ha : QWF lot) (hf : QWF first) (hr : QWF rest)
+    (cap : 8 * (qLimbs o.quantity + qLimbs o.limit + qLimbs units + qLimbs count +
+      qLimbs lot + qLimbs first + qLimbs rest + posQLimbs grid) + 32 < Usize.max) :
+    funding.spot.settlement o units count lot grid net (first, rest) ⦃ part =>
+      Settled o.side net (absQ units) (absQ o.quantity) (absQ count) (absQ first) (absQ rest)
+        ((absRounding .Down).apply (absQuantum grid hg) (absQ lot * absQ o.limit)) part ⦄ := by
+  unfold funding.spot.settlement
+  apply WP.spec_bind q_one_spec
+  rintro one ⟨eo, ho, so⟩
+  apply WP.spec_bind (q_sub_spec count one hn ho (by omega))
+  rintro tail ⟨et, ht, st⟩
+  apply WP.spec_bind q_zero_spec
+  rintro zero ⟨ez, hz, sz⟩
+  apply WP.spec_bind (q_max_spec first zero hf hz (by omega))
+  rintro a ⟨ea, wa, sa⟩
+  apply WP.spec_bind (q_max_spec rest zero hr hz (by omega))
+  rintro b ⟨eb, wb, sb⟩
+  apply WP.spec_bind (q_mul_spec tail b ht wb (by omega))
+  rintro v ⟨ev, wv, sv⟩
+  apply WP.spec_bind (q_add_spec a v wa wv (by omega))
+  rintro quote ⟨eq, wq, sq⟩
+  have value : absQ quote = reserve (absQ count) (absQ first) (absQ rest) := by
+    rw [eq, ea, ev, et, eb, ez, eo]
+    rfl
+  cases side : o.side with
+  | Buy =>
+    rw [spec_ok]
+    exact ⟨wq, hz, hz, value, ez, ez⟩
+  | Sell =>
+    have credit :
+        (if net then do
+          let future ← num.Q.mul tail rest
+          let total ← num.Q.add first future
+          num.Q.sub quote total
+        else do
+          let gross ← num.Q.mul lot o.limit
+          let oneLot ← amount.Rounding.apply .Down grid gross
+          num.Q.mul count oneLot) ⦃ result => QWF result ∧ absQ result =
+            if net then reserve (absQ count) (absQ first) (absQ rest) -
+              (absQ first + (absQ count - 1) * absQ rest)
+            else absQ count * (absRounding .Down).apply (absQuantum grid hg) (absQ lot * absQ o.limit) ⦄ := by
+      by_cases h : net = true
+      · simp only [h, ↓reduceIte]
+        apply WP.spec_bind (q_mul_spec tail rest ht hr (by omega))
+        rintro x ⟨ex, wx, sx⟩
+        apply WP.spec_bind (q_add_spec first x hf wx (by omega))
+        rintro y ⟨ey, wy, sy⟩
+        refine spec_mono (q_sub_spec quote y wq wy (by omega)) ?_
+        rintro z ⟨e, w, _⟩
+        exact ⟨w, by rw [e, value, ey, ex, et, eo]⟩
+      simp only [h, Bool.false_eq_true, ↓reduceIte]
+      apply WP.spec_bind (q_mul_spec lot o.limit ha hl (by omega))
+      rintro x ⟨ex, wx, sx⟩
+      apply WP.spec_bind (rounding_apply_spec .Down grid x hg wx (by omega))
+      rintro y ⟨ey, wy, sy⟩
+      refine spec_mono (q_mul_spec count y hn wy (by omega)) ?_
+      rintro z ⟨e, w, _⟩
+      exact ⟨w, by rw [e, ey, ex]⟩
+    apply WP.spec_bind credit
+    rintro recovered ⟨wc, ec⟩
+    apply WP.spec_bind (q_mul_spec o.quantity units hq hu (by omega))
+    rintro base ⟨ebase, wbase, _⟩
+    rw [spec_ok]
+    exact ⟨wq, wbase, wc, value, ebase, ec⟩
+
 /-- Custody and economic valuation project the identical partition. -/
 theorem spot_reserve_agrees (order : funding.OrderSpec) (units : num.Q)
     (schedules : Slice fees.FeeSchedule) (grid : num.PosQ)

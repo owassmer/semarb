@@ -236,7 +236,7 @@ impl Cursor {
         let decision = economic::decide_input_conditioned(
             input,
             Some(&JointValuation {
-                domain: &domain,
+                payments: economic::shadow::Payments::at(view, &domain, None)?,
                 survivors: &[conditional],
             }),
         );

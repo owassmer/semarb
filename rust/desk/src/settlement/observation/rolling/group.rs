@@ -3,7 +3,7 @@
 //! image before restricting K. Physical routes are projected afterwards.
 use super::*;
 use crate::economic::{
-    interval::{Binder, Request},
+    interval::{Binder, Registration, Request},
     valuation::Frontier,
 };
 use exact::schema::Side;
@@ -88,8 +88,17 @@ impl Group {
         })
     }
 
+    pub(super) fn registration(&self, plan: &Schedule) -> Result<Registration, String> {
+        Ok(Registration {
+            mode: intake::admission::LimitMode::parse(&self.condition)?,
+            lots: self.lots,
+            sweep: self.sweep,
+            rest_until_ns: plan.portfolio.rest_until_ns,
+        })
+    }
+
     pub(super) fn validate(&self) -> Result<(), String> {
-        super::super::super::response::time_in_force(&self.condition)?;
+        intake::admission::LimitMode::parse(&self.condition)?;
         if self.lots == 0
             || (self.sweep && !self.native)
             || (self.native && self.anchors.is_some())
@@ -237,33 +246,29 @@ impl Group {
             selection.permitted.extend(0..payouts.len());
         }
         let mut candidates = Vec::new();
+        let registration = self.registration(plan)?;
         for (claim, key) in claims.iter().enumerate() {
-            let mut offered = BTreeSet::new();
-            for offer in b.offers(key) {
-                if (offer.side == Side::Buy) != self.buy || offered.contains(&offer.origin) {
-                    continue;
-                }
-                let quantity = offer.lot.mul(&Q::from_u64(self.lots));
-                if quantity.sub(&offer.cumulative).is_positive() {
-                    continue;
-                }
-                // First level reaching the requested lots in native price priority.
-                offered.insert(offer.origin.clone());
-                let request = Request {
-                    listing: key.clone(),
-                    origin: offer.origin.clone(),
-                    side: offer.side,
-                    quantity: quantity.clone(),
-                    limit: offer.limit.clone(),
-                };
-                let bound = match b.bind(std::slice::from_ref(&request)) {
-                    Ok(r) => r,
+            let previous = candidates.len();
+            for (origin, slots) in b.registrations(key, registration) {
+                let slots = match slots {
+                    Ok(slots) => slots,
                     Err(reason) => {
-                        report.push(json!({"stage":"offer","listing":key,"origin":offer.origin,"refused":reason}));
+                        report.push(json!({"stage":"offer","listing":key,"origin":origin,"refused":reason}));
                         continue;
                     }
                 };
-                let terms = b.terms(&offer.origin, key)?;
+                let Some((request, book_seq)) = slots.into_iter().find(|(r, _)| {
+                    (r.side == Side::Buy) == self.buy
+                }) else { continue };
+                let quantity = &request.quantity;
+                let bound = match b.roster(std::slice::from_ref(&request), registration.mode) {
+                    Ok(r) => r,
+                    Err(reason) => {
+                        report.push(json!({"stage":"offer","listing":key,"origin":origin,"refused":reason}));
+                        continue;
+                    }
+                };
+                let terms = b.terms(origin, key)?;
                 let cash = bound.debits.values().next().ok_or("missing order debit")?;
                 let complement = if self.buy {
                     None
@@ -283,11 +288,11 @@ impl Group {
                     .ok_or("empty public image")?;
                 let order = PublicOrder {
                     claim,
-                    origin: offer.origin.clone(),
+                    origin: request.origin.clone(),
                     buy: self.buy,
-                    quantity: ratio(&quantity),
-                    limit: ratio(&offer.limit),
-                    book_seq: offer.book_seq,
+                    quantity: ratio(quantity),
+                    limit: ratio(&request.limit),
+                    book_seq,
                 };
                 candidates.push(Candidate {
                     request,
@@ -295,7 +300,7 @@ impl Group {
                     margin,
                 });
             }
-            if offered.is_empty() {
+            if previous == candidates.len() {
                 report.push(json!({"stage":"offer","listing":key,"refused":"no authoritative depth at registered quantity","settlement_member":true}));
             }
         }
@@ -319,18 +324,19 @@ impl Group {
                 .then_with(|| a.order.claim.cmp(&b.order.claim))
                 .then_with(|| a.order.origin.cmp(&b.order.origin))
         });
+        let mode = intake::admission::LimitMode::parse(&self.condition)?;
         let mut prefix = Vec::new();
         let mut indices = Vec::new();
         let mut orders = Vec::new();
         let mut alternatives = Vec::new();
         for (i, c) in candidates.into_iter().enumerate() {
-            let single = b.bind(std::slice::from_ref(&c.request))?;
+            let single = b.roster(std::slice::from_ref(&c.request), mode)?;
             records.extend(single.evidence);
             report.push(json!({"index":i,"native":single.receipt,"ordinary_net":ratio(&c.margin)}));
             orders.push(c.order);
             alternatives.push(vec![i]);
             prefix.push(c.request);
-            match b.bind(&prefix) {
+            match b.roster(&prefix, mode) {
                 Ok(roster) => {
                     records.extend(roster.evidence);
                     indices.push(i);

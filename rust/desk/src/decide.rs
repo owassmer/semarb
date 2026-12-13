@@ -31,7 +31,8 @@ use exact::opt::Opt;
 use exact::payout::Paid;
 use exact::schema::{ParamValue, Side};
 pub use intake::order_wire::format_q_decimal_ceil;
-use intake::order_wire::{encode_order_submission, OutboundOrderIntent, TimeInForce};
+use intake::admission::LimitMode;
+use intake::order_wire::{encode_order_submission, OutboundOrderIntent};
 use latent::{Latent, LatentState, Paid as LatentPaid, Payout};
 use proposer::qmath::{reject_reason_name, witness_kind_name, witness_loc_string};
 use proposer::{
@@ -77,6 +78,9 @@ fn on_grid_toward_zero(weight: &Q, least: &PosQ) -> Q {
 /// Published contract & fee mechanics for one tradeable `(origin, listing)` resolved purely from
 /// [`view::View`] (zero hardcoded venue schedules, rates, precisions, or fallbacks).
 pub type VenueTerms = ResolvedVenueTerms;
+
+// The sweep reserve and its encoded orders must reach identical liquidity roles.
+const SWEEP_MODE: LimitMode = LimitMode::IOC;
 
 fn find_listing_param<'a>(listing: &'a Listing, field: &[u8]) -> Option<&'a ParamValue> {
     listing
@@ -744,11 +748,18 @@ fn evaluate_scope(
                     least_fill: leg.terms.least_fill.clone(),
                     price_tick: leg.terms.price_tick.clone(),
                 };
+                let Ok(schedules) = leg
+                    .terms
+                    .fee_schedules(SWEEP_MODE.immediate(), SWEEP_MODE.post_only)
+                else {
+                    grid_ok = false;
+                    break;
+                };
                 let (worst_debit, worst_loss) = if leg.terms.is_binary {
                     match binary_order_debit(
                         &order_spec,
                         &caps[k],
-                        std::slice::from_ref(&leg.terms.taker_fee),
+                        &schedules,
                         &leg.terms.balance_grid,
                     ) {
                         Opt::Some { value } => (value.clone(), value),
@@ -790,7 +801,7 @@ fn evaluate_scope(
                         &max_fill_px,
                         false,
                         &Opt::None,
-                        std::slice::from_ref(&leg.terms.taker_fee),
+                        &schedules,
                         &leg.terms.balance_grid,
                     ) {
                         Opt::Some { value } => (value.worst_debit, value.worst_loss),
@@ -1606,8 +1617,8 @@ pub fn build_order_submissions(
             limit_price: leg.limit_price.clone(),
             worst_debit: leg.worst_debit.clone(),
             worst_loss: leg.worst_loss.clone(),
-            time_in_force: TimeInForce::ImmediateOrCancel,
-            post_only: false,
+            time_in_force: SWEEP_MODE.time_in_force,
+            post_only: SWEEP_MODE.post_only,
             deadline_monotonic_ns,
         };
         payloads.push(encode_order_submission(view, &intent, at)?);

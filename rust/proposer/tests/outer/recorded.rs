@@ -3,6 +3,8 @@
 //! NOT a claim about an actual intervention or available capital at submission.
 #[path = "frontier.rs"]
 mod frontier;
+#[path = "conversion.rs"]
+mod conversion;
 #[path = "sequence.rs"]
 mod sequence;
 #[path = "successor.rs"]

@@ -760,6 +760,61 @@ impl Manifest {
         Ok(m)
     }
 
+    /// A receipt can arrive after more deltas. Reconstruct the cited prefix
+    /// of the active snapshot lineage, including the last change before pricing.
+    fn check_book(&self, book: &view::Book, expected: u64) -> Result<(), String> {
+        let mut last = None;
+        for record in &book.records {
+            let Mag::Small { value } = record else {
+                return Err("invalid book receipt".into());
+            };
+            if *value >= self.cut {
+                break;
+            }
+            if self.evidence_seqs.binary_search(value).is_err() {
+                return Err("incomplete book lineage".into());
+            }
+            last = Some(*value);
+        }
+        if last != Some(expected) {
+            return Err("book differs at pricing cut".into());
+        }
+        Ok(())
+    }
+
+    fn check_order_books(
+        &self,
+        view: &View,
+        menu: &PublicMenu,
+        observed: u64,
+    ) -> Result<(), String> {
+        let at = view::terms::utc_from_wall_ns(observed);
+        let members: Vec<_> = menu.members(&self.domain).collect();
+        let mut checked = std::collections::BTreeMap::new();
+        for order in &menu.orders {
+            let key = (order.claim, order.origin.as_str());
+            if let Some(previous) = checked.insert(key, order.book_seq) {
+                if previous != order.book_seq {
+                    return Err("conflicting ticket book receipts".into());
+                }
+                continue;
+            }
+            let listing = members.get(order.claim).ok_or("unknown order listing")?;
+            let source = view
+                .execution_book(&order.origin, listing, &at)
+                .ok_or("missing active ticket book")?;
+            if let Some(mirror) = source.mirror {
+                if mirror.records.is_empty() || !mirror.records.iter().all(|r| {
+                    matches!(r, Mag::Small { value } if self.evidence_seqs.binary_search(value).is_ok())
+                }) {
+                    return Err("uncited shared book authority".into());
+                }
+            }
+            self.check_book(source.authority, order.book_seq)?;
+        }
+        Ok(())
+    }
+
     /// Check the *physical* receipt against the pre-append world, including intervening
     /// close revisions, even preliminary determinations, and explicit early closes.
     pub fn at_receipt(&self, view: &View, seq: Seq, wall_ns: u64) -> Result<Vec<Q>, String> {
@@ -792,8 +847,22 @@ impl Manifest {
         if earliest.is_some_and(|at| at != self.close_wall_ns) {
             return Err("declared close changed".into());
         }
+        if let Some(market) = &self.market {
+            for (anchor, &expected) in market.prior.anchors.iter().zip(&market.book_seqs) {
+                let listing = self
+                    .domain
+                    .claims()
+                    .find(|id| scoped_key(id.id()) == anchor.claim)
+                    .ok_or("anchor outside forecast domain")?;
+                let book = view
+                    .book(&anchor.origin, &listing)
+                    .ok_or("missing anchor book")?;
+                self.check_book(book, expected)?;
+            }
+        }
         if let Some(plan) = &self.observation {
             if let Some(menu) = &plan.menu {
+                self.check_order_books(view, menu, observed)?;
                 let claims = self.domain.claims().count();
                 let mut grids = Vec::with_capacity(menu.deliveries.len());
                 for d in &menu.deliveries {
@@ -813,7 +882,11 @@ impl Manifest {
                     }
                     let conditions =
                         view::terms::OrderConditions::read(&listing, &signed.exchange.units)?;
-                    conditions.limit_mode(false, true)?;
+                    // The signed program selects the actual mode. The public
+                    // grid must support limit entry, including maker-only books.
+                    conditions
+                        .limit_mode(false, false)
+                        .or_else(|_| conditions.limit_mode(true, false))?;
                     grids.push((conditions, signed.lot, signed.admits_sell));
                 }
                 for order in &menu.orders {

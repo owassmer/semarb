@@ -441,6 +441,7 @@ fn moments_as_actions(
 
 pub mod clairvoyance;
 pub mod completion;
+pub mod conversion;
 pub mod continuing_recovery;
 pub mod identification;
 pub mod information;

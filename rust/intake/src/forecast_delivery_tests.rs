@@ -48,9 +48,8 @@ fn recorded() -> (Fold, Manifest) {
     );
     // Inside levels of the BTC-USD snapshot at physical receipt 211152
     // of ceibo-before-stop.YSXKWAxh/prefix, advanced trade sequence 24.
-    let snapshot = br#"{"channel":"l2_data","sequence_num":24,"timestamp":"2026-12-11T03:55:27.842983467Z","events":[{"product_id":"BTC-USD","type":"snapshot","updates":[
-        {"event_time":"2026-12-11T03:55:27.796874Z","new_quantity":"0.00446767","price_level":"46517.36","side":"bid"},
-        {"event_time":"2026-12-11T03:55:27.796874Z","new_quantity":"0.29960809","price_level":"46517.37","side":"offer"}]}]}"#;
+    let snapshot =
+        include_bytes!("../../../rows/evidence/fixtures/coinbase/ws_l2_snapshot_spot.json");
     append(
         &mut fold,
         "coinbase".into(),
@@ -163,4 +162,55 @@ fn standalone_exchange_has_a_unit_law_and_a_real_action_deadline() {
         change(bad.observation.as_mut().unwrap().menu.as_mut().unwrap());
         assert!(receipt(&bad).is_err());
     }
+}
+
+#[test]
+fn ticket_uses_the_physical_book_at_the_exclusive_pricing_cut() {
+    let (mut fold, mut m) = recorded();
+    let order = |m: &mut Manifest, seq| {
+        m.observation
+            .as_mut()
+            .unwrap()
+            .menu
+            .as_mut()
+            .unwrap()
+            .orders[0]
+            .book_seq = seq;
+    };
+    let snapshot = m.cut - 1;
+    let mut bad = m.clone();
+    order(&mut bad, m.evidence_seqs[0]);
+    assert!(bad.validate(Seq(m.cut), WALL + m.cut).is_ok());
+    assert!(bad
+        .at_receipt(fold.view(), Seq(m.cut), WALL + m.cut)
+        .is_err());
+
+    // First level of each successive update in physical receipts 211153..=211155.
+    for update in [
+        r#"{"channel":"l2_data","timestamp":"2026-12-11T03:55:27.86614389Z","sequence_num":25,"events":[{"type":"update","product_id":"BTC-EUR","updates":[{"side":"bid","event_time":"2026-12-11T03:55:27.823081Z","price_level":"43204.39","new_quantity":"0"}]}]}"#,
+        r#"{"channel":"l2_data","timestamp":"2026-12-11T03:55:27.866259265Z","sequence_num":26,"events":[{"type":"update","product_id":"ZEC-USD","updates":[{"side":"bid","event_time":"2026-12-11T03:55:27.816661Z","price_level":"739.36","new_quantity":"0.88645807"}]}]}"#,
+        r#"{"channel":"l2_data","timestamp":"2026-12-11T03:55:27.86785695Z","sequence_num":27,"events":[{"type":"update","product_id":"BTC-USD","updates":[{"side":"bid","event_time":"2026-12-11T03:55:27.823042Z","price_level":"46515.32","new_quantity":"0"}]}]}"#,
+    ] {
+        append(
+            &mut fold,
+            "coinbase".into(),
+            "ws/advanced".into(),
+            update.as_bytes().to_vec(),
+            1,
+        );
+    }
+    let cut = fold.view().cut_u64();
+    let receipt = |candidate: &Manifest| candidate.at_receipt(fold.view(), Seq(cut), WALL + cut);
+    receipt(&m).expect("a later delta does not reprice the original ticket");
+    m.cut = cut;
+    m.evidence_seqs.push(cut - 1);
+    assert!(m.validate(Seq(cut), WALL + cut).is_ok());
+    assert!(receipt(&m).is_err(), "superseded snapshot is still cited");
+    order(&mut m, cut - 1);
+    receipt(&m).expect("updated book with its snapshot");
+    m.evidence_seqs.retain(|seq| *seq != snapshot);
+    assert!(
+        receipt(&m).is_err(),
+        "a delta alone cannot establish the book"
+    );
 }

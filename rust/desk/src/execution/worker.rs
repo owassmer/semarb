@@ -67,8 +67,9 @@ pub(super) fn checked(
     let active = d.activation.as_ref().ok_or("no physical action certificate")?;
     active.identified.check()?;
     let current = cursor.verified_view(key.cut)?;
+    let clock = cursor.verified_clock(key.cut)?;
     if active.successor() {
-        successor::verify(current,feedback,d,active,key)?;
+        successor::verify(current,feedback,d,active,key,clock)?;
         let transfer=&active.identified.transport;
         return Ok(Some(Approval {
             standing:None,commands:active.commands.clone(),
@@ -91,7 +92,7 @@ pub(super) fn checked(
         &p.policy.maximum_gap,
     )
     .map_err(|e| e.to_string())?;
-    active.verify_policy(p)?;
+    active.verify_policy(p, current, clock)?;
     let bound = &active.identified.bound;
     if !active.identified.beats_hold()
         || intake::forecast::number(&c.lower)? != bound.positive_lower

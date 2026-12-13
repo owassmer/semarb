@@ -4,10 +4,11 @@
 //! prices and held to terminal cash then has nonpositive robust expected gain
 //! before fees. This does not price a maker's conditional-on-fill distribution.
 
-use super::{public_payout, static_domain, ShadowAssessment, Survivor};
+use super::{public_payout, static_domain, Payments, ShadowAssessment, Survivor};
 use exact::growth_certificate::{matrix_vector, probability_law, transpose_vector};
 use exact::num::Q;
 use exact::opt::Opt;
+use intake::forecast::measured::Cash;
 use proposer::qmath::q_dot;
 use proposer::{solve_standard_form, verify_lp_solution, LpSolution, StandardFormLp};
 use view::scoped_key;
@@ -17,7 +18,9 @@ use view::scoped_key;
 pub struct Crossing {
     pub margin: Q,
     pub probabilities: Vec<Q>,
+    /// Lower and upper expectations under the same common law.
     pub prices: Vec<Q>,
+    pub upper_prices: Vec<Q>,
     pub sides: usize,
     pub levels: usize,
     pub lift: Vec<Q>,
@@ -76,12 +79,13 @@ pub fn crossing(assessment: &ShadowAssessment) -> Result<Crossing, String> {
         }
         claims.push(claim);
     }
-    solve(&claims, &domain.payouts()?, assessment.survivors(), levels)
+    let payments = Payments::issued(assessment)?;
+    solve(&claims, &payments.rows, assessment.survivors(), levels)
 }
 
 fn solve(
     claims: &[Claim],
-    payouts: &[Vec<Q>],
+    payouts: &[Vec<Cash>],
     survivors: &[Survivor],
     levels: usize,
 ) -> Result<Crossing, String> {
@@ -96,24 +100,33 @@ fn solve(
         if !claim.full.is_positive() {
             return Err("nonpositive payout unit".into());
         }
-        let column: Vec<_> = payouts.iter().map(|w| w[j].clone()).collect();
         // Row zero in the static lift is the independent hard-support row,
         // never a probability atom. The remaining rows follow the issue exactly.
-        let Opt::Some { value: price } = transpose_vector(&law.projection[1..], &column, width)
-        else {
-            return Err("payout projection dimensions".into());
+        let project = |side| {
+            let column = payouts
+                .iter()
+                .map(|w| w[j].adverse(side).cloned())
+                .collect::<Result<Vec<_>, _>>()?;
+            match transpose_vector(&law.projection[1..], &column, width) {
+                Opt::Some { value } => Ok(value),
+                Opt::None => Err("payout projection dimensions".to_owned()),
+            }
         };
+        let low = project(exact::schema::Side::Buy)?;
+        let high = project(exact::schema::Side::Sell)?;
+        // Even the most favorable value within the cell must fail to
+        // improve a crossing, whichever side the optimizer chooses.
         if let Some(ask) = &claim.ask {
-            sides.push((price.clone(), ask.clone(), claim.full.clone()));
+            sides.push((high.clone(), ask.clone(), claim.full.clone()));
         }
         if let Some(bid) = &claim.bid {
             sides.push((
-                price.iter().map(Q::neg).collect(),
+                low.iter().map(Q::neg).collect(),
                 bid.neg(),
                 claim.full.clone(),
             ));
         }
-        values.push(price);
+        values.push((low, high));
     }
     if sides.is_empty() {
         return Err("no displayed sides at issuance".into());
@@ -160,14 +173,17 @@ fn solve(
     if !probability_law(&probabilities) {
         return Err("projected weights are not a law".into());
     }
-    let prices = values
-        .iter()
-        .map(|p| q_dot(p, &primal).map_err(|e| e.to_string()))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut prices = Vec::with_capacity(values.len());
+    let mut upper_prices = Vec::with_capacity(values.len());
+    for (low, high) in values {
+        prices.push(q_dot(&low, &primal).map_err(|e| e.to_string())?);
+        upper_prices.push(q_dot(&high, &primal).map_err(|e| e.to_string())?);
+    }
     Ok(Crossing {
         margin: objective.neg(),
         probabilities,
         prices,
+        upper_prices,
         sides: count,
         levels,
         lift: primal,
@@ -212,11 +228,15 @@ mod tests {
         let laws = [point(1, vec![q(10), q(0)]), point(2, vec![q(0), q(10)])];
         // Each marginal interval contains its own touch, but the same joint
         // distribution must price both claims. One rises exactly with the other.
-        let comoving = [vec![q(0), q(0)], vec![q(10), q(20)]];
+        let value = |n| Cash {
+            low: q(n),
+            high: Some(q(n)),
+        };
+        let comoving = [vec![value(0), value(0)], vec![value(10), value(20)]];
         let c = solve(&claims, &comoving, &laws, 4).unwrap();
         assert!(c.margin == q(3).neg());
         // Reverse the dependence without changing the separate marginal sets.
-        let offsets = [vec![q(0), q(20)], vec![q(10), q(0)]];
+        let mut offsets = [vec![value(0), value(20)], vec![value(10), value(0)]];
         let c = solve(&claims, &offsets, &laws, 4).unwrap();
         assert!(c.margin == q_ratio_u64(1, 20).unwrap());
         assert!(c.probabilities == [q_ratio_u64(17, 20).unwrap(), q_ratio_u64(3, 20).unwrap()]);
@@ -224,5 +244,10 @@ mod tests {
             .unwrap()
             .margin
             .is_negative());
+        assert!(c.prices == c.upper_prices);
+        offsets[0][0].high = Some(q(10));
+        let uncertain = solve(&claims, &offsets, &laws, 4).unwrap();
+        assert!(uncertain.margin.is_negative());
+        assert!(uncertain.upper_prices[0] == q(10));
     }
 }

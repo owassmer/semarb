@@ -84,7 +84,8 @@ impl History {
         let mut history = Self::default();
         let mut start = 0;
         'trial: for m in chain.into_iter().rev() {
-            if m.cut < start {
+            // A ticket for immediate exchange carries no payout ranking.
+            if m.cut < start || m.domain.factors.is_empty() {
                 continue;
             }
             let mut grade = vec![];

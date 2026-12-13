@@ -1,8 +1,9 @@
 //! Invert the current public action family before any model or paid trial
 //! exists. The cash calculation is a read-only economic report. No private
 //! coordinate enters the population, observation plan or forecast.
-use super::interval::{Binder, Request};
-use super::{checked, opt, order_debit, qs, quote_asset};
+use super::interval::{Binder, Registration, Request};
+use super::release::horizon::Settlement;
+use super::{checked, opt, order_debit, qs, quote_asset, LimitMode};
 use exact::conservation::{claim_value, remaining_commitment, sum_postings};
 use exact::funding::least_fills;
 use exact::logarithm::LogInterval;
@@ -10,18 +11,30 @@ use exact::name::{Agreement, Asset};
 use exact::num::Q;
 use exact::schema::Side;
 use intake::forecast::{number, NativeDomain, PublicMenu};
-use proposer::growth::surface::{RankRequirement, Surface};
+use proposer::growth::surface::{Boundary, CompletionCut, RankRequirement, Surface};
 use proposer::qmath::q_cmp;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use view::liquidity::LiquidityInventory;
 use view::{scoped_key, Key, ResolvedVenueTerms, View};
 
+#[path = "economic_family.rs"]
+mod family;
+#[cfg(test)]
+pub(super) use family::check_recorded;
 #[path = "economic_ladder.rs"]
 pub(super) mod ladder;
 pub(crate) use ladder::physical_retirement;
 #[path = "economic_delivery.rs"]
 pub(super) mod physical;
+
+/// Explicit counterfactual opening for inverse pricing on a retained
+/// prefix. No ledger or permission is constructed from this question.
+pub struct ChargeScenario {
+    pub unit: Asset,
+    pub opening: Q,
+    pub rate: Q,
+}
 
 /// Exact cardinality and inverse boundaries for a registered sweep.
 /// Every level and size is indexed by its original manifest ordinal.
@@ -32,15 +45,41 @@ pub fn sweep(
     menu: &PublicMenu,
     displacement: &str,
 ) -> Result<Value, String> {
+    sweep_at(original, current, domain, menu, displacement, None)
+}
+
+pub fn sweep_at(
+    original: &View,
+    current: &View,
+    domain: &NativeDomain,
+    menu: &PublicMenu,
+    displacement: &str,
+    scenario: Option<&ChargeScenario>,
+) -> Result<Value, String> {
+    sweep_for(original, current, domain, menu, Registration::SWEEP, displacement, scenario)
+}
+
+pub(super) fn sweep_for(
+    original: &View,
+    current: &View,
+    domain: &NativeDomain,
+    menu: &PublicMenu,
+    registration: Registration,
+    displacement: &str,
+    scenario: Option<&ChargeScenario>,
+) -> Result<Value, String> {
     let opportunity = number(displacement)?;
-    if opportunity.is_negative() {
-        return Err("negative displacement".into());
+    if opportunity.is_negative()
+        || scenario.is_some_and(|s| !s.opening.is_positive() || s.rate.is_negative())
+    {
+        return Err("invalid displacement, opening or charge".into());
     }
-    ladder::Ladders::bind(original, domain, menu, true)?.cover(
+    ladder::Ladders::bind(original, domain, menu, registration)?.cover(
         original,
         current,
         menu,
         &opportunity,
+        scenario,
     )
 }
 
@@ -74,12 +113,87 @@ fn contrast(
         "deficit_nats":interval(&surface.deficit),"credit_tails":thresholds,
         "best_grade_log_per_second":interval(&at_best)});
     result["settlement"] = grades.requirement(&surface, credits, seconds)?;
+    if let Some(settlement) = grades.settlement {
+        result["completion"] = Criterion::Growth(&surface)
+            .price(settlement, credits)?
+            .receipt();
+    }
     Ok(result)
+}
+
+enum Criterion<'a> {
+    Growth(&'a Surface),
+    Mean(&'a Q),
+}
+
+struct Estimate {
+    lower: Q,
+    upper: Q,
+    hypotheses: Vec<([u8; 32], Boundary)>,
+}
+
+impl Estimate {
+    fn receipt(&self) -> Value {
+        let rows = self
+            .hypotheses
+            .iter()
+            .map(|(id, b)| json!({"id":id, "lower":witness(&b.lower), "upper":witness(&b.upper)}))
+            .collect::<Vec<_>>();
+        json!({"joint_mass_strictly_above":[qs(&self.lower),qs(&self.upper)],
+            "certified_at_certain_completion":self.upper != Q::one(),
+            "impossible_at_certain_completion":self.lower == Q::one(), "hypotheses":rows})
+    }
+}
+
+impl Criterion<'_> {
+    fn price(&self, settlement: &Settlement, credits: &[Q]) -> Result<Estimate, String> {
+        let mut cash = credits.to_vec();
+        if settlement.review.is_some() {
+            cash.push(Q::zero());
+        }
+        let mut lower = Q::zero();
+        let mut upper = Q::zero();
+        let mut hypotheses = Vec::new();
+        for family in &settlement.families {
+            let bound = match self {
+                Self::Growth(surface) => surface
+                    .completion(&cash, &family.vertices, &Q::zero())
+                    .map_err(|e| e.to_string())?,
+                Self::Mean(cost) => {
+                    let cut = CompletionCut::mean(&cash, &family.vertices, cost)
+                        .map_err(|e| e.to_string())?;
+                    Boundary {
+                        lower: cut.clone(),
+                        upper: cut,
+                    }
+                }
+            };
+            lower = lower.max(&bound.lower.mass);
+            upper = upper.max(&bound.upper.mass);
+            hypotheses.push((family.id, bound));
+        }
+        if hypotheses.is_empty() {
+            return Err("missing settlement hypothesis".into());
+        }
+        Ok(Estimate {
+            lower,
+            upper,
+            hypotheses,
+        })
+    }
 }
 
 struct Grades<'a> {
     ordinary: &'a BTreeSet<usize>,
     contamination: Option<Q>,
+    settlement: Option<&'a Settlement>,
+    registration: Registration,
+}
+
+fn witness(cut: &CompletionCut) -> Value {
+    json!({"mass":qs(&cut.mass), "slope":qs(&cut.slope),
+        "left":[cut.left.vertex,cut.left.steps],"right":[cut.right.vertex,cut.right.steps],
+        "left_weight":qs(&cut.left_weight)})
 }
 
 impl Grades<'_> {
@@ -211,9 +325,92 @@ impl Basis {
     }
 }
 
+/// Older aggregate scores can identify a grade while omitting how
+/// individual claims settled. Rebuild the payout image on just the
+/// traded claims. A missing common image permits only an upper bound.
+pub(super) fn unscored(
+    view: &View,
+    binder: &Binder<'_>,
+    requests: &[Request],
+    roster: &super::interval::Roster,
+    registration: Registration,
+    (horizon_ns, displacement): (u64, Option<&str>),
+) -> Result<Value, String> {
+    let mut units = roster.debits.iter();
+    let (unit, debit) = units.next().ok_or("missing public debit")?;
+    if units.next().is_some() {
+        return Err("requires a common spendable conversion".into());
+    }
+    let asset = Asset::of(exact::name::Scoped::of(&unit.0, &unit.1));
+    let seconds = proposer::q_ratio_u64(horizon_ns, 1_000_000_000).map_err(|e| e.to_string())?;
+    let opportunity = match displacement {
+        Some(cost) => number(cost)?,
+        None => Q::zero(),
+    };
+    if !seconds.is_positive() || opportunity.is_negative() {
+        return Err("invalid archived recovery terms".into());
+    }
+    let mut claims = Vec::with_capacity(requests.len());
+    let mut positions = Vec::with_capacity(requests.len());
+    let mut bound = Q::zero();
+    for request in requests {
+        let terms = binder.terms(&request.origin, &request.listing)?;
+        let full = terms.binary_unit()?;
+        let position = checked(terms.award_funding()?.position(request.side, &request.quantity))?;
+        let favorable = match request.side {
+            Side::Buy => claim_value(&position, full),
+            Side::Sell => claim_value(&position, &Q::zero()),
+        };
+        bound = bound.add(&favorable);
+        claims.push(request.listing.clone());
+        positions.push(position);
+    }
+    let mut result = json!({"seconds":qs(&seconds), "displacement":qs(&opportunity),
+        "registered_displacement":displacement.is_some(), "unit":unit, "debit":qs(debit),
+        "credit_upper_bound":qs(&bound), "claims":claims,
+        "condition":"joint execution and spendable recovery with full debit lost on the unresolved path"});
+    let mut ordinary = BTreeSet::new();
+    let mut credits = Vec::new();
+    match binder.ordinary(&claims) {
+        Ok(Some(image)) => {
+            for row in &image.rows {
+                if positions.len() != row.len() {
+                    return Err("ordinary image changed the physical portfolio".into());
+                }
+                ordinary.insert(credits.len());
+                credits.push(super::sum(positions.iter().zip(row).map(|(p, v)| claim_value(p, v))));
+            }
+            result["ordinary_sources"] = json!(image.sources);
+            result["ordinary_credits"] = json!(credits.iter().map(qs).collect::<Vec<_>>());
+        }
+        Ok(None) => result["requires"] = json!("joint settlement program"),
+        Err(reason) => result["requires"] = json!(reason),
+    }
+    if credits.is_empty() {
+        // Necessary condition only. Joint attainability is unknown.
+        credits.push(bound);
+    }
+    let best = credits.iter().max_by(|a, b| q_cmp(a, b)).ok_or("empty physical support")?;
+    if best.is_positive() {
+        let floor = proposer::qmath::q_div(&debit.add(&opportunity), best).map_err(|e| e.to_string())?;
+        result["necessary_completion_strictly_above"] = json!(qs(&floor));
+    } else {
+        result["maximum_credit"] = json!("0");
+    }
+    let grades = Grades {
+        ordinary: &ordinary,
+        contamination: None,
+        settlement: None,
+        registration,
+    };
+    result["growth"] = Basis::at(view, &asset).clocks(debit, &opportunity, &credits, &seconds, &grades)?;
+    Ok(result)
+}
+
 struct Face<'a> {
     id: &'a Agreement,
     request: Request,
+    mode: LimitMode,
     terms: &'a ResolvedVenueTerms,
     asset: Asset,
     unit_credit: Vec<Q>,
@@ -232,13 +429,13 @@ impl Face<'_> {
             return Ok(None);
         };
         let spec = super::order_spec(self.terms, self.request.side, qty, limit);
-        super::delivery_partition(self.terms, &d.exchange, &spec, false).map(Some)
+        super::delivery_partition(self.terms, &d.exchange, &spec, self.mode).map(Some)
     }
 
     fn debit(&self, qty: &Q, limit: &Q) -> Result<Q, String> {
         match self.partition(qty, limit)? {
             Some(p) => Ok(p.reserve.quote),
-            None => order_debit(self.terms, self.request.side, qty, limit),
+            None => order_debit(self.terms, self.request.side, qty, limit, self.mode),
         }
     }
 
@@ -257,6 +454,7 @@ impl Face<'_> {
                 qty,
                 &self.request.limit,
                 opportunity,
+                self.mode,
             );
         }
         let tick = &self.terms.price_tick;
@@ -267,13 +465,8 @@ impl Face<'_> {
             .max_by(q_cmp)
             .ok_or("empty payout support")?;
         let ceiling = best.mul(qty).sub(opportunity);
-        let (first, total) = super::price_lattice(self.terms, qty, &ceiling)?;
-        let (strict, rejected) = super::lattice_boundary(first, total.clone(), |rank| {
-            let ticks = if self.request.side == Side::Buy {
-                rank.clone()
-            } else {
-                total.sub(rank)
-            };
+        let grid = super::price_lattice(self.terms, qty, &self.request.limit, &ceiling)?;
+        let (strict, rejected) = grid.boundary(self.request.side, |ticks| {
             let price = ticks.mul(&tick.to_q());
             let debit = self.debit(qty, &price)?;
             Ok((
@@ -291,7 +484,7 @@ struct Market<'a> {
     menu: &'a PublicMenu,
     binder: &'a Binder<'a>,
     members: Vec<Agreement>,
-    payouts: Vec<Vec<intake::forecast::measured::Cash>>,
+    payouts: std::sync::Arc<[Vec<intake::forecast::measured::Cash>]>,
     grades: Grades<'a>,
     opportunity: Q,
     seconds: Q,
@@ -308,13 +501,23 @@ impl Market<'_> {
         let side = if order.buy { Side::Buy } else { Side::Sell };
         let limit = number(&order.limit)?;
         let quantity = number(&order.quantity)?;
-        if !self.binder.offers(&key).iter().any(|o| {
+        let valid = if self.grades.registration.passive() {
+            let (_, issued) = self.binder.registrations(&key, self.grades.registration)
+                .find(|(origin, _)| *origin == order.origin)
+                .ok_or("missing passive book")?;
+            issued?.iter().any(|(r, cut)| {
+                *cut == order.book_seq && r.side == side && r.limit == limit && r.quantity == quantity
+            })
+        } else {
+            self.binder.offers(&key).iter().any(|o| {
             o.origin == order.origin
                 && o.side == side
                 && o.book_seq == order.book_seq
                 && o.limit == limit
                 && !o.cumulative.sub(&quantity).is_negative()
-        }) {
+            })
+        };
+        if !valid {
             return Err("book, size or native price changed at inspection".into());
         }
         Ok((
@@ -382,6 +585,7 @@ impl Market<'_> {
         Ok(Face {
             id,
             request,
+            mode: self.grades.registration.mode,
             terms,
             asset,
             unit_credit,
@@ -394,14 +598,15 @@ impl Market<'_> {
         let order = self.menu.orders.get(i).ok_or("foreign ticket")?;
         if let Some(delivery) = self.menu.delivery(self.domain, order.claim) {
             let (id, request) = self.displayed(i)?;
-            let exchange = physical::Exchange::bind(self.view, id, delivery, &self.opportunity)?;
+            let exchange = physical::Exchange::bind(self.view, id, delivery, &self.opportunity, self.grades.registration.mode)?;
             let lot = delivery.lot_size()?;
             let count = opt(
                 least_fills(&request.quantity, &lot),
                 "invalid delivery quantity",
             )?;
-            let mut points = vec![exchange.point(order, &lot.to_q())?];
-            if count != Q::one() {
+            let minimum = exchange.minimum(order)?;
+            let mut points = vec![exchange.point(order, &minimum)?];
+            if minimum != request.quantity {
                 points.push(exchange.point(order, &request.quantity)?);
             }
             return Ok(
@@ -418,9 +623,16 @@ impl Market<'_> {
             .bases
             .get(&scoped_key(leg.asset.id()))
             .ok_or("missing cash basis")?;
-        let mut sizes = vec![lot.clone(), qty.clone()];
+        let range = leg
+            .terms
+            .conditions
+            .lots(&leg.terms.least_fill, &leg.request.limit, qty)?;
+        if !range.contains(&count) {
+            return Err("registered quantity outside the admissible order interval".into());
+        }
+        let mut sizes = vec![lot.mul(&range.first), qty.clone()];
         for cash in basis.covered.iter().chain(basis.scenario.iter()) {
-            let (last, _) = super::lattice_boundary(Q::one(), count.clone(), |n| {
+            let (last, _) = super::lattice_boundary(range.first.clone(), count.clone(), |n| {
                 let amount = lot.mul(n);
                 let draw = leg.debit(&amount, &leg.request.limit)?;
                 Ok((cash.sub(&draw).is_positive(), amount))
@@ -446,7 +658,7 @@ impl Market<'_> {
             "limit":qs(&leg.request.limit),"tick":qs(&leg.terms.price_tick.to_q()),
             "lot":qs(&lot),"lots_through_limit":qs(&count),
             "credit_per_unit_by_grade":leg.unit_credit.iter().map(qs).collect::<Vec<_>>(),
-            "terms":leg.terms.term_ids_used,"points":points}),
+            "terms":super::funding_terms(leg.terms, leg.mode)?,"points":points}),
         )
     }
     fn basket(&self, ids: &[usize]) -> Result<Value, String> {
@@ -455,7 +667,7 @@ impl Market<'_> {
             .map(|&i| self.face(i))
             .collect::<Result<Vec<_>, _>>()?;
         let requests = legs.iter().map(|l| l.request.clone()).collect::<Vec<_>>();
-        let roster = self.binder.bind(&requests)?;
+        let roster = self.binder.roster(&requests, self.grades.registration.mode)?;
         if roster.books.iter().ne(legs.iter().map(|l| &l.book)) {
             return Err("retired portfolio book".into());
         }
@@ -502,27 +714,50 @@ impl Market<'_> {
 /// columns stay aligned so arbitrary joint quantities use the same grade
 /// rather than multiplying marginal chances. The funded selector binds
 /// per-pool capacity, settlement laws and prior reservations independently.
-pub fn at(
+pub(crate) fn at(
     view: &View,
     domain: &NativeDomain,
     menu: &PublicMenu,
     ordinary: &BTreeSet<usize>,
-    horizon_ns: u64,
+    (registration, horizon_ns): (Registration, u64),
     displacement: Option<&str>,
     contamination: Option<&str>,
 ) -> Result<Value, String> {
-    if menu.orders.is_empty() {
+    let grades = Grades {
+        ordinary,
+        contamination: contamination.map(number).transpose()?,
+        settlement: None,
+        registration,
+    };
+    evaluate(view, domain, menu, grades, horizon_ns, displacement, false)
+}
+
+fn evaluate(
+    view: &View,
+    domain: &NativeDomain,
+    menu: &PublicMenu,
+    grades: Grades<'_>,
+    horizon_ns: u64,
+    displacement: Option<&str>,
+    cash_only: bool,
+) -> Result<Value, String> {
+    let n = domain.claims().count();
+    let include = |i: usize| !cash_only || menu.orders.get(i).is_some_and(|o| o.claim < n);
+    let tickets = (0..menu.orders.len())
+        .filter(|&i| include(i))
+        .collect::<Vec<_>>();
+    if tickets.is_empty() {
         return Ok(json!({"orders":[], "seeds":[]}));
     }
-    let payouts = domain.cash_bounds()?;
-    let epsilon = contamination.map(number).transpose()?;
-    if epsilon
+    let payouts = super::shadow::Payments::at(view, domain, Some(menu))?.rows;
+    if grades
+        .contamination
         .as_ref()
         .is_some_and(|x| x.is_negative() || x.sub(&Q::one()).is_positive())
     {
         return Err("contamination outside the probability simplex".into());
     }
-    if ordinary.iter().any(|&i| i >= payouts.len()) {
+    if grades.ordinary.iter().any(|&i| i >= payouts.len()) {
         return Err("foreign ordinary grade".into());
     }
     let seconds = proposer::q_ratio_u64(horizon_ns, 1_000_000_000).map_err(|e| e.to_string())?;
@@ -536,7 +771,8 @@ pub fn at(
     let members = menu.members(domain).collect::<Vec<_>>();
     let mut bases = BTreeMap::new();
     let mut scope = Vec::new();
-    for order in &menu.orders {
+    for &i in &tickets {
+        let order = &menu.orders[i];
         let id = members.get(order.claim).ok_or("order outside market")?;
         if let Some(asset) = view.listing(id).as_ref().and_then(quote_asset) {
             bases
@@ -555,10 +791,7 @@ pub fn at(
         binder: &binder,
         members,
         payouts,
-        grades: Grades {
-            ordinary,
-            contamination: epsilon,
-        },
+        grades,
         opportunity,
         seconds,
         bases,
@@ -567,12 +800,18 @@ pub fn at(
         Ok(value) => value,
         Err(reason) => json!({"requires":reason}),
     };
-    let orders = (0..menu.orders.len())
-        .map(|i| row(market.ticket(i)))
+    let orders = tickets
+        .into_iter()
+        .map(|i| {
+            let mut detail = row(market.ticket(i));
+            detail["order"] = json!(i);
+            detail
+        })
         .collect::<Vec<_>>();
     let seeds = menu
         .alternatives
         .iter()
+        .filter(|ids| ids.iter().all(|&i| include(i)))
         .map(|ids| {
             let surface = match ids.as_slice() {
                 [index]
@@ -593,86 +832,93 @@ pub fn at(
             view.cut_u64(),
             domain,
             menu,
-            ordinary,
+            market.grades.ordinary,
+            (market.grades.registration.mode.immediate(), market.grades.registration.mode.post_only,
+                market.grades.registration.sweep, market.grades.registration.lots,
+                market.grades.registration.rest_until_ns),
             horizon_ns,
             displacement,
-            contamination,
+            market.grades.contamination.as_ref().map(qs),
         ))
         .map_err(|e| e.to_string())?,
     );
-    Ok(
-        json!({"cut":view.cut_u64(),"market_sha256":source,"recovery_ns":horizon_ns,
+    let mut result = json!({"cut":view.cut_u64(),"market_sha256":source,"recovery_ns":horizon_ns,
         "displacement":qs(&market.opportunity),"registered_displacement":displacement.is_some(),
         "criterion":"sum of joint usable-credit tail masses times successive log increments strictly above deficit plus competing log rate times elapsed seconds",
         "scope":"cash-only hold, stated quantity, public partition bounds, full debit on failure, all observations and funding still required",
-        "orders":orders,"seeds":seeds}),
-    )
+        "orders":orders,"seeds":seeds});
+    if let Some(settlement) = market.grades.settlement {
+        result["cash_families"] = row(family::price(&market, settlement));
+    }
+    Ok(result)
 }
 
-/// Recover the union of support in the registered ordinary bases. Each
-/// block adds the same epsilon once, on a different settlement row.
-/// Reading one vertex alone would mistake the arbitrary contamination
-/// coordinate for ordinary probability.
+/// Emit the same hypothesis ordering used in funded identification.
+/// A review endpoint carries exactly the ordinary base on the registered
+/// grades. Removing its final coordinate recovers the original clean law.
 pub(super) fn issued(
     view: &View,
     r: &crate::settlement::response::Responses<'_>,
     menu: &PublicMenu,
     epsilon: Option<&Q>,
+    registration: Registration,
+    cash_only: bool,
 ) -> Result<Value, String> {
     let assessment = r.assessment();
     let domain = &assessment.issue().manifest.domain;
-    let mut ordinary = BTreeSet::new();
+    let hold = r
+        .actions()
+        .iter()
+        .position(|a| a.legs.is_empty())
+        .ok_or("missing hold")?;
+    let action = r
+        .actions()
+        .iter()
+        .position(|a| !a.legs.is_empty())
+        .ok_or("missing paid action")?;
+    let settlement = crate::settlement::support::settlement(r, action, hold, epsilon)?;
     let n = domain.rows.len();
-    if n == 0 {
-        return Err("empty settlement support".into());
-    }
+    let width = if epsilon.is_some() { n + 1 } else { 1 };
+    let mut ordinary = BTreeSet::new();
     let mut bases = Vec::new();
-    for h in assessment.survivors() {
-        let p = &h.domain.projection;
-        let width = p.first().ok_or("absent settlement grades")?.len();
-        if p.len() != n || width == 0 || p.iter().any(|row| row.len() != width) {
-            return Err("invalid joint projection".into());
-        }
-        let stride = if epsilon.is_some() { n } else { 1 };
-        if !width.is_multiple_of(stride) {
-            return Err("incomplete review simplex".into());
-        }
-        for slot in (0..width).step_by(stride) {
-            let mut weights = Vec::new();
-            for (grade, values) in p.iter().enumerate() {
-                let mut q = values[slot].clone();
-                if let Some(e) = epsilon {
-                    if grade == 0 {
-                        q = q.sub(e);
-                    }
-                    if q.is_negative()
-                        || (0..n).any(|j| {
-                            let expected = if j == grade { q.add(e) } else { q.clone() };
-                            values[slot + j] != expected
-                        })
-                    {
-                        return Err("foreign contamination budget".into());
-                    }
-                }
-                if q.is_positive() {
-                    ordinary.insert(grade);
-                }
-                weights.push(qs(&q));
-            }
-            bases.push(json!({"law":h.id,"column":slot,"ordinary_mass_by_grade":weights}));
+    for family in &settlement.families {
+        for (index, block) in family.vertices.chunks_exact(width).enumerate() {
+            let clean = &block[width - 1][..n];
+            ordinary.extend(
+                clean
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, q)| q.is_positive().then_some(i)),
+            );
+            bases.push(
+                json!({"law":family.id, "column":index * if epsilon.is_some() { n } else { 1 },
+                "first_vertex":index * width,"vertices":width,
+                "ordinary_mass_by_grade":clean.iter().map(qs).collect::<Vec<_>>()}),
+            );
         }
     }
-    let contamination = epsilon.map(qs);
-    let mut result = at(
+    let grades = Grades {
+        ordinary: &ordinary,
+        contamination: epsilon.cloned(),
+        settlement: Some(&settlement),
+        registration,
+    };
+    let mut result = evaluate(
         view,
         domain,
         menu,
-        &ordinary,
+        grades,
         r.horizon_ns,
         r.transfer.as_ref().map(|t| t.opportunity_cost.as_str()),
-        contamination.as_deref(),
+        cash_only,
     )?;
     result["issued_settlement_bases"] = json!(bases);
     result["settlement_evidence_cut"] = json!(assessment.issue().manifest.cut);
+    result["completion_witness"] = json!({
+        "prefix":"[vertex, number of positive credit levels paid from the bottom]. Zero credit grades are included.",
+        "mixture":"Left and right prefixes use one shared convex mixture within the named hypothesis.",
+        "columns":"Each ordinary base has one vertex per contamination grade followed by review when registered. Review credits zero.",
+        "order_indices":"Original market ordinals"
+    });
     Ok(result)
 }

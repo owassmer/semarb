@@ -23,6 +23,7 @@ import SemArb.World.ContinuingPolicyDual
 import SemArb.World.ContinuingRecovery
 import SemArb.Realization.HistoryPartition
 import SemArb.World.ReleaseGame
+import SemArb.World.Completion
 import SemArb.World.QuoteControl
 import SemArb.World.SurfaceReplication
 import SemArb.World.MixedRankProduct

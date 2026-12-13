@@ -2,7 +2,9 @@
 //! different objects. Every grade has a reachable measurement witness.
 //! A nonconstant cell carries the open interval of possible cash amounts.
 
-use super::{contract_sources, number, NativeDomain, NativeFactor, PublicMenu, PublicOrder};
+use super::{
+    contract_sources, number, Manifest, NativeDomain, NativeFactor, PublicMenu, PublicOrder,
+};
 use codec::order_wire::format_ratio;
 use exact::{
     num::{Cmp, Mag, PosMag, Sign, Q},
@@ -341,6 +343,32 @@ pub struct Observed {
     pub release: Option<u64>,
 }
 
+impl Manifest {
+    /// A composite score records the complement of the listed ordinary
+    /// vectors. Seeing one favorable component never rules out a later
+    /// disagreement. Only the final receipt can rule out that complement.
+    pub fn observed(&self, resolved: &[Option<(u64, Q)>], cut: u64) -> Result<Observed, String> {
+        let mut observed = self.domain.observed(resolved, cut)?;
+        if let Some(residual) = self
+            .observation
+            .as_ref()
+            .and_then(|o| o.menu.as_ref()?.residual_grade)
+        {
+            if residual.checked_add(1) != Some(self.domain.rows.len())
+                || residual == 0
+                || self.domain.factors.iter().any(|f| f.grading.is_some())
+            {
+                return Err("invalid composite scoring cell".into());
+            }
+            observed.rows.retain(|&i| i != residual);
+            if observed.release.is_none() || observed.rows.is_empty() {
+                observed.rows.push(residual);
+            }
+        }
+        Ok(observed)
+    }
+}
+
 impl NativeDomain {
     pub fn determination_row(&self) -> Option<usize> {
         if self.factors.first()?.grading.as_ref()?.determination {
@@ -376,7 +404,20 @@ impl NativeDomain {
     /// marks. An ungraded issue retains its exact original point scores.
     pub fn verify_grading(&self, view: &View, menu: Option<&PublicMenu>) -> Result<(), String> {
         if !self.factors.iter().any(|f| f.grading.is_some()) {
+            for id in self.claims() {
+                if let Some(listing) = view.listing(&id) {
+                    if view
+                        .public_spec(&listing)?
+                        .is_some_and(|(_, spec)| spec.measured.is_some())
+                    {
+                        return Err("missing signed payment partition".into());
+                    }
+                }
+            }
             return Ok(());
+        }
+        if menu.is_some_and(|m| m.residual_grade.is_some()) {
+            return Err("overlapping measurement and composite grading".into());
         }
         let listings = self
             .claims()

@@ -63,6 +63,13 @@ pub(crate) struct Identified {
     pub relative_upper: Q,
 }
 
+fn hypotheses(envelope: &Envelope) -> Vec<Value> {
+    envelope.survivors.iter().enumerate().map(|(i, id)| {
+        let others = envelope.law.mixtures.get(&i).into_iter().flatten().count();
+        json!({"law":i, "id":id, "vertices":1 + others})
+    }).collect()
+}
+
 fn strict(cuts: &outer::frontier::Paired, mass: &Q) -> Result<bool, String> {
     Ok(cuts.test(mass).map_err(|e| e.to_string())? == outer::frontier::Test::Strict)
 }
@@ -117,6 +124,7 @@ impl Frontier {
             json!({"event":"whole ordered basket completed and usable by the common horizon",
             "peak_cash_draw":ratio(&peak.cash_draw),"seconds":ratio(&optimistic.elapsed),"required_mass_strictly_above":required,"maximum_compatible_mass":ratio(capacity),
             "possible":possible,"absolute":rows(&self.cuts.positive),"vs_hold":rows(&self.cuts.relative),"review_envelope":self.envelope.review,
+            "hypotheses":hypotheses(&self.envelope),
             "at_capacity":{"cost":economics.limits(optimistic)?,"rate_lower":ratio(&optimistic.positive_lower),"vs_hold_lower":ratio(&optimistic.relative_lower)}}),
         )
     }
@@ -199,10 +207,13 @@ impl Identified {
         let b = &self.bound;
         let mut receipt=json!({"objective":"spendable wealth, paired holding contrast at common horizon","transport":self.transport.receipt,"mass":ratio(&b.mass),"elapsed":ratio(&b.elapsed),"positive_lower":ratio(&b.positive_lower),"relative_lower":ratio(&b.relative_lower),
             "positive":b.positive.iter().map(witness).collect::<Vec<_>>(),"relative":b.relative.iter().map(witness).collect::<Vec<_>>(),
+            "hypotheses":hypotheses(&self.envelope),
             "grades":self.envelope.law.grades,"marginals":self.envelope.law.marginals.iter().map(|m|q(m)).collect::<Vec<_>>(),
             "balances":self.envelope.model.states.iter().map(|s|s.pools.iter().map(|p|json!([p.pool_id,ratio(&p.opening_cash)])).collect::<Vec<_>>()).collect::<Vec<_>>()});
         if let Some(review)=&self.envelope.review {
             receipt["review_envelope"]=review.clone();
+        }
+        if !self.envelope.law.mixtures.is_empty() {
             receipt["other_vertices"]=json!(self.envelope.law.mixtures.iter().map(|(i,rows)|json!([i,rows.iter().map(|v|q(v)).collect::<Vec<_>>()])).collect::<Vec<_>>());
         }
         receipt
@@ -210,6 +221,18 @@ impl Identified {
 }
 
 mod contamination;
+
+pub(crate) fn settlement(
+    r: &Responses<'_>,
+    action: usize,
+    hold: usize,
+    epsilon: Option<&Q>,
+) -> Result<horizon::Settlement, String> {
+    let env = response::outer::analyze(r, action, hold)?;
+    let vertices = env.marginals().map(<[Q]>::to_vec).collect::<Vec<_>>();
+    let ids = r.laws().iter().map(|law| (law.id, law.vertex)).collect::<Vec<_>>();
+    contamination::lift(&ids, &vertices, epsilon)
+}
 
 pub(crate) fn frontier(
     input: &EconomicInput,
@@ -220,18 +243,13 @@ pub(crate) fn frontier(
     contamination: Option<&Q>,
 ) -> Result<Frontier, String> {
     let action = p.program(index)?.action;
-    let env = response::outer::analyze(r, action, p.action_indices[p.hold])?;
+    let settlement = settlement(r, action, p.action_indices[p.hold], contamination)?;
     let seconds = proposer::q_ratio_u64(r.horizon_ns, 1_000_000_000).map_err(|e| e.to_string())?;
     // Without a transfer premise this is only an optimistic screen at
     // zero displacement. Such a menu cannot produce Transport evidence.
     let opportunity = match &r.transfer {
         Some(t) => intake::forecast::number(&t.opportunity_cost)?,
         None => Q::zero(),
-    };
-    let vertices=env.marginals().map(<[Q]>::to_vec).collect::<Vec<_>>();
-    let settlement=match contamination {
-        Some(eps)=>contamination::lift(&r.laws().iter().map(|law|(law.id,law.vertex)).collect::<Vec<_>>(), &vertices, eps)?,
-        None=>horizon::Settlement::from(vertices),
     };
     Frontier::solve(horizon::build(
         input,

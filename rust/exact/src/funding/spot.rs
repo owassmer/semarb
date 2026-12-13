@@ -203,60 +203,61 @@ pub fn spot_partition(
         Opt::Some { value } => value,
     };
     let lot = order.least_fill.to_q().mul(units);
-    let mut bound = Opt::None;
-    let mut all_flat = true;
+    let mut initial = Opt::None;
+    let mut continuing = Opt::None;
     let mut i = 0;
     while i < schedules.len() {
-        match &schedules[i] {
-            FeeSchedule::FlatTicket { .. } | FeeSchedule::Zero => {}
-            FeeSchedule::PerContract { .. }
-            | FeeSchedule::MinTicketPerContract { .. }
-            | FeeSchedule::Notional { .. }
-            | FeeSchedule::MinTicketNotional { .. }
-            | FeeSchedule::TieredNotional { .. }
-            | FeeSchedule::CarryFinancing { .. }
-            | FeeSchedule::Quadratic { .. }
-            | FeeSchedule::QuadraticCumulative { .. }
-            | FeeSchedule::QuadraticAccumulator { .. } => all_flat = false,
-        }
-        let next = atomic(
-            &schedules[i],
-            order,
-            &lot,
-            quote_grid,
-            max_fill_price,
-            fee_netted,
-        );
-        bound = merge_debit(bound, next, i == 0);
+        let role = &schedules[i];
+        let debit = atomic(role, order, &lot, quote_grid, max_fill_price, fee_netted);
+        // At most one fragment can incur the order ticket. Designate
+        // that fragment as the first, wherever it actually occurs. Every
+        // other fragment may still take any independently charged role.
+        let later = if matches!(role, FeeSchedule::FlatTicket { .. }) {
+            atomic(&FeeSchedule::Zero, order, &lot, quote_grid, max_fill_price, fee_netted)
+        } else {
+            debit.clone()
+        };
+        initial = merge_debit(initial, debit, i == 0);
+        continuing = merge_debit(continuing, later, i == 0);
         i += 1;
     }
-    let first = match bound {
+    let first = match initial {
         Opt::None => return Opt::None,
         Opt::Some { value } => value,
     };
-    // A flat ticket is an order occurrence, not one per partial fill.
-    let rest = if all_flat {
-        match atomic(&FeeSchedule::Zero, order, &lot, quote_grid, max_fill_price, fee_netted) {
-            Opt::None => return Opt::None,
-            Opt::Some { value } => value,
-        }
-    } else {
-        first.clone()
+    let rest = match continuing {
+        Opt::None => return Opt::None,
+        Opt::Some { value } => value,
     };
+    Opt::Some { value: settlement(order, units, &count, &lot, quote_grid, fee_netted, &(first, rest)) }
+}
+
+/// Reserve positive debits before crediting a single sale. Complete
+/// recovery can credit net proceeds only after the exchange settles.
+fn settlement(
+    order: &OrderSpec,
+    units: &Q,
+    count: &Q,
+    lot: &Q,
+    quote_grid: &PosQ,
+    fee_netted: bool,
+    debits: &(Q, Q),
+) -> SpotPartition {
+    let (first, rest) = debits;
     let tail = count.sub(&Q::one());
     let quote = first.max(&Q::zero()).add(&tail.mul(&rest.max(&Q::zero())));
     let (base, recovered_quote) = match order.side {
         Side::Buy => (Q::zero(), Q::zero()),
         Side::Sell => {
             let recovered = if fee_netted {
-                quote.sub(&first.add(&tail.mul(&rest)))
+                quote.sub(&first.add(&tail.mul(rest)))
             } else {
                 count.mul(&Rounding::Down.apply(quote_grid, &lot.mul(&order.limit)))
             };
             (order.quantity.mul(units), recovered)
         }
     };
-    Opt::Some { value: SpotPartition { reserve: SpotReserve { base, quote }, recovered_quote } }
+    SpotPartition { reserve: SpotReserve { base, quote }, recovered_quote }
 }
 
 pub fn spot_reserve(

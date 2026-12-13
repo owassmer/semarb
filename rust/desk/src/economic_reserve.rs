@@ -143,6 +143,8 @@ pub(super) fn checked_wire(
     if wire.listing_code != intent.listing_code
         || wire.side != intent.side()
         || wire.intent != intent.intent
+        || wire.immediate != (intent.time_in_force == TimeInForce::ImmediateOrCancel)
+        || wire.post_only != intent.post_only
         || !matches!(wire.qty,OrderQtyWire::ContractsAtLimit {qty,limit_price,max_fill_price:None} if qty==intent.qty && limit_price==intent.limit_price)
         || envelope["asset"].as_str().map(str::as_bytes) != Some(asset.id().code())
         || envelope["origin"] != intent.origin

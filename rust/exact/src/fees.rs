@@ -504,6 +504,23 @@ fn eval_cumulative_per_price_fees(
     Opt::Some { value: out }
 }
 
+/// One balance update for a published order-wide cap. A role change
+/// changes the raw fee, never the accumulated charge or rounding room.
+pub fn cumulative_step(
+    cum_raw: &Q,
+    collected: &Q,
+    raw: &Q,
+    rounding: Rounding,
+    quantum: &PosQ,
+) -> (Q, Q, Q) {
+    let next = cum_raw.add(raw);
+    let per_fill = rounding.apply(quantum, raw);
+    let cap = rounding.apply(quantum, &next);
+    let room = Q::zero().max(&cap.sub(collected));
+    let posted = per_fill.min(&room);
+    (next, collected.add(&posted), posted)
+}
+
 fn eval_cumulative_capped_fees(
     rate: &Q,
     rounding: Rounding,
@@ -521,13 +538,10 @@ fn eval_cumulative_capped_fees(
             Opt::None => return Opt::None,
             Opt::Some { value } => value,
         };
-        let next_cum = cum_raw.add(&raw);
-        let per_fill = rounding.apply(quantum, &raw);
-        let cap_total = rounding.apply(quantum, &next_cum);
-        let room = Q::zero().max(&cap_total.sub(&cum_collected));
-        let posted = per_fill.min(&room);
+        let (next_cum, next_collected, posted) =
+            cumulative_step(&cum_raw, &cum_collected, &raw, rounding, quantum);
         cum_raw = next_cum;
-        cum_collected = cum_collected.add(&posted);
+        cum_collected = next_collected;
         out.push(posted);
         i += 1;
     }
@@ -559,6 +573,25 @@ pub fn eval_cumulative_cap_order_fees(
     } else {
         eval_cumulative_capped_fees(rate, rounding, quantum, fills, full_payout)
     }
+}
+
+/// One fill, after its own role's trade rounding. Return the order-wide
+/// carry and this fill's signed charge together.
+pub fn accumulator_step(
+    accum: &Q,
+    fill: &FillTerm,
+    trade_fee: &Q,
+    balance_precision: &PosQ,
+) -> (Q, Q) {
+    let gross_outlay = fill.qty.mul(&fill.outlay_price).add(trade_fee);
+    let aligned_outlay = Rounding::Up.apply(balance_precision, &gross_outlay);
+    let rounding_fee = aligned_outlay.sub(&gross_outlay);
+    let next_accum = accum.add(&rounding_fee);
+    let gross_fee = trade_fee.add(&rounding_fee);
+    let avail_rebate = Rounding::Down.apply(balance_precision, &next_accum);
+    let max_rebate = Rounding::Down.apply(balance_precision, &gross_fee);
+    let rebate = avail_rebate.min(&max_rebate);
+    (next_accum.sub(&rebate), gross_fee.sub(&rebate))
 }
 
 /// Exact per-fill quadratic fee evaluation under an order-level balance-precision fee accumulator
@@ -594,16 +627,9 @@ pub fn eval_accumulator_order_fees(
             Opt::Some { value } => value,
         };
         let trade_fee = trade_rounding.apply(trade_quantum, &raw);
-        let gross_outlay = f.qty.mul(&f.outlay_price).add(&trade_fee);
-        let aligned_outlay = Rounding::Up.apply(balance_precision, &gross_outlay);
-        let rounding_fee = aligned_outlay.sub(&gross_outlay);
-        let next_accum = accum.add(&rounding_fee);
-        let gross_fee = trade_fee.add(&rounding_fee);
-        let avail_rebate = Rounding::Down.apply(balance_precision, &next_accum);
-        let max_rebate = Rounding::Down.apply(balance_precision, &gross_fee);
-        let rebate = avail_rebate.min(&max_rebate);
-        accum = next_accum.sub(&rebate);
-        out.push(gross_fee.sub(&rebate));
+        let (next, charge) = accumulator_step(&accum, f, &trade_fee, balance_precision);
+        accum = next;
+        out.push(charge);
         i += 1;
     }
     Opt::Some { value: out }

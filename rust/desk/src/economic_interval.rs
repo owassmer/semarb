@@ -2,7 +2,7 @@
 //! not a hard relation across contracts: review can pay each sibling a
 //! different value, including interior amounts. The public choices carry no
 //! keeper inputs and do not become actions except via a recorded issue.
-use super::{order_debit, qs, quote_asset};
+use super::{order_debit, qs, quote_asset, LimitMode};
 use exact::{
     amount::Rounding,
     name::Agreement,
@@ -19,6 +19,7 @@ use view::{liquidity::LiquidityInventory, scoped_key, Key, Listing, ResolvedVenu
 #[path = "economic_binder.rs"]
 mod binder;
 pub use binder::{Binder, Offer, Request, Roster};
+pub(crate) use binder::{Grid, Registration};
 
 #[cfg(test)]
 #[path = "execution/interval_controls.rs"]
@@ -317,7 +318,7 @@ struct Route {
     audit: std::sync::Arc<Value>,
 }
 fn debit(terms: &ResolvedVenueTerms, leg: &Order) -> Result<Q, String> {
-    order_debit(terms, leg.side, &leg.quantity, &leg.limit)
+    order_debit(terms, leg.side, &leg.quantity, &leg.limit, LimitMode::IOC)
 }
 
 fn public_listing(view: &View, l: &Listing, delivery: bool) -> Result<(), String> {

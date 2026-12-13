@@ -10,6 +10,11 @@ use intake::forecast::number;
 use std::collections::BTreeMap;
 use view::ReserveKey;
 
+#[path = "economic_calendar.rs"]
+mod calendar;
+use crate::execution::ReceiptTime;
+use calendar::Calendar;
+
 pub(crate) struct Standing {
     decision: DecisionKey,
     arm: PublicArm,
@@ -34,6 +39,7 @@ pub(in crate::economic::policy) struct Price {
 #[derive(Default)]
 pub(crate) struct Book {
     policies: BTreeMap<u64, Arc<Standing>>,
+    calendar: Calendar,
     // A recorded decision alone is not a sent request. Only the matching
     // WAL can advance the physical command history.
     requests: BTreeMap<u64, Vec<Request>>,
@@ -52,8 +58,10 @@ impl Book {
         key: &DecisionKey,
         m: &Manifest,
         commands: &[ImmediateCommand],
-    ) {
+    ) -> Result<(), String> {
         if let Some(policy) = standing {
+            self.calendar
+                .schedule(key.seq, policy.proof.transport.start, &policy.routes)?;
             self.policies.insert(key.seq, Arc::clone(policy));
         }
         for (i, command) in commands.iter().enumerate() {
@@ -73,6 +81,20 @@ impl Book {
                     });
             }
         }
+        Ok(())
+    }
+
+    pub(crate) fn pending_blocks(&self, through: u64) -> bool {
+        self.calendar.pending_blocks(through)
+    }
+
+    pub(crate) fn interrupt(&mut self) {
+        self.calendar.interrupt();
+    }
+
+    pub(crate) fn observe(&mut self, view: &View, now: ReceiptTime) -> bool {
+        self.calendar
+            .observe(now, |id, signal| self.policies[&id].source(view, signal))
     }
 
     fn sent(&self, view: &View, policy: u64) -> Vec<usize> {
@@ -138,32 +160,27 @@ impl Activation {
 }
 
 struct Observed<'a> {
-    wal: u64,
     key: ReserveKey,
-    state: &'a view::OrderRecord,
+    state: Option<&'a view::OrderRecord>,
     fills: Vec<&'a view::FillRecord>,
-    canceled: bool,
+    acknowledged_cancel: Option<u64>,
+    confirmed_cancel: Option<u64>,
+    rejected: Option<u64>,
 }
 
 impl<'a> Observed<'a> {
-    fn read(
-        view: &'a View,
-        feedback: &Feedback,
-        policy: &Standing,
-        leg: usize,
-    ) -> Result<Self, String> {
+    fn read(view: &'a View, policy: &Standing, leg: usize) -> Result<Self, String> {
+        use view::state::OrderCancellationObligation as Need;
         let expected = &policy.orders[leg];
-        let key = (
-            expected.origin.clone(),
-            expected.account.clone(),
-            format!("{}-{leg}", policy.prefix),
-        );
+        let key = policy.key(leg);
         let (wal, entry) = view
             .entry_intent(&key)
             .ok_or("opening instruction has no WAL")?;
-        let (decision, ordinal) = feedback.predecessor(&key, view.cut_u64())?;
-        if decision != policy.decision || ordinal != leg || wal >= view.cut_u64() {
-            return Err("different economic predecessor".into());
+        if wal <= policy.decision.seq
+            || wal >= view.cut_u64()
+            || entry.original_debit != expected.worst_debit
+        {
+            return Err("changed original commitment".into());
         }
         let ledger = view
             .account(&key.0, &key.1, &entry.asset)
@@ -172,16 +189,34 @@ impl<'a> Observed<'a> {
             .orders
             .values()
             .filter(|o| o.client_order_id == key.2);
-        let state = linked.next().ok_or("missing order acknowledgement")?;
-        if linked.next().is_some()
+        let rejection = view.liquidity_dispatches().get(&key).and_then(|rows| {
+            rows.iter().find_map(|&(seq, outcome)| {
+                (wal < seq
+                    && seq < view.cut_u64()
+                    && outcome == view::DispatchOutcome::VenueRejected)
+                    .then_some(seq)
+            })
+        });
+        let Some(state) = linked.next() else {
+            let at = rejection.ok_or("missing order acknowledgement")?;
+            return Ok(Self {
+                key,
+                state: None,
+                fills: Vec::new(),
+                acknowledged_cancel: None,
+                confirmed_cancel: None,
+                rejected: Some(at),
+            });
+        };
+        if rejection.is_some()
+            || linked.next().is_some()
             || state.listing != expected.listing
             || state.side != expected.side
             || state.limit != expected.limit_price
             || state.qty != expected.quantity
             || Some(state.intent) != entry.order_intent
-            || entry.original_debit != expected.worst_debit
         {
-            return Err("changed original commitment".into());
+            return Err("changed original order".into());
         }
         let mut fills = ledger
             .fills
@@ -202,59 +237,137 @@ impl<'a> Observed<'a> {
         {
             return Err("reported execution count lacks matching fills".into());
         }
-        Ok(Self {
-            wal,
-            key,
-            state,
-            fills,
-            canceled: ledger.order_cancellations.contains_key(&state.order_id),
-        })
-    }
-
-    fn depth(&self, view: &View, buy: bool, price: &str, quantity: &str) -> Result<bool, String> {
-        let Some(book) = view.book(&self.key.0, &self.state.listing) else {
-            return Ok(false);
-        };
-        if book.cut <= self.wal || book.cut >= view.cut_u64() {
-            return Ok(false);
+        let mut acknowledged_cancel = None;
+        let mut confirmed_cancel = None;
+        if let Some(rows) = ledger.order_cancellations.get(&state.order_id) {
+            let needed =
+                view.order_cancellation_obligations(&key.0, &key.1, &entry.asset, &state.order_id);
+            if needed.iter().all(|n| {
+                matches!(
+                    n,
+                    Need::FinalExecutionCountAndQuantityLineage | Need::CompletePostingClosure
+                )
+            }) {
+                acknowledged_cancel = rows.iter().map(|r| r.received_cut).min();
+                if !needed.contains(&Need::FinalExecutionCountAndQuantityLineage) {
+                    confirmed_cancel = acknowledged_cancel.map(|cut| cut.max(state.cut));
+                }
+            }
         }
-        let side = if buy { &book.bids } else { &book.asks };
-        let price = number(price)?;
-        let qty = number(quantity)?;
-        Ok(match side.iter().find(|l| l.price == price) {
-            Some(level) => level.qty == qty,
-            None => book.extent == BookExtent::Full && qty.is_zero(),
+        Ok(Self {
+            key,
+            state: Some(state),
+            fills,
+            acknowledged_cancel,
+            confirmed_cancel,
+            rejected: None,
         })
     }
 
-    fn compatible(&self, signal: &Signal) -> Result<bool, String> {
-        match &signal.event {
+    fn witness(&self, signal: &Signal) -> Result<Option<u64>, String> {
+        Ok(match &signal.event {
             Transition::Execution { index } => {
                 let (q, price, _) = signal
                     .fill
                     .as_ref()
                     .ok_or("missing execution observation")?;
                 let Some(fill) = self.fills.get(*index) else {
-                    return Ok(false);
+                    return Ok(None);
                 };
-                // Unobserved fee roles cannot distinguish policies. Keep
-                // every compatible role and require a common instruction.
-                Ok(fill.qty == number(q)? && fill.price == number(price)?)
+                // An unidentified fee role cannot distinguish two replies.
+                (fill.qty == number(q)? && fill.price == number(price)?).then_some(fill.cut)
             }
-            Transition::Acknowledged => Ok(true),
-            Transition::CancelAcknowledged | Transition::Canceled => Ok(self.canceled),
+            Transition::Acknowledged => self.state.map(|state| state.cut),
+            Transition::CancelAcknowledged => self.acknowledged_cancel,
+            Transition::Canceled => self.confirmed_cancel,
             Transition::FinalCount { quantity } => {
-                Ok(self.state.terminal && self.state.filled.as_ref() == Some(&number(quantity)?))
+                let total = number(quantity)?;
+                self.state
+                    .filter(|s| s.terminal && s.filled.as_ref() == Some(&total))
+                    .map(|s| s.cut)
             }
-            Transition::Expired | Transition::Rejected => Ok(false),
+            Transition::Rejected => self.rejected,
+            // A synthesized terminal status does not establish expiry.
+            Transition::Expired => return Err("missing original venue expiry evidence".into()),
             Transition::Submit | Transition::CancelRequested | Transition::Depth { .. } => {
-                Err("invalid private observation".into())
+                return Err("invalid private observation".into())
             }
-        }
+        })
+    }
+}
+
+fn depth(
+    view: &View,
+    origin: &str,
+    listing: &exact::name::Agreement,
+    wal: u64,
+    buy: bool,
+    price: &str,
+    quantity: &str,
+) -> Result<Option<u64>, String> {
+    let at = view.current_utc().ok_or("missing observation clock")?;
+    let book = view
+        .execution_book(origin, listing, &at)
+        .ok_or("missing execution authority")?;
+    let raw = book.authority;
+    if raw.cut <= wal || raw.cut >= view.cut_u64() {
+        return Err("depth observation outside the physical instruction prefix".into());
+    }
+    let native = if buy { Side::Buy } else { Side::Sell };
+    let (side, price) = book.canonical(native, &number(price)?);
+    let levels = match side {
+        Side::Buy => &raw.bids,
+        Side::Sell => &raw.asks,
+    };
+    let qty = number(quantity)?;
+    match levels.iter().find(|l| l.price == price) {
+        Some(level) => Ok((level.qty == qty).then_some(raw.cut)),
+        None if raw.extent == BookExtent::Full => Ok(qty.is_zero().then_some(raw.cut)),
+        None => Err("recorded depth omits the requested price".into()),
     }
 }
 
 impl Standing {
+    fn key(&self, leg: usize) -> ReserveKey {
+        let order = &self.orders[leg];
+        (
+            order.origin.clone(),
+            order.account.clone(),
+            format!("{}-{leg}", self.prefix),
+        )
+    }
+
+    fn source(&self, view: &View, signal: &Signal) -> Result<Option<u64>, String> {
+        if let Transition::Depth {
+            buy,
+            price,
+            quantity,
+        } = &signal.event
+        {
+            let subject: Value =
+                serde_json::from_str(&signal.subject).map_err(|e| e.to_string())?;
+            for (leg, order) in self.orders.iter().enumerate() {
+                if json!([order.origin, scoped_key(order.listing.id())]) == subject {
+                    let wal = view
+                        .submission_cut(&self.key(leg))
+                        .ok_or("missing depth predecessor")?;
+                    return depth(
+                        view,
+                        &order.origin,
+                        &order.listing,
+                        wal,
+                        *buy,
+                        price,
+                        quantity,
+                    );
+                }
+            }
+            return Err("unbound public observation".into());
+        }
+        let leg = self.ordinal(&signal.subject)?;
+        Observed::read(view, self, leg)?.witness(signal)
+    }
+
     fn ordinal(&self, id: &str) -> Result<usize, String> {
         self.instructions
             .iter()
@@ -264,7 +377,6 @@ impl Standing {
 
     fn compatible(
         &self,
-        view: &View,
         legs: &[Observed<'_>],
         route: &Route,
         sent: &[usize],
@@ -282,37 +394,26 @@ impl Standing {
             return Ok(false);
         }
         let mut counts = vec![0; legs.len()];
+        let mut rejected = vec![false; legs.len()];
         for (_, signals) in &route.signals {
             for signal in signals {
-                if let Transition::Depth {
-                    buy,
-                    price,
-                    quantity,
-                } = &signal.event
-                {
-                    let mut seen = false;
-                    for row in legs {
-                        let subject =
-                            json!([row.key.0, scoped_key(row.state.listing.id())]).to_string();
-                        if subject == signal.subject && row.depth(view, *buy, price, quantity)? {
-                            seen = true;
-                        }
-                    }
-                    if !seen {
-                        return Ok(false);
-                    }
-                } else {
-                    let leg = self.ordinal(&signal.subject)?;
-                    if !legs[leg].compatible(signal)? {
-                        return Ok(false);
-                    }
-                    if matches!(signal.event, Transition::Execution { .. }) {
-                        counts[leg] += 1;
-                    }
+                if matches!(signal.event, Transition::Depth { .. }) {
+                    continue;
                 }
+                let leg = self.ordinal(&signal.subject)?;
+                if legs[leg].witness(signal)?.is_none() {
+                    return Ok(false);
+                }
+                if matches!(signal.event, Transition::Execution { .. }) {
+                    counts[leg] += 1;
+                }
+                rejected[leg] |= matches!(signal.event, Transition::Rejected);
             }
         }
-        Ok(counts.iter().zip(legs).all(|(n, l)| *n == l.fills.len()))
+        Ok(legs
+            .iter()
+            .enumerate()
+            .all(|(i, l)| counts[i] == l.fills.len() && rejected[i] == l.rejected.is_some()))
     }
 
     fn current<'a>(
@@ -323,11 +424,17 @@ impl Standing {
         legs: &[Observed<'_>],
     ) -> Result<Vec<&'a Route>, String> {
         let sent = feedback.policies.sent(view, self.decision.seq);
+        let calendar = &feedback.policies.calendar;
+        let cut = view.cut_u64();
+        let id = self.decision.seq;
+        let start = self.proof.transport.start;
         let mut matches: Vec<&Route> = Vec::new();
         for route in &self.routes {
             if route.at.0 <= elapsed
                 && elapsed < route.before
-                && self.compatible(view, legs, route, &sent)?
+                && (route.commands.is_empty() || calendar.open(id, start, route, cut))
+                && self.compatible(legs, route, &sent)?
+                && calendar.witnesses(id, start, route, cut)?.is_some()
             {
                 if matches
                     .first()
@@ -370,6 +477,7 @@ impl Standing {
         input: &Arc<EconomicInput>,
         feedback: &Feedback,
         epoch: Epoch,
+        stamp: tape::clock::Stamp,
     ) -> Result<Option<(Activation, Vec<SelectedOrder>)>, String> {
         let cut = view.cut_u64();
         if self.decision.seq >= cut
@@ -379,7 +487,6 @@ impl Standing {
         {
             return Ok(None);
         }
-        let stamp = view.last_stamp().ok_or("no physical successor clock")?;
         let transfer = &self.proof.transport;
         let elapsed = stamp
             .monotonic_ns
@@ -394,7 +501,14 @@ impl Standing {
             return Ok(None);
         }
         let legs = (0..self.orders.len())
-            .map(|i| Observed::read(view, feedback, self, i))
+            .map(|i| {
+                let row = Observed::read(view, self, i)?;
+                let (decision, ordinal) = feedback.predecessor(&row.key, cut)?;
+                if decision != self.decision || ordinal != i {
+                    return Err("different economic predecessor".to_string());
+                }
+                Ok(row)
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let matches = self.current(view, feedback, elapsed, &legs)?;
         let Some(&route) = matches.first() else {
@@ -488,7 +602,18 @@ impl Standing {
             commands.push(ImmediateCommand::Cancel(Box::new(target.command)));
         }
         admission::check_choice(view, &manifest, &json!(certificate))?;
-        let prefix = json!({"original":self.decision,"elapsed_ns":elapsed,
+        let samples = matches
+            .iter()
+            .map(|r| {
+                feedback
+                    .policies
+                    .calendar
+                    .witnesses(self.decision.seq, transfer.start, r, cut)?
+                    .ok_or_else(|| "missing policy observation".to_string())
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let prefix = json!({"original":self.decision,"elapsed_ns":elapsed,"samples":samples,
+            "prefix_clock":{"wall_ns":stamp.wall_ns,"monotonic_ns":stamp.monotonic_ns},
             "states":matches.iter().map(|r|r.state).collect::<Vec<_>>(),"retained":retained,
             "scope":"change from leaving the original commitment in place under the registered response laws"});
         Ok(Some((
@@ -545,6 +670,7 @@ pub(super) fn consider(
     view: &View,
     input: &Arc<EconomicInput>,
     e: &Evidence<'_>,
+    clock: tape::clock::Stamp,
     search: &mut choice::Search,
     report: &mut Vec<Value>,
 ) {
@@ -554,7 +680,7 @@ pub(super) fn consider(
     };
     let unit = scoped_key(asset.id());
     for (&seq, policy) in e.feedback.policies.policies.range(..input.cut) {
-        let choice=policy.activation(view,input,e.feedback,epoch).and_then(|action|{
+        let choice=policy.activation(view,input,e.feedback,epoch,clock).and_then(|action|{
             let Some((a,orders))=action else {return Ok(None)};
             let mut decision=scoped_decision(input,false,Some(&unit));
             if !decision.admission_reasons.is_empty() {
@@ -584,6 +710,7 @@ pub(crate) fn verify(
     decision: &EconomicDecision,
     active: &Activation,
     key: &DecisionKey,
+    clock: tape::clock::Stamp,
 ) -> Result<(), String> {
     let Some(ImmediateCommand::Cancel(command)) = active.commands.first() else {
         return Err("missing cancellation command".into());
@@ -601,7 +728,7 @@ pub(crate) fn verify(
         word_seq: c.word_seq,
     };
     let (expected, orders) = policy
-        .activation(view, &active.input, feedback, epoch)?
+        .activation(view, &active.input, feedback, epoch, clock)?
         .ok_or("no current selected successor")?;
     if prior != &policy.decision
         || key.tape != prior.tape

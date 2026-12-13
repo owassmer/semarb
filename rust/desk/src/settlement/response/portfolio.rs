@@ -12,6 +12,9 @@ pub(in crate::settlement) struct Portfolio {
     transport: Option<transport::Transfer>,
     recovery_drift: Option<String>,
     horizon_ns: u64,
+    /// The observation window is committed at issuance. A generated
+    /// roster with this field joins its own side at every limit.
+    pub(in crate::settlement) rest_until_ns: Option<u64>,
     orders: Vec<Order>,
     groups: Vec<Vec<Vec<usize>>>,
     scenarios: Vec<Scenario>,
@@ -45,7 +48,16 @@ impl Portfolio {
         if !self.generated() || self.estimator_sha256 == [0; 32] || self.horizon_ns == 0 {
             return Err("ambiguous discovery portfolio".into());
         }
-        time_in_force(condition)?;
+        let mode = LimitMode::parse(condition)?;
+        if let Some(end) = self.rest_until_ns {
+            if mode.immediate() || end == 0 || end >= self.horizon_ns
+                || self.transport.as_ref().is_some_and(|t| end <= t.arrival_ns)
+            {
+                return Err("invalid generated resting observation window".into());
+            }
+        } else if self.has_transport() && mode.post_only {
+            return Err("resting transport requires rest_until_ns".into());
+        }
         check_transport(
             self.transport.as_ref(),
             self.horizon_ns,
@@ -53,10 +65,9 @@ impl Portfolio {
         )
     }
 
-    /// All limits on a native sweep use the same touch and original book
-    /// lineage for a given claim, route and side. The actual ordered tickets
-    /// and all combinations stay in the manifest for valuation and replay.
-    pub(in crate::settlement) fn sweep_evidence(
+    /// Check every generated ticket against its route without expanding
+    /// alternative baskets or cloning a delivery declaration per limit.
+    pub(in crate::settlement) fn roster_evidence(
         &self,
         view: &View,
         domain: &NativeDomain,
@@ -65,32 +76,40 @@ impl Portfolio {
     ) -> Result<Vec<u64>, String> {
         use std::collections::btree_map::{BTreeMap, Entry};
         self.check_generated(condition)?;
-        let mut receipts = BTreeSet::new();
-        let mut sides = BTreeMap::new();
-        let may_rest = !self.has_transport()
-            && time_in_force(condition)? == intake::order_wire::TimeInForce::GoodTillCanceled;
+        let mut evidence = BookEvidence::default();
+        let mut routes = BTreeMap::new();
+        let members = menu.members(domain).collect::<Vec<_>>();
+        let claims = members.len() - menu.deliveries.len();
+        let mode = LimitMode::parse(condition)?;
+        let resting = mode.post_only || self.rest_until_ns.is_some();
         for ticket in &menu.orders {
-            let slot = (ticket.claim, ticket.origin.as_str(), ticket.buy);
-            let (seq, touch) = match sides.entry(slot) {
+            let key = (ticket.claim, ticket.origin.as_str());
+            let quote = match routes.entry(key) {
                 Entry::Occupied(e) => e.into_mut(),
                 Entry::Vacant(e) => {
-                    let order = Order::public(ticket, menu, domain, condition);
-                    let (_, book) = order.quoted(view, domain)?;
-                    cite_book(&mut receipts, &book, Some(ticket.book_seq))?;
-                    let side = if ticket.buy { Side::Sell } else { Side::Buy };
-                    let price = book.touch(side).map(|(price, _)| price);
-                    e.insert((book.authority.cut, price))
+                    let listing = members.get(ticket.claim).ok_or("foreign response leg")?;
+                    let delivery = ticket
+                        .claim
+                        .checked_sub(claims)
+                        .and_then(|index| menu.deliveries.get(index));
+                    let (quote, book) = RouteQuote::bind(view, &ticket.origin, listing, delivery)?;
+                    evidence.cite(&book, Some(ticket.book_seq))?;
+                    e.insert(quote)
                 }
             };
-            if *seq != ticket.book_seq || !number(&ticket.quantity)?.is_positive() {
-                return Err("unbound sweep ticket".into());
+            if quote.seq != ticket.book_seq || !number(&ticket.quantity)?.is_positive() {
+                return Err("unbound public ticket".into());
             }
             let price = number(&ticket.limit)?;
-            if !may_rest && !crosses(ticket.buy, &price, touch.as_ref()) {
-                return Err("nonmarketable sweep ticket".into());
+            let crosses = quote.crosses(ticket.buy, &price)?;
+            if crosses && resting {
+                return Err("resting limit crosses authoritative depth".into());
+            }
+            if !resting && !crosses {
+                return Err("nonmarketable generated ticket".into());
             }
         }
-        Ok(receipts.into_iter().collect())
+        Ok(evidence.receipts.into_iter().collect())
     }
 
     // A variable roster is lifted from public declarations inside derive(),
@@ -109,7 +128,7 @@ impl Portfolio {
         let orders = m
             .orders
             .iter()
-            .map(|leg| Order::public(leg, m, domain, condition))
+            .map(|leg| Order::public(leg, m, domain, condition, self.rest_until_ns))
             .collect();
         let menu = Self {
             orders,
@@ -117,6 +136,7 @@ impl Portfolio {
             scenarios: vec![],
             transport: self.transport.clone(),
             horizon_ns: self.horizon_ns,
+            rest_until_ns: None,
             estimator_sha256: self.estimator_sha256,
             recovery_drift: self.recovery_drift.clone(),
         };
@@ -167,6 +187,9 @@ impl Portfolio {
         Ok(true)
     }
     pub(in crate::settlement) fn design(&self, grades: usize) -> Result<Design, String> {
+        if self.rest_until_ns.is_some() {
+            return Err("generated rest window outside a registered group".into());
+        }
         if let Some(t) = &self.transport {
             t.check(self.horizon_ns)?;
         }
@@ -274,6 +297,7 @@ impl Order {
         m: &intake::forecast::PublicMenu,
         domain: &NativeDomain,
         condition: &str,
+        rest_until_ns: Option<u64>,
     ) -> Self {
         Self {
             claim: leg.claim,
@@ -283,7 +307,7 @@ impl Order {
             limit: leg.limit.clone(),
             quantity: leg.quantity.clone(),
             condition: condition.into(),
-            rest_until_ns: None,
+            rest_until_ns,
             reduce_only: false,
         }
     }

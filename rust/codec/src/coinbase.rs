@@ -205,6 +205,7 @@ fn decode_fcm_balance(
     let fcm_scope = Agreement::of(Scoped::of(b"fcm", b"balance_summary"));
     if summary.is_null() {
         return Ok(vec![Event::AccountTerms {
+            replace_scope: false,
             origin: ORIGIN.to_owned(),
             account: fcm_account,
             scope: fcm_scope,
@@ -226,6 +227,7 @@ fn decode_fcm_balance(
     push_fcm_summary_terms(channel, summary, true, &mut params)?;
     events.push(margin_recourse(account, &fcm_account));
     events.push(Event::AccountTerms {
+        replace_scope: false,
         origin: ORIGIN.to_owned(),
         account: fcm_account.clone(),
         scope: fcm_scope,
@@ -913,6 +915,7 @@ fn decode_cfm_margin_window(
             });
         }
         return Ok(vec![Event::AccountTerms {
+            replace_scope: false,
             origin: ORIGIN.to_owned(),
             account: format!("{account}:fcm"),
             scope: Agreement::of(Scoped::of(b"fcm", b"margin_window")),
@@ -933,6 +936,7 @@ fn decode_cfm_margin_window(
             },
         });
         return Ok(vec![Event::AccountTerms {
+            replace_scope: false,
             origin: ORIGIN.to_owned(),
             account: format!("{account}:fcm"),
             scope: Agreement::of(Scoped::of(b"fcm", b"margin_window")),
@@ -987,6 +991,7 @@ fn decode_cfm_sweeps(
                 });
             }
             events.push(Event::AccountTerms {
+                replace_scope: false,
                 origin: ORIGIN.to_owned(),
                 account: format!("{account}:fcm"),
                 scope: Agreement::of(Scoped::of(b"fcm_sweep", id.as_bytes())),
@@ -1009,6 +1014,7 @@ fn decode_cfm_sweeps(
         .and_then(Value::as_str)
     {
         return Ok(vec![Event::AccountTerms {
+            replace_scope: false,
             origin: ORIGIN.to_owned(),
             account: format!("{account}:fcm"),
             scope: Agreement::of(Scoped::of(b"fcm", b"sweeps")),
@@ -1053,6 +1059,7 @@ fn decode_transaction_summary(
         }
     }
     Ok(vec![Event::AccountTerms {
+        replace_scope: true,
         origin: ORIGIN.to_owned(),
         account: account.to_owned(),
         scope: Agreement::of(Scoped::of(b"account", b"terms")),
@@ -1292,6 +1299,7 @@ fn decode_ws_user(channel: &str, account: &str, val: &Value) -> Result<Vec<Event
                 events.push(margin_recourse(account, &fcm_account));
                 if !params.is_empty() {
                     events.push(Event::AccountTerms {
+                        replace_scope: false,
                         origin: ORIGIN.to_owned(),
                         account: fcm_account.clone(),
                         scope: fcm_scope.clone(),

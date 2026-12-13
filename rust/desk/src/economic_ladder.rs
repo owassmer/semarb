@@ -2,10 +2,11 @@
 //! receipt it cites. Each limit still names its original ordinal in the
 //! sealed manifest. An account fee, a replacement book or a venue term
 //! change applies to the whole affected column at the decision cut.
-use exact::{amount::Rounding, schema::Side};
+use crate::economic::interval::{Grid, Registration};
+use exact::schema::Side;
 use exact::{
     name::Agreement,
-    num::{PosQ, Q},
+    num::Q,
 };
 use intake::forecast::{number, NativeDomain, PublicDelivery, PublicMenu};
 use proposer::q_to_ratio_string as ratio;
@@ -13,6 +14,9 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use view::liquidity::BookObservation;
 use view::{scoped_key, View};
+
+#[path = "economic_conversion.rs"]
+mod conversion;
 
 #[derive(Clone)]
 pub(in crate::economic) struct Ticket {
@@ -25,20 +29,14 @@ pub(in crate::economic) struct Column<'a> {
     pub origin: &'a str,
     pub book: u64,
     pub group: usize,
+    mirrored: bool,
     grid: Option<Grid>,
     pub delivery: Option<&'a PublicDelivery>,
 }
 
-struct Grid {
-    lot: PosQ,
-    tick: PosQ,
-    sell: bool,
-    conditions: view::terms::OrderConditions,
-}
-
 impl Grid {
-    fn ticket(&self, limit: &Q, size: &Q) -> Result<Ticket, String> {
-        self.conditions.limit_mode(false, true)?;
+    fn ticket(&self, limit: &Q, size: &Q, mode: super::LimitMode) -> Result<Ticket, String> {
+        self.conditions.limit_mode(mode.post_only, mode.immediate())?;
         let lots = self.conditions.lots(&self.lot, limit, size)?;
         if !lots.contains(&lots.last) || lots.last.mul(&self.lot.to_q()) != *size {
             return Err("issued size outside permitted lot interval".into());
@@ -54,6 +52,7 @@ pub(in crate::economic) struct Ladders<'a> {
     pub members: Vec<Agreement>,
     pub columns: Vec<Column<'a>>,
     pub slots: Vec<usize>,
+    registration: Registration,
 }
 
 impl<'a> Ladders<'a> {
@@ -61,8 +60,9 @@ impl<'a> Ladders<'a> {
         view: &View,
         domain: &NativeDomain,
         menu: &'a PublicMenu,
-        sweep: bool,
+        registration: Registration,
     ) -> Result<Self, String> {
+        let sweep = registration.sweep;
         let members = menu.members(domain).collect::<Vec<_>>();
         let at = view.current_utc().ok_or("missing portfolio time")?;
         let mut ids = BTreeMap::new();
@@ -130,6 +130,7 @@ impl<'a> Ladders<'a> {
                         claim: order.claim,
                         origin: &order.origin,
                         group: 0,
+                        mirrored: native.mirror.is_some(),
                         book: native.authority.cut,
                         grid,
                         delivery,
@@ -152,7 +153,15 @@ impl<'a> Ladders<'a> {
             members,
             columns,
             slots,
+            registration,
         })
+    }
+
+    pub fn choice(&self, index: usize, buy: bool) -> Result<usize, String> {
+        let col = &self.columns[self.slots[index]];
+        crate::economic::shadow::book_choice(
+            col.group, self.registration.passive(), buy, col.mirrored,
+        )
     }
 
     pub fn quantities(
@@ -166,7 +175,7 @@ impl<'a> Ladders<'a> {
             return Err("empty quantity range".into());
         }
         match &col.grid {
-            Some(grid) => grid.ticket(&number(&order.limit)?, &maximum),
+            Some(grid) => grid.ticket(&number(&order.limit)?, &maximum, self.registration.mode),
             None => Ok(Ticket {
                 lot: maximum,
                 lots: exact::funding::LotRange {
@@ -242,14 +251,20 @@ struct Range {
 }
 
 struct Ladder {
-    tickets: usize,
+    levels: Vec<Limit>,
     first: usize,
     minimum: Q,
     count: Q,
 }
 
-/// Walk an authoritative side once, aligning each registered price with
-/// the cumulative size of the native levels it can actually reach.
+struct Limit {
+    index: usize,
+    price: Q,
+    lots: exact::funding::LotRange,
+}
+
+/// Reconstruct the issue from its physical book, limit mode and size rule.
+/// Every registered level must agree in both directions.
 impl Range {
     fn verify(
         &self,
@@ -257,28 +272,10 @@ impl Range {
         grid: &Grid,
         book: &view::liquidity::ExecutionBook<'_>,
         buy: bool,
+        registration: Registration,
     ) -> Result<Option<Ladder>, String> {
-        let permitted = (buy || grid.sell) && grid.conditions.limit_mode(false, true).is_ok();
-        if !permitted {
-            return if self.sequences.is_empty() {
-                Ok(None)
-            } else {
-                Err("issued ladder in prohibited execution mode".into())
-            };
-        }
         let side = if buy { Side::Buy } else { Side::Sell };
-        let rounding = if buy { Rounding::Up } else { Rounding::Down };
-        let (canonical, _) = book.canonical(side, &Q::zero());
-        let raw = match canonical {
-            Side::Buy => book.authority.asks.iter(),
-            Side::Sell => book.authority.bids.iter(),
-        };
-        let mut levels = raw
-            .map(|l| {
-                let (_, price) = book.canonical(canonical, &l.price);
-                (rounding.apply(&grid.tick, &price), &l.qty)
-            })
-            .peekable();
+        let limits = grid.limits(book, side, registration)?;
         let mut points = self
             .sequences
             .iter()
@@ -291,7 +288,7 @@ impl Range {
             .collect::<Result<Vec<_>, String>>()?;
         points.sort_by(|a, b| {
             let cmp = proposer::qmath::q_cmp(&a.price, &b.price);
-            if buy {
+            if buy != registration.passive() {
                 cmp
             } else {
                 cmp.reverse()
@@ -299,19 +296,7 @@ impl Range {
         });
         let mut registered = points.iter();
         let mut ladder: Option<Ladder> = None;
-        let mut available = Q::zero();
-        while let Some((limit, qty)) = levels.next() {
-            available = available.add(qty);
-            if levels.peek().is_some_and(|(p, _)| *p == limit) {
-                continue;
-            }
-            if limit.is_negative() {
-                return Err("negative native sweep price".into());
-            }
-            let lots = grid.conditions.lots(&grid.lot, &limit, &available)?;
-            if !lots.contains(&lots.last) {
-                continue;
-            }
+        for (limit, lots) in limits {
             let level = registered.next().ok_or("omitted executable sweep limit")?;
             if level.price != limit {
                 return Err("registered limits differ from executable sweep".into());
@@ -321,12 +306,17 @@ impl Range {
                 return Err("registered size differs from reachable maximum".into());
             }
             let summary = ladder.get_or_insert_with(|| Ladder {
-                tickets: points.len(),
+                levels: Vec::with_capacity(points.len()),
                 first: level.index,
                 minimum: lots.first.mul(&grid.lot.to_q()),
                 count: Q::zero(),
             });
             summary.count = summary.count.add(&lots.count());
+            summary.levels.push(Limit {
+                index: level.index,
+                price: limit,
+                lots,
+            });
         }
         if registered.next().is_some() {
             return Err("extra or duplicate sweep limit".into());
@@ -346,6 +336,7 @@ impl Ladders<'_> {
         current: &View,
         menu: &PublicMenu,
         opportunity: &Q,
+        scenario: Option<&super::ChargeScenario>,
     ) -> Result<Value, String> {
         let mut counts = self
             .columns
@@ -380,8 +371,8 @@ impl Ladders<'_> {
             seen.clear();
             for &i in seed {
                 let slot = *self.slots.get(i).ok_or("unknown ticket in seed")?;
-                if !seen.insert(self.columns[slot].group) {
-                    return Err("seed double counts a physical book".into());
+                if !seen.insert(self.choice(i, menu.orders[i].buy)?) {
+                    return Err("seed double counts a canonical direction".into());
                 }
                 live &= retired[slot].is_none();
             }
@@ -389,6 +380,7 @@ impl Ladders<'_> {
         }
         let mut books = BTreeMap::new();
         let mut rows = Vec::new();
+        let mut network = conversion::Network::default();
         let then = original.current_utc().ok_or("no issue clock")?;
         for (slot, column) in self.columns.iter().enumerate() {
             let claim = &self.members[column.claim];
@@ -396,20 +388,19 @@ impl Ladders<'_> {
                 .execution_book(column.origin, claim, &then)
                 .ok_or("retired original book")?;
             let grid = column.grid.as_ref().ok_or("missing sweep grid")?;
-            let totals = books
-                .entry(column.group)
-                .or_insert_with(|| (Q::one(), Q::one()));
             let mut sides = Vec::new();
             for (side, range) in counts[slot].iter().enumerate() {
-                let Some(range) = range.verify(menu, grid, &book, side == 0)? else {
+                let Some(range) = range.verify(menu, grid, &book, side == 0, self.registration)? else {
                     continue;
                 };
                 let order = &menu.orders[range.first];
+                let choice = self.choice(range.first, order.buy)?;
+                let totals = books.entry(choice).or_insert_with(|| (Q::one(), Q::one()));
                 totals.0 = totals.0.add(&range.count);
                 if retired[slot].is_none() {
                     totals.1 = totals.1.add(&range.count);
                 }
-                let mut detail = json!({"buy":order.buy,"tickets":range.tickets,
+                let mut detail = json!({"buy":order.buy,"choice_group":choice,"tickets":range.levels.len(),
                     "quantity_choices":ratio(&range.count),"best_limit":order.limit,"at":range.first});
                 if let (None, Some(d)) = (retired[slot], column.delivery) {
                     let exchange = crate::economic::surface::physical::Exchange::bind(
@@ -417,9 +408,11 @@ impl Ladders<'_> {
                         claim,
                         d,
                         opportunity,
+                        self.registration.mode,
                     )?;
                     detail["minimum_order"] = exchange.point(order, &range.minimum)?;
                     let maximum = number(&order.quantity)?;
+                    network.add(column.group, order, &exchange.source, range.levels)?;
                     if maximum != range.minimum {
                         detail["through_best"] = exchange.point(order, &maximum)?;
                     }
@@ -447,8 +440,14 @@ impl Ladders<'_> {
             &declared,
         ))?;
         Ok(
-            json!({"ladders":rows,"sweep":true,"physical_books":books.len(),
-            "rule":"Choose one admissible lot count at a registered limit or skip its physical book. Intersect order minimums and maxima in both units with cumulative depth at that limit.",
+            json!({"ladders":rows,"sweep":true,
+            "physical_books":self.columns.iter().map(|c| c.group).collect::<BTreeSet<_>>().len(),
+            "conversion":network.surface(current, menu, opportunity, scenario)?,
+            "rule":if self.registration.passive() {
+                "One posted limit or skip per canonical side. Join same-side levels up to the registered lot count and venue maximum. Queue quantity supplies no fills."
+            } else {
+                "One admissible lot count at a registered limit or skip per physical book. Intersect venue size rules with cumulative contra depth."
+            },
             "coverage":{"original":ratio(&original_count),"retired":ratio(&original_count.sub(&current_count)),
             "current":ratio(&current_count),"declared":ratio(&declared),"declared_bounded":ratio(&declared),
             "additional_visited":"0","additional_bounded":ratio(&additional),"additional_without_transfer":"0"}}),

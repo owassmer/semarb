@@ -2,7 +2,7 @@
 //! constructing an activation. Prices and conditional payouts are per leg;
 //! conditional publication is never reported as a fill or a release.
 use crate::economic::{
-    interval::{Binder, Request},
+    interval::{Binder, Registration, Request},
     valuation::Frontier,
 };
 use exact::schema::Side;
@@ -14,6 +14,8 @@ pub(super) fn screen(
     view: &View,
     domain: &NativeDomain,
     menu: &PublicMenu,
+    registration: Registration,
+    clock: (u64, Option<&str>),
 ) -> Result<Value, String> {
     let claims = menu
         .members(domain)
@@ -38,12 +40,21 @@ pub(super) fn screen(
                 });
                 expected.push(o.book_seq);
             }
-            let roster = binder.bind(&requests)?;
+            let roster = binder.roster(&requests, registration.mode)?;
             if roster.books != expected {
                 return Err("retired public book".into());
             }
+            let inverse = match crate::economic::surface::unscored(
+                view, &binder, &requests, &roster, registration, clock,
+            ) {
+                Ok(value) => value,
+                Err(reason) => json!({"requires":reason}),
+            };
             Ok(
-                json!({"native":roster.receipt,"conditional_publication":roster.publication.map(|t|json!({"sources":t.sources,"ordinary":t.ordinary.iter().map(|r|r.iter().map(proposer::q_to_ratio_string).collect::<Vec<_>>()).collect::<Vec<_>>()})),"scope":"displayed market constraints only; execution, partial fill and recovery are not established"}),
+                json!({"native":roster.receipt, "inverse":inverse,
+                    "conditional_publication":roster.publication.map(|t|json!({"sources":t.sources,
+                        "ordinary":t.ordinary.iter().map(|r|r.iter().map(proposer::q_to_ratio_string).collect::<Vec<_>>()).collect::<Vec<_>>()})),
+                    "scope":"physical terms only, execution, partial fill and recovery require separate evidence"}),
             )
         })();
         let mut result = match candidate {
@@ -64,7 +75,7 @@ use std::collections::{BTreeMap, BTreeSet};
 mod coverage;
 use crate::economic::surface::ladder::{self, Ticket};
 
-pub(super) enum Batch {
+pub(in crate::economic) enum Batch {
     Declared,
     Joint(Vec<usize>, Vec<Q>),
 }
@@ -72,7 +83,7 @@ pub(super) enum Batch {
 /// Closed interval of positive lot counts. Arbitrary-precision integers
 /// throughout: a displayed size need not fit into a machine word.
 #[derive(Clone)]
-pub(super) struct Span {
+pub(in crate::economic) struct Span {
     pub lo: Q,
     pub hi: Q,
     pub total: Q,
@@ -115,9 +126,9 @@ impl Span {
 /// The sealed individual orders generate all physically compatible baskets.
 /// A marketable order on either side consumes its book. Two such orders on
 /// opposite sides of one uncrossed canonical ladder self-cross; a duplicate
-/// side splits the same ticket. No other cohort or private pool can change
+/// side splits the same ticket. Passive bids and asks can coexist. No other cohort can change
 /// public incidence. Exact reservation is still repeated for every program.
-pub(super) struct Family {
+pub(in crate::economic) struct Family {
     declared: bool,
     seeds: BTreeSet<Vec<usize>>,
     book: Vec<usize>,
@@ -138,16 +149,9 @@ enum Node {
     Refine(Vec<Span>),
 }
 impl Family {
-    pub(super) fn new(
-        view: &View,
-        domain: &NativeDomain,
-        menu: Option<&PublicMenu>,
-        transfer: bool,
-        sweep: bool,
-        row: &mut Value,
-    ) -> Result<Self, String> {
-        let mut f = Self {
-            declared: true,
+    fn empty(transfer: bool, declared: bool) -> Self {
+        Self {
+            declared,
             seeds: BTreeSet::new(),
             book: Vec::new(),
             grid: Vec::new(),
@@ -159,17 +163,39 @@ impl Family {
             selected: Vec::new(),
             stack: Vec::new(),
             exclusions: Vec::new(),
-        };
-        let Some(menu) = menu else { return Ok(f) };
-        let axes = ladder::Ladders::bind(view, domain, menu, sweep)?;
+        }
+    }
+
+    /// Inverse price on the same physical choice set, including the
+    /// registered seeds. Every leaf or excluded box is counted once.
+    pub(in crate::economic) fn all(tickets: impl Iterator<Item = (usize, Ticket)>) -> Self {
+        let mut family = Self::empty(true, false);
+        (family.book, family.grid) = tickets.unzip();
+        if !family.book.is_empty() {
+            family.stack.push(Node::Branch(0));
+        }
+        family
+    }
+
+    pub(super) fn new(
+        view: &View,
+        domain: &NativeDomain,
+        registered: Option<(&PublicMenu, Registration)>,
+        transfer: bool,
+        row: &mut Value,
+    ) -> Result<Self, String> {
+        let mut f = Self::empty(transfer, true);
+        let Some((menu, registration)) = registered else { return Ok(f) };
+        let axes = ladder::Ladders::bind(view, domain, menu, registration)?;
         let mut tickets = Vec::with_capacity(menu.orders.len());
         for (index, order) in menu.orders.iter().enumerate() {
             let column = &axes.columns[axes.slots[index]];
             let ticket = axes.quantities(index, order)?;
             let claim = &axes.members[column.claim];
+            let choice = axes.choice(index, order.buy)?;
             tickets.push(json!({"index":index,"listing":scoped_key(claim.id()),"order":order,
-                "lot":ratio(&ticket.lot),"first_lot":ratio(&ticket.lots.first),"lots":ratio(&ticket.lots.last),"book_group":column.group}));
-            f.book.push(column.group);
+                "lot":ratio(&ticket.lot),"first_lot":ratio(&ticket.lots.first),"lots":ratio(&ticket.lots.last),"book_group":choice,"physical_book":column.group}));
+            f.book.push(choice);
             f.grid.push(ticket);
         }
         f.seeds.extend(menu.alternatives.iter().cloned());
@@ -184,19 +210,19 @@ impl Family {
                 return Err("invalid native incumbent".into());
             }
         }
-        row["family"] = json!({"orders":tickets,"rule":"all whole lot counts from first_lot through lots inclusive, at most one marketable order per canonical book", "sweep":sweep,"incumbents":menu.alternatives});
+        row["family"] = json!({"orders":tickets,"rule":"all whole lot counts from first_lot through lots inclusive, at most one order per canonical book for a sweep or per canonical side for a passive roster", "sweep":registration.sweep,"incumbents":menu.alternatives});
         if !transfer {
             // Generated offers have no declared execution scenarios. Every
             // subset therefore lacks the same intervention premise. This is
             // not a comparison against cash and no economic bound is claimed.
             row["family"]["requires"] =
                 json!("whole-basket execution and release law for every subset");
-        } else if f.book.iter().any(|&id| id != 0) || f.grid.iter().any(|g| g.lots.first != g.lots.last) {
+        } else if !f.book.is_empty() {
             f.stack.push(Node::Branch(0));
         }
         Ok(f)
     }
-    pub(super) fn next(
+    pub(in crate::economic) fn next(
         &mut self,
         mut exclude: impl FnMut(&[usize], &[usize], &[Span]) -> Result<Option<Value>, String>,
     ) -> Result<Option<Batch>, String> {

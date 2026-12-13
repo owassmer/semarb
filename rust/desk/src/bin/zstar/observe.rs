@@ -132,9 +132,6 @@ impl Observer {
                         .as_ref()
                         .is_some_and(|f| f.protocol == id)
                 });
-                if prior.is_some_and(|x| x.issue.manifest.close_wall_ns >= close_ns) {
-                    return Err("duplicate or stale scheduled issue".into());
-                }
                 let forecast = self.program.derive(
                     self.issuer.desk(),
                     self.plan,
@@ -147,13 +144,16 @@ impl Observer {
                 if now >= deadline {
                     return Err("observation issue deadline elapsed".into());
                 }
-                let earliest = forecast.domain.claims().try_fold(u64::MAX, |time, claim| {
-                    intake::forecast::close(self.issuer.desk().view(), &claim).map(|t| time.min(t))
-                })?;
-                if earliest != close_ns {
-                    return Err("requested close mismatch".into());
+                if prior.is_some_and(|x| {
+                    x.issue
+                        .manifest
+                        .observation
+                        .as_ref()
+                        .is_none_or(|last| last.before_ns >= deadline || last.before_ns > now)
+                }) {
+                    return Err("duplicate or stale scheduled issue".into());
                 }
-                let (s, m) = self.issuer.submit_observation(forecast)?;
+                let (s, m) = self.issuer.submit_observation(forecast, close_ns)?;
                 let added = self
                     .journal
                     .advance_before(s.checked_add(1).ok_or("sequence overflow")?)?;

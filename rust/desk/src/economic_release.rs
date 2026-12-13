@@ -11,7 +11,8 @@ use exact::conservation::{
     binary_execution_claim, check_cash_path, claim_after, claim_value,
     remaining_commitment, ClaimPosition, Occurrence, PostingTerm, TermPosting,
 };
-use exact::fees::{FeeSchedule, FillTerm};
+use exact::fees::FillTerm;
+use intake::admission::LimitMode;
 #[cfg(test)]
 use exact::conservation::funded_binary_claim;
 use exact::funding::{fill_debit, least_fills};
@@ -25,6 +26,7 @@ use exact::policy_certificate::{
 };
 use exact::schema::Side;
 use intake::forecast::NativeDomain;
+use super::shadow::Payments;
 use proposer::growth::{solve_recovery, verify_recovery, RecoverySolution, ReleaseSolution};
 use reading::corpus::Corpus;
 use serde_json::{json, Value};
@@ -80,13 +82,14 @@ impl Instruction {
     ) -> Result<(Q, Q), String> {
         if quantity.is_zero() { return Ok((Q::zero(), Q::zero())); }
         let terms = &native.terms;
+        let mode = LimitMode::parse(&self.condition)?;
         match (&self.settlement, &native.binding) {
             (LegSettlement::Claim(_), super::NativeBinding::Claim { .. }) => {
-                Ok((super::claim_partition(terms, native.side, quantity, limit)?, Q::zero()))
+                Ok((super::claim_partition(terms, native.side, quantity, limit, mode)?, Q::zero()))
             }
             (LegSettlement::Delivery { .. }, super::NativeBinding::Delivery(d)) => {
                 let spec = super::order_spec(terms, native.side, quantity, limit);
-                let part = super::delivery_prefix(terms, &d.exchange, &spec, false)?;
+                let part = super::delivery_prefix(terms, &d.exchange, &spec, mode)?;
                 Ok((part.reserve.quote, part.recovered_quote))
             }
             _ => Err("native partition changed its delivery".into()),
@@ -157,6 +160,7 @@ impl Program {
 /// segregated balances. No proceeds are reused between mutually exclusive paths.
 pub struct Valuation {
     pub(crate) unit: view::Key,
+    payouts: std::sync::Arc<[Vec<intake::forecast::measured::Cash>]>,
     /// Distinct vertices of a survivor share one settlement envelope.
     survivors: Vec<[u8; 32]>,
     route_scope: Option<std::sync::Arc<BTreeMap<view::Key, Agreement>>>,
@@ -274,7 +278,7 @@ impl Valuation {
                 .iter()
                 .find(|pool| pool.id == p.pool_id)
                 .ok_or("missing native cash pool")?;
-            let time_in_force=crate::settlement::response::time_in_force(&p.condition)?;
+            let mode = LimitMode::parse(&p.condition)?;
             let intent = if matches!(&native.binding, super::NativeBinding::Delivery(_)) {
                 OrderIntent::from_two_way_side(native.side)
             } else { match (p.buy, p.reduce_only) {
@@ -299,8 +303,8 @@ impl Valuation {
                 limit_price: p.limit.clone(),
                 worst_debit: p.maximum_debit.clone(),
                 worst_loss: p.maximum_loss().clone(),
-                time_in_force,
-                post_only: false,
+                time_in_force: mode.time_in_force,
+                post_only: mode.post_only,
                 deadline_monotonic_ns: deadline,
             };
             let bytes = super::reserve::checked_wire(view, &pool.asset, &order)?;
@@ -329,7 +333,7 @@ pub fn terminal_sensitivity(response: &Responses<'_>) -> Result<Value, String> {
     let assessment = response.assessment();
     sensitivity(
         assessment.view(),
-        &assessment.issue().manifest.domain,
+        &Payments::issued(assessment)?,
         response.actions(),
         response.laws(),
     )
@@ -337,11 +341,11 @@ pub fn terminal_sensitivity(response: &Responses<'_>) -> Result<Value, String> {
 
 pub(super) fn sensitivity(
     view: &View,
-    domain: &NativeDomain,
+    payments: &Payments<'_>,
     actions: &[Basket],
     forecasts: &[Law],
 ) -> Result<Value, String> {
-    let flows_by_action = gross_paths(view, domain, actions)?;
+    let flows_by_action = gross_paths(view, payments, actions)?;
     let mut report = Vec::new();
     for (i, (action, flows)) in actions.iter().zip(flows_by_action).enumerate() {
         let mut censored = Vec::new();
@@ -448,10 +452,10 @@ pub(super) fn scopes(view: &View, domain: &NativeDomain, actions: &[Basket]) -> 
 /// not include the unobserved tail of any open execution.
 pub(super) fn gross_paths(
     view: &View,
-    domain: &NativeDomain,
+    payments: &Payments<'_>,
     actions: &[Basket],
 ) -> Result<Vec<BTreeMap<view::Key, Vec<Q>>>, String> {
-    let claims = domain
+    let claims = payments.domain
         .claims()
         .enumerate()
         .map(|(i, id)| {
@@ -461,7 +465,7 @@ pub(super) fn gross_paths(
             Ok((scoped_key(id.id()), (i, law.asset, funding)))
         })
         .collect::<Result<BTreeMap<_, _>, String>>()?;
-    let outcomes = domain.cash_bounds()?;
+    let outcomes = &payments.rows;
     let mut result = Vec::new();
     for action in actions {
         let mut flows = BTreeMap::<view::Key, Vec<Q>>::new();
@@ -609,10 +613,11 @@ fn at_input(
     });
     let paths = std::sync::Arc::new(response_paths(response));
     let domain = &issue.manifest.domain;
+    let payments = Payments::issued(assessment)?;
     let Scopes { units, excluded } = scopes(view, domain, response.actions());
     let mut alternatives = Vec::new();
     for (unit, indices) in units {
-        let mut release = compile_component(view, input, domain, response.actions(), response.laws(),
+        let mut release = compile_component(view, input, &payments, response.actions(), response.laws(),
             (&unit, &indices), (log_terms, gap_per_second));
         if let Ok(valuation) = &mut release {
             valuation.policy.evidence.push(json!({"tape":issue.tape,"issue":issue.seq,
@@ -636,38 +641,14 @@ fn multiple(q: &Q, grid: &PosQ) -> Result<(), String> {
 /// the forecast. Neither round a whole order once nor apply a ticket per fill.
 fn fees(
     terms: &ResolvedVenueTerms,
+    mode: LimitMode,
     executions: &[Fill],
     fills: &[FillTerm],
 ) -> Result<Vec<Q>, String> {
-    let Some(first) = executions.first() else {
-        return Ok(Vec::new());
-    };
-    if executions.iter().all(|f| f.role == first.role) {
-        let mut charges = role_fees(terms, first.role, fills)?;
-        if charges.len() == 1 && fills.len() > 1 {
-            charges.resize(fills.len(), Q::zero());
-        }
-        if charges.len() != fills.len() {
-            return Err("fee fold did not cover execution path".into());
-        }
-        return Ok(charges);
+    for fill in executions {
+        crate::settlement::response::check_role(mode, fill.role)?;
     }
-    // Splitting an accumulator by role would create two different rounding
-    // accounts. Only independently charged fills can be separated here.
-    if !matches!(terms.order_fold, OrderFeeFoldSpec::PerFill)
-        || matches!(terms.taker_fee, FeeSchedule::FlatTicket { .. })
-        || matches!(terms.maker_fee, Some(FeeSchedule::FlatTicket { .. }))
-    {
-        return Err("mixed roles need a common order-level fee fold".into());
-    }
-    executions
-        .iter()
-        .zip(fills)
-        .map(|(f, x)| {
-            let mut row = role_fees(terms, f.role, std::slice::from_ref(x))?;
-            row.pop().ok_or_else(|| "missing fill charge".to_owned())
-        })
-        .collect()
+    role_fees(terms, fills, executions.iter().map(|f| f.role))
 }
 
 /// The evaluator verifies the signed application and path, including the
@@ -707,6 +688,7 @@ struct Binding<'a> {
     settlement: LegSettlement,
     leg: &'a Leg,
     terms: &'a ResolvedVenueTerms,
+    term_ids: Vec<String>,
     cap: Q,
 }
 
@@ -780,7 +762,7 @@ impl Binding<'_> {
                 qty: f.quantity.clone(), yes_price: f.price.clone(), outlay_price: price,
             });
         }
-        let charges = fees(self.terms, executions, &fills)?;
+        let charges = fees(self.terms, LimitMode::parse(&self.leg.condition)?, executions, &fills)?;
         let mut quote = partition.reserve.quote.clone();
         let mut base = partition.reserve.base.clone();
         let grid = &self.terms.balance_grid;
@@ -875,7 +857,7 @@ impl Binding<'_> {
                 return Err("exit accumulator requires an aligned collateral return".into());
             }
         }
-        let charges = fees(self.terms, executions, &fills)?;
+        let charges = fees(self.terms, LimitMode::parse(&self.leg.condition)?, executions, &fills)?;
         let mut reserve = self.cap.clone();
         for ((fill, fee), execution) in fills.into_iter().zip(charges).zip(executions) {
             // The outlay on a disposal is minus the proceeds. Reusing a
@@ -1044,6 +1026,8 @@ fn bind<'a>(
             return Err("response and execution book disagree".into());
         }
         let terms = &order.terms;
+        let mode = LimitMode::parse(&leg.condition)?;
+        let term_ids = super::funding_terms(terms, mode)?;
         if let super::NativeBinding::Delivery(d) = &order.binding {
             if claims.contains_key(&leg.listing) || (leg.reduce_only && buy) {
                 return Err("inconsistent delivery or disposal direction".into());
@@ -1052,11 +1036,11 @@ fn bind<'a>(
                 && p.account == order.account && p.asset == d.exchange.base)
                 .ok_or("missing independently covered delivery wallet")?;
             let spec = super::order_spec(terms, leg.side, &leg.quantity, &leg.limit);
-            let partition = super::delivery_partition(terms, &d.exchange, &spec, false)?;
+            let partition = super::delivery_partition(terms, &d.exchange, &spec, mode)?;
             let loss = opt(exact::funding::spot_loss(&partition.reserve, &Opt::None),
                 "missing fee-inclusive cost of inventory disposed")?;
             result.push(Binding {
-                order, pool, terms, leg, cap: partition.reserve.quote.clone(),
+                order, pool, terms, term_ids, leg, cap: partition.reserve.quote.clone(),
                 settlement: LegSettlement::Delivery { base_pool: base_pool.id, partition: Box::new(partition), loss },
             });
             continue;
@@ -1071,17 +1055,45 @@ fn bind<'a>(
                 .ok_or("disposal requires verified existing holdings")?;
             *owned = dispose(owned, leg.side, &leg.quantity, terms.binary_unit()?)?;
         }
-        let cap = order_debit(terms, leg.side, &leg.quantity, &leg.limit)?;
+        let cap = order_debit(terms, leg.side, &leg.quantity, &leg.limit, mode)?;
         result.push(Binding {
             order,
             pool,
             settlement: LegSettlement::Claim(claim),
             terms,
+            term_ids,
             leg,
             cap,
         });
     }
     Ok(result)
+}
+
+fn initial_depth(
+    input: &EconomicInput,
+    bindings: &[Binding<'_>],
+    strategy: Option<&Strategy>,
+) -> Result<Vec<(u64, Q)>, String> {
+    use crate::settlement::response::{Liquidity, Transition};
+    let mut uses = Vec::new();
+    for (leg, b) in bindings.iter().enumerate() {
+        if let Some(policy) = strategy {
+            let now = policy.cursor().commands().is_some_and(|((t, _), commands)| {
+                t == 0 && commands.iter().any(|(i, c)| *i == leg && *c == Transition::Submit)
+            });
+            if !now {
+                continue;
+            }
+        }
+        let display = b.order.displayed(&b.leg.quantity, Some(&b.leg.limit))?;
+        let rests = matches!(b.leg.liquidity, Liquidity::Resting { .. });
+        let mode = LimitMode::parse(&b.leg.condition)?;
+        if rests != display.fills.is_empty() || rests && mode.immediate() || !rests && mode.post_only {
+            return Err("registered liquidity disagrees with the native execution book".into());
+        }
+        uses.extend(display.route_uses);
+    }
+    super::verify_used_liquidity(input, &uses)
 }
 
 /// Establish simultaneous gross coverage before quoting the chosen
@@ -1185,18 +1197,19 @@ pub(super) fn compile(
         return Err("expected one complete native component".into());
     }
     let (unit, arms) = groups.units.pop_first().ok_or("missing funded comparison")?;
-    compile_component(view,input,domain,actions,laws,(&unit,&arms),(terms,gap))
+    compile_component(view,input,&Payments::at(view, domain, None)?,actions,laws,(&unit,&arms),(terms,gap))
 }
 
 pub(super) fn compile_component(
     view: &View,
     input: &EconomicInput,
-    domain: &NativeDomain,
+    payments: &Payments<'_>,
     actions: &[Basket],
     laws: &[Law],
     (asset, indices): (&view::Key, &[usize]),
     (terms, gap): (u64, &Q),
 ) -> Result<Valuation, String> {
+    let domain = payments.domain;
     let unit = asset.clone();
     let pools: Vec<_> = input
         .pools
@@ -1231,7 +1244,7 @@ pub(super) fn compile_component(
         .enumerate()
         .map(|(i, a)| (scoped_key(a.id()), i))
         .collect();
-    let payouts = domain.cash_bounds()?;
+    let payouts = &payments.rows;
     let mut held = Inventory::new();
     let mut review_hold = vec![Q::zero(); pools.len()];
     let mut external_hold = vec![Q::zero(); pools.len()];
@@ -1316,44 +1329,7 @@ pub(super) fn compile_component(
             // Immediate contra depth is one common physical resource across
             // mirrored routes. Future contingent activations need fresh depth
             // at dispatch; never count a speculative replenishment as present.
-            let mut uses = Vec::new();
-            for (leg, b) in bindings.iter().enumerate() {
-                if let Some(strategy) = &strategy {
-                    if !strategy
-                        .cursor()
-                        .commands()
-                        .is_some_and(|((t, _), commands)| {
-                            t == 0
-                                && commands.iter().any(|(l, c)| {
-                                    *l == leg
-                                        && matches!(
-                                            c,
-                                            crate::settlement::response::Transition::Submit
-                                        )
-                                })
-                        })
-                    {
-                        continue;
-                    }
-                }
-                let mut left = b.leg.quantity.clone();
-                for level in &b.order.levels {
-                    let improvement = match b.leg.side {
-                        Side::Buy => b.leg.limit.sub(&level.price),
-                        Side::Sell => level.price.sub(&b.leg.limit),
-                    };
-                    if improvement.is_negative() || left.is_zero() {
-                        break;
-                    }
-                    let q = left.min(&level.capacity);
-                    left = checked(remaining_commitment(&left, &q))?;
-                    uses.push(exact::liquidity::RouteUse {
-                        route_id: level.route_id,
-                        quantity: q,
-                    });
-                }
-            }
-            let resources = match super::verify_used_liquidity(input, &uses) {
+            let resources = match initial_depth(input, &bindings, strategy.as_ref()) {
                 Ok(r) => r,
                 Err(reason) => {
                     excluded_allocations.push(json!({"action":i,"native":allocation.iter().map(|o|&o.id).collect::<Vec<_>>(),"reason":reason}));
@@ -1493,7 +1469,7 @@ pub(super) fn compile_component(
                 decision_id: ordinal(rows.len())?,
                 outcomes,
             });
-            evidence.push(json!({"tag":action.tag,"legs":bindings.iter().map(|b|json!({"pool":pools[b.pool].id,"claim":claims.get(&b.leg.listing),"cap":qs(&b.cap),"condition":b.leg.condition,"book_cut":b.leg.book_seq,"terms":b.terms.term_ids_used})).collect::<Vec<_>>(),
+            evidence.push(json!({"tag":action.tag,"legs":bindings.iter().map(|b|json!({"pool":pools[b.pool].id,"claim":claims.get(&b.leg.listing),"cap":qs(&b.cap),"condition":b.leg.condition,"book_cut":b.leg.book_seq,"terms":b.term_ids})).collect::<Vec<_>>(),
             "outcomes":action.outcomes.iter().map(|p|json!({"row":p.settlement_row,"successor":p.successor,"release_ns":p.released.then_some(p.elapsed_ns),"elapsed_lower_ns":p.elapsed_ns})).collect::<Vec<_>>() }));
         }
     }
@@ -1546,6 +1522,7 @@ pub(super) fn compile_component(
         })
         .collect();
     Ok(Valuation {
+        payouts: payouts.clone(),
         unit,
         survivors: laws.iter().map(|law| law.id).collect(),
         route_scope: input.route_scope.clone(),

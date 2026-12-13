@@ -5,8 +5,9 @@ import SemArb.Realization.FundingSpec
 
 Proves `binary_order_debit_sound` (all 11 `FeeSchedule` variants, zero narrowing hypotheses,
 reusing `SemArb.World.{BinaryFeeBounds, FeeAccumulator}`), `binary_order_debit_admits_supported`
-(positive non-vacuity admission), and `binary_order_debit_mixed_per_fill_sound` (mixed per-fill
-composition across the 8 per-fill constructors).
+(positive non-vacuity admission), `binary_order_debit_mixed_per_fill_sound` (mixed per-fill
+composition across the 8 per-fill constructors), and `binary_order_debit_mixed_ticket_sound`
+(a once-per-order ticket interleaved with per-fill charges).
 -/
 
 set_option autoImplicit false
@@ -30,7 +31,7 @@ private theorem foldl_max_le {α : Type} (f : α → Nat) (xs : List α) (init B
     exact ih (max init (f x)) (max_le hinit (hxs x (List.mem_cons_self ..)))
       (fun y hy => hxs y (List.mem_cons_of_mem x hy))
 
-private theorem le_foldl_max {α : Type} (f : α → Nat) (xs : List α) (init : Nat) :
+theorem le_foldl_max {α : Type} (f : α → Nat) (xs : List α) (init : Nat) :
     init ≤ xs.foldl (fun a x => max a (f x)) init ∧
     ∀ x ∈ xs, f x ≤ xs.foldl (fun a x => max a (f x)) init := by
   induction xs generalizing init with
@@ -2249,20 +2250,20 @@ theorem funding_schedule_order_debit_spec
           mul_le_mul_of_nonneg_right hlen_N (add_nonneg (le_of_lt htq_pos) (le_of_lt hbp_pos))
         linarith [hq5v, hq4v, htot_ge, hsum_d_raw, hsl_eq, hn_tb, hkal']
 
-/-- Master specification for `funding.binary_order_debit` combining soundness, positive admission,
+/-- Master specification for `funding.role_debit` combining soundness, positive admission,
 and mixed per-fill schedule bounds in a single loop induction. -/
-theorem funding_binary_order_debit_spec
+private theorem funding_role_debit_spec
     (order : funding.OrderSpec) (full_payout : num.Q)
     (schedules : Slice fees.FeeSchedule) (grid : num.PosQ)
     (hord : OrderSpecWF order) (hfp : QWF full_payout)
     (hscheds : ∀ s ∈ schedules.val, FeeScheduleWF s) (hgrid : PosQWF grid)
     (hcap : OrderDebitLimbsOk order full_payout schedules grid) :
-    funding.binary_order_debit order full_payout schedules grid ⦃ res =>
+    funding.role_debit order full_payout schedules grid ⦃ res =>
       match res with
       | .None => ¬ OrderSupported order full_payout schedules
       | .Some bound =>
           OrderSupported order full_payout schedules ∧
-          QWF bound ∧
+          QWF bound ∧ 4 * qLimbs bound < Usize.max ∧
           (∀ (s : fees.FeeSchedule) (hs : s ∈ schedules.val) (fills : List (ℕ × ℚ)),
             AdmissibleFills order (absQ full_payout) fills →
             VenueCashOutBounded s (hscheds s hs) order.side
@@ -2281,7 +2282,7 @@ theorem funding_binary_order_debit_spec
                     (((m : ℚ) * absPosQ order.least_fill) * binaryUnitOutlay order.side (absQ full_payout) p + c) ≤
                       (m : ℚ) * one) ⦄ := by
   obtain ⟨B, hB, hslen, hq_lc, hL_lc, hℓ_lc, hpt_lc, hF_lc, hg_lc, hs_lims⟩ := hcap
-  unfold funding.binary_order_debit
+  unfold funding.role_debit
   by_cases hemp_l : schedules.val = []
   · have hemp : core.slice.Slice.is_empty schedules = ok true := by
       simp [core.slice.Slice.is_empty, Slice.length, hemp_l]
@@ -2309,16 +2310,16 @@ theorem funding_binary_order_debit_spec
         obtain ⟨hFpos, hL0, hLF, huwf, hulc, hu_eq⟩ := hou
         apply WP.spec_bind q_zero_spec
         intro q0 ⟨hq0v, hq0wf, hq0lc⟩
-        unfold funding.binary_order_debit_loop
+        unfold funding.role_debit_loop
         have hloop :
-            loop (fun (wt, i) => funding.binary_order_debit_loop.body order.side order.quantity
+            loop (fun (wt, i) => funding.role_debit_loop.body order.side order.quantity
               order.limit order.least_fill order.price_tick full_payout schedules grid n_fills unit_outlay wt i)
               (.Some q0, 0#usize) ⦃ res =>
                 match res with
                 | .None => ¬ (∀ s ∈ schedules.val, ScheduleSupported order.side s)
                 | .Some bound =>
                     (∀ s ∈ schedules.val, ScheduleSupported order.side s) ∧
-                    QWF bound ∧
+                    QWF bound ∧ 4 * qLimbs bound < Usize.max ∧
                     (∀ (s : fees.FeeSchedule) (hs : s ∈ schedules.val) (fills : List (ℕ × ℚ)),
                       AdmissibleFills order (absQ full_payout) fills →
                       VenueCashOutBounded s (hscheds s hs) order.side
@@ -2363,7 +2364,7 @@ theorem funding_binary_order_debit_spec
                               (m : ℚ) * one)))
           · rintro ⟨wt, i⟩ ⟨hile, hinv⟩
             dsimp only at *
-            unfold funding.binary_order_debit_loop.body
+            unfold funding.role_debit_loop.body
             by_cases hlt : i < Slice.len schedules
             · rw [if_pos hlt]
               have hilt : i.val < schedules.val.length := by simpa [Slice.len] using hlt
@@ -2478,8 +2479,8 @@ theorem funding_binary_order_debit_spec
               | None =>
                 simpa [heq, List.take_length] using hinv
               | Some acc =>
-                obtain ⟨hacc_wf, _, hsup_all, hall_j⟩ := hinv
-                refine ⟨by simpa [heq, List.take_length] using hsup_all, hacc_wf, ?_, ?_⟩
+                obtain ⟨hacc_wf, hacc_lc, hsup_all, hall_j⟩ := hinv
+                refine ⟨by simpa [heq, List.take_length] using hsup_all, hacc_wf, by omega, ?_, ?_⟩
                 · intro s hs fills hadm
                   obtain ⟨j, hjlen, hjeq⟩ := List.mem_iff_getElem.mp hs
                   have hjlt : j < i.val := by omega
@@ -2496,9 +2497,380 @@ theorem funding_binary_order_debit_spec
         cases res with
         | None => intro hsup; exact hres hsup.2.2.2.2.2
         | Some bound =>
-          obtain ⟨hsup_all, hbwf, hvc_all, hpf_all⟩ := hres
+          obtain ⟨hsup_all, hbwf, hblc, hvc_all, hpf_all⟩ := hres
           exact ⟨⟨hemp_l, hFpos, hL0, hLF, ⟨N, hqN⟩, hsup_all⟩,
-            hbwf, hvc_all, ⟨N, hqN, hpf_all⟩⟩
+            hbwf, hblc, hvc_all, ⟨N, hqN, hpf_all⟩⟩
+
+/-- A ticket can occur at any fill. The prefix maximum covers every
+ticket rate encountered, even a rate attached to a later maker fill. -/
+private def ticketRate : fees.FeeSchedule → ℚ
+  | .FlatTicket fee => absQ fee
+  | _ => 0
+
+private theorem ticket_pick (fee : fees.FeeSchedule) (t : num.Q) (B : Nat)
+    (large : 64 * B + 128 < Usize.max) (hw : FeeScheduleWF fee)
+    (lim : feeScheduleLimbs fee ≤ B) (tw : QWF t) (tl : qLimbs t ≤ B)
+    (tn : 0 ≤ absQ t) :
+    (match fee with
+     | .Zero => ok t
+     | .PerContract _ _ _ => ok t
+     | .Notional _ _ _ => ok t
+     | .Quadratic _ _ _ => ok t
+     | .QuadraticCumulative _ _ _ _ => ok t
+     | .QuadraticAccumulator _ _ _ => ok t
+     | .FlatTicket f => num.Q.max t f
+     | .MinTicketPerContract _ _ _ _ => ok t
+     | .MinTicketNotional _ _ _ _ => ok t
+     | .TieredNotional _ _ _ => ok t
+     | .CarryFinancing _ _ _ _ => ok t) ⦃ r =>
+      QWF r ∧ qLimbs r ≤ B ∧ absQ t ≤ absQ r ∧ ticketRate fee ≤ absQ r ⦄ := by
+  cases fee <;> try exact (by rw [spec_ok]; exact ⟨tw, tl, le_rfl, tn⟩)
+  case FlatTicket f =>
+    change QWF f at hw
+    change qLimbs f ≤ B at lim
+    refine spec_mono (q_max_spec t f tw hw (by omega)) ?_
+    rintro v ⟨hv, vw, vl⟩
+    rw [hv]
+    exact ⟨vw, by omega, le_max_left .., le_max_right ..⟩
+
+private theorem ticket_max (s : Slice fees.FeeSchedule) (B : Nat)
+    (large : 64 * B + 128 < Usize.max) (len : s.val.length < Usize.max)
+    (wf : ∀ f ∈ s.val, FeeScheduleWF f)
+    (lim : ∀ f ∈ s.val, feeScheduleLimbs f ≤ B ∧ tierLenOk f)
+    (zero : num.Q) (zw : QWF zero) (zl : qLimbs zero = 0) (zv : absQ zero = 0) :
+    funding.binary_order_debit_loop s zero 0#usize ⦃ r =>
+      QWF r ∧ qLimbs r ≤ B ∧ ∀ f ∈ s.val, ticketRate f ≤ absQ r ⦄ := by
+  unfold funding.binary_order_debit_loop
+  apply loop.spec_decr_nat
+    (measure := fun st : num.Q × Std.Usize => s.val.length - st.2.val)
+    (inv := fun st : num.Q × Std.Usize =>
+      st.2.val ≤ s.val.length ∧ QWF st.1 ∧ qLimbs st.1 ≤ B ∧ 0 ≤ absQ st.1 ∧
+      ∀ f ∈ s.val.take st.2.val, ticketRate f ≤ absQ st.1)
+  · rintro ⟨t, i⟩ ⟨hi, tw, tl, tn, covers⟩
+    dsimp only at *
+    unfold funding.binary_order_debit_loop.body
+    by_cases h : i < Slice.len s
+    · rw [ite_eq_left h]
+      have lt : i.val < s.val.length := by simpa [Slice.len] using h
+      have member : s.val[i.val]'lt ∈ s.val := List.getElem_mem lt
+      have idx : Slice.index_usize s i = ok (s.val[i.val]'lt) :=
+        eq_ok_of_spec_eq (Slice.index_usize_spec s i (by simpa [Slice.length] using lt))
+      rw [idx, ok_bind]
+      apply WP.spec_bind (ticket_pick _ t B large (wf _ member) (lim _ member).1 tw tl tn)
+      intro r ⟨rwf, rl, extendsPrevious, coversCurrent⟩
+      apply WP.spec_bind (Usize.add_spec (x := i) (y := 1#usize) (by simp; omega))
+      intro j hj
+      have step : j.val = i.val + 1 := by simpa using hj
+      rw [spec_ok]
+      refine ⟨⟨by rw [step]; omega, rwf, rl, le_trans tn extendsPrevious, ?_⟩, by rw [step]; omega⟩
+      intro f hf
+      change f ∈ s.val.take j.val at hf
+      rw [step, List.take_succ_eq_append_getElem lt, List.mem_append,
+        List.mem_singleton] at hf
+      rcases hf with hf | rfl
+      · exact le_trans (covers _ hf) extendsPrevious
+      · exact coversCurrent
+    · rw [ite_eq_right h, spec_ok]
+      have eq : i.val = s.val.length := by
+        have : ¬ (i.val < s.val.length) := by simpa [Slice.len] using h
+        omega
+      exact ⟨tw, tl, by simpa [eq] using covers⟩
+  · exact ⟨by simp, zw, show qLimbs zero ≤ B by omega, le_of_eq zv.symm, by simp⟩
+
+private theorem ticket_fill (lot unit fee : num.Q) (grid : num.PosQ)
+    (lw : QWF lot) (uw : QWF unit) (fw : QWF fee) (gw : PosQWF grid)
+    (cap : 2 * (qLimbs lot + qLimbs unit + qLimbs fee + 2 * posQLimbs grid) + 16 < Usize.max) :
+    funding.fill_debit lot unit fee grid ⦃ r =>
+      QWF r ∧ qLimbs r ≤ qLimbs lot + qLimbs unit + qLimbs fee + 2 * posQLimbs grid + 3 ∧
+      absQ r = SemArb.World.Rounding.up.apply (absQuantum grid gw)
+        (absQ lot * absQ unit + absQ fee) ⦄ := by
+  unfold funding.fill_debit
+  apply WP.spec_bind (q_mul_spec lot unit lw uw (by omega))
+  intro cost ⟨costV, costW, costL⟩
+  refine spec_mono (funding_least_fill_debit_spec cost fee grid costW fw gw (by omega)) ?_
+  rintro r ⟨rwf, rl, rv⟩
+  exact ⟨rwf, by omega, by rwa [costV] at rv⟩
+
+def isTicket : fees.FeeSchedule → Bool
+  | .FlatTicket _ => true
+  | _ => false
+
+theorem ticket_test (f : fees.FeeSchedule) :
+    (match f with
+      | .Zero => ok false
+      | .PerContract _ _ _ => ok false
+      | .Notional _ _ _ => ok false
+      | .Quadratic _ _ _ => ok false
+      | .QuadraticCumulative _ _ _ _ => ok false
+      | .QuadraticAccumulator _ _ _ => ok false
+      | .FlatTicket _ => ok true
+      | .MinTicketPerContract _ _ _ _ => ok false
+      | .MinTicketNotional _ _ _ _ => ok false
+      | .TieredNotional _ _ _ => ok false
+      | .CarryFinancing _ _ _ _ => ok false) ⦃ b => b = isTicket f ⦄ := by
+  cases f <;> rw [spec_ok] <;> rfl
+
+private def ticketPrincipal (o : funding.OrderSpec) (F : ℚ) : ℚ :=
+  absPosQ o.least_fill * binaryUnitOutlay o.side F (absQ o.limit)
+
+private def coversRole (o : funding.OrderSpec) (F : ℚ) (grid : Quantum)
+    (f : fees.FeeSchedule) (wf : FeeScheduleWF f) (rate : ℚ) : Prop :=
+  IsPerFillSchedule f →
+    ∀ (m : ℕ) (p c : ℚ),
+      1 ≤ m → (∃ t : ℕ, p = (t : ℚ) * absPosQ o.price_tick) →
+      0 ≤ p → p ≤ F →
+      (match o.side with | .Buy => p ≤ absQ o.limit | .Sell => absQ o.limit ≤ p) →
+      venuePerFillFee f wf ((m : ℚ) * absPosQ o.least_fill) p F = some c →
+      Rounding.up.apply grid (((m : ℚ) * absPosQ o.least_fill) *
+        binaryUnitOutlay o.side F p + c) ≤ (m : ℚ) * rate
+
+private theorem coversRole.mono {o : funding.OrderSpec} {F : ℚ} {grid : Quantum}
+    {f : fees.FeeSchedule} {wf : FeeScheduleWF f} {r t : ℚ}
+    (h : coversRole o F grid f wf r) (le : r ≤ t) : coversRole o F grid f wf t := by
+  intro pf m p c hm ht hz hu hl hc
+  exact le_trans (h pf m p c hm ht hz hu hl hc)
+    (mul_le_mul_of_nonneg_left le (Nat.cast_nonneg m))
+
+private def coversPrefix (o : funding.OrderSpec) (F : ℚ) (grid : Quantum)
+    (s : Slice fees.FeeSchedule) (i : ℕ) (r : ℚ) : Prop :=
+  ∀ f ∈ s.val.take i, ∀ hf : FeeScheduleWF f, coversRole o F grid f hf r
+
+private theorem coversPrefix.step {o : funding.OrderSpec} {F : ℚ} {grid : Quantum}
+    {s : Slice fees.FeeSchedule} {i : ℕ} {r t : ℚ}
+    (prior : coversPrefix o F grid s i r) (lt : i < s.val.length) (le : r ≤ t)
+    (last : ∀ wf : FeeScheduleWF s.val[i], coversRole o F grid s.val[i] wf t) :
+    coversPrefix o F grid s (i + 1) t := by
+  intro f member wf
+  rw [List.take_succ_eq_append_getElem lt, List.mem_append, List.mem_singleton] at member
+  rcases member with member | rfl
+  · exact (prior f member wf).mono le
+  · exact last wf
+
+/-- The first charge can occur anywhere. All lots, including earlier
+maker or taker fills, share a common recurring ceiling. The ticket premium
+is the excess over one such lot and is available once in the whole order. -/
+private def ticketEnvelope (o : funding.OrderSpec) (F : ℚ) (grid : Quantum)
+    (s : Slice fees.FeeSchedule) (ticket bound : ℚ) : Prop :=
+  ∃ (N : ℕ) (r : ℚ),
+    absQ o.quantity = (N : ℚ) * absPosQ o.least_fill ∧
+    Rounding.up.apply grid (ticketPrincipal o F) ≤ r ∧
+    coversPrefix o F grid s s.val.length r ∧
+    (N : ℚ) * r + max 0 (Rounding.up.apply grid (ticketPrincipal o F + ticket) - r) ≤ bound
+
+private theorem ticket_tail_spec
+    (o : funding.OrderSpec) (fp : num.Q) (s : Slice fees.FeeSchedule)
+    (g : num.PosQ) (ticket total : num.Q)
+    (ow : OrderSpecWF o) (fw : QWF fp) (sw : ∀ f ∈ s.val, FeeScheduleWF f)
+    (gw : PosQWF g) (tw : QWF ticket) (aw : QWF total)
+    (al : 4 * qLimbs total < Usize.max) (supported : OrderSupported o fp s)
+    (B : Nat) (large : 64 * B + 128 < Usize.max) (len : s.val.length < Usize.max)
+    (ql : qLimbs o.quantity ≤ B) (ll : qLimbs o.limit ≤ B)
+    (el : posQLimbs o.least_fill ≤ B) (pl : posQLimbs o.price_tick ≤ B)
+    (fl : qLimbs fp ≤ B) (gl : posQLimbs g ≤ B) (tl : qLimbs ticket ≤ B)
+    (lim : ∀ f ∈ s.val, feeScheduleLimbs f ≤ B ∧ tierLenOk f) :
+    funding.ticket_tail o fp s g ticket total ⦃ r =>
+      ∃ bound, r = .Some bound ∧ QWF bound ∧ absQ total ≤ absQ bound ∧
+        ticketEnvelope o (absQ fp) (absQuantum g gw) s (absQ ticket) (absQ bound) ⦄ := by
+  unfold funding.ticket_tail
+  obtain ⟨_, fp0, l0, lf, qty, supported⟩ := supported
+  apply WP.spec_bind (funding_binary_unit_outlay_spec o.side o.limit fp ow.2.1 fw (by omega))
+  intro optUnit unitSpec
+  cases optUnit with
+  | None => exact absurd ⟨fp0, l0, lf⟩ unitSpec
+  | Some unit =>
+    obtain ⟨_, _, _, uw, ul, uv⟩ := unitSpec
+    apply WP.spec_bind (funding_least_fills_spec o.quantity o.least_fill ow.1 ow.2.2.1 (by omega))
+    intro optCount countSpec
+    cases optCount with
+    | None => exact absurd qty countSpec
+    | Some count =>
+      obtain ⟨cw, cl, N, nv, qN⟩ := countSpec
+      apply WP.spec_bind (posQ_to_q_spec o.least_fill ow.2.2.1)
+      intro lot ⟨lotV, lotW, lotL⟩
+      apply WP.spec_bind (ticket_fill lot unit ticket g lotW uw tw gw (by omega))
+      intro first ⟨firstW, firstL, firstV⟩
+      simp only [q_clone_eq, posQ_clone_eq, ok_bind]
+      apply WP.spec_bind q_zero_spec
+      intro zero ⟨zv, zw, zl⟩
+      apply WP.spec_bind (ticket_fill lot unit zero g lotW uw zw gw (by omega))
+      intro initial ⟨initialW, initialL, initialV⟩
+      rw [lotV, uv, zv, add_zero] at initialV
+      rw [lotV, uv] at firstV
+      let single := funding.OrderSpec.mk o.side lot o.limit o.least_fill o.price_tick
+      have singleW : OrderSpecWF single := ⟨lotW, ow.2⟩
+      have positiveB := posQLimbs_pos o.least_fill ow.2.2.1
+      unfold funding.ticket_tail_loop
+      apply loop.spec_decr_nat
+        (measure := fun st : num.Q × Std.Usize => s.val.length - st.2.val)
+        (inv := fun st : num.Q × Std.Usize =>
+          st.2.val ≤ s.val.length ∧ QWF st.1 ∧ qLimbs st.1 ≤ 16 * B + 8 ∧
+          absQ initial ≤ absQ st.1 ∧ coversPrefix o (absQ fp) (absQuantum g gw) s st.2.val (absQ st.1))
+      · rintro ⟨recurring, i⟩ ⟨hi, rwf, rl, base, prior⟩
+        dsimp only at *
+        unfold funding.ticket_tail_loop.body
+        by_cases h : i < Slice.len s
+        · rw [ite_eq_left h]
+          have lt : i.val < s.val.length := by simpa [Slice.len] using h
+          have idx : Slice.index_usize s i = ok (s.val[i.val]'lt) :=
+            eq_ok_of_spec_eq (Slice.index_usize_spec s i (by simpa [Slice.length] using lt))
+          rw [idx, ok_bind]
+          set fs := s.val[i.val]'lt
+          have member : fs ∈ s.val := List.getElem_mem lt
+          apply WP.spec_bind (ticket_test fs)
+          rintro b rfl
+          by_cases flat : isTicket fs = true
+          · rw [ite_eq_left flat]
+            apply WP.spec_bind (Usize.add_spec (x := i) (y := 1#usize) (by simp; omega))
+            intro j hj
+            have step : j.val = i.val + 1 := by simpa using hj
+            rw [spec_ok]
+            refine ⟨⟨by rw [step]; omega, rwf, rl, base, ?_⟩, by rw [step]; omega⟩
+            rw [step]
+            apply prior.step lt le_rfl
+            intro wf pf
+            have exclusive : ∀ f, isTicket f = true → ¬ IsPerFillSchedule f := by
+              intro f; cases f <;> simp [isTicket, IsPerFillSchedule]
+            exact absurd pf (exclusive fs flat)
+          · rw [ite_eq_right flat]
+            apply WP.spec_bind q_one_spec
+            intro one ⟨oneV, oneW, oneL⟩
+            have singleQty : absQ single.quantity = ((1 : ℕ) : ℚ) * absPosQ single.least_fill :=
+              by simpa [single] using lotV
+            have singleL : qLimbs single.quantity ≤ B := by
+              change qLimbs lot ≤ B
+              omega
+            apply WP.spec_bind (funding_schedule_order_debit_spec fs (sw fs member)
+              single singleW one unit fp g 1 oneW uw fw gw (by simpa using oneV)
+              singleQty fp0 l0 lf uv B large
+              ⟨singleL, ll, el, pl, fl, gl, by omega, by omega, lim fs member⟩)
+            intro item itemSpec
+            cases item with
+            | None => exact absurd (supported fs member) itemSpec
+            | Some cost =>
+              obtain ⟨_, costW, costL, _, _, atomic⟩ := itemSpec
+              apply WP.spec_bind (q_max_spec recurring cost rwf costW (by omega))
+              intro next ⟨nextV, nextW, nextL⟩
+              apply WP.spec_bind (Usize.add_spec (x := i) (y := 1#usize) (by simp; omega))
+              intro j hj
+              have step : j.val = i.val + 1 := by simpa using hj
+              rw [spec_ok]
+              have old : absQ recurring ≤ absQ next := by rw [nextV]; exact le_max_left ..
+              have limbs : qLimbs next ≤ 16 * B + 8 := by omega
+              refine ⟨⟨by rw [step]; omega, nextW, limbs, le_trans base old, ?_⟩, by rw [step]; omega⟩
+              rw [step]
+              apply prior.step lt old
+              intro wf pf m p c hm ht hz hu hl hc
+              obtain ⟨r, _, costEq, law⟩ := atomic pf
+              have le : r ≤ absQ next := by
+                rw [nextV, costEq, Nat.cast_one, one_mul]
+                exact le_max_right ..
+              exact le_trans (law m p c hm ht hz hu hl hc)
+                (mul_le_mul_of_nonneg_left le (Nat.cast_nonneg m))
+        · rw [ite_eq_right h]
+          have eq : i.val = s.val.length := by
+            have : ¬(i.val < s.val.length) := by simpa [Slice.len] using h
+            omega
+          rw [eq] at prior
+          rw [initialV] at base
+          apply WP.spec_bind (funding_le_q_spec first recurring firstW rwf (by omega))
+          intro less leSpec
+          by_cases le : less = true
+          · rw [ite_eq_left le]
+            apply WP.spec_bind (q_mul_spec count recurring cw rwf (by omega))
+            intro mixed ⟨mv, mw, ml⟩
+            apply WP.spec_bind (q_max_spec total mixed aw mw (by omega))
+            intro bound ⟨bv, bw, bl⟩
+            rw [spec_ok]
+            refine ⟨bound, rfl, bw, by rw [bv]; exact le_max_left .., N, absQ recurring, qN, base, prior, ?_⟩
+            rw [ticketPrincipal, ← firstV, max_eq_left (sub_nonpos.mpr (leSpec.mp le)),
+              add_zero, bv, mv, nv]
+            exact le_max_right ..
+          · rw [ite_eq_right le]
+            simp only [Aeneas.Std.bind_assoc]
+            apply WP.spec_bind q_one_spec
+            intro one ⟨ov, owf, ol⟩
+            apply WP.spec_bind (q_sub_spec count one cw owf (by omega))
+            intro tail ⟨tv, twf, tlc⟩
+            apply WP.spec_bind (q_mul_spec tail recurring twf rwf (by omega))
+            intro amount ⟨av, awf, alc⟩
+            apply WP.spec_bind (q_add_spec first amount firstW awf (by omega))
+            intro mixed ⟨mv, mw, ml⟩
+            apply WP.spec_bind (q_max_spec total mixed aw mw (by omega))
+            intro bound ⟨bv, bw, bl⟩
+            rw [spec_ok]
+            refine ⟨bound, rfl, bw, by rw [bv]; exact le_max_left .., N, absQ recurring, qN, base, prior, ?_⟩
+            have gt : absQ recurring < absQ first := lt_of_not_ge (mt leSpec.mpr le)
+            rw [ticketPrincipal, ← firstV, max_eq_right (sub_nonneg.mpr gt.le), bv, mv, av, tv, ov, nv]
+            apply le_trans _ (le_max_right ..)
+            exact le_of_eq (by ring)
+      · exact ⟨by simp, initialW, show qLimbs initial ≤ 16 * B + 8 by omega,
+          le_rfl, by simp [coversPrefix]⟩
+
+theorem funding_binary_order_debit_spec
+    (order : funding.OrderSpec) (full_payout : num.Q)
+    (schedules : Slice fees.FeeSchedule) (grid : num.PosQ)
+    (hord : OrderSpecWF order) (hfp : QWF full_payout)
+    (hscheds : ∀ s ∈ schedules.val, FeeScheduleWF s) (hgrid : PosQWF grid)
+    (hcap : OrderDebitLimbsOk order full_payout schedules grid) :
+    funding.binary_order_debit order full_payout schedules grid ⦃ res =>
+      match res with
+      | .None => ¬ OrderSupported order full_payout schedules
+      | .Some bound =>
+          OrderSupported order full_payout schedules ∧
+          QWF bound ∧
+          (∀ (s : fees.FeeSchedule) (hs : s ∈ schedules.val) (fills : List (ℕ × ℚ)),
+            AdmissibleFills order (absQ full_payout) fills →
+            VenueCashOutBounded s (hscheds s hs) order.side
+              (absPosQ order.least_fill) (absQ full_payout)
+              (absQuantum grid hgrid) fills (absQ bound)) ∧
+          (∃ N : ℕ, absQ order.quantity = (N : ℚ) * absPosQ order.least_fill ∧
+            ∀ (s : fees.FeeSchedule) (hs : s ∈ schedules.val),
+              IsPerFillSchedule s →
+              ∃ one : ℚ, 0 ≤ one ∧ (N : ℚ) * one ≤ absQ bound ∧
+                ∀ (m : ℕ) (p c : ℚ),
+                  1 ≤ m → (∃ t : ℕ, p = (t : ℚ) * absPosQ order.price_tick) →
+                  0 ≤ p → p ≤ absQ full_payout →
+                  (match order.side with | .Buy => p ≤ absQ order.limit | .Sell => absQ order.limit ≤ p) →
+                  venuePerFillFee s (hscheds s hs) ((m : ℚ) * absPosQ order.least_fill) p (absQ full_payout) = some c →
+                  SemArb.World.Rounding.up.apply (absQuantum grid hgrid)
+                    (((m : ℚ) * absPosQ order.least_fill) * binaryUnitOutlay order.side (absQ full_payout) p + c) ≤
+                      (m : ℚ) * one) ⦄ := by
+  unfold funding.binary_order_debit
+  apply WP.spec_bind (funding_role_debit_spec order full_payout schedules grid hord hfp hscheds hgrid hcap)
+  intro base baseSpec
+  cases base with
+  | None => rw [spec_ok]; exact baseSpec
+  | Some total =>
+    obtain ⟨supported, tw, tl, cash, N, qN, perFill⟩ := baseSpec
+    dsimp only
+    by_cases multiple : Slice.len schedules > 1#usize
+    · rw [ite_eq_left multiple]
+      obtain ⟨B, large, len, ql, ll, el, pl, fl, gl, lim⟩ := hcap
+      apply WP.spec_bind (posQ_to_q_spec order.least_fill hord.2.2.1)
+      intro lot ⟨lotV, lotW, lotL⟩
+      apply WP.spec_bind (funding_le_q_spec order.quantity lot hord.1 lotW (by omega))
+      intro small test
+      by_cases one : small = true
+      · rw [ite_eq_left one, spec_ok]; exact ⟨supported, tw, cash, N, qN, perFill⟩
+      · rw [ite_eq_right one]
+        apply WP.spec_bind q_zero_spec
+        intro zero ⟨zv, zw, zl⟩
+        apply WP.spec_bind (ticket_max schedules B large len hscheds lim zero zw zl zv)
+        intro ticket ⟨hw, hl, covers⟩
+        apply WP.spec_bind (q_is_positive_spec ticket hw)
+        intro positive posSpec
+        by_cases any : positive = true
+        · rw [ite_eq_left any]
+          refine spec_mono (ticket_tail_spec order full_payout schedules grid ticket total
+            hord hfp hscheds hgrid hw tw tl supported B large len ql ll el pl fl gl hl lim) ?_
+          rintro _ ⟨bound, rfl, bw, ge, _⟩
+          refine ⟨supported, bw, fun f hf fills ha => (cash f hf fills ha).mono ge,
+            N, qN, ?_⟩
+          intro f hf hp
+          obtain ⟨rate, hn, bounded, law⟩ := perFill f hf hp
+          exact ⟨rate, hn, le_trans bounded ge, law⟩
+        · rw [ite_eq_right any, spec_ok]; exact ⟨supported, tw, cash, N, qN, perFill⟩
+    · rw [ite_eq_right multiple, spec_ok]; exact ⟨supported, tw, cash, N, qN, perFill⟩
 
 /-! ### Main public theorems for `exact::funding::binary_order_debit` -/
 
@@ -2681,6 +3053,174 @@ theorem binary_order_debit_mixed_per_fill_sound
         _ ≤ (N : ℚ) * (absQ bound / (N : ℚ)) := mul_le_mul_of_nonneg_right hsum_N hb_nn
         _ = absQ bound := by rw [mul_comm, hA_bound]
 
+
+/-- A maker/taker path can have different roles, prices and fill sizes.
+`ticket` marks the one fill on which the venue assesses the order charge.
+An uncharged ticket fill still incurs its own principal rounding. -/
+structure RoleFill where
+  lots : ℕ
+  price : ℚ
+  charge : ℚ
+  ticket : Bool
+
+namespace RoleFill
+
+def ticketCount (f : RoleFill) : ℕ := if f.ticket then 1 else 0
+
+def debit (o : funding.OrderSpec) (F : ℚ) (g : Quantum) (f : RoleFill) : ℚ :=
+  Rounding.up.apply g (((f.lots : ℚ) * absPosQ o.least_fill) *
+    binaryUnitOutlay o.side F f.price + f.charge)
+
+def admissible (o : funding.OrderSpec) (F : ℚ) (s : Slice fees.FeeSchedule)
+    (f : RoleFill) : Prop :=
+  1 ≤ f.lots ∧
+  (∃ t : ℕ, f.price = (t : ℚ) * absPosQ o.price_tick) ∧
+  0 ≤ f.price ∧ f.price ≤ F ∧
+  (match o.side with | .Buy => f.price ≤ absQ o.limit | .Sell => absQ o.limit ≤ f.price) ∧
+  if f.ticket then
+    ∃ fee, fees.FeeSchedule.FlatTicket fee ∈ s.val ∧ f.charge = absQ fee
+  else
+    f.charge = 0 ∨
+    ∃ role ∈ s.val, ∃ wf : FeeScheduleWF role, IsPerFillSchedule role ∧
+      venuePerFillFee role wf ((f.lots : ℚ) * absPosQ o.least_fill) f.price F = some f.charge
+
+private theorem ceil_add_le (g : Quantum) (x y : ℚ) :
+    Rounding.up.apply g (x + y) ≤ Rounding.up.apply g x + Rounding.up.apply g y := by
+  let k := ⌈y / g.val⌉
+  have le : y ≤ (k : ℚ) * g.val := (div_le_iff₀ g.pos).mp (Int.le_ceil _)
+  have eq : Rounding.up.apply g y = (k : ℚ) * g.val := by
+    simp only [Rounding.apply, Rounding.steps, k, mul_comm]
+  rw [eq, ← roundUp_add_int_mul]
+  exact roundUp_mono g (add_le_add_right le x)
+
+private theorem cost (o : funding.OrderSpec) (F : ℚ) (s : Slice fees.FeeSchedule)
+    (g : Quantum) (ticketRateMax r : ℚ)
+    (lot : 0 < absPosQ o.least_fill)
+    (base : Rounding.up.apply g (ticketPrincipal o F) ≤ r)
+    (rates : coversPrefix o F g s s.val.length r)
+    (cap : ∀ f ∈ s.val, ticketRate f ≤ ticketRateMax)
+    {f : RoleFill} (valid : f.admissible o F s) :
+    f.debit o F g ≤ (f.lots : ℚ) * r +
+      (f.ticketCount : ℚ) * max 0 (Rounding.up.apply g
+        (ticketPrincipal o F + ticketRateMax) - r) := by
+  obtain ⟨count, tick, p0, pf, limit, fee⟩ := valid
+  have principal :
+      ((f.lots : ℚ) * absPosQ o.least_fill) * binaryUnitOutlay o.side F f.price ≤
+        (f.lots : ℚ) * ticketPrincipal o F := by
+    rw [mul_assoc]
+    exact mul_le_mul_of_nonneg_left (mul_le_mul_of_nonneg_left
+      (binaryUnitOutlay_mono o.side limit) lot.le) (Nat.cast_nonneg _)
+  unfold debit
+  by_cases once : f.ticket = true
+  · rw [ite_eq_left once] at fee
+    obtain ⟨amount, present, charge⟩ := fee
+    have le : f.charge ≤ ticketRateMax := by rw [charge]; exact cap _ present
+    let k := f.lots - 1
+    have lots : (f.lots : ℚ) = (k : ℚ) + 1 := by exact_mod_cast (show f.lots = k + 1 by omega)
+    have step := add_le_add principal le
+    have shift : (f.lots : ℚ) * ticketPrincipal o F + ticketRateMax =
+        ticketPrincipal o F + ticketRateMax + (k : ℚ) * ticketPrincipal o F := by
+      rw [lots]; ring
+    rw [shift] at step
+    refine le_trans (roundUp_mono g step) (le_trans (ceil_add_le g _ _) ?_)
+    have tail := le_trans (roundUp_nat_mul_le g k _) (mul_le_mul_of_nonneg_left base (Nat.cast_nonneg k))
+    simp only [ticketCount, once, ↓reduceIte, Nat.cast_one, one_mul, lots]
+    linarith [le_max_right (0 : ℚ) (Rounding.up.apply g (ticketPrincipal o F + ticketRateMax) - r)]
+  · rw [ite_eq_right once] at fee
+    simp only [ticketCount, ite_eq_right once, Nat.cast_zero, zero_mul, add_zero]
+    rcases fee with free | ⟨role, present, wf, perFill, bill⟩
+    · rw [free, add_zero]
+      exact le_trans (roundUp_mono g principal)
+        (le_trans (roundUp_nat_mul_le g f.lots _) (mul_le_mul_of_nonneg_left base (Nat.cast_nonneg _)))
+    · exact rates role (by simpa using present) wf perFill _ _ _ count tick p0 pf limit bill
+
+private theorem sum_cost (o : funding.OrderSpec) (F : ℚ) (s : Slice fees.FeeSchedule)
+    (g : Quantum) (ticketRateMax bound : ℚ)
+    (lot : 0 < absPosQ o.least_fill) (low : 0 ≤ absQ o.limit) (high : absQ o.limit ≤ F)
+    (envelope : ticketEnvelope o F g s ticketRateMax bound)
+    (cap : ∀ f ∈ s.val, ticketRate f ≤ ticketRateMax)
+    (fills : List RoleFill)
+    (valid : ∀ f ∈ fills, f.admissible o F s)
+    (size : ((fills.map lots).sum : ℚ) * absPosQ o.least_fill ≤ absQ o.quantity)
+    (once : (fills.map ticketCount).sum ≤ 1) :
+    (fills.map (debit o F g)).sum ≤ bound := by
+  obtain ⟨n, r, qty, base, rates, ceiling⟩ := envelope
+  have nle : ((fills.map lots).sum : ℚ) ≤ n := by
+    rw [qty] at size
+    exact le_of_mul_le_mul_right size lot
+  have nonneg : 0 ≤ r := by
+    have principal : 0 ≤ ticketPrincipal o F := mul_nonneg lot.le (binaryUnitOutlay_nonneg o.side low high)
+    have le := le_trans (roundUp_mono g principal) base
+    simpa [Rounding.apply, Rounding.steps] using le
+  let premium := max 0 (Rounding.up.apply g (ticketPrincipal o F + ticketRateMax) - r)
+  have path : ∀ xs : List RoleFill, (∀ f ∈ xs, f.admissible o F s) →
+      (xs.map (debit o F g)).sum ≤ ((xs.map lots).sum : ℚ) * r +
+        ((xs.map ticketCount).sum : ℚ) * premium := by
+    intro xs ok
+    induction xs with
+    | nil => simp
+    | cons f xs ih =>
+      have head := cost o F s g ticketRateMax r lot base rates cap (ok f (List.mem_cons_self ..))
+      have tail := ih (fun x hx => ok x (List.mem_cons_of_mem f hx))
+      simp only [List.map_cons, List.sum_cons, Nat.cast_add, add_mul]
+      unfold premium at *
+      linarith
+  have ticketLe : ((fills.map ticketCount).sum : ℚ) ≤ 1 := by exact_mod_cast once
+  have cash := mul_le_mul_of_nonneg_right nle nonneg
+  have flat := mul_le_mul_of_nonneg_right ticketLe (show 0 ≤ premium from le_max_left ..)
+  rw [one_mul] at flat
+  exact le_trans (path fills valid) (le_trans (add_le_add cash flat) ceiling)
+
+end RoleFill
+
+/-- A positive flat charge mixed with other roles on a multi-lot order.
+The order can stop after any partial prefix. No assumption on which
+execution pays the ticket or on the order of prices and roles is needed. -/
+theorem binary_order_debit_mixed_ticket_sound
+    (o : funding.OrderSpec) (fp : num.Q) (s : Slice fees.FeeSchedule) (g : num.PosQ)
+    (ow : OrderSpecWF o) (fw : QWF fp) (sw : ∀ f ∈ s.val, FeeScheduleWF f)
+    (gw : PosQWF g) (bounds : OrderDebitLimbsOk o fp s g)
+    (many : 1 < s.val.length) (largeOrder : absPosQ o.least_fill < absQ o.quantity)
+    (positive : ∃ fee, fees.FeeSchedule.FlatTicket fee ∈ s.val ∧ 0 < absQ fee) :
+    funding.binary_order_debit o fp s g ⦃ res =>
+      match res with
+      | .None => True
+      | .Some bound => ∀ fills : List RoleFill,
+          (∀ f ∈ fills, f.admissible o (absQ fp) s) →
+          ((fills.map RoleFill.lots).sum : ℚ) * absPosQ o.least_fill ≤ absQ o.quantity →
+          (fills.map RoleFill.ticketCount).sum ≤ 1 →
+          (fills.map (RoleFill.debit o (absQ fp) (absQuantum g gw))).sum ≤ absQ bound ⦄ := by
+  unfold funding.binary_order_debit
+  apply WP.spec_bind (funding_role_debit_spec o fp s g ow fw sw gw bounds)
+  intro base baseSpec
+  cases base with
+  | None => rw [spec_ok]; trivial
+  | Some total =>
+    obtain ⟨supported, tw, tl, _⟩ := baseSpec
+    dsimp only
+    have multiple : Slice.len s > 1#usize := by simpa [Slice.len] using many
+    rw [ite_eq_left multiple]
+    obtain ⟨B, large, len, ql, ll, el, pl, fl, gl, lim⟩ := bounds
+    apply WP.spec_bind (posQ_to_q_spec o.least_fill ow.2.2.1)
+    intro lot ⟨lotV, lotW, lotL⟩
+    apply WP.spec_bind (funding_le_q_spec o.quantity lot ow.1 lotW (by omega))
+    intro small test
+    have gt : small ≠ true := mt test.mp (by rw [lotV]; exact not_le.mpr largeOrder)
+    rw [ite_eq_right gt]
+    apply WP.spec_bind q_zero_spec
+    intro zero ⟨zv, zw, zl⟩
+    apply WP.spec_bind (ticket_max s B large len sw lim zero zw zl zv)
+    intro ticket ⟨hw, hl, covers⟩
+    apply WP.spec_bind (q_is_positive_spec ticket hw)
+    intro charged posSpec
+    obtain ⟨fee, member, pos⟩ := positive
+    have yes := posSpec.mpr (lt_of_lt_of_le pos (covers _ member))
+    rw [ite_eq_left yes]
+    refine spec_mono (ticket_tail_spec o fp s g ticket total
+      ow fw sw gw hw tw tl supported B large len ql ll el pl fl gl hl lim) ?_
+    rintro _ ⟨bound, rfl, _, _, envelope⟩
+    exact RoleFill.sum_cost o (absQ fp) s (absQuantum g gw) (absQ ticket) (absQ bound)
+      (absPosQ_pos o.least_fill ow.2.2.1) supported.2.2.1 supported.2.2.2.1 envelope covers
 
 end Funding
 end Realization

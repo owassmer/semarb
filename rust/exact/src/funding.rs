@@ -968,10 +968,9 @@ fn schedule_order_debit(
     }
 }
 
-/// Worst-case total debit of a binary-contract order across all partitions into `least_fill`
-/// increments, all price-improving fills, and all admissible fee roles, aligned up to the keeper's
-/// balance `grid`. Returns `Opt::None` if `schedules` is empty or any precondition fails.
-pub fn binary_order_debit(
+/// Envelope for a single role and for interleavings of per-fill
+/// roles. Order-wide charges must also cover changes of role.
+fn role_debit(
     order: &OrderSpec,
     full_payout: &Q,
     schedules: &[FeeSchedule],
@@ -1003,6 +1002,100 @@ pub fn binary_order_debit(
         i += 1;
     }
     worst_total
+}
+
+/// A fixed ticket can coexist with independently charged fills of
+/// another role. Split out one least fill bearing the ticket (wherever
+/// it occurs) and cover every other least fill at the largest recurring
+/// debit. For a ticket-only fragment of k lots, upward-aligned principal
+/// for k - 1 lots plus the single ticket lot covers its aligned posting.
+fn ticket_tail(
+    order: &OrderSpec,
+    full_payout: &Q,
+    schedules: &[FeeSchedule],
+    grid: &PosQ,
+    ticket: &Q,
+    total: &Q,
+) -> Opt<Q> {
+    let unit = match binary_unit_outlay(order.side, &order.limit, full_payout) {
+        Opt::None => return Opt::None,
+        Opt::Some { value } => value,
+    };
+    let n = match least_fills(&order.quantity, &order.least_fill) {
+        Opt::None => return Opt::None,
+        Opt::Some { value } => value,
+    };
+    let lot = order.least_fill.to_q();
+    let first = fill_debit(&lot, &unit, ticket, grid);
+    let one = OrderSpec {
+        quantity: lot.clone(),
+        side: order.side,
+        limit: order.limit.clone(),
+        least_fill: order.least_fill.clone(),
+        price_tick: order.price_tick.clone(),
+    };
+    let mut repeat = fill_debit(&lot, &unit, &Q::zero(), grid);
+    let mut i = 0;
+    while i < schedules.len() {
+        let s = &schedules[i];
+        if !matches!(s, FeeSchedule::FlatTicket { .. }) {
+            match schedule_order_debit(s, &one, &Q::one(), &unit, full_payout, grid) {
+                Opt::Some { value } => repeat = repeat.max(&value),
+                Opt::None => return Opt::None,
+            }
+        }
+        i += 1;
+    }
+    let mixed = if le_q(&first, &repeat) {
+        n.mul(&repeat)
+    } else {
+        first.add(&n.sub(&Q::one()).mul(&repeat))
+    };
+    Opt::Some {
+        value: total.max(&mixed),
+    }
+}
+
+/// Worst-case total debit across all least-fill partitions, improving
+/// prices and reachable roles. A per-order ticket is charged once.
+pub fn binary_order_debit(
+    order: &OrderSpec,
+    full_payout: &Q,
+    schedules: &[FeeSchedule],
+    grid: &PosQ,
+) -> Opt<Q> {
+    let total = match role_debit(order, full_payout, schedules, grid) {
+        Opt::None => return Opt::None,
+        Opt::Some { value } => value,
+    };
+    if schedules.len() > 1 && !le_q(&order.quantity, &order.least_fill.to_q()) {
+        let mut ticket = Q::zero();
+        let mut i = 0;
+        while i < schedules.len() {
+            if let FeeSchedule::FlatTicket { fee } = &schedules[i] {
+                ticket = ticket.max(fee);
+            }
+            i += 1;
+        }
+        if ticket.is_positive() {
+            return ticket_tail(order, full_payout, schedules, grid, &ticket, &total);
+        }
+    }
+    Opt::Some { value: total }
+}
+
+/// A linear minorant of the gross reservation across smaller positive
+/// grid quantities, expressed at the reference count. Each role cap is
+/// an upward-aligned affine charge with nonnegative intercept, or the
+/// product of a whole count and a least-fill debit. Remove at most one
+/// final grid increment before prorating. When the full reservation
+/// saturates the subadditive single-lot bound, all prefixes do as well.
+pub fn scalable_debit(count: &Q, single: &Q, principal: &Q, reserve: &Q, grid: &PosQ) -> Q {
+    if le_q(&count.mul(single), reserve) {
+        reserve.clone()
+    } else {
+        principal.max(&reserve.sub(&grid.to_q()))
+    }
 }
 
 /// The reserves summed so far, and any positive invalid reason if a reserve was missing/negative.
@@ -1178,7 +1271,7 @@ pub fn check_loss_room(
 #[cfg(test)]
 mod tests {
     use super::{
-        binary_order_debit, check_loss_room, fill_debit, funded, least_fills, worst_debit, Funded,
+        binary_order_debit, check_loss_room, fill_debit, funded, least_fills, scalable_debit, worst_debit, Funded,
         FundingInvalid, LossInvalid, LossRoom, OrderSpec,
     };
     use crate::amount::Rounding;
@@ -1267,6 +1360,43 @@ mod tests {
         assert!(buy.reserve.quote == ratio(1039, 100));
         assert!(spot_loss(&buy.reserve, &Opt::None) == some(buy.reserve.quote.clone()));
         assert!(spot_loss(&buy.reserve, &some(Q::zero())) == Opt::None);
+        let per = FeeSchedule::PerContract {
+            rate: ratio(1, 10), rounding: Rounding::Up, quantum: grid.clone(),
+        };
+        let mut mixed = [per, fees[1].clone()];
+        for _ in 0..2 {
+            let Opt::Some { value } = spot_partition(&order, &lot, &mixed, &grid, &Opt::None, false)
+                else { panic!("mixed ticket") };
+            // 3 * 2.46 principal + one 3.01 ticket + two 0.10 fills.
+            assert!(value.reserve.quote == ratio(1059, 100));
+            mixed.reverse();
+        }
+    }
+
+    #[test]
+    fn conversion_thresholds_distinguish_exact_and_strict_coverage() {
+        use super::{transfer::Conversion, LotRange};
+        // SOL-INR at 334424 and the taker fraction in the captured
+        // transaction_summary. This exercises the rate as a counterfactual.
+        let raw = Conversion {
+            spend: PosQ::of(PosMag::from_u64(587443).unwrap(), PosMag::from_u64(100000).unwrap()),
+            receive: quantum(1000),
+            lots: LotRange { first: Q::from_u64(2), last: Q::from_u64(42) },
+        };
+        let rate = ratio(9,1000);
+        let Opt::Some { value: ask } = raw.charged(Side::Buy, &rate) else { panic!("buy") };
+        let Opt::Some { value: last } = ask.at(&Q::from_u64(42)) else { panic!("lot") };
+        assert!(last.paid == ratio(587443 * 42 * 1009,100000000));
+        assert!(last.delivered == ratio(42,1000));
+        assert!(ask.through(&last.paid) == ask.require(&last.delivered));
+        assert!(ask.above(&last.delivered) == Opt::None);
+        assert!(ask.below(&last.paid) == ask.at(&Q::from_u64(41)));
+        assert!(ask.above(&ratio(411,10000)) == ask.at(&Q::from_u64(42)));
+        let sold = Conversion { spend: raw.receive, receive: raw.spend, lots: raw.lots };
+        let Opt::Some { value: bid } = sold.charged(Side::Sell, &rate) else { panic!("sell") };
+        assert!(bid.receive.to_q() == ratio(587443 * 991,100000000));
+        assert!(sold.charged(Side::Sell, &Q::one()) == Opt::None);
+        assert!(sold.charged(Side::Sell, &rate.neg()) == Opt::None);
     }
 
     #[test]
@@ -1618,6 +1748,54 @@ mod tests {
         let actual = fill_debit(&Q::one(), &ratio(80, 100), &better_fee, &grid);
         assert!(actual == ratio(91, 100));
         assert!(matches!(bound.compare(&actual), Cmp::Greater | Cmp::Equal));
+    }
+
+    #[test]
+    fn binary_ticket_and_fill_roles_share_one_reservation() {
+        let grid = quantum(100);
+        let ticket = FeeSchedule::FlatTicket { fee: Q::one() };
+        let unit = FeeSchedule::PerContract {
+            rate: ratio(1, 100),
+            rounding: Rounding::Up,
+            quantum: grid.clone(),
+        };
+        let mut order = OrderSpec {
+            side: Side::Buy,
+            quantity: Q::from_u64(10),
+            limit: ratio(43, 100),
+            least_fill: PosQ::one(),
+            price_tick: grid.clone(),
+        };
+        // Nine independent 44-cent fills and one $1.43 ticket. Either
+        // role alone costs less ($4.40 or $5.30).
+        for roles in [
+            [ticket.clone(), unit.clone()],
+            [unit.clone(), ticket.clone()],
+        ] {
+            for n in 1..=10 {
+                order.quantity = Q::from_u64(n);
+                let mixed = ratio(99 + 44 * n, 100);
+                assert!(binary_order_debit(&order, &Q::one(), &roles, &grid) == some(mixed));
+            }
+        }
+        let flat = binary_order_debit(&order, &Q::one(), &[ticket.clone(), ticket], &grid);
+        assert!(flat == some(ratio(530, 100)));
+        let proportional = scalable_debit(
+            &order.quantity,
+            &ratio(44, 100),
+            &ratio(43, 10),
+            &ratio(44, 10),
+            &grid,
+        );
+        assert!(proportional == ratio(44, 10));
+        let mixed = scalable_debit(
+            &order.quantity,
+            &ratio(143, 100),
+            &ratio(43, 10),
+            &ratio(539, 100),
+            &grid,
+        );
+        assert!(mixed == ratio(538, 100));
     }
 
     #[test]

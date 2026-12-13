@@ -2386,6 +2386,31 @@ fn native_term_controls(kalshi: &[u8], ibkr: &[u8]) -> BTreeSet<String> {
     assert!(payout(kalshi) == Q::one());
     tested.insert(id.to_owned());
 
+    let id = "ibkr.cfbtc_trading_close";
+    let close = |raw: &[u8]| {
+        let mut fold = intake::Fold::new();
+        fold.load_venue_terms_bytes(raw).unwrap();
+        let term = fold.view().venue_terms()[&("ibkr".to_owned(), id.to_owned())].clone();
+        let citation = &term.provenance[0];
+        let document = view::RetainedSourceDocument::from_bytes(
+            Source::of(Scoped::of(b"governing-document", citation.doc_key.as_bytes())),
+            fs::read(evidence_dir().join(&citation.file)).unwrap(),
+        );
+        fold.view_mut().apply(0, stamp(0), &document.into_event());
+        let receipt = include_bytes!("../../../rows/evidence/fixtures/ibkr/cfbtc-contract.pb");
+        replay_frames(&mut fold, "ibkr", &[("tws/v228", receipt)]);
+        let listing = fold.view().resolved_listings().next().unwrap();
+        let view::ScheduledTradingClose::Declared(instant) = listing.scheduled_trading_close() else {
+            panic!("missing product schedule")
+        };
+        instant
+    };
+    let mutated = mutate_term(ibkr, id, |t| t["rule"]["field"] = json!("broker last trade"));
+    assert!(close(ibkr).ticks_ns() == utc("2026-12-13T06:00:00Z").ticks_ns());
+    assert!(close(&mutated).ticks_ns() == utc("2026-12-13T22:15:00Z").ticks_ns());
+    assert!(close(ibkr).ticks_ns() == utc("2026-12-13T06:00:00Z").ticks_ns());
+    assert!(tested.insert(id.to_owned()));
+
     let receipts = include_str!("../src/economic/fixtures/option-series.jsonl")
         .lines()
         .map(|line| serde_json::from_str::<Value>(line).unwrap())

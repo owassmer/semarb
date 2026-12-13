@@ -5,11 +5,12 @@
 //! completion with probability one is such a witness. The caller must NOT
 //! use it when additional restrictions can exclude that distribution.
 use crate::qmath::{q_cmp, q_div, q_dot, ProposerError};
-use crate::sparse_portfolio::solve_with_slack_basis;
 use exact::growth_certificate::probability_law;
 use exact::num::Q;
-use exact::sparse::{SparseCoefficient, SparseMatrix};
 use std::collections::BTreeSet;
+
+mod separator;
+pub use separator::{Column, Coupling, Exposure};
 
 type Result<T> = std::result::Result<T, ProposerError>;
 fn invalid(s: &str) -> ProposerError {
@@ -49,7 +50,8 @@ impl Completion {
                     .collect::<Result<Vec<_>>>()
             })
             .collect::<Result<Vec<_>>>()?;
-        let separator = mixture(&columns, laws.len())?;
+        let groups = (0..columns.len()).collect::<Vec<_>>();
+        let separator = separator::mixture(&columns, laws.len(), &groups)?;
         Ok(Self {
             columns,
             separator,
@@ -126,52 +128,4 @@ impl Completion {
     pub fn bound(&self, selected: &[usize], optional: &[usize]) -> Result<Bound> {
         self.bound_box(&Self::tickets(selected, optional))
     }
-}
-
-/// Solve once for a separating distribution across the whole family. Its
-/// validity below does not rely on optimality of the proposed separator.
-fn mixture(columns: &[Vec<Q>], laws: usize) -> Result<Vec<Q>> {
-    if laws == 1 {
-        return Ok(vec![Q::one()]);
-    }
-    let n = columns.len();
-    let rows = laws + n;
-    let native = n + 1;
-    let mut a = SparseMatrix {
-        rows,
-        columns: native + rows,
-        coefficients: vec![],
-    };
-    let mut b = vec![Q::zero(); rows];
-    let mut c = vec![Q::zero(); a.columns];
-    c[n] = Q::one().neg();
-    for (row, rhs) in b.iter_mut().enumerate() {
-        let mut add = |column, value: Q| {
-            if !value.is_zero() {
-                a.coefficients
-                    .push(SparseCoefficient { row, column, value });
-            }
-        };
-        if row < laws {
-            for (j, x) in columns.iter().enumerate() {
-                add(j, x[row].neg());
-            }
-            add(n, Q::one());
-        } else {
-            add(row - laws, Q::one());
-            *rhs = Q::one();
-        }
-        add(native + row, Q::one());
-    }
-    let solution = solve_with_slack_basis(&a, &b, &c, native)?;
-    let total = solution.dual[..laws]
-        .iter()
-        .fold(Q::zero(), |x, y| x.sub(y));
-    if !total.is_positive() {
-        return Err(invalid("missing dual separator"));
-    }
-    solution.dual[..laws]
-        .iter()
-        .map(|x| q_div(&x.neg(), &total))
-        .collect()
 }

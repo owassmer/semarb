@@ -109,6 +109,43 @@ fn successor_value_changes_the_first_action_without_reselecting_the_law() {
 }
 
 #[test]
+fn an_ex_ante_gain_cannot_spend_a_command_declined_after_the_signal() {
+    let (mut model, horizon) = case();
+    // Both persistent laws reach the same report. Under the first, a
+    // change wins. Under the second it loses, even though that law has
+    // ample slack in the opening contrast. A maximin solve at time zero
+    // alone would consume the slack and choose the change.
+    model.laws[1].probabilities[1] = vec![Q::one(), Q::zero()];
+    let fixed = [Q::zero(), Q::one(), Q::zero(), Q::one(), Q::one(), Q::zero()];
+    let tempting = [Q::zero(), Q::one(), Q::one(), Q::zero(), Q::one(), Q::zero()];
+    let floors = [Q::zero(), Q::one()];
+    let gap = qu(1, 1_000_000);
+    let query = Intervention {
+        model: &model,
+        start: 0,
+        horizon: &horizon,
+        first: 1,
+        reference: Reference::Continue { fixed: &fixed, paired_nats: &floors, admissible:&[true;6] },
+    };
+    let change = conditional_changes(&model, 0, &horizon, 12, &tempting, &fixed).unwrap();
+    assert_eq!(change[&2].reaching_laws, 2);
+    assert!(change[&2].upper_nats.is_negative());
+    let plan = solve_causal(&query, 12, &gap).unwrap();
+    assert!(plan.action_probability == fixed);
+    assert!(plan.lower_rate.is_zero() && plan.upper_rate.is_zero());
+    let mut incomplete = plan.clone();
+    let blocked = incomplete.proof.iter_mut().find_map(|p| match p {
+        DomainProof::NoImprovement(i) => Some(i),
+        DomainProof::Split(_) | DomainProof::Bound(_) | DomainProof::Ineligible(_) => None,
+    }).expect("a forced, conditionally losing change");
+    *blocked = 0;
+    assert!(verify_causal(&query, 12, &gap, &incomplete).is_err());
+    let mut forged = plan;
+    forged.action_probability = tempting.into();
+    assert!(verify_causal(&query, 12, &gap, &forged).is_err());
+}
+
+#[test]
 fn deterministic_first_command_is_priced_against_hold_with_every_successor_covered() {
     let (mut m, horizon) = case();
     let gap = qu(1, 1_000_000);
@@ -135,13 +172,36 @@ fn deterministic_first_command_is_priced_against_hold_with_every_successor_cover
     let floors = [qu(1,1_000_000_000),qu(1,1_000_000_000)];
     let rival = [qu(1,1_000_000),qu(1,1_000_000)];
     let funded = Intervention { reference: Reference::Continue {
-        fixed: &fixed, paired_nats: &floors,
+        fixed: &fixed, paired_nats: &floors, admissible: &[true; 6],
     }, ..open };
     let idle = Intervention { reference: Reference::Continue {
-        fixed: &hold, paired_nats: &rival,
+        fixed: &hold, paired_nats: &rival, admissible: &[true; 6],
     }, ..stay };
     let active = solve_causal(&funded,12,&gap).unwrap();
     let initial = solve_causal(&idle,12,&gap).unwrap();
+    // The better response requires both timed changes. Close their
+    // windows and solve again, keeping all worlds and the original root.
+    let closed = Intervention { reference: Reference::Continue {
+        fixed: &fixed, paired_nats: &floors,
+        admissible: &[true, true, false, true, true, false],
+    }, ..funded };
+    let mut limited = solve_causal(&closed,12,&gap).unwrap();
+    assert!(limited.action_probability == fixed);
+    assert!(limited.lower_rate.mul(&horizon.seconds) == floors[0]);
+    assert!(verify_causal(&closed,12,&gap,&active).is_err());
+    let denied = limited.proof.iter_mut().find_map(|d| {
+        if let DomainProof::Ineligible(index) = d { Some(index) } else { None }
+    }).expect("physical exclusion");
+    *denied = 0;
+    assert!(verify_causal(&closed,12,&gap,&limited).is_err());
+    let absent = Intervention { reference: Reference::Continue {
+        fixed: &fixed, paired_nats: &floors, admissible: &[true; 5],
+    }, ..funded };
+    assert!(solve_causal(&absent,12,&gap).is_err());
+    let invalid = Intervention { reference: Reference::Continue {
+        fixed: &fixed, paired_nats: &floors, admissible: &[false; 6],
+    }, ..funded };
+    assert!(solve_causal(&invalid,12,&gap).is_err());
     assert!(floors[0].sub(&rival[0]).is_negative());
     assert!(active.lower_rate.sub(&initial.upper_rate).is_positive());
     let change=conditional_changes(&m,0,&horizon,active.log_terms,&active.action_probability,&fixed).unwrap();
@@ -153,13 +213,13 @@ fn deterministic_first_command_is_priced_against_hold_with_every_successor_cover
     let same=conditional_changes(&m,0,&horizon,1,&fixed,&fixed).unwrap();
     assert!(same.values().all(|x|x.lower_nats.is_zero() && x.upper_nats.is_zero()));
     let unchanged = Intervention { reference: Reference::Continue {
-        fixed: &active.action_probability, paired_nats: &floors,
+        fixed: &active.action_probability, paired_nats: &floors, admissible: &[true; 6],
     }, ..open };
     let repeat = solve_causal(&unchanged,12,&gap).unwrap();
     assert!(repeat.lower_rate.mul(&horizon.seconds)==floors[0]);
     assert!(verify_causal(&unchanged,12,&gap,&active).is_err());
     let foreign = Intervention { reference: Reference::Continue {
-        fixed: &hold, paired_nats: &floors,
+        fixed: &hold, paired_nats: &floors, admissible: &[true; 6],
     }, ..open };
     assert!(solve_causal(&foreign,12,&gap).is_err());
 

@@ -396,6 +396,9 @@ pub enum Event {
     /// `(origin, account, scope)` — NEVER merged into public `View::agreements` or
     /// `View::resolved_listing()`, and carrying zero predictive subjects in `latent`.
     AccountTerms {
+        /// A complete publication withdraws omitted quantities. Incremental
+        /// callbacks amend only the quantities they carry.
+        replace_scope: bool,
         origin: String,
         account: String,
         scope: Agreement,

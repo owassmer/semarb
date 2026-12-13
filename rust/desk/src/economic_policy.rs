@@ -5,7 +5,7 @@
 #[path="economic_choice.rs"]
 pub(crate) mod choice;
 #[path="economic_group.rs"]
-mod group;
+pub(super) mod group;
 #[path="economic_evidence.rs"]
 mod diagnosis;
 use super::{
@@ -20,8 +20,7 @@ use crate::settlement::{
     support,
 };
 use crate::settlement::{journal::EconomicCursor, response::transport::Panel};
-use exact::conservation::{remaining_commitment, sum_postings};
-use exact::liquidity::RouteUse;
+use exact::conservation::sum_postings;
 use exact::num::{Cmp, Q};
 use exact::schema::Side;
 use intake::{
@@ -353,14 +352,28 @@ pub(crate) struct Activation {
     funding_passages: Vec<Vec<Value>>,
 }
 impl Activation {
-    pub(crate) fn verify_policy(&self, source:&release::Valuation) -> Result<(),String> {
+    fn window(&self, view: &View, clock: tape::clock::Stamp) -> Result<release::continuation::Window, String> {
+        let transfer = &self.identified.transport;
+        let elapsed = clock.monotonic_ns.checked_sub(transfer.start)
+            .ok_or("noncausal opening clock")?;
+        let latest = clock.wall_ns.checked_add(view.clock_uncertainty_ns()
+            .ok_or("missing clock uncertainty")?).ok_or("wall clock overflow")?;
+        let remaining = self.certificate.sources.issues.iter().map(|i| i.before_ns).min()
+            .ok_or("unregistered successor")?.checked_sub(latest)
+            .ok_or("successor registration elapsed")?;
+        let expires = elapsed.checked_add(remaining).ok_or("successor lease overflow")?
+            .min(transfer.horizon);
+        Ok(release::continuation::Window { elapsed, expires })
+    }
+
+    pub(crate) fn verify_policy(&self, source:&release::Valuation, view: &View, clock: tape::clock::Stamp) -> Result<(),String> {
         let program = source.program(self.program)?;
         if self.commands.len() != program.instructions.len()
             || !self.commands.iter().all(|cmd| matches!(cmd, ImmediateCommand::Submit)) {
             return Err("command roster differs from opening submission".into());
         }
         if let Some(selection) = &self.continuation {
-            selection.check(source, self.program, &self.identified.bound)?;
+            selection.check(source, self.program, &self.identified.bound, self.window(view, clock)?)?;
         }
         Ok(())
     }
@@ -387,43 +400,8 @@ impl Activation {
 /// The entire limit quantity can execute, but only displayed contra levels at
 /// or inside the limit consume observed resources. In particular a resting
 /// order is not a sweep at the opposite quote, or an entitlement to a fill.
-fn selected(n: &NativeOrder, i: &release::Instruction) -> Result<SelectedOrder, String> {
-    let mut left = i.quantity.clone();
-    let mut route_uses = Vec::new();
-    let mut fills = Vec::new();
-    for l in &n.levels {
-        let reaches = match n.side {
-            Side::Buy => l.price.compare(&i.limit) != Cmp::Greater,
-            Side::Sell => l.price.compare(&i.limit) != Cmp::Less,
-        };
-        if !reaches || left.is_zero() {
-            break;
-        }
-        let q = left.min(&l.capacity);
-        if q.is_zero() {
-            continue;
-        }
-        left = checked(remaining_commitment(&left, &q))?;
-        route_uses.push(RouteUse {
-            route_id: l.route_id,
-            quantity: q.clone(),
-        });
-        let price = match &n.binding {
-            super::NativeBinding::Claim { .. } => super::opt(
-                n.terms.award_funding()?.outlay(n.side, &l.price),
-                "out of range fill",
-            )?,
-            super::NativeBinding::Delivery(_) => match n.side {
-                Side::Buy => l.price.clone(),
-                Side::Sell => l.price.neg(),
-            },
-        };
-        fills.push(exact::fees::FillTerm {
-            qty: q,
-            yes_price: l.price.clone(),
-            outlay_price: price,
-        });
-    }
+fn selected(n: &NativeOrder, i: &release::Instruction, ids: &[String]) -> Result<SelectedOrder, String> {
+    let super::Displayed { fills, route_uses, .. } = n.displayed(&i.quantity, Some(&i.limit))?;
     let fee = if fills.is_empty() {
         Q::zero()
     } else {
@@ -442,7 +420,7 @@ fn selected(n: &NativeOrder, i: &release::Instruction) -> Result<SelectedOrder, 
         fee_and_slippage_bound: i.maximum_debit.clone(),
         worst_debit: i.maximum_debit.clone(),
         route_uses,
-        provenance: n.provenance.clone(),
+        provenance: n.provenance_for(ids),
     })
 }
 
@@ -464,8 +442,14 @@ fn treatment(
     transport: &response::transport::Transport,
 ) -> Result<[u8; 32], String> {
     let domain = &r.assessment().issue().manifest.domain;
-    let orders = program.instructions.iter().map(|i|native_order(input,i)).collect::<Result<Vec<_>,_>>()?;
-    let rules = orders.iter().map(|o| (&o.origin, &o.provenance.rule_sources)).collect::<Vec<_>>();
+    let orders = program.instructions.iter().map(|i| {
+        let n = native_order(input, i)?;
+        let ids = super::funding_terms(&n.terms, admission::LimitMode::parse(&i.condition)?)?;
+        Ok::<_, String>((&n.origin, ids))
+    }).collect::<Result<Vec<_>, _>>()?;
+    let rules = orders.iter().map(|(origin, ids)| {
+        (origin, super::rule_references(origin, ids))
+    }).collect::<Vec<_>>();
     let key = sha256_bytes(&serde_json::to_vec(&(
         "full basket spendable at horizon", transport.treatment, rules,
         domain.factors.iter().map(|f| &f.asset).collect::<Vec<_>>(),
@@ -475,8 +459,8 @@ fn treatment(
     }
     // Bind even non-sweep ranks to their public ticket coordinates and
     // source revisions. Receipt numbers and private balances are not terms.
-    let terms = orders.iter().map(|o| super::rule_sources(view, &o.terms)).collect::<Vec<_>>();
-    if terms.iter().zip(&orders).any(|(t,o)|t.is_empty() || t.len()!=o.terms.term_ids_used.len()) {
+    let terms = orders.iter().map(|(origin, ids)| super::rule_sources(view, origin, ids)).collect::<Vec<_>>();
+    if terms.iter().zip(&orders).any(|(t, (_, ids))| t.is_empty() || t.len() != ids.len()) {
         return Err("incomplete paid-treatment source identity".into());
     }
     let legs = program.instructions.iter().map(|i| (
@@ -551,7 +535,8 @@ fn activation(
         if i.book_seq.is_some_and(|b| b != n.provenance.cut) {
             return Err("retired book version".into());
         }
-        let amount = selected(n, i)?;
+        let mut ids = super::funding_terms(&n.terms, admission::LimitMode::parse(&i.condition)?)?;
+        let amount = selected(n, i, &ids)?;
         let pool = input
             .pools
             .iter()
@@ -569,12 +554,11 @@ fn activation(
             wire_sha256: sha256_bytes(&w),
         });
         books.push(n.provenance.cut);
-        let mut ids=n.terms.term_ids_used.clone();
+        term_ids.push(ids.clone());
         if let Some(binding)=view.shared_book_mirror_binding(&n.origin,&n.listing,&view.current_utc().ok_or("missing clock")?).map_err(|_|"invalid mirror binding")? {
             if !ids.contains(&binding.term.id){ids.push(binding.term.id);}
         }
         funding_passages.push(e.publications.funding(view, &n.origin, &ids)?);
-        term_ids.push(n.terms.term_ids_used.clone());
         wires.push(serde_json::from_slice(&w).map_err(|e| e.to_string())?);
         orders.push(amount);
     }
@@ -681,7 +665,8 @@ pub(crate) fn select(
         .filter(|(_, x)| x.issue.manifest.observation.is_some())
         .collect();
     indices.sort_by_key(|(_, x)| (x.issue.manifest.cut, x.issue.seq));
-    let wall=e.clock.ok_or("missing physical clock")?.wall_ns;
+    let clock=e.clock.ok_or("missing physical clock")?;
+    let wall=clock.wall_ns;
     let mut claims = std::collections::BTreeMap::new();
     for (_, entry) in &indices {
         let m = &entry.issue.manifest;
@@ -694,7 +679,7 @@ pub(crate) fn select(
         }
     }
     let input=Arc::new(compile_routes(view,&corpus,&at,Some(&claims)));
-    successor::consider(view,&input,&e,&mut winner,&mut report);
+    successor::consider(view,&input,&e,clock,&mut winner,&mut report);
     let mut funding=None;
     let mut issuances = Issuances::default();
     for (n, entry) in indices {
@@ -715,31 +700,52 @@ pub(crate) fn select(
             continue;
         }
         row["keeper"]=json!(funding.get_or_insert_with(||admission::FundingEvidence::at(view)).counts(&issue.manifest.domain));
-        // The journal already verified membership, original books and
-        // program identity at this issue's cut. Rebind the public roster
-        // against today's physical resources even for an unarmed study.
-        // Never pass aggregate scoring cells into economic valuation.
-        if let Some(menu)=&obs.menu {
+        // A retired entry carries an authenticated score, not a new
+        // execution law. Re-open only the cited bytes to recover the
+        // instruction and clock for a physical comparison.
+        if let Some(menu) = &obs.menu {
             row["public_population"]=json!({"members":menu.members(&issue.manifest.domain).count(),"market_alternatives":menu.alternatives.len(),"refusals":menu.refusals});
-            if menu.residual_grade.is_some(){
-                let witness=journal.assessment(n)?;
-                let result=(||->Result<(),String>{
-                    entry.program.as_ref().ok_or("missing public rule")?.check_population(&witness)?;
-                    let survivors=witness.invert(&issue.manifest.domain,issue.manifest.cut)?;
-                    row["public_population"]["settled_stakes"]=json!(survivors.iter().map(|h|h.settled_stakes).collect::<Vec<_>>());
-                    row["alternatives"]=group::screen(view,&issue.manifest.domain,menu)?;
-                    Ok(())
-                })();
-                row["refused"]=json!(match result {Ok(())=>"aggregate scoring partition is not a native cash law".to_owned(),Err(reason)=>reason});
-                report.push(row);
-                continue;
+            if let Some(slot) = menu.residual_grade {
+                row["public_population"]["residual_grade"] = json!(slot);
+                row["public_population"]["residual_cash"] =
+                    json!("full per-claim support, adverse to the act and favorable to holding");
             }
+            if entry.program.is_none() || menu.residual_grade.is_some() {
+                let display = || {
+                    let archived;
+                    let program = match &entry.program {
+                        Some(p) => p,
+                        None => {
+                            let bytes = blobs.get_verified(&obs.plan_sha256).map_err(|e| e.to_string())?;
+                            if u64::try_from(bytes.len()).map_err(|_| "archive byte count")? != obs.plan_bytes {
+                                return Err("archived plan byte count changed".into());
+                            }
+                            archived = crate::settlement::observation::Program::parse(&bytes)?;
+                            &archived
+                        }
+                    };
+                    group::screen(
+                        view, &issue.manifest.domain, menu,
+                        program.registration()?.ok_or("missing registered order conditions")?,
+                        program.recovery_terms()?,
+                    )
+                };
+                row["displayed"] = match display() {
+                    Ok(alternatives) => alternatives,
+                    Err(reason) => json!({"requires":reason}),
+                };
+            }
+        }
+        if entry.program.is_none() {
+            row["refused"] = json!("retired score lacks a current intervention and release law");
+            report.push(row);
+            continue;
         }
         let mut coverage=Ok(());
         let result=cursor.with_issue(journal,n,|checked|->Result<(),String>{
             let (assessment,_)=checked?;
-            entry.program.as_ref().ok_or("missing verified observation program")?
-                .recheck_publication(view,&issue.manifest)?;
+            let program = entry.program.as_ref().ok_or("missing verified observation program")?;
+            program.recheck_publication(view,&issue.manifest)?;
             if let Some(menu)=&obs.menu {
                 row["public_population"]["settled_stakes"]=json!(assessment.survivors().iter().map(|h|h.settled_stakes).collect::<Vec<_>>());
                 if menu.orders.is_empty(){return Err("settlement forecast only: no executable public roster".into());}
@@ -749,20 +755,22 @@ pub(crate) fn select(
             let measure=|x:Result<Value,String>|match x{Ok(v)=>v,Err(error)=>json!({"measurement_error":error})};
             let domain=super::shadow::native_domain(view,&corpus,&issue.manifest.domain)?;
             if domain!=issue.manifest.domain {return Err("public payout support changed".into());}
-            let native=entry.program.as_ref().is_some_and(|p|p.native_menu());
-            let contamination=entry.program.as_ref().ok_or("missing verified native plan")?.contamination()?;
-            let menu=obs.menu.as_ref().filter(|_|native);
-            let sweep=entry.program.as_ref().is_some_and(|p|p.sweep());
+            let contamination = program.contamination()?;
+            let registration = program.registration()?;
+            let registered_menu = obs.menu.as_ref().zip(registration);
+            let native_menu = registered_menu.filter(|_| program.native_menu());
+            let menu = native_menu.map(|(m, _)| m);
+            let sweep = program.sweep();
             if let Some(m)=menu {
                 if r.actions().len()!=m.alternatives.len()+1{return Err("incomplete native seed roster".into());}
             }
             issuances.register(view, &r, sweep)?;
             let locked = if sweep { choice::locked_witness(&r,e.feedback,e.panel)? } else { None };
-            if let (Some(m), Some(witness), Some(terms)) = (menu, &locked, &r.transfer) {
+            if let (Some((m, rule)), Some(witness), Some(terms)) = (native_menu, &locked, &r.transfer) {
                 // This admissible completion applies identically to the
                 // issued maxima and every implicit size. A funded ticket
                 // cannot acquire a positive floor by changing its size.
-                let mut family = super::surface::sweep(assessment.view(), view, &domain, m, &terms.opportunity_cost)?;
+                let mut family = super::surface::sweep_for(assessment.view(), view, &domain, m, rule, &terms.opportunity_cost, None)?;
                 family["common_bound"] = witness.clone();
                 row["family"] = family;
                 row["break_even"] = json!({
@@ -771,23 +779,32 @@ pub(crate) fn select(
                     "limit_rule":"A buy of k lots needs spendable resale net of all charges above its exact limit principal plus displacement. For a sale the value forgone plus charges and displacement must be below its proceeds.",
                     "completion_rule":"Use joint mass of execution and spendable recovery at each credit threshold, including the all-unresolved path.",
                 });
+                let claims = domain.claims().count();
+                if m.orders.iter().any(|o| o.claim < claims) {
+                    row["break_even"]["cash_awards"] = measure(
+                        super::surface::issued(view, &r, m, contamination.as_ref(), rule, true)
+                    );
+                }
                 row["execution_support"]=witness.clone();
                 row["refused"]=json!("no strict improvement over holding under the supported unresolved completion");
                 return Ok(());
             }
             row["execution_support"]=measure(support::marginal_audit(&r));
             row["gross_perfect_information"]=measure(super::information::public_premium(&r));
-            if let Some(m) = menu {
-                row["break_even"] = measure(super::surface::issued(view, &r, m, contamination.as_ref()));
+            if let Some((m, rule)) = registered_menu {
+                row["break_even"] = measure(super::surface::issued(view, &r, m, contamination.as_ref(), rule, false));
+                if m.residual_grade.is_some() {
+                    row["break_even"]["score_condition"] = json!("conditional on the scored endpoint, with full adverse support on the residual. Joint attainability requires the physical settlement image");
+                }
             }
-            let mut family=group::Family::new(assessment.view(),&domain,menu,r.transfer.is_some(),sweep,&mut row)?;
+            let mut family = group::Family::new(assessment.view(), &domain, native_menu, r.transfer.is_some(), &mut row)?;
             if let Some(m)=menu {
                 family.refresh(assessment.view(),view,&domain,m,&mut row)?;
                 // No incumbent may survive an interrupted native traversal.
                 coverage=Err("native family traversal interrupted".to_owned());
             }
-            let ceiling = match menu.filter(|_| r.transfer.is_some()) {
-                Some(m) => match choice::Ceiling::issued(&input, m, &domain, &r, sweep) {
+            let ceiling = match native_menu.filter(|_| r.transfer.is_some()) {
+                Some((m, rule)) => match choice::Ceiling::issued(&input, m, &domain, &r, rule) {
                     Ok(c) => Some(c),
                     Err(reason) => {
                         // Failure to certify a relaxation cannot delete any branch.
@@ -951,7 +968,8 @@ pub(crate) fn select(
                     }
                     let (mut activation,orders)=admitted?;
                     if let Some(tree) = &causal {
-                        match tree.select(index, p, &activation.identified.bound) {
+                        match activation.window(view, clock)
+                            .and_then(|window| tree.select(index, p, &activation.identified.bound, window)) {
                             Ok(Some(selection)) => {
                                 assessed["policy"] = json!({"first":selection.plan.first,
                                     "lower":qs(&selection.plan.lower_rate),"upper":qs(&selection.plan.upper_rate)});

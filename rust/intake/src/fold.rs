@@ -133,6 +133,7 @@ fn decode_capture_session_environment(
         },
     };
     Ok(vec![Event::AccountTerms {
+        replace_scope: false,
         origin: native_origin.to_owned(),
         account: native_account.to_owned(),
         scope: Agreement::of(Scoped::of(
@@ -872,17 +873,17 @@ impl Fold {
                                     .resolved_listing_by_code(origin, &wire.listing_code)
                                     .map(|l| l.agreement);
                                 let at = utc_from_wall_ns(stamp.wall_ns);
-                                if let Ok(terms) = self.view.resolve_venue_terms(
+                                if let Ok(ids) = self.view.resolve_venue_terms(
                                     origin,
                                     account,
                                     &wire.listing_code,
                                     None,
                                     &wire.tags,
                                     &at,
-                                ) {
+                                ).and_then(|terms| terms.reachable_term_ids(wire.immediate, wire.post_only)) {
                                     governing_term_sources = self
                                         .view
-                                        .governing_sources_for_terms(origin, &terms.term_ids_used);
+                                        .governing_sources_for_terms(origin, &ids);
                                 }
                             }
                         }

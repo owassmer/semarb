@@ -336,7 +336,7 @@ pub fn encode_order_submission(
                     "TIME_IN_FORCE_GOOD_TILL_CANCEL"
                 }
             };
-            json!({
+            let mut order = json!({
                 "marketSlug": intent.listing_code,
                 "clientOrderId": intent.client_order_id,
                 "intent": intent_str,
@@ -344,7 +344,11 @@ pub fn encode_order_submission(
                 "quantity": qty_dec,
                 "price": { "value": limit_dec, "currency": asset_code },
                 "tif": tif_str,
-            })
+            });
+            if intent.post_only {
+                order["participateDontInitiate"] = json!(true);
+            }
+            order
         }
         "coinbase" => {
             let qty_dec = quantity(0)?;
@@ -379,6 +383,9 @@ pub fn encode_order_submission(
             })
         }
         "ibkr" => {
+            if intent.post_only {
+                return Err("broker LMT wire cannot express post-only".into());
+            }
             let qty_dec = quantity(0)?;
             let limit_dec = price(0)?;
             let action_str = match intent.intent {
@@ -847,7 +854,10 @@ pub fn decode_order_wire(
                 .ok_or("invalid_order_body_price")?;
             Ok(DecodedOrderWire {
                 listing_code: slug.to_owned(),
-                post_only: false,
+                post_only: match obj.get("participateDontInitiate") {
+                    Some(value) => value.as_bool().ok_or("invalid_order_body_config")?,
+                    None => false,
+                },
                 immediate: matches!(obj.get("tif").and_then(Value::as_str), Some("TIME_IN_FORCE_IMMEDIATE_OR_CANCEL" | "TIME_IN_FORCE_FILL_OR_KILL")),
                 side: exact_side,
                 intent: order_intent,
@@ -1169,6 +1179,7 @@ mod tests {
             },
             // Coinbase private account fee tier (stored strictly in AccountTerms)
             Event::AccountTerms {
+                replace_scope: true,
                 origin: "coinbase".to_owned(),
                 account: "cb-acct".to_owned(),
                 scope: Agreement::of(Scoped::of(b"account", b"terms")),
@@ -1369,6 +1380,23 @@ mod tests {
             assert_eq!(env["method"], exp_m);
             assert_eq!(env["target"], exp_t);
             let decoded = decode_order_wire(origin, &env["body"], &view).expect("decode roundtrip");
+            assert!(!decoded.immediate && !decoded.post_only);
+            let mut resting = intent.clone();
+            resting.time_in_force = TimeInForce::GoodTillCanceled;
+            resting.post_only = true;
+            let encoded = encode_order_submission(&view, &resting, &at);
+            if origin == "ibkr" {
+                assert!(encoded.is_err());
+            } else {
+                let request: Value = serde_json::from_slice(&encoded.unwrap()).unwrap();
+                let posted = decode_order_wire(origin, &request["body"], &view).unwrap();
+                assert!(posted.post_only && !posted.immediate);
+                if origin == "polymarket-us" {
+                    assert_eq!(request["body"]["participateDontInitiate"], true);
+                }
+            }
+            resting.time_in_force = TimeInForce::ImmediateOrCancel;
+            assert!(encode_order_submission(&view, &resting, &at).is_err());
             if origin == "ibkr" {
                 for (field, changed) in [
                     ("con_id", json!(953724980)),

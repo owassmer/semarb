@@ -7,6 +7,9 @@ use exact::logarithm::{log_interval, LogInterval};
 use exact::num::Q;
 use exact::opt::Opt;
 
+mod hull;
+pub use hull::{Boundary, CompletionCut, PaidPrefix};
+
 type Result<T> = std::result::Result<T, ProposerError>;
 
 #[derive(Clone, PartialEq, Eq)]

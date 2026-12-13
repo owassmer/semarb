@@ -1262,6 +1262,96 @@ pub enum ScheduledTradingClose {
 }
 
 impl Listing {
+    /// Preserve independent declarations, including a conflicting public close.
+    fn declare_instant_from(&mut self, field: &[u8], target: &[u8]) -> bool {
+        let source = Quantity::of(Scoped::of(b"term", field));
+        let mut found = false;
+        for index in 0..self.params.len() {
+            let param = &self.params[index];
+            if param.quantity != source || !matches!(param.value, ParamValue::Instant { .. }) {
+                continue;
+            }
+            let declared = Param {
+                quantity: Quantity::of(Scoped::of(b"term", target)),
+                value: param.value.clone(),
+            };
+            if !self.params.contains(&declared) {
+                self.params.push(declared);
+            }
+            found = true;
+        }
+        found
+    }
+
+    fn bind_broker_close(&mut self, has_schedule: bool) {
+        let field = |name: &[u8]| {
+            self.params
+                .iter()
+                .find(|p| p.quantity.id().code() == name)
+                .map(|p| &p.value)
+        };
+        let Some(ParamValue::Instant { value: broker }) = field(b"broker last trade") else {
+            return;
+        };
+        let named = field(b"question_time");
+        let session = matches!(
+            field(b"broker session boundary"),
+            Some(ParamValue::Flag { value: true })
+        );
+        // The same timestamp can be reported by both calendars and by
+        // field 4. A different question time then requires the product law.
+        let confirmed = matches!(named, Some(ParamValue::Instant { value })
+        if broker.ticks_ns() == value.ticks_ns());
+        if confirmed || !(has_schedule || session && named.is_some()) {
+            self.declare_instant_from(b"broker last trade", b"close time");
+        }
+    }
+
+    /// A schedule can equate the observation time with the close. Strikes
+    /// and answer sides on that observation then share one event identity.
+    fn fixing(&self, term: &VenueTermRecord, underlier: &str) -> Option<Agreement> {
+        let when = self.unique_instant(b"resolution time")?;
+        if !matches!(self.scheduled_trading_close(), ScheduledTradingClose::Declared(close)
+            if close.ticks_ns() == when.ticks_ns())
+        {
+            return None;
+        }
+        let Int::Of {
+            sign: Sign::Pos,
+            mag,
+        } = when.ticks_ns()
+        else {
+            return None;
+        };
+        let Mag::Small { value: ns } = mag.as_mag() else {
+            return None;
+        };
+        let field = Quantity::of(Scoped::of(b"term", underlier.as_bytes()));
+        let mut ids = self.params.iter().filter(|p| p.quantity == field);
+        let ParamValue::Scalar {
+            value: Q::Of {
+                sign: Sign::Pos,
+                size,
+            },
+        } = &ids.next()?.value
+        else {
+            return None;
+        };
+        if !size.denom().is_one() || ids.next().is_some() {
+            return None;
+        }
+        let Mag::Small { value: id } = size.numer().as_mag() else {
+            return None;
+        };
+        let key = format!(
+            "{}:{}:{}:{id}:{ns}",
+            term.origin.len(),
+            term.origin,
+            term.id
+        );
+        Some(Agreement::of(Scoped::of(b"fixing", key.as_bytes())))
+    }
+
     /// Resolve this listing's canonical scheduled trading close instant strictly from explicit
     /// `term:close time` instant parameters (never falling back to `window_end`, `end_date`,
     /// `expiration_time`, or wall clock).
@@ -1297,10 +1387,14 @@ impl Listing {
     /// Resolve this listing's declared settlement measurement window end (`term:window_end`),
     /// distinct from scheduled trading close (`term:close time`) and administrative `term:end_date`.
     pub fn declared_settlement_window_end(&self) -> Option<UtcInstant> {
-        let win_q = Quantity::of(Scoped::of(b"term", b"window_end"));
+        self.unique_instant(b"window_end")
+    }
+
+    fn unique_instant(&self, field: &[u8]) -> Option<UtcInstant> {
+        let quantity = Quantity::of(Scoped::of(b"term", field));
         let mut found: Option<UtcInstant> = None;
         for param in &self.params {
-            if param.quantity == win_q {
+            if param.quantity == quantity {
                 if let ParamValue::Instant { value } = &param.value {
                     match &found {
                         None => found = Some(value.clone()),
@@ -1643,12 +1737,18 @@ impl View {
                         .iter()
                         .any(|o| o.quantity == p.quantity && o.value == p.value)
                 });
+                // A question revision replaces all coordinates parsed from that
+                // question, including when the new wording omits a precise time.
+                if changed && params.iter().any(|p| p.quantity.id().code() == b"question") {
+                    entry.params.retain(|p| p.quantity.id().code() != b"question_time");
+                }
                 upsert_params(&mut entry.params, params);
                 if changed || entry.records.is_empty() {
                     push_unique_record(&mut entry.records, rec_mag);
                 }
             }
             Event::AccountTerms {
+                replace_scope,
                 origin,
                 account,
                 scope,
@@ -1656,12 +1756,11 @@ impl View {
             } => {
                 let key = (origin.clone(), account.clone(), scoped_key(scope.id()));
                 let entry = self.account_terms.entry(key).or_default();
-                let changed = params.iter().any(|p| {
-                    !entry
-                        .params
-                        .iter()
-                        .any(|o| o.quantity == p.quantity && o.value == p.value)
-                });
+                let changed = (*replace_scope && entry.params.len() != params.len())
+                    || params.iter().any(|p| !entry.params.contains(p));
+                if *replace_scope {
+                    entry.params.clear();
+                }
                 upsert_params(&mut entry.params, params);
                 if changed || entry.records.is_empty() {
                     push_unique_record(&mut entry.records, rec_mag);
@@ -3027,6 +3126,84 @@ impl View {
             .map_err(str::to_owned)
     }
 
+    fn product_schedules(
+        &self,
+        listing: &Listing,
+        context: &BTreeMap<String, String>,
+        at: &UtcInstant,
+    ) -> Vec<&VenueTermRecord> {
+        self.venue_terms
+            .values()
+            .filter(|term| {
+                matches!(term.rule, VenueTermRule::TradingClose { .. })
+                    && listing.belongs_to(&term.origin)
+                    && is_term_active_at(term, at)
+                    && scope_specificity(&term.scope, None, context).is_some()
+            })
+            .collect()
+    }
+
+    /// Dependencies of resolved fields, including publishers whose document
+    /// has yet to arrive or has been withdrawn at this cut.
+    pub fn contract_field_terms(&self, listing: &Listing) -> Vec<&VenueTermRecord> {
+        let Some(at) = self.current_utc() else {
+            return Vec::new();
+        };
+        let code = String::from_utf8_lossy(listing.agreement.id().code());
+        let context = build_term_context(&code, Some(listing), &[]);
+        let mut terms = self.product_schedules(listing, &context, &at);
+        if let Ok(Some((term, _))) = self.select_contract(listing, &context, &at) {
+            terms.push(term);
+        }
+        terms
+    }
+
+    fn bind_product_clocks(
+        &self,
+        listing: &mut Listing,
+        context: &BTreeMap<String, String>,
+        at: &UtcInstant,
+    ) {
+        let schedules = self.product_schedules(listing, context, at);
+        let mut fixings = Vec::new();
+        for term in &schedules {
+            let VenueTermRule::TradingClose {
+                field,
+                fixing_underlier,
+            } = &term.rule
+            else {
+                unreachable!("product schedule")
+            };
+            let Some(records) = self.publication_records(term) else {
+                continue;
+            };
+            if listing.declare_instant_from(field.as_bytes(), b"close time") {
+                if let Some(underlier) = fixing_underlier {
+                    // The cited schedule names this field as the fixing.
+                    // Keep it available even without a shared underlier ID.
+                    listing.declare_instant_from(field.as_bytes(), b"resolution time");
+                    fixings.push((*term, underlier));
+                }
+                for seq in records {
+                    push_unique_record(&mut listing.records, seq);
+                }
+            }
+        }
+        listing.bind_broker_close(!schedules.is_empty());
+        if let [(term, underlier)] = fixings.as_slice() {
+            if let Some(agreement) = listing.fixing(term, underlier) {
+                let event = Quantity::of(Scoped::of(b"term", b"event"));
+                if let Some(parent) = listing.params.iter_mut().find(|p| p.quantity == event) {
+                    parent.quantity = Quantity::of(Scoped::of(b"term", b"published event"));
+                }
+                listing.params.push(Param {
+                    quantity: event,
+                    value: ParamValue::Agreement { agreement },
+                });
+            }
+        }
+    }
+
     /// Resolve the contract's published fields at read time. A source
     /// withdrawal or specification correction therefore reaches existing
     /// listings without waiting for a second catalogue download.
@@ -3034,22 +3211,37 @@ impl View {
         let Some(at) = self.current_utc() else { return };
         let code = String::from_utf8_lossy(listing.agreement.id().code());
         let context = build_term_context(&code, Some(listing), &[]);
+        self.bind_product_clocks(listing, &context, &at);
         let Ok(Some((term, spec))) = self.select_contract(listing, &context, &at) else {
             return;
         };
-        if (spec.settlement_currency.is_none() && spec.trading_close.is_empty())
-            || term.provenance.is_empty()
+        if spec.settlement_currency.is_none()
+            && spec.trading_close.is_empty()
+            && spec.answer_side.is_empty()
         {
             return;
         }
-        let mut records = Vec::new();
-        for citation in &term.provenance {
-            let Some(publication) = self.term_publication(citation) else {
-                return;
-            };
-            records.push(Mag::from_u64(publication.observed_cut));
-        }
+        let Some(records) = self.publication_records(term) else {
+            return;
+        };
         let mut derived = false;
+        for (scope, answer) in &spec.answer_side {
+            if scope_specificity(scope, None, &context).is_none() {
+                continue;
+            }
+            // An independent parent declaration can disagree with the native
+            // contract. Keep both answers so the reader can detect that conflict.
+            let side = Param {
+                quantity: Quantity::of(Scoped::of(b"term", b"side")),
+                value: ParamValue::Quantity {
+                    quantity: Quantity::of(Scoped::of(b"side", answer.as_bytes())),
+                },
+            };
+            if !listing.params.contains(&side) {
+                listing.params.push(side);
+                derived = true;
+            }
+        }
         if let Some(asset) = &spec.settlement_currency {
             if !listing
                 .params
@@ -3066,41 +3258,27 @@ impl View {
             }
         }
         for (scope, field) in &spec.trading_close {
-            if scope_specificity(scope, None, &context).is_none() {
-                continue;
-            }
-            let source = Quantity::of(Scoped::of(b"term", field.as_bytes()));
-            let times: Vec<_> = listing
-                .params
-                .iter()
-                .filter_map(|p| {
-                    if let ParamValue::Instant { value } = &p.value {
-                        if p.quantity == source {
-                            return Some(value.clone());
-                        }
-                    }
-                    None
-                })
-                .collect();
-            for value in times {
-                let close = Param {
-                    quantity: Quantity::of(Scoped::of(b"term", b"close time")),
-                    value: ParamValue::Instant { value },
-                };
-                if !listing.params.contains(&close) {
-                    listing.params.push(close);
-                    derived = true;
-                }
+            if scope_specificity(scope, None, &context).is_some() {
+                derived |= listing.declare_instant_from(field.as_bytes(), b"close time");
             }
         }
         if derived {
-            for seq in records
-                .iter()
-                .chain(self.venue_term_records(&term.origin, &term.id))
-            {
-                push_unique_record(&mut listing.records, seq.clone());
+            for seq in records {
+                push_unique_record(&mut listing.records, seq);
             }
         }
+    }
+
+    fn publication_records(&self, term: &VenueTermRecord) -> Option<Vec<Mag>> {
+        if term.provenance.is_empty() {
+            return None;
+        }
+        let mut records = Vec::new();
+        for citation in &term.provenance {
+            records.push(Mag::from_u64(self.term_publication(citation)?.observed_cut));
+        }
+        records.extend_from_slice(self.venue_term_records(&term.origin, &term.id));
+        Some(records)
     }
 
     /// Combine the native declaration with terms stated on that same agreement, then traverse
@@ -5842,7 +6020,10 @@ impl View {
         let Some(listing) = listing_override.or(owned_listing.as_ref()) else {
             return Err("missing_listing_terms");
         };
-        let ctx = build_term_context(listing_code, Some(listing), extra_tags);
+        // Order tags cannot change a product schedule.
+        let mut ctx = build_term_context(listing_code, Some(listing), &[]);
+        let schedules = self.product_schedules(listing, &ctx, at);
+        ctx.extend(extra_tags.iter().cloned());
 
         let find_scalar = |code: &[u8]| -> Option<Q> {
             for p in &listing.params {
@@ -5916,7 +6097,7 @@ impl View {
                 continue;
             }
             match &rec.rule {
-                VenueTermRule::ContractSpec(_) => {}
+                VenueTermRule::ContractSpec(_) | VenueTermRule::TradingClose { .. } => {}
                 VenueTermRule::OrderFeeFold(fold) => {
                     if let Some(score) = scope_specificity(&rec.scope, None, &ctx) {
                         match &order_fold {
@@ -6064,7 +6245,6 @@ impl View {
             || lf_tied
             || pt_tied
             || taker_tied
-            || maker_tied
             || rebate_tied
         {
             return Err("ambiguous_venue_terms");
@@ -6074,6 +6254,8 @@ impl View {
             return Err("missing_venue_terms");
         };
         let mut term_ids_used = vec![c_id, f_id];
+        // Pin each independent schedule through reservation and WAL revalidation.
+        term_ids_used.extend(schedules.into_iter().map(|term| term.id.clone()));
         let balance_grid = match balance_prec {
             Some((_, id, grid)) => {
                 term_ids_used.push(id);
@@ -6096,6 +6278,7 @@ impl View {
             return Err("missing_venue_terms");
         };
 
+        let mut fee_term_roles = BTreeMap::from([(tf_id.clone(), TermRole::Taker)]);
         term_ids_used.push(tf_id);
 
         let price_tick = match find_scalar(b"price_tick") {
@@ -6177,6 +6360,7 @@ impl View {
 
         let active_rebate = match taker_rebate {
             Some((_, r_id, spec)) => {
+                fee_term_roles.insert(r_id.clone(), TermRole::Taker);
                 term_ids_used.push(r_id);
                 Some(spec)
             }
@@ -6196,27 +6380,24 @@ impl View {
             inst_taker.order_slack,
         );
 
-        let (maker_fee, maker_rate, maker_trade_rounding) = match maker_formula {
+        let maker = match maker_formula {
+            Some(_) if maker_tied => Err("ambiguous_venue_terms"),
             Some((_, mf_id, m_formula)) => {
-                match instantiate_fee_schedule(
+                fee_term_roles.insert(mf_id.clone(), TermRole::Maker);
+                term_ids_used.push(mf_id);
+                instantiate_fee_schedule(
                     &m_formula,
                     &fold_spec,
                     &balance_grid,
                     None,
                     &resolve_rate,
-                ) {
-                    Ok(inst_maker) => {
-                        term_ids_used.push(mf_id);
-                        (
-                            Some(inst_maker.schedule),
-                            Some(inst_maker.rate),
-                            inst_maker.trade_rounding,
-                        )
-                    }
-                    Err(_) => (None, None, None),
-                }
+                )
             }
-            None => (None, None, None),
+            None => Err("missing_maker_fee_term"),
+        };
+        let (maker_fee, maker_rate, maker_trade_rounding, maker_error) = match maker {
+            Ok(fee) => (Some(fee.schedule), Some(fee.rate), fee.trade_rounding, None),
+            Err(error) => (None, None, None, Some(error)),
         };
 
         Ok(ResolvedVenueTerms {
@@ -6233,6 +6414,7 @@ impl View {
             balance_grid,
             taker_fee,
             maker_fee,
+            maker_error,
             order_fold: fold_spec,
             taker_rebate: active_rebate,
             flat_ticket_fee,
@@ -6241,6 +6423,7 @@ impl View {
             taker_trade_rounding,
             maker_trade_rounding,
             term_ids_used,
+            fee_term_roles,
         })
     }
 
@@ -8011,6 +8194,7 @@ mod tests {
             2,
             stamp(3),
             &Event::AccountTerms {
+                replace_scope: false,
                 origin: "kalshi".to_owned(),
                 account: "acct-a".to_owned(),
                 scope: event_ag.clone(),
@@ -8027,6 +8211,7 @@ mod tests {
             3,
             stamp(4),
             &Event::AccountTerms {
+                replace_scope: false,
                 origin: "kalshi".to_owned(),
                 account: "acct-a".to_owned(),
                 scope: shard_scope.clone(),

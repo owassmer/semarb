@@ -189,6 +189,81 @@ theorem feasible_iff (c : Conversion) (wf : WF c) (cash target : ℚ) (n : ℤ) 
     div_le_iff₀ (absPosQ_pos c.receive wf.receive)]
   tauto
 
+def strictUpper (c : Conversion) (cash : ℚ) : ℚ :=
+  min ((⌈cash / absPosQ c.spend⌉ : ℤ) - (1 : ℚ)) (absQ c.lots.last)
+
+def strictLower (c : Conversion) (target : ℚ) : ℚ :=
+  max ((⌊target / absPosQ c.receive⌋ : ℤ) + (1 : ℚ)) (absQ c.lots.first)
+
+theorem below_spec (c : Conversion) (cash : num.Q) (wf : WF c) (hq : QWF cash)
+    (cap : 16 * (width c + qLimbs cash) + 64 < Usize.max) :
+    Conversion.below c cash ⦃ r => At c (strictUpper c (absQ cash)) r ⦄ := by
+  unfold width at cap
+  unfold Conversion.below
+  apply WP.spec_bind (q_over_spec cash .Pos c.spend hq wf.spend (by omega))
+  rintro n ⟨en, hn, sn⟩
+  apply WP.spec_bind posQ_one_spec
+  rintro one ⟨ho, eo, so⟩
+  apply WP.spec_bind (rounding_apply_spec .Up one n ho hn (by omega))
+  rintro k ⟨ek, hk, sk⟩
+  apply WP.spec_bind q_one_spec
+  rintro unit ⟨eu, hu, su⟩
+  apply WP.spec_bind (q_sub_spec k unit hk hu (by omega))
+  rintro count ⟨ec, hc, sc⟩
+  apply WP.spec_bind (q_min_spec count c.lots.last hc wf.last (by omega))
+  rintro q ⟨eq, hq', sq⟩
+  have value : absQ q = strictUpper c (absQ cash) := by
+    simp only [eq, ec, eu, ek, absRounding, absQuantum, SemArb.World.Rounding.apply,
+      SemArb.World.Rounding.steps, eo, en, absSignQ, one_mul, div_one, strictUpper]
+  rw [← value]
+  exact at_spec c q wf hq' (by unfold width; omega)
+
+theorem above_spec (c : Conversion) (target : num.Q) (wf : WF c) (hq : QWF target)
+    (cap : 16 * (width c + qLimbs target) + 64 < Usize.max) :
+    Conversion.above c target ⦃ r =>
+      if absQ target < 0 then r = .None else At c (strictLower c (absQ target)) r ⦄ := by
+  unfold width at cap
+  unfold Conversion.above
+  apply WP.spec_bind (q_is_negative_spec target hq)
+  intro neg hn
+  by_cases h : neg = true
+  · rw [ite_eq_left h, spec_ok, ite_eq_left (hn.mp h)]
+  rw [ite_eq_right h]
+  apply WP.spec_bind (q_over_spec target .Pos c.receive hq wf.receive (by omega))
+  rintro n ⟨en, wfN, sn⟩
+  apply WP.spec_bind posQ_one_spec
+  rintro one ⟨ho, eo, so⟩
+  apply WP.spec_bind (rounding_apply_spec .Down one n ho wfN (by omega))
+  rintro k ⟨ek, hk, sk⟩
+  apply WP.spec_bind q_one_spec
+  rintro unit ⟨eu, hu, su⟩
+  apply WP.spec_bind (q_add_spec k unit hk hu (by omega))
+  rintro count ⟨ec, hc, sc⟩
+  apply WP.spec_bind (q_max_spec count c.lots.first hc wf.first (by omega))
+  rintro q ⟨eq, hq', sq⟩
+  have value : absQ q = strictLower c (absQ target) := by
+    simp only [eq, ec, eu, ek, absRounding, absQuantum, SemArb.World.Rounding.apply,
+      SemArb.World.Rounding.steps, eo, en, absSignQ, one_mul, div_one, strictLower]
+  simp only [mt hn.mpr h, ↓reduceIte, ← value]
+  exact at_spec c q wf hq' (by unfold width; omega)
+
+/-- At a right limit exact equality on a fee-sensitive transfer fails,
+even if rounding the charge to a displayed decimal would leave a tie. -/
+theorem strict_feasible_iff (c : Conversion) (wf : WF c) (cash target : ℚ) (n : ℤ) :
+    (Fits c.lots n ∧ (n : ℚ) * absPosQ c.spend < cash ∧
+      target < (n : ℚ) * absPosQ c.receive) ↔
+    (strictLower c target ≤ n ∧ (n : ℚ) ≤ strictUpper c cash) := by
+  have whole : ∃ k : ℤ, (n : ℚ) = k := ⟨n, rfl⟩
+  have hi (x : ℚ) : (n : ℚ) ≤ (⌈x⌉ : ℤ) - (1 : ℚ) ↔ (n : ℚ) < x := by
+    rw [le_sub_iff_add_le, ← Int.cast_one (R := ℚ), ← Int.cast_add, Int.cast_le,
+      Int.add_one_le_iff, Int.lt_ceil]
+  have lo (x : ℚ) : (⌊x⌋ : ℤ) + (1 : ℚ) ≤ n ↔ x < (n : ℚ) := by
+    rw [← Int.cast_one (R := ℚ), ← Int.cast_add, Int.cast_le, Int.add_one_le_iff,
+      Int.floor_lt]
+  simp only [Fits, whole, strictUpper, strictLower, le_min_iff, max_le_iff, hi, lo,
+    lt_div_iff₀ (absPosQ_pos c.spend wf.spend), div_lt_iff₀ (absPosQ_pos c.receive wf.receive)]
+  tauto
+
 private theorem movement_eq_spec (a b : Movement) :
     Movement.Insts.CoreCmpPartialEqMovement.eq a b ⦃ r => r = true ↔ a = b ⦄ := by
   unfold Movement.Insts.CoreCmpPartialEqMovement.eq
@@ -239,6 +314,113 @@ theorem within_spec (c : Conversion) (cash target : num.Q) (m : Movement)
   · rw [ite_eq_right p, spec_ok]
     simp [mt okPaid.mpr p]
 
+def factor (side : schema.Side) (f : ℚ) : ℚ :=
+  match side with
+  | .Buy => 1 + f
+  | .Sell => 1 - f
+
+def Charged (c : Conversion) (side : schema.Side) (f : ℚ) : opt.Opt Conversion → Prop
+  | .None => f < 0 ∨ factor side f ≤ 0
+  | .Some x => 0 ≤ f ∧ 0 < factor side f ∧ WF x ∧ x.lots = c.lots ∧
+    match side with
+    | .Buy => absPosQ x.spend = absPosQ c.spend * (1 + f) ∧ x.receive = c.receive
+    | .Sell => x.spend = c.spend ∧ absPosQ x.receive = absPosQ c.receive * (1 - f)
+
+private theorem coefficient_spec (side : schema.Side) (r : num.Q) (hr : QWF r)
+    (cap : 2 * qLimbs r + 8 < Usize.max) :
+    (match side with
+      | .Buy => do let one ← num.Q.one; num.Q.add one r
+      | .Sell => do let one ← num.Q.one; num.Q.sub one r)
+    ⦃ t => absQ t = factor side (absQ r) ∧ QWF t ∧ qLimbs t ≤ qLimbs r + 2 ⦄ := by
+  cases side
+  · apply WP.spec_bind q_one_spec
+    rintro one ⟨eo, ho, so⟩
+    refine spec_mono (q_add_spec one r ho hr (by omega)) ?_
+    rintro t ⟨et, ht, st⟩
+    exact ⟨by rw [et, eo]; rfl, ht, by omega⟩
+  · apply WP.spec_bind q_one_spec
+    rintro one ⟨eo, ho, so⟩
+    refine spec_mono (q_sub_spec one r ho hr (by omega)) ?_
+    rintro t ⟨et, ht, st⟩
+    exact ⟨by rw [et, eo]; rfl, ht, by omega⟩
+
+private theorem clone_range (range : funding.LotRange) :
+    funding.LotRange.Insts.CoreCloneClone.clone range = ok range := by
+  simp [funding.LotRange.Insts.CoreCloneClone.clone, q_clone_eq]
+
+theorem charged_spec (c : Conversion) (side : schema.Side) (r : num.Q)
+    (wf : WF c) (hr : QWF r) (cap : 4 * (width c + qLimbs r) + 16 < Usize.max) :
+    Conversion.charged c side r ⦃ x => Charged c side (absQ r) x ⦄ := by
+  unfold width at cap
+  unfold Conversion.charged
+  apply WP.spec_bind (q_is_negative_spec r hr)
+  intro neg hn
+  by_cases h : neg = true
+  · rw [ite_eq_left h, spec_ok]
+    exact Or.inl (hn.mp h)
+  rw [ite_eq_right h]
+  have nonneg := le_of_not_gt (mt hn.mpr h)
+  apply WP.spec_bind (coefficient_spec side r hr (by omega))
+  rintro t ⟨et, ht, st⟩
+  cases t with
+  | Zero =>
+    rw [spec_ok]
+    exact Or.inr (le_of_eq et.symm)
+  | Of sign size =>
+    have pos := absPosQ_pos size ht
+    change posQLimbs size ≤ _ at st
+    cases sign with
+    | Neg =>
+      rw [spec_ok]
+      change -1 * absPosQ size = factor side (absQ r) at et
+      exact Or.inr (by linarith)
+    | Pos =>
+      change 1 * absPosQ size = factor side (absQ r) at et
+      rw [one_mul] at et
+      have positive := et ▸ pos
+      cases side with
+      | Buy =>
+        have pair :
+            (do let a ← num.PosQ.times c.spend size
+                let b ← num.PosQ.Insts.CoreCloneClone.clone c.receive
+                ok (a, b)) ⦃ z => PosQWF z.1 ∧
+                  absPosQ z.1 = absPosQ c.spend * (1 + absQ r) ∧ z.2 = c.receive ⦄ := by
+          apply WP.spec_bind (posQ_times_spec c.spend size wf.spend ht (by omega))
+          rintro q ⟨hq, eq, _⟩
+          rw [posQ_clone_eq, ok_bind, spec_ok]
+          exact ⟨hq, by simpa only [et, factor] using eq, rfl⟩
+        apply WP.spec_bind pair
+        rintro ⟨a,b⟩ ⟨ha, ea, hb⟩
+        change b = c.receive at hb
+        subst b
+        change (do
+          let lr ← funding.LotRange.Insts.CoreCloneClone.clone c.lots
+          ok (opt.Opt.Some ({ spend := a, receive := c.receive, lots := lr } : Conversion)))
+          ⦃ x => Charged c .Buy (absQ r) x ⦄
+        rw [clone_range, ok_bind, spec_ok]
+        exact ⟨nonneg, positive, ⟨wf.first, wf.last, ha, wf.receive⟩, rfl, ea, rfl⟩
+      | Sell =>
+        have pair :
+            (do let a ← num.PosQ.Insts.CoreCloneClone.clone c.spend
+                let b ← num.PosQ.times c.receive size
+                ok (a, b)) ⦃ z => z.1 = c.spend ∧ PosQWF z.2 ∧
+                  absPosQ z.2 = absPosQ c.receive * (1 - absQ r) ⦄ := by
+          rw [posQ_clone_eq, ok_bind]
+          apply WP.spec_bind (posQ_times_spec c.receive size wf.receive ht (by omega))
+          rintro q ⟨hq, eq, _⟩
+          rw [spec_ok]
+          exact ⟨rfl, hq, by simpa only [et, factor] using eq⟩
+        apply WP.spec_bind pair
+        rintro ⟨a,b⟩ ⟨ha, hb, eb⟩
+        change a = c.spend at ha
+        subst a
+        change (do
+          let lr ← funding.LotRange.Insts.CoreCloneClone.clone c.lots
+          ok (opt.Opt.Some ({ spend := c.spend, receive := b, lots := lr } : Conversion)))
+          ⦃ x => Charged c .Sell (absQ r) x ⦄
+        rw [clone_range, ok_bind, spec_ok]
+        exact ⟨nonneg, positive, ⟨wf.first, wf.last, wf.spend, hb⟩, rfl, rfl, eb⟩
+
 variable {V : Type}
 
 /-- Concatenation of edges satisfying the checked dual inequalities.
@@ -270,5 +452,41 @@ theorem circuit_bound {p : V → ℚ} {P : ℚ} {k n : ℕ} {u : V} {R : ℚ}
   have bound := (walk_bound hP walk).2
   rw [mul_comm (p u)] at bound
   exact le_of_mul_le_mul_right bound hu
+
+variable {E : Type} [DecidableEq E]
+
+/-- The two directions of a physical book can share the same key.
+Consuming that key twice would invalidate the dual bound. -/
+inductive Route (price : V → ℚ) (d : E → ℚ) : V → V → ℚ → Finset E → Prop
+  | done (v : V) : Route price d v v 1 ∅
+  | step {u v w : V} {e : E} {r R : ℚ} {s : Finset E}
+      (nonneg : 0 ≤ r) (edge : r * price v ≤ d e * price u)
+      (fresh : e ∉ s) (tail : Route price d v w R s) :
+      Route price d u w (r * R) (insert e s)
+
+theorem route_bound {price : V → ℚ} {d : E → ℚ} {u v : V} {R : ℚ} {s : Finset E}
+    (hd : ∀ e, 1 ≤ d e) (route : Route price d u v R s) :
+    R * price v ≤ (∏ e ∈ s, d e) * price u := by
+  induction route with
+  | done _ => simp
+  | @step u v w e r R s nonneg edge fresh _ ih =>
+    have hprod : 0 ≤ ∏ j ∈ s, d j := Finset.prod_nonneg (fun j _ => le_trans zero_le_one (hd j))
+    rw [Finset.prod_insert fresh]
+    calc
+      r * R * price w = r * (R * price w) := by ring
+      _ ≤ r * ((∏ j ∈ s, d j) * price v) := mul_le_mul_of_nonneg_left ih nonneg
+      _ = (∏ j ∈ s, d j) * (r * price v) := by ring
+      _ ≤ (∏ j ∈ s, d j) * (d e * price u) := mul_le_mul_of_nonneg_left edge hprod
+      _ = d e * (∏ j ∈ s, d j) * price u := by ring
+
+theorem suffix_bound {price : V → ℚ} {d : E → ℚ} {u v : V} {R : ℚ}
+    {s remaining : Finset E} (hd : ∀ e, 1 ≤ d e) (hu : 0 ≤ price u) (hv : price v = 1)
+    (route : Route price d u v R s) (cover : s ⊆ remaining) :
+    R ≤ (∏ e ∈ remaining, d e) * price u := by
+  have h := route_bound hd route
+  rw [hv, mul_one] at h
+  exact h.trans (mul_le_mul_of_nonneg_right
+    (Finset.prod_le_prod_of_subset_of_one_le₀ cover
+      (fun i _ => le_trans zero_le_one (hd i)) (fun i _ _ => hd i)) hu)
 
 end SemArb.Realization.Transfer

@@ -226,6 +226,7 @@ impl Valuation {
 struct Menu {
     state: usize,
     at: Clock,
+    before: u64,
     commands: Commands,
     branches: Vec<(String, usize)>,
     allocations: Vec<usize>,
@@ -459,6 +460,7 @@ impl Tree<'_> {
             self.menus.push(Menu {
                 state: h.state,
                 at,
+                before: hi,
                 commands,
                 branches: facts,
                 allocations: programs.keys().copied().collect(),
@@ -489,6 +491,16 @@ pub(in crate::economic) struct Selection {
     pub(in crate::economic) plan: CausalPlan,
     fixed: Vec<Q>,
     paired: Vec<Q>,
+    window: Window,
+    refusals: BTreeMap<usize, &'static str>,
+}
+
+/// Time in the issue's monotonic coordinates. The prefix clock includes
+/// receipts unrelated to this program and never moves backwards.
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub(in crate::economic) struct Window {
+    pub elapsed: u64,
+    pub expires: u64,
 }
 
 fn plan_receipt(plan: &CausalPlan) -> Value {
@@ -503,6 +515,8 @@ fn plan_receipt(plan: &CausalPlan) -> Value {
         .iter()
         .map(|proof| match proof {
             DomainProof::Split(at) => json!({"split":at}),
+            DomainProof::NoImprovement(at) => json!({"conditional_refusal":at}),
+            DomainProof::Ineligible(index) => json!({"command_refusal":index}),
             DomainProof::Bound(weights) => {
                 json!({"weights":weights.iter().map(qs).collect::<Vec<_>>()})
             }
@@ -557,10 +571,12 @@ impl Selection {
         let mut queue = VecDeque::from([(first, Observations::new(), Vec::new())]);
         let mut result = Vec::new();
         while let Some((node, observed, prior)) = queue.pop_front() {
-            let mut before = horizon;
+            let before = node.before.min(horizon);
             for (key, next) in &node.branches {
                 if let Some(next) = selected.get(next) {
-                    before = before.min(next.at.0);
+                    if next.at.0 != node.before {
+                        return Err("inconsistent command epoch".into());
+                    }
                     let mut signals = observed.clone();
                     signals.extend(
                         serde_json::from_str::<Observations>(key).map_err(|e| e.to_string())?,
@@ -573,6 +589,11 @@ impl Selection {
                 }
             }
             if node.state != first.state {
+                if !node.commands.is_empty()
+                    && before.min(self.window.expires) <= node.at.0.max(self.window.elapsed)
+                {
+                    return Err("no physical activation interval".into());
+                }
                 let label = policy.model.states[node.state].information_class;
                 result.push(Route {
                     state: node.state,
@@ -593,16 +614,22 @@ impl Selection {
         source: &Valuation,
         allocation: usize,
         bound: &proposer::growth::outer::frontier::At,
+        window: Window,
     ) -> Result<(), String> {
+        if self.window != window {
+            return Err("continuation priced at a different physical cut".into());
+        }
         let tree = &self.tree;
         let root = tree.at(allocation).ok_or("unfunded continuation root")?;
         let (fixed, paired) = tree.reference(allocation, source, bound)?;
-        if self.fixed != fixed || self.paired != paired {
+        let refusals = tree.refusals(root.first, self.window)?;
+        if self.fixed != fixed || self.paired != paired || self.refusals != refusals {
             return Err("different fallback or paired law at replay".into());
         }
         let PolicyTask::Through { policy, horizon } = &tree.task else {
             return Err("no terminal cash clock".into());
         };
+        let admissible = tree.admissible(&refusals);
         let query = sequence::Intervention {
             model: &policy.model,
             start: policy.initial_state,
@@ -611,6 +638,7 @@ impl Selection {
             reference: sequence::Reference::Continue {
                 fixed: &fixed,
                 paired_nats: &paired,
+                admissible: &admissible,
             },
         };
         sequence::verify_causal(&query, policy.log_terms, &policy.maximum_gap, &self.plan)
@@ -619,6 +647,7 @@ impl Selection {
 
     pub(in crate::economic) fn receipt(&self) -> Value {
         json!({"plan":plan_receipt(&self.plan),"menus":self.tree.menus,
+            "window":self.window,"command_refusals":self.refusals,
             "fixed":self.fixed.iter().map(qs).collect::<Vec<_>>(),
             "paired_nats":self.paired.iter().map(qs).collect::<Vec<_>>(),
             "scope":"funded fallback plus the same-law change from observable successor choices. Fresh custody is required at every subsequent command."})
@@ -626,6 +655,61 @@ impl Selection {
 }
 
 impl Frontier {
+    fn refusals(
+        &self,
+        first: usize,
+        window: Window,
+    ) -> Result<BTreeMap<usize, &'static str>, String> {
+        if window.elapsed >= window.expires {
+            return Err("successor registration elapsed".into());
+        }
+        let opening = self
+            .menus
+            .get(first)
+            .ok_or("unknown continuation opening")?;
+        let mut refusals = BTreeMap::new();
+        let mut missed = BTreeSet::new();
+        let states = self.menus.iter().map(|m| m.state).collect::<BTreeSet<_>>();
+        for (i, menu) in self.menus.iter().enumerate() {
+            let late = missed.contains(&menu.state);
+            for (key, next) in &menu.branches {
+                if states.contains(next) {
+                    let replies =
+                        serde_json::from_str::<Observations>(key).map_err(|e| e.to_string())?;
+                    if late || replies.iter().any(|(at, _)| at.0 <= window.elapsed) {
+                        missed.insert(*next);
+                    }
+                }
+            }
+            if menu.commands.is_empty() || menu.state == opening.state {
+                continue;
+            }
+            if late {
+                refusals.insert(i, "required receipt already due before commitment");
+            } else if menu.before.min(window.expires) <= menu.at.0.max(window.elapsed) {
+                refusals.insert(i, "empty dispatch interval");
+            } else if menu.commands.iter().any(|(wire, event)| {
+                *event != Transition::CancelRequested
+                    || !opening
+                        .commands
+                        .iter()
+                        .any(|(id, cmd)| id == wire && *cmd == Transition::Submit)
+            }) {
+                refusals.insert(
+                    i,
+                    "additional exposure requires an independently funded current issue",
+                );
+            }
+        }
+        Ok(refusals)
+    }
+
+    fn admissible(&self, refusals: &BTreeMap<usize, &'static str>) -> Vec<bool> {
+        (0..self.menus.len())
+            .map(|i| !refusals.contains_key(&i))
+            .collect()
+    }
+
     pub(in crate::economic) fn receipt(&self) -> &Value {
         &self.receipt
     }
@@ -698,6 +782,7 @@ impl Frontier {
         allocation: usize,
         source: &Valuation,
         bound: &proposer::growth::outer::frontier::At,
+        window: Window,
     ) -> Result<Option<Selection>, String> {
         let Some(root) = self.at(allocation) else {
             return Ok(None);
@@ -706,6 +791,8 @@ impl Frontier {
             return Err("no terminal cash clock".into());
         };
         let (fixed, paired) = self.reference(allocation, source, bound)?;
+        let refusals = self.refusals(root.first, window)?;
+        let admissible = self.admissible(&refusals);
         let query = sequence::Intervention {
             model: &policy.model,
             start: policy.initial_state,
@@ -714,6 +801,7 @@ impl Frontier {
             reference: sequence::Reference::Continue {
                 fixed: &fixed,
                 paired_nats: &paired,
+                admissible: &admissible,
             },
         };
         let plan = sequence::solve_causal(&query, policy.log_terms, &policy.maximum_gap)
@@ -723,6 +811,8 @@ impl Frontier {
             plan,
             fixed,
             paired,
+            window,
+            refusals,
         }))
     }
 

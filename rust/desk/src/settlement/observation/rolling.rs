@@ -4,7 +4,7 @@
 use super::super::{
     calibration::ShadowAssessment,
     journal::{Gap, Journal, Presence},
-    response::{Design, Portfolio},
+    response::{Design, Portfolio, Unavailable},
 };
 use super::*;
 use view::{Listing, View};
@@ -594,12 +594,16 @@ impl Schedule {
             let k = Q::from_u64(self.slot(role)?).add(&Q::one());
             budget = divide(&budget, &k.mul(&k.add(&Q::one())))?;
         }
+        // The same slot can alternate between standalone delivery and
+        // ranked payouts. Its registered test risk must span both.
+        if self.rank_drift.is_some() {
+            budget = half(&budget);
+        }
         let bases = if selected.permitted.is_empty() {
             vec![base.clone()]
         } else {
             let mut drift = Q::one();
             let history = if let Some(raw) = &self.rank_drift {
-                budget = half(&budget);
                 drift = number(raw)?;
                 rank::History::read(desk, self, id, role, previous)?
             } else {
@@ -707,6 +711,30 @@ impl Schedule {
         }
         self.domain(view, start, end)
     }
+    fn bind_books(
+        &self,
+        view: &View,
+        role: &str,
+        selected: &Selection,
+    ) -> Result<(Vec<u64>, Vec<Unavailable>), String> {
+        self.slot(role)?;
+        match (&self.group, &selected.menu) {
+            (Some(group), Some(menu)) => {
+                // Generation has already recorded rejected candidates. Every
+                // issued ticket must bind, including both sides of a mirror.
+                let receipts = self.portfolio.roster_evidence(
+                    view,
+                    &selected.domain,
+                    menu,
+                    &group.condition,
+                )?;
+                Ok((receipts, Vec::new()))
+            }
+            (None, None) => self.menu(role)?.bind_books(view, &selected.domain),
+            _ => Err("public realization differs from registered scope".into()),
+        }
+    }
+
     fn forecast(
         &self,
         desk: &Desk,
@@ -717,17 +745,7 @@ impl Schedule {
         selected: Selection,
     ) -> Result<Forecast, String> {
         let view = desk.view();
-        let domain = &selected.domain;
-        let mut evidence = match (&self.group, &selected.menu) {
-            (Some(group), Some(menu)) if group.sweep => {
-                self.slot(role)?;
-                self.portfolio.sweep_evidence(view, domain, menu, &group.condition)?
-            }
-            _ => match self.realized(role, domain, selected.menu.as_ref())? {
-                Some(menu) => menu.book_evidence(view, domain)?,
-                None => Vec::new(),
-            },
-        };
+        let (mut evidence, _) = self.bind_books(view, role, &selected)?;
         evidence.extend_from_slice(&selected.records);
         let (calibration, law) = self.family(desk, &selected, &mut evidence, role, id, previous)?;
         evidence.sort_unstable();
@@ -794,6 +812,20 @@ impl Program {
         }
         Ok(())
     }
+    pub(crate) fn registration(&self) -> Result<Option<crate::economic::interval::Registration>, String> {
+        match &self.source {
+            Source::Rolling(p) => p.group.as_ref().map(|g| g.registration(p)).transpose(),
+            Source::Average(_) | Source::Joint(_) => Ok(None),
+        }
+    }
+
+    pub(crate) fn recovery_terms(&self) -> Result<(u64, Option<&str>), String> {
+        match &self.source {
+            Source::Rolling(p) => Ok(p.portfolio.recovery_terms()),
+            Source::Average(_) | Source::Joint(_) => Err("no registered recovery terms".into()),
+        }
+    }
+
     pub(crate) fn sweep(&self) -> bool {
         matches!(&self.source, Source::Rolling(p) if p.group.as_ref().is_some_and(|g|g.sweep))
     }
@@ -929,7 +961,7 @@ impl Program {
                     &selection.domain,
                     menu,
                     &selection.permitted,
-                    horizon_ns,
+                    (group.registration(p)?, horizon_ns),
                     displacement,
                     Some(&p.contamination),
                 ) {
@@ -980,20 +1012,24 @@ impl Program {
             p.choose(view, base, end, scan.as_ref(), &mut candidates)
         };
         let ready = first.and_then(|selected| {
-                output["domain"] = json!(selected.domain);
-                output["trigger_records"] = json!(selected.records);
-                output["ordinary_grades"] = json!(selected.permitted);
-                output["menu"] = json!(selected.menu);
-                output["population"]=json!({"claims":selected.domain.claims().count(),"transport_declared":p.portfolio.has_transport(),"requires_publication":p.require_trigger});
-                let role=if p.native(){format!("{}:0",p.role)}else{p.role.clone()};
-                match p.realized(&role, &selected.domain, selected.menu.as_ref())? {
-                    Some(menu) => {
-                        output["unavailable"] = json!(menu.unavailable(view, &selected.domain)?);
-                        menu.book_evidence(view, &selected.domain)
-                    }
-                    None => Ok(Vec::new()),
-                }
+            output["domain"] = json!(selected.domain);
+            output["trigger_records"] = json!(selected.records);
+            output["ordinary_grades"] = json!(selected.permitted);
+            output["menu"] = json!(selected.menu);
+            output["population"] = json!({
+                "claims": selected.domain.claims().count(),
+                "transport_declared": p.portfolio.has_transport(),
+                "requires_publication": p.require_trigger,
             });
+            let role = if p.native() {
+                format!("{}:0", p.role)
+            } else {
+                p.role.clone()
+            };
+            let (receipts, unavailable) = p.bind_books(view, &role, &selected)?;
+            output["unavailable"] = json!(unavailable);
+            Ok(receipts)
+        });
         if p.group.is_some() {
             let mut refusals =
                 std::collections::BTreeMap::<&str, std::collections::BTreeMap<&str, usize>>::new();

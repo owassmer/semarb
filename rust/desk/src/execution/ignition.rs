@@ -223,9 +223,10 @@ fn check_fee_revision(
     intent: &Record,
 ) -> Result<(), String> {
     use intake::admission::{verify, verify_after};
-    let mut fork = crate::Desk::open_view_only(dir).unwrap();
-    fork.catch_up().unwrap();
-    verify(fork.view(), key, manifest, certificate, 0)?;
+    assert_eq!(
+        certificate["sources"]["issues"][0]["tickets"][0]["condition"],
+        "limit_ioc"
+    );
     let deliver = |desk: &mut crate::Desk, record| {
         let seq = tape::record::Seq(desk.view().cut_u64());
         let last = desk.view().last_stamp().unwrap();
@@ -239,17 +240,25 @@ fn check_fee_revision(
     };
     let terms: Value =
         serde_json::from_str(include_str!("../../../../rows/sources/kalshi.json")).unwrap();
-    let revision = |id: &str| {
-        let mut term = terms["terms"]
+    let declared = |id: &str| {
+        terms["terms"]
             .as_array()
             .unwrap()
             .iter()
             .find(|t| t["id"] == id)
             .unwrap()
-            .clone();
-        let factor = &mut term["rule"]["rate"]["factor"];
-        assert!(factor.is_string() && *factor != "0.08");
-        *factor = json!("0.08");
+            .clone()
+    };
+    let revision = |id: &str| {
+        let mut term = declared(id);
+        if id == "kalshi.maker_fee_quadratic" {
+            assert_eq!(term["rule"]["formula"], "zero");
+            term["rule"] = declared("kalshi.maker_fee_quadratic_maker")["rule"].clone();
+        } else {
+            let factor = &mut term["rule"]["rate"]["factor"];
+            assert!(factor.is_string() && *factor != "0.08");
+            *factor = json!("0.08");
+        }
         frame(
             "kalshi",
             "venue/terms",
@@ -261,14 +270,34 @@ fn check_fee_revision(
             }),
         )
     };
-    deliver(&mut fork, revision("kalshi.maker_fee_quadratic_combo"));
-    verify(fork.view(), key, manifest, certificate, 0)?;
-    let fee = "kalshi.taker_fee_quadratic";
-    deliver(&mut fork, revision(fee));
-    let reason = format!("missing or changed funding term kalshi/{fee}");
-    assert_eq!(verify(fork.view(), key, manifest, certificate, 0).unwrap_err(), reason);
-    let wal = deliver(&mut fork, intent.clone());
-    assert_eq!(verify_after(fork.view(), key, manifest, certificate, 0, wal).unwrap_err(), reason);
+    let ids = certificate["term_ids"][0].as_array().unwrap();
+    for (fee, required) in [
+        ("kalshi.maker_fee_quadratic_combo", false),
+        ("kalshi.maker_fee_quadratic", false),
+        ("kalshi.taker_fee_quadratic", true),
+    ] {
+        assert_eq!(ids.contains(&json!(fee)), required, "{fee}");
+        let mut fork = crate::Desk::open_view_only(dir).unwrap();
+        fork.catch_up().unwrap();
+        verify(fork.view(), key, manifest, certificate, 0)?;
+        deliver(&mut fork, revision(fee));
+        let expected = if required {
+            Err(format!("missing or changed funding term kalshi/{fee}"))
+        } else {
+            Ok(())
+        };
+        assert_eq!(
+            verify(fork.view(), key, manifest, certificate, 0),
+            expected,
+            "{fee}"
+        );
+        let wal = deliver(&mut fork, intent.clone());
+        assert_eq!(
+            verify_after(fork.view(), key, manifest, certificate, 0, wal),
+            expected,
+            "{fee}"
+        );
+    }
     Ok(())
 }
 

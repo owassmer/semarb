@@ -11,7 +11,7 @@ pub struct Change {
     pub reaching_laws: usize,
 }
 
-fn selected(tree: &Tree, policy: &[Q]) -> Result<Vec<usize>> {
+pub(super) fn selected(tree: &Tree, policy: &[Q]) -> Result<Vec<usize>> {
     tree.realization(policy)?;
     let mut columns = BTreeSet::new();
     for (p, &col) in policy.iter().zip(&tree.sequence) {

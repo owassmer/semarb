@@ -206,6 +206,7 @@ fn decode_balance(channel: &str, account: &str, val: &Value) -> Result<Vec<Event
             ) {
                 let shard_bal = parse_q_value(ORIGIN, channel, "balance_breakdown.balance", b_val)?;
                 events.push(Event::AccountTerms {
+                    replace_scope: false,
                     origin: ORIGIN.to_owned(),
                     account: account.to_owned(),
                     scope: Agreement::of(Scoped::of(b"shard", idx.to_string().as_bytes())),
@@ -2052,6 +2053,7 @@ fn decode_positions(channel: &str, account: &str, val: &Value) -> Result<Vec<Eve
                     params.push(term_param(b"realized_pnl", ParamValue::Scalar { value }));
                 }
                 events.push(Event::AccountTerms {
+                    replace_scope: false,
                     origin: ORIGIN.to_owned(),
                     account: json_subaccount(channel, account, p)?,
                     scope: Agreement::of(Scoped::of(
@@ -2097,6 +2099,7 @@ fn decode_positions(channel: &str, account: &str, val: &Value) -> Result<Vec<Eve
             }
             if !params.is_empty() {
                 events.push(Event::AccountTerms {
+                    replace_scope: false,
                     origin: ORIGIN.to_owned(),
                     account: json_subaccount(channel, account, ep)?,
                     scope: Agreement::of(Scoped::of(
@@ -2519,6 +2522,7 @@ fn decode_account_limits(
         ));
     }
     Ok(vec![Event::AccountTerms {
+        replace_scope: false,
         origin: ORIGIN.to_owned(),
         account: account.to_owned(),
         scope: Agreement::of(Scoped::of(b"account", b"limits")),
@@ -2562,6 +2566,7 @@ fn decode_order_groups(
             ));
         }
         events.push(Event::AccountTerms {
+            replace_scope: false,
             origin: ORIGIN.to_owned(),
             account: account.to_owned(),
             scope: Agreement::of(Scoped::of(b"kalshi order_group", gid.as_bytes())),

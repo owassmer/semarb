@@ -6,11 +6,12 @@
 //! belong to the economic compiler. No account coordinate enters this read.
 use super::observation::Program;
 use crate::decide::ShadowAssessment;
-use exact::num::{Sign, Q};
+use exact::num::{Cmp, Sign, Q};
 use exact::schema::Side;
 use intake::forecast::{number, NativeDomain};
 use serde::Deserialize;
 use std::collections::BTreeSet;
+use intake::admission::LimitMode;
 use view::{scoped_key, Key, TermRole, View};
 
 mod completion;
@@ -25,19 +26,66 @@ pub(crate) fn check_roster_evidence(
     condition: &str,
 ) -> Result<(), String> {
     let plan: Portfolio = serde_json::from_value(portfolio.clone()).map_err(|e| e.to_string())?;
-    let expanded = plan.realize_roster(menu, domain, condition)?.ok_or("missing design")?;
+    let expanded = plan
+        .realize_roster(menu, domain, condition)?
+        .ok_or("missing design")?;
     let original = expanded.book_evidence(view, domain)?;
-    let evidence = |m: &intake::forecast::PublicMenu| {
-        plan.sweep_evidence(view, domain, m, condition)
-    };
+    let evidence =
+        |m: &intake::forecast::PublicMenu| plan.roster_evidence(view, domain, m, condition);
+    let at = view.current_utc().ok_or("no test clock")?;
+    let members = menu.members(domain).collect::<Vec<_>>();
+    let mut expected = BTreeSet::new();
+    for order in &menu.orders {
+        let mut source = view
+            .execution_book(&order.origin, &members[order.claim], &at)
+            .ok_or("missing test book")?;
+        let book = source.authority;
+        assert_eq!(book.cut, order.book_seq);
+        expected.insert(book.cut);
+        for record in &book.records {
+            expected.insert(super::journal::ordinal(record)?);
+        }
+        if let Some(mirror) = &mut source.mirror {
+            for record in &mirror.records {
+                expected.insert(super::journal::ordinal(record)?);
+            }
+            // A canonical citation cannot license the mirror by itself.
+            let mut cited = BookEvidence::default();
+            let canonical = view
+                .execution_book(&book.origin, &book.listing, &at)
+                .ok_or("missing canonical book")?;
+            assert!(canonical.mirror.is_none());
+            cited.cite(&canonical, Some(book.cut))?;
+            mirror.records.clear();
+            assert!(cited.cite(&source, Some(book.cut)).is_err());
+        }
+    }
+    assert_eq!(original, expected.into_iter().collect::<Vec<_>>());
     assert_eq!(original, evidence(menu)?);
     let mut larger = menu.clone();
+    larger.orders.reverse();
+    assert_eq!(original, evidence(&larger)?);
     let mut ticket = larger.orders[0].clone();
     let index = larger.orders.len();
     larger.alternatives.push(vec![index]);
     larger.orders.push(ticket.clone());
     assert_eq!(original, evidence(&larger)?);
-    ticket.book_seq = view.cut_u64();
+    larger.orders[index].book_seq = view.cut_u64();
+    assert!(evidence(&larger).is_err());
+    larger.orders[index] = ticket.clone();
+    larger.orders[index].quantity = "0".into();
+    assert!(evidence(&larger).is_err());
+    let passive = LimitMode::parse(condition)?.post_only || plan.rest_until_ns.is_some();
+    let side = if ticket.buy == passive {
+        Side::Sell
+    } else {
+        Side::Buy
+    };
+    let (price, _) = view
+        .execution_book(&ticket.origin, &members[ticket.claim], &at)
+        .and_then(|book| book.touch(side))
+        .ok_or("missing opposite test touch")?;
+    ticket.limit = proposer::q_to_ratio_string(&price);
     larger.orders[index] = ticket;
     assert!(evidence(&larger).is_err());
     Ok(())
@@ -66,15 +114,6 @@ pub struct Fill {
 pub enum Liquidity {
     Marketable,
     Resting { through_ns: Option<u64> },
-}
-
-pub(crate) fn time_in_force(condition: &str) -> Result<intake::order_wire::TimeInForce, String> {
-    use intake::order_wire::TimeInForce;
-    match condition {
-        "limit_ioc" => Ok(TimeInForce::ImmediateOrCancel),
-        "limit_gtc" => Ok(TimeInForce::GoodTillCanceled),
-        _ => Err("unsupported native instruction condition".into()),
-    }
 }
 
 pub struct Leg {
@@ -205,14 +244,74 @@ impl Kernel {
     }
 }
 
-fn crosses(buy: bool, limit: &Q, touch: Option<&Q>) -> bool {
-    touch.is_some_and(|price| {
-        if buy {
-            !limit.sub(price).is_negative()
-        } else {
-            !price.sub(limit).is_negative()
+/// One cut and one native route determine both executable touches.
+struct RouteQuote {
+    seq: u64,
+    bid: Option<Q>,
+    ask: Option<Q>,
+    admits_sell: bool,
+}
+
+impl RouteQuote {
+    fn bind<'a>(
+        view: &'a View,
+        origin: &str,
+        listing: &exact::name::Agreement,
+        delivery: Option<&intake::forecast::PublicDelivery>,
+    ) -> Result<(Self, view::liquidity::ExecutionBook<'a>), String> {
+        if origin.is_empty() || view.is_in_maintenance(origin) || view.payout_fix(listing).is_some()
+        {
+            return Err("invalid response action".into());
         }
-    })
+        let admits_sell = if let Some(expected) = delivery {
+            let declaration = view.listing(listing).ok_or("retired delivery")?;
+            let current = crate::economic::shadow::delivery(view, &declaration)?
+                .ok_or("lost delivery terms")?;
+            if current.public(&expected.listing) != *expected || origin != current.origin {
+                return Err("changed delivery or inadmissible side".into());
+            }
+            current.admits_sell
+        } else {
+            true
+        };
+        let at = view.current_utc().ok_or("no pricing time")?;
+        let quote = view
+            .execution_book(origin, listing, &at)
+            .ok_or("no authoritative response book")?;
+        let b = quote.authority;
+        let bid = quote.touch(Side::Buy);
+        let ask = quote.touch(Side::Sell);
+        if bid.iter().chain(&ask).any(|(_, qty)| !qty.is_positive())
+            || bid
+                .as_ref()
+                .zip(ask.as_ref())
+                .is_some_and(|((p, _), (q, _))| p.compare(q) != Cmp::Less)
+            || b.cut >= view.cut_u64()
+        {
+            return Err("unusable response book".into());
+        }
+        let route = Self {
+            seq: b.cut,
+            bid: bid.map(|(price, _)| price),
+            ask: ask.map(|(price, _)| price),
+            admits_sell,
+        };
+        Ok((route, quote))
+    }
+
+    fn crosses(&self, buy: bool, limit: &Q) -> Result<bool, String> {
+        if !buy && !self.admits_sell {
+            return Err("changed delivery or inadmissible side".into());
+        }
+        let touch = if buy { &self.ask } else { &self.bid };
+        Ok(touch.as_ref().is_some_and(|price| {
+            if buy {
+                limit.compare(price) != Cmp::Less
+            } else {
+                price.compare(limit) != Cmp::Less
+            }
+        }))
+    }
 }
 
 impl Order {
@@ -230,74 +329,36 @@ impl Order {
     }
 
     fn at(&self, view: &View, domain: &NativeDomain) -> Result<Leg, String> {
-        Ok(self.quoted(view, domain)?.0)
-    }
-
-    fn quoted<'a>(
-        &self,
-        view: &'a View,
-        domain: &NativeDomain,
-    ) -> Result<(Leg, view::liquidity::ExecutionBook<'a>), String> {
         let listing = self.listing(domain)?;
-        if let Some(expected) = &self.delivery {
-            let declaration = view.listing(&listing).ok_or("retired delivery")?;
-            let current = crate::economic::shadow::delivery(view, &declaration)?
-                .ok_or("lost delivery terms")?;
-            if current.public(&expected.listing) != *expected
-                || self.origin != current.origin
-                || (!self.buy && !current.admits_sell)
-            {
-                return Err("changed delivery or inadmissible side".into());
-            }
-        }
         let quantity = number(&self.quantity)?;
-        if self.origin.is_empty()
-            || self.condition.is_empty()
-            || !quantity.is_positive()
-            || view.is_in_maintenance(&self.origin)
-            || view.payout_fix(&listing).is_some()
-        {
+        if self.condition.is_empty() || !quantity.is_positive() {
             return Err("invalid response action".into());
         }
-        let at = view.current_utc().ok_or("no pricing time")?;
-        let quote = view
-            .execution_book(&self.origin, &listing, &at)
-            .ok_or("no authoritative response book")?;
-        let b = quote.authority;
-        let bid = quote.touch(Side::Buy);
-        let ask = quote.touch(Side::Sell);
-        if bid.iter().chain(&ask).any(|(_, qty)| !qty.is_positive())
-            || bid
-                .as_ref()
-                .zip(ask.as_ref())
-                .is_some_and(|((p, _), (q, _))| !q.sub(p).is_positive())
-            || b.cut >= view.cut_u64()
-        {
-            return Err("unusable response book".into());
-        }
+        let (quote, _) = RouteQuote::bind(view, &self.origin, &listing, self.delivery.as_ref())?;
         let limit = match self.limit.as_str() {
-            "bid" => bid.as_ref().ok_or("no bid")?.0.clone(),
-            "ask" => ask.as_ref().ok_or("no ask")?.0.clone(),
+            "bid" => quote.bid.as_ref().ok_or("no bid")?.clone(),
+            "ask" => quote.ask.as_ref().ok_or("no ask")?.clone(),
             fixed => number(fixed)?,
         };
-        let tif = time_in_force(&self.condition)?;
-        let touch = if self.buy { ask } else { bid };
-        let crosses = crosses(self.buy, &limit, touch.as_ref().map(|(price, _)| price));
+        let mode = LimitMode::parse(&self.condition)?;
+        let crosses = quote.crosses(self.buy, &limit)?;
         let liquidity = if crosses {
+            if mode.post_only {
+                return Err("post-only limit crosses authoritative depth".into());
+            }
             if self.rest_until_ns.is_some() {
                 return Err("marketable order requested a resting observation".into());
             }
             Liquidity::Marketable
         } else {
-            if tif != intake::order_wire::TimeInForce::GoodTillCanceled {
+            if mode.immediate() {
                 return Err("nonmarketable immediate order cannot rest".into());
             }
             Liquidity::Resting {
                 through_ns: self.rest_until_ns,
             }
         };
-        let book_seq = Some(b.cut);
-        let leg = Leg {
+        Ok(Leg {
             liquidity,
             origin: self.origin.clone(),
             listing: scoped_key(listing.id()),
@@ -306,13 +367,21 @@ impl Order {
             quantity,
             condition: self.condition.clone(),
             reduce_only: self.reduce_only,
-            book_seq,
-        };
-        Ok((leg, quote))
+            book_seq: Some(quote.seq),
+        })
+    }
+}
+
+pub(crate) fn check_role(mode: LimitMode, role: TermRole) -> Result<(), String> {
+    match role {
+        TermRole::Maker if mode.immediate() => Err("immediate order filled as maker".into()),
+        TermRole::Taker if mode.post_only => Err("post-only order filled as taker".into()),
+        TermRole::Maker | TermRole::Taker => Ok(()),
     }
 }
 
 fn sequence(leg: &Leg, fills: &[Execution], end: u64) -> Result<Vec<Fill>, String> {
+    let mode = LimitMode::parse(&leg.condition)?;
     let mut at = 0;
     let mut left = leg.quantity.clone();
     fills
@@ -338,15 +407,13 @@ fn sequence(leg: &Leg, fills: &[Execution], end: u64) -> Result<Vec<Fill>, Strin
                 return Err("invalid response execution path".into());
             }
             at = f.elapsed_ns;
+            let role = if f.maker { TermRole::Maker } else { TermRole::Taker };
+            check_role(mode, role)?;
             Ok(Fill {
                 quantity,
                 price,
                 elapsed_ns: at,
-                role: if f.maker {
-                    TermRole::Maker
-                } else {
-                    TermRole::Taker
-                },
+                role,
             })
         })
         .collect()
@@ -439,12 +506,17 @@ impl Design {
                 scoped_key(book.authority.listing.id()),
                 order.delivery.as_ref().and_then(|d| d.book.clone()),
             ));
-            tags.push(basket.tag.clone());
+            let mode = LimitMode::parse(&order.condition)?;
+            let passive = mode.post_only || order.rest_until_ns.is_some();
+            tags.push((basket.tag.clone(), passive, order.buy, book.mirror.is_some()));
         }
-        Ok(tags
-            .into_iter()
+        tags.into_iter()
             .zip(crate::economic::shadow::book_groups(&books))
-            .collect())
+            .map(|((tag, passive, buy, mirrored), group)| {
+                let choice = crate::economic::shadow::book_choice(group, passive, buy, mirrored)?;
+                Ok((tag, choice))
+            })
+            .collect()
     }
 
     fn compile(&self, view: &View, domain: &NativeDomain) -> Result<Menu, String> {
@@ -475,7 +547,7 @@ impl Design {
                 if o.origin.is_empty() || !number(&o.quantity)?.is_positive() {
                     return Err("invalid portfolio instruction".into());
                 }
-                time_in_force(&o.condition)?;
+                LimitMode::parse(&o.condition)?;
                 let side = match o.limit.as_str() {
                     "bid" => Some(Side::Buy),
                     "ask" => Some(Side::Sell),
@@ -567,23 +639,25 @@ impl Design {
         }
         Ok(menu)
     }
-    pub(super) fn unavailable(
-        &self,
-        view: &View,
-        domain: &NativeDomain,
-    ) -> Result<Vec<Unavailable>, String> {
-        Ok(self.compile(view, domain)?.unavailable)
-    }
 
-    /// Every leg uses its native book lineage, including snapshots and
-    /// intervening deltas. No evidence can be supplied by a different leg.
     pub(super) fn book_evidence(
         &self,
         view: &View,
         domain: &NativeDomain,
     ) -> Result<Vec<u64>, String> {
-        let mut receipts = BTreeSet::new();
-        for kernel in self.compile(view, domain)?.kernels {
+        self.bind_books(view, domain).map(|(receipts, _)| receipts)
+    }
+
+    /// Every leg uses its native book lineage, including snapshots and
+    /// intervening deltas. No evidence can be supplied by a different leg.
+    pub(super) fn bind_books(
+        &self,
+        view: &View,
+        domain: &NativeDomain,
+    ) -> Result<(Vec<u64>, Vec<Unavailable>), String> {
+        let menu = self.compile(view, domain)?;
+        let mut evidence = BookEvidence::default();
+        for kernel in menu.kernels {
             for leg in kernel.action.legs {
                 let native = exact::name::Agreement::of(exact::name::Scoped::of(
                     &leg.listing.0,
@@ -593,32 +667,48 @@ impl Design {
                 let source = view
                     .execution_book(&leg.origin, &native, &at)
                     .ok_or("missing response book")?;
-                cite_book(&mut receipts, &source, leg.book_seq)?;
+                evidence.cite(&source, leg.book_seq)?;
             }
         }
-        Ok(receipts.into_iter().collect())
+        Ok((evidence.receipts.into_iter().collect(), menu.unavailable))
     }
 }
 
-fn cite_book(
-    receipts: &mut BTreeSet<u64>,
-    source: &view::liquidity::ExecutionBook<'_>,
-    expected: Option<u64>,
-) -> Result<(), String> {
-    if let Some(mirror) = &source.mirror {
-        for record in &mirror.records {
-            receipts.insert(super::journal::ordinal(record)?);
+#[derive(Default)]
+struct BookEvidence {
+    authorities: BTreeSet<view::BookKey>,
+    receipts: BTreeSet<u64>,
+}
+
+impl BookEvidence {
+    fn cite(
+        &mut self,
+        source: &view::liquidity::ExecutionBook<'_>,
+        expected: Option<u64>,
+    ) -> Result<(), String> {
+        let book = source.authority;
+        if Some(book.cut) != expected || book.records.is_empty() {
+            return Err("missing original book evidence".into());
         }
+        // Every native route needs its own mirror rule even if another
+        // listing already cited this physical snapshot and its deltas.
+        if let Some(mirror) = &source.mirror {
+            if mirror.records.is_empty() {
+                return Err("missing shared book authority".into());
+            }
+            for record in &mirror.records {
+                self.receipts.insert(super::journal::ordinal(record)?);
+            }
+        }
+        let key = (book.origin.clone(), scoped_key(book.listing.id()));
+        if self.authorities.insert(key) {
+            self.receipts.insert(book.cut);
+            for record in &book.records {
+                self.receipts.insert(super::journal::ordinal(record)?);
+            }
+        }
+        Ok(())
     }
-    let book = source.authority;
-    if Some(book.cut) != expected || book.records.is_empty() {
-        return Err("missing original book evidence".into());
-    }
-    receipts.insert(book.cut);
-    for record in &book.records {
-        receipts.insert(super::journal::ordinal(record)?);
-    }
-    Ok(())
 }
 
 /// Lift each surviving settlement vertex with the precommitted conditional

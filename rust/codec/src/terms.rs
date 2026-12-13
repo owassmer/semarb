@@ -245,6 +245,23 @@ fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
         .get("kind")
         .and_then(Value::as_str)
         .ok_or_else(|| DecodeError::new(origin, "venue/terms", "rule missing kind"))?;
+    let name = |key: &str| {
+        obj.get(key)
+            .map(|v| {
+                v.as_str()
+                    .filter(|s| {
+                        !s.is_empty() && s.trim() == *s && !s.chars().any(char::is_control)
+                    })
+                    .ok_or_else(|| {
+                        DecodeError::new(
+                            origin,
+                            "venue/terms",
+                            format!("invalid contract {key}"),
+                        )
+                    })
+            })
+            .transpose()
+    };
     match kind {
         "posting_formula" => {
             let posting_kind = obj
@@ -549,6 +566,14 @@ fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
                 quantum: parse_pos_q(origin, "price_tick.quantum", qv)?,
             })
         }
+        "trading_close" => {
+            let field = name("field")?
+                .ok_or_else(|| DecodeError::new(origin, "venue/terms", "missing close field"))?;
+            Ok(VenueTermRule::TradingClose {
+                field: field.to_owned(),
+                fixing_underlier: name("fixing_underlier")?.map(str::to_owned),
+            })
+        }
         "contract_spec" => {
             let is_binary = obj
                 .get("is_binary")
@@ -633,27 +658,14 @@ fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
                     Some(rule)
                 }
             };
-            let name = |key: &str| {
-                obj.get(key)
-                    .map(|v| {
-                        v.as_str()
-                            .filter(|s| {
-                                !s.is_empty() && s.trim() == *s && !s.chars().any(char::is_control)
-                            })
-                            .ok_or_else(|| {
-                                DecodeError::new(
-                                    origin,
-                                    "venue/terms",
-                                    format!("invalid contract {key}"),
-                                )
-                            })
-                    })
-                    .transpose()
-            };
-            let mut trading_close = Vec::new();
-            if let Some(rules) = obj.get("trading_close") {
-                let invalid =
-                    || DecodeError::new(origin, "venue/terms", "invalid trading close clause");
+            let clauses = |key: &str, attribute: &str| {
+                let mut entries = Vec::new();
+                let Some(rules) = obj.get(key) else {
+                    return Ok(entries);
+                };
+                let invalid = || {
+                    DecodeError::new(origin, "venue/terms", format!("invalid {key} clause"))
+                };
                 for clause in rules
                     .as_array()
                     .filter(|a| !a.is_empty())
@@ -663,15 +675,20 @@ fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
                     if scope.role.is_some() || !clause.get("when").is_some_and(Value::is_array) {
                         return Err(invalid());
                     }
-                    let field = clause
-                        .get("field")
+                    let value = clause
+                        .get(attribute)
                         .and_then(Value::as_str)
                         .filter(|s| {
                             !s.is_empty() && s.trim() == *s && !s.chars().any(char::is_control)
                         })
                         .ok_or_else(invalid)?;
-                    trading_close.push((scope, field.to_owned()));
+                    entries.push((scope, value.to_owned()));
                 }
+                Ok(entries)
+            };
+            let answer_side = clauses("answer_side", "value")?;
+            if !answer_side.is_empty() && !is_binary {
+                return Err(DecodeError::new(origin, "venue/terms", "nonbinary answer side"));
             }
             let measured = obj.get("measured").map(|m| measurement(origin, m)).transpose()?;
             if measured.is_some()
@@ -689,7 +706,8 @@ fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
                 is_binary,
                 full_payout,
                 settlement_currency: name("settlement_currency")?.map(crate::num::asset),
-                trading_close,
+                trading_close: clauses("trading_close", "field")?,
+                answer_side,
                 contract_size,
                 short_unbounded,
                 admits_sell,

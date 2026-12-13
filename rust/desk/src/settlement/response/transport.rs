@@ -356,6 +356,13 @@ impl Panel {
                 .get_mut(&id)
                 .ok_or("missing exposure history")?;
             let open = cohort.pending.take().ok_or("missing exposure trial")?;
+            // An interrupted trial never establishes a whole order. A
+            // smaller resting ticket may already have its complete print.
+            if let Some((_, size)) = open.exposure.retained_size() {
+                cohort
+                    .retained
+                    .insert(cohort.trials[open.row].decision_seq, size.clone());
+            }
             cohort.trials[open.row].observed_at = cut;
         }
         Ok(())
@@ -487,7 +494,28 @@ impl Panel {
                 ))
                 .map_err(|e| e.to_string())?,
             );
-            let id = if sweep {
+            let id = if b.legs.iter().any(|l| l.rest_until_ns.is_some()) {
+                let keys = b
+                    .legs
+                    .iter()
+                    .map(|leg| {
+                        (
+                            &leg.origin,
+                            leg.claim,
+                            leg.buy,
+                            &leg.limit,
+                            &leg.quantity,
+                            &leg.condition,
+                            leg.reduce_only,
+                            leg.rest_until_ns,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                sha256_bytes(
+                    &serde_json::to_vec(&("resting opportunity v1", id, &m.domain, keys))
+                        .map_err(|e| e.to_string())?,
+                )
+            } else if sweep {
                 sha256_bytes(
                     &serde_json::to_vec(&(
                         "native sweep",
@@ -592,8 +620,7 @@ impl Panel {
                 start
             };
             if let Some(incidence) = &mut c.native {
-                if !matches!(&binding, Ok(rows) if matches!(rows.as_slice(), [(_, Liquidity::Marketable)]))
-                {
+                if !matches!(&binding, Ok(rows) if rows.len() == 1) {
                     incidence.remove(&b.tag);
                 }
             }
@@ -658,6 +685,7 @@ impl Panel {
             }
             let mut weight = Q::one();
             let mut books = BTreeSet::new();
+            let observation_ns = c.joint_clock(&labels)?;
             for (tag, leg) in labels.iter().zip(&action.legs) {
                 let arm = c.arms.get(tag).ok_or("unregistered native constituent")?;
                 let book = c
@@ -666,7 +694,6 @@ impl Panel {
                     .and_then(|m| m.get(tag))
                     .ok_or("unobserved native constituent")?;
                 if !books.insert(book)
-                    || arm.observation_ns != c.transfer.observation_ns()
                     || arm.binding.as_ref().map_err(Clone::clone)?
                         != &instructions(std::slice::from_ref(leg))
                 {
@@ -679,11 +706,15 @@ impl Panel {
                     "joint marketability",
                     c.protocol,
                     &action.tag,
-                    c.transfer.observation_ns(),
+                    observation_ns,
                 ))
                 .map_err(|e| e.to_string())?,
             );
             let id = if c.transfer.corroboration.is_some()
+                || action
+                    .legs
+                    .iter()
+                    .any(|l| matches!(l.liquidity, Liquidity::Resting { .. }))
                 || issue
                     .manifest
                     .observation
@@ -705,7 +736,7 @@ impl Panel {
                 Sample {
                     id: &id,
                     weight: &weight,
-                    observation_ns: &c.transfer.observation_ns(),
+                    observation_ns: &observation_ns,
                     discount: c
                         .transfer
                         .discount_for(action.legs.iter().map(|l| l.origin.as_str()))?,
@@ -776,7 +807,7 @@ impl Panel {
     /// Joint survival is an intersection on *one* prospectively observed
     /// receipt interval. Never multiply probabilities. An unobservable start
     /// is a failure, not a reason to remove that trial. Distinct physical
-    /// books have disjoint demands, hence the conjunction is sufficient.
+    /// books and opposite noncrossing passive sides have disjoint demand.
     fn joint_trials(
         &self,
         seq: u64,
@@ -794,6 +825,7 @@ impl Panel {
         id: [u8; 32],
         sizes: Option<&BTreeMap<String, Q>>,
     ) -> Result<Vec<ReleaseTrial>, String> {
+        let horizon_ns = current.joint_clock(labels)?;
         let mut rows = Vec::new();
         for (&at, c) in self.issues.range(..seq) {
             if c.plan != current.plan
@@ -814,7 +846,7 @@ impl Panel {
                 decision_seq: at,
                 arm: id,
                 treatment: c.plan,
-                horizon_ns: c.transfer.observation_ns(),
+                horizon_ns,
                 observed_at: at.checked_add(1).ok_or("invalid observation cut")?,
                 success: true,
             };
@@ -833,7 +865,11 @@ impl Panel {
                 let t = &trials[trials
                     .binary_search_by_key(&at, |v| v.decision_seq)
                     .map_err(|_| "missing same-cut trial")?];
-                if t.arm != arm.id || t.treatment != c.plan || t.horizon_ns != row.horizon_ns {
+                if t.arm != arm.id
+                    || t.treatment != c.plan
+                    || t.horizon_ns != arm.observation_ns
+                    || arm.observation_ns != current.arms[label].observation_ns
+                {
                     return Err("mismatched joint observation".into());
                 }
                 row.success &= match sizes {
@@ -858,6 +894,17 @@ struct Sample<'a> {
     discount: Q,
 }
 impl Commitment {
+    /// Each constituent keeps its own deadline. The conjunction is a
+    /// measurable event by the last deadline, even with different windows.
+    fn joint_clock(&self, labels: &[String]) -> Result<u64, String> {
+        labels
+            .iter()
+            .try_fold(self.transfer.observation_ns(), |end, label| {
+                let arm = self.arms.get(label).ok_or("missing joint constituent")?;
+                Ok(end.max(arm.observation_ns))
+            })
+    }
+
     fn price(
         &self,
         rows: &[ReleaseTrial],
@@ -917,8 +964,13 @@ impl Commitment {
             receipt["public_completion_lower"] = json!(ratio(&mass));
         }
         if let Some(proof) = &c.transfer.corroboration {
+            let event = if rules.iter().any(|r| matches!(r, Liquidity::Resting { .. })) {
+                "a single signed opposing print strictly through each resting direction and corroborated depth for each take"
+            } else {
+                "whole physical depth through arrival and compatible external print on every ladder"
+            };
             receipt["witness"] = json!({
-                "event":"whole physical depth through arrival and compatible external print on every ladder",
+                "event":event,
                 "unsigned_permitted":proof.allow_unsigned,
                 "through_ns":proof.matched_by_ns,
                 "eligible_arm":id,

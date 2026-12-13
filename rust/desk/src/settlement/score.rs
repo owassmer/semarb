@@ -65,7 +65,8 @@ impl Score {
         observed: &[Q],
         terms: u64,
     ) -> Result<Self, String> {
-        if outcomes.len() != probabilities.len()
+        if observed.is_empty()
+            || outcomes.len() != probabilities.len()
             || outcomes.iter().any(|row| row.len() != observed.len())
             || probabilities.iter().any(Q::is_negative)
             || probabilities.iter().fold(Q::zero(), |s, q| s.add(q)) != Q::one()

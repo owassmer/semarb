@@ -14,8 +14,7 @@ struct Axis<'a> {
     pool: usize,
     gross: &'a Q,
     side: Side,
-    first: Q,
-    ticks: Q,
+    grid: crate::economic::PriceLattice,
 }
 
 struct Point {
@@ -46,10 +45,11 @@ impl Axis<'_> {
         if quantity.is_zero() {
             return Ok(Q::zero());
         }
+        let mode = LimitMode::parse(&self.leg.condition)?;
         if quantity == &self.leg.quantity {
-            order_debit(self.terms, self.side, quantity, limit)
+            order_debit(self.terms, self.side, quantity, limit, mode)
         } else {
-            crate::economic::claim_partition(self.terms, self.side, quantity, limit)
+            crate::economic::claim_partition(self.terms, self.side, quantity, limit, mode)
         }
     }
 
@@ -108,12 +108,7 @@ impl Axis<'_> {
         query.reprice(mass).map_err(|e| e.to_string())
     }
 
-    fn point(&self, rank: &Q, at: &At) -> Result<Point, String> {
-        let index = if self.leg.buy {
-            rank.clone()
-        } else {
-            self.ticks.sub(rank)
-        };
+    fn point(&self, index: &Q, at: &At) -> Result<Point, String> {
         let limit = index.mul(&self.terms.price_tick.to_q());
         let debit = self.debit(&self.leg.quantity, &limit)?;
         let gross = checked(remaining_commitment(self.gross, &self.leg.maximum_debit))?.add(&debit);
@@ -154,11 +149,10 @@ impl Axis<'_> {
     /// Min over restricted laws preserves the ordering. Report adjacent
     /// prices, including an explicit missing side at a grid endpoint.
     fn boundary(&self, at: &At) -> Result<Value, String> {
-        let (good, bad) =
-            crate::economic::lattice_boundary(self.first.clone(), self.ticks.clone(), |rank| {
-                let point = self.point(rank, at)?;
-                Ok((point.passes(), point))
-            })?;
+        let (good, bad) = self.grid.boundary(self.side, |index| {
+            let point = self.point(index, at)?;
+            Ok((point.passes(), point))
+        })?;
         Ok(
             json!({"leg":self.ordinal, "pool":self.leg.pool_id, "buy":self.leg.buy,
             "current_limit":qs(&self.leg.limit),"tick":qs(&self.terms.price_tick.to_q()),
@@ -197,12 +191,12 @@ impl Envelope {
             let t = &order.terms;
             if let NativeBinding::Delivery(delivery) = &order.binding {
                 rows.push(json!({"leg":ordinal,"physical":physical_threshold(
-                    t, &delivery.exchange, order.side, &leg.quantity, &leg.limit, &self.opportunity,
+                    t, &delivery.exchange, order.side, &leg.quantity, &leg.limit, &self.opportunity, LimitMode::parse(&leg.condition)?,
                 )?}));
                 continue;
             }
             let cash = &self.model.states[0].pools[pool].opening_cash;
-            let (first, ticks) = crate::economic::price_lattice(t, &leg.quantity, cash)?;
+            let grid = crate::economic::price_lattice(t, &leg.quantity, &leg.limit, cash)?;
             let axis = Axis {
                 envelope: self,
                 leg,
@@ -211,8 +205,7 @@ impl Envelope {
                 pool,
                 gross: &economics.prefix.reserve[pool],
                 side: order.side,
-                first,
-                ticks,
+                grid,
             };
             rows.push(axis.boundary(at)?);
         }

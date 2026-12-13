@@ -1,7 +1,7 @@
 //! Public-only delta consumer. One owner per physical tape prefix. Callers
 //! pass actual declaration changes and the affected source keys returned by
 //! Corpus::{file,receive,withdraw}, including targets of new push edges.
-use super::{complete, declaration, inferred, Basis, Meaning, Reading};
+use super::{complete, declaration, inferred, versions, Basis, Conditional, Meaning, Reading};
 use crate::{
     corpus::{Closure, Corpus, Reference, Rulebook},
     formula::{Awards, Bindings, Graph},
@@ -25,7 +25,7 @@ pub struct Delta {
     pub faults: BTreeMap<Key, String>,
     /// For exploration only. Failures remain faults; these partial effects
     /// never enter the filed graph or survive as a previous valuation.
-    pub conditional: BTreeMap<Key, Graph>,
+    pub conditional: BTreeMap<Key, Conditional>,
     pub bases: BTreeMap<Key, Basis>,
 }
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -49,6 +49,14 @@ impl Dependencies {
                 .map(|s| scoped_key(s.id())),
         );
         sources.insert(scoped_key(book.listing.constituting_source.id()));
+        // Index the citation even while the source is absent. Its arrival
+        // can establish a field that prevented the previous reading.
+        sources.extend(book.contract_citations().map(|citation| {
+            (
+                b"governing-document".to_vec(),
+                citation.doc_key.as_bytes().to_vec(),
+            )
+        }));
         let mut parents = BTreeSet::new();
         for p in &book.listing.params {
             if let ParamValue::Agreement { agreement } = &p.value {
@@ -282,11 +290,16 @@ impl Public {
         });
         let reading = match (complete(book, scope), graph) {
             (Ok(()), Ok(g)) => inferred(book, scope, g),
-            (Err(why), Ok(g)) => {
-                delta.bases.insert(k.clone(), std::mem::take(&mut basis));
-                delta.conditional.insert(k.clone(), g);
-                Err(why)
-            }
+            (Err(why), Ok(graph)) => match versions(book, scope) {
+                Ok(sources) => {
+                    delta.bases.insert(k.clone(), std::mem::take(&mut basis));
+                    delta
+                        .conditional
+                        .insert(k.clone(), Conditional { graph, sources });
+                    Err(why)
+                }
+                Err(detail) => Err(format!("{why}: {detail}")),
+            },
             (Err(why), Err(detail)) => Err(format!("{why}: {detail}")),
             (Ok(()), Err(why)) => Err(why),
         };

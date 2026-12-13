@@ -1,7 +1,7 @@
 //! Rank *admissible* whole interventions. An issuer's public screen is not a
 //! price and an unarmed recommendation cannot cut off a funded competitor.
 use super::{checked, qs, release, scoped_key, EconomicDecision, EconomicInput, Responses};
-use crate::economic::{opt, order_debit};
+use crate::economic::{interval::Registration, order_debit, scalable, shadow::Payments};
 use exact::{
     conservation::{claim_value, sum_postings},
     num::{Cmp, Q},
@@ -123,9 +123,9 @@ impl Ceiling {
         menu: &PublicMenu,
         domain: &NativeDomain,
         r: &Responses<'_>,
-        sweep: bool,
+        registration: Registration,
     ) -> Result<Self, String> {
-        if menu.residual_grade.is_some() || r.transfer.is_none() || !menu.deliveries.is_empty() {
+        if r.transfer.is_none() || !menu.deliveries.is_empty() {
             return Err("no native completion face".into());
         }
         let mut marginals = Vec::new();
@@ -152,25 +152,26 @@ impl Ceiling {
         Self::new(
             input,
             menu,
-            domain,
+            &Payments::issued(r.assessment())?,
             marginals,
             r.horizon_ns,
             r.recovery_drift.is_some(),
-            sweep,
+            registration,
         )
     }
 
     fn new(
         input: &EconomicInput,
         menu: &PublicMenu,
-        domain: &NativeDomain,
+        payments: &Payments<'_>,
         marginals: Vec<Vec<Q>>,
         horizon_ns: u64,
         partial: bool,
-        sweep: bool,
+        registration: Registration,
     ) -> Result<Self, String> {
         let seconds =
             proposer::q_ratio_u64(horizon_ns, 1_000_000_000).map_err(|e| e.to_string())?;
+        let domain = payments.domain;
         let asset = &domain.factors.first().ok_or("missing payout column")?.asset;
         if domain.factors.iter().any(|f| &f.asset != asset) {
             return Err("multiple native units require a conversion bound".into());
@@ -184,7 +185,7 @@ impl Ceiling {
                 .collect::<Vec<_>>(),
         );
         let claims = domain.claims().collect::<Vec<_>>();
-        let grades = domain.cash_bounds()?;
+        let grades = &payments.rows;
         let mut columns = Vec::new();
         let mut slots = Vec::new();
         let mut debit_floor = Vec::new();
@@ -202,21 +203,9 @@ impl Ceiling {
                     && o.provenance.cut == ticket.book_seq
             }) {
                 let t = &order.terms;
-                let cap = order_debit(t, side, &quantity, &limit)?;
-                // For a single legal lot the only partial sizes are zero
-                // and the full lot. For larger tickets relax all charges
-                // to zero: every partition cap in the spendable envelope
-                // includes at least its limit principal. Never prorate a
-                // rounded, tiered or minimum ticket charge.
-                let debit = if (partial || sweep) && quantity != t.least_fill.to_q() {
-                    let principal = quantity.mul(&opt(
-                        t.award_funding()?.outlay(side, &limit),
-                        "unbounded principal",
-                    )?);
-                    if cap.sub(&principal).is_negative() {
-                        return Err("unsupported debit relaxation".into());
-                    }
-                    principal
+                let cap = order_debit(t, side, &quantity, &limit, registration.mode)?;
+                let debit = if partial || registration.sweep {
+                    scalable(t, side, &quantity, &limit, registration.mode, &cap)?
                 } else {
                     cap
                 };
@@ -387,16 +376,17 @@ pub(crate) fn check_recorded_bounds(
         hi: Q::one(),
         total: Q::one(),
     }];
+    let payments = Payments { domain, rows: domain.cash_bounds()?.into() };
     for partial in [false, true] {
         let create = |laws| {
             Ceiling::new(
                 &a.input,
                 &menu,
-                domain,
+                &payments,
                 laws,
                 p.transport.horizon,
                 partial,
-                false,
+                Registration { sweep: false, ..Registration::SWEEP },
             )
         };
         let live = create(p.envelope.law.marginals.clone())?;
@@ -441,8 +431,10 @@ pub(crate) fn check_recorded_bounds(
     let mut point = vec![Q::zero(); domain.rows.len()];
     point.push(Q::one());
     let settlement = release::horizon::Settlement {
-        marginals: vec![point],
-        mixtures: std::collections::BTreeMap::new(),
+        families: vec![release::horizon::Hypothesis {
+            id: p.envelope.survivors[0],
+            vertices: vec![point],
+        }],
         review: Some(json!({"epsilon":"1"})),
     };
     let envelope = release::horizon::build(

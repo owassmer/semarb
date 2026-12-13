@@ -80,9 +80,9 @@ pub(super) fn orientation(listing: &Listing) -> Result<bool, String> {
     let ParamValue::Quantity { quantity } = term(listing, b"side")? else {
         return Err("missing native orientation".into());
     };
-    match quantity.id().code() {
-        b"YES" => Ok(true),
-        b"NO" => Ok(false),
+    match (quantity.id().registry(), quantity.id().code()) {
+        (b"side", b"YES") => Ok(true),
+        (b"side", b"NO") => Ok(false),
         _ => Err("unbound orientation".into()),
     }
 }

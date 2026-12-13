@@ -129,7 +129,7 @@ pub fn public_premium(r: &Responses<'_>) -> Result<Value, String> {
         }
         marginals.push(grade);
     }
-    let gross = super::release::gross_paths(a.view(), domain, actions)?;
+    let gross = super::release::gross_paths(a.view(), &super::shadow::Payments::issued(a)?, actions)?;
     let mut changes = Vec::new();
     let mut unit = None;
     let mut tags = Vec::new();

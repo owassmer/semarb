@@ -23,28 +23,105 @@ pub struct Offer {
     /// Total through this limit, including other levels rounding to the same tick.
     pub cumulative: Q,
     pub lot: Q,
-    conditions: std::sync::Arc<view::terms::OrderConditions>,
     pub canonical: Key,
     pub resource_id: u64,
     pub route_id: u64,
 }
 
-impl Offer {
-    /// The depth at the limit and the largest admissible order need not
-    /// agree. One lot can be a valid partial fill of an inadmissible size.
-    pub fn marketable_size(&self, lots: Option<u64>) -> Result<Option<Q>, &'static str> {
-        self.conditions.limit_mode(false, true)?;
-        let Q::Of { sign: exact::num::Sign::Pos, size } = &self.lot else {
-            return Err("nonpositive lot");
-        };
-        let range = self.conditions.lots(size, &self.limit, &self.cumulative)?;
-        let count = match lots {
-            Some(n) => Q::from_u64(n),
-            None => range.last.clone(),
-        };
-        Ok(range.contains(&count).then(|| self.lot.mul(&count)))
+/// Issuer-selected question on public source terms. A passive limit
+/// joins its own side. Its size comes from the plan, never the queue.
+#[derive(Clone, Copy)]
+pub(crate) struct Registration {
+    pub mode: LimitMode,
+    pub lots: u64,
+    pub sweep: bool,
+    pub rest_until_ns: Option<u64>,
+}
+
+impl Registration {
+    pub const SWEEP: Self = Self {
+        mode: LimitMode::IOC,
+        sweep: true,
+        lots: 1,
+        rest_until_ns: None,
+    };
+
+    pub fn passive(self) -> bool {
+        self.mode.post_only || self.rest_until_ns.is_some()
     }
 }
+
+pub(crate) struct Grid {
+    pub lot: exact::num::PosQ,
+    pub tick: exact::num::PosQ,
+    pub sell: bool,
+    pub conditions: view::terms::OrderConditions,
+}
+
+impl Grid {
+    /// Walk each native price once. Rounding may consolidate multiple
+    /// physical levels at the same admissible limit.
+    pub fn limits(
+        &self,
+        book: &view::liquidity::ExecutionBook<'_>,
+        side: Side,
+        registration: Registration,
+    ) -> Result<Vec<(Q, exact::funding::LotRange)>, &'static str> {
+        let mode = registration.mode;
+        self.conditions.limit_mode(mode.post_only, mode.immediate())?;
+        if side == Side::Sell && !self.sell {
+            return Ok(Vec::new());
+        }
+        let passive = registration.passive();
+        let offers_to_sell = (side == Side::Buy) != passive;
+        let taking = if offers_to_sell { Side::Buy } else { Side::Sell };
+        let rounding = if offers_to_sell { Rounding::Up } else { Rounding::Down };
+        let (canonical, _) = book.canonical(taking, &Q::zero());
+        let raw = match canonical {
+            Side::Buy => book.authority.asks.iter(),
+            Side::Sell => book.authority.bids.iter(),
+        };
+        let mut levels = raw.map(|level| {
+            let (_, price) = book.canonical(canonical, &level.price);
+            (rounding.apply(&self.tick, &price), &level.qty)
+        }).peekable();
+        let requested = Q::from_u64(registration.lots);
+        let mut capacity = if passive { self.lot.to_q().mul(&requested) } else { Q::zero() };
+        let against = if side == Side::Buy { Side::Sell } else { Side::Buy };
+        let contra = book.touch(against);
+        let mut limits = Vec::new();
+        while let Some((limit, qty)) = levels.next() {
+            if !passive {
+                capacity = capacity.add(qty);
+            }
+            if levels.peek().is_some_and(|(p, _)| *p == limit) {
+                continue;
+            }
+            if limit.is_negative() {
+                return Err("negative native limit");
+            }
+            if passive && contra.as_ref().is_some_and(|(p, _)| match side {
+                Side::Buy => limit.compare(p) != Cmp::Less,
+                Side::Sell => limit.compare(p) != Cmp::Greater,
+            }) {
+                return Err("passive limit crosses authoritative depth");
+            }
+            let mut lots = self.conditions.lots(&self.lot, &limit, &capacity)?;
+            if registration.sweep {
+                if lots.contains(&lots.last) {
+                    limits.push((limit, lots));
+                }
+            } else if lots.contains(&requested) {
+                lots.first = requested.clone();
+                lots.last = requested;
+                limits.push((limit, lots));
+                break;
+            }
+        }
+        Ok(limits)
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct Request {
     pub listing: Key,
@@ -53,6 +130,8 @@ pub struct Request {
     pub quantity: Q,
     pub limit: Q,
 }
+type BookOrders = Result<Vec<(Request, u64)>, String>;
+
 pub struct Roster {
     pub debits: BTreeMap<Key, Q>,
     pub books: Vec<u64>,
@@ -65,6 +144,7 @@ struct Member {
     authority: OnceCell<Result<Vec<SourceVersion>, String>>,
     terms: BTreeMap<String, Result<ResolvedVenueTerms, String>>,
     offers: Vec<Offer>,
+    grids: BTreeMap<String, Grid>,
 }
 
 pub struct Binder<'a> {
@@ -141,7 +221,7 @@ impl<'a> Binder<'a> {
             };
             if let Some((tick, lot, admits_sell, units)) = grid {
                 let conditions = match view::terms::OrderConditions::read(&listing, units) {
-                    Ok(value) => std::sync::Arc::new(value),
+                    Ok(value) => value,
                     Err(reason) => {
                         member.terms.insert(origin.to_owned(), Err(reason.to_owned()));
                         continue;
@@ -151,6 +231,12 @@ impl<'a> Binder<'a> {
                 let book = view
                     .execution_book(origin, id, &at)
                     .ok_or("retired quote authority")?;
+                member.grids.insert(origin.to_owned(), Grid {
+                    lot: lot.clone(),
+                    tick: tick.clone(),
+                    sell: admits_sell,
+                    conditions,
+                });
                 let evidence = BookObservation::of(book.authority);
                 let start = member.offers.len();
                 for binding in inventory.routes_for(origin, id) {
@@ -180,7 +266,6 @@ impl<'a> Binder<'a> {
                         capacity: route.capacity.clone(),
                         cumulative: Q::zero(),
                         lot: lot.to_q(),
-                        conditions: conditions.clone(),
                         canonical: scoped_key(binding.authoritative.listing.id()),
                         resource_id: route.resource_id,
                         route_id: route.id,
@@ -284,6 +369,36 @@ impl<'a> Binder<'a> {
             None => &[],
         }
     }
+    /// Each origin has its own signed grid. Resolve failures at that
+    /// origin without discarding executable siblings.
+    pub(crate) fn registrations<'b>(
+        &'b self,
+        claim: &'b Key,
+        registration: Registration,
+    ) -> impl Iterator<Item = (&'b str, BookOrders)> + 'b {
+        self.members.get(claim).into_iter().flat_map(|m| &m.grids).map(move |(origin, grid)| {
+            let candidates = || {
+                let at = self.view.current_utc().ok_or("missing public clock")?;
+                let book = self.view.execution_book(origin, &agreement(claim), &at)
+                    .ok_or("retired quote authority")?;
+                let mut orders = Vec::new();
+                for side in [Side::Buy, Side::Sell] {
+                    for (limit, lots) in grid.limits(&book, side, registration)? {
+                        orders.push((Request {
+                            listing: claim.clone(),
+                            origin: origin.clone(),
+                            side,
+                            quantity: grid.lot.to_q().mul(&lots.last),
+                            limit,
+                        }, book.authority.cut));
+                    }
+                }
+                Ok(orders)
+            };
+            (origin.as_str(), candidates())
+        })
+    }
+
     pub fn terms(&self, origin: &str, claim: &Key) -> Result<&ResolvedVenueTerms, String> {
         self.members
             .get(claim)
@@ -342,13 +457,13 @@ impl<'a> Binder<'a> {
     }
     /// Full displayed quantity at the given limit, not a fill probability.
     pub fn bind(&self, requests: &[Request]) -> Result<Roster, String> {
-        self.roster(requests, false)
+        self.roster(requests, LimitMode::IOC)
     }
     /// Allows a remainder without pricing it as displayed; funds every unit.
     pub fn bind_resting(&self, requests: &[Request]) -> Result<Roster, String> {
-        self.roster(requests, true)
+        self.roster(requests, LimitMode::GTC)
     }
-    fn roster(&self, requests: &[Request], resting: bool) -> Result<Roster, String> {
+    pub(crate) fn roster(&self, requests: &[Request], mode: LimitMode) -> Result<Roster, String> {
         if requests.is_empty() {
             return Err("empty public roster".into());
         }
@@ -364,8 +479,7 @@ impl<'a> Binder<'a> {
             let key = &request.listing;
             let origin = &request.origin;
             let terms = self.terms(origin, key)?;
-            terms.conditions.limit_mode(false, !resting)?;
-            terms.conditions.check_limit(&terms.least_fill, &request.limit, &request.quantity)?;
+            let ids = crate::economic::funding_terms(terms, mode)?;
             let id = agreement(key);
             let book = self
                 .view
@@ -390,14 +504,14 @@ impl<'a> Binder<'a> {
                 return Err("split or self-crossing native order".into());
             }
             let cap = if terms.cash_claim() {
-                order_debit(terms, request.side, &request.quantity, &request.limit)?
+                order_debit(terms, request.side, &request.quantity, &request.limit, mode)?
             } else {
                 let d = crate::economic::shadow::delivery(self.view, &listing)?
-                    .filter(|d| d.origin == *origin && terms.term_ids_used.contains(&d.term_id))
+                    .filter(|d| d.origin == *origin && ids.contains(&d.term_id))
                     .ok_or("foreign public exchange")?;
                 let spec = crate::economic::order_spec(terms, request.side, &request.quantity, &request.limit);
                 // Public evidence cannot promise account-specific fee netting.
-                let partition = crate::economic::delivery_partition(terms, &d.exchange, &spec, false)?;
+                let partition = crate::economic::delivery_partition(terms, &d.exchange, &spec, mode)?;
                 if partition.reserve.base.is_positive() {
                     amounts.entry(scoped_key(d.exchange.base.id())).or_default().push(partition.reserve.base);
                 }
@@ -420,6 +534,9 @@ impl<'a> Binder<'a> {
                 }
                 let take = left.min(&level.capacity);
                 if take.is_positive() {
+                    if mode.post_only {
+                        return Err("post-only limit crosses authoritative depth".into());
+                    }
                     if level.book_seq != book.authority.cut {
                         return Err("retired execution level".into());
                     }
@@ -430,7 +547,7 @@ impl<'a> Binder<'a> {
                     left = left.sub(&take);
                 }
             }
-            if !resting && !left.is_zero() {
+            if mode.immediate() && !left.is_zero() {
                 return Err("not enough displayed size through limit".into());
             }
             if terms.cash_claim() {
@@ -450,7 +567,7 @@ impl<'a> Binder<'a> {
                     evidence.insert(seq(r)?);
                 }
             }
-            for term in &terms.term_ids_used {
+            for term in &ids {
                 for r in self.view.venue_term_records(origin, term) {
                     evidence.insert(seq(r)?);
                 }

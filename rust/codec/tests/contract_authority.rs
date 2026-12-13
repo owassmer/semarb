@@ -38,6 +38,177 @@ fn assert_close(listing: &Listing, utc: &str) {
     assert!(close.ticks_ns() == codec::num::parse_rfc3339("utc", utc).unwrap().ticks_ns());
 }
 
+fn assert_resolution(listing: &Listing, expected: Option<&str>) {
+    let mut fields = listing.params.iter().filter(|p| {
+        p.quantity.id().registry() == b"term" && p.quantity.id().code() == b"resolution time"
+    });
+    if let Some(utc) = expected {
+        let ParamValue::Instant { value } = &fields.next().expect("issued resolution").value else {
+            panic!("resolution must be a typed instant")
+        };
+        assert!(value.ticks_ns() == codec::num::parse_rfc3339("utc", utc).unwrap().ticks_ns());
+    }
+    assert!(fields.next().is_none());
+}
+
+#[test]
+fn issued_clock_and_shared_fixing_require_the_current_product_schedule() {
+    // alphard_ibkr_union 90169, unmodified ContractData including session hours.
+    let raw = include_bytes!("../../../rows/evidence/fixtures/ibkr/cfbtc-contract.pb");
+    let mut view = View::new();
+    ingest(&mut view, "ibkr", "tws/v228", raw);
+    let original = view.resolved_listings().next().unwrap();
+    let listing = |v: &View| v.listing(&original.agreement).unwrap();
+    let fixing = |l: &Listing| {
+        let event = l.params.iter().find(|p| p.quantity.id().code() == b"event")?;
+        let ParamValue::Agreement { agreement } = &event.value else {
+            panic!("event must name a fixing agreement")
+        };
+        Some(agreement.clone())
+    };
+    assert!(matches!(
+        original.scheduled_trading_close(),
+        ScheduledTradingClose::Absent
+    ));
+    assert!(fixing(&original).is_none());
+    assert_resolution(&original, None);
+    let broker = codec::num::parse_rfc3339("utc", "2026-12-13T22:15:00Z").unwrap();
+    assert!(original.params.iter().any(|p| {
+        p.quantity.id().code() == b"broker last trade"
+            && matches!(&p.value, ParamValue::Instant { value } if value.ticks_ns() == broker.ticks_ns())
+    }));
+    publish(&mut view, "ibkr");
+    let issued = listing(&view);
+    assert_close(&issued, "2026-12-13T06:00:00Z");
+    assert_resolution(&issued, Some("2026-12-13T06:00:00Z"));
+    for (utc, retired) in [
+        ("2026-12-13T05:59:59Z", false),
+        ("2026-12-13T06:00:00Z", true),
+        ("2026-12-13T07:00:00Z", true),
+    ] {
+        let at = codec::num::parse_rfc3339("utc", utc).unwrap();
+        assert_eq!(
+            view::liquidity::retired(&view, "ibkr", &issued, &at),
+            retired
+        );
+    }
+    let midnight = fixing(&issued).unwrap();
+    let terms = view
+        .resolve_venue_terms(
+            "ibkr",
+            "",
+            "CFBTC_12132600_45700_YES",
+            None,
+            &[],
+            &view.current_utc().unwrap(),
+        )
+        .unwrap();
+    assert!(terms
+        .term_ids_used
+        .iter()
+        .any(|id| id == "ibkr.cfbtc_trading_close"));
+    let sources = view.governing_sources_for_terms("ibkr", &terms.term_ids_used);
+    assert!(sources
+        .iter()
+        .any(|v| v.source.id().code() == b"forecastex_cfbtc"));
+
+    let amend = |v: &mut View, time: &[u8; 5]| {
+        let mut bytes = *raw;
+        let index = bytes.windows(5).position(|w| w == b"12 AM").unwrap();
+        bytes[index..index + 5].copy_from_slice(time);
+        ingest(v, "ibkr", "tws/v228", &bytes);
+    };
+    amend(&mut view, b"01 AM");
+    assert_close(&listing(&view), "2026-12-13T07:00:00Z");
+    assert_resolution(&listing(&view), Some("2026-12-13T07:00:00Z"));
+    assert!(fixing(&listing(&view)).unwrap() != midnight);
+    assert!(view.check_contract_listing(&issued).is_err());
+    amend(&mut view, b"xx AM");
+    assert!(matches!(
+        listing(&view).scheduled_trading_close(),
+        ScheduledTradingClose::Absent
+    ));
+    assert!(fixing(&listing(&view)).is_none());
+    assert_resolution(&listing(&view), None);
+    amend(&mut view, b"12 AM");
+    assert!(fixing(&listing(&view)) == Some(midnight));
+    ingest(
+        &mut view,
+        codec::provenance::DOCUMENT_ORIGIN,
+        "forecastex_cfbtc",
+        b"revision",
+    );
+    let withdrawn = listing(&view);
+    assert!(matches!(
+        withdrawn.scheduled_trading_close(),
+        ScheduledTradingClose::Absent
+    ));
+    assert!(fixing(&withdrawn).is_none());
+    assert_resolution(&withdrawn, None);
+    assert!(withdrawn
+        .params
+        .iter()
+        .any(|p| p.quantity.id().code() == b"side"));
+    assert!(view
+        .governing_sources_for_terms("ibkr", &terms.term_ids_used)
+        .is_empty());
+    let mut dependencies = view
+        .contract_field_terms(&withdrawn)
+        .into_iter()
+        .map(|term| term.id.as_str())
+        .collect::<Vec<_>>();
+    dependencies.sort_unstable();
+    assert_eq!(
+        dependencies,
+        ["ibkr.cfbtc_trading_close", "ibkr.forecastex_contract_spec"]
+    );
+}
+
+#[test]
+fn independent_close_disagreement_prevents_execution_and_fixing_join() {
+    use exact::name::{Quantity, Scoped};
+    use exact::schema::Param;
+    let raw = include_bytes!("../../../rows/evidence/fixtures/ibkr/cfbtc-contract.pb");
+    let mut view = View::new();
+    ingest(&mut view, "ibkr", "tws/v228", raw);
+    publish(&mut view, "ibkr");
+    let listing = view.resolved_listings().next().unwrap();
+    assert_close(&listing, "2026-12-13T06:00:00Z");
+    let cut = view.cut_u64();
+    view.apply(
+        cut,
+        Stamp {
+            wall_ns: 1_796_592_000_000_000_000,
+            monotonic_ns: cut,
+        },
+        &view::Event::AgreementTerms {
+            agreement: codec::ibkr::contract_agreement(954990918),
+            params: vec![Param {
+                quantity: Quantity::of(Scoped::of(b"term", b"close time")),
+                value: ParamValue::Instant {
+                    value: codec::num::parse_rfc3339("utc", "2026-12-13T07:00:00Z").unwrap(),
+                },
+            }],
+        },
+    );
+    let revised = view.listing(&listing.agreement).unwrap();
+    assert_resolution(&revised, Some("2026-12-13T06:00:00Z"));
+    assert!(matches!(
+        revised.scheduled_trading_close(),
+        ScheduledTradingClose::Conflicting(_)
+    ));
+    assert!(!revised
+        .params
+        .iter()
+        .any(|p| p.quantity.id().code() == b"event"));
+    assert!(view::liquidity::retired(
+        &view,
+        "ibkr",
+        &revised,
+        &view.current_utc().unwrap()
+    ));
+}
+
 #[test]
 fn asset_trading_ends_at_the_window_only_with_current_issuer_evidence() {
     let mut view = View::new();
@@ -163,6 +334,7 @@ fn product_session_is_distinct_from_expiry_and_spot_uses_its_own_quote_grid() {
     );
     let listing = view.resolved_listings().next().unwrap();
     assert_close(&listing, "2026-12-07T22:00:00Z");
+    assert_resolution(&listing, None);
     assert!(listing
         .params
         .iter()

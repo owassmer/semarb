@@ -96,6 +96,33 @@ struct Resting {
     until: u64,
 }
 
+impl Resting {
+    fn passive(&self, b: &Book) -> bool {
+        let contra = if self.buy {
+            b.asks.first()
+        } else {
+            b.bids.first()
+        };
+        match contra {
+            Some(level) => {
+                level.price.compare(&self.limit) == if self.buy { Cmp::Greater } else { Cmp::Less }
+            }
+            None => matches!(b.extent, exact::schema::BookExtent::Full),
+        }
+    }
+
+    fn accepts(&self, side: Side, price: &Q, upper: u64, g: &Gateway) -> Result<bool, String> {
+        let end = g
+            .earliest
+            .checked_add(self.through_ns)
+            .ok_or("resting clock overflow")?;
+        Ok(!self.left.is_zero()
+            && self.buy == matches!(side, Side::Sell)
+            && price.compare(&self.limit) == if self.buy { Cmp::Less } else { Cmp::Greater }
+            && upper <= end)
+    }
+}
+
 enum Delivery {
     Published { run: u64, sequence: u64 },
     Ordered { snapshot: Mag, max_lag: u64 },
@@ -105,8 +132,8 @@ struct Ladder {
     // One actual print must cover the entire demand on this canonical
     // ladder. Splitting a receipt across aliases never creates volume.
     witness: Option<PrintWindow>,
-    // Minimum executable size through the original limit before arrival,
-    // and largest single eligible print after it. Both in native units.
+    // A take starts at issued depth and can only lose it. A post starts
+    // at zero and gains size solely from strict opposing through-prints.
     sweep: Option<Sweep>,
     trade_channel: Option<((u64, u64), Option<u64>)>,
     arrived: bool,
@@ -190,7 +217,9 @@ impl Ladder {
             }
         }
         self.arrived
-            || (covers(&book.asks, &self.buy, true) && covers(&book.bids, &self.sell, false))
+            || (covers(&book.asks, &self.buy, true)
+                && covers(&book.bids, &self.sell, false)
+                && self.resting.iter().all(|r| r.passive(book)))
     }
 
     fn complete(&self) -> bool {
@@ -239,7 +268,7 @@ impl Ladder {
                 }
             }
         }
-        if !self.arrived {
+        if !self.arrived && self.resting.is_empty() {
             if let Some(s) = &mut self.sweep {
                 let (levels, demand, worse) = if let [d] = self.buy.as_mut_slice() {
                     (&b.asks, d, Cmp::Greater)
@@ -316,7 +345,7 @@ impl Ladder {
     fn corroborate(&mut self, g: &Gateway, latest: u64, out: &intake::FoldOutcome) {
         use exact::num::{Int, Sign};
         let Some(w) = self.witness else { return };
-        if !self.arrived || out.stamp.monotonic_ns > w.end {
+        if !self.arrived || !self.resting.is_empty() || out.stamp.monotonic_ns > w.end {
             return;
         }
         for event in &out.events {
@@ -495,27 +524,42 @@ impl Menu {
             }
         }
         b.trade_channel = Some((channel, d.sequence));
+        if let Some(w) = b.witness {
+            // A corroborated plan requires a single signed print covering
+            // the entire resting direction. A second print cannot top up
+            // the first. Smaller registered orders share its one quantity.
+            if upper > w.wall_end || out.stamp.monotonic_ns > w.end {
+                return Ok(true);
+            }
+            let mut required = Q::zero();
+            for r in &b.resting {
+                if !r.accepts(*side, price, upper, g)? {
+                    return Ok(true);
+                }
+                required = required.add(&r.left);
+            }
+            if let Some(s) = &mut b.sweep {
+                s.through = s.through.max(&qty.min(&s.original));
+            }
+            if qty.compare(&required) == Cmp::Less {
+                return Ok(true);
+            }
+            b.witness = None;
+        }
         let mut volume = qty.clone();
         for r in &mut b.resting {
             if volume.is_zero() {
                 break;
             }
-            if r.left.is_zero()
-                || r.buy != matches!(side, Side::Sell)
-                || price.compare(&r.limit) != if r.buy { Cmp::Less } else { Cmp::Greater }
-            {
-                continue;
-            }
-            if upper
-                > g.earliest
-                    .checked_add(r.through_ns)
-                    .ok_or("resting clock overflow")?
-            {
+            if !r.accepts(*side, price, upper, g)? {
                 continue;
             }
             let used = volume.min(&r.left);
             volume = volume.sub(&used);
             r.left = r.left.sub(&used);
+            if let Some(s) = &mut b.sweep {
+                s.through = s.original.sub(&r.left);
+            }
         }
         Ok(true)
     }
@@ -566,14 +610,7 @@ impl Menu {
                 }
                 Liquidity::Resting { through_ns } => {
                     let end = through_ns?;
-                    // Confirm the classification on canonical, not mirrored,
-                    // prices before assigning any incoming volume.
-                    let passive = if buy {
-                        b.asks.first()?.price.compare(&limit) == Cmp::Greater
-                    } else {
-                        b.bids.first()?.price.compare(&limit) == Cmp::Less
-                    };
-                    if !passive {
+                    if book.affected_by_us(view, None) {
                         return None;
                     }
                     book.resting.push(Resting {
@@ -751,8 +788,16 @@ impl Exposure {
             return Err("empty post-arrival evidence window".into());
         }
         for b in &mut self.menu.as_mut().ok_or("missing ladder")?.books {
-            if !b.resting.is_empty() || b.buy.is_empty() == b.sell.is_empty() {
-                return Err("requires one marketable direction per physical book".into());
+            let one_side = match b.resting.first() {
+                Some(first) => {
+                    b.buy.is_empty()
+                        && b.sell.is_empty()
+                        && b.resting.iter().all(|r| r.buy == first.buy)
+                }
+                None => b.buy.is_empty() != b.sell.is_empty(),
+            };
+            if !one_side {
+                return Err("corroboration requires one direction per physical book".into());
             }
             b.witness = Some(w);
         }
@@ -770,26 +815,33 @@ impl Exposure {
         else {
             return Err("multiple sweep books".into());
         };
-        let d = match (book.buy.as_slice(), book.sell.as_slice()) {
-            ([d], []) | ([], [d]) if book.resting.is_empty() => d,
-            _ => return Err("non-singleton marketable sweep".into()),
+        let (original, through) = match (
+            book.buy.as_slice(),
+            book.sell.as_slice(),
+            book.resting.as_slice(),
+        ) {
+            ([d], [], []) | ([], [d], []) => (d.through.clone(), d.through.clone()),
+            ([], [], [r]) => (r.left.clone(), Q::zero()),
+            _ => return Err("non-singleton sweep".into()),
         };
-        let q = d.through.clone();
         book.sweep = Some(Sweep {
-            original: q.clone(),
-            through: q,
+            original,
+            through,
             largest_print: Q::zero(),
         });
         Ok(())
     }
     pub(super) fn retained_size(&self) -> Option<(&Q, &Q)> {
-        if self.end != Some(true) {
-            return None;
-        }
         let [book] = self.menu.as_ref()?.books.as_slice() else {
             return None;
         };
         let s = book.sweep.as_ref()?;
+        // On a later gap or interruption a smaller passive order may
+        // already have its complete external print. A take still needs
+        // continuous coverage through arrival and any required witness.
+        if self.end != Some(true) && (book.resting.is_empty() || !s.through.is_positive()) {
+            return None;
+        }
         Some((&s.original, &s.through))
     }
     pub fn start_covered(&self) -> bool {
@@ -845,7 +897,11 @@ impl Exposure {
                 if b.complete() {
                     continue;
                 }
-                if b.witness.is_some_and(|w| now_ns > w.end) && b.arrived {
+                if (!b.resting.is_empty() || b.witness.is_some()) && b.affected_by_us(view, out) {
+                    self.end = Some(false);
+                    return Ok(self.end);
+                }
+                if b.witness.is_some_and(|w| now_ns > w.end) && b.arrived && b.resting.is_empty() {
                     if let Some(s) = &mut b.sweep {
                         if s.largest_print.is_positive() {
                             s.through = s.through.min(&s.largest_print);
@@ -853,8 +909,7 @@ impl Exposure {
                         }
                     }
                 }
-                if b.witness
-                    .is_some_and(|w| now_ns > w.end || b.affected_by_us(view, out))
+                if b.witness.is_some_and(|w| now_ns > w.end)
                     || !b.arrived && !b.fresh(g, latest, now_ns)
                     || b.resting
                         .iter()
@@ -865,7 +920,9 @@ impl Exposure {
                 }
                 // For resting flow the execution's own timestamp is the
                 // affirmative post-arrival observation, not a book debit.
-                if b.buy.is_empty() && b.sell.is_empty() || b.beyond(g, self.until) {
+                if b.buy.is_empty() && b.sell.is_empty() && now_ns >= self.until
+                    || b.beyond(g, self.until)
+                {
                     b.arrived = true;
                 }
                 if let Some(receipt) = out.filter(|o| o.stamp.monotonic_ns >= self.until) {
@@ -1111,6 +1168,20 @@ mod tests {
         let sale = |amount| bind(false, "0.20", "limit_ioc", None, amount).unwrap();
         let mut matched = corroborated(&[sale("96")]);
         let mut self_print = corroborated(&[sale("96")]);
+        let post = bind(true, "bid", "limit_post_only", end, "193").unwrap();
+        let mut cumulative = watch(std::slice::from_ref(&post));
+        let mut single = corroborated(std::slice::from_ref(&post));
+        let mut own_post = watch(std::slice::from_ref(&post));
+        for e in [
+            &mut cumulative,
+            &mut single,
+            &mut own_post,
+            &mut equal,
+            &mut wrong,
+        ] {
+            e.track_sizes().unwrap();
+            assert!(e.retained_size().is_none());
+        }
         let mut insufficient = corroborated(&[sale("48"), sale("49")]);
         let mut other = corroborated(&[bind(true, "ask", "limit_ioc", None, "1").unwrap()]);
         let update = Event::BookUpdates {
@@ -1137,8 +1208,18 @@ mod tests {
         // The original passive controls used no post-arrival book event.
         // Here they receive the same sequence, so the taker depth alone is
         // already established before any matching flow arrives.
-        for e in [&mut good, &mut split, &mut equal, &mut wrong, &mut late] {
-            let _ = e.observe(f.view(), stamp.monotonic_ns).unwrap();
+        for e in [
+            &mut good,
+            &mut split,
+            &mut equal,
+            &mut wrong,
+            &mut late,
+            &mut cumulative,
+            &mut single,
+            &mut own_post,
+        ] {
+            assert_eq!(e.observe(f.view(), stamp.monotonic_ns).unwrap(), None);
+            assert!(e.retained_size().is_none());
         }
         assert_eq!(
             taker.observe(f.view(), stamp.monotonic_ns).unwrap(),
@@ -1154,6 +1235,9 @@ mod tests {
             &mut wrong,
             &mut matched,
             &mut self_print,
+            &mut cumulative,
+            &mut single,
+            &mut own_post,
             &mut insufficient,
             &mut other,
         ] {
@@ -1186,6 +1270,8 @@ mod tests {
                 fee: Q::zero(),
             });
             assert_eq!(self_print.receipt(f.view(), ns, &out).unwrap(), Some(false));
+            assert_eq!(own_post.receipt(f.view(), ns, &out).unwrap(), Some(false));
+            assert!(own_post.retained_size().is_none());
             out.events.pop();
             assert_eq!(good.receipt(f.view(), ns, &out).unwrap(), Some(true));
             assert_eq!(matched.receipt(f.view(), ns, &out).unwrap(), Some(true));
@@ -1195,9 +1281,16 @@ mod tests {
                 &mut wrong,
                 &mut insufficient,
                 &mut other,
+                &mut cumulative,
+                &mut single,
             ] {
                 assert_eq!(e.receipt(f.view(), ns, &out).unwrap(), None);
             }
+            for e in [&cumulative, &single] {
+                let (issued, confirmed) = e.retained_size().unwrap();
+                assert!(*issued == Q::from_u64(193) && *confirmed == Q::from_u64(96));
+            }
+            assert!(equal.retained_size().is_none() && wrong.retained_size().is_none());
         }
         let mut second = msg.clone();
         second["msg"]["trade_id"] = json!("different-print");
@@ -1207,6 +1300,15 @@ mod tests {
             split.receipt(f.view(), 25_000_000, &out).unwrap(),
             Some(true)
         );
+        for e in [&mut cumulative, &mut single] {
+            assert_eq!(e.receipt(f.view(), 25_000_000, &out).unwrap(), None);
+        }
+        let out = receive(&mut f, &block, 41_000_000);
+        for (e, size) in [(&mut cumulative, 192), (&mut single, 96)] {
+            assert_eq!(e.receipt(f.view(), 41_000_000, &out).unwrap(), Some(false));
+            let (issued, confirmed) = e.retained_size().unwrap();
+            assert!(*issued == Q::from_u64(193) && *confirmed == Q::from_u64(size));
+        }
     }
     #[test]
     fn queued_gateway_update_cannot_complete_the_horizon() {

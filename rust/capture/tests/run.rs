@@ -252,17 +252,22 @@ fn c1_wire_order_bounds_real_pmus_buy_short_coinbase_kalshi_and_declarative_venu
             .expect("read Coinbase transaction_summary fixture"),
         )
         .expect("parse tx summary");
-    for ev in codec::coinbase::decode(
-        "rest/transaction_summary",
-        "cb-acct",
-        1,
-        &serde_json::to_vec(&tx_summary_fixture["payload"]).expect("tx summary payload"),
-    )
-    .expect("decode Coinbase fee_tier")
-    {
-        view.apply(cut, mk_stamp(cut), &ev);
-        cut += 1;
-    }
+    let mut publish_tier = |view: &mut view::View, summary: &serde_json::Value| {
+        let receipt = cut;
+        for ev in codec::coinbase::decode(
+            "rest/transaction_summary",
+            "cb-acct",
+            1,
+            &serde_json::to_vec(summary).unwrap(),
+        )
+        .expect("decode Coinbase fee_tier")
+        {
+            view.apply(cut, mk_stamp(cut), &ev);
+            cut += 1;
+        }
+        receipt
+    };
+    publish_tier(&mut view, &tx_summary_fixture["payload"]);
 
     let real_order = pmus_json["activities"]
         .as_array()
@@ -295,6 +300,36 @@ fn c1_wire_order_bounds_real_pmus_buy_short_coinbase_kalshi_and_declarative_venu
         "BUY_SHORT at long price 0.64 must use 1-0.64=0.36, not 0.64"
     );
     assert!(real_debit == real_loss);
+
+    let pmus = view
+        .resolve_venue_terms(
+            "polymarket-us",
+            "pmus-acct",
+            real_order["marketSlug"].as_str().unwrap(),
+            None,
+            &[("order_entry".into(), "api".into())],
+            &view.current_utc().unwrap(),
+        )
+        .unwrap();
+    for (condition, takes, rests) in [
+        ("limit_ioc", true, false),
+        ("limit_post_only", false, true),
+        ("limit_gtc", true, true),
+    ] {
+        let mode = intake::admission::LimitMode::parse(condition).unwrap();
+        let ids = pmus
+            .reachable_term_ids(mode.immediate(), mode.post_only)
+            .unwrap();
+        let has = |id: &str| ids.iter().any(|s| s == id);
+        assert_eq!(has("pmus.taker_fee_api_straight"), takes);
+        assert_eq!(has("pmus.api_taker_rebate"), takes);
+        assert_eq!(has("pmus.maker_fee_straight_tier1"), rests);
+        assert!(has("pmus.order_fee_fold"));
+        if takes && rests {
+            assert_eq!(ids, pmus.term_ids_used);
+        }
+    }
+    assert!(pmus.reachable_term_ids(true, true).is_err());
 
     // 1b. Zero fallback defaults: missing listing in View MUST be refused as acquisition gap!
     assert!(matches!(
@@ -504,6 +539,84 @@ fn c1_wire_order_bounds_real_pmus_buy_short_coinbase_kalshi_and_declarative_venu
     )
     .expect("coinbase buy");
     assert!(cb_buy == q_dec("1009"));
+
+    let reserve = |view: &view::View, condition, in_quote: bool| {
+        let mode = intake::admission::LimitMode::parse(condition)?;
+        let kind = if mode.immediate() {
+            "sor_limit_ioc"
+        } else {
+            "limit_limit_gtc"
+        };
+        let mut limit = if in_quote {
+            json!({"quote_size": "1000", "limit_price": "1000"})
+        } else {
+            json!({"base_size": "1", "limit_price": "1000"})
+        };
+        if mode.post_only {
+            limit["post_only"] = json!(true);
+        }
+        recompute_wire_order_bounds_with_view(
+            Some(view),
+            "coinbase",
+            "cb-acct",
+            "POST",
+            "/api/v3/brokerage/orders",
+            Some(&json!({
+                "product_id": "BTC-USD",
+                "side": "BUY",
+                "order_configuration": { (kind): limit }
+            })),
+        )
+    };
+    for in_quote in [false, true] {
+        assert!(reserve(&view, "limit_post_only", in_quote).unwrap().0 == q_dec("1005"));
+    }
+    assert!(reserve(&view, "limit_ioc", false).unwrap().0 == cb_buy);
+
+    // Withdraw only the maker tier from the same account publication.
+    let mut summary = tx_summary_fixture["payload"].clone();
+    summary["fee_tier"]["maker_fee_rate"] = serde_json::Value::Null;
+    let withdrawal = publish_tier(&mut view, &summary);
+    assert!(view.account_terms_changed_since("coinbase", "cb-acct", withdrawal));
+    let terms = view
+        .resolve_venue_terms(
+            "coinbase",
+            "cb-acct",
+            "BTC-USD",
+            None,
+            &[],
+            &view.current_utc().unwrap(),
+        )
+        .unwrap();
+    assert_eq!(terms.maker_error, Some("missing_account_fee_tier"));
+    assert!(terms
+        .reachable_term_ids(true, false)
+        .unwrap()
+        .iter()
+        .all(|id| id != "coinbase.maker_fee_account_tier"));
+    assert_eq!(
+        terms.reachable_term_ids(false, false).unwrap_err(),
+        "missing_account_fee_tier"
+    );
+    assert!(terms
+        .term_ids_used
+        .iter()
+        .any(|s| s == "coinbase.maker_fee_account_tier"));
+    for condition in ["limit_gtc", "limit_post_only"] {
+        for in_quote in [false, true] {
+            assert!(matches!(
+                reserve(&view, condition, in_quote),
+                Err("missing_account_fee_tier")
+            ));
+        }
+    }
+    assert!(reserve(&view, "limit_ioc", false).unwrap().0 == cb_buy);
+
+    publish_tier(&mut view, &tx_summary_fixture["payload"]);
+    let repeated = publish_tier(&mut view, &tx_summary_fixture["payload"]);
+    assert!(!view.account_terms_changed_since("coinbase", "cb-acct", repeated));
+    assert!(reserve(&view, "limit_post_only", false).unwrap().0 == q_dec("1005"));
+    assert!(reserve(&view, "limit_gtc", false).unwrap().0 == cb_buy);
 
     // 4. IBKR (now declared in rows/sources/ibkr.json) refuses non-allowlisted endpoints;
     //    genuinely unlisted venues whose wire format isn't declared MUST be refused (zero bypass):

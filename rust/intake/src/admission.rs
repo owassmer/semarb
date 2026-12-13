@@ -27,6 +27,40 @@ mod sources;
 pub use keeper::{funding_basis, funding_basis_sha256, keeper_receipt, FundingEvidence, KeeperCounts};
 pub use sources::{Issue, Slot, Sources, Ticket};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LimitMode {
+    pub time_in_force: TimeInForce,
+    pub post_only: bool,
+}
+
+impl LimitMode {
+    pub const IOC: Self = Self {
+        time_in_force: TimeInForce::ImmediateOrCancel,
+        post_only: false,
+    };
+    pub const GTC: Self = Self {
+        time_in_force: TimeInForce::GoodTillCanceled,
+        post_only: false,
+    };
+    pub const POST_ONLY: Self = Self {
+        post_only: true,
+        ..Self::GTC
+    };
+
+    pub fn parse(condition: &str) -> Result<Self, &'static str> {
+        match condition {
+            "limit_ioc" => Ok(Self::IOC),
+            "limit_gtc" => Ok(Self::GTC),
+            "limit_post_only" => Ok(Self::POST_ONLY),
+            _ => Err("unsupported forecast execution condition"),
+        }
+    }
+
+    pub const fn immediate(self) -> bool {
+        matches!(self.time_in_force, TimeInForce::ImmediateOrCancel)
+    }
+}
+
 /// Only from immutable evidence. Run, tape, executable digest, word and the
 /// actual WAL envelope are additionally checked by the serial owner.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -354,14 +388,15 @@ fn native(
         }
         let t = view.resolve_venue_terms(o, a, &wire.listing_code, None, &wire.tags, &at)?;
         wire.check_conditions(&t)?;
+        let term_ids = t.reachable_term_ids(wire.immediate, wire.post_only)?;
         if (t.short_unbounded && (!t.cash_claim() || wire.side == Side::Sell))
-            || t.term_ids_used != c.term_ids[i] || t.term_ids_used.is_empty() {
+            || term_ids != c.term_ids[i] || term_ids.is_empty() {
             return Err(format!(
                 "changed funding law at leg {i}: {:?} vs {:?}",
-                t.term_ids_used, c.term_ids[i]
+                term_ids, c.term_ids[i]
             ));
         }
-        for id in &t.term_ids_used {
+        for id in &term_ids {
             let records = view.venue_term_records(o, id);
             if records.is_empty() || !records.iter().all(|r| prior(r, c.evidence_cut)) {
                 return Err(format!("missing or changed funding term {o}/{id}"));
@@ -409,11 +444,10 @@ fn native(
                 || number(&ticket.quantity)? != qty || number(&ticket.limit)? != limit_price {
                 return Err("forecast citation differs from native wire".into());
             }
-            let time_in_force = match ticket.condition.as_str() {
-                "limit_ioc" => TimeInForce::ImmediateOrCancel,
-                "limit_gtc" => TimeInForce::GoodTillCanceled,
-                _ => return Err("unsupported forecast execution condition".into()),
-            };
+            let mode = LimitMode::parse(&ticket.condition)?;
+            if mode.immediate() != wire.immediate || mode.post_only != wire.post_only {
+                return Err("forecast execution mode differs from the submitted wire".into());
+            }
             if t.cash_claim() && ticket.reduce_only == wire.intent.is_buy() {
                 return Err("forecast and wire disagree on opening or closing intent".into());
             }
@@ -427,8 +461,8 @@ fn native(
                 limit_price: limit_price.clone(),
                 worst_debit: debit.clone(),
                 worst_loss: loss.clone(),
-                time_in_force,
-                post_only: false,
+                time_in_force: mode.time_in_force,
+                post_only: mode.post_only,
                 deadline_monotonic_ns: m.deadline_monotonic_ns,
             };
             if sha256_bytes(&encode_order_submission(view, &order, &at)?) != entry.wire_sha256 {
@@ -452,10 +486,7 @@ fn native(
             return Err("split or crossed roster".into());
         }
         let funding = t.cash_claim().then(|| t.award_funding()).transpose()?;
-        let mut schedules = vec![t.taker_fee];
-        if let Some(maker) = t.maker_fee {
-            schedules.push(maker);
-        }
+        let schedules = t.fee_schedules(wire.immediate, wire.post_only)?;
         let spec = OrderSpec {
             quantity: qty.clone(),
             limit: limit_price.clone(),
@@ -470,7 +501,7 @@ fn native(
             };
             value
         } else {
-            let mut contracts = t.term_ids_used.iter().filter_map(|key| {
+            let mut contracts = term_ids.iter().filter_map(|key| {
                 let term = view.venue_terms().get(&(o.to_owned(), key.clone()))?;
                 if let view::VenueTermRule::ContractSpec(rule) = &term.rule {
                     Some(rule)

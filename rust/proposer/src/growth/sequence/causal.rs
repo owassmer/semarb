@@ -14,6 +14,9 @@ pub enum Reference<'a> {
     Continue {
         fixed: &'a [Q],
         paired_nats: &'a [Q],
+        /// A command must be available in every state of the
+        /// observation class, including states of zero credal mass.
+        admissible: &'a [bool],
     },
 }
 
@@ -32,6 +35,12 @@ pub enum DomainProof {
     Split(usize),
     /// Backward induction against these persistent law weights bounds the face.
     Bound(Vec<Q>),
+    /// This face forces a change that fails the subsequent decision
+    /// at the indicated information set, even with optimal descendants.
+    NoImprovement(usize),
+    /// The selected command has no physical implementation in the
+    /// indicated model action of a forced observation class.
+    Ineligible(usize),
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -46,15 +55,125 @@ pub struct CausalPlan {
 
 type Choices = BTreeMap<usize, usize>;
 
+/// Custody reprices an optional change against leaving the previous
+/// order in force. A policy that would lose this comparison at a
+/// reached history cannot collect the change in its opening score.
+struct Recourse {
+    keep: Vec<usize>,
+    ineligible: BTreeMap<usize, usize>,
+    carrying: Vec<Vec<Q>>,
+    taking: Vec<Vec<Q>>,
+}
+
+impl Recourse {
+    fn new(tree: &Tree, fixed: &[Q], admissible: &[bool]) -> Result<Self> {
+        if admissible.len() != tree.sequence.len() {
+            return Err(invalid("incomplete physical command domain"));
+        }
+        let mut ineligible = BTreeMap::new();
+        for (index, &column) in tree.sequence.iter().enumerate() {
+            if !admissible[index] {
+                ineligible.entry(column).or_insert(index);
+            }
+        }
+        let keep = conditional::selected(tree, fixed)?;
+        let choices = keep.iter().copied().enumerate().collect();
+        let mut carrying = tree.upper.clone();
+        for row in &mut carrying {
+            tree.roll_up(row, &choices)?;
+        }
+        Ok(Self {
+            keep,
+            ineligible,
+            carrying,
+            taking: tree.lower.clone(),
+        })
+    }
+
+    /// Only a forced sequence can invalidate an entire subtree. For
+    /// each reaching law let every unfixed descendant choose freely,
+    /// even differently across laws. A nonpositive result in this
+    /// relaxation rules out a strictly positive conditional floor.
+    fn blocked(&self, tree: &Tree, choices: &Choices) -> Result<Option<DomainProof>> {
+        let mut forced = vec![false; self.taking[0].len()];
+        let mut changes = Vec::new();
+        for (i, flow) in tree.flows.iter().enumerate() {
+            if flow.parent.is_some_and(|p| !forced[p]) {
+                continue;
+            }
+            let action = match flow.columns.as_slice() {
+                [only] => *only,
+                _ => match choices.get(&i) {
+                    Some(&action) => action,
+                    None => continue,
+                },
+            };
+            if let Some(&index) = self.ineligible.get(&action) {
+                return Ok(Some(DomainProof::Ineligible(index)));
+            }
+            forced[action] = true;
+            if action != self.keep[i] {
+                changes.push((i, action));
+            }
+        }
+        if changes.is_empty() {
+            return Ok(None);
+        }
+        let mut reached = vec![false; changes.len()];
+        for (k, row) in self.taking.iter().enumerate() {
+            let mut best = row.clone();
+            tree.roll_up(&mut best, choices)?;
+            for (j, &(i, action)) in changes.iter().enumerate() {
+                if tree.observations[i].reach[k].is_positive() {
+                    reached[j] = true;
+                    if !best[action]
+                        .sub(&self.carrying[k][self.keep[i]])
+                        .is_positive()
+                    {
+                        return Ok(Some(DomainProof::NoImprovement(i)));
+                    }
+                }
+            }
+        }
+        Ok(reached.iter().position(|x| !x)
+            .map(|j| DomainProof::NoImprovement(changes[j].0)))
+    }
+}
+
+struct Game {
+    tree: Tree,
+    root: Choices,
+    recourse: Option<Recourse>,
+}
+
+impl Game {
+    fn blocked(&self, choices: &Choices) -> Result<Option<DomainProof>> {
+        match &self.recourse {
+            Some(r) => r.blocked(&self.tree, choices),
+            None => Ok(None),
+        }
+    }
+
+    fn executable(&self, policy: &[Q]) -> Result<bool> {
+        if self.recourse.is_none() {
+            return Ok(true);
+        }
+        let take = conditional::selected(&self.tree, policy)?;
+        Ok(self
+            .blocked(&take.into_iter().enumerate().collect())?
+            .is_none())
+    }
+}
+
 fn pure(p: &[Q]) -> bool {
     p.iter().all(|x| x.is_zero() || *x == Q::one())
 }
 
 impl Intervention<'_> {
-    fn compile(&self, terms: u64) -> Result<(Tree, Choices)> {
+    fn compile(&self, terms: u64) -> Result<Game> {
         let fixed = match self.reference {
             Reference::Hold(hold) => hold,
-            Reference::Continue { fixed, paired_nats } => {
+            Reference::Continue { fixed, paired_nats, .. } => {
                 if paired_nats.len() != self.model.laws.len()
                     || fixed.get(self.first) != Some(&Q::one())
                 {
@@ -76,6 +195,17 @@ impl Intervention<'_> {
         }
         let mut tree = Tree::compile(self.model, self.start, terms, self.horizon)?;
         let hold = tree.realization(fixed)?;
+        let recourse = match self.reference {
+            Reference::Hold(_) => None,
+            Reference::Continue { admissible, .. } => {
+                let rule = Recourse::new(&tree, fixed, admissible)?;
+                let plan = rule.keep.iter().copied().enumerate().collect();
+                if rule.blocked(&tree, &plan)?.is_some() {
+                    return Err(invalid("ineligible physical fallback"));
+                }
+                Some(rule)
+            }
+        };
         // For each persistent law k,
         // min(G_k, G_k - H_k) = G_k - max(0, H_k).
         // Exactly one unit of realization traverses the root. Charging
@@ -108,17 +238,22 @@ impl Intervention<'_> {
                 upper[column] = upper[column].sub(&lo);
             }
         }
-        let choices = BTreeMap::from([(0, tree.sequence[self.first])]);
-        Ok((tree, choices))
+        let root = BTreeMap::from([(0, tree.sequence[self.first])]);
+        Ok(Game {
+            tree,
+            root,
+            recourse,
+        })
     }
 
     // For each law and deterministic realization, each sequence weight
     // lies in [0,1]. Sum the upper-minus-lower coefficients to bound
     // roundoff before searching. A coarse series must never be a reason
     // to discard a profitable intervention on a short clock.
-    fn refine(&self, mut terms: u64, gap: &Q) -> Result<(Tree, Choices, u64)> {
+    fn refine(&self, mut terms: u64, gap: &Q) -> Result<(Game, u64)> {
         loop {
-            let (tree, choices) = self.compile(terms)?;
+            let game = self.compile(terms)?;
+            let tree = &game.tree;
             let allowance = gap.mul(&tree.horizon);
             let fits = tree.lower.iter().zip(&tree.upper).all(|(low, high)| {
                 let width = low
@@ -128,7 +263,7 @@ impl Intervention<'_> {
                 !width.sub(&allowance).is_positive()
             });
             if fits || gap.is_zero() {
-                return Ok((tree, choices, terms));
+                return Ok((game, terms));
             }
             terms = terms
                 .max(1)
@@ -190,27 +325,48 @@ pub fn solve_causal(query: &Intervention<'_>, terms: u64, gap: &Q) -> Result<Cau
     if gap.is_negative() {
         return Err(invalid("negative causal precision"));
     }
-    let (tree, root, log_terms) = query.refine(terms, gap)?;
-    let mut stack = vec![root];
+    let (game, log_terms) = query.refine(terms, gap)?;
+    let tree = &game.tree;
+    let mut stack = vec![game.root.clone()];
     let mut proof = Vec::new();
-    let mut best: Option<(Q, Vec<Q>)> = None;
+    let mut best = match query.reference {
+        Reference::Hold(_) => None,
+        Reference::Continue { fixed, .. } => Some((tree.lower(fixed)?, fixed.to_vec())),
+    };
     let mut ceiling: Option<Q> = None;
     while let Some(choices) = stack.pop() {
+        if let Some(reason) = game.blocked(&choices)? {
+            proof.push(reason);
+            continue;
+        }
         let (x, weights) = saddle(&tree.lower, &tree.flows, &choices)?;
         let upper = tree.upper(&weights, &choices)?;
-        let (policy, branch) = candidate(&tree, &x, &choices)?;
+        let (policy, mut branch) = candidate(tree, &x, &choices)?;
         let lower = tree.lower(&policy)?;
         if q_cmp(&lower, &upper).is_gt() {
             return Err(invalid("inverted causal growth interval"));
         }
-        if best.as_ref().is_none_or(|(v, _)| q_cmp(&lower, v).is_gt()) {
+        if !game.executable(&policy)? {
+            // A pure optimum of the relaxation can still be refused
+            // after a report. Expose the remaining decisions too.
+            if branch.is_none() {
+                branch = tree
+                    .flows
+                    .iter()
+                    .enumerate()
+                    .position(|(i, f)| f.columns.len() > 1 && !choices.contains_key(&i));
+                if branch.is_none() {
+                    return Err(invalid("unresolved conditional refusal"));
+                }
+            }
+        } else if best.as_ref().is_none_or(|(v, _)| q_cmp(&lower, v).is_gt()) {
             best = Some((lower, policy));
         }
         if let Some(at) = branch.filter(|_| {
             best.as_ref()
                 .is_some_and(|(v, _)| q_cmp(&upper.sub(v), gap).is_gt())
         }) {
-            split(&tree, &choices, at, &mut stack)?;
+            split(tree, &choices, at, &mut stack)?;
             proof.push(DomainProof::Split(at));
         } else {
             ceiling = Some(match ceiling {
@@ -244,23 +400,30 @@ pub fn verify_causal(
     if gap.is_negative() {
         return Err(invalid("negative causal precision"));
     }
-    let (tree, root, log_terms) = query.refine(terms, gap)?;
+    let (game, log_terms) = query.refine(terms, gap)?;
+    let tree = &game.tree;
     if plan.log_terms != log_terms
         || plan.first != query.first
         || !pure(&plan.action_probability)
         || plan.action_probability.get(plan.first) != Some(&Q::one())
+        || !game.executable(&plan.action_probability)?
         || tree.lower(&plan.action_probability)? != plan.lower_rate
         || q_cmp(&plan.lower_rate, &plan.upper_rate).is_gt()
         || q_cmp(&plan.upper_rate.sub(&plan.lower_rate), gap).is_gt()
     {
         return Err(invalid("unverified causal incumbent or growth interval"));
     }
-    let mut stack = vec![root];
+    let mut stack = vec![game.root.clone()];
     let mut ceiling: Option<Q> = None;
     for witness in &plan.proof {
         let face = stack.pop().ok_or_else(|| invalid("extra causal branch"))?;
         match witness {
-            DomainProof::Split(at) => split(&tree, &face, *at, &mut stack)?,
+            DomainProof::Split(at) => split(tree, &face, *at, &mut stack)?,
+            DomainProof::NoImprovement(_) | DomainProof::Ineligible(_) => {
+                if game.blocked(&face)?.as_ref() != Some(witness) {
+                    return Err(invalid("unverified conditional refusal"));
+                }
+            }
             DomainProof::Bound(weights) => {
                 let value = tree.upper(weights, &face)?;
                 ceiling = Some(match ceiling {

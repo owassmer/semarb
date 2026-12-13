@@ -2,7 +2,7 @@
 //! ordinary fixing, not a probability or a hard restriction on settlement.
 //! Keep every singleton and the exact lexicographic optimizer; hold, funding,
 //! intervention outcomes and exceptional grades stay in the policy caller.
-use super::{agreement, scoped_key, Binder, Request, Side, Q};
+use super::{agreement, scoped_key, Binder, LimitMode, Request, Side, Q};
 use crate::economic::{checked, qs};
 use exact::{
     conservation::{claim_value, sum_postings},
@@ -196,6 +196,17 @@ impl Binder<'_> {
         records: &mut Vec<u64>,
         report: &mut Vec<Value>,
     ) -> Result<Vec<Vec<usize>>, String> {
+        self.portfolios_for(requests, ordinary, records, report, LimitMode::IOC)
+    }
+
+    pub(crate) fn portfolios_for(
+        &self,
+        requests: &[Request],
+        ordinary: &[Vec<Q>],
+        records: &mut Vec<u64>,
+        report: &mut Vec<Value>,
+        mode: LimitMode,
+    ) -> Result<Vec<Vec<usize>>, String> {
         if requests.is_empty() {
             return Ok(Vec::new());
         }
@@ -208,7 +219,7 @@ impl Binder<'_> {
         let mut alternatives = Vec::new();
         let at = self.view.current_utc().ok_or("missing price time")?;
         for (i, r) in requests.iter().enumerate() {
-            let one = self.bind(std::slice::from_ref(r))?;
+            let one = self.roster(std::slice::from_ref(r), mode)?;
             let terms = self.terms(&r.origin, &r.listing)?;
             if one.debits.len() != 1 || !terms.cash_claim() {
                 return Err("ordinary award table cannot value a physical delivery".into());
@@ -249,7 +260,7 @@ impl Binder<'_> {
         let mut exclusions = BTreeSet::new();
         let (indices, score) = best(orders, groups.into_values().collect(), |ids, debit| {
             let legs = ids.iter().map(|&i| requests[i].clone()).collect::<Vec<_>>();
-            match self.bind(&legs) {
+            match self.roster(&legs, mode) {
                 Ok(roster)
                     if roster
                         .debits
@@ -272,7 +283,7 @@ impl Binder<'_> {
             .iter()
             .map(|&i| requests[i].clone())
             .collect::<Vec<_>>();
-        let roster = self.bind(&legs)?;
+        let roster = self.roster(&legs, mode)?;
         records.extend(roster.evidence);
         report.push(json!({"stage":"ordinary whole-ticket optimum","indices":indices,"minimum":qs(&score.floor),"maximum":qs(&score.peak),"gross_debit":qs(&score.debit),"native":roster.receipt}));
         if indices.len() > 1 {

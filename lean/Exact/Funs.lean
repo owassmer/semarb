@@ -15421,13 +15421,31 @@ def conservation.check_order_fee_prefix
   conservation.check_order_fee_prefix_loop «prefix» quantity quantity
     (alloc.vec.Vec.new fees.FillTerm) 0#usize
 
+/-- [exact::fees::cumulative_step]:
+    Source: 'exact/src/fees.rs', lines 509:0-522:1
+    Visibility: public -/
+def fees.cumulative_step
+  (cum_raw : num.Q) (collected : num.Q) (raw : num.Q)
+  (rounding : amount.Rounding) (quantum : num.PosQ) :
+  Result (num.Q × num.Q × num.Q)
+  := do
+  let next ← num.Q.add cum_raw raw
+  let per_fill ← amount.Rounding.apply rounding quantum raw
+  let cap ← amount.Rounding.apply rounding quantum next
+  let q ← num.Q.zero
+  let q1 ← num.Q.sub cap collected
+  let room ← num.Q.max q q1
+  let posted ← num.Q.min per_fill room
+  let q2 ← num.Q.add collected posted
+  ok (next, q2, posted)
+
 /-- [exact::fees::eval_cumulative_capped_fees]: loop body 0:
-    Source: 'exact/src/fees.rs', lines 518:4-535:1 -/
+    Source: 'exact/src/fees.rs', lines 535:4-549:1 -/
 @[rust_loop_body]
 def fees.eval_cumulative_capped_fees_loop.body
-  (cum_raw : num.Q) (rate : num.Q) (rounding : amount.Rounding)
-  (quantum : num.PosQ) (fills : Slice fees.FillTerm) (full_payout : num.Q)
-  (out : alloc.vec.Vec num.Q) (cum_raw1 : num.Q) (cum_collected : num.Q)
+  (rate : num.Q) (rounding : amount.Rounding) (quantum : num.PosQ)
+  (fills : Slice fees.FillTerm) (full_payout : num.Q)
+  (out : alloc.vec.Vec num.Q) (cum_raw : num.Q) (cum_collected : num.Q)
   (i : Std.Usize) :
   Result (ControlFlow ((alloc.vec.Vec num.Q) × num.Q × num.Q × Std.Usize)
     (opt.Opt (alloc.vec.Vec num.Q)))
@@ -15440,44 +15458,39 @@ def fees.eval_cumulative_capped_fees_loop.body
     match o with
     | opt.Opt.None => ok (done opt.Opt.None)
     | opt.Opt.Some value =>
-      let next_cum ← num.Q.add cum_raw1 value
-      let per_fill ← amount.Rounding.apply rounding quantum value
-      let cap_total ← amount.Rounding.apply rounding quantum next_cum
-      let q ← num.Q.sub cap_total cum_collected
-      let room ← num.Q.max cum_raw q
-      let posted ← num.Q.min per_fill room
-      let cum_collected1 ← num.Q.add cum_collected posted
+      let (next_cum, next_collected, posted) ←
+        fees.cumulative_step cum_raw cum_collected value rounding quantum
       let out1 ← alloc.vec.Vec.push out posted
       let i2 ← i + 1#usize
-      ok (cont (out1, next_cum, cum_collected1, i2))
+      ok (cont (out1, next_cum, next_collected, i2))
   else ok (done (opt.Opt.Some out))
 
 /-- [exact::fees::eval_cumulative_capped_fees]: loop 0:
-    Source: 'exact/src/fees.rs', lines 518:4-535:1 -/
+    Source: 'exact/src/fees.rs', lines 535:4-549:1 -/
 @[rust_loop]
 def fees.eval_cumulative_capped_fees_loop
-  (cum_raw : num.Q) (rate : num.Q) (rounding : amount.Rounding)
-  (quantum : num.PosQ) (fills : Slice fees.FillTerm) (full_payout : num.Q)
-  (out : alloc.vec.Vec num.Q) (cum_raw1 : num.Q) (cum_collected : num.Q)
+  (rate : num.Q) (rounding : amount.Rounding) (quantum : num.PosQ)
+  (fills : Slice fees.FillTerm) (full_payout : num.Q)
+  (out : alloc.vec.Vec num.Q) (cum_raw : num.Q) (cum_collected : num.Q)
   (i : Std.Usize) :
   Result (opt.Opt (alloc.vec.Vec num.Q))
   := do
   loop
-    (fun (out1, cum_raw2, cum_collected1, i1) =>
-      fees.eval_cumulative_capped_fees_loop.body cum_raw rate rounding quantum
-      fills full_payout out1 cum_raw2 cum_collected1 i1)
-    (out, cum_raw1, cum_collected, i)
+    (fun (out1, cum_raw1, cum_collected1, i1) =>
+      fees.eval_cumulative_capped_fees_loop.body rate rounding quantum fills
+      full_payout out1 cum_raw1 cum_collected1 i1)
+    (out, cum_raw, cum_collected, i)
 
 /-- [exact::fees::eval_cumulative_capped_fees]:
-    Source: 'exact/src/fees.rs', lines 507:0-535:1 -/
+    Source: 'exact/src/fees.rs', lines 524:0-549:1 -/
 def fees.eval_cumulative_capped_fees
   (rate : num.Q) (rounding : amount.Rounding) (quantum : num.PosQ)
   (fills : Slice fees.FillTerm) (full_payout : num.Q) :
   Result (opt.Opt (alloc.vec.Vec num.Q))
   := do
   let cum_raw ← num.Q.zero
-  fees.eval_cumulative_capped_fees_loop cum_raw rate rounding quantum fills
-    full_payout (alloc.vec.Vec.new num.Q) cum_raw cum_raw 0#usize
+  fees.eval_cumulative_capped_fees_loop rate rounding quantum fills full_payout
+    (alloc.vec.Vec.new num.Q) cum_raw cum_raw 0#usize
 
 /-- [exact::fees::find_price_accum]: loop body 0:
     Source: 'exact/src/fees.rs', lines 439:4-446:1 -/
@@ -15616,7 +15629,7 @@ def fees.eval_cumulative_per_price_fees
     fees.PriceLevelAccum) cum_raw cum_raw 0#usize
 
 /-- [exact::fees::eval_cumulative_cap_order_fees]:
-    Source: 'exact/src/fees.rs', lines 546:0-562:1
+    Source: 'exact/src/fees.rs', lines 560:0-576:1
     Visibility: public -/
 def fees.eval_cumulative_cap_order_fees
   (rate : num.Q) (rounding : amount.Rounding) (quantum : num.PosQ)
@@ -17529,8 +17542,32 @@ def fees.eval_rebate
         ok (opt.Opt.Some q2)
       else ok opt.Opt.None
 
+/-- [exact::fees::accumulator_step]:
+    Source: 'exact/src/fees.rs', lines 580:0-595:1
+    Visibility: public -/
+def fees.accumulator_step
+  (accum : num.Q) (fill : fees.FillTerm) (trade_fee : num.Q)
+  (balance_precision : num.PosQ) :
+  Result (num.Q × num.Q)
+  := do
+  let q ← num.Q.mul fill.qty fill.outlay_price
+  let gross_outlay ← num.Q.add q trade_fee
+  let aligned_outlay ←
+    amount.Rounding.apply amount.Rounding.Up balance_precision gross_outlay
+  let rounding_fee ← num.Q.sub aligned_outlay gross_outlay
+  let next_accum ← num.Q.add accum rounding_fee
+  let gross_fee ← num.Q.add trade_fee rounding_fee
+  let avail_rebate ←
+    amount.Rounding.apply amount.Rounding.Down balance_precision next_accum
+  let max_rebate ←
+    amount.Rounding.apply amount.Rounding.Down balance_precision gross_fee
+  let rebate ← num.Q.min avail_rebate max_rebate
+  let q1 ← num.Q.sub next_accum rebate
+  let q2 ← num.Q.sub gross_fee rebate
+  ok (q1, q2)
+
 /-- [exact::fees::eval_accumulator_order_fees]: loop body 0:
-    Source: 'exact/src/fees.rs', lines 587:4-610:1
+    Source: 'exact/src/fees.rs', lines 620:4-636:1
     Visibility: public -/
 @[rust_loop_body]
 def fees.eval_accumulator_order_fees_loop.body
@@ -17555,30 +17592,15 @@ def fees.eval_accumulator_order_fees_loop.body
       | opt.Opt.Some value =>
         let trade_fee ←
           amount.Rounding.apply trade_rounding trade_quantum value
-        let q ← num.Q.mul f.qty f.outlay_price
-        let gross_outlay ← num.Q.add q trade_fee
-        let aligned_outlay ←
-          amount.Rounding.apply amount.Rounding.Up balance_precision
-            gross_outlay
-        let rounding_fee ← num.Q.sub aligned_outlay gross_outlay
-        let next_accum ← num.Q.add accum rounding_fee
-        let gross_fee ← num.Q.add trade_fee rounding_fee
-        let avail_rebate ←
-          amount.Rounding.apply amount.Rounding.Down balance_precision
-            next_accum
-        let max_rebate ←
-          amount.Rounding.apply amount.Rounding.Down balance_precision
-            gross_fee
-        let rebate ← num.Q.min avail_rebate max_rebate
-        let accum1 ← num.Q.sub next_accum rebate
-        let q1 ← num.Q.sub gross_fee rebate
-        let out1 ← alloc.vec.Vec.push out q1
+        let (next, charge) ←
+          fees.accumulator_step accum f trade_fee balance_precision
+        let out1 ← alloc.vec.Vec.push out charge
         let i2 ← i + 1#usize
-        ok (cont (out1, accum1, i2))
+        ok (cont (out1, next, i2))
   else ok (done (opt.Opt.Some out))
 
 /-- [exact::fees::eval_accumulator_order_fees]: loop 0:
-    Source: 'exact/src/fees.rs', lines 587:4-610:1
+    Source: 'exact/src/fees.rs', lines 620:4-636:1
     Visibility: public -/
 @[rust_loop]
 def fees.eval_accumulator_order_fees_loop
@@ -17595,7 +17617,7 @@ def fees.eval_accumulator_order_fees_loop
     (out, accum, i)
 
 /-- [exact::fees::eval_accumulator_order_fees]:
-    Source: 'exact/src/fees.rs', lines 573:0-610:1
+    Source: 'exact/src/fees.rs', lines 606:0-636:1
     Visibility: public -/
 def fees.eval_accumulator_order_fees
   (rate : num.Q) (trade_rounding : amount.Rounding) (trade_quantum : num.PosQ)
@@ -17622,7 +17644,7 @@ def fees.eval_accumulator_order_fees
     else ok opt.Opt.None
 
 /-- [exact::fees::accumulated_order_fee]: loop body 0:
-    Source: 'exact/src/fees.rs', lines 618:4-621:5
+    Source: 'exact/src/fees.rs', lines 644:4-647:5
     Visibility: public -/
 @[rust_loop_body]
 def fees.accumulated_order_fee_loop.body
@@ -17639,7 +17661,7 @@ def fees.accumulated_order_fee_loop.body
   else ok (done running_raw)
 
 /-- [exact::fees::accumulated_order_fee]: loop 0:
-    Source: 'exact/src/fees.rs', lines 618:4-621:5
+    Source: 'exact/src/fees.rs', lines 644:4-647:5
     Visibility: public -/
 @[rust_loop]
 def fees.accumulated_order_fee_loop
@@ -17652,7 +17674,7 @@ def fees.accumulated_order_fee_loop
     (running_raw, i)
 
 /-- [exact::fees::accumulated_order_fee]:
-    Source: 'exact/src/fees.rs', lines 615:0-623:1
+    Source: 'exact/src/fees.rs', lines 641:0-649:1
     Visibility: public -/
 def fees.accumulated_order_fee
   (raw_charges : Slice num.Q) (quantum : num.PosQ) : Result num.Q := do
@@ -17662,7 +17684,7 @@ def fees.accumulated_order_fee
   amount.Rounding.apply amount.Rounding.Up quantum running_raw1
 
 /-- [exact::fees::{impl core::clone::Clone for exact::fees::CashCheck}::clone]:
-    Source: 'exact/src/fees.rs', lines 627:9-627:14
+    Source: 'exact/src/fees.rs', lines 653:9-653:14
     Visibility: public -/
 def fees.CashCheck.Insts.CoreCloneClone.clone
   (self : fees.CashCheck) : Result fees.CashCheck := do
@@ -17684,14 +17706,14 @@ def fees.CashCheck.Insts.CoreCloneClone.clone
     ok (fees.CashCheck.Residual q q1 q2 i)
 
 /-- Trait implementation: [exact::fees::{impl core::clone::Clone for exact::fees::CashCheck}]
-    Source: 'exact/src/fees.rs', lines 627:9-627:14 -/
+    Source: 'exact/src/fees.rs', lines 653:9-653:14 -/
 @[reducible]
 def fees.CashCheck.Insts.CoreCloneClone : core.clone.Clone fees.CashCheck := {
   clone := fees.CashCheck.Insts.CoreCloneClone.clone
 }
 
 /-- [exact::fees::{impl core::cmp::PartialEq<exact::fees::CashCheck> for exact::fees::CashCheck}::eq]:
-    Source: 'exact/src/fees.rs', lines 627:16-627:25
+    Source: 'exact/src/fees.rs', lines 653:16-653:25
     Visibility: public -/
 def fees.CashCheck.Insts.CoreCmpPartialEqCashCheck.eq
   (self : fees.CashCheck) (other : fees.CashCheck) : Result Bool := do
@@ -17740,7 +17762,7 @@ def fees.CashCheck.Insts.CoreCmpPartialEqCashCheck.eq
   else ok false
 
 /-- Trait implementation: [exact::fees::{impl core::cmp::PartialEq<exact::fees::CashCheck> for exact::fees::CashCheck}]
-    Source: 'exact/src/fees.rs', lines 627:16-627:25 -/
+    Source: 'exact/src/fees.rs', lines 653:16-653:25 -/
 @[reducible]
 def fees.CashCheck.Insts.CoreCmpPartialEqCashCheck : core.cmp.PartialEq
   fees.CashCheck fees.CashCheck := {
@@ -17748,21 +17770,21 @@ def fees.CashCheck.Insts.CoreCmpPartialEqCashCheck : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [exact::fees::{impl core::marker::StructuralPartialEq for exact::fees::CashCheck}]
-    Source: 'exact/src/fees.rs', lines 627:16-627:25 -/
+    Source: 'exact/src/fees.rs', lines 653:16-653:25 -/
 @[reducible]
 def fees.CashCheck.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq fees.CashCheck := {
 }
 
 /-- [exact::fees::{impl core::cmp::Eq for exact::fees::CashCheck}::assert_fields_are_eq]:
-    Source: 'exact/src/fees.rs', lines 627:27-627:29
+    Source: 'exact/src/fees.rs', lines 653:27-653:29
     Visibility: public -/
 def fees.CashCheck.Insts.CoreCmpEq.assert_fields_are_eq
   (self : fees.CashCheck) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::fees::{impl core::cmp::Eq for exact::fees::CashCheck}]
-    Source: 'exact/src/fees.rs', lines 627:27-627:29 -/
+    Source: 'exact/src/fees.rs', lines 653:27-653:29 -/
 @[reducible]
 def fees.CashCheck.Insts.CoreCmpEq : core.cmp.Eq fees.CashCheck := {
   partialEqInst := fees.CashCheck.Insts.CoreCmpPartialEqCashCheck
@@ -17770,7 +17792,7 @@ def fees.CashCheck.Insts.CoreCmpEq : core.cmp.Eq fees.CashCheck := {
 }
 
 /-- [exact::fees::reconcile_cash]:
-    Source: 'exact/src/fees.rs', lines 646:0-676:1
+    Source: 'exact/src/fees.rs', lines 672:0-702:1
     Visibility: public -/
 def fees.reconcile_cash
   (opening : opt.Opt num.Q) (postings : Slice num.Q) (attested : opt.Opt num.Q)
@@ -17803,7 +17825,7 @@ def fees.reconcile_cash
         ok (fees.CashCheck.Residual computed q1 residual i)
 
 /-- [exact::fees::merge_worst]:
-    Source: 'exact/src/fees.rs', lines 678:0-694:1 -/
+    Source: 'exact/src/fees.rs', lines 704:0-720:1 -/
 def fees.merge_worst
   (acc : opt.Opt num.Q) (next : opt.Opt num.Q) (first : Bool) :
   Result (opt.Opt num.Q)
@@ -17820,7 +17842,7 @@ def fees.merge_worst
                             ok (opt.Opt.Some q)
 
 /-- [exact::fees::worst_fill_fee]: loop body 0:
-    Source: 'exact/src/fees.rs', lines 710:4-714:5
+    Source: 'exact/src/fees.rs', lines 736:4-740:5
     Visibility: public -/
 @[rust_loop_body]
 def fees.worst_fill_fee_loop.body
@@ -17839,7 +17861,7 @@ def fees.worst_fill_fee_loop.body
   else ok (done worst)
 
 /-- [exact::fees::worst_fill_fee]: loop 0:
-    Source: 'exact/src/fees.rs', lines 710:4-714:5
+    Source: 'exact/src/fees.rs', lines 736:4-740:5
     Visibility: public -/
 @[rust_loop]
 def fees.worst_fill_fee_loop
@@ -17853,7 +17875,7 @@ def fees.worst_fill_fee_loop
     (worst, i)
 
 /-- [exact::fees::worst_fill_fee]:
-    Source: 'exact/src/fees.rs', lines 699:0-716:1
+    Source: 'exact/src/fees.rs', lines 725:0-742:1
     Visibility: public -/
 def fees.worst_fill_fee
   (schedules : Slice fees.FeeSchedule) (qty : num.Q) (price : num.Q)
@@ -18518,37 +18540,58 @@ def funding.least_fills
   let negative ← num.Q.is_negative count
   funding.whole_count whole negative count
 
+/-- [exact::funding::spot::settlement]:
+    Source: 'exact/src/funding/spot.rs', lines 237:0-261:1 -/
+def funding.spot.settlement
+  (order : funding.OrderSpec) (units : num.Q) (count : num.Q) (lot : num.Q)
+  (quote_grid : num.PosQ) (fee_netted : Bool) (debits : (num.Q × num.Q)) :
+  Result funding.spot.SpotPartition
+  := do
+  let (first, rest) := debits
+  let q ← num.Q.one
+  let tail ← num.Q.sub count q
+  let q1 ← num.Q.zero
+  let q2 ← num.Q.max first q1
+  let q3 ← num.Q.max rest q1
+  let q4 ← num.Q.mul tail q3
+  let quote ← num.Q.add q2 q4
+  match order.side with
+  | schema.Side.Buy =>
+    ok { reserve := { base := q1, quote }, recovered_quote := q1 }
+  | schema.Side.Sell =>
+    let recovered ←
+      if fee_netted
+      then
+        do
+        let q5 ← num.Q.mul tail rest
+        let q6 ← num.Q.add first q5
+        num.Q.sub quote q6
+      else
+        do
+        let q5 ← num.Q.mul lot order.limit
+        let q6 ← amount.Rounding.apply amount.Rounding.Down quote_grid q5
+        num.Q.mul count q6
+    let base ← num.Q.mul order.quantity units
+    ok { reserve := { base, quote }, recovered_quote := recovered }
+
 /-- [exact::funding::spot::spot_partition]: loop body 0:
-    Source: 'exact/src/funding/spot.rs', lines 209:4-232:5
+    Source: 'exact/src/funding/spot.rs', lines 209:4-223:5
     Visibility: public -/
 @[rust_loop_body]
 def funding.spot.spot_partition_loop0.body
   (s : schema.Side) (q : num.Q) (q1 : num.Q) (pq : num.PosQ) (pq1 : num.PosQ)
   (schedules : Slice fees.FeeSchedule) (quote_grid : num.PosQ)
-  (fee_netted : Bool) (lot : num.Q) (bound : opt.Opt num.Q) (all_flat : Bool)
-  (i : Std.Usize) :
-  Result (ControlFlow ((opt.Opt num.Q) × Bool × Std.Usize) ((opt.Opt num.Q)
-    × Bool))
+  (fee_netted : Bool) (lot : num.Q) (initial : opt.Opt num.Q)
+  (continuing : opt.Opt num.Q) (i : Std.Usize) :
+  Result (ControlFlow ((opt.Opt num.Q) × (opt.Opt num.Q) × Std.Usize)
+    ((opt.Opt num.Q) × (opt.Opt num.Q)))
   := do
   let i1 := Slice.len schedules
   if i < i1
   then
-    let fs ← Slice.index_usize schedules i
-    let all_flat1 ←
-      match fs with
-      | fees.FeeSchedule.Zero => ok all_flat
-      | fees.FeeSchedule.PerContract _ _ _ => ok false
-      | fees.FeeSchedule.Notional _ _ _ => ok false
-      | fees.FeeSchedule.Quadratic _ _ _ => ok false
-      | fees.FeeSchedule.QuadraticCumulative _ _ _ _ => ok false
-      | fees.FeeSchedule.QuadraticAccumulator _ _ _ => ok false
-      | fees.FeeSchedule.FlatTicket _ => ok all_flat
-      | fees.FeeSchedule.MinTicketPerContract _ _ _ _ => ok false
-      | fees.FeeSchedule.MinTicketNotional _ _ _ _ => ok false
-      | fees.FeeSchedule.TieredNotional _ _ _ => ok false
-      | fees.FeeSchedule.CarryFinancing _ _ _ _ => ok false
-    let next ←
-      funding.spot.atomic fs
+    let role ← Slice.index_usize schedules i
+    let debit ←
+      funding.spot.atomic role
         {
           side := s,
           quantity := q,
@@ -18556,58 +18599,72 @@ def funding.spot.spot_partition_loop0.body
           least_fill := pq,
           price_tick := pq1
         } lot quote_grid opt.Opt.None fee_netted
-    let bound1 ← funding.merge_debit bound next (i = 0#usize)
-    let i2 ← i + 1#usize
-    ok (cont (bound1, all_flat1, i2))
-  else ok (done (bound, all_flat))
-
-/-- [exact::funding::spot::spot_partition]: loop 0:
-    Source: 'exact/src/funding/spot.rs', lines 209:4-232:5
-    Visibility: public -/
-@[rust_loop]
-def funding.spot.spot_partition_loop0
-  (s : schema.Side) (q : num.Q) (q1 : num.Q) (pq : num.PosQ) (pq1 : num.PosQ)
-  (schedules : Slice fees.FeeSchedule) (quote_grid : num.PosQ)
-  (fee_netted : Bool) (lot : num.Q) (bound : opt.Opt num.Q) (all_flat : Bool)
-  (i : Std.Usize) :
-  Result ((opt.Opt num.Q) × Bool)
-  := do
-  loop
-    (fun (bound1, all_flat1, i1) => funding.spot.spot_partition_loop0.body s q
-      q1 pq pq1 schedules quote_grid fee_netted lot bound1 all_flat1 i1)
-    (bound, all_flat, i)
-
-/-- [exact::funding::spot::spot_partition]: loop body 1:
-    Source: 'exact/src/funding/spot.rs', lines 209:4-232:5
-    Visibility: public -/
-@[rust_loop_body]
-def funding.spot.spot_partition_loop1.body
-  (s : schema.Side) (q : num.Q) (q1 : num.Q) (pq : num.PosQ) (pq1 : num.PosQ)
-  (schedules : Slice fees.FeeSchedule) (quote_grid : num.PosQ) (value : num.Q)
-  (fee_netted : Bool) (lot : num.Q) (bound : opt.Opt num.Q) (all_flat : Bool)
-  (i : Std.Usize) :
-  Result (ControlFlow ((opt.Opt num.Q) × Bool × Std.Usize) ((opt.Opt num.Q)
-    × Bool))
-  := do
-  let i1 := Slice.len schedules
-  if i < i1
-  then
-    let fs ← Slice.index_usize schedules i
-    let all_flat1 ←
-      match fs with
-      | fees.FeeSchedule.Zero => ok all_flat
+    let b ←
+      match role with
+      | fees.FeeSchedule.Zero => ok false
       | fees.FeeSchedule.PerContract _ _ _ => ok false
       | fees.FeeSchedule.Notional _ _ _ => ok false
       | fees.FeeSchedule.Quadratic _ _ _ => ok false
       | fees.FeeSchedule.QuadraticCumulative _ _ _ _ => ok false
       | fees.FeeSchedule.QuadraticAccumulator _ _ _ => ok false
-      | fees.FeeSchedule.FlatTicket _ => ok all_flat
+      | fees.FeeSchedule.FlatTicket _ => ok true
       | fees.FeeSchedule.MinTicketPerContract _ _ _ _ => ok false
       | fees.FeeSchedule.MinTicketNotional _ _ _ _ => ok false
       | fees.FeeSchedule.TieredNotional _ _ _ => ok false
       | fees.FeeSchedule.CarryFinancing _ _ _ _ => ok false
-    let next ←
-      funding.spot.atomic fs
+    let later ←
+      if b
+      then
+        funding.spot.atomic fees.FeeSchedule.Zero
+          {
+            side := s,
+            quantity := q,
+            limit := q1,
+            least_fill := pq,
+            price_tick := pq1
+          } lot quote_grid opt.Opt.None fee_netted
+      else opt.Opt.Insts.CoreCloneClone.clone num.Q.Insts.CoreCloneClone debit
+    let initial1 ← funding.merge_debit initial debit (i = 0#usize)
+    let continuing1 ← funding.merge_debit continuing later (i = 0#usize)
+    let i2 ← i + 1#usize
+    ok (cont (initial1, continuing1, i2))
+  else ok (done (initial, continuing))
+
+/-- [exact::funding::spot::spot_partition]: loop 0:
+    Source: 'exact/src/funding/spot.rs', lines 209:4-223:5
+    Visibility: public -/
+@[rust_loop]
+def funding.spot.spot_partition_loop0
+  (s : schema.Side) (q : num.Q) (q1 : num.Q) (pq : num.PosQ) (pq1 : num.PosQ)
+  (schedules : Slice fees.FeeSchedule) (quote_grid : num.PosQ)
+  (fee_netted : Bool) (lot : num.Q) (initial : opt.Opt num.Q)
+  (continuing : opt.Opt num.Q) (i : Std.Usize) :
+  Result ((opt.Opt num.Q) × (opt.Opt num.Q))
+  := do
+  loop
+    (fun (initial1, continuing1, i1) => funding.spot.spot_partition_loop0.body
+      s q q1 pq pq1 schedules quote_grid fee_netted lot initial1 continuing1
+      i1)
+    (initial, continuing, i)
+
+/-- [exact::funding::spot::spot_partition]: loop body 1:
+    Source: 'exact/src/funding/spot.rs', lines 209:4-223:5
+    Visibility: public -/
+@[rust_loop_body]
+def funding.spot.spot_partition_loop1.body
+  (s : schema.Side) (q : num.Q) (q1 : num.Q) (pq : num.PosQ) (pq1 : num.PosQ)
+  (schedules : Slice fees.FeeSchedule) (quote_grid : num.PosQ) (value : num.Q)
+  (fee_netted : Bool) (lot : num.Q) (initial : opt.Opt num.Q)
+  (continuing : opt.Opt num.Q) (i : Std.Usize) :
+  Result (ControlFlow ((opt.Opt num.Q) × (opt.Opt num.Q) × Std.Usize)
+    ((opt.Opt num.Q) × (opt.Opt num.Q)))
+  := do
+  let i1 := Slice.len schedules
+  if i < i1
+  then
+    let role ← Slice.index_usize schedules i
+    let debit ←
+      funding.spot.atomic role
         {
           side := s,
           quantity := q,
@@ -18615,29 +18672,56 @@ def funding.spot.spot_partition_loop1.body
           least_fill := pq,
           price_tick := pq1
         } lot quote_grid (opt.Opt.Some value) fee_netted
-    let bound1 ← funding.merge_debit bound next (i = 0#usize)
+    let b ←
+      match role with
+      | fees.FeeSchedule.Zero => ok false
+      | fees.FeeSchedule.PerContract _ _ _ => ok false
+      | fees.FeeSchedule.Notional _ _ _ => ok false
+      | fees.FeeSchedule.Quadratic _ _ _ => ok false
+      | fees.FeeSchedule.QuadraticCumulative _ _ _ _ => ok false
+      | fees.FeeSchedule.QuadraticAccumulator _ _ _ => ok false
+      | fees.FeeSchedule.FlatTicket _ => ok true
+      | fees.FeeSchedule.MinTicketPerContract _ _ _ _ => ok false
+      | fees.FeeSchedule.MinTicketNotional _ _ _ _ => ok false
+      | fees.FeeSchedule.TieredNotional _ _ _ => ok false
+      | fees.FeeSchedule.CarryFinancing _ _ _ _ => ok false
+    let later ←
+      if b
+      then
+        funding.spot.atomic fees.FeeSchedule.Zero
+          {
+            side := s,
+            quantity := q,
+            limit := q1,
+            least_fill := pq,
+            price_tick := pq1
+          } lot quote_grid (opt.Opt.Some value) fee_netted
+      else opt.Opt.Insts.CoreCloneClone.clone num.Q.Insts.CoreCloneClone debit
+    let initial1 ← funding.merge_debit initial debit (i = 0#usize)
+    let continuing1 ← funding.merge_debit continuing later (i = 0#usize)
     let i2 ← i + 1#usize
-    ok (cont (bound1, all_flat1, i2))
-  else ok (done (bound, all_flat))
+    ok (cont (initial1, continuing1, i2))
+  else ok (done (initial, continuing))
 
 /-- [exact::funding::spot::spot_partition]: loop 1:
-    Source: 'exact/src/funding/spot.rs', lines 209:4-232:5
+    Source: 'exact/src/funding/spot.rs', lines 209:4-223:5
     Visibility: public -/
 @[rust_loop]
 def funding.spot.spot_partition_loop1
   (s : schema.Side) (q : num.Q) (q1 : num.Q) (pq : num.PosQ) (pq1 : num.PosQ)
   (schedules : Slice fees.FeeSchedule) (quote_grid : num.PosQ) (value : num.Q)
-  (fee_netted : Bool) (lot : num.Q) (bound : opt.Opt num.Q) (all_flat : Bool)
-  (i : Std.Usize) :
-  Result ((opt.Opt num.Q) × Bool)
+  (fee_netted : Bool) (lot : num.Q) (initial : opt.Opt num.Q)
+  (continuing : opt.Opt num.Q) (i : Std.Usize) :
+  Result ((opt.Opt num.Q) × (opt.Opt num.Q))
   := do
   loop
-    (fun (bound1, all_flat1, i1) => funding.spot.spot_partition_loop1.body s q
-      q1 pq pq1 schedules quote_grid value fee_netted lot bound1 all_flat1 i1)
-    (bound, all_flat, i)
+    (fun (initial1, continuing1, i1) => funding.spot.spot_partition_loop1.body
+      s q q1 pq pq1 schedules quote_grid value fee_netted lot initial1
+      continuing1 i1)
+    (initial, continuing, i)
 
 /-- [exact::funding::spot::spot_partition]:
-    Source: 'exact/src/funding/spot.rs', lines 175:0-260:1
+    Source: 'exact/src/funding/spot.rs', lines 175:0-233:1
     Visibility: public -/
 def funding.spot.spot_partition
   (order : funding.OrderSpec) (units : num.Q)
@@ -18667,91 +18751,20 @@ def funding.spot.spot_partition
             | opt.Opt.Some value =>
               let q1 ← num.PosQ.to_q order.least_fill
               let lot ← num.Q.mul q1 units
-              let (bound, all_flat) ←
+              let (initial, continuing) ←
                 funding.spot.spot_partition_loop0 order.side order.quantity
                   order.limit order.least_fill order.price_tick schedules
-                  quote_grid fee_netted lot opt.Opt.None true 0#usize
-              match bound with
+                  quote_grid fee_netted lot opt.Opt.None opt.Opt.None 0#usize
+              match initial with
               | opt.Opt.None => ok opt.Opt.None
               | opt.Opt.Some value1 =>
-                if all_flat
-                then
-                  let o1 ←
-                    funding.spot.atomic fees.FeeSchedule.Zero order lot
-                      quote_grid opt.Opt.None fee_netted
-                  match o1 with
-                  | opt.Opt.None => ok opt.Opt.None
-                  | opt.Opt.Some value2 =>
-                    let q2 ← num.Q.one
-                    let tail ← num.Q.sub value q2
-                    let q3 ← num.Q.zero
-                    let q4 ← num.Q.max value1 q3
-                    let q5 ← num.Q.max value2 q3
-                    let q6 ← num.Q.mul tail q5
-                    let quote ← num.Q.add q4 q6
-                    match order.side with
-                    | schema.Side.Buy =>
-                      ok (opt.Opt.Some
-                        {
-                          reserve := { base := q3, quote },
-                          recovered_quote := q3
-                        })
-                    | schema.Side.Sell =>
-                      let recovered ←
-                        if fee_netted
-                        then
-                          do
-                          let q7 ← num.Q.mul tail value2
-                          let q8 ← num.Q.add value1 q7
-                          num.Q.sub quote q8
-                        else
-                          do
-                          let q7 ← num.Q.mul lot order.limit
-                          let q8 ←
-                            amount.Rounding.apply amount.Rounding.Down
-                              quote_grid q7
-                          num.Q.mul value q8
-                      let base ← num.Q.mul order.quantity units
-                      ok (opt.Opt.Some
-                        {
-                          reserve := { base, quote },
-                          recovered_quote := recovered
-                        })
-                else
-                  let rest ← num.Q.Insts.CoreCloneClone.clone value1
-                  let q2 ← num.Q.one
-                  let tail ← num.Q.sub value q2
-                  let q3 ← num.Q.zero
-                  let q4 ← num.Q.max value1 q3
-                  let q5 ← num.Q.max rest q3
-                  let q6 ← num.Q.mul tail q5
-                  let quote ← num.Q.add q4 q6
-                  match order.side with
-                  | schema.Side.Buy =>
-                    ok (opt.Opt.Some
-                      { reserve := { base := q3, quote }, recovered_quote := q3
-                      })
-                  | schema.Side.Sell =>
-                    let recovered ←
-                      if fee_netted
-                      then
-                        do
-                        let q7 ← num.Q.mul tail rest
-                        let q8 ← num.Q.add value1 q7
-                        num.Q.sub quote q8
-                      else
-                        do
-                        let q7 ← num.Q.mul lot order.limit
-                        let q8 ←
-                          amount.Rounding.apply amount.Rounding.Down quote_grid
-                            q7
-                        num.Q.mul value q8
-                    let base ← num.Q.mul order.quantity units
-                    ok (opt.Opt.Some
-                      {
-                        reserve := { base, quote },
-                        recovered_quote := recovered
-                      })
+                match continuing with
+                | opt.Opt.None => ok opt.Opt.None
+                | opt.Opt.Some value2 =>
+                  let sp ←
+                    funding.spot.settlement order units value lot quote_grid
+                      fee_netted (value1, value2)
+                  ok (opt.Opt.Some sp)
           | opt.Opt.Some value =>
             let b4 ← funding.le_q order.limit value
             if b4
@@ -18762,93 +18775,21 @@ def funding.spot.spot_partition
               | opt.Opt.Some value1 =>
                 let q1 ← num.PosQ.to_q order.least_fill
                 let lot ← num.Q.mul q1 units
-                let (bound, all_flat) ←
+                let (initial, continuing) ←
                   funding.spot.spot_partition_loop1 order.side order.quantity
                     order.limit order.least_fill order.price_tick schedules
-                    quote_grid value fee_netted lot opt.Opt.None true 0#usize
-                match bound with
+                    quote_grid value fee_netted lot opt.Opt.None opt.Opt.None
+                    0#usize
+                match initial with
                 | opt.Opt.None => ok opt.Opt.None
                 | opt.Opt.Some value2 =>
-                  if all_flat
-                  then
-                    let o1 ←
-                      funding.spot.atomic fees.FeeSchedule.Zero order lot
-                        quote_grid max_fill_price fee_netted
-                    match o1 with
-                    | opt.Opt.None => ok opt.Opt.None
-                    | opt.Opt.Some value3 =>
-                      let q2 ← num.Q.one
-                      let tail ← num.Q.sub value1 q2
-                      let q3 ← num.Q.zero
-                      let q4 ← num.Q.max value2 q3
-                      let q5 ← num.Q.max value3 q3
-                      let q6 ← num.Q.mul tail q5
-                      let quote ← num.Q.add q4 q6
-                      match order.side with
-                      | schema.Side.Buy =>
-                        ok (opt.Opt.Some
-                          {
-                            reserve := { base := q3, quote },
-                            recovered_quote := q3
-                          })
-                      | schema.Side.Sell =>
-                        let recovered ←
-                          if fee_netted
-                          then
-                            do
-                            let q7 ← num.Q.mul tail value3
-                            let q8 ← num.Q.add value2 q7
-                            num.Q.sub quote q8
-                          else
-                            do
-                            let q7 ← num.Q.mul lot order.limit
-                            let q8 ←
-                              amount.Rounding.apply amount.Rounding.Down
-                                quote_grid q7
-                            num.Q.mul value1 q8
-                        let base ← num.Q.mul order.quantity units
-                        ok (opt.Opt.Some
-                          {
-                            reserve := { base, quote },
-                            recovered_quote := recovered
-                          })
-                  else
-                    let rest ← num.Q.Insts.CoreCloneClone.clone value2
-                    let q2 ← num.Q.one
-                    let tail ← num.Q.sub value1 q2
-                    let q3 ← num.Q.zero
-                    let q4 ← num.Q.max value2 q3
-                    let q5 ← num.Q.max rest q3
-                    let q6 ← num.Q.mul tail q5
-                    let quote ← num.Q.add q4 q6
-                    match order.side with
-                    | schema.Side.Buy =>
-                      ok (opt.Opt.Some
-                        {
-                          reserve := { base := q3, quote },
-                          recovered_quote := q3
-                        })
-                    | schema.Side.Sell =>
-                      let recovered ←
-                        if fee_netted
-                        then
-                          do
-                          let q7 ← num.Q.mul tail rest
-                          let q8 ← num.Q.add value2 q7
-                          num.Q.sub quote q8
-                        else
-                          do
-                          let q7 ← num.Q.mul lot order.limit
-                          let q8 ←
-                            amount.Rounding.apply amount.Rounding.Down
-                              quote_grid q7
-                          num.Q.mul value1 q8
-                      let base ← num.Q.mul order.quantity units
-                      ok (opt.Opt.Some
-                        {
-                          reserve := { base, quote },
-                          recovered_quote := recovered
-                        })
+                  match continuing with
+                  | opt.Opt.None => ok opt.Opt.None
+                  | opt.Opt.Some value3 =>
+                    let sp ←
+                      funding.spot.settlement order units value1 lot quote_grid
+                        fee_netted (value2, value3)
+                    ok (opt.Opt.Some sp)
             else ok opt.Opt.None
         else ok opt.Opt.None
       else ok opt.Opt.None
@@ -18856,7 +18797,7 @@ def funding.spot.spot_partition
   else ok opt.Opt.None
 
 /-- [exact::funding::spot::spot_reserve]:
-    Source: 'exact/src/funding/spot.rs', lines 262:0-274:1
+    Source: 'exact/src/funding/spot.rs', lines 263:0-275:1
     Visibility: public -/
 def funding.spot.spot_reserve
   (order : funding.OrderSpec) (units : num.Q)
@@ -18872,7 +18813,7 @@ def funding.spot.spot_reserve
   | opt.Opt.Some value => ok (opt.Opt.Some value.reserve)
 
 /-- [exact::funding::spot::spot_loss]:
-    Source: 'exact/src/funding/spot.rs', lines 279:0-303:1
+    Source: 'exact/src/funding/spot.rs', lines 280:0-304:1
     Visibility: public -/
 def funding.spot.spot_loss
   (reserve : funding.spot.SpotReserve) (disposed_basis : opt.Opt num.Q) :
@@ -18914,7 +18855,7 @@ def funding.LotRange.Insts.CoreCloneClone.clone
   ok { first := q, last := q1 }
 
 /-- [exact::funding::transfer::{impl core::clone::Clone for exact::funding::transfer::Conversion}::clone]:
-    Source: 'exact/src/funding/transfer.rs', lines 11:9-11:14
+    Source: 'exact/src/funding/transfer.rs', lines 12:9-12:14
     Visibility: public -/
 def funding.transfer.Conversion.Insts.CoreCloneClone.clone
   (self : funding.transfer.Conversion) :
@@ -18926,7 +18867,7 @@ def funding.transfer.Conversion.Insts.CoreCloneClone.clone
   ok { spend := pq, receive := pq1, lots := lr }
 
 /-- Trait implementation: [exact::funding::transfer::{impl core::clone::Clone for exact::funding::transfer::Conversion}]
-    Source: 'exact/src/funding/transfer.rs', lines 11:9-11:14 -/
+    Source: 'exact/src/funding/transfer.rs', lines 12:9-12:14 -/
 @[reducible]
 def funding.transfer.Conversion.Insts.CoreCloneClone : core.clone.Clone
   funding.transfer.Conversion := {
@@ -18944,7 +18885,7 @@ def funding.LotRange.Insts.CoreCmpPartialEqLotRange.eq
   else ok false
 
 /-- [exact::funding::transfer::{impl core::cmp::PartialEq<exact::funding::transfer::Conversion> for exact::funding::transfer::Conversion}::eq]:
-    Source: 'exact/src/funding/transfer.rs', lines 11:16-11:25
+    Source: 'exact/src/funding/transfer.rs', lines 12:16-12:25
     Visibility: public -/
 def funding.transfer.Conversion.Insts.CoreCmpPartialEqConversion.eq
   (self : funding.transfer.Conversion) (other : funding.transfer.Conversion) :
@@ -18962,7 +18903,7 @@ def funding.transfer.Conversion.Insts.CoreCmpPartialEqConversion.eq
   else ok false
 
 /-- Trait implementation: [exact::funding::transfer::{impl core::cmp::PartialEq<exact::funding::transfer::Conversion> for exact::funding::transfer::Conversion}]
-    Source: 'exact/src/funding/transfer.rs', lines 11:16-11:25 -/
+    Source: 'exact/src/funding/transfer.rs', lines 12:16-12:25 -/
 @[reducible]
 def funding.transfer.Conversion.Insts.CoreCmpPartialEqConversion :
   core.cmp.PartialEq funding.transfer.Conversion funding.transfer.Conversion
@@ -18971,21 +18912,21 @@ def funding.transfer.Conversion.Insts.CoreCmpPartialEqConversion :
 }
 
 /-- Trait implementation: [exact::funding::transfer::{impl core::marker::StructuralPartialEq for exact::funding::transfer::Conversion}]
-    Source: 'exact/src/funding/transfer.rs', lines 11:16-11:25 -/
+    Source: 'exact/src/funding/transfer.rs', lines 12:16-12:25 -/
 @[reducible]
 def funding.transfer.Conversion.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq funding.transfer.Conversion := {
 }
 
 /-- [exact::funding::transfer::{impl core::cmp::Eq for exact::funding::transfer::Conversion}::assert_fields_are_eq]:
-    Source: 'exact/src/funding/transfer.rs', lines 11:27-11:29
+    Source: 'exact/src/funding/transfer.rs', lines 12:27-12:29
     Visibility: public -/
 def funding.transfer.Conversion.Insts.CoreCmpEq.assert_fields_are_eq
   (self : funding.transfer.Conversion) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::funding::transfer::{impl core::cmp::Eq for exact::funding::transfer::Conversion}]
-    Source: 'exact/src/funding/transfer.rs', lines 11:27-11:29 -/
+    Source: 'exact/src/funding/transfer.rs', lines 12:27-12:29 -/
 @[reducible]
 def funding.transfer.Conversion.Insts.CoreCmpEq : core.cmp.Eq
   funding.transfer.Conversion := {
@@ -18995,7 +18936,7 @@ def funding.transfer.Conversion.Insts.CoreCmpEq : core.cmp.Eq
 }
 
 /-- [exact::funding::transfer::{impl core::clone::Clone for exact::funding::transfer::Movement}::clone]:
-    Source: 'exact/src/funding/transfer.rs', lines 18:9-18:14
+    Source: 'exact/src/funding/transfer.rs', lines 19:9-19:14
     Visibility: public -/
 def funding.transfer.Movement.Insts.CoreCloneClone.clone
   (self : funding.transfer.Movement) : Result funding.transfer.Movement := do
@@ -19005,7 +18946,7 @@ def funding.transfer.Movement.Insts.CoreCloneClone.clone
   ok { lots := q, paid := q1, delivered := q2 }
 
 /-- Trait implementation: [exact::funding::transfer::{impl core::clone::Clone for exact::funding::transfer::Movement}]
-    Source: 'exact/src/funding/transfer.rs', lines 18:9-18:14 -/
+    Source: 'exact/src/funding/transfer.rs', lines 19:9-19:14 -/
 @[reducible]
 def funding.transfer.Movement.Insts.CoreCloneClone : core.clone.Clone
   funding.transfer.Movement := {
@@ -19013,7 +18954,7 @@ def funding.transfer.Movement.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::funding::transfer::{impl core::cmp::PartialEq<exact::funding::transfer::Movement> for exact::funding::transfer::Movement}::eq]:
-    Source: 'exact/src/funding/transfer.rs', lines 18:16-18:25
+    Source: 'exact/src/funding/transfer.rs', lines 19:16-19:25
     Visibility: public -/
 def funding.transfer.Movement.Insts.CoreCmpPartialEqMovement.eq
   (self : funding.transfer.Movement) (other : funding.transfer.Movement) :
@@ -19029,7 +18970,7 @@ def funding.transfer.Movement.Insts.CoreCmpPartialEqMovement.eq
   else ok false
 
 /-- Trait implementation: [exact::funding::transfer::{impl core::cmp::PartialEq<exact::funding::transfer::Movement> for exact::funding::transfer::Movement}]
-    Source: 'exact/src/funding/transfer.rs', lines 18:16-18:25 -/
+    Source: 'exact/src/funding/transfer.rs', lines 19:16-19:25 -/
 @[reducible]
 def funding.transfer.Movement.Insts.CoreCmpPartialEqMovement :
   core.cmp.PartialEq funding.transfer.Movement funding.transfer.Movement := {
@@ -19037,21 +18978,21 @@ def funding.transfer.Movement.Insts.CoreCmpPartialEqMovement :
 }
 
 /-- Trait implementation: [exact::funding::transfer::{impl core::marker::StructuralPartialEq for exact::funding::transfer::Movement}]
-    Source: 'exact/src/funding/transfer.rs', lines 18:16-18:25 -/
+    Source: 'exact/src/funding/transfer.rs', lines 19:16-19:25 -/
 @[reducible]
 def funding.transfer.Movement.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq funding.transfer.Movement := {
 }
 
 /-- [exact::funding::transfer::{impl core::cmp::Eq for exact::funding::transfer::Movement}::assert_fields_are_eq]:
-    Source: 'exact/src/funding/transfer.rs', lines 18:27-18:29
+    Source: 'exact/src/funding/transfer.rs', lines 19:27-19:29
     Visibility: public -/
 def funding.transfer.Movement.Insts.CoreCmpEq.assert_fields_are_eq
   (self : funding.transfer.Movement) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::funding::transfer::{impl core::cmp::Eq for exact::funding::transfer::Movement}]
-    Source: 'exact/src/funding/transfer.rs', lines 18:27-18:29 -/
+    Source: 'exact/src/funding/transfer.rs', lines 19:27-19:29 -/
 @[reducible]
 def funding.transfer.Movement.Insts.CoreCmpEq : core.cmp.Eq
   funding.transfer.Movement := {
@@ -19059,6 +19000,46 @@ def funding.transfer.Movement.Insts.CoreCmpEq : core.cmp.Eq
   assert_fields_are_eq :=
     funding.transfer.Movement.Insts.CoreCmpEq.assert_fields_are_eq
 }
+
+/-- [exact::funding::transfer::{exact::funding::transfer::Conversion}::charged]:
+    Source: 'exact/src/funding/transfer.rs', lines 31:4-49:5
+    Visibility: public -/
+def funding.transfer.Conversion.charged
+  (self : funding.transfer.Conversion) (side : schema.Side) (rate : num.Q) :
+  Result (opt.Opt funding.transfer.Conversion)
+  := do
+  let b ← num.Q.is_negative rate
+  if b
+  then ok opt.Opt.None
+  else
+    let factor ←
+      match side with
+      | schema.Side.Buy => do
+                           let q ← num.Q.one
+                           num.Q.add q rate
+      | schema.Side.Sell => do
+                            let q ← num.Q.one
+                            num.Q.sub q rate
+    match factor with
+    | num.Q.Zero => ok opt.Opt.None
+    | num.Q.Of s size =>
+      match s with
+      | num.Sign.Pos =>
+        let (spend, receive) ←
+          match side with
+          | schema.Side.Buy =>
+            do
+            let pq ← num.PosQ.times self.spend size
+            let pq1 ← num.PosQ.Insts.CoreCloneClone.clone self.receive
+            ok (pq, pq1)
+          | schema.Side.Sell =>
+            do
+            let pq ← num.PosQ.Insts.CoreCloneClone.clone self.spend
+            let pq1 ← num.PosQ.times self.receive size
+            ok (pq, pq1)
+        let lr ← funding.LotRange.Insts.CoreCloneClone.clone self.lots
+        ok (opt.Opt.Some { spend, receive, lots := lr })
+      | num.Sign.Neg => ok opt.Opt.None
 
 /-- [exact::funding::{exact::funding::LotRange}::contains]:
     Source: 'exact/src/funding.rs', lines 131:4-133:5
@@ -19076,7 +19057,7 @@ def funding.LotRange.contains
   else ok false
 
 /-- [exact::funding::transfer::{exact::funding::transfer::Conversion}::valid]:
-    Source: 'exact/src/funding/transfer.rs', lines 26:4-30:5
+    Source: 'exact/src/funding/transfer.rs', lines 51:4-55:5
     Visibility: public -/
 def funding.transfer.Conversion.valid
   (self : funding.transfer.Conversion) : Result Bool := do
@@ -19090,7 +19071,7 @@ def funding.transfer.Conversion.valid
   else ok false
 
 /-- [exact::funding::transfer::{exact::funding::transfer::Conversion}::at]:
-    Source: 'exact/src/funding/transfer.rs', lines 32:4-43:5
+    Source: 'exact/src/funding/transfer.rs', lines 57:4-68:5
     Visibility: public -/
 def funding.transfer.Conversion.at
   (self : funding.transfer.Conversion) (lots : num.Q) :
@@ -19112,7 +19093,7 @@ def funding.transfer.Conversion.at
   else ok opt.Opt.None
 
 /-- [exact::funding::transfer::{exact::funding::transfer::Conversion}::through]:
-    Source: 'exact/src/funding/transfer.rs', lines 47:4-51:5
+    Source: 'exact/src/funding/transfer.rs', lines 72:4-76:5
     Visibility: public -/
 def funding.transfer.Conversion.through
   (self : funding.transfer.Conversion) (available : num.Q) :
@@ -19124,8 +19105,23 @@ def funding.transfer.Conversion.through
   let q ← num.Q.min whole self.lots.last
   funding.transfer.Conversion.at self q
 
+/-- [exact::funding::transfer::{exact::funding::transfer::Conversion}::below]:
+    Source: 'exact/src/funding/transfer.rs', lines 80:4-84:5
+    Visibility: public -/
+def funding.transfer.Conversion.below
+  (self : funding.transfer.Conversion) (available : num.Q) :
+  Result (opt.Opt funding.transfer.Movement)
+  := do
+  let supported ← num.Q.over available num.Sign.Pos self.spend
+  let pq ← num.PosQ.one
+  let q ← amount.Rounding.apply amount.Rounding.Up pq supported
+  let q1 ← num.Q.one
+  let count ← num.Q.sub q q1
+  let q2 ← num.Q.min count self.lots.last
+  funding.transfer.Conversion.at self q2
+
 /-- [exact::funding::transfer::{exact::funding::transfer::Conversion}::require]:
-    Source: 'exact/src/funding/transfer.rs', lines 55:4-62:5
+    Source: 'exact/src/funding/transfer.rs', lines 88:4-95:5
     Visibility: public -/
 def funding.transfer.Conversion.require
   (self : funding.transfer.Conversion) (target : num.Q) :
@@ -19141,8 +19137,27 @@ def funding.transfer.Conversion.require
     let q ← num.Q.max whole self.lots.first
     funding.transfer.Conversion.at self q
 
+/-- [exact::funding::transfer::{exact::funding::transfer::Conversion}::above]:
+    Source: 'exact/src/funding/transfer.rs', lines 98:4-105:5
+    Visibility: public -/
+def funding.transfer.Conversion.above
+  (self : funding.transfer.Conversion) (target : num.Q) :
+  Result (opt.Opt funding.transfer.Movement)
+  := do
+  let b ← num.Q.is_negative target
+  if b
+  then ok opt.Opt.None
+  else
+    let required ← num.Q.over target num.Sign.Pos self.receive
+    let pq ← num.PosQ.one
+    let q ← amount.Rounding.apply amount.Rounding.Down pq required
+    let q1 ← num.Q.one
+    let count ← num.Q.add q q1
+    let q2 ← num.Q.max count self.lots.first
+    funding.transfer.Conversion.at self q2
+
 /-- [exact::funding::transfer::{exact::funding::transfer::Conversion}::within]:
-    Source: 'exact/src/funding/transfer.rs', lines 66:4-74:5
+    Source: 'exact/src/funding/transfer.rs', lines 109:4-117:5
     Visibility: public -/
 def funding.transfer.Conversion.within
   (self : funding.transfer.Conversion) (free : num.Q)
@@ -19815,11 +19830,124 @@ def funding.schedule_order_debit
     | opt.Opt.Some one =>
       funding.worst_debit order.quantity order.least_fill one
 
-/-- [exact::funding::binary_order_debit]: loop body 0:
-    Source: 'exact/src/funding.rs', lines 993:4-1004:5
+/-- [exact::funding::fill_debit]:
+    Source: 'exact/src/funding.rs', lines 273:0-275:1
     Visibility: public -/
+def funding.fill_debit
+  (qty : num.Q) (outlay : num.Q) (charge : num.Q) (grid : num.PosQ) :
+  Result num.Q
+  := do
+  let q ← num.Q.mul qty outlay
+  let q1 ← num.Q.add q charge
+  amount.Rounding.apply amount.Rounding.Up grid q1
+
+/-- [exact::funding::ticket_tail]: loop body 0:
+    Source: 'exact/src/funding.rs', lines 1039:4-1057:1 -/
 @[rust_loop_body]
-def funding.binary_order_debit_loop.body
+def funding.ticket_tail_loop.body
+  (full_payout : num.Q) (schedules : Slice fees.FeeSchedule) (grid : num.PosQ)
+  (total : num.Q) (unit : num.Q) (n : num.Q) (first : num.Q) (s : schema.Side)
+  (q : num.Q) (q1 : num.Q) (pq : num.PosQ) (pq1 : num.PosQ)
+  («repeat» : num.Q) (i : Std.Usize) :
+  Result (ControlFlow (num.Q × Std.Usize) (opt.Opt num.Q))
+  := do
+  let i1 := Slice.len schedules
+  if i < i1
+  then
+    let s1 ← Slice.index_usize schedules i
+    let b ←
+      match s1 with
+      | fees.FeeSchedule.Zero => ok false
+      | fees.FeeSchedule.PerContract _ _ _ => ok false
+      | fees.FeeSchedule.Notional _ _ _ => ok false
+      | fees.FeeSchedule.Quadratic _ _ _ => ok false
+      | fees.FeeSchedule.QuadraticCumulative _ _ _ _ => ok false
+      | fees.FeeSchedule.QuadraticAccumulator _ _ _ => ok false
+      | fees.FeeSchedule.FlatTicket _ => ok true
+      | fees.FeeSchedule.MinTicketPerContract _ _ _ _ => ok false
+      | fees.FeeSchedule.MinTicketNotional _ _ _ _ => ok false
+      | fees.FeeSchedule.TieredNotional _ _ _ => ok false
+      | fees.FeeSchedule.CarryFinancing _ _ _ _ => ok false
+    if b
+    then let i2 ← i + 1#usize
+         ok (cont («repeat», i2))
+    else
+      let q2 ← num.Q.one
+      let o ←
+        funding.schedule_order_debit s1
+          {
+            side := s,
+            quantity := q,
+            limit := q1,
+            least_fill := pq,
+            price_tick := pq1
+          } q2 unit full_payout grid
+      match o with
+      | opt.Opt.None => ok (done opt.Opt.None)
+      | opt.Opt.Some value =>
+        let repeat1 ← num.Q.max «repeat» value
+        let i2 ← i + 1#usize
+        ok (cont (repeat1, i2))
+  else
+    let b ← funding.le_q first «repeat»
+    let mixed ←
+      if b
+      then num.Q.mul n «repeat»
+      else
+        do
+        let q2 ← num.Q.one
+        let q3 ← num.Q.sub n q2
+        let q4 ← num.Q.mul q3 «repeat»
+        num.Q.add first q4
+    let q2 ← num.Q.max total mixed
+    ok (done (opt.Opt.Some q2))
+
+/-- [exact::funding::ticket_tail]: loop 0:
+    Source: 'exact/src/funding.rs', lines 1039:4-1057:1 -/
+@[rust_loop]
+def funding.ticket_tail_loop
+  (full_payout : num.Q) (schedules : Slice fees.FeeSchedule) (grid : num.PosQ)
+  (total : num.Q) (unit : num.Q) (n : num.Q) (first : num.Q) (s : schema.Side)
+  (q : num.Q) (q1 : num.Q) (pq : num.PosQ) (pq1 : num.PosQ)
+  («repeat» : num.Q) (i : Std.Usize) :
+  Result (opt.Opt num.Q)
+  := do
+  loop
+    (fun (repeat1, i1) => funding.ticket_tail_loop.body full_payout schedules
+      grid total unit n first s q q1 pq pq1 repeat1 i1)
+    («repeat», i)
+
+/-- [exact::funding::ticket_tail]:
+    Source: 'exact/src/funding.rs', lines 1012:0-1057:1 -/
+def funding.ticket_tail
+  (order : funding.OrderSpec) (full_payout : num.Q)
+  (schedules : Slice fees.FeeSchedule) (grid : num.PosQ) (ticket : num.Q)
+  (total : num.Q) :
+  Result (opt.Opt num.Q)
+  := do
+  let o ← funding.binary_unit_outlay order.side order.limit full_payout
+  match o with
+  | opt.Opt.None => ok opt.Opt.None
+  | opt.Opt.Some value =>
+    let o1 ← funding.least_fills order.quantity order.least_fill
+    match o1 with
+    | opt.Opt.None => ok opt.Opt.None
+    | opt.Opt.Some value1 =>
+      let lot ← num.PosQ.to_q order.least_fill
+      let first ← funding.fill_debit lot value ticket grid
+      let q ← num.Q.Insts.CoreCloneClone.clone lot
+      let q1 ← num.Q.Insts.CoreCloneClone.clone order.limit
+      let pq ← num.PosQ.Insts.CoreCloneClone.clone order.least_fill
+      let pq1 ← num.PosQ.Insts.CoreCloneClone.clone order.price_tick
+      let q2 ← num.Q.zero
+      let «repeat» ← funding.fill_debit lot value q2 grid
+      funding.ticket_tail_loop full_payout schedules grid total value value1
+        first order.side q q1 pq pq1 «repeat» 0#usize
+
+/-- [exact::funding::role_debit]: loop body 0:
+    Source: 'exact/src/funding.rs', lines 992:4-1003:5 -/
+@[rust_loop_body]
+def funding.role_debit_loop.body
   (s : schema.Side) (q : num.Q) (q1 : num.Q) (pq : num.PosQ) (pq1 : num.PosQ)
   (full_payout : num.Q) (schedules : Slice fees.FeeSchedule) (grid : num.PosQ)
   (n_fills : num.Q) (unit_outlay : num.Q) (worst_total : opt.Opt num.Q)
@@ -19844,11 +19972,10 @@ def funding.binary_order_debit_loop.body
     ok (cont (worst_total1, i2))
   else ok (done worst_total)
 
-/-- [exact::funding::binary_order_debit]: loop 0:
-    Source: 'exact/src/funding.rs', lines 993:4-1004:5
-    Visibility: public -/
+/-- [exact::funding::role_debit]: loop 0:
+    Source: 'exact/src/funding.rs', lines 992:4-1003:5 -/
 @[rust_loop]
-def funding.binary_order_debit_loop
+def funding.role_debit_loop
   (s : schema.Side) (q : num.Q) (q1 : num.Q) (pq : num.PosQ) (pq1 : num.PosQ)
   (full_payout : num.Q) (schedules : Slice fees.FeeSchedule) (grid : num.PosQ)
   (n_fills : num.Q) (unit_outlay : num.Q) (worst_total : opt.Opt num.Q)
@@ -19856,14 +19983,13 @@ def funding.binary_order_debit_loop
   Result (opt.Opt num.Q)
   := do
   loop
-    (fun (worst_total1, i1) => funding.binary_order_debit_loop.body s q q1 pq
-      pq1 full_payout schedules grid n_fills unit_outlay worst_total1 i1)
+    (fun (worst_total1, i1) => funding.role_debit_loop.body s q q1 pq pq1
+      full_payout schedules grid n_fills unit_outlay worst_total1 i1)
     (worst_total, i)
 
-/-- [exact::funding::binary_order_debit]:
-    Source: 'exact/src/funding.rs', lines 974:0-1006:1
-    Visibility: public -/
-def funding.binary_order_debit
+/-- [exact::funding::role_debit]:
+    Source: 'exact/src/funding.rs', lines 973:0-1005:1 -/
+def funding.role_debit
   (order : funding.OrderSpec) (full_payout : num.Q)
   (schedules : Slice fees.FeeSchedule) (grid : num.PosQ) :
   Result (opt.Opt num.Q)
@@ -19881,9 +20007,80 @@ def funding.binary_order_debit
       | opt.Opt.None => ok opt.Opt.None
       | opt.Opt.Some value1 =>
         let q ← num.Q.zero
-        funding.binary_order_debit_loop order.side order.quantity order.limit
+        funding.role_debit_loop order.side order.quantity order.limit
           order.least_fill order.price_tick full_payout schedules grid value
           value1 (opt.Opt.Some q) 0#usize
+
+/-- [exact::funding::binary_order_debit]: loop body 0:
+    Source: 'exact/src/funding.rs', lines 1074:8-1079:9
+    Visibility: public -/
+@[rust_loop_body]
+def funding.binary_order_debit_loop.body
+  (schedules : Slice fees.FeeSchedule) (ticket : num.Q) (i : Std.Usize) :
+  Result (ControlFlow (num.Q × Std.Usize) num.Q)
+  := do
+  let i1 := Slice.len schedules
+  if i < i1
+  then
+    let fs ← Slice.index_usize schedules i
+    let ticket1 ←
+      match fs with
+      | fees.FeeSchedule.Zero => ok ticket
+      | fees.FeeSchedule.PerContract _ _ _ => ok ticket
+      | fees.FeeSchedule.Notional _ _ _ => ok ticket
+      | fees.FeeSchedule.Quadratic _ _ _ => ok ticket
+      | fees.FeeSchedule.QuadraticCumulative _ _ _ _ => ok ticket
+      | fees.FeeSchedule.QuadraticAccumulator _ _ _ => ok ticket
+      | fees.FeeSchedule.FlatTicket fee => num.Q.max ticket fee
+      | fees.FeeSchedule.MinTicketPerContract _ _ _ _ => ok ticket
+      | fees.FeeSchedule.MinTicketNotional _ _ _ _ => ok ticket
+      | fees.FeeSchedule.TieredNotional _ _ _ => ok ticket
+      | fees.FeeSchedule.CarryFinancing _ _ _ _ => ok ticket
+    let i2 ← i + 1#usize
+    ok (cont (ticket1, i2))
+  else ok (done ticket)
+
+/-- [exact::funding::binary_order_debit]: loop 0:
+    Source: 'exact/src/funding.rs', lines 1074:8-1079:9
+    Visibility: public -/
+@[rust_loop]
+def funding.binary_order_debit_loop
+  (schedules : Slice fees.FeeSchedule) (ticket : num.Q) (i : Std.Usize) :
+  Result num.Q
+  := do
+  loop
+    (fun (ticket1, i1) => funding.binary_order_debit_loop.body schedules
+      ticket1 i1)
+    (ticket, i)
+
+/-- [exact::funding::binary_order_debit]:
+    Source: 'exact/src/funding.rs', lines 1061:0-1085:1
+    Visibility: public -/
+def funding.binary_order_debit
+  (order : funding.OrderSpec) (full_payout : num.Q)
+  (schedules : Slice fees.FeeSchedule) (grid : num.PosQ) :
+  Result (opt.Opt num.Q)
+  := do
+  let o ← funding.role_debit order full_payout schedules grid
+  match o with
+  | opt.Opt.None => ok opt.Opt.None
+  | opt.Opt.Some value =>
+    let i := Slice.len schedules
+    if i > 1#usize
+    then
+      let q ← num.PosQ.to_q order.least_fill
+      let b ← funding.le_q order.quantity q
+      if b
+      then ok o
+      else
+        let ticket ← num.Q.zero
+        let ticket1 ←
+          funding.binary_order_debit_loop schedules ticket 0#usize
+        let b1 ← num.Q.is_positive ticket1
+        if b1
+        then funding.ticket_tail order full_payout schedules grid ticket1 value
+        else ok o
+    else ok o
 
 /-- [exact::funding::{exact::funding::AwardFunding}::debit]:
     Source: 'exact/src/funding.rs', lines 91:4-96:5
@@ -20518,17 +20715,6 @@ def funding.LossRoom.Insts.CoreCmpEq : core.cmp.Eq funding.LossRoom := {
   assert_fields_are_eq := funding.LossRoom.Insts.CoreCmpEq.assert_fields_are_eq
 }
 
-/-- [exact::funding::fill_debit]:
-    Source: 'exact/src/funding.rs', lines 273:0-275:1
-    Visibility: public -/
-def funding.fill_debit
-  (qty : num.Q) (outlay : num.Q) (charge : num.Q) (grid : num.PosQ) :
-  Result num.Q
-  := do
-  let q ← num.Q.mul qty outlay
-  let q1 ← num.Q.add q charge
-  amount.Rounding.apply amount.Rounding.Up grid q1
-
 /-- [exact::funding::linear_order_bounds]: loop body 0:
     Source: 'exact/src/funding.rs', lines 710:4-714:5
     Visibility: public -/
@@ -20699,8 +20885,25 @@ def funding.quote_buy_order_bounds
           ok (opt.Opt.Some { worst_debit := q3, worst_loss := debit })
   else ok opt.Opt.None
 
+/-- [exact::funding::scalable_debit]:
+    Source: 'exact/src/funding.rs', lines 1093:0-1099:1
+    Visibility: public -/
+def funding.scalable_debit
+  (count : num.Q) (single : num.Q) (principal : num.Q) (reserve : num.Q)
+  (grid : num.PosQ) :
+  Result num.Q
+  := do
+  let q ← num.Q.mul count single
+  let b ← funding.le_q q reserve
+  if b
+  then num.Q.Insts.CoreCloneClone.clone reserve
+  else
+    let q1 ← num.PosQ.to_q grid
+    let q2 ← num.Q.sub reserve q1
+    num.Q.max principal q2
+
 /-- [exact::funding::with_reserve]:
-    Source: 'exact/src/funding.rs', lines 1014:0-1044:1 -/
+    Source: 'exact/src/funding.rs', lines 1107:0-1137:1 -/
 def funding.with_reserve
   (so_far : funding.Summed) (reserve : opt.Opt num.Q) :
   Result funding.Summed
@@ -20731,7 +20934,7 @@ def funding.with_reserve
   | opt.Opt.Some _ => ok so_far
 
 /-- [exact::funding::summed]: loop body 0:
-    Source: 'exact/src/funding.rs', lines 1052:4-1055:5 -/
+    Source: 'exact/src/funding.rs', lines 1145:4-1148:5 -/
 @[rust_loop_body]
 def funding.summed_loop.body
   (reserves : Slice (opt.Opt num.Q)) (so_far : funding.Summed) (i : Std.Usize)
@@ -20748,7 +20951,7 @@ def funding.summed_loop.body
   else ok (done so_far)
 
 /-- [exact::funding::summed]: loop 0:
-    Source: 'exact/src/funding.rs', lines 1052:4-1055:5 -/
+    Source: 'exact/src/funding.rs', lines 1145:4-1148:5 -/
 @[rust_loop]
 def funding.summed_loop
   (reserves : Slice (opt.Opt num.Q)) (so_far : funding.Summed) (i : Std.Usize)
@@ -20760,14 +20963,14 @@ def funding.summed_loop
     (so_far, i)
 
 /-- [exact::funding::summed]:
-    Source: 'exact/src/funding.rs', lines 1046:0-1057:1 -/
+    Source: 'exact/src/funding.rs', lines 1139:0-1150:1 -/
 def funding.summed
   (reserves : Slice (opt.Opt num.Q)) : Result funding.Summed := do
   let q ← num.Q.zero
   funding.summed_loop reserves { total := q, invalid := opt.Opt.None } 0#usize
 
 /-- [exact::funding::left_over]:
-    Source: 'exact/src/funding.rs', lines 1060:0-1068:1 -/
+    Source: 'exact/src/funding.rs', lines 1153:0-1161:1 -/
 def funding.left_over
   (balance : num.Q) (covered : num.Q) : Result funding.Funded := do
   let left ← num.Q.sub balance covered
@@ -20778,7 +20981,7 @@ def funding.left_over
   else ok (funding.Funded.Admits left)
 
 /-- [exact::funding::funded]:
-    Source: 'exact/src/funding.rs', lines 1072:0-1096:1
+    Source: 'exact/src/funding.rs', lines 1165:0-1189:1
     Visibility: public -/
 def funding.funded
   (attested : opt.Opt num.Q) (reserves : Slice (opt.Opt num.Q))
@@ -20805,7 +21008,7 @@ def funding.funded
         | opt.Opt.Some reason => ok (funding.Funded.Invalid reason)
 
 /-- [exact::funding::tighten_loss_bound]:
-    Source: 'exact/src/funding.rs', lines 1101:0-1108:1
+    Source: 'exact/src/funding.rs', lines 1194:0-1201:1
     Visibility: public -/
 def funding.tighten_loss_bound
   (existing_bound : num.Q) (requested_bound : num.Q) :
@@ -20822,7 +21025,7 @@ def funding.tighten_loss_bound
   else ok opt.Opt.None
 
 /-- [exact::funding::check_loss_room]:
-    Source: 'exact/src/funding.rs', lines 1147:0-1176:1
+    Source: 'exact/src/funding.rs', lines 1240:0-1269:1
     Visibility: public -/
 def funding.check_loss_room
   (authorized_bound : num.Q) (committed_worst_loss : num.Q)
@@ -20850,7 +21053,7 @@ def funding.check_loss_room
         else ok (funding.LossRoom.Within remaining)
 
 /-- [exact::funding::check_cumulative_loss_admission]:
-    Source: 'exact/src/funding.rs', lines 1112:0-1144:1
+    Source: 'exact/src/funding.rs', lines 1205:0-1237:1
     Visibility: public -/
 def funding.check_cumulative_loss_admission
   (authorized_bound : num.Q) (open_order_worst_loss : num.Q)

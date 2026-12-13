@@ -383,6 +383,9 @@ pub struct ExecutionDetailsMsg {
 pub struct ContractDetails {
     pub under_con_id: Option<i32>,
     pub price_magnifier: Option<i32>,
+    pub time_zone: Option<String>,
+    pub trading_hours: Option<String>,
+    pub liquid_hours: Option<String>,
     pub under_symbol: Option<String>,
     pub under_sec_type: Option<String>,
     pub settlement_method: Option<String>,
@@ -2010,12 +2013,15 @@ pub fn decode_v228(payload: &[u8]) -> Result<TwsMessage, DecodeError> {
                                     details.under_con_id =
                                         Some(pb_as_i32(dv, "ContractDetails.underConId")?)
                                 }
-                                19 | 20 | 59 | 60 | 61 | 65 => {
+                                12 | 13 | 14 | 19 | 20 | 59 | 60 | 61 | 65 => {
                                     let text = pb_as_str(dv, "ContractDetails")?;
                                     if text.trim().is_empty() {
                                         continue;
                                     }
                                     let field = match df {
+                                        12 => &mut details.time_zone,
+                                        13 => &mut details.trading_hours,
+                                        14 => &mut details.liquid_hours,
                                         19 => &mut details.under_symbol,
                                         20 => &mut details.under_sec_type,
                                         59 => &mut details.topic,
@@ -2570,8 +2576,7 @@ pub fn contract_agreement(con_id: i32) -> Agreement {
     Agreement::of(Scoped::of(b"ibkr conid", con_id.to_string().as_bytes()))
 }
 
-/// Field 4 can also be just a trading day or contract month. Only a
-/// fully zoned instant identifies a close, including across DST changes.
+/// Field 4 can also be just a trading day or contract month.
 pub fn last_trade_instant(value: &str) -> Option<UtcInstant> {
     use chrono::{NaiveDateTime, TimeZone};
     let (local, zone) = value.trim().rsplit_once(' ')?;
@@ -2583,6 +2588,81 @@ pub fn last_trade_instant(value: &str) -> Option<UtcInstant> {
     };
     let instant = zone.from_local_datetime(&local).single()?;
     Some(unix_secs_instant(ORIGIN, instant.timestamp()))
+}
+
+impl ContractDetails {
+    /// Match both native calendars in their declared zone. A coincident
+    /// session end alone cannot disambiguate a different contract time.
+    fn session_boundary(&self, last: &UtcInstant) -> bool {
+        use chrono::{NaiveDateTime, TimeZone};
+        let Some(name) = self.time_zone.as_deref() else {
+            return false;
+        };
+        let Ok(zone) = name.parse::<chrono_tz::Tz>() else {
+            return false;
+        };
+        let ends_at_last = |hours: &str| {
+            hours.split([';', ',']).any(|span| {
+                let Some((_, end)) = span.split_once('-') else {
+                    return false;
+                };
+                let Ok(time) = NaiveDateTime::parse_from_str(end, "%Y%m%d:%H%M") else {
+                    return false;
+                };
+                zone.from_local_datetime(&time)
+                    .single()
+                    .is_some_and(|instant| {
+                        unix_secs_instant(ORIGIN, instant.timestamp()).ticks_ns() == last.ticks_ns()
+                    })
+            })
+        };
+        self.trading_hours.as_deref().is_some_and(ends_at_last)
+            && self.liquid_hours.as_deref().is_some_and(ends_at_last)
+    }
+}
+
+/// The question states a measurement instant. The issuer's schedule decides
+/// whether that instant is also the end of order entry.
+fn question_instant(text: &str) -> Option<UtcInstant> {
+    use chrono::{NaiveDateTime, TimeZone};
+    let (question, _) = text.split_once('?')?;
+    let (_, when) = question.split_once(" on ")?;
+    let (when, "CT") = when.rsplit_once(' ')? else {
+        return None;
+    };
+    let (date, at) = when.split_once(" at ")?;
+    let (clock, period) = at.split_once(' ')?;
+    let local = match clock.split_once(':') {
+        Some(_) => format!("{date} {clock} {period}"),
+        None => format!("{date} {clock}:00 {period}"),
+    };
+    let Ok(time) = NaiveDateTime::parse_from_str(&local, "%B %e, %Y %I:%M %p") else {
+        return None;
+    };
+    let instant = chrono_tz::America::Chicago
+        .from_local_datetime(&time)
+        .single()?;
+    Some(unix_secs_instant(ORIGIN, instant.timestamp()))
+}
+
+pub(crate) fn question_terms(cid: i32, text: &str) -> Vec<Param> {
+    let mut params = vec![Param {
+        quantity: term_quantity("question"),
+        value: ParamValue::Inline {
+            source: Source::of(Scoped::of(
+                b"ibkr contract question",
+                cid.to_string().as_bytes(),
+            )),
+            text: exact::text::Text::from_bytes(text.as_bytes()),
+        },
+    }];
+    if let Some(value) = question_instant(text) {
+        params.push(Param {
+            quantity: term_quantity("question_time"),
+            value: ParamValue::Instant { value },
+        });
+    }
+    params
 }
 
 fn contract_to_listing_event(
@@ -2750,6 +2830,7 @@ fn decode_balance_tag(
         // These are distinct keeper quantities, neither a public measurement nor
         // another TotalCashValue attestation. BASE remains the keeper's BASE.
         "BuyingPower" | "SettledCash" => Ok(vec![Event::AccountTerms {
+            replace_scope: false,
             origin: ORIGIN.to_owned(),
             account: acct,
             scope: Agreement::of(Scoped::of(b"ibkr account currency", currency.as_bytes())),
@@ -2863,7 +2944,13 @@ pub fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>
                 .and_then(last_trade_instant)
             {
                 params.push(Param {
-                    quantity: term_quantity("close time"),
+                    quantity: term_quantity("broker session boundary"),
+                    value: ParamValue::Flag {
+                        value: details.session_boundary(&value),
+                    },
+                });
+                params.push(Param {
+                    quantity: term_quantity("broker last trade"),
                     value: ParamValue::Instant { value },
                 });
             }
@@ -2934,16 +3021,7 @@ pub fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>
                 }
                 related.push(Event::AgreementTerms {
                     agreement: contract_agreement(cid),
-                    params: vec![Param {
-                        quantity: term_quantity("question"),
-                        value: ParamValue::Inline {
-                            source: Source::of(Scoped::of(
-                                b"ibkr contract question",
-                                cid.to_string().as_bytes(),
-                            )),
-                            text: exact::text::Text::from_bytes(text.as_bytes()),
-                        },
-                    }],
+                    params: question_terms(cid, &text),
                 });
             }
             related.insert(0, listing);
@@ -3001,6 +3079,7 @@ pub fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>
                             _ => account.to_owned(),
                         };
                         evs.push(Event::AccountTerms {
+                            replace_scope: false,
                             origin: ORIGIN.to_owned(),
                             account: whatif_acct,
                             scope: listing_agreement(&code),
@@ -4567,6 +4646,7 @@ fn decode_flex_statement(
                         let day=|(y,m,d):(u32,u8,u8)|format!("{y:04}{m:02}{d:02}");
                         let field=|name:&[u8],text:&[u8]|Param{quantity:Quantity::of(Scoped::of(b"term",name)),value:ParamValue::Quantity{quantity:Quantity::of(Scoped::of(b"value",text))}};
                         events.push(Event::AccountTerms{
+                            replace_scope: false,
                             origin:ORIGIN.to_owned(),account:cur_account.clone(),
                             scope:Agreement::of(Scoped::of(b"statement_identity",cur_account.as_bytes())),
                             params:vec![field(b"entity",entity.as_bytes()),field(b"opened",day(opened).as_bytes()),field(b"through",day(end).as_bytes()),field(b"statement",&view::source::sha256_digest(payload).lower_hex())],
@@ -5157,6 +5237,122 @@ mod tests {
             } else {
                 assert!(strike.is_none() && unit.is_none());
             }
+        }
+    }
+
+    #[test]
+    fn forecast_answers_require_the_current_scoped_publication_and_preserve_disagreement() {
+        use crate::provenance::{load_scoped_bundle, DOCUMENT_ORIGIN};
+        use view::{Stamp, View};
+
+        // ContractData field 2 from alphard_ibkr_union, sequences 90169 and 78212.
+        let call = decode_b64("CMaCsMcDEgVDRkJUQxoDT1BUIhwyMDI2MTIxMyAxNjoxNTowMCBVUy9DZW50cmFsKQAAAACAUOZAMgFDOQAAAAAAAPA/QglGT1JFQ0FTVFhSA1VTRFoYQ0ZCVENfMTIxMzI2MDBfNDU3MDBfWUVTYgVDRkJUQ6oBCDIwMjYxMjEz");
+        let put = decode_b64("CNzal8cDEgVVSExHQRoDT1BUIggyMDI2MTIxMikAAAAAAABJQDIBUDkAAAAAAADwP0IJRk9SRUNBU1RYUgNVU0RaElVITEdBXzEyMTIyNl81MF9OT2IFVUhMR0GqAQgyMDI2MTIxMg==");
+        let mut view = View::new();
+        let stamp = Stamp {
+            wall_ns: 1_797_134_400_000_000_000,
+            monotonic_ns: 1,
+        };
+        let mut declare = |raw: &[u8]| {
+            let mut wire = MSG_CONTRACT_DATA.to_be_bytes().to_vec();
+            pb_put_int32(&mut wire, 1, 7);
+            pb_put_bytes(&mut wire, 2, raw);
+            let event = decode("tws/v228", "", &wire).unwrap().remove(0);
+            let Event::ListingDeclared { listing, .. } = &event else {
+                panic!("expected contract");
+            };
+            view.apply(view.cut_u64(), stamp, &event);
+            listing.clone()
+        };
+        let yes = declare(&call);
+        let no = declare(&put);
+        let mut other = decode_contract_proto(&call).unwrap();
+        other.local_symbol = Some("ordinary option".into());
+        other.exchange = Some("SMART".into());
+        let ordinary = declare(&encode_contract_proto(&other).unwrap());
+        other.local_symbol = Some("non-option".into());
+        other.exchange = Some("FORECASTX".into());
+        other.sec_type = Some("FUT".into());
+        let future = declare(&encode_contract_proto(&other).unwrap());
+
+        let sides = |v: &View, id: &Agreement| {
+            v.listing(id)
+                .unwrap()
+                .params
+                .into_iter()
+                .filter(|p| p.quantity == term_quantity("side"))
+                .collect::<Vec<_>>()
+        };
+        let dir = crate::terms::locate_sources_dir().unwrap();
+        let bundle = load_scoped_bundle(&dir, |_| false).unwrap();
+        let document = "ibkr_api_event_contracts";
+        for f in &bundle.frames {
+            if f.origin == ORIGIN || (f.origin == DOCUMENT_ORIGIN && f.channel != document) {
+                for event in crate::decode_frame(&f.origin, &f.channel, "", 1, &f.payload).unwrap()
+                {
+                    view.apply(view.cut_u64(), stamp, &event);
+                }
+            }
+        }
+        assert!(sides(&view, &yes).is_empty());
+        let publish = |v: &mut View, bytes: &[u8]| {
+            for event in crate::decode_frame(DOCUMENT_ORIGIN, document, "", 1, bytes).unwrap() {
+                v.apply(v.cut_u64(), stamp, &event);
+            }
+        };
+        let at = view.cut_u64();
+        let source = bundle
+            .frames
+            .iter()
+            .find(|f| f.channel == document)
+            .unwrap();
+        publish(&mut view, &source.payload);
+        assert!(view
+            .listing(&yes)
+            .unwrap()
+            .records
+            .contains(&exact::num::Mag::from_u64(at)));
+        assert!(sides(&view, &yes) == [param_sym("side", "YES")]);
+        assert!(sides(&view, &no) == [param_sym("side", "NO")]);
+        assert!(sides(&view, &ordinary).is_empty());
+        assert!(sides(&view, &future).is_empty());
+
+        for conid in [954990918, 954592604] {
+            view.apply(
+                view.cut_u64(),
+                stamp,
+                &Event::AgreementTerms {
+                    agreement: contract_agreement(conid),
+                    params: vec![param_sym("side", "NO")],
+                },
+            );
+        }
+        assert!(sides(&view, &no) == [param_sym("side", "NO")]);
+        assert!(sides(&view, &yes) == [param_sym("side", "NO"), param_sym("side", "YES")]);
+        publish(&mut view, b"superseded mapping");
+        assert!(sides(&view, &yes) == [param_sym("side", "NO")]);
+    }
+
+    #[test]
+    fn question_time_distinguishes_noon_midnight_and_folded_hours() {
+        for (when, utc) in [
+            ("December 13, 2026 at 12 AM CT", "2026-12-13T06:00:00Z"),
+            ("June 1, 2026 at 12 PM CT", "2026-06-01T17:00:00Z"),
+            ("June 1, 2026 at 1:15 AM CT", "2026-06-01T06:15:00Z"),
+        ] {
+            let text = format!("Will Bitcoin's price be at or above $45,700 on {when}? (BTC)");
+            assert!(
+                question_instant(&text).unwrap().ticks_ns()
+                    == parse_rfc3339(ORIGIN, utc).unwrap().ticks_ns()
+            );
+        }
+        for when in [
+            "December 13, 2026",
+            "December 13, 2026 at 1 PM",
+            "March 14, 2027 at 2 AM CT",
+            "November 7, 2027 at 1 AM CT",
+        ] {
+            assert!(question_instant(&format!("Price on {when}?")).is_none());
         }
     }
 

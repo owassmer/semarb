@@ -495,23 +495,27 @@ fn interpret(
             } else {
                 b"range_upper".as_slice()
             };
+            // A single-threshold question can carry the native strike without
+            // a direction label. The question supplies the comparison. Do not
+            // assign a lone strike to either endpoint of a range.
+            let scalar = answer.is_some() && r.limits.len() == 1;
             let mut declared = book
                 .into_iter()
-                .flat_map(|b| {
-                    [term, range]
-                        .into_iter()
-                        .filter_map(move |name| rules::term(b, name))
+                .flat_map(|b| &b.listing.params)
+                .filter(|p| {
+                    let id = p.quantity.id();
+                    id.registry() == b"term"
+                        && (id.code() == term
+                            || id.code() == range
+                            || (scalar && id.code() == b"strike"))
                 })
-                .filter_map(|t| {
-                    if let ParamValue::Scalar { value } = t {
-                        Some(value)
-                    } else {
-                        None
-                    }
-                });
+                .map(|p| &p.value);
             let mut alternative = None;
-            if let Some(value) = declared.next() {
-                if declared.any(|v| v != value) {
+            if let Some(first) = declared.next() {
+                let ParamValue::Scalar { value } = first else {
+                    return Err("nonscalar comparison endpoint".into());
+                };
+                if declared.any(|v| v != first) {
                     return Err("multiple structured values for one operand".into());
                 }
                 if value != &k.value || native.is_some_and(|op| Some(op) != k.order) {

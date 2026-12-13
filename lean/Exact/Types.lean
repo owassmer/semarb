@@ -1043,7 +1043,7 @@ structure decimal.Exponent where
   «end» : Std.Usize
 
 /-- [exact::fees::CashCheck]
-    Source: 'exact/src/fees.rs', lines 628:0-642:1
+    Source: 'exact/src/fees.rs', lines 654:0-668:1
     Visibility: public -/
 @[discriminant isize]
 inductive fees.CashCheck where
@@ -1090,7 +1090,7 @@ structure funding.LotRange where
   last : num.Q
 
 /-- [exact::funding::transfer::Conversion]
-    Source: 'exact/src/funding/transfer.rs', lines 12:0-16:1
+    Source: 'exact/src/funding/transfer.rs', lines 13:0-17:1
     Visibility: public -/
 structure funding.transfer.Conversion where
   spend : num.PosQ
@@ -1098,7 +1098,7 @@ structure funding.transfer.Conversion where
   lots : funding.LotRange
 
 /-- [exact::funding::transfer::Movement]
-    Source: 'exact/src/funding/transfer.rs', lines 19:0-23:1
+    Source: 'exact/src/funding/transfer.rs', lines 20:0-24:1
     Visibility: public -/
 structure funding.transfer.Movement where
   lots : num.Q
@@ -1169,7 +1169,7 @@ inductive funding.LossRoom where
 | Invalid : funding.LossInvalid → funding.LossRoom
 
 /-- [exact::funding::Summed]
-    Source: 'exact/src/funding.rs', lines 1009:0-1012:1 -/
+    Source: 'exact/src/funding.rs', lines 1102:0-1105:1 -/
 structure funding.Summed where
   total : num.Q
   invalid : opt.Opt funding.FundingInvalid

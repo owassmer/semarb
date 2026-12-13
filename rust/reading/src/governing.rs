@@ -23,6 +23,13 @@ pub mod revision;
 pub use compile::{compile, conditional, declaration, Basis, Input, Meaning};
 pub use public::{Delta, Ladder, Public};
 
+/// A program and the evidence it used while its reference graph is open.
+#[derive(Clone)]
+pub struct Conditional {
+    pub graph: Graph,
+    pub sources: Vec<SourceVersion>,
+}
+
 #[derive(Clone)]
 pub struct Reading {
     pub cut: Mag,
@@ -104,6 +111,23 @@ fn complete(book: &Rulebook<'_>, scope: &Closure<'_>) -> Result<(), String> {
     }
     Ok(())
 }
+fn versions(book: &Rulebook<'_>, scope: &Closure<'_>) -> Result<Vec<SourceVersion>, String> {
+    let mut sources = BTreeMap::new();
+    for v in scope
+        .documents
+        .iter()
+        .map(|doc| doc.version())
+        .chain(book.field_publications().map(|r| &r.version))
+    {
+        if sources
+            .insert(scoped_key(v.source.id()), v.clone())
+            .is_some_and(|old| old != *v)
+        {
+            return Err("competing source versions".into());
+        }
+    }
+    Ok(sources.into_values().collect())
+}
 fn inferred(book: &Rulebook<'_>, scope: &Closure<'_>, graph: Graph) -> Result<Reading, String> {
     graph.check_shape()?;
     let mut records = book.listing.records.clone();
@@ -117,16 +141,7 @@ fn inferred(book: &Rulebook<'_>, scope: &Closure<'_>, graph: Graph) -> Result<Re
         Cmp::Greater => std::cmp::Ordering::Greater,
     });
     records.dedup();
-    let mut sources = BTreeMap::new();
-    for doc in &scope.documents {
-        let v = doc.version();
-        if sources
-            .insert(scoped_key(v.source.id()), v.clone())
-            .is_some_and(|old| old != *v)
-        {
-            return Err("competing source versions".into());
-        }
-    }
+    let sources = versions(book, scope)?;
     let mut layers = BTreeMap::new();
     for site in graph
         .flows
@@ -152,7 +167,7 @@ fn inferred(book: &Rulebook<'_>, scope: &Closure<'_>, graph: Graph) -> Result<Re
         claim: book.listing.agreement.clone(),
         cut: book.cut.clone(),
         records,
-        sources: sources.into_values().collect(),
+        sources,
         graph,
     })
 }

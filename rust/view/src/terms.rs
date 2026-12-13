@@ -152,6 +152,8 @@ pub struct ContractSpecRule {
     /// which its rule ends order entry, when specified by the issuer.
     pub settlement_currency: Option<Asset>,
     pub trading_close: Vec<(TermScope, String)>,
+    /// Contract attributes that identify the answer bought on this listing.
+    pub answer_side: Vec<(TermScope, String)>,
     pub contract_size: Option<Q>,
     pub short_unbounded: bool,
     pub admits_sell: bool,
@@ -786,6 +788,11 @@ pub enum VenueTermRule {
     BalancePrecision { asset: String, quantum: PosQ },
     LeastFill { quantum: PosQ },
     PriceTick { quantum: PosQ },
+    /// A separately published product schedule with its own scope and revisions.
+    TradingClose {
+        field: String,
+        fixing_underlier: Option<String>,
+    },
     ContractSpec(ContractSpecRule),
     OrderEndpoints(OrderEndpointConfig),
     RateQuota(RateQuotaSpec),
@@ -844,6 +851,8 @@ pub struct ResolvedVenueTerms {
     pub balance_grid: PosQ,
     pub taker_fee: FeeSchedule,
     pub maker_fee: Option<FeeSchedule>,
+    /// Failure of the active maker rule, relevant only to orders that can rest.
+    pub maker_error: Option<&'static str>,
     pub order_fold: OrderFeeFoldSpec,
     pub taker_rebate: Option<RebateSpec>,
     pub flat_ticket_fee: Q,
@@ -852,9 +861,62 @@ pub struct ResolvedVenueTerms {
     pub taker_trade_rounding: Option<(Rounding, PosQ)>,
     pub maker_trade_rounding: Option<(Rounding, PosQ)>,
     pub term_ids_used: Vec<String>,
+    /// Selected formulas and rebates. All other dependencies are common.
+    pub fee_term_roles: BTreeMap<String, TermRole>,
 }
 
 impl ResolvedVenueTerms {
+    fn reachable_fees(
+        &self,
+        immediate: bool,
+        post_only: bool,
+    ) -> Result<impl Iterator<Item = (TermRole, &FeeSchedule)> + Clone, &'static str> {
+        if immediate && post_only {
+            return Err("incompatible_execution_mode");
+        }
+        let taker = (!post_only).then_some((TermRole::Taker, &self.taker_fee));
+        let maker = if immediate {
+            None
+        } else {
+            if let Some(error) = self.maker_error {
+                return Err(error);
+            }
+            let schedule = self.maker_fee.as_ref().ok_or("missing_maker_fee_term")?;
+            Some((TermRole::Maker, schedule))
+        };
+        Ok(taker.into_iter().chain(maker))
+    }
+
+    pub fn fee_schedules(
+        &self,
+        immediate: bool,
+        post_only: bool,
+    ) -> Result<Vec<FeeSchedule>, &'static str> {
+        Ok(self
+            .reachable_fees(immediate, post_only)?
+            .map(|(_, schedule)| schedule.clone())
+            .collect())
+    }
+
+    /// Keep common terms and the formulas and rebates used by this wire.
+    pub fn reachable_term_ids(
+        &self,
+        immediate: bool,
+        post_only: bool,
+    ) -> Result<Vec<String>, &'static str> {
+        let fees = self.reachable_fees(immediate, post_only)?;
+        Ok(self
+            .term_ids_used
+            .iter()
+            .filter(|id| {
+                self.fee_term_roles
+                    .get(*id)
+                    .is_none_or(|required| fees.clone().any(|(role, _)| role == *required))
+            })
+            .cloned()
+            .collect())
+    }
+
     /// A physical delivery has no cash award. In particular the contract
     /// size alone cannot establish either a payoff or a collateral cap.
     pub fn cash_claim(&self) -> bool {

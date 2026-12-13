@@ -16,11 +16,41 @@ use super::*;
 #[path = "economic_measured_tests.rs"]
 mod measured;
 
+#[test]
+fn composite_score_never_promises_an_individual_payment() -> Result<(), String> {
+    let (fold, _, domain) = recorded_market();
+    let menu = intake::forecast::PublicMenu {
+        residual_grade: Some(1),
+        deliveries: Vec::new(),
+        orders: Vec::new(),
+        alternatives: Vec::new(),
+        refusals: Vec::new(),
+    };
+    let original = domain.cash_bounds()?;
+    assert!(original[1][0].low.is_positive());
+    let payments = Payments::at(fold.view(), &domain, Some(&menu))?;
+    assert!(payments.rows[0][0].high.as_ref() == Some(&Q::zero()));
+    let residual = &payments.rows[1][0];
+    assert!(residual.adverse(Side::Buy)?.is_zero());
+    assert!(residual.adverse(Side::Sell)? == &original[1][0].low);
+
+    let mut swapped = domain.clone();
+    swapped.rows.reverse();
+    let reversed = Payments::at(fold.view(), &swapped, Some(&menu))?;
+    let last = &reversed.rows[1][0];
+    assert!(last.low == residual.low && last.high == residual.high);
+    assert!(reversed.rows[0][0].low == original[1][0].low);
+    let mut shifted = menu;
+    shifted.residual_grade = Some(0);
+    assert!(Payments::at(fold.view(), &swapped, Some(&shifted)).is_err());
+    Ok(())
+}
+
 fn number_q(raw: &str) -> Q {
     number(raw).expect("exact diagnostic numeral")
 }
 
-fn public_payload(path: &str) -> Vec<u8> {
+pub(in crate::economic) fn public_payload(path: &str) -> Vec<u8> {
     let full = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../rows/evidence/fixtures")
         .join(path);
@@ -29,7 +59,7 @@ fn public_payload(path: &str) -> Vec<u8> {
     serde_json::to_vec(&document["payload"]).expect("original payload values")
 }
 
-fn append(fold: &mut Fold, origin: &str, channel: &str, account: &str, payload: Vec<u8>) -> u64 {
+pub(in crate::economic) fn append(fold: &mut Fold, origin: &str, channel: &str, account: &str, payload: Vec<u8>) -> u64 {
     let seq = fold.view().cut_u64();
     let outcome = fold.take(&Envelope {
         seq: Seq(seq),
@@ -51,7 +81,11 @@ fn append(fold: &mut Fold, origin: &str, channel: &str, account: &str, payload: 
     seq
 }
 
-fn recorded_market() -> (Fold, EconomicInput, NativeDomain) {
+pub(in crate::economic) fn recorded_market() -> (Fold, EconomicInput, NativeDomain) {
+    market_with_depth(public_payload("polymarket-us/catalog/rest_market_book.json"))
+}
+
+fn market_with_depth(book: Vec<u8>) -> (Fold, EconomicInput, NativeDomain) {
     let mut fold = Fold::new();
     let sources = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/sources");
     for source in intake::provenance::load_source_bundle(&sources)
@@ -78,7 +112,7 @@ fn recorded_market() -> (Fold, EconomicInput, NativeDomain) {
         "polymarket-us",
         "rest/book",
         "",
-        public_payload("polymarket-us/catalog/rest_market_book.json"),
+        book,
     );
     let listing = fold
         .view()
@@ -144,6 +178,168 @@ fn recorded_market() -> (Fold, EconomicInput, NativeDomain) {
         .iter()
         .all(|order| order.provenance.cut > catalog_seq));
     (fold, input, funded)
+}
+
+#[test]
+fn resting_bid_binds_a_one_sided_book_without_claiming_a_take() -> Result<(), String> {
+    use crate::settlement::response::{Basket, Fill, Law, Leg, Liquidity, Path};
+    use crate::economic::interval::{Binder, Registration};
+    // Retain the published PMUS bid and its full source chain. Withdrawing
+    // only the asks removes the take, while the bid can still be posted.
+    let mut raw: Value = serde_json::from_slice(&public_payload(
+        "polymarket-us/catalog/rest_market_book.json",
+    )).unwrap();
+    assert!(!raw["marketData"]["offers"].as_array().unwrap().is_empty());
+    raw["marketData"]["offers"] = json!([]);
+    let (fold, input, domain) = market_with_depth(serde_json::to_vec(&raw).unwrap());
+    let view = fold.view();
+    let native = input.orders.iter().find(|o| o.side == Side::Buy)
+        .ok_or("missing native bid on one-sided book")?;
+    assert!(native.levels.is_empty());
+    assert!(evaluate_order(native, &Q::one()).is_err());
+    let key = scoped_key(native.listing.id());
+    let inventory = view.liquidity_inventory(&view.current_utc().unwrap());
+    let binder = Binder::from_inventory(view, &inventory)?;
+    let rule = Registration {
+        lots: 1, mode: LimitMode::POST_ONLY, sweep: true, rest_until_ns: Some(5_000_000),
+    };
+    let (_, rows) = binder.registrations(&key, rule).next().ok_or("missing one-sided roster")?;
+    let (request, seq) = rows?.into_iter().next().ok_or("no passive limit")?;
+    assert!(request.side == Side::Buy && request.limit == number_q("19/100"));
+    assert_eq!(seq, native.provenance.cut);
+    let requests = std::slice::from_ref(&request);
+    assert!(binder.bind(requests).is_err());
+    let roster = binder.roster(requests, rule.mode)?;
+    let draw = order_debit(&native.terms, request.side, &request.quantity, &request.limit, rule.mode)?;
+    assert!(draw.is_positive() && roster.debits.values().next() == Some(&draw));
+    let path = |settlement_row, fills| Path {
+        trajectory: None, settlement_row, fills, elapsed_ns: 60_000_000_000,
+        released: true, successor: "settled".into(),
+    };
+    let posted = || vec![vec![Fill {
+        quantity: request.quantity.clone(), price: request.limit.clone(),
+        role: view::TermRole::Maker, elapsed_ns: 2_000_000,
+    }]];
+    let mut actions = vec![
+        Basket { tag: "hold".into(), legs: vec![], outcomes: vec![path(0, vec![]), path(1, vec![])] },
+        Basket {
+            tag: "post".into(),
+            legs: vec![Leg {
+                liquidity: Liquidity::Resting { through_ns: rule.rest_until_ns },
+                origin: native.origin.clone(), listing: key, side: request.side,
+                limit: request.limit.clone(), quantity: request.quantity.clone(),
+                condition: "limit_post_only".into(), reduce_only: false, book_seq: Some(seq),
+            }],
+            outcomes: vec![path(0, posted()), path(1, posted())],
+        },
+    ];
+    let laws = [Law {
+        id: [4; 32], vertex: 0, probabilities: vec![vec![number_q("1/2"); 2]; 2],
+    }];
+    let price = |menu: &[Basket]| release::compile(
+        view, &input, &domain, menu, &laws, 4, &number_q("1/10000000"),
+    );
+    let value = price(&actions)?;
+    let post = value.program(1)?;
+    assert!(post.resources.is_empty() && post.instructions[0].maximum_debit == draw);
+    actions[1].legs[0].liquidity = Liquidity::Marketable;
+    actions[1].legs[0].condition = "limit_ioc".into();
+    let refused = price(&actions)?;
+    assert!(refused.program(1).is_err());
+    assert_eq!(refused.excluded_allocations.len(), 1);
+    assert_eq!(refused.excluded_allocations[0]["action"], 1);
+    assert_eq!(
+        refused.excluded_allocations[0]["reason"],
+        "registered liquidity disagrees with the native execution book",
+    );
+    Ok(())
+}
+
+#[test]
+fn signed_reference_retains_holdings_and_checked_native_constraints() -> Result<(), String> {
+    let (_, mut input, _) = recorded_market();
+    let positive = decide_input(&input);
+    assert!(positive.portfolio.is_some() && positive.terminal_cash.is_none());
+    for p in &mut input.pools {
+        p.cash = Q::zero();
+        p.encumbrance = Q::zero();
+        p.reference_cash = Q::zero();
+        p.settlement_cash = Q::zero();
+    }
+    // A paid pair retains its claim even after the wallet has been
+    // exhausted. A signed cash liability offsets the same entitlement.
+    let yes = checked(funded_binary_claim(Side::Buy, &Q::one(), &Q::one()))?;
+    let no = checked(funded_binary_claim(Side::Sell, &Q::one(), &Q::one()))?;
+    for holding in input.factors.iter_mut().flat_map(|f| &mut f.holdings) {
+        *holding = ClaimPosition { quantity: Q::zero(), cash_entitlement: Q::zero() };
+    }
+    input.factors[0].holdings[0] = claim_after(&yes, &no);
+    for reference in [Q::zero(), Q::from_u64(2).neg()] {
+        input.pools[0].reference_cash = reference.clone();
+        input.pools[0].settlement_cash = reference.clone();
+        let result = decide_input(&input);
+        assert!(result.failure.is_none(), "{:?}", result.failure);
+        let cash = result.terminal_cash.as_ref().ok_or("missing native cash proof")?;
+        assert!(result.portfolio.is_none() && !result.admitted);
+        assert!(cash.holding == reference.add(&Q::one()));
+        assert!(cash.lower == cash.holding && cash.upper == cash.holding);
+        let problem = compile_problem(&input)?;
+        let Objective::Cash { matrix, bounds, cost, .. } = &problem.objective else {
+            return Err("fictitious growth denominator".into());
+        };
+        assert!(checked(exact::sparse::check_sparse_lp(
+            matrix, bounds, cost, &cash.candidate, &cash.dual,
+        ))?.gap.is_zero());
+        let mut forged = cash.candidate.clone();
+        forged[problem.native_columns] = forged[problem.native_columns].add(&Q::one());
+        assert!(checked(exact::sparse::check_sparse_lp(
+            matrix, bounds, cost, &forged, &cash.dual,
+        )).is_err());
+        let mut bytes = Vec::new();
+        result.write_json(&mut bytes).map_err(|e| e.to_string())?;
+        assert_eq!(bytes, serde_json::to_vec(&result.to_json()).unwrap());
+        let json = result.to_json();
+        assert!(json["growth"].is_null());
+        assert_eq!(json["terminal_cash"]["lower"], qs(&cash.holding));
+    }
+    Ok(())
+}
+
+#[test]
+fn inverse_ticks_intersect_the_quantity_rules_in_both_price_directions() -> Result<(), String> {
+    let (mut fold, input, _) = recorded_market();
+    let mut terms = input.orders.iter().find(|o| o.side == Side::Buy)
+        .ok_or("missing recorded buy")?.terms.clone();
+    let qty = Q::from_u64(2);
+    let price = number_q("1/2");
+    let original = price_lattice(&terms, &qty, &price, &qty)?;
+    assert!(original.first.is_zero());
+
+    // Apply the recorded BTC-USD minimum to the same price grid as a
+    // counterfactual. Two units require a limit of at least one half.
+    append(&mut fold, "coinbase", "rest/product", "", public_payload("coinbase/rest_product_spot.json"));
+    let listing = fold.view().listing(&Agreement::of(Scoped::of(b"coinbase product", b"BTC-USD")))
+        .ok_or("missing spot size declaration")?;
+    terms.conditions = view::terms::OrderConditions::read(&listing, &Q::one())?;
+    let grid = price_lattice(&terms, &qty, &price, &qty)?;
+    let tick = terms.price_tick.to_q();
+    assert!(grid.first.mul(&tick) == price);
+    assert!(grid.last == original.last);
+    assert!(price_lattice(&terms, &qty, &price.sub(&tick), &qty).is_err());
+    for side in [Side::Buy, Side::Sell] {
+        let (strict, rejected) = grid.boundary(side, |n| {
+            let p = tick.mul(n);
+            terms.conditions.check_limit(&terms.least_fill, &p, &qty)?;
+            Ok((if side == Side::Buy { p == price } else { p != price }, p))
+        })?;
+        let pair = (Some(price.clone()), Some(price.add(&tick)));
+        if side == Side::Buy {
+            assert!((strict, rejected) == pair);
+        } else {
+            assert!((rejected, strict) == pair);
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -379,7 +575,8 @@ fn retained_pmus_release_values_joint_toxicity_and_separates_censoring() {
         assert_eq!(groups.excluded[0].action,3);
         let mut mixed = law(vec![number_q("1/4");4]);
         mixed.probabilities.extend([vec![half.clone();2],vec![half.clone();2]]);
-        let recalculated = |unit| release::compile_component(fold.view(),&input,&joint,&menu,
+        let payments = Payments::at(fold.view(),&joint,None).unwrap();
+        let recalculated = |unit| release::compile_component(fold.view(),&input,&payments,&menu,
             std::slice::from_ref(&mixed),(unit, &groups.units[unit]), (4,&gap));
         let after = recalculated(&a).expect("independent funded sibling");
         assert!(after.solution.lower == independent.solution.lower);
@@ -513,10 +710,16 @@ fn retained_pmus_release_values_joint_toxicity_and_separates_censoring() {
     // No paid-arm data. Compare the actual limit, fee and native cash with
     // controlled public completion floors under adversarial coupling. Even
     // though this menu has no full fill we must fund (and price) its risk.
-    let horizon=|cost:&Q| crate::economic::release::horizon::build(&input,&open,&domain,1,(Q::from_u64(60),cost),vec![vec![half.clone(),half.clone()]],&[]).unwrap();
+    let joint = || crate::economic::release::horizon::Settlement {
+        families: vec![crate::economic::release::horizon::Hypothesis {
+            id: toxic().id, vertices: vec![vec![half.clone(), half.clone()]],
+        }],
+        review: None,
+    };
+    let horizon=|cost:&Q| crate::economic::release::horizon::build(&input,&open,&domain,1,(Q::from_u64(60),cost),joint(),&[]).unwrap();
     let one_tick = crate::economic::release::horizon::build(
         &input, &open, &domain, 1, (proposer::q_ratio_u64(1, 1_000_000_000).unwrap(), &Q::zero()),
-        vec![vec![half.clone(),half.clone()]], &[],
+        joint(), &[],
     ).unwrap();
     let query = one_tick.query();
     let sol = proposer::growth::outer::solve(query.model, query.censored, query.open, query.hold, query.terms, query.support).unwrap();
@@ -542,7 +745,7 @@ fn retained_pmus_release_values_joint_toxicity_and_separates_censoring() {
     // Same PMUS route, both limit units reserved in every branch. A keeper-
     // reconciled singleton means exactly one unit is charged and paid; the
     // rest becomes usable again. Unknown final counts still lose the cap.
-    let with_events=|events:&[(Vec<Q>,Q)]| crate::economic::release::horizon::build(&input,&open,&domain,1,(Q::from_u64(60),&Q::zero()),vec![vec![half.clone(),half.clone()]],events);
+    let with_events=|events:&[(Vec<Q>,Q)]| crate::economic::release::horizon::build(&input,&open,&domain,1,(Q::from_u64(60),&Q::zero()),joint(),events);
     let partial_event=(vec![Q::one()],Q::one());
     let mut ev=with_events(std::slice::from_ref(&partial_event)).unwrap();
     let cmp=|h:&crate::economic::release::horizon::Envelope|{
@@ -560,7 +763,7 @@ fn retained_pmus_release_values_joint_toxicity_and_separates_censoring() {
     for name in ["last_strict", "first_non_strict_or_unfunded"] {
         let point = &partial_prices["orders"][0][name];
         let limit = number_q(point["limit"].as_str().unwrap());
-        let debit = super::order_debit(&native.terms, Side::Buy, &Q::one(), &limit).unwrap();
+        let debit = super::order_debit(&native.terms, Side::Buy, &Q::one(), &limit, super::LimitMode::IOC).unwrap();
         let w = &ev.model.states[0].pools[0].opening_cash;
         let x = w.sub(&debit);
         let gain = x.mul(&x.add(&Q::one())).sub(&w.mul(w));
@@ -645,7 +848,7 @@ fn retained_pmus_release_values_joint_toxicity_and_separates_censoring() {
         path.released = false;
     }
     let diagnostic =
-        crate::economic::release::sensitivity(fold.view(), &domain, &censored, &[toxic()]).unwrap();
+        crate::economic::release::sensitivity(fold.view(), &Payments::at(fold.view(),&domain,None).unwrap(), &censored, &[toxic()]).unwrap();
     let row = &diagnostic[1]["laws"][0];
     assert_eq!(row["fill_probability"], "1/2");
     assert_eq!(row["censored_probability"], "1");
@@ -720,9 +923,21 @@ fn retained_pmus_continuation_uses_observed_reports_not_future_grades() -> Resul
             positive_lower:number_q("1/6000"), relative_lower:number_q("1/6000"),
             positive:vec![price.clone()], relative:vec![price] };
         let tree = std::sync::Arc::new(p.causal(&visible,end)?);
-        let mut selected = tree.select(2,&p,&bound)?.ok_or("missing selected successor")?;
+        use release::continuation::Window;
+        let current = Window { elapsed:0, expires:end };
+        let mut selected = tree.select(2,&p,&bound, current)?
+            .ok_or("missing selected successor")?;
+        // Once the distinguishing receipt has passed or the command
+        // interval has closed, only the funded fallback is implementable.
+        for window in [Window { elapsed:1, expires:end }, Window { elapsed:0, expires:2 }] {
+            let fixed = tree.select(2,&p,&bound,window)?.ok_or("missing fixed policy")?;
+            fixed.check(&p,2,&bound,window)?;
+            assert!(selected.check(&p,2,&bound,window).is_err());
+            assert_eq!(qs(&fixed.plan.lower_rate), qs(&bound.positive_lower));
+            assert!(fixed.routes(end)?.iter().all(|route| route.commands.is_empty()));
+        }
         assert!(selected.plan.lower_rate.sub(&bound.positive_lower).is_positive());
-        selected.check(&p,2,&bound)?;
+        selected.check(&p,2,&bound,current)?;
         let routes=selected.routes(end)?;
         assert_eq!(routes.len(),2);
         assert_eq!(routes.iter().filter(|r|!r.commands.is_empty()).count(),1);
@@ -731,9 +946,9 @@ fn retained_pmus_continuation_uses_observed_reports_not_future_grades() -> Resul
             let gain=route.change.ok_or("missing observable continuation price")?;
             assert_eq!(gain.lower_nats.is_positive(),!route.commands.is_empty());
         }
-        assert!(selected.check(&p,1,&bound).is_err());
+        assert!(selected.check(&p,1,&bound,current).is_err());
         selected.plan.proof.clear();
-        assert!(selected.check(&p,2,&bound).is_err());
+        assert!(selected.check(&p,2,&bound,current).is_err());
     }
     assert!(p.causal(&visible,end-1).is_err());
     let blind = menu(true,false);
@@ -807,7 +1022,7 @@ fn checked_wealth(problem: &SparseGrowthProblem, candidate: &[Q]) -> Vec<Q> {
 
 #[test]
 fn diagnostic_joint_law_changes_retained_pmus_orders_with_native_checks_intact() {
-    let (_fold, input, domain) = recorded_market();
+    let (fold, input, domain) = recorded_market();
     let baseline = decide_input(&input);
     assert!(baseline.failure.is_none(), "{:?}", baseline.failure);
     assert!(baseline.portfolio.is_some());
@@ -823,7 +1038,7 @@ fn diagnostic_joint_law_changes_retained_pmus_orders_with_native_checks_intact()
         diagnostic_survivor(2, &[number_q("1/5"), number_q("4/5")]),
     ];
     let law = JointValuation {
-        domain: &domain,
+        payments: Payments::at(fold.view(), &domain, None).unwrap(),
         survivors: &survivors,
     };
     let decision = decide_input_conditioned(&input, Some(&law));
@@ -847,13 +1062,13 @@ fn diagnostic_joint_law_changes_retained_pmus_orders_with_native_checks_intact()
     assert!(certificate.checked.lower.is_positive());
 
     let mut problem = compile_problem(&input).expect("complete original native problem");
-    let original_a = problem.growth.portfolio_a.clone();
-    let original_b = problem.growth.portfolio_b.clone();
+    let original_a = problem.growth().unwrap().portfolio_a.clone();
+    let original_b = problem.growth().unwrap().portfolio_b.clone();
     condition_problem(&input, &mut problem, &law).expect("joint payout lowering");
-    assert!(problem.growth.portfolio_a == original_a);
-    assert!(problem.growth.portfolio_b == original_b);
-    assert!(problem.growth.credal.projection[0].iter().all(Q::is_zero));
-    let independently_checked = checked(check_sparse_growth(&problem.growth, &certificate.witness))
+    assert!(problem.growth().unwrap().portfolio_a == original_a);
+    assert!(problem.growth().unwrap().portfolio_b == original_b);
+    assert!(problem.growth().unwrap().credal.projection[0].iter().all(Q::is_zero));
+    let independently_checked = checked(check_sparse_growth(problem.growth().unwrap(), &certificate.witness))
         .expect("the pure checker accepts the complete conditioned problem");
     assert!(independently_checked == certificate.checked);
     assert!(certificate
@@ -871,7 +1086,17 @@ fn diagnostic_joint_law_changes_retained_pmus_orders_with_native_checks_intact()
             .enumerate()
             .find(|(_, o)| o.id == selected.id)
             .expect("selection names its original native order");
-        assert!(selected.provenance == order.provenance);
+        let mut take = order.provenance.clone();
+        let before = take.rule_sources.len();
+        take.rule_sources.retain(|r| r["term_id"] != "pmus.maker_fee_straight_tier1");
+        assert_eq!(take.rule_sources.len() + 1, before);
+        assert!(take.rule_sources.iter().any(|r| r["term_id"] == "pmus.taker_fee_api_straight"));
+        assert!(selected.provenance == take);
+        let terms = &order.terms;
+        let post = terms.reachable_term_ids(false, true).unwrap();
+        assert!(post.iter().any(|id| id == "pmus.maker_fee_straight_tier1"));
+        assert!(post.iter().all(|id| id != "pmus.taker_fee_api_straight" && id != "pmus.api_taker_rebate"));
+        assert_eq!(terms.reachable_term_ids(false, false).unwrap(), terms.term_ids_used);
         let spec = OrderSpec {
             side: order.side,
             quantity: selected.quantity.clone(),
@@ -962,22 +1187,22 @@ fn finite_diagnostic_payout_domain_keeps_omitted_native_support_and_zero_mass_so
         .expect("a probability integration domain need not enumerate hard support");
     let survivors = vec![diagnostic_survivor(1, &[Q::one()])];
     let law = JointValuation {
-        domain: &domain,
+        payments: Payments::at(fold.view(), &domain, None).unwrap(),
         survivors: &survivors,
     };
     let mut problem = compile_problem(&input).expect("original native support");
-    let original_a = problem.growth.portfolio_a.clone();
-    let original_b = problem.growth.portfolio_b.clone();
-    let seed = solve_static_portfolio(&problem.growth, problem.native_columns)
+    let original_a = problem.growth().unwrap().portfolio_a.clone();
+    let original_b = problem.growth().unwrap().portfolio_b.clone();
+    let seed = solve_static_portfolio(problem.growth().unwrap(), problem.native_columns)
         .expect("strictly solvent original static candidate");
     condition_problem(&input, &mut problem, &law).expect("condition finite expectation only");
-    assert!(problem.growth.portfolio_a == original_a);
-    assert!(problem.growth.portfolio_b == original_b);
-    assert_eq!(problem.growth.base_cash.len(), 2);
-    assert!(problem.growth.credal.projection[0].iter().all(Q::is_zero));
-    let reference = checked_wealth(&problem.growth, &seed.primal);
+    assert!(problem.growth().unwrap().portfolio_a == original_a);
+    assert!(problem.growth().unwrap().portfolio_b == original_b);
+    assert_eq!(problem.growth().unwrap().base_cash.len(), 2);
+    assert!(problem.growth().unwrap().credal.projection[0].iter().all(Q::is_zero));
+    let reference = checked_wealth(problem.growth().unwrap(), &seed.primal);
     let positive = proposer::sparse_portfolio::certify_joint_portfolio(
-        &problem.growth,
+        problem.growth().unwrap(),
         &seed.primal,
         &reference,
         problem.native_columns,
@@ -991,33 +1216,87 @@ fn finite_diagnostic_payout_domain_keeps_omitted_native_support_and_zero_mass_so
     // A checker that silently dropped its probability-zero row would accept this forged witness.
     let mut invalid = seed.primal.clone();
     let (_, negative) = problem.factor_columns[0];
-    invalid[negative] = invalid[negative].add(&reference[0].mul(&problem.growth.bankroll.to_q()));
+    invalid[negative] = invalid[negative].add(&reference[0].mul(&problem.growth().unwrap().bankroll.to_q()));
     invalid[problem.native_columns..].fill(Q::zero());
     let used = opt(
-        sparse_matrix_vector(&problem.growth.portfolio_a, &invalid),
+        sparse_matrix_vector(&problem.growth().unwrap().portfolio_a, &invalid),
         "dimensions",
     )
     .expect("altered support witness");
-    for (i, (bound, used)) in problem.growth.portfolio_b.iter().zip(used).enumerate() {
+    for (i, (bound, used)) in problem.growth().unwrap().portfolio_b.iter().zip(used).enumerate() {
         invalid[problem.native_columns + i] = bound.sub(&used);
     }
     checked(check_sparse_primal(
-        &problem.growth.portfolio_a,
-        &problem.growth.portfolio_b,
+        &problem.growth().unwrap().portfolio_a,
+        &problem.growth().unwrap().portfolio_b,
         &invalid,
     ))
     .expect("the source funding, capacity and endpoint inequalities remain feasible");
-    let wealth = checked_wealth(&problem.growth, &invalid);
+    let wealth = checked_wealth(problem.growth().unwrap(), &invalid);
     assert!(wealth[0].is_zero());
     assert!(wealth[1] == reference[1] && wealth[1].is_positive());
     let mut forged = positive.witness;
     forged.candidate = invalid;
     assert!(matches!(
-        check_sparse_growth(&problem.growth, &forged),
+        check_sparse_growth(problem.growth().unwrap(), &forged),
         Verdict::Rejected {
             reason: RejectReason::LogDomain
         }
     ));
+}
+
+fn check_role_interleaving(terms: &ResolvedVenueTerms, fills: &[FillTerm]) {
+    use view::TermRole::{Maker, Taker};
+    let mut terms = terms.clone();
+    // Vary the two rates on the original 5 + 5 fills. Separate caps
+    // charge .09 + .09, but their shared cumulative cap is .17.
+    let OrderFeeFoldSpec::CumulativeCap { rounding, quantum, .. } = &terms.order_fold else {
+        panic!("retained cumulative order");
+    };
+    let schedule = |rate| FeeSchedule::QuadraticCumulative {
+        rate, rounding: *rounding, quantum: quantum.clone(), rebate_rate: Q::zero(),
+    };
+    terms.taker_rate = number_q("0.0715");
+    terms.taker_fee = schedule(terms.taker_rate.clone());
+    terms.maker_rate = Some(number_q("0.072"));
+    terms.maker_error = None;
+    terms.maker_fee = Some(schedule(number_q("0.072")));
+    let charges = role_fees(&terms, fills, [Taker, Maker].into_iter()).unwrap();
+    assert!(charges == [number_q("0.09"), number_q("0.08")]);
+    assert!(role_fees(&terms, fills, [Maker].into_iter()).is_err());
+    let check = crate::settlement::response::check_role;
+    assert!(check(LimitMode::POST_ONLY, Taker).is_err());
+    assert!(check(LimitMode::IOC, Maker).is_err());
+    assert!(check(LimitMode::POST_ONLY, Maker).is_ok());
+    assert!(check(LimitMode::IOC, Taker).is_ok());
+    let limit = &fills[0].yes_price;
+    let size = fills[0].qty.add(&fills[1].qty);
+    // A global ticket belongs to the first fee-bearing role only.
+    terms.order_fold = OrderFeeFoldSpec::PerFill;
+    terms.taker_fee = FeeSchedule::FlatTicket { fee: Q::one() };
+    terms.maker_fee = Some(FeeSchedule::PerContract {
+        rate: number_q("0.01"),
+        rounding: exact::amount::Rounding::Up,
+        quantum: terms.balance_grid.clone(),
+    });
+    let charges = role_fees(&terms, fills, [Taker, Taker].into_iter()).unwrap();
+    assert!(charges == [Q::one(), Q::zero()]);
+    let charges = role_fees(&terms, fills, [Taker, Maker].into_iter()).unwrap();
+    assert!(charges == [Q::one(), number_q("0.05")]);
+    let buy = Side::Buy;
+    for mode in [LimitMode::IOC, LimitMode::POST_ONLY, LimitMode::GTC] {
+        let cap = order_debit(&terms, buy, &size, limit, mode).unwrap();
+        let floor = scalable(&terms, buy, &size, limit, mode, &cap).unwrap();
+        for count in 1..=10 {
+            let prefix = Q::from_u64(count);
+            let debit = claim_partition(&terms, buy, &prefix, limit, mode).unwrap();
+            assert!(!floor.mul(&prefix).sub(&debit.mul(&size)).is_positive());
+        }
+    }
+    terms.maker_error = Some("maker source revoked");
+    assert!(order_debit(&terms, buy, &size, limit, LimitMode::IOC).is_ok());
+    assert!(order_debit(&terms, buy, &size, limit, LimitMode::POST_ONLY).is_err());
+    assert!(order_debit(&terms, buy, &size, limit, LimitMode::GTC).is_err());
 }
 
 #[test]
@@ -1113,6 +1392,7 @@ fn production_fee_dispatch_keeps_published_law_when_retained_fills_fit_empirical
     // rounded charge is 0.08, and the published cumulative cap may only reduce it.
     assert!(fees == vec![number_q("0.08"), number_q("0.08")]);
     assert!(sum(fees) == number_q("0.16"));
+    check_role_interleaving(&order.terms, &fills);
     assert!(matches!(application.check_amount(),
         Verdict::Refuted {
             kind: exact::certificate::WitnessKind::PostingTermMismatch,

@@ -286,6 +286,7 @@ impl Closure<'_> {
 /// its agreement ancestry, the records that gave its terms, and the terms it still owes.
 pub struct Rulebook<'view> {
     view: &'view View,
+    field_terms: Vec<&'view view::VenueTermRecord>,
     pub listing: Listing,
     pub cut: Mag,
     roots: Vec<Source>,
@@ -338,6 +339,7 @@ impl<'view> Rulebook<'view> {
         }
         Rulebook {
             view,
+            field_terms: view.contract_field_terms(&listing),
             listing,
             cut: view.cut(),
             roots,
@@ -353,6 +355,24 @@ impl<'view> Rulebook<'view> {
             &self.inline_views(),
             &self.competing_inline,
         )
+    }
+
+    /// A contract field can appear or disappear when a cited publication
+    /// changes, even when none of the listing's own documents changed.
+    pub(crate) fn contract_citations(&self) -> impl Iterator<Item = &view::TermCitation> {
+        self.field_terms.iter().flat_map(|term| &term.provenance)
+    }
+
+    /// Only the publications used in resolving this listing are evidence
+    /// for the current reading. Missing citations still drive refresh.
+    pub fn field_publications(&self) -> impl Iterator<Item = &view::SourceRevision> {
+        self.contract_citations()
+            .filter_map(|citation| self.view.term_publication(citation))
+            .filter(|r| {
+                self.listing
+                    .records
+                    .contains(&Mag::from_u64(r.observed_cut))
+            })
     }
 
     fn inline_views(&self) -> BTreeMap<Name, &Document> {
