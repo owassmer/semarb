@@ -502,9 +502,8 @@ pub fn is_strictly_public_frame(record: &Record) -> bool {
     if *direction != Direction::In {
         return false;
     }
-    if channel == "venue/terms" || origin == intake::provenance::DOCUMENT_ORIGIN {
-        return *kind == 200 && intake::provenance::is_public_source(origin, channel, payload);
-    }
+    // Declarations and bundled documents are answered by the same declarations as every other
+    // frame (codec::Codecs::broadcast).
     publication::broadcast(origin, channel, *kind, payload)
 }
 

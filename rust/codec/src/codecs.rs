@@ -38,6 +38,16 @@ use crate::{
 /// The channel a recorder writes its source declarations on, under each declaration's origin.
 pub const DECLARATIONS: &str = "venue/terms";
 
+mod embedded {
+    include!(concat!(env!("OUT_DIR"), "/sources.rs"));
+}
+
+/// This build's declarations (`rows/sources`), by file name, compiled in.
+pub(crate) use embedded::SOURCES;
+
+/// The archive manifest beside the documents this build's declarations cite, compiled in.
+pub(crate) use embedded::ARCHIVE_MANIFEST;
+
 /// The declaration a custody loopback drill records ahead of its constructed issuer statement.
 /// Absent from normal builds, with the reader it names.
 #[cfg(feature = "test-fixtures")]
@@ -408,14 +418,21 @@ impl<'de> Visitor<'de> for &JsonEnvelope {
 
 impl Public {
     /// Whether a frame bound by `grammar` is one this declaration states public.
-    fn admits(&self, origin: &str, channel: &str, grammar: &str, kind: u16, payload: &[u8]) -> bool {
+    fn admits(
+        &self,
+        origin: &str,
+        channel: &str,
+        grammar: &str,
+        kind: u16,
+        payload: &[u8],
+    ) -> Result<bool, DecodeError> {
         if self.bundle.contains(grammar) {
             return bundled(origin, channel, kind, payload);
         }
         let Some(envelope) = self.envelopes.get(grammar) else {
-            return self.frames.contains(grammar);
+            return Ok(self.frames.contains(grammar));
         };
-        match kind {
+        Ok(match kind {
             1 => envelope.json.as_ref().is_some_and(|rule| {
                 let mut decoder = serde_json::Deserializer::from_slice(payload);
                 matches!(decoder.deserialize_map(rule), Ok(true)) && decoder.end().is_ok()
@@ -430,13 +447,13 @@ impl Public {
                     && payload.len() >= 8 + usize::from(field(0))
             }),
             _ => false,
-        }
+        })
     }
 }
 
 /// Whether a frame is a document of this build's public source bundle, as it was served.
-fn bundled(origin: &str, channel: &str, kind: u16, payload: &[u8]) -> bool {
-    kind == 200 && provenance::is_public_source(origin, channel, payload)
+fn bundled(origin: &str, channel: &str, kind: u16, payload: &[u8]) -> Result<bool, DecodeError> {
+    Ok(kind == 200 && provenance::is_public_source(origin, channel, payload)?)
 }
 
 /// The readers one declaration binds for its origin.
@@ -542,7 +559,7 @@ impl Codecs {
         payload: &[u8],
     ) -> Result<bool, DecodeError> {
         if channel == DECLARATIONS {
-            return Ok(bundled(origin, channel, kind, payload));
+            return bundled(origin, channel, kind, payload);
         }
         let Some(readers) = self.origins.get(origin) else {
             return Ok(false);
@@ -551,14 +568,13 @@ impl Codecs {
             return Ok(false);
         };
         if let Some(public) = &readers.public {
-            return Ok(public.admits(origin, channel, grammar, kind, payload));
+            return public.admits(origin, channel, grammar, kind, payload);
         }
         let build = declared()?;
-        Ok(build
-            .origins
-            .get(origin)
-            .and_then(|stated| stated.public.as_ref())
-            .is_some_and(|public| public.admits(origin, channel, grammar, kind, payload)))
+        match build.origins.get(origin).and_then(|stated| stated.public.as_ref()) {
+            Some(public) => public.admits(origin, channel, grammar, kind, payload),
+            None => Ok(false),
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -759,16 +775,19 @@ fn parse_public(stated: Option<&Value>, readers: &Readers) -> Result<Option<Publ
     Ok(Some(public))
 }
 
-/// The bindings this build's checked-in declarations (`rows/sources`) state, for payloads that
-/// were never on a tape: fixtures, tests and examples. A tape is read by its own declarations.
+/// The bindings this build's declarations (`rows/sources`, compiled in) state: for payloads
+/// that were never on a tape (fixtures, tests and examples) and for what a run recorded before
+/// declarations stated it is read by. A tape is read by its own declarations. The answer is the
+/// build's wherever the binary runs.
 pub fn declared() -> Result<Arc<Codecs>, DecodeError> {
     static DECLARED: OnceLock<Result<Arc<Codecs>, DecodeError>> = OnceLock::new();
     DECLARED
         .get_or_init(|| {
-            let dir = terms::locate_sources_dir().ok_or_else(|| {
-                DecodeError::new("source-bundle", "venue/terms", "no rows/sources directory")
-            })?;
-            Codecs::from_dir(&dir).map(Arc::new)
+            let mut codecs = Codecs::default();
+            for (_, payload) in SOURCES {
+                codecs.declare(payload)?;
+            }
+            Ok(Arc::new(codecs))
         })
         .clone()
 }

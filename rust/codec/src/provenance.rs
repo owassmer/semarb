@@ -82,31 +82,57 @@ pub fn load_scoped_bundle(
         }
     }
     paths.sort();
+    let mut declarations = Vec::new();
+    for path in paths {
+        let payload = fs::read(&path).map_err(|e| error(format!("{}: {e}", path.display())))?;
+        declarations.push((path.display().to_string(), payload));
+    }
+    let manifest = match dir.parent() {
+        Some(rows) => {
+            let manifest = rows.join("evidence/sources/manifest.json");
+            match fs::read(&manifest) {
+                Ok(payload) => Some(payload),
+                Err(cause) if cause.kind() == std::io::ErrorKind::NotFound => None,
+                Err(cause) => return Err(error(format!("{}: {cause}", manifest.display()))),
+            }
+        }
+        None => None,
+    };
+    scoped_bundle(declarations, dir, manifest, private)
+}
+
+/// The bundle that declaration documents state, each document named for its errors, with every
+/// document they cite read from the evidence beside `sources_dir` and held to its cited digest,
+/// and the archive manifest where there is one.
+fn scoped_bundle(
+    declarations: Vec<(String, Vec<u8>)>,
+    sources_dir: &Path,
+    manifest: Option<Vec<u8>>,
+    private: impl Fn(&str) -> bool,
+) -> Result<SourceBundle, DecodeError> {
+    let error = |detail: String| DecodeError::new("source-bundle", "venue/terms", detail);
+    let dir = sources_dir;
     let mut bundle = SourceBundle {
         declarations: Vec::new(),
         frames: Vec::new(),
     };
-    for path in paths {
-        let mut payload = fs::read(&path).map_err(|e| error(format!("{}: {e}", path.display())))?;
+    for (name, mut payload) in declarations {
         let mut events = crate::terms::decode_venue_terms(&payload)?;
         // The document states its origin. A declaration with no terms still binds its origin's
         // codec (`crate::Codecs::declare`).
         let origin = serde_json::from_slice::<serde_json::Value>(&payload)
-            .map_err(|e| error(format!("{}: {e}", path.display())))?
+            .map_err(|e| error(format!("{name}: {e}")))?
             .get("origin")
             .and_then(serde_json::Value::as_str)
             .filter(|o| !o.is_empty())
-            .ok_or_else(|| error(format!("{} names no origin", path.display())))?
+            .ok_or_else(|| error(format!("{name} names no origin")))?
             .to_owned();
         crate::Codecs::default().declare(&payload)?;
         if events
             .iter()
             .any(|event| !matches!(event, Event::VenueTermDeclared(term) if term.origin == origin))
         {
-            return Err(error(format!(
-                "{} mixes declaration origins",
-                path.display()
-            )));
+            return Err(error(format!("{name} mixes declaration origins")));
         }
         if !private(&origin) {
             let permitted = events
@@ -164,53 +190,59 @@ pub fn load_scoped_bundle(
             payload,
         });
     }
-    if let Some(rows) = dir.parent() {
-        let manifest = rows.join("evidence/sources/manifest.json");
-        match fs::read(&manifest) {
-            Ok(payload) => {
-                // Preserve the archive's URL, issuer and actual retrieval metadata verbatim.
-                // A retrieval timestamp is not converted into a publication/effective time.
-                let digest = view::source::sha256_digest(&payload);
-                let hex = String::from_utf8(digest.lower_hex()).expect("SHA-256 hex");
-                bundle.frames.push(SourceFrame {
-                    origin: DOCUMENT_ORIGIN.to_owned(),
-                    channel: format!("archive-manifest/{hex}"),
-                    payload,
-                });
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(cause) => return Err(error(format!("{}: {cause}", manifest.display()))),
-        }
+    if let Some(payload) = manifest {
+        // Preserve the archive's URL, issuer and actual retrieval metadata verbatim.
+        // A retrieval timestamp is not converted into a publication/effective time.
+        let digest = view::source::sha256_digest(&payload);
+        let hex = String::from_utf8(digest.lower_hex()).expect("SHA-256 hex");
+        bundle.frames.push(SourceFrame {
+            origin: DOCUMENT_ORIGIN.to_owned(),
+            channel: format!("archive-manifest/{hex}"),
+            payload,
+        });
     }
     Ok(bundle)
 }
 
-/// Never infer publication from the channel name, empty account, or the
-/// presence of a hash on the tape being exported. Require a positive match
-/// against the independent local publisher bundle, including the exact role.
-pub fn is_public_source(origin: &str, channel: &str, bytes: &[u8]) -> bool {
+/// Whether a frame's bytes are a document of this build's public bundle, as that frame of it:
+/// the build's own declarations (compiled in, [`crate::codecs::SOURCES`]) with every document
+/// they cite publicly, read from the evidence beside a located `rows/sources` and held to the
+/// digest each citation states, and the build's archive manifest. Never inferred from the
+/// channel's name, an empty account, or a digest on the tape being read. A cited document that
+/// cannot be read is a refusal, never a frame that is not public.
+pub fn is_public_source(origin: &str, channel: &str, bytes: &[u8]) -> Result<bool, DecodeError> {
     type Digests =
         std::collections::BTreeMap<(String, String), std::collections::BTreeSet<Vec<u8>>>;
-    static APPROVED: std::sync::OnceLock<Digests> = std::sync::OnceLock::new();
-    let approved = APPROVED.get_or_init(|| {
-        let mut digests = Digests::new();
-        let Some(dir) = crate::terms::locate_sources_dir() else {
-            return digests;
-        };
-        let Ok(bundle) = load_scoped_bundle(&dir, |_| false) else {
-            return digests;
-        };
-        for f in bundle.frames {
-            digests
-                .entry((f.origin, f.channel))
-                .or_default()
-                .insert(view::source::sha256_digest(&f.payload).bytes().to_vec());
-        }
-        digests
-    });
-    approved
+    static APPROVED: std::sync::OnceLock<Result<Digests, DecodeError>> = std::sync::OnceLock::new();
+    let approved = APPROVED
+        .get_or_init(|| {
+            let dir = crate::terms::locate_sources_dir().ok_or_else(|| {
+                DecodeError::new(
+                    "source-bundle",
+                    "venue/terms",
+                    "no rows/sources with its evidence beside it to read this build's cited documents from",
+                )
+            })?;
+            let declarations = crate::codecs::SOURCES
+                .iter()
+                .map(|(name, payload)| ((*name).to_owned(), payload.to_vec()))
+                .collect();
+            let manifest = Some(crate::codecs::ARCHIVE_MANIFEST.to_vec());
+            let bundle = scoped_bundle(declarations, &dir, manifest, |_| false)?;
+            let mut digests = Digests::new();
+            for f in bundle.frames {
+                digests
+                    .entry((f.origin, f.channel))
+                    .or_default()
+                    .insert(view::source::sha256_digest(&f.payload).bytes().to_vec());
+            }
+            Ok(digests)
+        })
+        .as_ref()
+        .map_err(Clone::clone)?;
+    Ok(approved
         .get(&(origin.to_owned(), channel.to_owned()))
-        .is_some_and(|hashes| hashes.contains(view::source::sha256_digest(bytes).bytes()))
+        .is_some_and(|hashes| hashes.contains(view::source::sha256_digest(bytes).bytes())))
 }
 
 #[cfg(test)]
@@ -300,17 +332,15 @@ mod tests {
             .frames
             .iter()
             .any(|f| f.channel == key && f.payload == fixture));
-        assert!(!is_public_source(DOCUMENT_ORIGIN, key, fixture));
-        assert!(!is_public_source(
-            DOCUMENT_ORIGIN,
-            "forecastex_rulebook_pdf",
-            fixture
-        ));
+        assert!(!is_public_source(DOCUMENT_ORIGIN, key, fixture).expect("bundle"));
+        assert!(!is_public_source(DOCUMENT_ORIGIN, "forecastex_rulebook_pdf", fixture)
+            .expect("bundle"));
         assert!(!is_public_source(
             "coinbase",
             "venue/terms",
             include_bytes!("../../../rows/sources/coinbase.json")
-        ));
+        )
+        .expect("bundle"));
         assert!(public
             .frames
             .iter()
@@ -319,12 +349,10 @@ mod tests {
             .frames
             .iter()
             .any(|f| f.origin == "coinbase" && f.channel == "venue/terms"));
+        // The bundle read from the checkout is the one this build compiled in.
         for frame in public.frames {
-            assert!(is_public_source(
-                &frame.origin,
-                &frame.channel,
-                &frame.payload
-            ));
+            assert!(is_public_source(&frame.origin, &frame.channel, &frame.payload)
+                .expect("bundle"));
             assert!(!frame
                 .payload
                 .windows(key.len())

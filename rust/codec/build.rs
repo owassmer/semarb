@@ -784,6 +784,7 @@ fn generate(sources: &[(String, Value)]) -> Result<String, String> {
 fn main() -> Result<(), String> {
     let var = |name: &str| std::env::var(name).map_err(|e| format!("{name}: {e}"));
     let dir = PathBuf::from(var("CARGO_MANIFEST_DIR")?).join("../../rows/sources");
+    let dir = dir.canonicalize().map_err(|e| format!("{}: {e}", dir.display()))?;
     println!("cargo:rerun-if-changed={}", dir.display());
     println!("cargo:rerun-if-changed=build.rs");
     let mut paths = Vec::new();
@@ -802,6 +803,29 @@ fn main() -> Result<(), String> {
         sources.push((path.display().to_string(), doc));
     }
     let written = generate(&sources)?;
-    let out = PathBuf::from(var("OUT_DIR")?).join("messages.rs");
-    std::fs::write(&out, written).map_err(|e| format!("{}: {e}", out.display()))
+    let out_dir = PathBuf::from(var("OUT_DIR")?);
+    let out = out_dir.join("messages.rs");
+    std::fs::write(&out, written).map_err(|e| format!("{}: {e}", out.display()))?;
+    // This build's declarations and the archive manifest beside the documents they cite, in the
+    // binary, so that what the build states is the same wherever it runs and its digest covers it.
+    let manifest = dir.join("../evidence/sources/manifest.json");
+    println!("cargo:rerun-if-changed={}", manifest.display());
+    let mut embedded = String::from(
+        "// Written by build.rs: rows/sources as this build read it. Not edited.\n\
+         pub(crate) const SOURCES: &[(&str, &[u8])] = &[\n",
+    );
+    for (file, _) in &sources {
+        let path = PathBuf::from(file);
+        let name = path.file_name().and_then(|name| name.to_str()).ok_or(format!("{file}: no name"))?;
+        let _ = writeln!(embedded, "    ({}, include_bytes!({})),", lit(name), lit(file));
+    }
+    embedded.push_str("];\n");
+    let manifest = manifest.canonicalize().map_err(|e| format!("{}: {e}", manifest.display()))?;
+    let _ = writeln!(
+        embedded,
+        "pub(crate) const ARCHIVE_MANIFEST: &[u8] = include_bytes!({});",
+        lit(&manifest.display().to_string())
+    );
+    let out = out_dir.join("sources.rs");
+    std::fs::write(&out, embedded).map_err(|e| format!("{}: {e}", out.display()))
 }
