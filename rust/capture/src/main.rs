@@ -170,6 +170,7 @@ fn parse_args() -> Result<CaptureConfig, String> {
         stop_file,
         disk_floor_bytes,
         blob_dir,
+        sources_dir: None,
         word_path,
         bus,
         trust: Arc::new(TrustStore::webpki_mozilla()),

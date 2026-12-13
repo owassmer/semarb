@@ -112,6 +112,7 @@ fn a_word_given_for_another_tape_opens_no_submission_socket() {
         stop_file: None,
         disk_floor_bytes: 1024,
         blob_dir: None,
+        sources_dir: None,
         word_path: Some(dir.join("word.json")),
         trust: Arc::new(TrustStore::webpki_mozilla()),
         bus: None,

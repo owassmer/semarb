@@ -97,6 +97,46 @@ fn rewritten(dir: &std::path::Path, label: &str, edit: impl Fn(&mut Record)) -> 
     copy
 }
 
+/// The source declarations a drill's capture runs under: this build's own `rows/sources`, with
+/// one statement added to Kalshi's capital-environment term, that `localhost` is a production
+/// host. The loopback venue is then a declared destination like any other, and an order to it
+/// passes the same check an order to the venue's real host does. The cited documents are the
+/// real ones, reached through a link beside the copied declarations.
+fn loopback_sources() -> PathBuf {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let rows = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../rows");
+        let root = PathBuf::from("/tmp").join(format!("sa-cap-rows-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("sources")).expect("fixture sources");
+        for entry in fs::read_dir(&rows).expect("rows") {
+            let entry = entry.expect("rows entry");
+            if entry.file_name() != "sources" {
+                let real = fs::canonicalize(entry.path()).expect("rows path");
+                std::os::unix::fs::symlink(real, root.join(entry.file_name())).expect("link");
+            }
+        }
+        for entry in fs::read_dir(rows.join("sources")).expect("sources") {
+            let entry = entry.expect("source");
+            let mut bytes = fs::read(entry.path()).expect("declaration");
+            if entry.file_name() == "kalshi.json" {
+                let mut doc: serde_json::Value = serde_json::from_slice(&bytes).expect("kalshi");
+                let law = doc["terms"]
+                    .as_array_mut()
+                    .expect("terms")
+                    .iter_mut()
+                    .find(|term| term["rule"]["kind"] == "capital_environment")
+                    .expect("kalshi's capital-environment term");
+                law["rule"]["hosts"]["localhost"] = json!("production");
+                bytes = serde_json::to_vec(&doc).expect("kalshi");
+            }
+            fs::write(root.join("sources").join(entry.file_name()), bytes).expect("copy");
+        }
+        root.join("sources")
+    })
+    .clone()
+}
+
 /// Constructed issuer evidence for the loopback custodian. Production codec builds do not
 /// include this channel. The bank instruction, posted amount, keeper snapshot and complete
 /// inception/position assertion are separately represented so each can fail independently.
@@ -343,6 +383,7 @@ fn custodian_replays_prior_reserves_enforces_allowlist_and_closes_cleanly() {
         stop_file: Some(stop_file.clone()),
         disk_floor_bytes: 1_024,
         blob_dir: None,
+        sources_dir: None,
         word_path: Some(word_file),
         trust: Arc::new(TrustStore::webpki_mozilla()),
         bus: None,
@@ -827,6 +868,7 @@ fn loopback_order_boundary_fault_injection_drill() {
         stop_file: Some(stop_file.clone()),
         disk_floor_bytes: 1_024,
         blob_dir: None,
+        sources_dir: Some(loopback_sources()),
         word_path: Some(word_file.clone()),
         trust: Arc::clone(&trust),
         bus: None,
@@ -1315,6 +1357,7 @@ fn loopback_order_boundary_fault_injection_drill() {
         stop_file: Some(stop_file.clone()),
         disk_floor_bytes: 1_024,
         blob_dir: None,
+        sources_dir: Some(loopback_sources()),
         word_path: Some(restated_word),
         trust,
         bus: None,
@@ -1482,6 +1525,7 @@ fn seed(dir: &std::path::Path) -> (CaptureConfig, TcpListener, Arc<ServerConfig>
         stop_file: Some(stop_file),
         disk_floor_bytes: 1024,
         blob_dir: None,
+        sources_dir: Some(loopback_sources()),
         word_path: Some(word_file),
         trust,
         bus: None,

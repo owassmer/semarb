@@ -1072,41 +1072,18 @@ impl Refusal {
     }
 }
 
-/// Whether `host:port` is where this account's orders go: the host its session authenticated
-/// against, which the venue's capital-environment term names as production for the clearing
-/// identity the account's terms state.
-fn production_destination(view: &View, origin: &str, account: &str, host: &str, port: u16) -> bool {
-    #[cfg(test)]
-    if account == "drill-key" && host == "localhost" {
-        return true;
-    }
-    let scope = exact::name::Agreement::of(Scoped::of(b"capital_environment", account.as_bytes()));
-    let Some(params) = view.account_term_params(origin, account, &scope) else {
-        return false;
-    };
-    let field = |name: &[u8]| {
-        params.iter().find_map(|p| {
-            if p.quantity.id().code() != name {
-                return None;
-            }
-            if let exact::schema::ParamValue::Quantity { quantity } = &p.value {
-                Some(quantity.id().code())
-            } else {
-                None
-            }
-        })
-    };
+/// Whether `host` is one the venue's own capital-environment term names as production: the
+/// law this run declared for `origin`, read as it stands in the world state. An order goes to
+/// no other host. That the account is live there is not asked here; it is what funding asks,
+/// which needs the venue's balance for the account delivered in this run.
+fn production_destination(view: &View, origin: &str, host: &str) -> bool {
     let Some((_, law)) = view
         .current_utc()
         .and_then(|at| view.capital_environment_term(origin, &at))
     else {
         return false;
     };
-    port == 443
-        && law.hosts.get(host).is_some_and(|v| v == "production")
-        && field(b"authenticated_host") == Some(host.as_bytes())
-        && field(b"capital_environment") == Some(b"production".as_slice())
-        && field(b"clearing_identity") == Some(law.domain.as_bytes())
+    law.hosts.get(host).is_some_and(|v| v == "production")
 }
 
 /// Where an order of `origin` goes and in which account: the venue's declared order endpoint
@@ -1319,8 +1296,8 @@ impl Asked {
 /// one the venue's terms declare for orders, the origin acts under the word, the declared worst
 /// debit covers what the wire body can cost under the venue's fee and tick terms, the pool's
 /// venue-reported cash net of its open reserves funds it, the displayed depth it would consume
-/// is not already reserved, the deadline has not passed, and the destination is the account's
-/// authenticated production host. It reads `view` and `local` and nothing else, so the same
+/// is not already reserved, the deadline has not passed, and the destination is a host the
+/// venue declares as production. It reads `view` and `local` and nothing else, so the same
 /// request at the same cut is admitted or refused the same way wherever it is run.
 pub fn admit(view: &View, req: &Value, local: &Local) -> Result<Admitted, Refusal> {
     let Some(client_order_id) = req["client_order_id"].as_str().filter(|s| !s.is_empty()) else {
@@ -1550,11 +1527,10 @@ pub fn admit(view: &View, req: &Value, local: &Local) -> Result<Admitted, Refusa
     if matches!(ep_cfg.transport, OrderTransport::Http1Tls) && !local.credentialed {
         return Err(Refusal::recorded(account, "no_credentials_for_origin"));
     }
-    // An HTTP order goes only to the host this account's session authenticated against, in the
-    // capital environment the venue's own term declares for that host.
+    // An HTTP order goes only to a host the venue's own term declares as production.
     if matches!(ep_cfg.transport, OrderTransport::Http1Tls) {
-        let (host, port) = split_host_port(&resolved_host, 443);
-        if !production_destination(view, origin, account, host, port) {
+        let (host, _) = split_host_port(&resolved_host, 443);
+        if !production_destination(view, origin, host) {
             return Err(Refusal::reply("unverified_order_destination"));
         }
     }

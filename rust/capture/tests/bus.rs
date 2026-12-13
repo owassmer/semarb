@@ -39,6 +39,7 @@ fn run_once(dir: &Path, ring: &Path, stop_file: &Path) -> String {
         stop_file: Some(stop_file.to_owned()),
         disk_floor_bytes: 1_024,
         blob_dir: None,
+        sources_dir: None,
         word_path: None,
         bus: Some(Bus {
             ring: ring.to_owned(),

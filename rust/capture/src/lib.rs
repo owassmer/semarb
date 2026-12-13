@@ -225,6 +225,10 @@ pub struct CaptureConfig {
     pub stop_file: Option<PathBuf>,
     pub disk_floor_bytes: u64,
     pub blob_dir: Option<PathBuf>,
+    /// The source declarations this run loads, declares and records at the head of its tape.
+    /// `None` is the directory found from the environment, the working directory or the binary
+    /// ([`codec::terms::locate_sources_dir`]).
+    pub sources_dir: Option<PathBuf>,
     pub word_path: Option<PathBuf>,
     /// Where this run's one fold publishes its steps for other processes. The fold runs with
     /// or without it.
@@ -487,7 +491,11 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
 
     // The source bundle is loaded before anything can take a frame: its declarations bind the
     // reader of every frame this run records, and the run writes them onto its tape first.
-    let bundle = match codec::terms::locate_sources_dir() {
+    let located = match &config.sources_dir {
+        Some(stated) => Some(stated.clone()),
+        None => codec::terms::locate_sources_dir(),
+    };
+    let bundle = match located {
         Some(sources_dir) => {
             let loaded = codec::provenance::load_scoped_bundle(&sources_dir, |origin| {
                 config.credentials.get(origin).is_some()
