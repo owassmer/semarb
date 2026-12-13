@@ -2,7 +2,7 @@
 //! For a vertex mixture p and paid masses 0 ≤ xᵢ ≤ pᵢ, the greatest
 //! completion compatible with losing is
 //!
-//!     max Σxᵢ  subject to  Σgᵢ xᵢ ≤ D.
+//! `max Σxᵢ  subject to  Σgᵢ xᵢ ≤ D`.
 //!
 //! The unresolved deficit D includes any competing growth. For fixed p,
 //! pay the lowest gains first. Across mixtures the attainable (cost,mass)
