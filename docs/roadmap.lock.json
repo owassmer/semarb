@@ -1,7 +1,7 @@
 {
   "locked_document": "docs/ACCEPTANCE.md",
-  "frozen_from_commit": "owen-lock-2026-12-13-full-bankroll",
-  "full_document_sha256": "98e1db832049e0bf4d4fdcc6fc8e18f5112543c739a3b7e97f23b065e89762d6",
+  "frozen_from_commit": "owen-lock-2026-12-13-custody-funding",
+  "full_document_sha256": "c4513bf3dbf76887f4eb8fb685b7ba4cf2bda4ee30c0b69dea9d6bdd8a8fc9da",
   "locked_sections": [
     {
       "id": "HEADER",
@@ -55,7 +55,7 @@
       "id": "C3",
       "section_marker": "### C3.",
       "title": "C3. Live Full-Universe Shadow Measurement, Fault-Injection & Live-Venue Drills, and Authorized Live Launch",
-      "body_sha256": "b2ab99b3a365c54e64a58de0f3bc28f10bfd185f995e52fa48509cb64223a799"
+      "body_sha256": "a5f5d818bea595f3559c558c46cb0369afdbf62ad904aba2caa0ee79159164d3"
     },
     {
       "id": "D1",
