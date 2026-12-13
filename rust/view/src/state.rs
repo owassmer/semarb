@@ -11,6 +11,7 @@ pub mod keeper;
 mod physical;
 pub use depth::DepthSide;
 mod recovery;
+mod stored;
 pub use recovery::{CapitalRelease, ClaimCash};
 
 use exact::certificate::{check_cancel_relief, RejectReason, Verdict};
@@ -184,9 +185,7 @@ impl Listing {
     /// Origin qualification is part of the agreement registry, not a
     /// search for a first listing with matching display text.
     pub fn belongs_to(&self, origin: &str) -> bool {
-        let registry = self.agreement.id().registry();
-        registry == origin.as_bytes()
-            || registry.split(|&b| b == b'/' || b == b' ').next() == Some(origin.as_bytes())
+        stored::registry_belongs_to(self.agreement.id().registry(), origin)
     }
 }
 
@@ -1415,8 +1414,13 @@ pub struct View {
     /// Latest physical decision sequence and its exclusive valuation cut.
     decision_receipt: Option<(u64, u64)>,
     last_stamp: Option<Stamp>,
-    listings: BTreeMap<Key, Listing>,
-    agreements: BTreeMap<Key, AgreementEntry>,
+    /// Every name and inline passage the stored listings and agreements hold, once.
+    names: stored::Names,
+    listings: BTreeMap<Key, stored::StoredListing>,
+    /// Each stored listing's (code, registry) by number, so a listing is found by its code
+    /// without reading every listing.
+    listing_codes: BTreeSet<(u32, u32)>,
+    agreements: BTreeMap<Key, stored::StoredAgreement>,
     /// Account-private terms keyed strictly by `(origin, account, scope_key)` — never merged into
     /// public `agreements` or `resolved_listing()`.
     account_terms: BTreeMap<AccountTermKey, AgreementEntry>,
@@ -1700,20 +1704,20 @@ impl View {
             } => {
                 self.record_inline_source_receipts(cut, params);
                 let key = scoped_key(listing.id());
+                let source = self.names.name(constituting_source.id());
+                let stated: Vec<stored::StoredParam> =
+                    params.iter().map(|p| self.names.store_param(p)).collect();
+                let stated_legs: Vec<stored::StoredLeg> =
+                    legs.iter().map(|l| self.names.store_leg(l)).collect();
                 match self.listings.get_mut(&key) {
                     Some(existing) => {
-                        let changed = existing.constituting_source != *constituting_source
-                            || params.iter().any(|p| {
-                                !existing
-                                    .params
-                                    .iter()
-                                    .any(|o| o.quantity == p.quantity && o.value == p.value)
-                            })
-                            || (!legs.is_empty() && existing.legs != *legs);
-                        existing.constituting_source = constituting_source.clone();
-                        upsert_params(&mut existing.params, params);
-                        if !legs.is_empty() {
-                            existing.legs = legs.clone();
+                        let changed = existing.constituting_source != source
+                            || stated.iter().any(|p| !existing.params.contains(p))
+                            || (!stated_legs.is_empty() && existing.legs != stated_legs);
+                        existing.constituting_source = source;
+                        stored::upsert(&mut existing.params, stated);
+                        if !stated_legs.is_empty() {
+                            existing.legs = stated_legs;
                         }
                         if changed {
                             push_unique_record(&mut existing.records, rec_mag);
@@ -1721,16 +1725,17 @@ impl View {
                     }
                     None => {
                         let mut deduped = Vec::new();
-                        upsert_params(&mut deduped, params);
+                        stored::upsert(&mut deduped, stated);
+                        let agreement = self.names.name(listing.id());
+                        self.listing_codes.insert((agreement.code, agreement.registry));
                         self.listings.insert(
                             key,
-                            Listing {
-                                agreement: listing.clone(),
-                                constituting_source: constituting_source.clone(),
+                            stored::StoredListing {
+                                agreement,
+                                constituting_source: source,
                                 params: deduped,
-                                legs: legs.clone(),
+                                legs: stated_legs,
                                 records: vec![rec_mag],
-                                obligations: Vec::new(),
                             },
                         );
                     }
@@ -1739,19 +1744,19 @@ impl View {
             Event::AgreementTerms { agreement, params } => {
                 self.record_inline_source_receipts(cut, params);
                 let key = scoped_key(agreement.id());
+                let stated: Vec<stored::StoredParam> =
+                    params.iter().map(|p| self.names.store_param(p)).collect();
+                let question_time = self.names.find(b"question_time");
                 let entry = self.agreements.entry(key).or_default();
-                let changed = params.iter().any(|p| {
-                    !entry
-                        .params
-                        .iter()
-                        .any(|o| o.quantity == p.quantity && o.value == p.value)
-                });
+                let changed = stated.iter().any(|p| !entry.params.contains(p));
                 // A question revision replaces all coordinates parsed from that
                 // question, including when the new wording omits a precise time.
                 if changed && params.iter().any(|p| p.quantity.id().code() == b"question") {
-                    entry.params.retain(|p| p.quantity.id().code() != b"question_time");
+                    if let Some(question_time) = question_time {
+                        entry.params.retain(|p| p.quantity.code != question_time);
+                    }
                 }
-                upsert_params(&mut entry.params, params);
+                stored::upsert(&mut entry.params, stated);
                 if changed || entry.records.is_empty() {
                     push_unique_record(&mut entry.records, rec_mag);
                 }
@@ -3186,67 +3191,79 @@ impl View {
     /// Combine the native declaration with terms stated on that same agreement, then traverse
     /// stated parents by FIFO BFS. Same-agreement disagreements remain visible; only parent
     /// inheritance follows listing -> direct parent -> grandparent precedence.
-    fn resolved_listing(&self, raw: &Listing) -> Listing {
-        let mut out = raw.clone();
+    fn resolved_listing(&self, raw: &stored::StoredListing) -> Listing {
+        let mut params = raw.params.clone();
+        let mut records = raw.records.clone();
         let mut obligations: Vec<ObligationKind> = Vec::new();
-        let mut queue: VecDeque<Agreement> = VecDeque::new();
-        let native_key = scoped_key(raw.agreement.id());
+        let mut queue: VecDeque<stored::Name> = VecDeque::new();
+        let native_key = self.names.key(raw.agreement);
         if let Some(entry) = self.agreements.get(&native_key) {
             for record in &entry.records {
-                push_unique_record(&mut out.records, record.clone());
+                push_unique_record(&mut records, record.clone());
             }
             for parameter in &entry.params {
-                if !out.params.iter().any(|existing| {
-                    existing.quantity == parameter.quantity && existing.value == parameter.value
-                }) {
-                    out.params.push(parameter.clone());
+                if !params.contains(parameter) {
+                    params.push(parameter.clone());
                 }
             }
         }
-        for p in &out.params {
-            if let ParamValue::Agreement { agreement } = &p.value {
-                queue.push_back(agreement.clone());
+        for p in &params {
+            if let stored::Value::Agreement(agreement) = &p.value {
+                queue.push_back(*agreement);
             }
         }
+        let close_time = self.names.find(b"close time");
         let mut visited: Vec<Key> = vec![native_key];
         while let Some(parent) = queue.pop_front() {
-            let pk = scoped_key(parent.id());
+            let pk = self.names.key(parent);
             if visited.iter().any(|k| k == &pk) {
                 continue;
             }
             visited.push(pk.clone());
             if let Some(entry) = self.agreements.get(&pk) {
                 for r in &entry.records {
-                    push_unique_record(&mut out.records, r.clone());
+                    push_unique_record(&mut records, r.clone());
                 }
                 for p in &entry.params {
-                    if let ParamValue::Agreement { agreement } = &p.value {
-                        queue.push_back(agreement.clone());
+                    if let stored::Value::Agreement(agreement) = &p.value {
+                        queue.push_back(*agreement);
                     }
-                    if !out.params.iter().any(|old| old.quantity == p.quantity
-                        && (p.quantity.id().code() != b"close time" || old.value == p.value)) {
-                        out.params.push(p.clone());
+                    if !params.iter().any(|old| {
+                        old.quantity == p.quantity
+                            && (Some(p.quantity.code) != close_time || old.value == p.value)
+                    }) {
+                        params.push(p.clone());
                     }
                 }
             } else if let Some(parent_listing) = self.listings.get(&pk) {
                 for r in &parent_listing.records {
-                    push_unique_record(&mut out.records, r.clone());
+                    push_unique_record(&mut records, r.clone());
                 }
                 for p in &parent_listing.params {
-                    if let ParamValue::Agreement { agreement } = &p.value {
-                        queue.push_back(agreement.clone());
+                    if let stored::Value::Agreement(agreement) = &p.value {
+                        queue.push_back(*agreement);
                     }
-                    if !out.params.iter().any(|old| old.quantity == p.quantity) {
-                        out.params.push(p.clone());
+                    if !params.iter().any(|old| old.quantity == p.quantity) {
+                        params.push(p.clone());
                     }
                 }
             } else {
-                let ob = ObligationKind::ParentAgreementMissing { agreement: parent };
+                let ob = ObligationKind::ParentAgreementMissing {
+                    agreement: Agreement::of(self.names.scoped(parent)),
+                };
                 if !obligations.contains(&ob) {
                     obligations.push(ob);
                 }
             }
         }
+        let mut out = Listing {
+            agreement: Agreement::of(self.names.scoped(raw.agreement)),
+            constituting_source: Source::of(self.names.scoped(raw.constituting_source)),
+            params: params.iter().map(|p| self.names.param(p)).collect(),
+            legs: raw.legs.iter().map(|l| self.names.leg(l)).collect(),
+            records,
+            obligations: Vec::new(),
+        };
 
         self.bind_contract_fields(&mut out);
         // Identify every referenced external governing source whose version or body is missing.
@@ -5187,13 +5204,17 @@ impl View {
     /// Resolve a listing by `(origin, ticker_or_code)` with full `market -> event -> series`
     /// parent-agreement term inheritance.
     pub fn resolved_listing_by_code(&self, origin: &str, ticker_or_code: &str) -> Option<Listing> {
-        let code_bytes = ticker_or_code.as_bytes();
-        for listing in self.listings.values() {
-            if listing.agreement.id().code() == code_bytes && listing.belongs_to(origin) {
-                return Some(self.resolved_listing(listing));
-            }
-        }
-        None
+        let code = self.names.find(ticker_or_code.as_bytes())?;
+        // Of the listings with this code under the origin, the first in key order, as a scan of
+        // every listing in key order would find it.
+        self.listing_codes
+            .range((code, u32::MIN)..=(code, u32::MAX))
+            .map(|&(code, registry)| stored::Name { registry, code })
+            .filter(|name| stored::registry_belongs_to(self.names.bytes(name.registry), origin))
+            .map(|name| self.names.key(name))
+            .min()
+            .and_then(|key| self.listings.get(&key))
+            .map(|listing| self.resolved_listing(listing))
     }
 
     /// Look up an inherited scalar listing parameter (`price_tick`, `least_fill`, `full_payout`,
@@ -5233,14 +5254,6 @@ impl View {
         None
     }
 
-    /// Public declarations, including parents whose native listing has not
-    /// yet been observed. Private account terms live in a separate store.
-    pub fn public_agreements(&self) -> impl Iterator<Item = (&Key, &[Param])> {
-        self.agreements
-            .iter()
-            .map(|(key, entry)| (key, entry.params.as_slice()))
-    }
-
     /// Look up a scalar parameter on a public agreement (e.g. Kalshi series/event).
     pub fn agreement_param_scalar(
         &self,
@@ -5250,14 +5263,17 @@ impl View {
     ) -> Option<Q> {
         let key = (registry.as_bytes().to_vec(), code.as_bytes().to_vec());
         let entry = self.agreements.get(&key)?;
-        for p in &entry.params {
-            if p.quantity.id().code() == param_code {
-                if let ParamValue::Scalar { value } = &p.value {
-                    return Some(value.clone());
-                }
+        let param_code = self.names.find(param_code)?;
+        entry.params.iter().find_map(|p| {
+            if p.quantity.code != param_code {
+                return None;
             }
-        }
-        None
+            if let stored::Value::Scalar(value) = &p.value {
+                Some(self.names.scalar(*value))
+            } else {
+                None
+            }
+        })
     }
 
     /// Return all account-private term keys `(origin, account, scope_key)` stored in `View`.
