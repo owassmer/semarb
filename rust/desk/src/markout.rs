@@ -1,9 +1,18 @@
-//! Every order a venue's rules would have accepted on an observed book, and
-//! what the tape shows became of it: how much of it the displayed depth or a
-//! later trade would have filled at each delay, what that execution posts in
+//! Orders a venue's rules would have accepted on an observed book, and what
+//! the tape shows became of each: how much of it the book standing at each
+//! delay, or a later trade, would have filled, what that execution posts in
 //! cash under the venue's terms, what closing it into the displayed depth
 //! would return, and how its listing settled. The desk's own orders are rows
 //! of the same types, labelled by the venue's fills.
+//!
+//! At each change of a book (full L2 depth or top-of-book quote where no full
+//! book is subscribed), each side and mode issues its best limit (`one_in = 1`,
+//! `inclusion_prob = 1`), and one limit behind the best drawn with a stated
+//! exact rational chance (`inclusion_prob = 1 / one_in`), so every limit on
+//! the ladder is issued with a known probability and none is left out by its
+//! depth. An immediate order of any other limit or size on that cut is not
+//! lost by this: its fill at a delay is a function of the book standing at
+//! that delay, which the delay's mark carries whole.
 //!
 //! An observed trade through a resting price is not our fill. A gap is not a
 //! negative observation. Time is the local monotonic receipt clock; the delay
@@ -21,28 +30,32 @@ use cash::Venue;
 use exact::{
     name::Agreement,
     num::{Cmp, PosQ, Q},
-    schema::{BookLevel, Side},
+    schema::{BookExtent, BookLevel, Side},
 };
 use intake::{admission::LimitMode, order_wire::format_ratio};
 use latency::Routes;
 use reading::outcome::{Award, Compiler};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    ops::Bound,
     sync::Arc,
 };
 use tape::clock::Stamp;
-use view::{scoped_key, Book, Event, Key, Op, ResolvedVenueTerms, TermRole, Transition, View};
+use view::{
+    scoped_key, Book, DispatchOutcome, Event, Key, LifecycleKind, Op, ResolvedVenueTerms,
+    TermRole, TopQuote, Transition, View,
+};
 
 /// One digest over the concatenated fields.
-struct Sha256(Vec<u8>);
+pub(crate) struct Sha256(Vec<u8>);
 impl Sha256 {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self(Vec::new())
     }
-    fn update(&mut self, bytes: impl AsRef<[u8]>) {
+    pub(crate) fn update(&mut self, bytes: impl AsRef<[u8]>) {
         self.0.extend_from_slice(bytes.as_ref())
     }
-    fn finalize(self) -> [u8; 32] {
+    pub(crate) fn finalize(self) -> [u8; 32] {
         tape::blob::sha256_bytes(&self.0)
     }
 }
@@ -81,10 +94,23 @@ pub struct Action {
     /// horizons and, where the route to its origin has been measured, the
     /// arrival delay. Known at issue, before any outcome.
     pub horizons: Arc<[u64]>,
+    /// The chance this limit was issued with: one in this many (`1` for the
+    /// best limit of its side and for the desk's own order; `doublings * places`
+    /// for the dyadic-octave interior draw).
+    pub one_in: u64,
+    /// Exact rational inclusion probability `1 / one_in` in `(0, 1]`, for
+    /// unbiased Horvitz-Thompson inverse-probability weighting.
+    pub inclusion_prob: Q,
 }
-fn field(h: &mut Sha256, x: &[u8]) {
+pub(crate) fn field(h: &mut Sha256, x: &[u8]) {
     h.update(x.len().to_le_bytes());
     h.update(x)
+}
+fn inclusion_probability(one_in: u64) -> Result<Q, String> {
+    if one_in == 0 {
+        return Err("zero inclusion denominator".into());
+    }
+    proposer::qmath::q_div(&Q::one(), &Q::from_u64(one_in)).map_err(|e| e.to_string())
 }
 impl Action {
     pub fn id(&self) -> ActionId {
@@ -95,6 +121,7 @@ impl Action {
             self.at.wall_ns,
             self.at.monotonic_ns,
             self.book_seq,
+            self.one_in,
         ] {
             h.update(n.to_le_bytes())
         }
@@ -136,6 +163,7 @@ impl Action {
                 decision: None,
                 client,
             } => {
+                // classified(wire_fact): domain tag 2 for Source::Own without DecisionKey in ActionId hash
                 h.update([2]);
                 field(&mut h, client.as_bytes());
             }
@@ -151,11 +179,18 @@ pub struct Baseline {
 }
 #[derive(Clone, Copy)]
 pub enum Basis {
-    DisplayedSurvived { book_seq: u64 },
-    TradedThrough { print_seq: Option<u64> },
+    /// The book an immediate order would have met on arriving at the delay.
+    Displayed {
+        book_seq: u64,
+    },
+    TradedThrough {
+        print_seq: Option<u64>,
+    },
     /// The venue's own report on the desk's own order: its latest fill, or
     /// none yet.
-    Venue { fill_seq: Option<u64> },
+    Venue {
+        fill_seq: Option<u64>,
+    },
 }
 #[derive(Clone)]
 pub enum Kind {
@@ -226,6 +261,13 @@ impl Depth {
             asks: book.asks.iter().cloned().collect(),
         }
     }
+    fn top(quote: &TopQuote) -> Self {
+        Self {
+            seq: quote.cut,
+            bids: quote.bids.clone().into(),
+            asks: quote.asks.clone().into(),
+        }
+    }
     fn asks_or_bids(&self, asks: bool) -> Arc<[BookLevel]> {
         if asks {
             self.asks.clone()
@@ -236,7 +278,7 @@ impl Depth {
     fn mark(&self, exit: Option<Q>) -> Kind {
         Kind::Markout {
             bid: self.bids.first().map(|b| b.price.clone()),
-            ask: self.asks.first().map(|b| b.price.clone()),
+            ask: self.asks.first().map(|a| a.price.clone()),
             bids: self.bids.clone(),
             asks: self.asks.clone(),
             book_seq: self.seq,
@@ -246,7 +288,7 @@ impl Depth {
 }
 /// The displayed levels an immediate order of `quantity` at `limit` executes
 /// against, best first, and how much of it they cover.
-fn sweep(levels: &[BookLevel], buy: bool, limit: &Q, quantity: &Q) -> (Q, Vec<BookLevel>) {
+pub fn sweep(levels: &[BookLevel], buy: bool, limit: &Q, quantity: &Q) -> (Q, Vec<BookLevel>) {
     let mut covered = Q::zero();
     let mut slices = Vec::new();
     for level in levels {
@@ -270,19 +312,23 @@ fn sweep(levels: &[BookLevel], buy: bool, limit: &Q, quantity: &Q) -> (Q, Vec<Bo
 struct Trial {
     action: Arc<Action>,
     id: ActionId,
-    // Immediate: the displayed quantity still fillable. Resting: the quantity
-    // traded strictly through the limit. Own: the venue's cumulative fills.
+    // Resting: the quantity traded strictly through the limit by the last
+    // delay labelled. Own: the venue's cumulative fills. An immediate
+    // counterfactual keeps none: it meets the book standing at each delay.
     quantity: Q,
-    // Immediate: the levels that quantity executes against on the standing book.
-    slices: Vec<BookLevel>,
     // Own: signed cash of the venue's fills so far.
     paid: Option<Q>,
     own: bool,
+    // Own: true once PreSendRefused or VenueRejected establishes zero venue exposure.
+    terminated: bool,
     // Resting: the origin's prints were observed live before the action, so
     // no print through the limit is a zero and not an unobserved window.
     covered: bool,
     witness: Option<u64>,
-    flow: std::collections::VecDeque<(u64, u64, Q)>,
+    // Resting: the prints through the limit not yet counted, and the quantity
+    // of every such print so far. None is kept past the order's own quantity.
+    flow: VecDeque<(u64, u64, Q)>,
+    through: Q,
     cursor: usize,
 }
 /// What a trial's standing market offers its labels: the venue's terms and
@@ -310,7 +356,15 @@ fn label(
     censored: bool,
     observed_through: u64,
 ) -> Label {
-    tagged(action, kind, usable, horizon_ns, censored, observed_through, false)
+    tagged(
+        action,
+        kind,
+        usable,
+        horizon_ns,
+        censored,
+        observed_through,
+        false,
+    )
 }
 /// `change` marks a fill label issued at the moment the fillable quantity
 /// moved, as distinct from one issued at a registered delay.
@@ -329,18 +383,21 @@ fn tagged(
     h.update(horizon_ns.to_le_bytes());
     match &kind {
         Kind::Fill { .. } if change => {
+            // classified(wire_fact): domain tag 4 for Kind::Fill step-change in LabelId hash
             h.update([4]);
             h.update(usable.to_le_bytes());
         }
         Kind::Fill { .. } => h.update([0]),
         Kind::Markout { .. } => h.update([1]),
         Kind::Settled { outcome, .. } => {
+            // classified(wire_fact): domain tag 2 for Kind::Settled in LabelId hash
             h.update([2]);
             field(&mut h, &outcome.0);
             field(&mut h, &outcome.1);
             h.update(usable.to_le_bytes());
         }
         Kind::Retracted { label } => {
+            // classified(wire_fact): domain tag 3 for Kind::Retracted in LabelId hash
             h.update([3]);
             h.update(label);
         }
@@ -357,125 +414,198 @@ fn tagged(
     }
 }
 impl Trial {
-    /// Signed cash of the quantity filled so far, under the venue's terms.
-    fn cash(&self, terms: &mut Terms<'_>) -> Option<Q> {
-        if self.own {
-            return self.paid.clone();
-        }
-        let venue = terms.venue?;
+    /// The instant the delay at the cursor falls due.
+    fn due(&self) -> Option<u64> {
+        let h = self.action.horizons.get(self.cursor)?;
+        self.action.at.monotonic_ns.checked_add(*h)
+    }
+    /// What the order has filled and what that posts in cash. An immediate
+    /// counterfactual executes against `book`, the depth it arrives on.
+    fn fill(&self, terms: &mut Terms<'_>, book: &Depth) -> (Q, Kind) {
         let a = &self.action;
-        let priced = if a.mode.immediate() {
-            venue.execution(a.side, TermRole::Taker, &self.slices, false)
-        } else if self.quantity.is_zero() {
-            Ok(Q::zero())
-        } else {
-            let resting = [BookLevel {
-                price: a.limit.clone(),
-                qty: self.quantity.clone(),
-            }];
-            venue.execution(a.side, TermRole::Maker, &resting, false)
-        };
-        terms.priced(priced.map(Some))
-    }
-    fn basis(&self) -> Basis {
-        if self.own {
-            Basis::Venue {
+        let (filled, basis, cash) = if self.own {
+            let basis = Basis::Venue {
                 fill_seq: self.witness,
-            }
-        } else if self.action.mode.immediate() {
-            Basis::DisplayedSurvived {
-                book_seq: self.witness.expect("initial depth"),
-            }
+            };
+            (self.quantity.clone(), basis, self.paid.clone())
+        } else if a.mode.immediate() {
+            let buy = a.side == Side::Buy;
+            let levels = if buy { &*book.asks } else { &*book.bids };
+            let (filled, slices) = sweep(levels, buy, &a.limit, &a.quantity);
+            let cash = match terms.venue {
+                Some(venue) => terms.priced(
+                    venue
+                        .execution(a.side, TermRole::Taker, &slices, false)
+                        .map(Some),
+                ),
+                None => None,
+            };
+            (filled, Basis::Displayed { book_seq: book.seq }, cash)
         } else {
-            Basis::TradedThrough {
+            let cash = match terms.venue {
+                None => None,
+                Some(_) if self.quantity.is_zero() => Some(Q::zero()),
+                Some(venue) => {
+                    let resting = [BookLevel {
+                        price: a.limit.clone(),
+                        qty: self.quantity.clone(),
+                    }];
+                    terms.priced(
+                        venue
+                            .execution(a.side, TermRole::Maker, &resting, false)
+                            .map(Some),
+                    )
+                }
+            };
+            let basis = Basis::TradedThrough {
                 print_seq: self.witness,
-            }
-        }
+            };
+            (self.quantity.clone(), basis, cash)
+        };
+        let kind = Kind::Fill {
+            filled: filled.clone(),
+            basis,
+            cash,
+        };
+        (filled, kind)
     }
-    fn fill(&self, terms: &mut Terms<'_>) -> Kind {
-        Kind::Fill {
-            filled: self.quantity.clone(),
-            basis: self.basis(),
-            cash: self.cash(terms),
-        }
-    }
-    fn emit(
+    /// Label the delay at the cursor against `book`, the depth standing when
+    /// it fell due, and move to the next delay.
+    fn mark(
         &mut self,
         terms: &mut Terms<'_>,
-        end: u64,
         at: u64,
         book: &Depth,
         censored: bool,
         out: &mut Vec<Emitted>,
     ) {
-        let horizons = self.action.horizons.clone();
-        while let Some(&h) = horizons.get(self.cursor) {
-            if !censored
-                && self
-                    .action
-                    .at
-                    .monotonic_ns
-                    .checked_add(h)
-                    .is_none_or(|due| due > end)
-            {
-                break;
+        let Some(&h) = self.action.horizons.get(self.cursor) else {
+            return;
+        };
+        if let Some(due) = self.action.at.monotonic_ns.checked_add(h) {
+            while self.flow.front().is_some_and(|(time, ..)| *time <= due) {
+                let (_, seq, q) = self.flow.pop_front().expect("front observed");
+                self.quantity = self.quantity.add(&q).min(&self.action.quantity);
+                self.witness = Some(seq);
             }
-            if let Some(due) = self.action.at.monotonic_ns.checked_add(h) {
-                while self.flow.front().is_some_and(|(time, ..)| *time <= due) {
-                    let (_, seq, q) = self.flow.pop_front().expect("front observed");
-                    self.quantity = self.quantity.add(&q).min(&self.action.quantity);
-                    self.witness = Some(seq);
-                }
-            }
-            let opposite = match self.action.side {
-                Side::Buy => &book.bids,
-                Side::Sell => &book.asks,
-            };
-            let exit = match terms.venue {
-                Some(venue) => {
-                    terms.priced(venue.close(self.action.side, &self.quantity, opposite))
-                }
-                None => None,
-            };
-            // A resting order with no trade through its limit is a zero only
-            // where the origin's prints were being observed.
-            let unobserved = !self.own
-                && !self.action.mode.immediate()
-                && self.witness.is_none()
-                && !self.covered;
-            for kind in [self.fill(terms), book.mark(exit)] {
-                let incomplete = censored || (unobserved && matches!(kind, Kind::Fill { .. }));
-                out.push(Emitted::Label(Box::new(label(
-                    self.id,
-                    kind,
-                    at,
-                    h,
-                    incomplete,
-                    if censored { book.seq } else { at },
-                ))));
-            }
-            self.cursor += 1;
+        }
+        let (filled, fill) = self.fill(terms, book);
+        let opposite = match self.action.side {
+            Side::Buy => &book.bids,
+            Side::Sell => &book.asks,
+        };
+        let exit = match terms.venue {
+            Some(venue) => terms.priced(venue.close(self.action.side, &filled, opposite)),
+            None => None,
+        };
+        // A resting order with no trade through its limit is a zero only
+        // where the origin's prints were being observed.
+        let unobserved =
+            !self.own && !self.action.mode.immediate() && self.witness.is_none() && !self.covered;
+        for kind in [fill, book.mark(exit)] {
+            // An own order terminated by PreSendRefused / VenueRejected has
+            // proven zero fill even if the market stream later closes early.
+            let fill_known_zero = self.own && self.terminated && matches!(kind, Kind::Fill { .. });
+            let incomplete =
+                (!fill_known_zero && censored) || (unobserved && matches!(kind, Kind::Fill { .. }));
+            out.push(Emitted::Label(Box::new(label(
+                self.id,
+                kind,
+                at,
+                h,
+                incomplete,
+                if !fill_known_zero && censored {
+                    book.seq
+                } else {
+                    at
+                },
+            ))));
+        }
+        self.cursor += 1;
+    }
+}
+/// A limit, ordered by its value.
+#[derive(Clone, PartialEq, Eq)]
+struct Limit(Q);
+impl Ord for Limit {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match self.0.compare(&other.0) {
+            Cmp::Less => std::cmp::Ordering::Less,
+            Cmp::Equal => std::cmp::Ordering::Equal,
+            Cmp::Greater => std::cmp::Ordering::Greater,
         }
     }
-    /// Carry an immediate order's fillable quantity onto the new book.
-    /// True when it fell.
-    fn update(&mut self, book: &Depth) -> bool {
-        if self.own || !self.action.mode.immediate() || self.quantity.is_zero() {
-            return false;
+}
+impl PartialOrd for Limit {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+/// Whole numbers fixed by what the stream is seeded with.
+struct Draws {
+    seed: [u8; 32],
+    next: u64,
+}
+impl Draws {
+    fn word(&mut self) -> u64 {
+        let mut h = Sha256::new();
+        h.update(self.seed);
+        h.update(self.next.to_le_bytes());
+        self.next += 1;
+        let digest = h.finalize();
+        let mut word = [0; std::mem::size_of::<u64>()];
+        word.copy_from_slice(&digest[..std::mem::size_of::<u64>()]);
+        u64::from_le_bytes(word)
+    }
+    /// A number below `n`, each as likely as any other. `n` is positive.
+    fn below(&mut self, n: u64) -> u64 {
+        // The words past the last whole multiple of `n` are drawn again.
+        let excess = (u64::MAX % n + 1) % n;
+        loop {
+            let word = self.word();
+            if word <= u64::MAX - excess {
+                return word % n;
+            }
         }
-        let buy = self.action.side == Side::Buy;
-        let levels = if buy { &*book.asks } else { &*book.bids };
-        let (left, slices) = sweep(levels, buy, &self.action.limit, &self.quantity);
-        self.slices = slices;
-        if left.compare(&self.quantity) != Cmp::Less {
-            return false;
-        }
-        self.quantity = left;
-        self.witness = Some(book.seq);
-        true
+    }
+}
+/// One level behind the best of `levels`, by its place from the best (which
+/// is place zero), and how many it was one of. Each doubling of depth is as
+/// likely as any other, and each place within one as any other, so the few
+/// places near the best are drawn about as often as the many far from it.
+fn behind(draws: &mut Draws, levels: usize) -> Option<(usize, u64)> {
+    let Ok(levels) = u64::try_from(levels) else {
+        return None;
+    };
+    let deepest = levels.checked_sub(1).filter(|place| *place > 0)?;
+    let doublings = u64::from(u64::BITS - deepest.leading_zeros());
+    let first = 1 << draws.below(doublings);
+    let last = deepest.min(first + (first - 1));
+    let places = last - first + 1;
+    let place = first + draws.below(places);
+    let Ok(place) = usize::try_from(place) else {
+        return None;
+    };
+    Some((place, doublings.checked_mul(places)?))
+}
+fn listing_stopped(view: &View, origin: &str, listing: &Agreement) -> bool {
+    let Some(record) = view.lifecycle(origin, listing) else {
+        return false;
+    };
+    if !matches!(
+        record.kind,
+        LifecycleKind::Halted | LifecycleKind::Closed | LifecycleKind::Finalized
+    ) {
+        return false;
+    }
+    match (&record.effective_at, view.current_utc()) {
+        (Some(effective), Some(at)) => effective.ticks_ns().compare(at.ticks_ns()) != Cmp::Greater,
+        (Some(_), None) => false,
+        (None, _) => true,
     }
 }
 struct Window {
+    extent: BookExtent,
     stream: u64,
     epoch: u64,
     run: Option<u64>,
@@ -484,13 +614,58 @@ struct Window {
     // The venue's terms for this listing as last resolved, and its least fill.
     venue: Option<Arc<Venue>>,
     lot: Option<PosQ>,
-    trials: Vec<Trial>,
+    // Every open trial in the order it was issued, and each one's next delay
+    // by the instant it falls due: a book change touches only what is due.
+    trials: BTreeMap<u64, Trial>,
+    due: BTreeSet<(u64, u64)>,
+    own: BTreeMap<ActionId, u64>,
+    // The resting counterfactual trials by limit, bids and offers apart: a
+    // print reaches only those it traded through.
+    bids: BTreeSet<(Limit, u64)>,
+    offers: BTreeSet<(Limit, u64)>,
+}
+impl Window {
+    fn open(&mut self, serial: u64, trial: Trial) {
+        if let Some(due) = trial.due() {
+            self.due.insert((due, serial));
+        }
+        if trial.own {
+            self.own.insert(trial.id, serial);
+        } else if !trial.action.mode.immediate() {
+            let slot = (Limit(trial.action.limit.clone()), serial);
+            match trial.action.side {
+                Side::Buy => self.bids.insert(slot),
+                Side::Sell => self.offers.insert(slot),
+            };
+        }
+        self.trials.insert(serial, trial);
+    }
+    /// A delay of the trial was labelled: wait for its next, or let it go.
+    fn advance(&mut self, serial: u64) {
+        let Some(trial) = self.trials.get(&serial) else {
+            return;
+        };
+        if trial.cursor < trial.action.horizons.len() {
+            if let Some(due) = trial.due() {
+                self.due.insert((due, serial));
+            }
+            return;
+        }
+        if let Some(trial) = self.trials.remove(&serial) {
+            self.own.remove(&trial.id);
+            let slot = (Limit(trial.action.limit.clone()), serial);
+            self.bids.remove(&slot);
+            self.offers.remove(&slot);
+        }
+    }
 }
 type Market = (String, Key);
 pub struct Fold {
     horizons: Vec<u64>,
     routes: Routes,
     windows: BTreeMap<Market, Window>,
+    // Trials opened so far: each is named by its place in that order.
+    serial: u64,
     last: BTreeMap<Market, Q>,
     prints: BTreeSet<(String, Key, String)>,
     // Origins whose prints have been observed since the last interruption.
@@ -512,13 +687,17 @@ pub struct Fold {
 }
 impl Fold {
     pub fn new(horizons: Vec<u64>, routes: Routes) -> Result<Self, String> {
-        if horizons.is_empty() || horizons[0] == 0 || horizons.windows(2).any(|p| p[0] >= p[1]) {
+        if horizons.is_empty()
+            || horizons[0] == 0
+            || horizons.iter().zip(horizons.iter().skip(1)).any(|(a, b)| a >= b)
+        {
             return Err("expected strictly increasing positive markout horizons".into());
         }
         Ok(Self {
             horizons,
             routes,
             windows: BTreeMap::new(),
+            serial: 0,
             last: BTreeMap::new(),
             prints: BTreeSet::new(),
             live: BTreeSet::new(),
@@ -572,7 +751,10 @@ impl Fold {
             .windows
             .get_mut(&key)
             .ok_or("own order on a market with no observed book")?;
-        let lot = w.lot.clone().ok_or("own order before its venue terms resolved")?;
+        let lot = w
+            .lot
+            .clone()
+            .ok_or("own order before its venue terms resolved")?;
         let lots = proposer::qmath::q_div(quantity, &lot.to_q()).map_err(|e| e.to_string())?;
         let action = Arc::new(Action {
             cut: t.cut,
@@ -596,6 +778,8 @@ impl Fold {
             first_lots: lots.clone(),
             last_lots: lots,
             horizons,
+            one_in: 1,
+            inclusion_prob: Q::one(),
         });
         let id = action.id();
         let base = Arc::new(Baseline {
@@ -603,18 +787,23 @@ impl Fold {
             ask: w.depth.asks.first().map(|l| l.price.clone()),
             last_print,
         });
-        w.trials.push(Trial {
-            action: action.clone(),
-            id,
-            quantity: Q::zero(),
-            slices: Vec::new(),
-            paid: Some(Q::zero()),
-            own: true,
-            covered: true,
-            witness: None,
-            flow: std::collections::VecDeque::new(),
-            cursor: 0,
-        });
+        self.serial += 1;
+        w.open(
+            self.serial,
+            Trial {
+                action: action.clone(),
+                id,
+                quantity: Q::zero(),
+                paid: Some(Q::zero()),
+                own: true,
+                terminated: false,
+                covered: true,
+                witness: None,
+                flow: VecDeque::new(),
+                through: Q::zero(),
+                cursor: 0,
+            },
+        );
         self.registered.insert(client.to_owned(), (key.clone(), id));
         self.pending
             .entry(key.1)
@@ -644,8 +833,10 @@ impl Fold {
             venue: w.venue.as_deref(),
             unpriced,
         };
-        for mut t in w.trials {
-            t.emit(&mut terms, 0, at, &w.depth, true, out);
+        for mut trial in w.trials.into_values() {
+            while trial.cursor < trial.action.horizons.len() {
+                trial.mark(&mut terms, at, &w.depth, true, out);
+            }
         }
     }
     fn censor(&mut self, key: &Market, at: u64, out: &mut Vec<Emitted>) {
@@ -851,32 +1042,52 @@ impl Fold {
         );
         Ok((Ok(Venue::Claim(terms)), lot, tick, units, sell))
     }
+    #[allow(clippy::too_many_arguments)]
     fn launch(
         &mut self,
         view: &View,
         t: &Transition,
-        book: &Book,
+        listing_id: &Agreement,
+        book_cut: u64,
+        extent: BookExtent,
         key: &Market,
         out: &mut Vec<Emitted>,
     ) -> Result<(), String> {
-        let listing = view.listing(&book.listing).ok_or("no declaration")?;
+        let listing = view.listing(listing_id).ok_or("no declaration")?;
         let now = view.current_utc().ok_or("no as-of clock")?;
-        let execution = view
-            .execution_book(&key.0, &book.listing, &now)
-            .ok_or("retired or disputed book")?;
-        if execution.mirror.is_some() || execution.authority.cut != book.cut {
-            return Err("mirror is not additional physical capacity".into());
+        match extent {
+            BookExtent::Full => {
+                let execution = view
+                    .execution_book(&key.0, listing_id, &now)
+                    .ok_or("retired or disputed book")?;
+                if execution.mirror.is_some() || execution.authority.cut != book_cut {
+                    return Err("mirror is not additional physical capacity".into());
+                }
+            }
+            BookExtent::Top => {
+                if listing_stopped(view, &key.0, listing_id) {
+                    return Err("retired or disputed book".into());
+                }
+                if view
+                    .shared_book_mirror_binding(&key.0, listing_id, &now)
+                    .map_err(|_| "retired or disputed book")?
+                    .is_some()
+                {
+                    return Err("mirror is not additional physical capacity".into());
+                }
+            }
         }
-        let (venue, lot, tick, units, sell) = Self::venue(view, &key.0, &book.listing)?;
+        let (venue, lot, tick, units, sell) = Self::venue(view, &key.0, listing_id)?;
         let conditions = view::terms::OrderConditions::read(&listing, &units)?;
-        let base = Arc::new(Baseline {
-            bid: book.bids.first().map(|l| l.price.clone()),
-            ask: book.asks.first().map(|l| l.price.clone()),
-            last_print: self.last.get(key).cloned(),
-        });
+        let last_print = self.last.get(key).cloned();
         let (arrival_ns, horizons) = self.delays(&key.0, t.cut);
         let covered = self.live.contains(&key.0);
         let w = self.windows.get_mut(key).ok_or("missing window")?;
+        let base = Arc::new(Baseline {
+            bid: w.depth.bids.first().map(|l| l.price.clone()),
+            ask: w.depth.asks.first().map(|l| l.price.clone()),
+            last_print,
+        });
         w.venue = match venue {
             Ok(venue) => Some(Arc::new(venue)),
             Err(reason) => {
@@ -895,23 +1106,55 @@ impl Fold {
                     continue;
                 }
                 let offers = (side == Side::Buy) == mode.immediate();
-                let displayed = if offers { &book.asks } else { &book.bids };
+                let displayed = w.depth.asks_or_bids(offers);
                 let round = if offers {
                     exact::amount::Rounding::Up
                 } else {
                     exact::amount::Rounding::Down
                 };
+                let limit_at = |place: usize| {
+                    displayed
+                        .get(place)
+                        .map(|level| round.apply(&tick, &level.price))
+                };
+                // The best limit: the levels at the front that round to one price.
+                let Some(best) = limit_at(0) else {
+                    continue;
+                };
+                let mut front = 0;
+                while limit_at(front + 1).as_ref() == Some(&best) {
+                    front += 1;
+                }
+                let mut seed = Sha256::new();
+                seed.update(b"observable limit v1");
+                seed.update(t.cut.to_le_bytes());
+                for bytes in [key.0.as_bytes(), &key.1 .0, &key.1 .1] {
+                    field(&mut seed, bytes)
+                }
+                seed.update([
+                    u8::from(side == Side::Buy),
+                    u8::from(mode.immediate()),
+                    u8::from(mode.post_only),
+                ]);
+                let mut draws = Draws {
+                    seed: seed.finalize(),
+                    next: 0,
+                };
+                // One limit behind the best, where the place drawn ends the
+                // levels that round to its price.
+                let drawn = behind(&mut draws, displayed.len()).filter(|(place, _)| {
+                    *place > front && limit_at(*place) != limit_at(*place + 1)
+                });
                 let mut available = Q::zero();
-                let mut levels = displayed.iter().peekable();
-                while let Some(level) = levels.next() {
-                    available = available.add(&level.qty);
-                    let limit = round.apply(&tick, &level.price);
-                    if levels
-                        .peek()
-                        .is_some_and(|l| round.apply(&tick, &l.price) == limit)
-                    {
-                        continue;
+                let mut counted = 0;
+                for (place, one_in) in [Some((front, 1)), drawn].into_iter().flatten() {
+                    for level in &displayed[counted..=place] {
+                        available = available.add(&level.qty);
                     }
+                    counted = place + 1;
+                    let Some(limit) = limit_at(place) else {
+                        continue;
+                    };
                     if !mode.immediate()
                         && match side {
                             Side::Buy => base
@@ -930,6 +1173,7 @@ impl Fold {
                     if !range.contains(&range.last) {
                         continue;
                     }
+                    let inclusion_prob = inclusion_probability(one_in)?;
                     let action = Arc::new(Action {
                         cut: t.cut,
                         at: Stamp {
@@ -942,39 +1186,36 @@ impl Fold {
                         mode,
                         limit,
                         quantity: lot.to_q().mul(&range.last),
-                        book_seq: book.cut,
+                        book_seq: book_cut,
                         arrival_ns,
                         source: Source::Counterfactual,
                         lot: lot.clone(),
                         first_lots: range.first,
                         last_lots: range.last,
                         horizons: horizons.clone(),
+                        one_in,
+                        inclusion_prob,
                     });
                     let id = action.id();
-                    let (qty, slices) = if mode.immediate() {
-                        sweep(
-                            &w.depth.asks_or_bids(side == Side::Buy),
-                            side == Side::Buy,
-                            &action.limit,
-                            &action.quantity,
-                        )
-                    } else {
-                        (Q::zero(), Vec::new())
-                    };
-                    w.trials.push(Trial {
-                        action: action.clone(),
-                        id,
-                        quantity: qty,
-                        slices,
-                        paid: None,
-                        own: false,
-                        covered,
-                        witness: mode.immediate().then_some(book.cut),
-                        flow: std::collections::VecDeque::new(),
-                        cursor: 0,
-                    });
+                    self.serial += 1;
+                    w.open(
+                        self.serial,
+                        Trial {
+                            action: action.clone(),
+                            id,
+                            quantity: Q::zero(),
+                            paid: None,
+                            own: false,
+                            terminated: false,
+                            covered,
+                            witness: None,
+                            flow: VecDeque::new(),
+                            through: Q::zero(),
+                            cursor: 0,
+                        },
+                    );
                     out.push(Emitted::Action(action, base.clone()));
-                    if view.payout_fix(&book.listing).is_none() {
+                    if view.payout_fix(listing_id).is_none() {
                         self.pending
                             .entry(key.1.clone())
                             .or_default()
@@ -1001,6 +1242,56 @@ impl Fold {
         self.orders.insert(slot, bound);
         Ok(())
     }
+    /// An own order terminated before or at venue admission (`PreSendRefused` or
+    /// `VenueRejected`): zero exposure exists at the venue, its realized fill is
+    /// identically zero at zero cost, and any subsequent fill report is refused.
+    fn rejected_own(
+        &mut self,
+        t: &Transition,
+        origin: &str,
+        client: &str,
+        out: &mut Vec<Emitted>,
+    ) -> Result<(), String> {
+        let Some((key, id)) = self.registered.get(client).cloned() else {
+            return Err("rejection on an own order the fold did not issue".into());
+        };
+        if key.0 != origin {
+            return Err("rejection origin differs from registered own order".into());
+        }
+        let w = self
+            .windows
+            .get_mut(&key)
+            .ok_or("own rejection after its market was interrupted")?;
+        let trial = w
+            .own
+            .get(&id)
+            .and_then(|serial| w.trials.get_mut(serial))
+            .ok_or("own rejection after its last registered delay")?;
+        if trial.quantity.is_positive() {
+            return Err("refused or rejected own order already has a fill".into());
+        }
+        trial.terminated = true;
+        trial.witness = Some(t.cut);
+        let elapsed = t
+            .stamp
+            .monotonic_ns
+            .checked_sub(trial.action.at.monotonic_ns)
+            .ok_or("own rejection stamped before its order")?;
+        let mut terms = Terms {
+            venue: w.venue.as_deref(),
+            unpriced: &mut self.unpriced,
+        };
+        out.push(Emitted::Label(Box::new(tagged(
+            trial.id,
+            trial.fill(&mut terms, &w.depth).1,
+            t.cut,
+            elapsed,
+            false,
+            t.cut,
+            true,
+        ))));
+        Ok(())
+    }
     /// The venue reports a fill on one of the desk's own orders.
     #[allow(clippy::too_many_arguments)]
     fn filled(
@@ -1017,12 +1308,18 @@ impl Fold {
         let Some((key, id)) = self.orders.get(&(origin.to_owned(), order.to_owned())) else {
             return Err("fill on an order the fold did not issue".into());
         };
-        let w = self.windows.get_mut(key).ok_or("own fill after its market was interrupted")?;
+        let w = self
+            .windows
+            .get_mut(key)
+            .ok_or("own fill after its market was interrupted")?;
         let trial = w
-            .trials
-            .iter_mut()
-            .find(|trial| trial.id == *id)
+            .own
+            .get(id)
+            .and_then(|serial| w.trials.get_mut(serial))
             .ok_or("own fill after its last registered delay")?;
+        if trial.terminated {
+            return Err("fill on a refused or rejected own order".into());
+        }
         // The venue's stated fee is the charge; the principal is its price.
         let posted = match w.venue.as_deref() {
             Some(venue) => {
@@ -1060,7 +1357,7 @@ impl Fold {
         };
         out.push(Emitted::Label(Box::new(tagged(
             trial.id,
-            trial.fill(&mut terms),
+            trial.fill(&mut terms, &w.depth).1,
             t.cut,
             elapsed,
             false,
@@ -1068,6 +1365,70 @@ impl Fold {
             true,
         ))));
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn advance_window(
+        &mut self,
+        view: &View,
+        t: &Transition,
+        key: &Market,
+        listing: &Agreement,
+        extent: BookExtent,
+        stream: u64,
+        epoch: u64,
+        run: Option<u64>,
+        book_cut: u64,
+        depth: Depth,
+        now: u64,
+        out: &mut Vec<Emitted>,
+    ) {
+        if self.windows.get(key).is_some_and(|w| {
+            w.extent != extent
+                || w.stream != stream
+                || w.epoch != epoch
+                || w.run != run
+                || w.stamp > now
+        }) {
+            self.censor(key, t.cut, out);
+        }
+        let w = self.windows.entry(key.clone()).or_insert_with(|| Window {
+            extent,
+            stream,
+            epoch,
+            run,
+            stamp: now,
+            depth: depth.clone(),
+            venue: None,
+            lot: None,
+            trials: BTreeMap::new(),
+            due: BTreeSet::new(),
+            own: BTreeMap::new(),
+            bids: BTreeSet::new(),
+            offers: BTreeSet::new(),
+        });
+        while let Some((due, serial)) = w.due.first().copied().filter(|(due, _)| *due <= now) {
+            w.due.pop_first();
+            // A delay due before this instant met the book which stood
+            // then: this update proves it stood, it is not that book.
+            let book = if due < now { &w.depth } else { &depth };
+            let mut terms = Terms {
+                venue: w.venue.as_deref(),
+                unpriced: &mut self.unpriced,
+            };
+            if let Some(trial) = w.trials.get_mut(&serial) {
+                trial.mark(&mut terms, t.cut, book, false, out);
+            }
+            w.advance(serial);
+        }
+        w.depth = depth;
+        w.stamp = now;
+        if view.payout_fix(listing).is_some() {
+            return;
+        }
+        if let Err(reason) = self.launch(view, t, listing, book_cut, extent, key, out) {
+            *self.refusals.entry(reason).or_default() += 1;
+        }
     }
 
     /// Step once after the canonical transition, using the view at exactly its cut.
@@ -1079,6 +1440,7 @@ impl Fold {
         let now = t.stamp.monotonic_ns;
         let mut updates = BTreeMap::new();
         let mut notices = BTreeMap::new();
+        let mut lifecycles = BTreeMap::new();
         for op in &t.ops {
             if let Op::RetireSessionBooks = op {
                 out.extend(self.interrupt(t.cut));
@@ -1098,7 +1460,7 @@ impl Fold {
                 self.live.remove(origin);
                 for (key, w) in &mut self.windows {
                     if key.0 == *origin {
-                        for trial in &mut w.trials {
+                        for trial in w.trials.values_mut() {
                             trial.covered &= trial.witness.is_some();
                         }
                     }
@@ -1139,14 +1501,14 @@ impl Fold {
                 origin,
                 listing,
                 stream_id,
-                ..
+                extent,
             } = op
             {
                 let key = (origin.clone(), scoped_key(listing.id()));
                 if self
                     .windows
                     .get(&key)
-                    .is_some_and(|w| w.stream == *stream_id)
+                    .is_some_and(|w| w.stream == *stream_id && w.extent == *extent)
                 {
                     self.censor(&key, t.cut, &mut out)
                 }
@@ -1156,6 +1518,9 @@ impl Fold {
                 event
             {
                 notices.insert(scoped_key(listing.id()), listing);
+            }
+            if let Event::LifecycleSignal { origin, target, .. } = event {
+                lifecycles.insert((origin.clone(), scoped_key(target.id())), target);
             }
             if let Event::BookSnapshot {
                 origin, listing, ..
@@ -1174,6 +1539,17 @@ impl Fold {
             } = event
             {
                 if let Err(reason) = self.own(origin, order_id, client_order_id) {
+                    *self.refusals.entry(reason).or_default() += 1;
+                }
+            }
+            if let Event::OrderDispatched {
+                client_order_id,
+                origin,
+                outcome: DispatchOutcome::PreSendRefused | DispatchOutcome::VenueRejected,
+                ..
+            } = event
+            {
+                if let Err(reason) = self.rejected_own(t, origin, client_order_id, &mut out) {
                     *self.refusals.entry(reason).or_default() += 1;
                 }
             }
@@ -1212,25 +1588,31 @@ impl Fold {
                 }
                 self.live.insert(origin.clone());
                 self.last.insert(key.clone(), price.clone());
-                if let Some(w) = self.windows.get_mut(&key) {
-                    for trial in &mut w.trials {
-                        if trial.own || trial.action.mode.immediate() {
+                if let Some(w) = self.windows.get_mut(&key).filter(|_| qty.is_positive()) {
+                    // An observed print strictly through the price is a distinct event
+                    // from a queue fill. A trade at the price says nothing about priority.
+                    let at = Limit(price.clone());
+                    let above = w
+                        .bids
+                        .range((Bound::Excluded((at.clone(), u64::MAX)), Bound::Unbounded));
+                    let below = w.offers.range(..(at, u64::MIN));
+                    for (_, serial) in above.chain(below) {
+                        let Some(trial) = w.trials.get_mut(serial) else {
                             continue;
-                        }
-                        // An observed print strictly through the price is a distinct event
-                        // from a queue fill. A trade at the price says nothing about priority.
-                        let a = &trial.action;
-                        let through = price.compare(&a.limit)
-                            == if a.side == Side::Buy {
-                                Cmp::Less
-                            } else {
-                                Cmp::Greater
-                            };
-                        if through && a.at.monotonic_ns < now && qty.is_positive() {
+                        };
+                        if trial.action.at.monotonic_ns < now
+                            && trial.through.compare(&trial.action.quantity) == Cmp::Less
+                        {
+                            trial.through = trial.through.add(qty);
                             trial.flow.push_back((now, t.cut, qty.clone()));
                         }
                     }
                 }
+            }
+        }
+        for (market, listing) in lifecycles {
+            if listing_stopped(view, &market.0, listing) {
+                self.censor(&market, t.cut, &mut out);
             }
         }
         for (key, listing) in notices {
@@ -1246,72 +1628,71 @@ impl Fold {
             self.grade(view, listing, t.cut, &mut out);
         }
         for (key, listing) in updates {
-            let Some(book) = view.book(&key.0, listing) else {
+            if listing_stopped(view, &key.0, listing) {
                 self.censor(&key, t.cut, &mut out);
                 continue;
-            };
-            // A receipt that left the standing book as it was (a top-of-book
-            // quote, another socket's copy, a redelivered update) is no
-            // change to it: the paths standing on that book go on.
-            if book.cut != t.cut {
-                continue;
             }
-            let depth = Depth::at(book);
-            if self.windows.get(&key).is_some_and(|w| {
-                w.stream != book.stream_id
-                    || w.epoch != book.epoch
-                    || w.run != book.sequence_run()
-                    || w.stamp > now
-            }) {
+            if let Some(book) = view.book(&key.0, listing) {
+                // If this listing upgraded from top-of-book to full depth,
+                // close the top-of-book window first.
+                if self
+                    .windows
+                    .get(&key)
+                    .is_some_and(|w| w.extent != BookExtent::Full)
+                {
+                    self.censor(&key, t.cut, &mut out);
+                }
+                // A receipt that left the standing full book as it was (a
+                // top-of-book quote, another socket's copy, a redelivered
+                // update) is no change to it: the paths on that book go on.
+                if book.cut != t.cut {
+                    continue;
+                }
+                let depth = Depth::at(book);
+                self.advance_window(
+                    view,
+                    t,
+                    &key,
+                    listing,
+                    BookExtent::Full,
+                    book.stream_id,
+                    book.epoch,
+                    book.sequence_run(),
+                    book.cut,
+                    depth,
+                    now,
+                    &mut out,
+                );
+            } else if let Some(top) = view.top_quote(&key.0, listing) {
+                // If a full book was standing and left, end its paths before
+                // considering the surviving top-of-book quote.
+                if self
+                    .windows
+                    .get(&key)
+                    .is_some_and(|w| w.extent == BookExtent::Full)
+                {
+                    self.censor(&key, t.cut, &mut out);
+                }
+                if top.cut != t.cut {
+                    continue;
+                }
+                let depth = Depth::top(top);
+                self.advance_window(
+                    view,
+                    t,
+                    &key,
+                    listing,
+                    BookExtent::Top,
+                    top.stream_id,
+                    top.epoch,
+                    None,
+                    top.cut,
+                    depth,
+                    now,
+                    &mut out,
+                );
+            } else {
                 self.censor(&key, t.cut, &mut out);
-            }
-            let w = self.windows.entry(key.clone()).or_insert_with(|| Window {
-                stream: book.stream_id,
-                epoch: book.epoch,
-                run: book.sequence_run(),
-                stamp: now,
-                depth: depth.clone(),
-                venue: None,
-                lot: None,
-                trials: Vec::new(),
-            });
-            let mut terms = Terms {
-                venue: w.venue.as_deref(),
-                unpriced: &mut self.unpriced,
-            };
-            for trial in &mut w.trials {
-                // Close strict earlier horizons against the book which actually stood
-                // then. The following update proves continuity; it is not the old price.
-                if let Some(before) = now.checked_sub(1) {
-                    trial.emit(&mut terms, before, t.cut, &w.depth, false, &mut out);
-                }
-                // The window was closed above if its clock ran backwards, so
-                // every standing trial was issued at or before this instant.
-                let elapsed = now.checked_sub(trial.action.at.monotonic_ns);
-                if let (true, Some(elapsed)) = (trial.update(&depth), elapsed) {
-                    // The fillable quantity fell at this instant: the fill at
-                    // every later delay follows from this row and the next.
-                    out.push(Emitted::Label(Box::new(tagged(
-                        trial.id,
-                        trial.fill(&mut terms),
-                        t.cut,
-                        elapsed,
-                        false,
-                        t.cut,
-                        true,
-                    ))));
-                }
-                trial.emit(&mut terms, now, t.cut, &depth, false, &mut out);
-            }
-            w.trials
-                .retain(|trial| trial.cursor < trial.action.horizons.len());
-            w.depth = depth;
-            w.stamp = now;
-            if view.payout_fix(listing).is_some() {
-                continue;
-            }
-            if let Err(reason) = self.launch(view, t, book, &key, &mut out) {
-                *self.refusals.entry(reason).or_default() += 1;
             }
         }
         Ok(out)

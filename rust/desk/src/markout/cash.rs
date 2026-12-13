@@ -5,7 +5,7 @@
 use exact::{
     amount::Rounding,
     fees::{accumulator_step, cumulative_step, raw_quadratic_fee, FeeSchedule, FillTerm},
-    funding::{fill_debit, spot_exchange, AwardFunding},
+    funding::{binary_unit_outlay as binary_outlay, fill_debit, spot_exchange, AwardFunding},
     num::Q,
     opt::Opt,
     schema::{BookLevel, Side},
@@ -135,23 +135,40 @@ impl Venue {
         }
         let terms = self.terms();
         let mut fills = Vec::with_capacity(slices.len());
-        match self {
-            Self::Claim(_) => {
-                let funding = terms.award_funding()?;
-                if closing && !matches!(funding, AwardFunding::Complement { .. }) {
-                    return Err("closing order needs a returned collateral".into());
+        let complement_full = match self {
+            Self::Claim(_) => match terms.award_funding()? {
+                AwardFunding::Complement { full } => {
+                    for slice in slices {
+                        fills.push(FillTerm {
+                            qty: slice.qty.clone(),
+                            yes_price: slice.price.clone(),
+                            outlay_price: some(
+                                binary_outlay(side, &slice.price, &full),
+                                "price outside native payout range",
+                            )?,
+                        });
+                    }
+                    Some(full)
                 }
-                for slice in slices {
-                    fills.push(FillTerm {
-                        qty: slice.qty.clone(),
-                        yes_price: slice.price.clone(),
-                        outlay_price: some(
-                            funding.outlay(side, &slice.price),
-                            "price outside native payout range",
-                        )?,
-                    });
+                AwardFunding::Premium { multiplier } => {
+                    let expected_side = if closing { Side::Sell } else { Side::Buy };
+                    if side != expected_side {
+                        return Err("paid-premium claims open on buy and close on sell".into());
+                    }
+                    let funding = AwardFunding::Premium { multiplier };
+                    for slice in slices {
+                        fills.push(FillTerm {
+                            qty: slice.qty.clone(),
+                            yes_price: slice.price.clone(),
+                            outlay_price: some(
+                                funding.outlay(Side::Buy, &slice.price),
+                                "price outside native payout range",
+                            )?,
+                        });
+                    }
+                    None
                 }
-            }
+            },
             Self::Delivery(_, exchange) => {
                 if exchange.fee_asset != exchange.quote {
                     return Err("charge asset differs from the quote asset".into());
@@ -166,18 +183,19 @@ impl Venue {
                         },
                     });
                 }
+                None
             }
-        }
+        };
         let fees = role_fees(terms, &fills, std::iter::repeat_n(role, fills.len()))?;
         let grid = &terms.balance_grid;
         let mut cash = Q::zero();
         for (fill, fee) in fills.iter().zip(&fees) {
             match self {
                 Self::Claim(_) => {
-                    let unit = if closing {
-                        fill.outlay_price.sub(terms.binary_unit()?)
-                    } else {
-                        fill.outlay_price.clone()
+                    let unit = match (&complement_full, closing) {
+                        (Some(full), true) => fill.outlay_price.sub(full),
+                        (None, true) => fill.outlay_price.neg(),
+                        (_, false) => fill.outlay_price.clone(),
                     };
                     cash = cash.sub(&fill_debit(&fill.qty, &unit, fee, grid));
                 }
