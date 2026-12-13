@@ -322,9 +322,16 @@
           "file": "sources/b201f4c66a86b4760d900cb72c03bbe9ff4a047719214d13f5425f661e249539.md",
           "from": "The number of accounts to display per page.",
           "through": "Use the `cursor` parameter"
+        },
+        {
+          "doc_key": "coinbase_rest_cfm_sweeps",
+          "sha256": "adc5e7c4b60b867d97e99d60fcb929ffa57569ae882a4318cd906a39979a7f79",
+          "file": "sources/adc5e7c4b60b867d97e99d60fcb929ffa57569ae882a4318cd906a39979a7f79.md",
+          "from": "Get pending and processing sweeps of funds",
+          "through": "FCM wallet to USD Spot wallet"
         }
       ],
-      "why": "Coinbase genesis cash conservation requires both /v2/accounts/{uuid}/transactions (`rest/transactions`) across all wallets and /api/v3/brokerage/orders/historical/fills (`rest/fills`, carrying quote-sized commissions) to reach EOF.",
+      "why": "Coinbase genesis cash conservation requires both /v2/accounts/{uuid}/transactions (`rest/transactions`) across all wallets and /api/v3/brokerage/orders/historical/fills (`rest/fills`, carrying quote-sized commissions) to reach EOF. This establishes the history of an account's spot wallets only. The futures (FCM) wallet's cash history is not served by this API: /api/v3/brokerage/cfm/sweeps (`rest/cfm_sweeps`) lists pending and processing sweeps, not completed ones, and no endpoint here lists that wallet's settlement variation or completed transfers, so no stream is required for it and its history is not established.",
       "scope": {
         "role": null,
         "when": []

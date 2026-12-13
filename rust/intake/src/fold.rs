@@ -985,28 +985,6 @@ impl Fold {
                                                     window: ReconciliationWindow::CompleteTraversal,
                                                 });
                                             }
-                                            // Coinbase's `/orders/historical/fills` returns both spot and
-                                            // US CFTC `-CDE` futures fills, so completing `rest/fills`
-                                            // also closes fill traversal for the segregated `{account}:fcm` ledger.
-                                            if origin == "coinbase" && channel == "rest/fills" {
-                                                let fcm_acct = format!("{account}:fcm");
-                                                if self.view.accounts().values().any(|l| {
-                                                    l.origin == "coinbase" && l.account == fcm_acct
-                                                }) {
-                                                    decoded.push(Event::HistoryWindow {
-                                                        origin: origin.clone(),
-                                                        account: fcm_acct,
-                                                        asset: codec::num::usd_asset(),
-                                                        stream: channel.clone(),
-                                                        required_streams: vec![
-                                                            "rest/cfm_sweeps".to_owned(),
-                                                            "rest/fills".to_owned(),
-                                                        ],
-                                                        window:
-                                                            ReconciliationWindow::CompleteTraversal,
-                                                    });
-                                                }
-                                            }
                                         }
                                         Err(err) => {
                                             stats.errors += 1;

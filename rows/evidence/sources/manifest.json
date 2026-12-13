@@ -2,8 +2,8 @@
   "schema_version": 2,
   "generated_utc": "2026-12-07T22:15:55+00:00",
   "note": "Every file in sources/ is the exact whole issuer document as fetched, named by its SHA-256 digest. Cited passages in rows.json are [byte_start, byte_end) spans of these exact bytes.",
-  "document_count": 392,
-  "total_bytes": 22163642,
+  "document_count": 393,
+  "total_bytes": 22169457,
   "documents": [
     {
       "doc_key": "forecastex_cfbtc",
@@ -7438,6 +7438,18 @@
       "http_or_ftp_status": 200,
       "content_type": "text/html",
       "bytes": 107117
+    },
+    {
+      "doc_key": "coinbase_rest_cfm_sweeps",
+      "sha256": "adc5e7c4b60b867d97e99d60fcb929ffa57569ae882a4318cd906a39979a7f79",
+      "file": "adc5e7c4b60b867d97e99d60fcb929ffa57569ae882a4318cd906a39979a7f79.md",
+      "origin": "coinbase",
+      "issuer": "Coinbase Derivatives Exchange (CDE)",
+      "url": "https://docs.cdp.coinbase.com/api-reference/advanced-trade-api/rest-api/futures/list-futures-sweeps.md",
+      "fetched_utc": "2026-12-13T21:50:00+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/markdown; charset=utf-8",
+      "bytes": 5815
     }
   ]
 }

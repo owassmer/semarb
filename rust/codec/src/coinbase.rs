@@ -12,7 +12,7 @@ use exact::name::{Agreement, Quantity, Scoped, Source};
 use exact::num::{Sign, Q};
 use exact::schema::{Param, ParamValue, Side};
 use serde_json::Value;
-use view::{Event, OrderIntent, ReconciliationWindow};
+use view::{Event, OrderIntent};
 
 use crate::num::{asset, parse_q_value, parse_rfc3339, usd_asset};
 use crate::DecodeError;
@@ -1052,14 +1052,8 @@ fn decode_cfm_sweeps(
                 params,
             });
         }
-        events.push(Event::HistoryWindow {
-            origin: ORIGIN.to_owned(),
-            account: format!("{account}:fcm"),
-            asset: usd_asset(),
-            stream: channel.to_owned(),
-            required_streams: vec!["rest/cfm_sweeps".to_owned(), "rest/fills".to_owned()],
-            window: ReconciliationWindow::CompleteTraversal,
-        });
+        // The reply lists the sweeps that are pending or processing. It is not a history of the
+        // futures wallet's transfers, so it completes no traversal.
         return Ok(events);
     }
     if let Some(err_str) = val
@@ -1428,8 +1422,7 @@ mod tests {
     fn decode_cfm_sweeps_handles_empty_pending_403_and_rejects_malformed() {
         let empty =
             decode("rest/cfm_sweeps", "acct", 0, br#"{"sweeps":[]}"#).expect("empty sweeps");
-        assert_eq!(empty.len(), 1);
-        assert!(matches!(empty[0], Event::HistoryWindow { .. }));
+        assert!(empty.is_empty(), "open requests only: no traversal is completed");
 
         let pending = decode(
             "rest/cfm_sweeps",
@@ -1438,9 +1431,8 @@ mod tests {
             br#"{"sweeps":[{"id":"sw-1","status":"PENDING","requested_amount":{"value":"25.50","currency":"USD"}}]}"#,
         )
         .expect("pending sweep");
-        assert_eq!(pending.len(), 2);
+        assert_eq!(pending.len(), 1);
         assert!(matches!(pending[0], Event::AccountTerms { .. }));
-        assert!(matches!(pending[1], Event::HistoryWindow { .. }));
 
         let denied = decode(
             "rest/cfm_sweeps",
