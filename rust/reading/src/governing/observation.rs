@@ -207,6 +207,7 @@ impl Basis {
                     bit(yes)
                 }
                 Input::Measurement
+                | Input::Proposition
                 | Input::Boundary { .. }
                 | Input::Participant { .. }
                 | Input::Structured

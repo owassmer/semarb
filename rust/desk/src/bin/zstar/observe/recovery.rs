@@ -43,8 +43,8 @@ fn approve(input:&mut impl BufRead,expected:&str)->Result<(),String>{
     Ok(())
 }
 
-pub(super) fn status(dir:&Path,bytes:&[u8],journal:&Journal,next:u64)->Result<Value,String>{
-        let plan=sha256_bytes(bytes);
+pub(super) fn status(dir:&Path,journal:&Journal,next:u64,program:&Program)->Result<Value,String>{
+        let plan=program.plan_sha256();
         let tape=journal.tape_identity();
         let cut=journal.desk().view().cut_u64();
         let path=dir.join(".rolling-pending");
@@ -57,13 +57,21 @@ pub(super) fn status(dir:&Path,bytes:&[u8],journal:&Journal,next:u64)->Result<Va
         let prior=history.next_back();
         let p=digest_hex(&plan);let t=digest_hex(&tape);
         let now=journal.desk().view().last_stamp().ok_or("empty rolling journal")?.wall_ns;
-        Ok(json!({"plan":p,"tape":t,"cut":cut,"issues":issues,"reconciled":true,"last_issue":prior.map(|x|x.0),"last_before_ns":prior.map(|x|x.1),"recovered_issue":recovered,"next_before_ns":next,"missed":now.max(tape::clock::now().wall_ns)>=next}))
+        Ok(json!({
+            "plan":p, "tape":t, "cut":cut, "issues":issues,
+            "empty_windows":journal.empty_windows(plan).collect::<Vec<_>>(),
+            "reconciled":true, "last_issue":prior.map(|x|x.0),
+            "last_before_ns":prior.map(|x|x.1), "recovered_issue":recovered,
+            "next_before_ns":next, "missed":now.max(tape::clock::now().wall_ns)>=next,
+            "completion_protocol":program.completion_protocol()?,
+        }))
 }
 impl<'a> Guard<'a>{
-    pub(super) fn start(dir:&'a Path, bytes:&[u8],journal:&Journal,next:u64,output:&mut impl Write)->Result<Self,String>{
-        let startup=status(dir,bytes,journal,next)?;
+    pub(super) fn start(dir:&'a Path, bytes:&[u8],journal:&Journal,next:u64,program:&Program,output:&mut impl Write)->Result<Self,String>{
+        let plan=program.plan_sha256();
+        if sha256_bytes(bytes)!=plan {return Err("plan differs from parsed program".into());}
+        let startup = status(dir, journal, next, program)?;
         if startup["missed"]!=false {return Err(format!("missed rolling issue ending {next}"));}
-        let plan=sha256_bytes(bytes);
         let tape=journal.tape_identity();
         let cut=journal.desk().view().cut_u64();
         let path=dir.join(".rolling-pending");
@@ -102,5 +110,68 @@ impl<'a> Guard<'a>{
         let expected="FOLLOW a b 17\n";
         assert!(approve(&mut expected.as_bytes(),expected).is_ok());
         for input in ["","FOLLOW a b 17","FOLLOW b a 17\n","FOLLOW a b 18\n"]{assert!(approve(&mut input.as_bytes(),expected).is_err());}
+    }
+
+    #[test]
+    fn reconciliation_and_startup_bind_completion_to_the_replayed_program() -> Result<(), String> {
+        use tape::{
+            clock::Stamp,
+            record::{Direction, Record},
+            retention::StorageClass,
+            store::{TapeConfig, TapeWriter},
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "issuer-status-{}-{}", std::process::id(), tape::clock::now().monotonic_ns
+        ));
+        let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).unwrap();
+        let first = 1_796_745_600_000_000_000_u64;
+        let record = Record::Frame {
+            origin: "issuer_document".into(),
+            channel: "https://weather.com/kalshi/api/climate/primary?date=2026-12-04".into(),
+            stream_id: 1, kind: 200, direction: Direction::In, account: String::new(),
+            payload: include_bytes!("../../../../../reading/tests/fixtures/2026-12-04.json").to_vec(),
+        };
+        let stamp = Stamp { wall_ns: first, monotonic_ns: writer.next_seq().0 };
+        writer.append_batch_stamped(vec![(stamp, record, StorageClass::Permanent)]).unwrap();
+        let mut journal = Journal::audit(&dir, None)?;
+        let mut raw = json!({
+            "schema":4,"role":"public","first_ns":first,"period_ns":100,"width_ns":100,
+            "cadence_ns":100,"windows_per_period":1,"risk":"1/20","floor":"1/2",
+            "contamination":"1/2","learning_rate":0.001,"claims":[],"payouts":[],
+            "group":{"unit":["asset","USD"],"buy":true,"lots":1,"condition":"limit_ioc","native":true,"sweep":true},
+            "portfolio":{"estimator_sha256":vec![3u8;32],"horizon_ns":600,"orders":[],"groups":[],"scenarios":[],
+                "transport":{"write_ns":1,"arrival_ns":2,"max_age_ns":2,"issuer_clock_error_ns":0,
+                    "drift":"1","displacement":"1","late_or_rejected":"1","unpaid_at_horizon":"1",
+                    "paid_drift":"1","opportunity_cost":"0",
+                    "receipt_clock":{"origins":["ibkr"],"max_lag_ns":1,"violation":"1"}}}
+        });
+        let bytes = serde_json::to_vec(&raw).unwrap();
+        let program = Program::parse(&bytes)?;
+        let next = program.reconcile_rolling(&mut journal)?;
+        let row = status(&dir, &journal, next, &program)?;
+        assert_eq!(row["plan"], digest_hex(&sha256_bytes(&bytes)));
+        assert_eq!(row["completion_protocol"]["without_receipt_clock"]["discount"], "4");
+        assert_eq!(row["completion_protocol"]["with_receipt_clock"]["discount"], "5");
+        assert_eq!(row["completion_protocol"]["can_earn_positive_completion"], false);
+        assert_eq!(row["completion_protocol"]["ordinary_rank"]["single_rank_floor_ceiling"], "0");
+
+        raw["portfolio"]["transport"]["paid_drift"] = json!("1/4");
+        raw["rank_drift"] = json!("1/8");
+        let other = Program::parse(&serde_json::to_vec(&raw).unwrap())?;
+        let other_next = other.reconcile_rolling(&mut journal)?;
+        let other_row = status(&dir, &journal, other_next, &other)?;
+        let protocol = &other_row["completion_protocol"];
+        assert_eq!(protocol["paid_ceiling"], "3/4");
+        assert_eq!(protocol["ordinary_rank"]["single_rank_floor_ceiling"], "3/8");
+        assert_eq!(protocol["without_receipt_clock"]["can_earn_positive_completion_without_paid_history"], false);
+        let mut output = Vec::new();
+        let start = Guard::start(&dir, &bytes, &journal, next, &other, &mut output);
+        assert!(matches!(start, Err(e) if e == "plan differs from parsed program"));
+        assert!(output.is_empty());
+        assert!(!dir.join(".rolling-lock").exists());
+        raw["portfolio"]["transport"]["paid_drift"] = json!("2");
+        assert!(Program::parse(&serde_json::to_vec(&raw).unwrap()).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+        Ok(())
     }
 }

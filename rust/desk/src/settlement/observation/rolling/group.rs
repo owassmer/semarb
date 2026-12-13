@@ -30,12 +30,64 @@ pub(super) struct Group {
 }
 mod native;
 
+/// Only a demonstrated exclusion can discharge the obligation to issue.
+/// A missing premise may hide a member of the registered population.
+enum Exclusion {
+    Outside(&'static str),
+    Evidence(String),
+}
+
+impl From<String> for Exclusion {
+    fn from(reason: String) -> Self {
+        Self::Evidence(reason)
+    }
+}
+
+impl Exclusion {
+    fn reason(&self) -> &str {
+        match self {
+            Self::Outside(reason) => reason,
+            Self::Evidence(reason) => reason,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Cohorts {
+    pub(super) sets: Vec<Selection>,
+    incomplete: Option<String>,
+    depends_on_depth: bool,
+}
+
 struct Candidate {
     order: PublicOrder,
     request: Request,
     margin: Q,
 }
 impl Group {
+    pub(super) fn presence(
+        &self,
+        plan: &Schedule,
+        view: &View,
+        end: u64,
+    ) -> Result<Presence, String> {
+        if view.resolved_listings().len() == 0 && view.books().is_empty() {
+            return Ok(Presence::Excluded {
+                depends_on_depth: false,
+            });
+        }
+        let result = self.cohorts(plan, view, end, &mut Vec::new())?;
+        if !result.sets.is_empty() {
+            return Ok(Presence::Eligible);
+        }
+        if let Some(reason) = result.incomplete {
+            return Err(reason);
+        }
+        Ok(Presence::Excluded {
+            depends_on_depth: result.depends_on_depth,
+        })
+    }
+
     pub(super) fn validate(&self) -> Result<(), String> {
         super::super::super::response::time_in_force(&self.condition)?;
         if self.lots == 0
@@ -48,6 +100,32 @@ impl Group {
         }
         Ok(())
     }
+    fn eligible_member(
+        &self,
+        view: &View,
+        b: &Binder<'_>,
+        key: &Key,
+        end: u64,
+    ) -> Result<(Listing, crate::economic::shadow::Settlement), Exclusion> {
+        let id = Agreement::of(Scoped::of(&key.0, &key.1));
+        let fix = view.payout_fix(&id);
+        if fix.is_some_and(|f| !f.preliminary && !f.disputed) || close(view, &id)? < end {
+            return Err(Exclusion::Outside("closed before decision deadline"));
+        }
+        if fix.is_some() {
+            return Err(Exclusion::Evidence("unresolved determination".into()));
+        }
+        let l = view
+            .listing(&id)
+            .ok_or_else(|| "missing declared member".to_owned())?;
+        let law = crate::economic::shadow::settlement(view, &l)?;
+        if !named(law.asset.id(), &self.unit) {
+            return Err(Exclusion::Outside("different native currency"));
+        }
+        b.authority(key)?;
+        Ok((l, law))
+    }
+
     fn member(
         &self,
         view: &View,
@@ -55,17 +133,9 @@ impl Group {
         key: &Key,
         end: u64,
         trigger: bool,
-    ) -> Result<(Listing, Q, Q), String> {
-        let id = Agreement::of(Scoped::of(&key.0, &key.1));
-        if view.payout_fix(&id).is_some() || close(view, &id)? < end {
-            return Err("closed before decision deadline".into());
-        }
-        let l = view.listing(&id).ok_or("missing declared member")?;
-        let (asset, full) = crate::economic::shadow::public_payout(view, &l)?;
-        if !named(asset.id(), &self.unit) {
-            return Err("different native currency".into());
-        }
-        b.authority(key)?;
+    ) -> Result<(Listing, Q, Q), Exclusion> {
+        let (l, law) = self.eligible_member(view, b, key, end)?;
+        let full = law.binary_unit()?.clone();
         let (adverse, favorable) = if self.buy {
             (Q::zero(), full)
         } else {
@@ -74,9 +144,11 @@ impl Group {
         if trigger {
             let projection = b
                 .publication(std::slice::from_ref(key))?
-                .ok_or("no unambiguous current public image")?;
+                .ok_or_else(|| "no unambiguous current public image".to_owned())?;
             if projection.ordinary.iter().any(|row| row[0] == adverse) {
-                return Err("ordinary image includes adverse endpoint".into());
+                return Err(Exclusion::Outside(
+                    "ordinary image includes adverse endpoint",
+                ));
             }
         }
         Ok((l, adverse, favorable))
@@ -117,9 +189,8 @@ impl Group {
                     listings.push(Some(listing));
                     adverse.push(low);
                 }
-                Err(reason) => {
-                    report.push(json!({"stage":"membership","listing":key,"refused":reason}))
-                }
+                Err(reason) => report
+                    .push(json!({"stage":"membership","listing":key,"refused":reason.reason()})),
             }
         }
         if claims.is_empty() {
@@ -194,13 +265,17 @@ impl Group {
                 };
                 let terms = b.terms(&offer.origin, key)?;
                 let cash = bound.debits.values().next().ok_or("missing order debit")?;
+                let complement = if self.buy {
+                    None
+                } else {
+                    Some(terms.binary_unit()?)
+                };
                 let margin = ordinary
                     .iter()
                     .map(|row| {
-                        let unit = if self.buy {
-                            row[claim].clone()
-                        } else {
-                            terms.full_payout.sub(&row[claim])
+                        let unit = match complement {
+                            None => row[claim].clone(),
+                            Some(full) => full.sub(&row[claim]),
                         };
                         quantity.mul(&unit).sub(cash)
                     })
@@ -270,6 +345,7 @@ impl Group {
             }
         }
         Ok(PublicMenu {
+            deliveries: vec![],
             residual_grade,
             orders,
             alternatives,

@@ -449,14 +449,12 @@ pub fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>
         venue,
         raw,
         product,
-        page,
+        mut page,
         declaration,
         receipt,
     } = document(channel, account, payload)?;
-    let rows = page["complex_contracts"]
-        .as_array()
-        .expect("validated rows");
-    let source = declaration.version().source.clone();
+    let membership = page["complex_contracts"].take();
+    let rows = membership.as_array().expect("validated rows");
     let mut events = vec![declaration.into_event(), receipt.into_event()];
     let series = Agreement::of(Scoped::of(b"ibkr FORECASTX product", raw.as_bytes()));
     events.push(Event::AgreementTerms {
@@ -466,9 +464,9 @@ pub fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>
     let mut ids = BTreeSet::new();
     let mut groups = BTreeSet::new();
     for row in rows {
-        let contracts = row["contracts"]
-            .as_array()
-            .ok_or_else(|| error("missing contracts"))?;
+        let mut terms = row.clone();
+        let constituents = terms["contracts"].take();
+        let contracts = constituents.as_array().ok_or_else(|| error("missing contracts"))?;
         for c in contracts {
             let exchange = c["exchange"]
                 .as_str()
@@ -515,25 +513,34 @@ pub fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>
                                 value: unix_secs_instant("ibkr", last),
                             },
                         ),
-                        param(
-                            "contract list",
-                            ParamValue::Source {
-                                source: source.clone(),
-                            },
-                        ),
                     ],
                 });
             }
+            // The membership of a calendar changes as other contracts
+            // open and expire. A conId is governed by the enclosing product,
+            // this quote row's terms and its own constituent, all co-received
+            // with the intact page. Changes to any of those fields compete
+            // on the same identity, including changes to its paired conId.
+            let body = serde_json::to_vec(&(&page, &terms, c))
+                .map_err(|_| error("native contract projection"))?;
             for (native, other, side) in [(yes, no, "YES"), (no, yes, "NO")] {
                 if !ids.insert(native) {
                     return Err(error("duplicate native conid"));
                 }
+                let source = Source::of(Scoped::of(
+                    b"ibkr native contract",
+                    native.to_string().as_bytes(),
+                ));
+                events.push(
+                    RetainedSourceDocument::from_bytes(source.clone(), body.clone()).into_event(),
+                );
                 let question_source = Source::of(Scoped::of(
                     b"ibkr contract question",
                     native.to_string().as_bytes(),
                 ));
                 let mut params = vec![
                     integer("paired conid", other),
+                    param("contract list", ParamValue::Source { source }),
                     label("side", side),
                     param(
                         "event",
@@ -672,14 +679,28 @@ mod tests {
         page["complex_contracts"][0]["ask_yes"] = Value::from(0.50);
         let second = read(&serde_json::to_vec(&page).expect("quote update"));
         assert!(first.0 == second.0 && first.1 == second.1 && first.2 != second.2);
+        let native_source = Source::of(Scoped::of(b"ibkr native contract", b"954591520"));
+        let mut expanded = page.clone();
+        let mut sibling = expanded["complex_contracts"][0].clone();
+        sibling["contracts"][0]["conid_yes"] = 954591530.into();
+        sibling["contracts"][0]["conid_no"] = 954591535.into();
+        expanded["complex_contracts"].as_array_mut().unwrap().push(sibling);
+        apply(&mut view, 1, &serde_json::to_vec(&expanded).unwrap());
+        let native = view.source_lineage(&native_source).unwrap();
+        assert_eq!(native.revisions.len(), 1);
+        assert!(!native.has_conflict());
         page["complex_contracts"][0]["contracts"][0]["restricted"] = Value::Bool(true);
         let third = read(&serde_json::to_vec(&page).expect("restriction"));
         assert!(first.0 == third.0 && first.1 != third.1 && second.2 != third.2);
         apply(
             &mut view,
-            1,
+            2,
             &serde_json::to_vec(&page).expect("restriction"),
         );
+        assert!(view.source_lineage(&native_source).unwrap().has_conflict());
+        assert!(!view.source_lineage(&Source::of(Scoped::of(
+            b"ibkr native contract", b"954591530"
+        ))).unwrap().has_conflict());
         let second_source = Source::of(Scoped::of(CONTRACT_SOURCE, b"independent"));
         view.apply(
             2,

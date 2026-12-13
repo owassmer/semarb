@@ -77,6 +77,7 @@ pub(crate) fn decode_capture_stream_closed(payload: &[u8]) -> Result<(String, u6
 fn decode_capture_session_environment(
     view: &View,
     stamp: Stamp,
+    account: &str,
     payload: &[u8],
 ) -> Result<Vec<Event>, DecodeError> {
     let err = |detail: &str| DecodeError::new("capture", "session/environment", detail);
@@ -95,6 +96,9 @@ fn decode_capture_session_environment(
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| err("session/environment missing account"))?;
+    if native_account != account {
+        return Err(err("session/environment foreign account"));
+    }
     let host = val
         .get("host")
         .and_then(Value::as_str)
@@ -149,6 +153,9 @@ pub struct Fold {
     view: View,
     count: Count,
     decoder: SessionDecoder,
+    // A delivery gap can be repaired on its socket. A disconnected socket
+    // cannot publish again, even if a prepared snapshot arrives late.
+    closed_streams: std::collections::BTreeMap<String, std::collections::BTreeSet<u64>>,
     run:Option<(u64,u64)>,
     history: crate::history::HistoryCompiler,
     blob_store: Option<BlobStore>,
@@ -252,6 +259,7 @@ impl Fold {
             view: View::new(),
             count: Count::default(),
             decoder: SessionDecoder::new(),
+            closed_streams: Default::default(),
             run:None,
             history: crate::history::HistoryCompiler::default(),
             blob_store: None,
@@ -391,6 +399,7 @@ impl Fold {
             Record::Began { run_id,.. } => {
                 self.run=Some((cut,*run_id));
                 self.count.began += 1;
+                self.closed_streams.clear();
                 self.history.end_session();
                 if self.count.began > 1 {
                     let _ = self.view.retire_all_session_books();
@@ -422,6 +431,23 @@ impl Fold {
                     .or_default();
                 stats.bytes += u64::try_from(payload.len()).expect("len fits u64");
                 match direction {
+                    _ if self
+                        .closed_streams
+                        .get(origin)
+                        .is_some_and(|ids| ids.contains(stream_id)) =>
+                    {
+                        match direction {
+                            Direction::In => stats.frames_in += 1,
+                            Direction::Out => stats.frames_out += 1,
+                        }
+                        stats.errors += 1;
+                        self.view.advance(cut, stamp);
+                        decode_error = Some(DecodeError::new(
+                            origin,
+                            channel,
+                            "receipt after stream closure",
+                        ));
+                    }
                     Direction::In | Direction::Out
                         if origin == "capture"
                             && matches!(
@@ -446,19 +472,43 @@ impl Fold {
                     }
                     Direction::Out => {
                         stats.frames_out += 1;
-                        if let Some((listing,extent)) = self.decoder
-                            .observe_outbound(origin, channel, *stream_id, payload) {
-                            self.view.retire_subscription(origin,*stream_id,&listing,extent);
+                        for (listing, extent) in self
+                            .decoder
+                            .observe_outbound(origin, channel, *stream_id, payload)
+                        {
+                            self.view
+                                .retire_subscription(origin, *stream_id, &listing, extent);
                         }
                         self.view.advance(cut, stamp);
                     }
                     Direction::In => {
                         stats.frames_in += 1;
-                        if origin == "capture" && channel == "stream/closed" {
+                        if origin == "capture" && channel == crate::entry::CHANNEL {
+                            match crate::entry::accept(&mut self.view, env, self.run) {
+                                Ok(event) => {
+                                    stats.events += 1;
+                                    if keep(&event) {
+                                        self.view.apply(cut, stamp, &event);
+                                    } else {
+                                        self.view.advance(cut, stamp);
+                                    }
+                                    events.push(event);
+                                }
+                                Err(reason) => {
+                                    self.view.advance(cut, stamp);
+                                    stats.errors += 1;
+                                    decode_error = Some(DecodeError::new(origin, channel, reason));
+                                }
+                            }
+                        } else if origin == "capture" && channel == "stream/closed" {
                             match decode_capture_stream_closed(payload) {
                                 Ok((native_origin, closed_sid)) => {
                                     self.decoder.close_stream(&native_origin, closed_sid);
                                     self.view.retire_stream_books(&native_origin, closed_sid);
+                                    self.closed_streams
+                                        .entry(native_origin)
+                                        .or_default()
+                                        .insert(closed_sid);
                                     self.view.advance(cut, stamp);
                                 }
                                 Err(err) => {
@@ -494,7 +544,9 @@ impl Fold {
                             }
                             self.view.advance(cut,stamp);
                         } else if origin == "capture" && channel == "session/environment" {
-                            match decode_capture_session_environment(&self.view, stamp, payload) {
+                            match decode_capture_session_environment(
+                                &self.view, stamp, account, payload,
+                            ) {
                                 Ok(env_events) => {
                                     stats.events +=
                                         u64::try_from(env_events.len()).expect("len fits u64");
@@ -536,8 +588,16 @@ impl Fold {
                                     .map(|state| (decoded, state, print)));
                             match delivery {
                                 Ok((mut decoded, delivery, print)) => {
-                                    trade=print;
-                                    reportable=self.decoder.take_reportable();
+                                    self.decoder.retain_subscribed(
+                                        origin,
+                                        *stream_id,
+                                        &mut decoded,
+                                    );
+                                    trade = print;
+                                    reportable = self.decoder.take_reportable();
+                                    if let Some((listing, extent)) = self.decoder.take_retired_subscription() {
+                                        self.view.retire_subscription(origin, *stream_id, &listing, extent);
+                                    }
                                     if delivery.retire {
                                         self.view.retire_stream_books(origin, *stream_id);
                                     }
@@ -642,6 +702,7 @@ impl Fold {
                                         }
                                     }
                                 }
+                                self.history.retain_new_statement_facts(origin, channel, payload, &mut decoded);
                                 let compile_accounting = decoded.iter().any(|event| {
                                     matches!(
                                         event,
@@ -722,8 +783,17 @@ impl Fold {
                     }
                 }
             }
-            Record::EconomicDecision { .. } => {
+            Record::EconomicDecision { cut: valuation, .. } => {
                 self.count.economic_decisions += 1;
+                // Joining the decision to the currently eligible component
+                // prevents a later loss of a pool from silently shrinking
+                // both the action and the hold comparator.
+                let basis = self.view.word()
+                    .ok_or_else(|| "no word at decision receipt".to_owned())
+                    .and_then(|word| crate::admission::funding_basis_sha256(
+                        &self.view, &word.bound_asset,
+                    ));
+                self.view.record_decision_funding(cut, valuation.0, basis);
                 self.view.advance(cut, stamp);
             }
             Record::Word {
@@ -858,6 +928,20 @@ impl Fold {
                             self.view.advance(cut, stamp);
                         }
                         events.push(ev);
+                        if self
+                            .view
+                            .current_utc()
+                            .and_then(|at| self.view.order_endpoint_config(origin, &at))
+                            .and_then(|t| t.ack_channel.as_deref())
+                            == Some(crate::entry::CHANNEL)
+                        {
+                            let source = crate::entry::request(cut, payload)
+                                .into_account_event(origin, account);
+                            if keep(&source) {
+                                self.view.apply(cut, stamp, &source);
+                            }
+                            events.push(source);
+                        }
                         match reservation_res {
                             Ok(Some(reservation)) => {
                                 if self

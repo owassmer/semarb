@@ -23,6 +23,26 @@ use intake::execution::{DecisionKey, Leg, Link, Manifest};
 use tape::blob::sha256_bytes;
 use wire::tls::TrustStore;
 
+// The listener publishes its socket atomically after bind. Source loading
+// and replay run before publication and share the Linux test worker.
+fn await_boundary(
+    socket: &std::path::Path,
+    runner: thread::JoinHandle<Result<String, String>>,
+) -> thread::JoinHandle<Result<String, String>> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !socket.exists() {
+        if runner.is_finished() {
+            panic!(
+                "capture stopped before bind: {:?}",
+                runner.join().expect("capture thread")
+            );
+        }
+        assert!(Instant::now() < deadline, "order socket did not bind");
+        thread::sleep(Duration::from_millis(25));
+    }
+    runner
+}
+
 fn run(cfg: CaptureConfig, stop: StopSignal) -> Result<String, String> {
     assert!(!cfg.enable_feeds && cfg.tws.is_none());
     assert!(cfg.host_overrides.values().all(|addr| addr
@@ -375,13 +395,7 @@ fn custodian_replays_prior_reserves_enforces_allowlist_and_closes_cleanly() {
     let runner = thread::spawn(move || run(cfg, stop));
 
     let sock = dir.join(SOCKET_NAME);
-    for _ in 0..40 {
-        if sock.exists() {
-            break;
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
-    assert!(sock.exists(), "order submission socket did not bind");
+    let runner = await_boundary(&sock, runner);
 
     let submitter = tape::submission::Submitter::new(&dir);
     let now_mono = tape::clock::now().monotonic_ns;
@@ -830,20 +844,7 @@ fn loopback_order_boundary_fault_injection_drill() {
     let runner = thread::spawn(move || run(cfg, StopSignal::new()));
 
     let sock = dir.join(SOCKET_NAME);
-    for _ in 0..80 {
-        if sock.exists() {
-            thread::sleep(Duration::from_millis(50));
-            break;
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
-    if !sock.exists() && runner.is_finished() {
-        panic!(
-            "capture stopped before binding order socket: {:?}",
-            runner.join().expect("capture thread")
-        );
-    }
-    assert!(sock.exists(), "socket did not bind");
+    let runner = await_boundary(&sock, runner);
 
     let submitter = Submitter::new(&dir);
     let now = || tape::clock::now().monotonic_ns;
@@ -1267,13 +1268,8 @@ fn loopback_order_boundary_fault_injection_drill() {
         enable_feeds: false,
     };
     let runner2 = thread::spawn(move || run(cfg2, StopSignal::new()));
-    for _ in 0..80 {
-        if sock.exists() {
-            thread::sleep(Duration::from_millis(50));
-            break;
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
+    let runner2 = await_boundary(&sock, runner2);
+
     let r_over = submitter
         .send(
             &serde_json::to_vec(&json!({
@@ -1779,14 +1775,7 @@ fn persistent_order_http_pool_reuses_live_socket_and_replaces_idle_closed_socket
 
     let runner = thread::spawn(move || run(cfg, StopSignal::new()));
     let sock = dir.join(SOCKET_NAME);
-    for _ in 0..80 {
-        if sock.exists() {
-            thread::sleep(Duration::from_millis(50));
-            break;
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
-    assert!(sock.exists(), "socket did not bind");
+    let runner = await_boundary(&sock, runner);
 
     let submitter = Submitter::new(&dir);
     let send_order = |cid: &str| submitter.send(&command(cid, "3.00", 5_000_000_000));

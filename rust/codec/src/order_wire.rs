@@ -69,22 +69,37 @@ fn format_mag_ascii(m: &Mag) -> String {
     String::from_utf8(digits).expect("ascii digits")
 }
 
+/// Exact coordinates for a signed delivery declaration. Unlike a venue
+/// submission, the public grammar accepts arbitrary rational units.
+pub fn format_ratio(value: &Q) -> String {
+    let Q::Of { sign, size } = value else {
+        return "0".into();
+    };
+    let mut result = format_mag_ascii(size.numer().as_mag());
+    if *sign == Sign::Neg {
+        result.insert(0, '-');
+    }
+    if !size.denom().is_one() {
+        result.push('/');
+        result.push_str(&format_mag_ascii(size.denom().as_mag()));
+    }
+    result
+}
+
 /// Format a non-negative exact rational `q` rounded UP (`Rounding::Up`) to `decimals` fixed
 /// decimal places using pure integer arithmetic (zero floats).
 pub fn format_q_decimal_ceil(q: &Q, decimals: u32) -> Result<String, String> {
     if q.is_negative() {
         return Err("format_q_decimal_ceil requires non-negative Q".to_owned());
     }
-    let mut scale_u64 = 1u64;
+    let ten = PosMag::from_u64(10).expect("positive base");
+    let mut scale_pos = PosMag::one();
     for _ in 0..decimals {
-        scale_u64 = scale_u64
-            .checked_mul(10)
-            .ok_or_else(|| "decimal scale overflow".to_owned())?;
+        scale_pos = scale_pos.mul(&ten);
     }
-    let scale_pos = PosMag::from_u64(scale_u64).expect("power of ten != 0");
     let quantum = PosQ::unit_fraction(scale_pos.clone());
     let aligned = Rounding::Up.apply(&quantum, q);
-    let scaled_q = aligned.mul(&Q::from_u64(scale_u64));
+    let scaled_q = aligned.mul(&quantum.reciprocal().to_q());
     let whole_mag = match scaled_q.floored().floor {
         Int::Zero => Mag::zero(),
         Int::Of {
@@ -117,18 +132,45 @@ pub fn format_q_decimal_ceil(q: &Q, decimals: u32) -> Result<String, String> {
     Ok(format!("{int_part}.{frac_part}"))
 }
 
-/// Derive the minimum decimal scale `0..=8` needed to express `step` exactly (e.g. `1 -> 0`,
-/// `0.01 -> 2`, `0.001 -> 3`, `0.0001 -> 4`, `1e-8 -> 8`).
-pub fn decimal_places_for_step(step: &PosQ) -> u32 {
-    let mut scale_u64 = 1u64;
-    for decimals in 0u32..=8 {
-        let prod = step.to_q().mul(&Q::from_u64(scale_u64));
-        if matches!(prod.floored().part, Part::Whole) {
-            return decimals;
+/// A reduced denominator divides 10^k exactly when it has no primes
+/// besides 2 and 5 and neither exponent exceeds k.
+pub fn decimal_places_for_step(step: &PosQ) -> Option<u32> {
+    let mut denominator = step.denom().as_mag().clone();
+    let mut places = 0;
+    for prime in [2, 5] {
+        let divisor = PosMag::from_u64(prime).expect("positive prime");
+        let mut count = 0u32;
+        while !denominator.is_one() {
+            let division = denominator.div_rem(&divisor);
+            if !division.rem.is_zero() {
+                break;
+            }
+            denominator = division.quot;
+            count = count.checked_add(1)?;
         }
-        scale_u64 *= 10;
+        places = places.max(count);
     }
-    8
+    denominator.is_one().then_some(places)
+}
+
+/// A nondecimal grid can have decimal points (e.g. three thirds).
+/// Preserve the actual coordinate and the venue's minimum padding.
+fn wire_decimal(value: &Q, step: &PosQ, minimum: u32) -> Result<String, String> {
+    let places = match value {
+        Q::Zero => 0,
+        Q::Of { size, .. } => {
+            decimal_places_for_step(size).ok_or("wire value has no exact decimal expansion")?
+        }
+    };
+    let padding = match decimal_places_for_step(step) {
+        Some(scale) => minimum.max(scale),
+        None => minimum,
+    };
+    let encoded = format_q_decimal_ceil(value, places.max(padding))?;
+    if read_decimal(encoded.as_bytes(), Exponents::None).as_ref() != Some(value) {
+        return Err("wire decimal changes the authorized amount".into());
+    }
+    Ok(encoded)
 }
 
 /// Price and submit the very same contract. The writer addresses a TWS
@@ -236,17 +278,27 @@ pub fn encode_order_submission(
         None => return Err("missing native settlement currency".into()),
     };
 
-    let bal_dp = decimal_places_for_step(&terms.balance_grid).max(2);
-    let qty_dp = decimal_places_for_step(&terms.least_fill);
-    let px_dp = decimal_places_for_step(&terms.price_tick);
-    let worst_debit_dec = format_q_decimal_ceil(&intent.worst_debit, bal_dp)?;
-    let worst_loss_dec = format_q_decimal_ceil(&intent.worst_loss, bal_dp)?;
+    if !intent.qty.is_positive()
+        || Rounding::Up.apply(&terms.least_fill, &intent.qty) != intent.qty
+        || Rounding::Up.apply(&terms.price_tick, &intent.limit_price) != intent.limit_price
+    {
+        return Err("off-grid execution".into());
+    }
+    terms.conditions.limit_mode(
+        intent.post_only,
+        matches!(intent.time_in_force, TimeInForce::ImmediateOrCancel),
+    )?;
+    terms.conditions.check_limit(&terms.least_fill, &intent.limit_price, &intent.qty)?;
+    let worst_debit_dec = wire_decimal(&intent.worst_debit, &terms.balance_grid, 2)?;
+    let worst_loss_dec = wire_decimal(&intent.worst_loss, &terms.balance_grid, 2)?;
+    let quantity = |padding| wire_decimal(&intent.qty, &terms.least_fill, padding);
+    let price = |padding| wire_decimal(&intent.limit_price, &terms.price_tick, padding);
 
     let body: Value = match intent.origin.as_str() {
         "kalshi" => {
             // Kalshi V2 `FixedPointCount` uses 2dp (`"1.00"`) and `FixedPointDollars` uses 4dp.
-            let qty_dec = format_q_decimal_ceil(&intent.qty, qty_dp.max(2))?;
-            let limit_dec = format_q_decimal_ceil(&intent.limit_price, px_dp.max(4))?;
+            let qty_dec = quantity(2)?;
+            let limit_dec = price(4)?;
             let side_str = match intent.side() {
                 Side::Buy => "bid",
                 Side::Sell => "ask",
@@ -270,8 +322,8 @@ pub fn encode_order_submission(
             obj
         }
         "polymarket-us" => {
-            let qty_dec = format_q_decimal_ceil(&intent.qty, qty_dp.max(2))?;
-            let limit_dec = format_q_decimal_ceil(&intent.limit_price, px_dp.max(2))?;
+            let qty_dec = quantity(2)?;
+            let limit_dec = price(2)?;
             let intent_str = match intent.intent {
                 OrderIntent::BuyLong => "ORDER_INTENT_BUY_LONG",
                 OrderIntent::SellLong => "ORDER_INTENT_SELL_LONG",
@@ -295,8 +347,8 @@ pub fn encode_order_submission(
             })
         }
         "coinbase" => {
-            let qty_dec = format_q_decimal_ceil(&intent.qty, qty_dp)?;
-            let limit_dec = format_q_decimal_ceil(&intent.limit_price, px_dp)?;
+            let qty_dec = quantity(0)?;
+            let limit_dec = price(0)?;
             let side_str = match intent.intent {
                 OrderIntent::BuyLong => "BUY",
                 OrderIntent::SellLong => "SELL",
@@ -327,8 +379,8 @@ pub fn encode_order_submission(
             })
         }
         "ibkr" => {
-            let qty_dec = format_q_decimal_ceil(&intent.qty, qty_dp)?;
-            let limit_dec = format_q_decimal_ceil(&intent.limit_price, px_dp)?;
+            let qty_dec = quantity(0)?;
+            let limit_dec = price(0)?;
             let action_str = match intent.intent {
                 OrderIntent::BuyLong => "BUY",
                 OrderIntent::SellLong => "SELL",
@@ -374,6 +426,89 @@ pub fn encode_order_submission(
     serde_json::to_vec(&envelope).map_err(|err| format!("json encode: {err}"))
 }
 
+/// A cancellation's request ID and original order ID are different
+/// namespaces. Custody proves the association with the scoped reserve.
+pub struct OutboundCancel<'a> {
+    pub origin: &'a str,
+    pub asset: &'a exact::name::Asset,
+    pub client_order_id: &'a str,
+    pub original_client_id: &'a str,
+    pub order_id: &'a str,
+    pub deadline_monotonic_ns: u64,
+}
+
+/// Match only the operation that removes one order. Some venues also
+/// classify an amend, a group command and quote management as cancels.
+fn cancel_endpoint<'a>(
+    cfg: &'a view::OrderEndpointConfig,
+    order_id: &str,
+) -> Result<(&'a str, String, Value), String> {
+    if order_id.is_empty()
+        || matches!(order_id, "." | "..")
+        || !order_id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b'~'))
+    {
+        return Err("order ID cannot be encoded as a single path segment".into());
+    }
+    let submit = cfg
+        .endpoints
+        .iter()
+        .find(|r| !r.is_cancel)
+        .ok_or("no declared submission namespace")?;
+    for rule in cfg.endpoints.iter().filter(|r| r.is_cancel) {
+        let method = rule.method.as_str();
+        let suffix = rule
+            .path
+            .rsplit_once('/')
+            .and_then(|(base, op)| (base == submit.path).then_some(op));
+        match (cfg.transport, method, suffix) {
+            (view::OrderTransport::Http1Tls, "DELETE", Some("{id}")) => {
+                return Ok((method, rule.path.replace("{id}", order_id), Value::Null))
+            }
+            (view::OrderTransport::Http1Tls, "POST", Some("batch_cancel")) => {
+                return Ok((method, rule.path.clone(), json!({"order_ids":[order_id]})))
+            }
+            (view::OrderTransport::TwsProto, "TWS", _) if rule.path == "CancelOrder/{id}" => {
+                return Ok((method, rule.path.replace("{id}", order_id), Value::Null))
+            }
+            _ => continue,
+        }
+    }
+    Err("missing single-order cancellation grammar".into())
+}
+
+pub fn encode_order_cancellation(
+    view: &View,
+    intent: &OutboundCancel<'_>,
+    at: &UtcInstant,
+) -> Result<Value, String> {
+    if intent.origin.is_empty()
+        || intent.client_order_id.is_empty()
+        || intent.original_client_id.is_empty()
+        || intent.client_order_id == intent.original_client_id
+        || intent.deadline_monotonic_ns == 0
+    {
+        return Err("unscoped or reused cancellation ID".into());
+    }
+    let cfg = view
+        .order_endpoint_config(intent.origin, at)
+        .ok_or("no active order protocol")?;
+    let (method, target, body) = cancel_endpoint(cfg, intent.order_id)?;
+    if view.check_order_endpoint(intent.origin, method, &target, at)
+        != view::EndpointDecision::AllowedCancel
+    {
+        return Err("cancel endpoint is inactive".into());
+    }
+    let asset = std::str::from_utf8(intent.asset.id().code()).map_err(|e| e.to_string())?;
+    Ok(json!({
+        "client_order_id":intent.client_order_id, "origin":intent.origin,
+        "cancel_client_order_id":intent.original_client_id,
+        "method":method,"target":target,"body":body,"asset":asset,
+        "worst_debit":"0","worst_loss":"0","deadline_monotonic_ns":intent.deadline_monotonic_ns,
+    }))
+}
+
 /// Quantity and price specification decoded from an outbound wire order body.
 #[derive(Clone, PartialEq, Eq)]
 pub enum OrderQtyWire {
@@ -403,8 +538,23 @@ pub struct DecodedOrderWire {
     pub side: Side,
     pub intent: OrderIntent,
     pub qty: OrderQtyWire,
+    pub post_only: bool,
+    pub immediate: bool,
     /// Order-channel context tags (e.g. `("order_entry", "api")`).
     pub tags: Vec<(String, String)>,
+}
+
+impl DecodedOrderWire {
+    pub fn check_conditions(&self, terms: &view::ResolvedVenueTerms) -> Result<(), &'static str> {
+        match &self.qty {
+            OrderQtyWire::ContractsAtLimit { qty, limit_price, .. } => {
+                terms.conditions.limit_mode(self.post_only, self.immediate)?;
+                terms.conditions.check_limit(&terms.least_fill, limit_price, qty)
+            }
+            OrderQtyWire::QuoteBuy { quote_size } => terms.conditions.quote_buy(quote_size),
+            OrderQtyWire::RfqQuote { .. } => terms.conditions.limit_mode(false, false),
+        }
+    }
 }
 
 fn read_json_q(val: &Value) -> Option<Q> {
@@ -576,6 +726,8 @@ pub fn decode_order_wire(
                 }
                 return Ok(DecodedOrderWire {
                     listing_code,
+                    post_only: false,
+                    immediate: false,
                     side: Side::Buy,
                     intent: OrderIntent::BuyLong,
                     qty: OrderQtyWire::RfqQuote {
@@ -638,6 +790,8 @@ pub fn decode_order_wire(
             }
             Ok(DecodedOrderWire {
                 listing_code: ticker.to_owned(),
+                post_only: obj.get("post_only").and_then(Value::as_bool) == Some(true),
+                immediate: matches!(obj.get("time_in_force").and_then(Value::as_str), Some("immediate_or_cancel" | "fill_or_kill")),
                 side: exact_side,
                 intent: OrderIntent::from_two_way_side(exact_side),
                 qty: OrderQtyWire::ContractsAtLimit {
@@ -693,6 +847,8 @@ pub fn decode_order_wire(
                 .ok_or("invalid_order_body_price")?;
             Ok(DecodedOrderWire {
                 listing_code: slug.to_owned(),
+                post_only: false,
+                immediate: matches!(obj.get("tif").and_then(Value::as_str), Some("TIME_IN_FORCE_IMMEDIATE_OR_CANCEL" | "TIME_IN_FORCE_FILL_OR_KILL")),
                 side: exact_side,
                 intent: order_intent,
                 qty: OrderQtyWire::ContractsAtLimit {
@@ -712,6 +868,7 @@ pub fn decode_order_wire(
             let cfg = obj
                 .get("order_configuration")
                 .and_then(Value::as_object)
+                .filter(|cfg| cfg.len() == 1)
                 .ok_or("invalid_order_body_config")?;
             let (cfg_kind, inner) = cfg
                 .iter()
@@ -721,7 +878,18 @@ pub fn decode_order_wire(
                 .get("product_id")
                 .and_then(Value::as_str)
                 .ok_or("missing_order_product_id")?;
+            let post_only = match inner.get("post_only") {
+                Some(value) => value.as_bool().ok_or("invalid_order_body_config")?,
+                None => false,
+            };
+            let immediate = cfg_kind.split('_').any(|token| matches!(token, "ioc" | "fok"));
+            if inner.contains_key("base_size") && inner.contains_key("quote_size") {
+                return Err("ambiguous_order_size");
+            }
             if cfg_kind.split('_').any(|tok| tok == "market") {
+                if post_only {
+                    return Err("incompatible_execution_mode");
+                }
                 if !matches!(side, Side::Buy) {
                     return Err("market_order_unbounded");
                 }
@@ -730,6 +898,8 @@ pub fn decode_order_wire(
                 };
                 return Ok(DecodedOrderWire {
                     listing_code: product_id.to_owned(),
+                    post_only,
+                    immediate,
                     side,
                     intent: OrderIntent::from_two_way_side(side),
                     qty: OrderQtyWire::QuoteBuy { quote_size },
@@ -746,6 +916,8 @@ pub fn decode_order_wire(
                 };
                 Ok(DecodedOrderWire {
                     listing_code: product_id.to_owned(),
+                    post_only,
+                    immediate,
                     side,
                     intent: OrderIntent::from_two_way_side(side),
                     qty: OrderQtyWire::ContractsAtLimit {
@@ -761,6 +933,8 @@ pub fn decode_order_wire(
                 }
                 Ok(DecodedOrderWire {
                     listing_code: product_id.to_owned(),
+                    post_only,
+                    immediate,
                     side,
                     intent: OrderIntent::from_two_way_side(side),
                     qty: OrderQtyWire::QuoteBuy { quote_size },
@@ -851,6 +1025,8 @@ pub fn decode_order_wire(
             }
             Ok(DecodedOrderWire {
                 listing_code: listing_code.to_owned(),
+                post_only: false,
+                immediate: matches!(tif, "IOC" | "FOK"),
                 side,
                 intent: OrderIntent::from_two_way_side(side),
                 qty: OrderQtyWire::ContractsAtLimit {
@@ -875,6 +1051,32 @@ mod tests {
 
     fn parse_q(s: &str) -> Q {
         read_decimal(s.as_bytes(), Exponents::None).expect("valid Q")
+    }
+
+    #[test]
+    fn exact_wire_preserves_fractional_ticks_and_rejects_nondecimal_amounts() {
+        for raw in [
+            "0.000000000000001",
+            "0.000000000000000000000001",
+            "18446744073709551617.000000000000000000000125",
+        ] {
+            let value = parse_q(raw);
+            let Q::Of { size, .. } = &value else {
+                panic!("positive test amount")
+            };
+            assert_eq!(wire_decimal(&value, size, 0).expect("finite decimal"), raw);
+        }
+        let third = PosQ::unit_fraction(PosMag::from_u64(3).expect("positive denominator"));
+        assert_eq!(decimal_places_for_step(&third), None);
+        assert!(wire_decimal(&third.to_q(), &third, 0).is_err());
+        assert_eq!(
+            wire_decimal(&Q::one(), &third, 2).expect("three thirds"),
+            "1.00"
+        );
+        assert_eq!(
+            format_q_decimal_ceil(&third.to_q(), 24).expect("ceil"),
+            "0.333333333333333333333334"
+        );
     }
 
     #[test]
@@ -996,7 +1198,7 @@ mod tests {
                     Param {
                         quantity: Quantity::of(Scoped::of(b"term", b"least_fill")),
                         value: ParamValue::Scalar {
-                            value: parse_q("0.0001"),
+                            value: parse_q("0.000000000000000000000001"),
                         },
                     },
                 ],
@@ -1111,9 +1313,9 @@ mod tests {
                 "cb-acct",
                 "BTC-USD",
                 OrderIntent::BuyLong,
-                "0.0100",
+                "0.010000000000000000000001",
                 "1000.00",
-                "10.09",
+                "10.090000000000001",
                 "POST",
                 "/api/v3/brokerage/orders",
             ),
@@ -1146,6 +1348,24 @@ mod tests {
             };
             let raw = encode_order_submission(&view, &intent, &at).expect("encode");
             let env: Value = serde_json::from_slice(&raw).expect("json");
+            for (key, exact) in [
+                ("worst_debit", &intent.worst_debit),
+                ("worst_loss", &intent.worst_loss),
+            ] {
+                assert!(&parse_q(env[key].as_str().expect("amount")) == exact);
+            }
+            let mut changed = intent.clone();
+            changed.limit_price = intent
+                .limit_price
+                .add(&parse_q("0.000000000000000000000001"));
+            assert!(encode_order_submission(&view, &changed, &at).is_err());
+            changed = intent.clone();
+            changed.qty = intent.qty.add(&parse_q("0.0000000000000000000000001"));
+            assert!(encode_order_submission(&view, &changed, &at).is_err());
+            changed = intent.clone();
+            changed.worst_loss =
+                Q::from_u64_ratio(Sign::Pos, 1, PosMag::from_u64(3).expect("positive"));
+            assert!(encode_order_submission(&view, &changed, &at).is_err());
             assert_eq!(env["method"], exp_m);
             assert_eq!(env["target"], exp_t);
             let decoded = decode_order_wire(origin, &env["body"], &view).expect("decode roundtrip");

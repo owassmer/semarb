@@ -15,8 +15,8 @@ pub(super) fn screen(
     domain: &NativeDomain,
     menu: &PublicMenu,
 ) -> Result<Value, String> {
-    let claims = domain
-        .claims()
+    let claims = menu
+        .members(domain)
         .map(|id| scoped_key(id.id()))
         .collect::<Vec<_>>();
     let frontier = Frontier::at(view)?;
@@ -62,6 +62,7 @@ use proposer::q_to_ratio_string as ratio;
 use std::collections::{BTreeMap, BTreeSet};
 #[path = "economic_coverage.rs"]
 mod coverage;
+use crate::economic::surface::ladder::{self, Ticket};
 
 pub(super) enum Batch {
     Declared,
@@ -77,11 +78,11 @@ pub(super) struct Span {
     pub total: Q,
 }
 impl Span {
-    fn all(total: &Q) -> Self {
+    fn all(lots: &exact::funding::LotRange) -> Self {
         Self {
-            lo: Q::one(),
-            hi: total.clone(),
-            total: total.clone(),
+            lo: lots.first.clone(),
+            hi: lots.last.clone(),
+            total: lots.last.clone(),
         }
     }
     fn count(&self) -> Q {
@@ -109,12 +110,6 @@ impl Span {
             },
         ))
     }
-}
-
-#[derive(Clone)]
-struct Ticket {
-    lot: Q,
-    lots: Q,
 }
 
 /// The sealed individual orders generate all physically compatible baskets.
@@ -166,45 +161,16 @@ impl Family {
             exclusions: Vec::new(),
         };
         let Some(menu) = menu else { return Ok(f) };
-        let claims = domain.claims().collect::<Vec<_>>();
-        let at = view.current_utc().ok_or("missing portfolio time")?;
-        let mut groups = BTreeMap::new();
-        let mut tickets = Vec::new();
+        let axes = ladder::Ladders::bind(view, domain, menu, sweep)?;
+        let mut tickets = Vec::with_capacity(menu.orders.len());
         for (index, order) in menu.orders.iter().enumerate() {
-            let claim = claims.get(order.claim).ok_or("unknown portfolio column")?;
-            let native = view
-                .execution_book(&order.origin, claim, &at)
-                .ok_or("issued portfolio book missing at original cut")?;
-            if native.authority.cut != order.book_seq {
-                return Err("issued ticket differs from its own evidence".into());
-            }
-            let key = (&order.origin, scoped_key(native.authority.listing.id()));
-            let fresh = groups.len();
-            let id = *groups.entry(key).or_insert(fresh);
-            f.book.push(id);
-            let maximum = number(&order.quantity)?;
-            let (lot, lots) = if sweep {
-                let listing = view
-                    .listing(claim)
-                    .ok_or("missing issued lot declaration")?;
-                let unit = crate::decide::venue_terms_at(view, &order.origin, "", &listing, &at)?
-                    .least_fill;
-                let count = crate::economic::opt(
-                    exact::funding::least_fills(&maximum, &unit),
-                    "off-grid maximum native size",
-                )?;
-                (unit.to_q(), count)
-            } else {
-                (maximum, Q::one())
-            };
-            if !lot.is_positive() || !lots.is_positive() {
-                return Err("empty quantity range".into());
-            }
-            tickets.push(json!({"index":index,"listing":scoped_key(claim.id()),"book_group":id,"order":order,"lot":ratio(&lot),"lots":ratio(&lots)}));
-            f.grid.push(Ticket { lot, lots });
-        }
-        if (0..menu.orders.len()).any(|i| menu.alternatives.get(i).is_none_or(|v| v != &[i])) {
-            return Err("original ticket lacks singleton witness".into());
+            let column = &axes.columns[axes.slots[index]];
+            let ticket = axes.quantities(index, order)?;
+            let claim = &axes.members[column.claim];
+            tickets.push(json!({"index":index,"listing":scoped_key(claim.id()),"order":order,
+                "lot":ratio(&ticket.lot),"first_lot":ratio(&ticket.lots.first),"lots":ratio(&ticket.lots.last),"book_group":column.group}));
+            f.book.push(column.group);
+            f.grid.push(ticket);
         }
         f.seeds.extend(menu.alternatives.iter().cloned());
         for seed in &f.seeds {
@@ -218,14 +184,14 @@ impl Family {
                 return Err("invalid native incumbent".into());
             }
         }
-        row["family"] = json!({"orders":tickets,"rule":"all positive lot counts through each issued limit, at most one marketable order per canonical book", "sweep":sweep,"incumbents":menu.alternatives});
+        row["family"] = json!({"orders":tickets,"rule":"all whole lot counts from first_lot through lots inclusive, at most one marketable order per canonical book", "sweep":sweep,"incumbents":menu.alternatives});
         if !transfer {
             // Generated offers have no declared execution scenarios. Every
             // subset therefore lacks the same intervention premise. This is
             // not a comparison against cash and no economic bound is claimed.
             row["family"]["requires"] =
                 json!("whole-basket execution and release law for every subset");
-        } else if groups.len() > 1 || f.grid.iter().any(|g| g.lots != Q::one()) {
+        } else if f.book.iter().any(|&id| id != 0) || f.grid.iter().any(|g| g.lots.first != g.lots.last) {
             f.stack.push(Node::Branch(0));
         }
         Ok(f)
@@ -341,7 +307,7 @@ fn native_nonprefix_combinations_respect_aliases_and_bounds() -> Result<(), Stri
         grid: vec![
             Ticket {
                 lot: Q::one(),
-                lots: Q::one()
+                lots: exact::funding::LotRange { first: Q::one(), last: Q::one() }
             };
             6
         ],

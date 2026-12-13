@@ -96,8 +96,53 @@ pub fn protocol(plan: &[u8; 32], role: &str) -> [u8; 32] {
 
 pub(super) enum Prediction {
     Measured(Vec<Q>),
-    /// Keep the law derived by Latent::conditioned at the same cut.
-    NativeJoint,
+    /// The actual joint law used to derive this observation at its public cut.
+    NativeJoint {
+        law: Box<latent::JointLaw>,
+        ordinary: BTreeSet<usize>,
+    },
+}
+
+fn link_sources<'a>(
+    evidence: &mut latent::JointEvidence,
+    sources: impl IntoIterator<Item = &'a SourceVersion>,
+) {
+    evidence.sources.extend(
+        sources
+            .into_iter()
+            .map(|s| ((s.registry.clone(), s.code.clone()), s.seq, s.sha256)),
+    );
+}
+
+pub(super) fn joint_law(
+    desk: &Desk,
+    domain: &NativeDomain,
+    mut evidence: latent::JointEvidence,
+    conditioning: Option<latent::projection::Conditioning>,
+) -> Result<latent::JointLaw, String> {
+    // Each declaration already reaches its own column through state.related.
+    // Co-issuance alone creates no cross-claim citation. Only additional
+    // public dependencies of the joint inference belong in this set.
+    for source in domain.factors.iter().flat_map(|f| &f.authority) {
+        evidence.sources.remove(&(
+            (source.registry.clone(), source.code.clone()),
+            source.seq,
+            source.sha256,
+        ));
+    }
+    desk.latent()
+        .ok_or("missing native model")?
+        .conditioned(
+            desk.state().ok_or("missing native state")?,
+            desk.view(),
+            latent::JointDomain {
+                claims: domain.claims().collect(),
+                outcomes: domain.payouts()?,
+            },
+            conditioning,
+            evidence,
+        )
+        .map_err(|e| e.to_string())
 }
 
 pub struct Program {
@@ -135,6 +180,11 @@ struct Window {
 }
 
 impl Program {
+    /// Digest of the exact schedule bytes used to derive this program.
+    pub fn plan_sha256(&self) -> [u8; 32] {
+        self.identity.0
+    }
+
     pub fn parse(bytes: &[u8]) -> Result<Self, String> {
         #[derive(Deserialize)]
         struct Header {
@@ -144,7 +194,7 @@ impl Program {
         let source = match h.schema {
             1 => Source::Average(Box::new(AverageProgram::parse(bytes)?)),
             2 => Source::Joint(JointProgram::parse(bytes)?),
-            3 => Source::Rolling(Box::new(rolling::Schedule::parse(bytes)?)),
+            3 | 4 => Source::Rolling(Box::new(rolling::Schedule::parse(bytes)?)),
             _ => return Err("unknown forecast schedule schema".into()),
         };
         Ok(Self {
@@ -162,13 +212,19 @@ impl Program {
             Source::Rolling(_) => 1,
         }
     }
-    pub(super) fn responses(self, obs:&Observation, domain:&NativeDomain) -> Result<Option<super::response::Design>, String> {
-        let role=obs.role.as_str();
-        if obs.menu.is_some() && !matches!(self.source,Source::Rolling(_)){return Err("unexpected public menu".into());}
+    pub(super) fn responses(
+        self,
+        obs: &Observation,
+        domain: &NativeDomain,
+    ) -> Result<Option<super::response::Design>, String> {
+        let role = obs.role.as_str();
+        if obs.menu.is_some() && !matches!(self.source, Source::Rolling(_)) {
+            return Err("unexpected public menu".into());
+        }
         match self.source {
             Source::Average(p) if p.roles.iter().any(|r| r.id == role) => Ok(p.responses),
             Source::Average(_) => Err("unregistered measurement role".into()),
-            Source::Rolling(p) => p.realized(role,domain,obs.menu.as_ref()),
+            Source::Rolling(p) => p.realized(role, domain, obs.menu.as_ref()),
             Source::Joint(p) => p
                 .roles
                 .into_iter()
@@ -325,6 +381,7 @@ impl JointProgram {
             }
         }
         let evidence = role.responses.book_evidence(view, &domain)?;
+        let law = joint_law(desk, &domain, latent::JointEvidence::default(), None)?;
         Ok(Forecast {
             domain,
             observation: Observation {
@@ -332,7 +389,7 @@ impl JointProgram {
                 plan_bytes: reference.1,
                 role: id.to_owned(),
                 before_ns: w.before_ns,
-                menu:None,
+                menu: None,
             },
             calibration: TestFamily {
                 protocol: protocol(&reference.0, id),
@@ -340,7 +397,10 @@ impl JointProgram {
                 previous,
                 hypotheses: w.hypotheses.clone(),
             },
-            prediction: Prediction::NativeJoint,
+            prediction: Prediction::NativeJoint {
+                law: Box::new(law),
+                ordinary: BTreeSet::new(),
+            },
             evidence,
         })
     }
@@ -565,6 +625,7 @@ impl AverageProgram {
         };
         let proposal = NativeDomain {
             factors: vec![NativeFactor {
+                grading: None,
                 id: role_id.to_owned(),
                 asset: cash_asset(&listing.params)?,
                 claims: vec![scoped_key(claim.id())],
@@ -585,7 +646,7 @@ impl AverageProgram {
             plan_bytes: reference.1,
             role: role_id.to_owned(),
             before_ns,
-            menu:None,
+            menu: None,
         };
         Ok(Forecast {
             domain,

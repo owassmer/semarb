@@ -21,6 +21,8 @@ use view::{scoped_key, Key};
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Input {
     Measurement,
+    /// Truth of a complete cited event, independent of the issuer's payment.
+    Proposition,
     UnitAmount,
     Participant {
         subject: String,
@@ -292,12 +294,7 @@ fn scheduled(documents: &[&Document], units: &Units) -> Result<Meaning, String> 
 }
 fn validate_terms(book: &Rulebook<'_>, r: &order::Reading<'_>) -> Result<(), String> {
     if let [k] = r.limits.as_slice() {
-        let op = k.order.ok_or("unpaired endpoint")?;
-        if let Some(ParamValue::Quantity { quantity }) = rules::term(book, b"strike type") {
-            if Comparison::by_strike(quantity.id().code()).is_some_and(|a| a != op) {
-                return Err("conflicting declared operator".into());
-            }
-        }
+        k.order.ok_or("unpaired endpoint")?;
     }
     if matches!(r.limits.as_slice(),[a,b] if a.order.is_some()&&b.order.is_none()) {
         for (term, k) in [
@@ -341,15 +338,33 @@ fn interpret(
         Some(_) => order::read_inside(text, 0..text.len()),
         None => order::parse(text),
     };
-    let Some(r) = reading else {
-        if answer.is_some() {
-            return Err("question lacks a complete measured order".into());
+    // A conditional with a native two-sided declaration names the affirmative
+    // leg. The separate class witness still has to license its money amount.
+    let affirmative = book.is_some_and(|book| {
+        matches!(rules::term(book, b"primary rules"), Some(ParamValue::Inline {source, ..})
+            if source == &primary.version().source)
+            && (matches!(rules::term(book, b"market type"), Some(ParamValue::Quantity {quantity})
+                if quantity.id().code() == b"binary")
+                || matches!(rules::term(book, b"payoff sides"), Some(ParamValue::Quantity {quantity})
+                    if quantity.id().code() == b"yes_no"))
+    });
+    let r = match reading {
+        Some(r) => r,
+        None if answer.is_some() => return Err("question lacks a complete measured order".into()),
+        None if affirmative && order::single_frame(text) => {
+            let predicate = order::predicate(text).ok_or("competing conditional scopes")?;
+            order::Reading {
+                subject: &text[predicate.clone()],
+                predicate,
+                unit: "",
+                suffix: "",
+                limits: Vec::new(),
+                relative: None,
+            }
         }
-        if order::single_frame(text) {
-            return Err("unbound conditional predicate".into());
-        }
-        return scheduled(&[primary], units);
+        None => return scheduled(&[primary], units),
     };
+    let proposition = r.limits.is_empty() && r.relative.is_none();
     if let Some(b) = book {
         validate_terms(b, &r)?;
     }
@@ -363,8 +378,15 @@ fn interpret(
         evidence.push(cite(primary, consequence)?);
     }
     let mut basis = Basis {
-        answer,
-        series: super::observation::identify(&r, secondary, &mut evidence)?,
+        answer: answer.or(affirmative.then_some(true)),
+        series: if proposition {
+            if let Some(doc) = secondary {
+                evidence.push(cite(doc, 0..doc.bytes().len())?);
+            }
+            None
+        } else {
+            super::observation::identify(&r, secondary, &mut evidence)?
+        },
         ..Basis::default()
     };
     let amount = match whole {
@@ -386,12 +408,12 @@ fn interpret(
             None
         }
     });
+    let scope = match &event {
+        Some(e) => e,
+        None => claim,
+    };
     let named = |s: &str| {
         if answer.is_some() {
-            let scope = match &event {
-                Some(e) => e,
-                None => claim,
-            };
             json!([scope, method, s, r.unit, r.suffix]).to_string()
         } else {
             json!([claim.0, method, s, r.unit, r.suffix]).to_string()
@@ -404,12 +426,17 @@ fn interpret(
         (Some(_), Some(parent)) => json!([parent, method, text]),
         _ => json!(claim),
     };
-    let port = if r.relative.is_some() {
+    let port = if proposition {
+        json!([scope, method, "proposition", r.subject]).to_string()
+    } else if r.relative.is_some() {
         named(&paired(r.subject))
     } else {
         named(r.subject)
     };
-    let x = if let Some((subject, operation)) = r.difference() {
+    let x = if proposition {
+        basis.inputs.insert(port.clone(), Input::Proposition);
+        input(&port)
+    } else if let Some((subject, operation)) = r.difference() {
         let mut score = |opposite: bool| {
             let key = json!([port, operation, opposite]).to_string();
             basis.inputs.insert(
@@ -433,7 +460,9 @@ fn interpret(
         basis.reported = Some(port.clone());
         input(&port)
     };
-    let mut when = if let Some((cmp, right)) = r.relative {
+    let mut when = if proposition {
+        compare(Comparison::AtLeast, x, bit(true))
+    } else if let Some((cmp, right)) = r.relative {
         let key = named(&paired(right));
         basis.inputs.insert(key.clone(), Input::Measurement);
         let start = r.predicate.end - right.len();
@@ -449,7 +478,13 @@ fn interpret(
         let mut guards = Vec::new();
         for (i, k) in r.limits.iter().enumerate() {
             evidence.push(cite(primary, k.span.clone())?);
-            let term = match k.order {
+            let native = book.and_then(|b| match rules::term(b, b"strike type") {
+                Some(ParamValue::Quantity { quantity }) if r.limits.len() == 1 => {
+                    Comparison::by_strike(quantity.id().code())
+                }
+                _ => None,
+            });
+            let term = match native.or(k.order) {
                 Some(op) => op.strike_term(),
                 None if i == 0 => b"floor strike",
                 None => b"cap strike",
@@ -474,22 +509,38 @@ fn interpret(
                         None
                     }
                 });
+            let mut alternative = None;
             if let Some(value) = declared.next() {
                 if declared.any(|v| v != value) {
                     return Err("multiple structured values for one operand".into());
                 }
-                if value != &k.value {
+                if value != &k.value || native.is_some_and(|op| Some(op) != k.order) {
                     let name = json!([local, "structured"]).to_string();
                     basis.inputs.insert(name.clone(), Input::Structured);
-                    b = crate::clause::Order::AtMost.select(
-                        input(&name),
-                        bit(false),
-                        b,
-                        number(value.clone()),
-                    );
+                    // Select a whole interpretation. Switching only the
+                    // number could mix "at least 800" with "> 799.5".
+                    if let (Some(written), Some(published)) = (k.order, native) {
+                        alternative = Some(crate::clause::Order::AtMost.select(
+                            input(&name),
+                            bit(false),
+                            compare(written, x.clone(), b.clone()),
+                            compare(published, x.clone(), number(value.clone())),
+                        ));
+                    } else {
+                        b = crate::clause::Order::AtMost.select(
+                            input(&name),
+                            bit(false),
+                            b,
+                            number(value.clone()),
+                        );
+                    }
                 }
+            } else if native.is_some_and(|op| Some(op) != k.order) {
+                return Err("missing declared comparison endpoint".into());
             }
-            guards.push(if let Some(c) = k.order {
+            guards.push(if let Some(guard) = alternative {
+                guard
+            } else if let Some(c) = k.order {
                 compare(c, x.clone(), b)
             } else {
                 let lower = i == 0;

@@ -49,7 +49,7 @@ impl Panel {
                 if old != *role {
                     return Err("conflicting incidence roles".into());
                 }
-            } else if matches!(role, Input::Boundary { .. } | Input::Structured) {
+            } else if matches!(role, Input::Boundary { .. } | Input::Proposition | Input::Structured) {
                 self.support
                     .push(image::binary(&ValueExpr::Input { name: name.clone() }));
             }
@@ -162,6 +162,7 @@ struct Lesson {
 #[derive(Default)]
 pub(super) struct Lessons {
     by_port: BTreeMap<String, BTreeSet<Key>>,
+    pub(super) failures: BTreeMap<Key, String>,
     trials: BTreeMap<Key, Result<Lesson, String>>,
 }
 impl Publications<'_> {
@@ -208,15 +209,21 @@ impl Publications<'_> {
     }
     /// Materialize the current evidence cut, not an append-only label
     /// cache. A dispute or replacement removes the previous constraint.
-    fn lessons(&self) -> Lessons {
+    pub(super) fn lessons(&self) -> Lessons {
         let mut index = Lessons::default();
         for (key, fix) in self.view.payout_fixes() {
-            let Ok(Some(d)) = self.compile(key) else {
-                continue;
+            let d = match self.compile(key) {
+                Ok(Some(d)) if d.meaning.basis.answer.is_some() => d,
+                result => {
+                    let reason = match result {
+                        Err(reason) => reason,
+                        Ok(None) => "missing governing listing".into(),
+                        Ok(Some(_)) => "outside signed proposition inverse".into(),
+                    };
+                    index.failures.insert(key.clone(), reason);
+                    continue;
+                }
             };
-            if d.meaning.basis.answer.is_none() {
-                continue;
-            }
             for (name, role) in &d.meaning.basis.inputs {
                 if !matches!(role, Input::UnitAmount) {
                     index
@@ -270,7 +277,11 @@ impl Publications<'_> {
                 }
                 Ok(Lesson { panel, awards, seq })
             };
-            index.trials.insert(key.clone(), read());
+            let result = read();
+            if let Err(reason) = &result {
+                index.failures.insert(key.clone(), reason.clone());
+            }
+            index.trials.insert(key.clone(), result);
         }
         index
     }

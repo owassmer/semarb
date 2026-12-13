@@ -23,9 +23,27 @@ pub struct Offer {
     /// Total through this limit, including other levels rounding to the same tick.
     pub cumulative: Q,
     pub lot: Q,
+    conditions: std::sync::Arc<view::terms::OrderConditions>,
     pub canonical: Key,
     pub resource_id: u64,
     pub route_id: u64,
+}
+
+impl Offer {
+    /// The depth at the limit and the largest admissible order need not
+    /// agree. One lot can be a valid partial fill of an inadmissible size.
+    pub fn marketable_size(&self, lots: Option<u64>) -> Result<Option<Q>, &'static str> {
+        self.conditions.limit_mode(false, true)?;
+        let Q::Of { sign: exact::num::Sign::Pos, size } = &self.lot else {
+            return Err("nonpositive lot");
+        };
+        let range = self.conditions.lots(size, &self.limit, &self.cumulative)?;
+        let count = match lots {
+            Some(n) => Q::from_u64(n),
+            None => range.last.clone(),
+        };
+        Ok(range.contains(&count).then(|| self.lot.mul(&count)))
+    }
 }
 #[derive(Clone, PartialEq, Eq)]
 pub struct Request {
@@ -70,7 +88,7 @@ impl<'a> Binder<'a> {
         if frontier.cut != view.cut_u64() {
             return Err("stale discovery cut".into());
         }
-        let mut binder = Self::from_inventory(view, &frontier.inventory)?;
+        let mut binder = Self::build(view, &frontier.inventory, Some(&frontier.exchanges))?;
         for root in frontier
             .domain
             .groups
@@ -81,16 +99,54 @@ impl<'a> Binder<'a> {
         }
         Ok(binder)
     }
-    pub(super) fn from_inventory(
+    pub(in crate::economic) fn from_inventory(
         view: &'a View,
         inventory: &'a LiquidityInventory,
+    ) -> Result<Self, String> {
+        Self::build(view, inventory, None)
+    }
+    fn build(
+        view: &'a View,
+        inventory: &'a LiquidityInventory,
+        exchanges: Option<&BTreeMap<Key, crate::economic::shadow::Delivery>>,
     ) -> Result<Self, String> {
         let mut members = BTreeMap::<Key, Member>::new();
         for (origin, id) in inventory.eligible_listings() {
             let key = scoped_key(id.id());
-            let member = members.entry(key).or_default();
-            let terms = public_terms(view, origin, &view.listing(id).ok_or("foreign offer")?);
-            if let Ok(t) = &terms {
+            let listing = view.listing(id).ok_or("foreign offer")?;
+            let member = members.entry(key.clone()).or_default();
+            let resolved;
+            let delivery = match exchanges {
+                Some(all) => all.get(&key),
+                None => {
+                    resolved = match crate::economic::shadow::delivery(view, &listing) {
+                        Ok(value) => value,
+                        Err(reason) => {
+                            member.terms.insert(origin.to_owned(), Err(reason));
+                            continue;
+                        }
+                    };
+                    resolved.as_ref()
+                }
+            }.filter(|d| d.origin == origin);
+            if let Err(reason) = public_listing(view, &listing, delivery.is_some()) {
+                member.terms.insert(origin.to_owned(), Err(reason));
+                continue;
+            }
+            let terms = public_terms(view, origin, &listing, delivery.is_some());
+            let grid = match (delivery, &terms) {
+                (Some(x), _) => Some((&x.tick, &x.lot, x.admits_sell, &x.exchange.units)),
+                (None, Ok(t)) => Some((&t.price_tick, &t.least_fill, t.admits_sell, &t.contract_size)),
+                (None, Err(_)) => None,
+            };
+            if let Some((tick, lot, admits_sell, units)) = grid {
+                let conditions = match view::terms::OrderConditions::read(&listing, units) {
+                    Ok(value) => std::sync::Arc::new(value),
+                    Err(reason) => {
+                        member.terms.insert(origin.to_owned(), Err(reason.to_owned()));
+                        continue;
+                    }
+                };
                 let at = view.current_utc().ok_or("missing public clock")?;
                 let book = view
                     .execution_book(origin, id, &at)
@@ -107,14 +163,14 @@ impl<'a> Binder<'a> {
                         return Err("quote source changed".into());
                     }
                     let side = binding.key.side;
-                    if side == Side::Sell && !t.admits_sell {
+                    if side == Side::Sell && !admits_sell {
                         continue;
                     }
                     let limit = match side {
                         Side::Buy => Rounding::Up,
                         Side::Sell => Rounding::Down,
                     }
-                    .apply(&t.price_tick, &binding.key.price);
+                    .apply(tick, &binding.key.price);
                     member.offers.push(Offer {
                         origin: origin.to_owned(),
                         side,
@@ -123,7 +179,8 @@ impl<'a> Binder<'a> {
                         price: binding.key.price.clone(),
                         capacity: route.capacity.clone(),
                         cumulative: Q::zero(),
-                        lot: t.least_fill.to_q(),
+                        lot: lot.to_q(),
+                        conditions: conditions.clone(),
                         canonical: scoped_key(binding.authoritative.listing.id()),
                         resource_id: route.resource_id,
                         route_id: route.id,
@@ -146,7 +203,7 @@ impl<'a> Binder<'a> {
                 // Check the priced side against its original canonical ladder,
                 // including the actual quantity and physical resource index.
                 for side in [Side::Buy, Side::Sell] {
-                    if side == Side::Sell && !t.admits_sell {
+                    if side == Side::Sell && !admits_sell {
                         continue;
                     }
                     let (canonical, _) = book.canonical(side, &Q::zero());
@@ -270,23 +327,17 @@ impl<'a> Binder<'a> {
         let Some(image) = self.publications.project(claims)? else {
             return Ok(None);
         };
-        let mut scales = Vec::new();
+        let mut laws = Vec::new();
         for key in claims {
             let listing = self
                 .view
                 .listing(&agreement(key))
                 .ok_or("missing declared claim")?;
-            let (_, full) = crate::economic::shadow::public_payout(self.view, &listing)?;
-            scales.push(full);
+            laws.push(crate::economic::shadow::settlement(self.view, &listing)?);
         }
+        let support = crate::economic::fixing::Support::new(&laws)?;
         Trigger::from(image)
-            .checked(self.view, |row| {
-                row.len() == claims.len()
-                    && row
-                        .iter()
-                        .zip(&scales)
-                        .all(|(q, full)| !q.is_negative() && q.compare(full) != Cmp::Greater)
-            })
+            .checked(self.view, |row| support.accepts(row, false))
             .map(Some)
     }
     /// Full displayed quantity at the given limit, not a fill probability.
@@ -313,6 +364,8 @@ impl<'a> Binder<'a> {
             let key = &request.listing;
             let origin = &request.origin;
             let terms = self.terms(origin, key)?;
+            terms.conditions.limit_mode(false, !resting)?;
+            terms.conditions.check_limit(&terms.least_fill, &request.limit, &request.quantity)?;
             let id = agreement(key);
             let book = self
                 .view
@@ -336,7 +389,21 @@ impl<'a> Binder<'a> {
             {
                 return Err("split or self-crossing native order".into());
             }
-            let cap = order_debit(terms, request.side, &request.quantity, &request.limit)?;
+            let cap = if terms.cash_claim() {
+                order_debit(terms, request.side, &request.quantity, &request.limit)?
+            } else {
+                let d = crate::economic::shadow::delivery(self.view, &listing)?
+                    .filter(|d| d.origin == *origin && terms.term_ids_used.contains(&d.term_id))
+                    .ok_or("foreign public exchange")?;
+                let spec = crate::economic::order_spec(terms, request.side, &request.quantity, &request.limit);
+                // Public evidence cannot promise account-specific fee netting.
+                let partition = crate::economic::delivery_partition(terms, &d.exchange, &spec, false)?;
+                if partition.reserve.base.is_positive() {
+                    amounts.entry(scoped_key(d.exchange.base.id())).or_default().push(partition.reserve.base);
+                }
+                evidence.extend(d.records);
+                partition.reserve.quote
+            };
             amounts.entry(asset.clone()).or_default().push(cap.clone());
             let mut left = request.quantity.clone();
             for level in self
@@ -366,8 +433,10 @@ impl<'a> Binder<'a> {
             if !resting && !left.is_zero() {
                 return Err("not enough displayed size through limit".into());
             }
-            for src in self.authority(key)? {
-                evidence.insert(src.seq);
+            if terms.cash_claim() {
+                for src in self.authority(key)? {
+                    evidence.insert(src.seq);
+                }
             }
             for record in listing.records.iter().chain(&book.authority.records) {
                 evidence.insert(seq(record)?);

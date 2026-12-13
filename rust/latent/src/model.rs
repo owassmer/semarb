@@ -556,6 +556,37 @@ impl Weights {
         self.initial.val()
     }
 
+    /// A homogeneous page has one record kind. Multiply all members of each
+    /// set by its one matrix, avoiding a separate matrix copy per text block.
+    pub(crate) fn declarations(
+        &self,
+        rows: Tensor<2>,
+        members: Vec<(Tensor<2>, Vec<usize>, usize)>,
+    ) -> (Tensor<2>, Tensor<2>) {
+        use crate::encode::{Kind, Set};
+        let batch = rows.dims()[0];
+        let empty = Tensor::zeros([batch, S], &rows.device());
+        let mut sets = vec![empty.clone(); SETS];
+        let mut terms = empty;
+        for (input, ids, index) in members {
+            if index == Set::Params.index() {
+                terms = self.terms(input.clone(), &ids, batch);
+            }
+            let matrix = self.member_w.val().narrow(0, index, 1).reshape([MEMBER, S]);
+            let bias = self.member_b.val().narrow(0, index, 1);
+            sets[index] = summed(input, matrix, bias, &ids, batch);
+        }
+        let kind = Kind::ListingDeclared.index();
+        let w = self.kind_w.val().narrow(0, kind, 1).reshape([WIDTH, X]);
+        let b = self.kind_b.val().narrow(0, kind, 1);
+        let x = rows
+            .matmul(w)
+            .add(b)
+            .add(Tensor::cat(sets, 1).matmul(self.sets_w.val()))
+            .tanh();
+        (x, terms)
+    }
+
     /// One step of each subject's filter: the state `h` takes the encoded record `x`.
     pub(crate) fn cell(&self, h: Tensor<2>, x: Tensor<2>) -> Tensor<2> {
         let z = sigmoid(
@@ -669,20 +700,26 @@ pub struct Latent {
     digest: [u8; 32],
     pub(crate) encoder_digest: [u8; 32],
     fitted_through: Option<Mag>,
+    archive: Option<crate::archive::Origin>,
 }
 
 impl Latent {
     /// The weights a seed gives, on Flex, Burn's pure-Rust CPU device.
     pub fn new(seed: u64) -> Latent {
-        Latent::of(&HostWeights::seeded(seed), Device::flex(), None)
+        Latent::of(&HostWeights::seeded(seed), Device::flex(), None, None)
     }
 
     /// The weights a seed gives, on a device of the caller's.
     pub fn on(seed: u64, device: Device) -> Latent {
-        Latent::of(&HostWeights::seeded(seed), device, None)
+        Latent::of(&HostWeights::seeded(seed), device, None, None)
     }
 
-    pub(crate) fn of(host: &HostWeights, device: Device, fitted_through: Option<Mag>) -> Latent {
+    pub(crate) fn of(
+        host: &HostWeights,
+        device: Device,
+        fitted_through: Option<Mag>,
+        archive: Option<crate::archive::Origin>,
+    ) -> Latent {
         Latent {
             weights: Weights::of(host, &device),
             device,
@@ -690,7 +727,12 @@ impl Latent {
             digest: host.digest(),
             encoder_digest: Sha256::digest(host.prefix(ENCODER_TENSORS)).into(),
             fitted_through,
+            archive,
         }
+    }
+
+    pub fn archive_origin(&self) -> Option<crate::archive::Origin> {
+        self.archive
     }
 
     pub fn encoder_digest(&self) -> &[u8; 32] {
@@ -702,8 +744,8 @@ impl Latent {
         &self.digest
     }
 
-    /// The cut the weights were fitted through: every record they learned from is before it.
-    /// None for weights a seed gave, which learned from nothing.
+    /// Every training record on the current tape precedes this exclusive cut.
+    /// An off-tape initialization carries a separate archive origin.
     pub fn fitted_through(&self) -> Option<&Mag> {
         self.fitted_through.as_ref()
     }
@@ -713,12 +755,13 @@ impl Latent {
     pub fn to_bytes(&self) -> Result<Vec<u8>, LatentError> {
         let mut out = self.weights.host()?.preimage();
         out.extend_from_slice(LINEAGE);
-        match &self.fitted_through {
-            None => out.push(0),
-            Some(cut) => {
-                out.push(1);
-                out.extend_from_slice(&cut_word(cut)?.to_le_bytes());
-            }
+        out.push(u8::from(self.fitted_through.is_some()) | (u8::from(self.archive.is_some()) << 1));
+        if let Some(cut) = &self.fitted_through {
+            out.extend_from_slice(&cut_word(cut)?.to_le_bytes());
+        }
+        if let Some(origin) = self.archive {
+            out.extend_from_slice(&origin.training);
+            out.extend_from_slice(&origin.available_ns.to_le_bytes());
         }
         Ok(out)
     }
@@ -751,19 +794,39 @@ impl Latent {
             values.push(tensor);
         }
         read.expect(LINEAGE)?;
-        let fitted_through = match read.take(1)? {
-            [0] => None,
-            [1] => Some(Mag::from_u64(read.word()?)),
-            _ => {
-                return Err(LatentError::Weights(
-                    "a lineage that is neither none nor a cut",
-                ))
-            }
+        let flags = read.take(1)?[0];
+        if flags > 3 {
+            return Err(LatentError::Weights("unknown model origin"));
+        }
+        let fitted_through = if flags & 1 == 1 {
+            Some(Mag::from_u64(read.word()?))
+        } else {
+            None
+        };
+        let archive = if flags & 2 == 2 {
+            let training = read
+                .take(32)?
+                .try_into()
+                .map_err(|_| LatentError::Weights("training digest"))?;
+            Some(
+                crate::archive::Origin {
+                    training,
+                    available_ns: read.word()?,
+                }
+                .validate()?,
+            )
+        } else {
+            None
         };
         if !read.done() {
             return Err(LatentError::Weights("bytes after the weights"));
         }
-        Ok(Latent::of(&HostWeights { values }, device, fitted_through))
+        Ok(Latent::of(
+            &HostWeights { values },
+            device,
+            fitted_through,
+            archive,
+        ))
     }
 }
 

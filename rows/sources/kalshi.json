@@ -268,7 +268,7 @@
           "through": "The total value of a single contract at settlement in dollars"
         }
       ],
-      "why": "Kalshi markets are binary contracts whose settlement notional (full_payout) and tick schedule (price_ranges) come strictly from each market payload (zero fallback if omitted).",
+      "why": "The exchange denominates the contract settlement notional in dollars. The market declares the amount and price schedule.",
       "scope": {
         "role": null,
         "when": []
@@ -277,9 +277,52 @@
         "kind": "contract_spec",
         "is_binary": true,
         "full_payout": null,
+        "settlement_currency": "USD",
         "contract_size": null,
         "short_unbounded": false,
         "admits_sell": true
+      }
+    },
+    {
+      "id": "kalshi.binary_settlement",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "The total value of a single contract at settlement in dollars",
+          "through": "The total value of a single contract at settlement in dollars"
+        },
+        {
+          "doc_key": "kalshi_orderbook_responses",
+          "sha256": "3ef4166376ab50cbefc3ae0680fff07a2c53ee69297c7b1bb16c5ab223188342",
+          "file": "sources/3ef4166376ab50cbefc3ae0680fff07a2c53ee69297c7b1bb16c5ab223188342.md",
+          "from": "Since binary markets must sum to",
+          "through": "these relationships always hold:"
+        }
+      ],
+      "why": "The exchange specifies a combined settlement value of one dollar for the two sides of a binary contract.",
+      "scope": {
+        "role": null,
+        "when": [
+          {
+            "term": "payoff sides",
+            "in": [
+              "yes_no"
+            ]
+          }
+        ]
+      },
+      "rule": {
+        "kind": "contract_spec",
+        "is_binary": true,
+        "full_payout": "1",
+        "contract_size": null,
+        "short_unbounded": false,
+        "admits_sell": true,
+        "settlement_currency": "USD"
       }
     },
     {
@@ -433,7 +476,7 @@
           "through": "/historical/fills:"
         }
       ],
-      "why": "Kalshi /portfolio/fills and /portfolio/settlements omit archived pre-cutoff records (with /historical/fills separate and no /historical/settlements endpoint yet), so live REST pagination alone does not establish CompleteFromGenesis until full historical settlement archives close B2.",
+      "why": "Read the live and historical partitions in order, including settled live positions during event handoff. A completed walk witnesses its declared scope. Cash inception also requires complete keeper coverage across all balance-affecting streams.",
       "scope": {
         "role": null,
         "when": []
@@ -443,11 +486,26 @@
         "supports_genesis_from_api": false,
         "required_streams": [
           "rest/fills",
+          "rest/historical_fills",
+          "rest/subaccount_transfers",
           "rest/settlements",
           "rest/deposits",
           "rest/withdrawals",
           "rest/credit_history"
-        ]
+        ],
+        "unfiltered_paths": {
+          "rest/fills": "/trade-api/v2/portfolio/fills",
+          "rest/historical_fills": "/trade-api/v2/historical/fills",
+          "rest/orders": "/trade-api/v2/portfolio/orders",
+          "rest/historical_orders": "/trade-api/v2/historical/orders",
+          "rest/positions": "/trade-api/v2/portfolio/positions?settlement_status=all",
+          "rest/historical_positions": "/trade-api/v2/historical/positions",
+          "rest/settlements": "/trade-api/v2/portfolio/settlements",
+          "rest/deposits": "/trade-api/v2/portfolio/deposits",
+          "rest/withdrawals": "/trade-api/v2/portfolio/withdrawals",
+          "rest/credit_history": "/trade-api/v2/portfolio/credit_history",
+          "rest/subaccount_transfers": "/trade-api/v2/portfolio/subaccounts/transfers"
+        }
       }
     },
     {
@@ -533,7 +591,7 @@
           },
           {
             "channel": "rest/positions",
-            "path": "/trade-api/v2/portfolio/positions",
+            "path": "/trade-api/v2/portfolio/positions?settlement_status=all",
             "host_kind": "primary",
             "require_auth": true,
             "auth_only": true,
@@ -576,6 +634,116 @@
             "phase_offset": 0
           },
           {
+            "channel": "rest/series",
+            "path": "/trade-api/v2/series?include_product_metadata=true",
+            "host_kind": "primary",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "live_discovery",
+            "pagination": { "kind": "single" },
+            "every_n_cycles": 10,
+            "phase_offset": 0,
+            "extract_governing_urls": true,
+            "dedup_unchanged": true
+          },
+          {
+            "channel": "rest/mve_collections",
+            "path": "/trade-api/v2/multivariate_event_collections",
+            "host_kind": "primary",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "live_discovery",
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": false, "stamp_genesis": false },
+            "every_n_cycles": 30,
+            "phase_offset": 0,
+            "extract_governing_urls": true,
+            "dedup_unchanged": true
+          },
+          {
+            "channel": "rest/events",
+            "path": "/trade-api/v2/events?with_nested_markets=true",
+            "host_kind": "primary",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "live_discovery",
+            "key_query": {
+              "parameter": "tickers",
+              "batch_size": 50,
+              "inputs": [],
+              "lifecycle": {
+                "message": "market_lifecycle_v2",
+                "parent": "event"
+              }
+            },
+            "pagination": {
+              "kind": "cursor",
+              "cursor_param": "cursor",
+              "cursor_field": "cursor",
+              "limit": 200,
+              "full_walk_once": false,
+              "stamp_genesis": false
+            },
+            "every_n_cycles": 1,
+            "phase_offset": 0,
+            "extract_governing_urls": true,
+            "dedup_unchanged": false
+          },
+          {
+            "channel": "rest/lifecycle_multivariate_events",
+            "path": "/trade-api/v2/events/multivariate?with_nested_markets=true",
+            "host_kind": "primary",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "live_discovery",
+            "key_query": {
+              "parameter": "tickers",
+              "batch_size": 50,
+              "inputs": [],
+              "lifecycle": {
+                "message": "multivariate_market_lifecycle",
+                "parent": "event"
+              }
+            },
+            "pagination": {
+              "kind": "cursor",
+              "cursor_param": "cursor",
+              "cursor_field": "cursor",
+              "limit": 200,
+              "full_walk_once": false,
+              "stamp_genesis": false
+            },
+            "every_n_cycles": 1,
+            "phase_offset": 0,
+            "extract_governing_urls": true,
+            "dedup_unchanged": false
+          },
+          {
+            "channel": "rest/markets",
+            "path": "/trade-api/v2/markets",
+            "host_kind": "primary",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "live_discovery",
+            "key_query": {
+              "parameter": "tickers",
+              "batch_size": 50,
+              "inputs": [],
+              "lifecycle": "symbol"
+            },
+            "pagination": {
+              "kind": "cursor",
+              "cursor_param": "cursor",
+              "cursor_field": "cursor",
+              "limit": 200,
+              "full_walk_once": false,
+              "stamp_genesis": false
+            },
+            "every_n_cycles": 1,
+            "phase_offset": 0,
+            "extract_governing_urls": true,
+            "dedup_unchanged": false
+          },
+          {
             "channel": "rest/events_unopened",
             "path": "/trade-api/v2/events?status=unopened&with_nested_markets=true",
             "host_kind": "primary",
@@ -604,37 +772,13 @@
             "extract_symbols": { "kind": "nested_event_markets", "events_field": "events", "markets_field": "markets", "symbol_field": "ticker" }
           },
           {
-            "channel": "rest/series",
-            "path": "/trade-api/v2/series?include_product_metadata=true",
-            "host_kind": "primary",
-            "require_auth": false,
-            "auth_only": false,
-            "priority": "live_discovery",
-            "pagination": { "kind": "single" },
-            "every_n_cycles": 10,
-            "phase_offset": 0,
-            "extract_governing_urls": true,
-            "dedup_unchanged": true
-          },
-          {
-            "channel": "rest/positions",
-            "path": "/trade-api/v2/portfolio/positions?settlement_status=settled",
-            "host_kind": "primary",
-            "require_auth": true,
-            "auth_only": true,
-            "priority": "history_backfill",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": true, "stamp_genesis": false },
-            "every_n_cycles": 10,
-            "phase_offset": 0
-          },
-          {
             "channel": "rest/subaccount_transfers",
             "path": "/trade-api/v2/portfolio/subaccounts/transfers",
             "host_kind": "primary",
             "require_auth": true,
             "auth_only": true,
             "priority": "history_backfill",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 100, "full_walk_once": true, "stamp_genesis": false },
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 100, "full_walk_once": false, "stamp_genesis": false },
             "every_n_cycles": 1,
             "phase_offset": 0
           },
@@ -645,7 +789,7 @@
             "require_auth": true,
             "auth_only": true,
             "priority": "history_backfill",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": true, "stamp_genesis": false },
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": false, "stamp_genesis": false },
             "every_n_cycles": 1,
             "phase_offset": 0
           },
@@ -656,7 +800,7 @@
             "require_auth": true,
             "auth_only": true,
             "priority": "history_backfill",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": true, "stamp_genesis": false },
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": false, "stamp_genesis": false },
             "every_n_cycles": 1,
             "phase_offset": 0
           },
@@ -667,7 +811,7 @@
             "require_auth": true,
             "auth_only": true,
             "priority": "history_backfill",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 100, "full_walk_once": true, "stamp_genesis": false },
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 100, "full_walk_once": false, "stamp_genesis": false },
             "every_n_cycles": 1,
             "phase_offset": 0
           },
@@ -678,7 +822,7 @@
             "require_auth": true,
             "auth_only": true,
             "priority": "history_backfill",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 100, "full_walk_once": true, "stamp_genesis": false },
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 100, "full_walk_once": false, "stamp_genesis": false },
             "every_n_cycles": 1,
             "phase_offset": 0
           },
@@ -689,7 +833,7 @@
             "require_auth": true,
             "auth_only": true,
             "priority": "history_backfill",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 100, "full_walk_once": true, "stamp_genesis": false },
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 100, "full_walk_once": false, "stamp_genesis": false },
             "every_n_cycles": 1,
             "phase_offset": 0
           },
@@ -711,7 +855,7 @@
             "require_auth": true,
             "auth_only": true,
             "priority": "history_backfill",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": true, "stamp_genesis": false },
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": false, "stamp_genesis": false },
             "every_n_cycles": 20,
             "phase_offset": 0
           },
@@ -722,7 +866,7 @@
             "require_auth": true,
             "auth_only": true,
             "priority": "history_backfill",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": true, "stamp_genesis": false },
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": false, "stamp_genesis": false },
             "every_n_cycles": 20,
             "phase_offset": 0
           },
@@ -733,7 +877,26 @@
             "require_auth": true,
             "auth_only": true,
             "priority": "history_backfill",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": true, "stamp_genesis": false },
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": false, "stamp_genesis": false },
+            "every_n_cycles": 20,
+            "phase_offset": 0
+          },
+          {
+            "channel": "rest/historical_markets",
+            "path": "/trade-api/v2/historical/markets",
+            "host_kind": "primary",
+            "require_auth": false,
+            "auth_only": true,
+            "priority": "history_backfill",
+            "key_query": {
+              "parameter": "tickers",
+              "batch_size": 50,
+              "inputs": [
+                { "channel": "rest/historical_fills", "array": "fills", "fields": ["market_ticker", "ticker"] },
+                { "channel": "rest/historical_positions", "array": "market_positions", "fields": ["ticker", "market_ticker"] }
+              ]
+            },
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 100, "full_walk_once": false, "stamp_genesis": false },
             "every_n_cycles": 20,
             "phase_offset": 0
           },
@@ -771,19 +934,6 @@
             "pagination": { "kind": "single" },
             "every_n_cycles": 20,
             "phase_offset": 0,
-            "dedup_unchanged": true
-          },
-          {
-            "channel": "rest/mve_collections",
-            "path": "/trade-api/v2/multivariate_event_collections",
-            "host_kind": "primary",
-            "require_auth": false,
-            "auth_only": false,
-            "priority": "live_discovery",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": true, "stamp_genesis": false },
-            "every_n_cycles": 30,
-            "phase_offset": 0,
-            "extract_governing_urls": true,
             "dedup_unchanged": true
           },
           {

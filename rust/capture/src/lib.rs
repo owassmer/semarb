@@ -735,7 +735,7 @@ fn run_with_verifier(
         if !enabled(&origin, manifest.brokerage_session.is_some()) {
             continue;
         }
-        let symbol_bus = Arc::new(feeds::SymbolBus::new());
+        let symbol_bus = Arc::new(feeds::SymbolBus::for_manifest(&manifest));
         let has_creds = config.credentials.get(&origin).is_some();
 
         // 1. Plan declared WebSocket streams (fixed or dynamically capacity-scaled pools).
@@ -828,6 +828,7 @@ fn run_with_verifier(
         // requests, market data and archive walks stay independent.
         let cycle=cycles.get(&origin);
         let mut keeper_eps=Vec::new();
+        let mut lifecycle_eps = Vec::new();
         let mut live_eps = Vec::new();
         let mut backfill_eps = Vec::new();
         for ep in &manifest.rest_endpoints {
@@ -838,6 +839,10 @@ fn run_with_verifier(
                 keeper_eps.push((i,ep.clone()));
                 continue;
             }
+            if ep.key_query.as_ref().is_some_and(|q| q.lifecycle.is_some()) {
+                lifecycle_eps.push(ep.clone());
+                continue;
+            }
             match ep.priority {
                 view::FeedPriority::LiveDiscovery => live_eps.push(ep.clone()),
                 view::FeedPriority::HistoryBackfill => backfill_eps.push(ep.clone()),
@@ -845,7 +850,7 @@ fn run_with_verifier(
         }
         keeper_eps.sort_by_key(|(i,_)|*i);
         let ordered=keeper_eps.into_iter().map(|(_,ep)|ep).collect();
-        for (lane_name, lane_eps) in [("live", live_eps), ("backfill", backfill_eps),("keeper",ordered)] {
+        for (lane_name, lane_eps) in [("live", live_eps), ("backfill", backfill_eps), ("keeper", ordered), ("lifecycle", lifecycle_eps)] {
             if lane_eps.is_empty() {
                 continue;
             }
@@ -857,7 +862,8 @@ fn run_with_verifier(
                 "origin": origin,
                 "channel": format!("rest/{lane_name}"),
                 "kind": "rest",
-                "required": true
+                // A declaration-driven worker has no request before its first nomination.
+                "required": lane_mf.rest_endpoints.iter().any(|ep| ep.key_query.is_none())
             }));
             planned.push(PlannedWorker::RestLane {
                 origin: origin.clone(),

@@ -998,6 +998,7 @@ mod tests {
         let listing = Agreement::of(Scoped::of(b"kalshi market", name.as_bytes()));
         let domain = NativeDomain {
             factors: vec![NativeFactor {
+                grading: None,
                 id: name.into(),
                 asset: (b"asset".to_vec(), b"USD".to_vec()),
                 claims: vec![view::scoped_key(listing.id())],

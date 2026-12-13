@@ -144,9 +144,41 @@ pub struct OrderFeeApplication {
     /// Conditions of the published declaration not established by the native occurrence.
     /// A numerical comparison under these conditions remains conditional and cannot admit cash.
     pub unresolved_scope: Vec<crate::TermCondition>,
+    empirical_buy_per_price_level: bool,
+    buy: bool,
+}
+
+struct FeeDeclaration {
+    term: exact::conservation::CumulativeFeeTerm,
+    sources: Vec<SourceVersion>,
+    unresolved: Vec<crate::TermCondition>,
+    empirical_buy_per_price_level: bool,
 }
 
 impl OrderFeeApplication {
+    /// Compare the declared empirical accumulation model with every original
+    /// charge in the prefix. This diagnostic has no authority over admission.
+    pub fn empirical_prefix_agrees(&self) -> Option<bool> {
+        if !self.empirical_buy_per_price_level || self.prefix.is_empty() {
+            return None;
+        }
+        let fills: Vec<_> = self.prefix.iter().map(|o| o.fill.clone()).collect();
+        match exact::fees::eval_cumulative_cap_order_fees(
+            &self.term.rate,
+            self.term.rounding,
+            &self.term.quantum,
+            self.buy,
+            &fills,
+            &self.term.full_payout,
+        ) {
+            exact::opt::Opt::Some { value } => Some(
+                value.len() == self.prefix.len()
+                    && value.iter().zip(&self.prefix).all(|(fee, o)| fee.neg() == o.amount),
+            ),
+            exact::opt::Opt::None => None,
+        }
+    }
+
     pub fn check(&self) -> exact::certificate::Verdict<Q> {
         if !self.unresolved_scope.is_empty() {
             return exact::certificate::Verdict::Rejected {
@@ -240,6 +272,98 @@ pub struct ConservationObligation {
 }
 
 impl crate::View {
+    /// Price the retained fill under a specified role. An exact amount
+    /// match cannot establish that role, the historical tier, or the
+    /// independence of a schedule calibrated on the same statement.
+    pub fn fill_fee_comparison(
+        &self,
+        ledger: &crate::AccountLedger,
+        id: &str,
+        role: crate::TermRole,
+    ) -> Option<exact::certificate::Verdict<Q>> {
+        use crate::terms::{build_term_context, is_term_active_at, scope_specificity};
+        use crate::{FeeFormulaSpec, OrderFeeFoldSpec, RateSource, TermRole, VenueTermRule};
+        use exact::conservation::{compare_amounts, Coordinate};
+
+        let input = ledger.posting_inputs.get(id)?;
+        let fill = ledger.fills.get(&input.record_id)?;
+        let post = ledger.postings.get(id)?;
+        if input.order_id.as_ref() != Some(&fill.order_id)
+            || input.listing != fill.listing
+            || post.kind != "commission"
+            || input.effective_at != post.effective_at
+            || !matches!(
+                (input.kind.as_str(), role),
+                ("execution_fee", _)
+                    | ("execution_taker_fee", TermRole::Taker)
+                    | ("execution_maker_fee", TermRole::Maker)
+            )
+            || !ledger
+                .occurrence_sources
+                .get(&input.occurrence_id)?
+                .iter()
+                .any(|r| {
+                    r.record_id == input.record_id
+                        && self.retained_account_evidence(&r.source).is_some()
+                })
+        {
+            return None;
+        }
+        let at = input.effective_at.as_ref()?;
+        let code = String::from_utf8_lossy(input.listing.id().code());
+        let context = build_term_context(&code, None, &[]);
+        let select = |role, accepts: fn(&VenueTermRule) -> bool| {
+            let mut terms = self
+                .venue_terms()
+                .values()
+                .filter_map(|term| {
+                    if term.origin != ledger.origin
+                        || !is_term_active_at(term, at)
+                        || !accepts(&term.rule)
+                    {
+                        return None;
+                    }
+                    Some((scope_specificity(&term.scope, role, &context)?, term))
+                })
+                .collect::<Vec<_>>();
+            let n = terms.iter().map(|(n, _)| *n).max()?;
+            terms.retain(|(score, _)| *score == n);
+            if terms.len() != 1 {
+                return None;
+            }
+            self.retained_governing_sources(terms[0].1)?;
+            Some(&terms[0].1.rule)
+        };
+        let VenueTermRule::OrderFeeFold(OrderFeeFoldSpec::PerFill) =
+            select(None, |t| matches!(t, VenueTermRule::OrderFeeFold(_)))?
+        else {
+            return None;
+        };
+        let VenueTermRule::FeeFormula(FeeFormulaSpec::Notional {
+            rate: RateSource::Const(rate),
+            rounding,
+            quantum,
+        }) = select(Some(role), |t| matches!(t, VenueTermRule::FeeFormula(_)))?
+        else {
+            return None;
+        };
+        let schedule = exact::fees::FeeSchedule::Notional {
+            rate: rate.clone(),
+            rounding: *rounding,
+            quantum: quantum.clone(),
+        };
+        let exact::opt::Opt::Some { value } =
+            exact::fees::fill_fee(&schedule, &fill.qty, &fill.price, &Q::one())
+        else {
+            return None;
+        };
+        Some(compare_amounts(
+            Coordinate::Cash,
+            &value.neg(),
+            &post.amount,
+        ))
+    }
+
     /// Enumerate the missing account facts at this evidence cut. Native posting IDs and
     /// independent occurrence kinds distinguish an unacquired transfer or fee law from a
     /// history traversal; none can be discharged by copying the keeper's charged amount.
@@ -290,7 +414,7 @@ impl crate::View {
                 );
             }
             if matches!(
-                ledger.check_inception_cash(),
+                self.check_inception_cash(ledger),
                 Verdict::Rejected {
                     reason: RejectReason::IncompleteHistory
                 }
@@ -360,8 +484,8 @@ impl crate::View {
                     // Applicability does not depend on having the complete execution prefix.
                     // Resolve it independently so an earlier prefix failure cannot hide an
                     // ambiguous law or an unestablished condition of the published schedule.
-                    let needs_term = match self.cumulative_fee_term(origin, inputs) {
-                        Ok((_, _, unresolved)) => !unresolved.is_empty(),
+                    let needs_term = match self.cumulative_fee_term(origin, account, inputs) {
+                        Ok(declaration) => !declaration.unresolved.is_empty(),
                         Err(reason) => {
                             if matches!(
                                 reason,
@@ -522,7 +646,7 @@ impl crate::View {
                     push(Subject::Account, Need::CompletePositionInventory);
                 }
                 if ledger.coverage_sources.is_empty()
-                    || ledger.covered_inventory_cut != ledger.inventory_cut
+                    || self.covered_inventory_receipt(origin, account) != ledger.inventory_cut
                 {
                     push(
                         Subject::Account,
@@ -768,15 +892,9 @@ impl crate::View {
     fn cumulative_fee_term(
         &self,
         origin: &str,
+        account: &str,
         inputs: &OrderFeeInputs,
-    ) -> Result<
-        (
-            exact::conservation::CumulativeFeeTerm,
-            Vec<SourceVersion>,
-            Vec<crate::TermCondition>,
-        ),
-        exact::certificate::RejectReason,
-    > {
+    ) -> Result<FeeDeclaration, exact::certificate::RejectReason> {
         use crate::terms::{build_term_context, is_term_active_at};
         use crate::{FeeFormulaSpec, OrderFeeFoldSpec, RateSource, VenueTermRule};
         use exact::certificate::RejectReason;
@@ -795,7 +913,15 @@ impl crate::View {
             return Err(RejectReason::AccountConflict);
         }
         let code = String::from_utf8_lossy(inputs.listing.id().code());
-        let context = build_term_context(&code, None, &inputs.context);
+        let mut context = build_term_context(&code, None, &inputs.context);
+        let entry = self.api_entry(origin, account, inputs)?;
+        if entry.is_some()
+            && context
+                .insert("order_entry".into(), "api".into())
+                .is_some_and(|v| v != "api")
+        {
+            return Err(RejectReason::AccountConflict);
+        }
         let select = |role, applies: fn(&VenueTermRule) -> bool| {
             let mut candidates = Vec::new();
             for ((term_origin, _), declaration) in self.venue_terms() {
@@ -837,7 +963,7 @@ impl crate::View {
         let VenueTermRule::OrderFeeFold(OrderFeeFoldSpec::CumulativeCap {
             rounding,
             quantum,
-            empirical_buy_per_price_level: _,
+            empirical_buy_per_price_level,
         }) = &fold.rule
         else {
             return Err(RejectReason::PostingTermMissing);
@@ -850,6 +976,9 @@ impl crate::View {
             .as_ref()
             .ok_or(RejectReason::PostingTermMissing)?;
         let mut sources = Vec::new();
+        if let Some(pair) = entry {
+            sources.extend_from_slice(pair);
+        }
         let mut unresolved = Vec::new();
         let mut identity = vec!["cumulative-fee-term".to_owned(), origin.to_owned()];
         for declaration in [formula, fold, contract] {
@@ -872,8 +1001,8 @@ impl crate::View {
             }
         }
         let parts: Vec<_> = identity.iter().map(String::as_str).collect();
-        Ok((
-            exact::conservation::CumulativeFeeTerm {
+        Ok(FeeDeclaration {
+            term: exact::conservation::CumulativeFeeTerm {
                 id: evidence_identity(&parts),
                 rate: rate.clone(),
                 rounding: *rounding,
@@ -882,7 +1011,8 @@ impl crate::View {
             },
             sources,
             unresolved,
-        ))
+            empirical_buy_per_price_level: *empirical_buy_per_price_level,
+        })
     }
 
     /// Bind an actual fee posting to its native execution prefix and the uniquely compatible,
@@ -913,7 +1043,14 @@ impl crate::View {
             .cumulative_quantity
             .as_ref()
             .ok_or(RejectReason::IncompleteHistory)?;
-        let (term, mut sources, mut unresolved_scope) = self.cumulative_fee_term(origin, target)?;
+        let FeeDeclaration {
+            term,
+            mut sources,
+            unresolved: mut unresolved_scope,
+            empirical_buy_per_price_level,
+        } = self.cumulative_fee_term(origin, account, target)?;
+        let intent = ledger.fills.get(&target.record_id)
+            .ok_or(RejectReason::PostingTermMissing)?.intent;
         let mut ordered = Vec::new();
         for inputs in ledger.order_fee_inputs.values() {
             if inputs.order_id != target.order_id {
@@ -955,16 +1092,18 @@ impl crate::View {
                 return Err(RejectReason::AccountConflict);
             }
             previous_time = Some(at);
-            let (applicable, governing, unresolved) = self.cumulative_fee_term(origin, inputs)?;
-            if applicable != term {
+            let applicable = self.cumulative_fee_term(origin, account, inputs)?;
+            if applicable.term != term
+                || applicable.empirical_buy_per_price_level != empirical_buy_per_price_level
+            {
                 return Err(RejectReason::PostingTermMissing);
             }
-            for source in governing {
+            for source in applicable.sources {
                 if !sources.contains(&source) {
                     sources.push(source);
                 }
             }
-            for condition in unresolved {
+            for condition in applicable.unresolved {
                 if !unresolved_scope.contains(&condition) {
                     unresolved_scope.push(condition);
                 }
@@ -978,6 +1117,7 @@ impl crate::View {
                 .get(&inputs.record_id)
                 .ok_or(RejectReason::PostingTermMissing)?;
             if fill.order_id != inputs.order_id
+                || fill.intent != intent
                 || fill.listing != inputs.listing
                 || fill.qty != inputs.quantity
                 || fill.price != inputs.yes_price
@@ -1037,6 +1177,8 @@ impl crate::View {
             term,
             sources,
             unresolved_scope,
+            empirical_buy_per_price_level,
+            buy: intent.is_buy(),
         })
     }
 }

@@ -102,11 +102,62 @@ fn escape(value: &str) -> String {
     out
 }
 
+fn statement_id(origin: &str, account: &str, digest: &exact::schema::Digest) -> String {
+    let hex = String::from_utf8(digest.lower_hex()).expect("hex is UTF-8");
+    format!("stmt:{origin}:{account}:{hex}")
+}
+
 impl HistoryCompiler {
+    /// A re-delivered statement is a new document receipt, even across a
+    /// restart. Its older snapshot must not overwrite the broker's current
+    /// cash, inventory or account terms before the history fold sees it.
+    pub fn retain_new_statement_facts(
+        &self,
+        origin: &str,
+        channel: &str,
+        payload: &[u8],
+        events: &mut Vec<Event>,
+    ) {
+        let mut repeated = BTreeSet::new();
+        for event in events.iter() {
+            if let Event::HistoryWindow {
+                account,
+                stream,
+                window: view::ReconciliationWindow::CompleteFromGenesis,
+                ..
+            } = event
+            {
+                if stream == channel {
+                    let key = (origin.to_owned(), account.clone(), stream.clone());
+                    let id = statement_id(origin, account, &view::source::sha256_digest(payload));
+                    if self.revisions.contains_key(&(key, id)) {
+                        repeated.insert(account.clone());
+                    }
+                }
+            }
+        }
+        if repeated.is_empty() {
+            return;
+        }
+        events.retain(|ev| {
+            !matches!(ev,
+                Event::AccountTerms { account, .. }
+                | Event::AccountEvidence { account, .. }
+                | Event::BalanceAttested { account, .. }
+                | Event::CashPosting { account, .. }
+                | Event::PositionAttested { account, .. }
+                | Event::PositionEvidence { account, .. }
+                | Event::HistoryWindow { account, .. }
+                | Event::Fill { account, .. } if repeated.contains(account)
+            )
+        });
+    }
+
     pub fn end_session(&mut self) {
         // A response after reconnect cannot complete the prior socket's request.
         self.pending.clear();
         self.walks.clear();
+        self.complete.clear();
     }
 
     fn withdraw(&mut self, key: &StreamKey) {
@@ -173,11 +224,16 @@ impl HistoryCompiler {
             _ => return Err(error("invalid history cursor")),
         };
         let at = utc_from_wall_ns(env.stamp.wall_ns);
-        let declarations: Vec<_> = view.venue_terms().values().filter(|declaration| {
-            declaration.origin == native_origin && is_term_active_at(declaration, &at)
-                && matches!(&declaration.rule, VenueTermRule::CashHistoryStreams(spec)
-                    if spec.supports_genesis_from_api && spec.unfiltered_paths.get(native_channel).is_some_and(|p| p == path))
-        }).collect();
+        let declarations: Vec<_> = view
+            .venue_terms()
+            .values()
+            .filter(|declaration| {
+                declaration.origin == native_origin
+                    && is_term_active_at(declaration, &at)
+                    && matches!(&declaration.rule, VenueTermRule::CashHistoryStreams(spec)
+                    if spec.unfiltered_paths.get(native_channel).is_some_and(|p| p == path))
+            })
+            .collect();
         // Retain ordinary traversal diagnostics even when no publisher has licensed inception.
         if declarations.is_empty() {
             return Ok(Vec::new());
@@ -248,15 +304,20 @@ impl HistoryCompiler {
             | PaginationSpec::Offset { .. }
             | PaginationSpec::PageToken { .. } => return Ok(Vec::new()),
         };
-        if declared_param != cursor_param
-            || u64::from(declared_limit) != limit
-            || path.split_once('?').is_some()
-        {
+        if declared_param != cursor_param || u64::from(declared_limit) != limit {
             return Err(error("history request changes declared unfiltered scope"));
         }
+        let separator = if base.split_once('?').is_some() {
+            '&'
+        } else {
+            '?'
+        };
         let expected = match &cursor {
-            None => format!("{base}?limit={limit}"),
-            Some(cursor) => format!("{base}?limit={limit}&{cursor_param}={}", escape(cursor)),
+            None => format!("{base}{separator}limit={limit}"),
+            Some(cursor) => format!(
+                "{base}{separator}limit={limit}&{cursor_param}={}",
+                escape(cursor)
+            ),
         };
         if expected != target {
             return Err(error(
@@ -511,16 +572,20 @@ impl HistoryCompiler {
                         | Event::PositionEvidence { .. } => {}
                     }
                 }
-                let walk_id = format!(
-                    "stmt:{}:{}:{}",
-                    origin,
-                    stmt_acct,
-                    String::from_utf8(doc.version().digest.lower_hex()).expect("hex is UTF-8")
-                );
+                let walk_id = statement_id(origin, &stmt_acct, &doc.version().digest);
                 let mut rows = Rows::default();
                 rows.observe(origin, &stmt_acct, events)
                     .map_err(|detail| DecodeError::new(origin, channel, detail))?;
                 let stream_key = (origin.clone(), stmt_acct.clone(), channel.clone());
+                // The same signed statement can be delivered in multiple
+                // sessions. Keep its original economic horizon for both
+                // cash and positions, even after an intervening revision.
+                let revision = (stream_key.clone(), walk_id.clone());
+                if self.revisions.contains_key(&revision) {
+                    emitted.push(doc.into_account_event(origin, &stmt_acct));
+                    continue;
+                }
+                self.revisions.insert(revision, vec![doc.version().clone()]);
                 self.withdraw(&stream_key);
                 self.complete.insert(
                     stream_key,
@@ -677,6 +742,27 @@ impl HistoryCompiler {
             } else {
                 self.revisions.insert(revision, walk.sources.clone());
                 self.withdraw(&stream);
+                // A verified cursor chain is evidence of traversal even
+                // when its publisher does not license inception coverage.
+                let at = utc_from_wall_ns(env.stamp.wall_ns);
+                if let Some(spec) = view.cash_history_spec(origin, &at).filter(|s| {
+                    !s.supports_genesis_from_api && s.required_streams.contains(channel)
+                }) {
+                    for ledger in view
+                        .accounts()
+                        .values()
+                        .filter(|l| l.origin == *origin && l.account == *account)
+                    {
+                        emitted.push(Event::HistoryWindow {
+                            origin: origin.clone(),
+                            account: account.clone(),
+                            asset: ledger.asset.clone(),
+                            stream: channel.clone(),
+                            required_streams: spec.required_streams.clone(),
+                            window: view::ReconciliationWindow::CompleteTraversal,
+                        });
+                    }
+                }
                 if request.position_inventory {
                     emitted.push(Event::PositionEvidence {
                         origin: origin.clone(),
@@ -843,6 +929,9 @@ impl HistoryCompiler {
             let Some(spec) = view.cash_history_spec(origin, &at) else {
                 continue;
             };
+            if !spec.supports_genesis_from_api {
+                continue;
+            }
             let Some(channel) = &spec.position_inventory_stream else {
                 continue;
             };

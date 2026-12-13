@@ -11,11 +11,14 @@ use exact::amount::Rounding;
 use exact::amount::ScalarExpr;
 use exact::fees::FeeSchedule;
 use exact::instant::{Precision, UtcInstant};
-use exact::name::{Clock, Scoped};
+use exact::name::{Asset, Clock, Scoped};
 use exact::num::{Cmp, Int, Mag, PosMag, PosQ, Sign, Q};
 use exact::schema::{Digest, ParamValue};
 
 use crate::state::Listing;
+
+mod order;
+pub use order::OrderConditions;
 
 /// Trading liquidity role governed by a fee or rebate term.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -30,6 +33,16 @@ pub struct TermCitation {
     pub doc_key: String,
     pub sha256: Digest,
     pub file: String,
+    pub from: String,
+    pub through: String,
+    /// Required for a workbook: prose recurs across several product
+    /// columns on a single sheet, sometimes against different numbers.
+    pub cells: Option<CellRange>,
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CellRange {
+    pub sheet: String,
     pub from: String,
     pub through: String,
 }
@@ -135,9 +148,240 @@ pub struct RebateSpec {
 pub struct ContractSpecRule {
     pub is_binary: bool,
     pub full_payout: Option<Q>,
+    /// The contract's own settlement unit and the native instant at
+    /// which its rule ends order entry, when specified by the issuer.
+    pub settlement_currency: Option<Asset>,
+    pub trading_close: Vec<(TermScope, String)>,
     pub contract_size: Option<Q>,
     pub short_unbounded: bool,
     pub admits_sell: bool,
+    /// Explicit delivery terms. A non-binary label, quote currency, or
+    /// contract multiplier alone never establishes a spot exchange.
+    pub exchange: Option<ExchangeRule>,
+    /// A measured cash award. A multiplier alone cannot supply this law.
+    pub measured: Option<Box<MeasurementRule>>,
+}
+
+/// An issuer's observation, the unit of the native strike, the conversion
+/// applied to the publication and the payment attached to either side of
+/// that strike. The observation date comes from the individual series.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MeasurementRule {
+    pub reference: String,
+    pub unit_registry: String,
+    pub domain: exact::certificate::UnderlyingDomain,
+    pub scale: PosQ,
+    pub shape: exact::payout::measured::Shape,
+    /// Calendar count, without inferring an instant of keeper release.
+    pub payment_business_days: Option<u32>,
+    /// The award after the last permitted rescheduling date.
+    pub delayed: Option<(u32, Q)>,
+    /// The exchange can substitute a value within these cash limits.
+    pub determination: Option<(Q, Q)>,
+}
+
+/// A single settlement variable. Distinct series on one underlier can
+/// share it only at the same fixing under the same governing rule.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Fixing {
+    pub reference: String,
+    pub unit: crate::Key,
+    pub close: UtcInstant,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct MeasuredAward {
+    pub fixing: Fixing,
+    pub domain: exact::certificate::UnderlyingDomain,
+    pub upper: Option<Q>,
+    pub normal: exact::payout::measured::Measured,
+    pub payment_business_days: Option<u32>,
+    pub delayed: Option<(u32, Q)>,
+    pub determination: Option<(Q, Q)>,
+}
+
+impl MeasuredAward {
+    pub fn contains(&self, amount: &Q) -> bool {
+        matches!(exact::payout::measured::preimage(
+            self.domain, std::slice::from_ref(&self.normal), std::slice::from_ref(amount)
+        ), exact::opt::Opt::Some { .. })
+            || self.delayed.as_ref().is_some_and(|(_, q)| q == amount)
+            || self.determination.as_ref().is_some_and(|(lo, hi)| {
+                amount.compare(lo) != Cmp::Less && amount.compare(hi) != Cmp::Greater
+            })
+    }
+}
+
+/// Parameters in the resolved listing that name each unit of account.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ExchangeRule {
+    pub base: String,
+    pub fee: String,
+    /// Product order increment for reserving the quote when the venue
+    /// specifies no separate asset-level reserve grid.
+    pub quote_increment: Option<String>,
+}
+
+/// Assets exchanged on a fill, not a mark, a cash award, or authority to
+/// reuse the proceeds. Quantity is expressed in lots of `units` base.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AssetExchange {
+    pub base: Asset,
+    pub quote: Asset,
+    pub units: Q,
+    pub fee_asset: Asset,
+}
+
+impl crate::View {
+    /// A caller can carry a projected listing across cuts. Re-read every
+    /// governing coordinate before applying it to current depth and cash.
+    pub fn check_contract_listing(&self, listing: &Listing) -> Result<(), &'static str> {
+        let current = self.listing(&listing.agreement).ok_or("retired_contract")?;
+        if !current.obligations.is_empty()
+            || current.obligations != listing.obligations
+            || current.params != listing.params
+            || current.records != listing.records
+            || current.constituting_source != listing.constituting_source
+            || current.legs != listing.legs
+        {
+            return Err("foreign_or_incomplete_contract");
+        }
+        Ok(())
+    }
+}
+
+impl ContractSpecRule {
+    /// Resolve the signed scale and native units before using the listing
+    /// in either a public law or a private account's order calculation.
+    pub fn award(&self, listing: &Listing) -> Result<Option<Box<MeasuredAward>>, &'static str> {
+        use exact::certificate::{check_multi_basis_payoff_infimum, Verdict, WitnessKind};
+        use exact::payout::measured::joint_basis;
+
+        let Some(rule) = &self.measured else {
+            return Ok(None);
+        };
+        let field = |key: &[u8]| {
+            let mut entries = listing.params.iter()
+                .filter(|p| p.quantity.id().code() == key).map(|p| &p.value);
+            let first = entries.next().ok_or("missing_measurement_field")?;
+            if entries.any(|p| p != first) {
+                return Err("conflicting_measurement_field");
+            }
+            Ok(first)
+        };
+        let scalar = |key: &[u8]| {
+            let ParamValue::Scalar { value } = field(key)? else {
+                return Err("nonnumeric_measurement_field");
+            };
+            Ok(value)
+        };
+        let ParamValue::Quantity { quantity } = field(b"strike_unit")? else {
+            return Err("missing_measurement_unit");
+        };
+        let unit = crate::scoped_key(quantity.id());
+        let id = std::str::from_utf8(&unit.1)
+            .map_err(|_| "invalid_underlier_identity")?
+            .parse::<u64>().map_err(|_| "invalid_underlier_identity")?;
+        if id == 0 || id.to_string().as_bytes() != unit.1 {
+            return Err("invalid_underlier_identity");
+        }
+        if unit.0 != rule.unit_registry.as_bytes() || *scalar(b"underlying_conid")? != Q::from_u64(id) {
+            return Err("inconsistent_measurement_unit");
+        }
+        let Some(Q::Of { sign: Sign::Pos, size }) = &self.contract_size else {
+            return Err("missing_measurement_multiplier");
+        };
+        if scalar(b"contract_size")? != &size.to_q() || scalar(b"price_magnifier")? != &Q::one() {
+            return Err("conflicting_measurement_scale");
+        }
+        let crate::ScheduledTradingClose::Declared(close) = listing.scheduled_trading_close() else {
+            return Err("ambiguous_measurement_series");
+        };
+        let normal = rule.shape.bind(scalar(b"strike")?, &rule.scale, size);
+        let bound = |leg| check_multi_basis_payoff_infimum(&[joint_basis(rule.domain, std::slice::from_ref(leg))]);
+        if !matches!(bound(&normal),
+            Verdict::Established { checked } if !checked.is_negative()) {
+            return Err("negative_measurement_award");
+        }
+        let full = match bound(&normal.scale(&Q::one().neg())) {
+            Verdict::Established { checked } => Some(checked.neg()),
+            Verdict::Refuted { kind: WitnessKind::LeftTailRay | WitnessKind::RightTailRay, .. } => None,
+            Verdict::Rejected { .. } | Verdict::Refuted { .. } => return Err("invalid_measurement_award"),
+        };
+        let outside = |q: &Q| q.is_negative() || full.as_ref().is_some_and(|f| q.compare(f) == Cmp::Greater);
+        if ((self.full_payout.is_some() || self.is_binary) && self.full_payout != full)
+            || self.short_unbounded != full.is_none()
+            || self.exchange.is_some()
+            || rule.delayed.as_ref().is_some_and(|(_, q)| outside(q))
+            || rule.determination.as_ref().is_some_and(|(lo, hi)| {
+                outside(lo) || outside(hi) || lo.compare(hi) == Cmp::Greater
+            })
+        {
+            return Err("inconsistent_measurement_range");
+        }
+        Ok(Some(Box::new(MeasuredAward {
+            fixing: Fixing { reference: rule.reference.clone(), unit, close },
+            domain: rule.domain,
+            upper: full,
+            normal,
+            payment_business_days: rule.payment_business_days,
+            delayed: rule.delayed.clone(),
+            determination: rule.determination.clone(),
+        })))
+    }
+
+    /// Call on the active, uniquely scoped, cited specification. Only the
+    /// agreement supplies asset identity; labels and book aliases do not.
+    pub fn exchange(&self, listing: &Listing) -> Result<Option<AssetExchange>, &'static str> {
+        let Some(rule) = &self.exchange else {
+            return Ok(None);
+        };
+        if self.is_binary || self.short_unbounded {
+            return Err("incompatible_delivery_class");
+        }
+        let units = self
+            .contract_size
+            .as_ref()
+            .filter(|q| q.is_positive())
+            .ok_or("missing_delivery_units")?;
+        for p in &listing.params {
+            if p.quantity.id().code() == b"contract_size"
+                && !matches!(&p.value, ParamValue::Scalar {value} if value == units)
+            {
+                return Err("conflicting_delivery_units");
+            }
+        }
+        let asset = |name: &[u8]| {
+            let mut found = None;
+            for p in &listing.params {
+                if p.quantity.id().code() != name {
+                    continue;
+                }
+                let ParamValue::Asset { asset } = &p.value else {
+                    return Err("invalid_delivery_asset");
+                };
+                if asset.id().registry().is_empty()
+                    || asset.id().code().is_empty()
+                    || found.is_some_and(|prior| prior != asset)
+                {
+                    return Err("ambiguous_delivery_asset");
+                }
+                found = Some(asset);
+            }
+            found.cloned().ok_or("missing_delivery_asset")
+        };
+        let base = asset(rule.base.as_bytes())?;
+        let quote = asset(b"quote_currency")?;
+        if base == quote {
+            return Err("identical_delivery_assets");
+        }
+        Ok(Some(AssetExchange {
+            base,
+            quote,
+            units: units.clone(),
+            fee_asset: asset(rule.fee.as_bytes())?,
+        }))
+    }
 }
 
 /// Wire transport protocol used to dispatch orders on an origin.
@@ -286,11 +530,37 @@ pub enum SymbolExtractSpec {
     },
 }
 
+/// Resolve keys observed in earlier pages of this poll cycle. Each batch
+/// has its own cursor and can be refreshed when the publisher revises it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyQuery {
+    pub parameter: String,
+    pub batch_size: std::num::NonZeroUsize,
+    pub inputs: Vec<KeyRows>,
+    /// Live declarations nominate the parent or their own native key.
+    /// Each reply must contain the actual child declaration.
+    pub lifecycle: Option<LifecycleQuery>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LifecycleQuery {
+    Parent { message: String, field: String },
+    Symbol { unlisted_only: bool },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyRows {
+    pub channel: String,
+    pub array: String,
+    pub fields: Vec<String>,
+}
+
 /// Declarative REST endpoint entry inside [`FeedManifestSpec`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestEndpointSpec {
     pub channel: String,
     pub path: String,
+    pub key_query: Option<KeyQuery>,
     pub host_kind: RestHostKind,
     pub require_auth: bool,
     pub auth_only: bool,
@@ -564,7 +834,10 @@ pub struct ResolvedVenueTerms {
     pub is_binary: bool,
     pub short_unbounded: bool,
     pub admits_sell: bool,
-    pub full_payout: Q,
+    /// Absent for an uncapped cash award or physical delivery.
+    pub full_payout: Option<Q>,
+    pub measured: Option<Box<MeasuredAward>>,
+    pub conditions: OrderConditions,
     pub contract_size: Q,
     pub least_fill: PosQ,
     pub price_tick: PosQ,
@@ -579,6 +852,47 @@ pub struct ResolvedVenueTerms {
     pub taker_trade_rounding: Option<(Rounding, PosQ)>,
     pub maker_trade_rounding: Option<(Rounding, PosQ)>,
     pub term_ids_used: Vec<String>,
+}
+
+impl ResolvedVenueTerms {
+    /// A physical delivery has no cash award. In particular the contract
+    /// size alone cannot establish either a payoff or a collateral cap.
+    pub fn cash_claim(&self) -> bool {
+        self.is_binary || self.measured.is_some()
+    }
+
+    pub fn award_funding(&self) -> Result<exact::funding::AwardFunding, &'static str> {
+        use exact::funding::AwardFunding;
+        if self.is_binary {
+            return Ok(AwardFunding::Complement { full: self.binary_unit()?.clone() });
+        }
+        let law = self.measured.as_ref().ok_or("missing_paid_award")?;
+        if self.short_unbounded != law.upper.is_none()
+            || law.upper != self.full_payout
+            || !matches!(self.order_fold, OrderFeeFoldSpec::PerFill)
+        {
+            return Err("incompatible_paid_award_terms");
+        }
+        Ok(AwardFunding::Premium { multiplier: self.contract_size.clone() })
+    }
+
+    /// Only complementary orders can be funded at F - price.
+    pub fn binary_unit(&self) -> Result<&Q, &'static str> {
+        self.full_payout.as_ref()
+            .filter(|_| self.is_binary && !self.short_unbounded)
+            .ok_or("missing_binary_unit")
+    }
+
+    pub fn fill_fee(&self, schedule: &FeeSchedule, lots: &Q, price: &Q) -> exact::opt::Opt<Q> {
+        if self.is_binary {
+            let Ok(full) = self.binary_unit() else {
+                return exact::opt::Opt::None;
+            };
+            exact::fees::fill_fee(schedule, lots, price, full)
+        } else {
+            exact::funding::spot_fill_fee(schedule, lots, &self.contract_size, price)
+        }
+    }
 }
 
 /// Convert a nanosecond Unix UTC timestamp (`u64`) into an exact `UtcInstant`.

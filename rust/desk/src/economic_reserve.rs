@@ -241,6 +241,29 @@ impl<'v> Reservations<'v> {
             let mut directions = BTreeMap::new();
             let mut keeper = true;
             for (i, order) in b.orders.iter().enumerate() {
+                let prior = match recorded {
+                    Some(proof) => Some(proof.wire(i,order)?),
+                    None => None,
+                };
+                if let Some(raw) = &prior {
+                    let wire:serde_json::Value=serde_json::from_slice(raw).map_err(|e|e.to_string())?;
+                    if let Some(c)=wire.get("cancellation") {
+                        let command:intake::admission::cancel::Cancellation=serde_json::from_value(c.clone())
+                            .map_err(|e|e.to_string())?;
+                        let key=(order.origin.clone(),order.account.clone(),command.client_order_id.clone());
+                        let target=intake::admission::cancel::Target::at(view,&key,command.predecessor.clone())?;
+                        let id=format!("{}-{i}",b.id_prefix);
+                        if target.command!=command || target.order.listing!=order.listing
+                            || !order.worst_debit.is_zero() || !order.route_uses.is_empty()
+                            || target.encode(view,&id,b.deadline_monotonic_ns)?!=wire || !clients.insert(id) {
+                            return Err("cancellation is not an incremental zero-debit request".into());
+                        }
+                        // The original reservation is already in input.reserved.
+                        // It remains there through the whole cancellation race.
+                        wires.push(raw.clone());
+                        continue;
+                    }
+                }
                 let native = orders
                     .get(order.id.as_str())
                     .ok_or("order outside native menu")?;
@@ -262,8 +285,8 @@ impl<'v> Reservations<'v> {
                 if !clients.insert(id.clone()) {
                     return Err("reused basket order identity".into());
                 }
-                wires.push(match recorded {
-                    Some(proof) => proof.wire(i, order)?,
+                wires.push(match prior {
+                    Some(raw) => raw,
                     None => bind_wire(view, &pool.asset, order, id, b.deadline_monotonic_ns)?,
                 });
                 claims

@@ -632,7 +632,7 @@ fn eval_fees_from_terms(
             quantum,
             is_buy && *empirical_buy_per_price_level,
             fills,
-            &terms.full_payout,
+            terms.full_payout.as_ref().expect("declared finite settlement"),
         ) {
             Opt::Some { value } => Ok(value),
             Opt::None => Err("cumulative_eval_failed"),
@@ -647,7 +647,7 @@ fn eval_fees_from_terms(
                 &tq,
                 &terms.balance_grid,
                 fills,
-                &terms.full_payout,
+                terms.full_payout.as_ref().expect("declared finite settlement"),
             ) {
                 Opt::Some { value } => Ok(value),
                 Opt::None => Err("accumulator_eval_failed"),
@@ -656,7 +656,7 @@ fn eval_fees_from_terms(
         OrderFeeFoldSpec::PerFill => {
             let mut out = Vec::with_capacity(fills.len());
             for f in fills {
-                match fill_fee(sched, &f.qty, &f.yes_price, &terms.full_payout) {
+                match fill_fee(sched, &f.qty, &f.yes_price, terms.full_payout.as_ref().expect("declared finite settlement")) {
                     Opt::Some { value } => out.push(value),
                     Opt::None => return Err("fill_fee_failed"),
                 }
@@ -709,7 +709,7 @@ impl NativeFundingEvaluation {
                     least_fill: terms.least_fill.clone(),
                     price_tick: terms.price_tick.clone(),
                 },
-                &terms.full_payout,
+                terms.full_payout.as_ref().expect("declared finite settlement"),
                 std::slice::from_ref(&terms.taker_fee),
                 &terms.balance_grid,
             )
@@ -1170,7 +1170,7 @@ fn eval_coinbase(
         if !is_whole_multiple(&fix.order_total, &terms.balance_grid) {
             grid_mm += 1;
         }
-        match fill_fee(&terms.taker_fee, quote_size, &Q::one(), &terms.full_payout) {
+        match fill_fee(&terms.taker_fee, quote_size, &Q::one(), &terms.contract_size) {
             Opt::Some { value } if value == *venue_comm => {}
             Opt::Some { .. } | Opt::None => fee_mm += 1,
         }
@@ -1359,12 +1359,12 @@ fn eval_ibkr(
                 &terms.taker_fee,
                 &fix.qty,
                 &fix.limit_px,
-                &terms.full_payout,
+                terms.full_payout.as_ref().expect("declared finite settlement"),
             ) {
                 Opt::Some { value } if value == fix.venue_comm => {}
                 Opt::Some { .. } | Opt::None => fee_mm += 1,
             }
-            if !terms.is_binary || terms.full_payout != Q::one() {
+            if !terms.is_binary || terms.full_payout != Some(Q::one()) {
                 fee_mm += 1;
             }
         }
@@ -1617,6 +1617,29 @@ struct PostingFormulaReplay {
     applications: Vec<RecordedPostingApplication>,
 }
 
+fn replay_frames(fold: &mut intake::Fold, origin: &str, frames: &[(&str, &[u8])]) {
+    for (idx, (channel, payload)) in frames.iter().enumerate() {
+        let seq_u64 = u64::try_from(idx + 1).expect("frame index fits u64");
+        let result = fold.take(&Envelope {
+            seq: Seq(seq_u64),
+            stamp: TapeStamp {
+                wall_ns: stamp(seq_u64).wall_ns,
+                monotonic_ns: stamp(seq_u64).monotonic_ns,
+            },
+            record: Record::Frame {
+                stream_id: 1,
+                origin: origin.to_owned(),
+                channel: (*channel).to_owned(),
+                account: "term-control".to_owned(),
+                direction: Direction::In,
+                kind: 200,
+                payload: payload.to_vec(),
+            },
+        });
+        assert!(result.decode_error.is_none(), "{:?}", result.decode_error);
+    }
+}
+
 fn replay_posting_formula(
     raw_terms: &[u8],
     source_terms: &[u8],
@@ -1658,26 +1681,7 @@ fn replay_posting_formula(
             fold.view_mut().apply(0, stamp(0), &document.into_event());
         }
     }
-    for (idx, (channel, payload)) in frames.iter().enumerate() {
-        let seq_u64 = u64::try_from(idx + 1).expect("frame index fits u64");
-        let result = fold.take(&Envelope {
-            seq: Seq(seq_u64),
-            stamp: TapeStamp {
-                wall_ns: stamp(seq_u64).wall_ns,
-                monotonic_ns: stamp(seq_u64).monotonic_ns,
-            },
-            record: Record::Frame {
-                stream_id: 1,
-                origin: origin.to_owned(),
-                channel: (*channel).to_owned(),
-                account: "posting-formula-control".to_owned(),
-                direction: Direction::In,
-                kind: 200,
-                payload: payload.to_vec(),
-            },
-        });
-        assert!(result.decode_error.is_none(), "{:?}", result.decode_error);
-    }
+    replay_frames(&mut fold, origin, frames);
     let view = fold.view();
     let mut replay = PostingFormulaReplay {
         native_inputs: 0,
@@ -1939,9 +1943,61 @@ fn pmus_resolution_identity_controls(payload: &[u8]) {
     }
 }
 
-/// Use intact retained pages rather than constructing an issuer amount from the formula under
-/// test. For position postings, hold the native signed change fixed while perturbing its causing
-/// occurrence; changing both sides together would not be an independent negative control.
+/// The retained fills are physical deliveries. Exercise the contract law separately
+/// with counterfactual executions against the recorded bid and offer.
+fn coinbase_contract_control(raw: &[u8], spot: &[u8]) -> Vec<u8> {
+    let replay = |payload: &[u8]| {
+        replay_posting_formula(
+            raw,
+            raw,
+            "coinbase",
+            &[("rest/fills", payload)],
+            "execution_position",
+            PostingSourceIdentity::NamedPublisher,
+        )
+    };
+    assert_eq!(replay(spot).native_inputs, 0, "spot must settle in wallets");
+    let snapshot: Value = serde_json::from_slice(
+        &fs::read(evidence_dir().join("fixtures/coinbase/ws_l2_snapshot_cde.json"))
+            .expect("CDE book"),
+    )
+    .expect("CDE snapshot");
+    let book = &snapshot["payload"]["events"][0];
+    let levels = book["updates"].as_array().expect("CDE levels");
+    let mut page: Value = serde_json::from_slice(spot).expect("retained fills");
+    let fills = page["fills"].as_array_mut().expect("fill records");
+    assert_eq!(fills.len(), 2);
+    let mut expected = BTreeMap::new();
+    for (fill, (side, take)) in fills.iter_mut().zip([("SELL", "bid"), ("BUY", "offer")]) {
+        assert_eq!(fill["product_type"], "SPOT");
+        let level = levels
+            .iter()
+            .find(|level| level["side"] == take)
+            .expect("recorded level");
+        fill["product_type"] = json!("FUTURE");
+        fill["product_id"] = book["product_id"].clone();
+        fill["size_in_quote"] = json!(false);
+        fill["price"] = level["price_level"].clone();
+        fill["size"] = level["new_quantity"].clone();
+        fill["side"] = json!(side);
+        let amount = parse_q_val(&level["new_quantity"]);
+        expected.insert(
+            fill["entry_id"].as_str().expect("entry id").to_owned(),
+            if take == "bid" { amount.neg() } else { amount },
+        );
+    }
+    let payload = serde_json::to_vec(&page).expect("contract intervention");
+    for application in replay(&payload).applications {
+        let amount = expected
+            .remove(&application.inputs.record_id)
+            .expect("unique execution");
+        assert!(application.keeper_amount == amount);
+    }
+    assert!(expected.is_empty());
+    payload
+}
+
+/// Hold the signed change fixed while perturbing its causing occurrence.
 fn posting_formula_mutation_controls(
     pmus_raw: &[u8],
     kalshi_raw: &[u8],
@@ -2079,7 +2135,8 @@ fn posting_formula_mutation_controls(
     let kalshi_settle_frame = [("rest/settlements", kalshi_settlements.as_slice())];
     let kalshi_dep_frame = [("rest/deposits", kalshi_deposits.as_slice())];
     let cb_tx_frame = [("rest/transactions", cb_tx_payload.as_slice())];
-    let cb_fills_frame = [("rest/fills", cb_fills_payload.as_slice())];
+    let cb_contract = coinbase_contract_control(coinbase_raw, &cb_fills_payload);
+    let cb_fills_frame = [("rest/fills", cb_contract.as_slice())];
     let ibkr_flex_frame = [("flex/statement", ibkr_flex_xml.as_slice())];
 
     let mut tested = BTreeSet::new();
@@ -2218,7 +2275,7 @@ fn posting_formula_mutation_controls(
         let baseline = replay(raw, PostingSourceIdentity::NamedPublisher);
         assert!(
             baseline.native_inputs > 0,
-            "{term_id} needs a real causing occurrence"
+            "{term_id} needs a causing occurrence"
         );
         assert_eq!(
             baseline.applications.len(),
@@ -2303,6 +2360,139 @@ fn posting_formula_mutation_controls(
     tested
 }
 
+/// Hold native receipts fixed while changing one applicable rule. A listing
+/// with its own notional never exercises the two-sided settlement declaration.
+fn native_term_controls(kalshi: &[u8], ibkr: &[u8]) -> BTreeSet<String> {
+    let mut tested = BTreeSet::new();
+    let id = "kalshi.binary_settlement";
+    let lifecycle: Value = serde_json::from_str(include_str!(
+        "../../../rows/evidence/fixtures/kalshi/lifecycle_created.json"
+    ))
+    .unwrap();
+    let payload = serde_json::to_vec(&lifecycle["payload"]).unwrap();
+    let payout = |raw| {
+        let mut fold = intake::Fold::new();
+        fold.load_venue_terms_bytes(raw).unwrap();
+        replay_frames(&mut fold, "kalshi", &[("ws/v2", &payload)]);
+        let v = fold.view();
+        let listing = v.resolved_listings().next().unwrap();
+        let (term, spec) = v.public_spec(&listing).unwrap().unwrap();
+        assert_eq!(term.id, id);
+        spec.full_payout.clone().unwrap()
+    };
+    let mutated = mutate_term(kalshi, id, |t| t["rule"]["full_payout"] = json!("2"));
+    assert!(payout(kalshi) == Q::one());
+    assert!(payout(&mutated) == Q::from_u64(2));
+    assert!(payout(kalshi) == Q::one());
+    tested.insert(id.to_owned());
+
+    let receipts = include_str!("../src/economic/fixtures/option-series.jsonl")
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    let series = |raw: &[u8], event: bool| {
+        let receipt = receipts.iter().find(|r| r["event"] == event).unwrap();
+        let data: Vec<u8> = serde_json::from_value(receipt["data"].clone()).unwrap();
+        let mut fold = intake::Fold::new();
+        fold.load_venue_terms_bytes(raw).unwrap();
+        replay_frames(&mut fold, "ibkr", &[("tws/v228", &data)]);
+        let listing = fold
+            .view()
+            .resolved_listing_by_code("ibkr", receipt["key"].as_str().unwrap())
+            .unwrap();
+        (fold, listing, parse_q_val(&receipt["strike"]))
+    };
+    for (id, event, put, field, changed, before, after) in [
+        ("ibkr.ecnfp_call", true, false, "at", "0", 1, 0),
+        ("ibkr.ecnfp_put", true, true, "at", "1", 0, 1),
+        ("ibkr.xsp_call", false, false, "above_slope", "2", 10, 20),
+        ("ibkr.xsp_put", false, true, "below_slope", "-2", 10, 20),
+    ] {
+        let amount = |raw: &[u8]| {
+            let (fold, mut listing, strike) = series(raw, event);
+            // The recorded series has only calls. Intervene on the right
+            // alone to exercise the corresponding published put law.
+            if put {
+                let right = listing
+                    .params
+                    .iter_mut()
+                    .find(|p| p.quantity.id().code() == b"right")
+                    .unwrap();
+                right.value = exact::schema::ParamValue::Quantity {
+                    quantity: exact::name::Quantity::of(Scoped::of(b"right", b"P")),
+                };
+            }
+            let (term, spec) = fold.view().public_spec(&listing).unwrap().unwrap();
+            assert_eq!(term.id, id);
+            let law = spec.award(&listing).unwrap().unwrap().normal;
+            let report = if event {
+                strike
+            } else {
+                let offset = if put { Q::one().neg() } else { Q::one() };
+                strike.mul(&Q::from_u64(10)).add(&offset)
+            };
+            law.amount(&report)
+        };
+        let mutated = mutate_term(ibkr, id, |t| t["rule"]["measured"][field] = json!(changed));
+        assert!(amount(ibkr) == Q::from_u64(before), "{id}");
+        assert!(amount(&mutated) == Q::from_u64(after), "{id}");
+        assert!(amount(ibkr) == Q::from_u64(before), "{id}");
+        assert!(tested.insert(id.to_owned()));
+    }
+
+    let terms = |raw: &[u8]| {
+        let (fold, listing, _) = series(raw, true);
+        let v = fold.view();
+        venue_terms_at(
+            v,
+            "ibkr",
+            "term-control",
+            &listing,
+            &v.current_utc().unwrap(),
+        )
+        .unwrap()
+    };
+    let mut check_input = |id: &str,
+                           field: &str,
+                           before: &str,
+                           after: &str,
+                           read: fn(&view::ResolvedVenueTerms) -> Q| {
+        let mutated = mutate_term(ibkr, id, |t| {
+            *t["rule"].pointer_mut(field).unwrap() = json!(after);
+        });
+        assert!(read(&terms(ibkr)) == parse_q(before), "{id}");
+        assert!(read(&terms(&mutated)) == parse_q(after), "{id}");
+        assert!(read(&terms(ibkr)) == parse_q(before), "{id}");
+        assert!(tested.insert(id.to_owned()));
+    };
+    check_input("ibkr.ecnfp_lot", "/quantum", "1", "2", |t| {
+        t.least_fill.to_q()
+    });
+    check_input(
+        "ibkr.ecnfp_balance_precision",
+        "/quantum",
+        "0.01",
+        "0.05",
+        |t| t.balance_grid.to_q(),
+    );
+    check_input("ibkr.ecnfp_maker_fee", "/rate/value", "0.02", "0.03", |t| {
+        level_maker_fee_per_ct(t, &parse_q("0.50")).unwrap()
+    });
+    check_input("ibkr.ecnfp_taker_fee", "/rate/value", "0.02", "0.04", |t| {
+        level_economic_fee_per_ct(t, &parse_q("0.50")).unwrap()
+    });
+    let id = "ibkr.ecnfp_order_fee_fold";
+    let mutated = mutate_term(ibkr, id, |t| t["rule"]["mode"] = json!("fee_accumulator"));
+    assert!(matches!(terms(ibkr).order_fold, OrderFeeFoldSpec::PerFill));
+    assert!(matches!(
+        terms(&mutated).order_fold,
+        OrderFeeFoldSpec::FeeAccumulator
+    ));
+    assert!(matches!(terms(ibkr).order_fold, OrderFeeFoldSpec::PerFill));
+    assert!(tested.insert(id.to_owned()));
+    tested
+}
+
 #[test]
 fn all_venue_terms_verify_provenance_and_pass_term_by_term_mutation_sensitivity() {
     let pmus_raw = fs::read(sources_dir().join("polymarket-us.json")).expect("pmus");
@@ -2381,6 +2571,7 @@ fn all_venue_terms_verify_provenance_and_pass_term_by_term_mutation_sensitivity(
         )
     });
 
+    tested_ids.extend(native_term_controls(&kalshi_raw, &ibkr_raw));
     pmus_base
         .native_funding
         .as_ref()

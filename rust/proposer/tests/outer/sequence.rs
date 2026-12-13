@@ -2,7 +2,9 @@
 //! Controlled exogenous information and successor laws; no inference from
 //! a quoted market to a fill. This deliberately includes unreachable losses.
 use super::{model, qu, PolicyAction, PolicyLaw, PolicyModel, Q};
-use proposer::growth::sequence::{solve, verify, Horizon};
+use proposer::growth::sequence::{
+    conditional_changes, solve, solve_causal, verify, verify_causal, DomainProof, Horizon, Intervention, Reference,
+};
 
 fn case() -> (PolicyModel, Horizon) {
     let (mut m, _, _) = model();
@@ -104,6 +106,85 @@ fn successor_value_changes_the_first_action_without_reselecting_the_law() {
     assert!(hidden.action_probability[0] == Q::one() && hidden.lower_rate.is_zero());
     m.actions[5].decision_id = 13;
     assert!(solve(&m, 0, 12, &gap, &h).is_err());
+}
+
+#[test]
+fn deterministic_first_command_is_priced_against_hold_with_every_successor_covered() {
+    let (mut m, horizon) = case();
+    let gap = qu(1, 1_000_000);
+    let hold = [Q::one(), Q::zero(), Q::one(), Q::zero(), Q::one(), Q::zero()];
+    let open = Intervention { model: &m, start: 0, horizon: &horizon, first: 1, reference: Reference::Hold(&hold) };
+    let plan = solve_causal(&open, 12, &gap).unwrap();
+    let mut refined = solve_causal(&open, 1, &gap).unwrap();
+    assert!(refined.log_terms > 1 && refined.action_probability == plan.action_probability);
+    refined.log_terms = 1;
+    assert!(verify_causal(&open, 1, &gap, &refined).is_err());
+    assert!(plan.lower_rate.is_positive() && plan.action_probability[1] == Q::one());
+    assert!(plan.action_probability[2] == Q::one() && plan.action_probability[5] == Q::one());
+    let mut wrong = plan.clone();
+    wrong.first = 0;
+    assert!(verify_causal(&open, 12, &gap, &wrong).is_err());
+    let stay = Intervention { first: 0, ..open };
+    let flat = solve_causal(&stay, 12, &gap).unwrap();
+    assert!(flat.lower_rate.is_zero() && flat.upper_rate.is_zero());
+
+    // A less profitable first decision dominates once its observable
+    // successor is priced. No first-step price rise is allowed merely
+    // because the conditional law forecasts a good execution.
+    let fixed = [Q::zero(),Q::one(),Q::zero(),Q::one(),Q::one(),Q::zero()];
+    let floors = [qu(1,1_000_000_000),qu(1,1_000_000_000)];
+    let rival = [qu(1,1_000_000),qu(1,1_000_000)];
+    let funded = Intervention { reference: Reference::Continue {
+        fixed: &fixed, paired_nats: &floors,
+    }, ..open };
+    let idle = Intervention { reference: Reference::Continue {
+        fixed: &hold, paired_nats: &rival,
+    }, ..stay };
+    let active = solve_causal(&funded,12,&gap).unwrap();
+    let initial = solve_causal(&idle,12,&gap).unwrap();
+    assert!(floors[0].sub(&rival[0]).is_negative());
+    assert!(active.lower_rate.sub(&initial.upper_rate).is_positive());
+    let change=conditional_changes(&m,0,&horizon,active.log_terms,&active.action_probability,&fixed).unwrap();
+    for label in [2,3] {
+        assert_eq!(change[&label].reaching_laws,1);
+        assert!(change[&label].lower_nats.is_positive());
+        assert!(change[&label].lower_nats.add(&floors[0])==active.lower_rate.mul(&horizon.seconds));
+    }
+    let same=conditional_changes(&m,0,&horizon,1,&fixed,&fixed).unwrap();
+    assert!(same.values().all(|x|x.lower_nats.is_zero() && x.upper_nats.is_zero()));
+    let unchanged = Intervention { reference: Reference::Continue {
+        fixed: &active.action_probability, paired_nats: &floors,
+    }, ..open };
+    let repeat = solve_causal(&unchanged,12,&gap).unwrap();
+    assert!(repeat.lower_rate.mul(&horizon.seconds)==floors[0]);
+    assert!(verify_causal(&unchanged,12,&gap,&active).is_err());
+    let foreign = Intervention { reference: Reference::Continue {
+        fixed: &hold, paired_nats: &floors,
+    }, ..open };
+    assert!(solve_causal(&foreign,12,&gap).is_err());
+
+    // Suppress the report. A half/half hedge in the LP exceeds either
+    // deterministic policy. Neither command may condition on the law.
+    m.states[3].information_class = 2;
+    assert!(conditional_changes(&m,0,&horizon,12,&active.action_probability,&fixed).is_err());
+    let blind = Intervention { model: &m, start: 0, horizon: &horizon, first: 1, reference: Reference::Hold(&hold) };
+    assert!(verify_causal(&blind, 12, &gap, &plan).is_err());
+    let worst = solve_causal(&blind, 12, &gap).unwrap();
+    assert!(worst.upper_rate.is_negative());
+    assert!(matches!(worst.proof.first(), Some(DomainProof::Split(_))));
+    assert!(worst.action_probability[2] == worst.action_probability[4]);
+    let mut missing = worst.clone();
+    missing.proof.pop();
+    assert!(verify_causal(&blind, 12, &gap, &missing).is_err());
+    let mut lottery = worst.clone();
+    lottery.action_probability[2..].fill(qu(1,2));
+    assert!(verify_causal(&blind, 12, &gap, &lottery).is_err());
+    let mut repeated = worst.clone();
+    repeated.proof.push(worst.proof[1].clone());
+    assert!(verify_causal(&blind, 12, &gap, &repeated).is_err());
+    let mut corrupt = worst;
+    corrupt.proof[1] = DomainProof::Bound(vec![Q::zero(), Q::zero()]);
+    assert!(verify_causal(&blind, 12, &gap, &corrupt).is_err());
 }
 
 #[test]

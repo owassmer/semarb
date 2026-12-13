@@ -14,9 +14,9 @@ use super::{
 };
 use crate::execution::Feedback;
 use crate::settlement::{
-    arm::{Citation, PublicArm},
+    arm::{Citation, Issuances, PublicArm},
     journal::Journal,
-    response::{self, Responses, Transition},
+    response::{self, Responses},
     support,
 };
 use crate::settlement::{journal::EconomicCursor, response::transport::Panel};
@@ -26,18 +26,18 @@ use exact::num::{Cmp, Q};
 use exact::schema::Side;
 use intake::{
     admission::{self, Certificate},
-    execution::{Leg, Manifest},
+    execution::{DecisionKey, Leg, Manifest},
 };
 use reading::corpus::Corpus;
 use serde_json::{json, Value};
 use std::sync::Arc;
-use tape::blob::{digest_hex, sha256_bytes};
+use tape::blob::sha256_bytes;
 use view::{scoped_key, View};
 
 /// One immutable source job regardless of the number of cited endpoints.
 /// Only the registered addresses and one compiler input are outstanding;
 /// queued work refers to the retained publication, never another byte copy.
-type CitationKey = (String, Vec<u8>, String, String);
+type CitationKey = (String, Vec<u8>, String, String, Option<view::terms::CellRange>);
 type Results = std::collections::BTreeMap<CitationKey, Result<Value, String>>;
 type Requests = std::collections::BTreeMap<CitationKey, view::TermCitation>;
 // Cache only positive immutable endpoint proofs. The view still has to
@@ -95,7 +95,7 @@ pub(super) fn current_contract(view:&View,term:&view::VenueTermRecord)->Result<(
         }).expected.insert(key,c.clone());
     }
     for job in jobs.into_values(){
-        for ((name,_,from,through),result) in job.compile(){
+        for ((name,_,from,through,_),result) in job.compile(){
             result.map_err(|e|format!("contract {} {name} {from:?}..{through:?}: {e}",term.id))?;
         }
     }
@@ -158,6 +158,7 @@ impl Publications {
             c.sha256.bytes().to_vec(),
             c.from.clone(),
             c.through.clone(),
+            c.cells.clone(),
         )
     }
     pub fn observe(&mut self, view: &View, events: &[view::Event]) -> Result<(), String> {
@@ -292,20 +293,94 @@ pub(crate) struct Epoch {
     pub word_seq: u64,
 }
 
+/// Bind the entire observed prefix of a specific native instruction.
+/// Reports can arrive before the desk can attribute them to this leg.
+/// Feedback checks both times at the same exclusive cut as the successor.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(transparent)]
+pub(crate) struct Predecessor(admission::cancel::Predecessor);
+
+impl Predecessor {
+    pub(crate) fn at(
+        feedback: &Feedback,
+        decision: &DecisionKey,
+        leg: usize,
+        cut: u64,
+    ) -> Result<Self, String> {
+        let reports = feedback.reports(decision, leg, cut)?;
+        if reports.is_empty()
+            || decision.cut > decision.seq
+            || reports[0] <= decision.seq
+            || reports.last().is_some_and(|&seq| seq >= cut)
+            || reports.windows(2).any(|w| w[0] >= w[1])
+        {
+            return Err("predecessor reports outside physical decision order".into());
+        }
+        Ok(Self(admission::cancel::Predecessor {
+            decision: decision.clone(),
+            leg,
+            reports,
+            cut,
+        }))
+    }
+}
+
+/// Addresses are scoped by the selected leg's origin, account and listing.
+/// The new cancellation request has its own prefix/ordinal. The predecessor
+/// names the original instruction and every observed report about it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum ImmediateCommand {
+    Submit,
+    Cancel(Box<admission::cancel::Cancellation>),
+}
+
+#[path="economic_successor.rs"]
+pub(crate) mod successor;
+
 pub(crate) struct Activation {
     pub input: Arc<EconomicInput>,
     pub arm: PublicArm,
     pub treatment: [u8; 32],
     pub manifest: Manifest,
     pub certificate: Certificate,
+    pub commands: Vec<ImmediateCommand>,
     pub program: usize,
-    pub identified: support::Identified,
+    pub identified: Arc<support::Identified>,
+    continuation: Option<Arc<release::continuation::Selection>>,
+    recourse: Option<successor::Price>,
     pub prefix: Value,
     funding_passages: Vec<Vec<Value>>,
 }
 impl Activation {
+    pub(crate) fn verify_policy(&self, source:&release::Valuation) -> Result<(),String> {
+        let program = source.program(self.program)?;
+        if self.commands.len() != program.instructions.len()
+            || !self.commands.iter().all(|cmd| matches!(cmd, ImmediateCommand::Submit)) {
+            return Err("command roster differs from opening submission".into());
+        }
+        if let Some(selection) = &self.continuation {
+            selection.check(source, self.program, &self.identified.bound)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn successor_policy(&self) -> Option<&proposer::growth::sequence::CausalPlan> {
+        self.continuation.as_ref().map(|selection| &selection.plan)
+    }
+
     pub fn receipt(&self) -> Value {
-        json!({"scope":"whole basket, common native horizon","treatment":self.treatment,"arm":self.arm.id(),"program":self.program,"outer":self.identified.receipt(),"cash_prefix":self.prefix,"funding_passages":self.funding_passages})
+        let mut row = json!({"scope":"whole basket, common native horizon","treatment":self.treatment,"arm":self.arm.id(),"program":self.program,"commands":self.commands,"outer":self.identified.receipt(),"cash_prefix":self.prefix,"funding_passages":self.funding_passages});
+        if let Some(tree) = &self.continuation {
+            row["continuation"] = tree.receipt();
+            row["selected_root"] = json!(self.successor_policy().map(|p| p.first));
+        }
+        if let Some(price)=&self.recourse {
+            row["scope"]=json!("continuation of a committed intervention, no additional trial");
+            row["incremental_rate"]=json!({"lower":qs(&price.lower),"upper":qs(&price.upper),
+                "remaining_seconds":qs(&price.elapsed)});
+        }
+        row
     }
 }
 
@@ -333,10 +408,16 @@ fn selected(n: &NativeOrder, i: &release::Instruction) -> Result<SelectedOrder, 
             route_id: l.route_id,
             quantity: q.clone(),
         });
-        let price = super::opt(
-            exact::funding::binary_unit_outlay(n.side, &l.price, &n.terms.full_payout),
-            "out of range fill",
-        )?;
+        let price = match &n.binding {
+            super::NativeBinding::Claim { .. } => super::opt(
+                n.terms.award_funding()?.outlay(n.side, &l.price),
+                "out of range fill",
+            )?,
+            super::NativeBinding::Delivery(_) => match n.side {
+                Side::Buy => l.price.clone(),
+                Side::Sell => l.price.neg(),
+            },
+        };
         fills.push(exact::fees::FillTerm {
             qty: q,
             yes_price: l.price.clone(),
@@ -365,6 +446,47 @@ fn selected(n: &NativeOrder, i: &release::Instruction) -> Result<SelectedOrder, 
     })
 }
 
+fn native_order<'a>(input: &'a EconomicInput, i: &release::Instruction) -> Result<&'a NativeOrder, String> {
+    input.orders.iter().find(|o| {
+        o.id == i.native_id && o.origin == i.origin && o.pool_id == i.pool_id
+            && o.account == i.account && scoped_key(o.listing.id()) == i.listing
+    }).ok_or_else(||"unbound native leg".into())
+}
+
+/// The exact same population key is computed for valuation and durable
+/// approval. Account assignments are checked, not included in this key.
+/// Never convert a keeper credit for another order into a training label.
+fn treatment(
+    view: &View,
+    input: &EconomicInput,
+    r: &Responses<'_>,
+    program: &release::Program,
+    transport: &response::transport::Transport,
+) -> Result<[u8; 32], String> {
+    let domain = &r.assessment().issue().manifest.domain;
+    let orders = program.instructions.iter().map(|i|native_order(input,i)).collect::<Result<Vec<_>,_>>()?;
+    let rules = orders.iter().map(|o| (&o.origin, &o.provenance.rule_sources)).collect::<Vec<_>>();
+    let key = sha256_bytes(&serde_json::to_vec(&(
+        "full basket spendable at horizon", transport.treatment, rules,
+        domain.factors.iter().map(|f| &f.asset).collect::<Vec<_>>(),
+    )).map_err(|e|e.to_string())?);
+    if r.transfer.as_ref().is_none_or(|t|t.paid_drift.is_none()) {
+        return Ok(key);
+    }
+    // Bind even non-sweep ranks to their public ticket coordinates and
+    // source revisions. Receipt numbers and private balances are not terms.
+    let terms = orders.iter().map(|o| super::rule_sources(view, &o.terms)).collect::<Vec<_>>();
+    if terms.iter().zip(&orders).any(|(t,o)|t.is_empty() || t.len()!=o.terms.term_ids_used.len()) {
+        return Err("incomplete paid-treatment source identity".into());
+    }
+    let legs = program.instructions.iter().map(|i| (
+        &i.origin, &i.listing, i.buy, qs(&i.quantity), qs(&i.limit), &i.condition, i.reduce_only,
+    )).collect::<Vec<_>>();
+    Ok(sha256_bytes(&serde_json::to_vec(&(
+        "same-treatment whole recovery v1",key,domain,terms,legs,transport.horizon,
+    )).map_err(|e|e.to_string())?))
+}
+
 fn activation(
     view: &View,
     input: &Arc<EconomicInput>,
@@ -372,7 +494,7 @@ fn activation(
     r: &Responses<'_>,
     p: &release::Valuation,
     identified: support::Identified,
-    (index,report,arm): (usize,&mut Value,PublicArm),
+    (index,report,arm,sources): (usize,&mut Value,PublicArm,admission::Sources),
 ) -> Result<(Activation, Vec<SelectedOrder>), String> {
     let clock = e.clock.ok_or("no physical decision clock")?;
     let issue = r.assessment().issue();
@@ -385,22 +507,7 @@ fn activation(
     {
         return Err("invalid activation epoch".into());
     }
-    if let Some(strategy) = &choice.strategy {
-        let cursor = strategy.cursor();
-        let Some(((0, _), commands)) = cursor.commands() else {
-            return Err("no currently executable command".into());
-        };
-        if commands.len() != choice.instructions.len()
-            || commands
-                .iter()
-                .enumerate()
-                .any(|(i, (leg, cmd))| *leg != i || !matches!(cmd, Transition::Submit))
-        {
-            return Err("conditional successor needs its own fresh activation".into());
-        }
-    }
-    let basket = &r.actions()[choice.action];
-    let grant_end = identified.transport.wall_end;
+    let grant_end = sources.issues.iter().fold(identified.transport.wall_end, |t,i| t.min(i.before_ns));
     let horizon = identified
         .transport
         .start
@@ -431,17 +538,7 @@ fn activation(
         .checked_add(remaining)
         .ok_or("lease overflow")?
         .min(identified.transport.deadline);
-    let prefix = digest_hex(&sha256_bytes(
-        &serde_json::to_vec(&(
-            issue.tape,
-            arm.realization(),
-            e.run,
-            e.epoch.map(|epoch|epoch.word_seq),
-            input.cut,
-            index,
-        ))
-        .map_err(|e| e.to_string())?,
-    ));
+    let prefix = sources.prefix(e.run, e.epoch.map(|epoch|epoch.word_seq), input.cut)?;
     let raw = release::Valuation::encode(input, view, choice, &prefix, deadline)?;
     let mut legs = Vec::new();
     let mut books = Vec::new();
@@ -450,17 +547,7 @@ fn activation(
     let mut wires = Vec::new();
     let mut orders = Vec::new();
     for (i, w) in choice.instructions.iter().zip(raw) {
-        let n = input
-            .orders
-            .iter()
-            .find(|o| {
-                o.id == i.native_id
-                    && o.origin == i.origin
-                    && o.pool_id == i.pool_id
-                    && o.account == i.account
-                    && scoped_key(o.listing.id()) == i.listing
-            })
-            .ok_or("unbound native leg")?;
+        let n = native_order(input, i)?;
         if i.book_seq.is_some_and(|b| b != n.provenance.cut) {
             return Err("retired book version".into());
         }
@@ -502,7 +589,7 @@ fn activation(
         return Err("program did not reserve the same routes".into());
     }
     let requirement = &identified.economics.prefix;
-    let prefix_proof = json!({"peak_cash_draw":qs(&requirement.cash_draw),"unit":requirement.unit,"reserve":requirement.reserve.iter().map(qs).collect::<Vec<_>>(),"paths":requirement.paths.iter().map(|path|path.iter().map(|r|json!([r.pool_id,qs(&r.required),qs(&r.peak_draw),r.binding_prefix,r.draw_prefix])).collect::<Vec<_>>()).collect::<Vec<_>>()});
+    let prefix_proof = json!({"log_terms":identified.envelope.query().terms,"peak_cash_draw":qs(&requirement.cash_draw),"unit":requirement.unit,"reserve":requirement.reserve.iter().map(qs).collect::<Vec<_>>(),"paths":requirement.paths.iter().map(|path|path.iter().map(|r|json!([r.pool_id,qs(&r.required),qs(&r.peak_draw),r.binding_prefix,r.draw_prefix])).collect::<Vec<_>>()).collect::<Vec<_>>()});
     if !identified.beats_hold() {
         return Err("nonpositive absolute or paired log growth".into());
     }
@@ -513,6 +600,10 @@ fn activation(
         legs,
     };
     let asset=&input.pools.iter().find(|pool|pool.id==choice.instructions[0].pool_id).ok_or("missing price unit")?.asset;
+    if scoped_key(asset.id()) != p.unit
+        || input.authorized_loss_asset.as_ref().is_some_and(|mandate| mandate != asset) {
+        return Err("no funded conversion from this path to the mandate asset".into());
+    }
     let (principal,loss)=admission::requirements(view,&manifest,admission::Market{asset,evidence_cut:m.cut,valid_before_wall_ns,wires:&wires,books:&books,term_ids:&term_ids})?;
     report["treatment_feedback"]=e.feedback.evaluate(arm.id(),input.cut,&identified.transport.alpha)?;
     // No fake word or bearer certificate in the read-only result.
@@ -521,14 +612,11 @@ fn activation(
     if e.pinned_at.is_none_or(|s|s>=m.cut) || e.pins.binary_search(&obs.plan_sha256).is_err(){return Err("model not registered before forecast".into());}
     let epoch=e.epoch.ok_or("no armed verifier in this run")?;
     let certificate = Certificate {
-        schema: 1,
+        schema: 2,
         run_seq: epoch.run_seq,
         run_id: epoch.run_id,
         word_seq: epoch.word_seq,
-        issue_seq: issue.seq,
-        evidence_cut: m.cut,
-        issue_sha256: issue.manifest_sha256,
-        arm_tag: basket.tag.clone(),
+        sources,
         lower: qs(&identified.bound.positive_lower),
         relative_lower: qs(&identified.bound.relative_lower),
         wires,
@@ -537,25 +625,7 @@ fn activation(
         valid_before_wall_ns,
     };
     admission::check_choice(view, &manifest, &json!(certificate))?;
-    // Private records never become public treatment keys. The public protocol
-    // binds the pricing rule, not the ticker on which it happened to run.
-    let rules = orders
-        .iter()
-        .map(|o| (&o.origin, &o.provenance.rule_sources))
-        .collect::<Vec<_>>();
-    let treatment = sha256_bytes(
-        &serde_json::to_vec(&(
-            "full basket spendable at horizon",
-            identified.transport.treatment,
-            rules,
-            m.domain
-                .factors
-                .iter()
-                .map(|f| &f.asset)
-                .collect::<Vec<_>>(),
-        ))
-        .map_err(|e| e.to_string())?,
-    );
+    let treatment = treatment(view, input, r, choice, &identified.transport)?;
     Ok((
         Activation {
             input:Arc::clone(input),
@@ -563,8 +633,11 @@ fn activation(
             treatment,
             manifest,
             certificate,
+            commands: vec![ImmediateCommand::Submit; choice.instructions.len()],
             program: index,
-            identified,
+            identified:Arc::new(identified),
+            continuation: None,
+            recourse: None,
             prefix: prefix_proof,
             funding_passages,
         },
@@ -609,10 +682,21 @@ pub(crate) fn select(
         .collect();
     indices.sort_by_key(|(_, x)| (x.issue.manifest.cut, x.issue.seq));
     let wall=e.clock.ok_or("missing physical clock")?.wall_ns;
-    let claims=indices.iter().filter(|(_,x)|x.issue.manifest.observation.as_ref().is_some_and(|o|wall<o.before_ns.min(x.issue.manifest.close_wall_ns)))
-        .flat_map(|(_,x)|x.issue.manifest.domain.claims()).map(|id|(scoped_key(id.id()),id)).collect();
+    let mut claims = std::collections::BTreeMap::new();
+    for (_, entry) in &indices {
+        let m = &entry.issue.manifest;
+        let Some(obs) = &m.observation else { continue };
+        if wall >= obs.before_ns.min(m.close_wall_ns) { continue; }
+        if let Some(menu) = &obs.menu {
+            claims.extend(menu.members(&m.domain).map(|id| (scoped_key(id.id()), id)));
+        } else {
+            claims.extend(m.domain.claims().map(|id| (scoped_key(id.id()), id)));
+        }
+    }
     let input=Arc::new(compile_routes(view,&corpus,&at,Some(&claims)));
+    successor::consider(view,&input,&e,&mut winner,&mut report);
     let mut funding=None;
+    let mut issuances = Issuances::default();
     for (n, entry) in indices {
         let issue = &entry.issue;
         let obs = issue
@@ -631,17 +715,12 @@ pub(crate) fn select(
             continue;
         }
         row["keeper"]=json!(funding.get_or_insert_with(||admission::FundingEvidence::at(view)).counts(&issue.manifest.domain));
-        if e.feedback.used(issue.seq,cut){
-            row["refused"]=json!("issued menu already committed");
-            report.push(row);
-            continue;
-        }
         // The journal already verified membership, original books and
         // program identity at this issue's cut. Rebind the public roster
         // against today's physical resources even for an unarmed study.
         // Never pass aggregate scoring cells into economic valuation.
         if let Some(menu)=&obs.menu {
-            row["public_population"]=json!({"members":issue.manifest.domain.claims().count(),"market_alternatives":menu.alternatives.len(),"refusals":menu.refusals});
+            row["public_population"]=json!({"members":menu.members(&issue.manifest.domain).count(),"market_alternatives":menu.alternatives.len(),"refusals":menu.refusals});
             if menu.residual_grade.is_some(){
                 let witness=journal.assessment(n)?;
                 let result=(||->Result<(),String>{
@@ -668,23 +747,46 @@ pub(crate) fn select(
             let registered=response::Registered::load(assessment)?.ok_or("no precommitted response")?;
             let r=registered.declared()?;
             let measure=|x:Result<Value,String>|match x{Ok(v)=>v,Err(error)=>json!({"measurement_error":error})};
-            row["execution_support"]=support::marginal_audit(&r)?;
-            row["gross_perfect_information"]=measure(super::information::public_premium(&r));
             let domain=super::shadow::native_domain(view,&corpus,&issue.manifest.domain)?;
             if domain!=issue.manifest.domain {return Err("public payout support changed".into());}
             let native=entry.program.as_ref().is_some_and(|p|p.native_menu());
             let contamination=entry.program.as_ref().ok_or("missing verified native plan")?.contamination()?;
             let menu=obs.menu.as_ref().filter(|_|native);
             let sweep=entry.program.as_ref().is_some_and(|p|p.sweep());
-            let mut family=group::Family::new(assessment.view(),&domain,menu,r.transfer.is_some(),sweep,&mut row)?;
             if let Some(m)=menu {
                 if r.actions().len()!=m.alternatives.len()+1{return Err("incomplete native seed roster".into());}
+            }
+            issuances.register(view, &r, sweep)?;
+            let locked = if sweep { choice::locked_witness(&r,e.feedback,e.panel)? } else { None };
+            if let (Some(m), Some(witness), Some(terms)) = (menu, &locked, &r.transfer) {
+                // This admissible completion applies identically to the
+                // issued maxima and every implicit size. A funded ticket
+                // cannot acquire a positive floor by changing its size.
+                let mut family = super::surface::sweep(assessment.view(), view, &domain, m, &terms.opportunity_cost)?;
+                family["common_bound"] = witness.clone();
+                row["family"] = family;
+                row["break_even"] = json!({
+                    "manifest":issue.manifest_sha256,"horizon_ns":r.horizon_ns,
+                    "displacement":terms.opportunity_cost,
+                    "limit_rule":"A buy of k lots needs spendable resale net of all charges above its exact limit principal plus displacement. For a sale the value forgone plus charges and displacement must be below its proceeds.",
+                    "completion_rule":"Use joint mass of execution and spendable recovery at each credit threshold, including the all-unresolved path.",
+                });
+                row["execution_support"]=witness.clone();
+                row["refused"]=json!("no strict improvement over holding under the supported unresolved completion");
+                return Ok(());
+            }
+            row["execution_support"]=measure(support::marginal_audit(&r));
+            row["gross_perfect_information"]=measure(super::information::public_premium(&r));
+            if let Some(m) = menu {
+                row["break_even"] = measure(super::surface::issued(view, &r, m, contamination.as_ref()));
+            }
+            let mut family=group::Family::new(assessment.view(),&domain,menu,r.transfer.is_some(),sweep,&mut row)?;
+            if let Some(m)=menu {
                 family.refresh(assessment.view(),view,&domain,m,&mut row)?;
                 // No incumbent may survive an interrupted native traversal.
                 coverage=Err("native family traversal interrupted".to_owned());
             }
-            let locked = if sweep { choice::locked_witness(&r,e.feedback,e.panel)? } else { None };
-            let ceiling = match menu.filter(|_| r.transfer.is_some() && locked.is_none()) {
+            let ceiling = match menu.filter(|_| r.transfer.is_some()) {
                 Some(m) => match choice::Ceiling::issued(&input, m, &domain, &r, sweep) {
                     Ok(c) => Some(c),
                     Err(reason) => {
@@ -699,7 +801,7 @@ pub(crate) fn select(
             let mut alternatives=Vec::new();
             while let Some(batch)=family.next(|selected, optional, spans| match &ceiling {
                 Some(c) => c.exclude(selected, optional, spans, &winner),
-                None => Ok(locked.clone()),
+                None => Ok(None),
             })? {
             let (r,indices,quantities)=match batch {
                 group::Batch::Declared=>(seeds.take().ok_or("duplicate declared portfolio")?,None,None),
@@ -711,24 +813,56 @@ pub(crate) fn select(
                     }
                 },
             };
-            let intervention=match release::intervention_at(view,&input,&r){
-                Ok(v)=>Arc::new(v),
+            let population=match release::intervention_at(view,&input,&r){
+                Ok(v)=>v,
                 Err(why)=>{alternatives.push(json!({"legs":indices,"quantities":quantities,"refused":why}));continue;}
             };
+            for refusal in population.excluded {
+                let action=refusal.action;
+                let legs=indices.as_ref().or_else(||menu.and_then(|m|action.checked_sub(1).and_then(|j|m.alternatives.get(j))));
+                let amounts=r.actions()[action].legs.iter().map(|l|qs(&l.quantity)).collect::<Vec<_>>();
+                alternatives.push(json!({"legs":legs,"quantities":amounts,"refused":refusal.reason,"component":refusal}));
+            }
+            let mut components = Vec::new();
+            for member in population.alternatives {
+            let intervention=Arc::new(member);
             let p=match &intervention.release {
                 Ok(p)=>p,
-                Err(why)=>{alternatives.push(json!({"legs":indices,"quantities":quantities,"refused":why}));continue;}
+                Err(why)=>{
+                    for &action in &intervention.indices {
+                        let basket = &r.actions()[action];
+                        if basket.legs.is_empty() {continue;}
+                        let legs=indices.as_ref().or_else(||menu.and_then(|m|action.checked_sub(1).and_then(|j|m.alternatives.get(j))));
+                        let amounts=basket.legs.iter().map(|l|qs(&l.quantity)).collect::<Vec<_>>();
+                        alternatives.push(json!({"legs":legs,"quantities":amounts,"unit":intervention.unit,"tag":basket.tag,"refused":why}));
+                    }
+                    continue;
+                }
             };
+            let mut detail = json!({"unit":p.unit});
+            let causal = if p.allocations().any(|program|program.strategy.is_some()) {
+                match p.causal(r.actions(), r.horizon_ns) {
+                    Ok(tree) => {
+                        detail["continuation"] = tree.receipt().clone();
+                        Some(Arc::new(tree))
+                    },
+                    Err(reason) => {
+                        detail["continuation"] = json!({"requires":reason});
+                        None
+                    },
+                }
+            } else { None };
             if indices.is_none(){
-                row["conditional"]=p.receipt();
-                row["funded_information"]=measure(super::information::measure(view,&input,&r,p));
+                detail["conditional"]=p.receipt();
+                detail["funded_information"]=measure(super::information::measure(view,&input,&r,p));
+                components.push(detail);
             } else if !p.excluded_allocations.is_empty(){
                 alternatives.push(json!({"legs":indices,"quantities":quantities,"excluded_allocations":p.excluded_allocations}));
             }
             for (index,program) in p.allocations().enumerate(){
                 if index==p.hold {continue;}
                 let tag=&r.actions()[program.action].tag;
-                let mut assessed=json!({"program":index,"tag":tag});
+                let mut assessed=json!({"program":index,"unit":p.unit,"tag":tag});
                 let legs=indices.as_ref().or_else(||menu.and_then(|m|program.action.checked_sub(1).and_then(|j|m.alternatives.get(j))));
                 if let Some(ids)=legs{
                     assessed["legs"]=json!(ids);
@@ -738,58 +872,115 @@ pub(crate) fn select(
                     if menu.is_some(){family.live(legs.ok_or("missing original portfolio indices")?)?;}
                     let citation=Citation{issue_seq:issue.seq,issue_sha256:issue.manifest_sha256,tag:tag.clone()};
                     let arm=PublicArm::bind_at(&r,&citation,input.cut,input.cut,issue.tape)?;
+                    // The inverse question is defined before there is an
+                    // armed run. Keep source failure visible, then require
+                    // a successful binding before any activation.
+                    let sources = (|| -> Result<_, String> {
+                        let mut sources = issuances.bind(
+                            view, &r, &arm, legs.map(Vec::as_slice), index, e.run.ok_or("run stopped")?,
+                        )?;
+                        e.feedback.at_issuance(&mut sources)?;
+                        if e.feedback.used(&sources, cut) {
+                            return Err("issued ticket already committed".into());
+                        }
+                        Ok(sources)
+                    })();
+                    match &sources {
+                        Ok(cited) => assessed["sources"] = json!(cited),
+                        Err(reason) => assessed["admission_requirement"] = json!(reason),
+                    }
                     // Preserve the inverse even on an unobserved public arm.
                     // Licensed quantity events get half the intervention test
                     // budget. A missing transfer premise yields no extrapolation.
                     let mut transport=e.run.ok_or_else(||"run stopped".to_string()).and_then(|run|e.panel.evidence(&r,program.action,run,e.pins));
+                    if let (Some(raw),Ok(t))=(r.transfer.as_ref().and_then(|x|x.paid_drift.as_deref()),&mut transport) {
+                        let key = treatment(view, &input, &r, program, t)?;
+                        let share = proposer::qmath::q_div(&t.alpha,&Q::from_u64(2)).map_err(|e|e.to_string())?;
+                        let (lower, mut row) = e.feedback.paid_bound(arm.id(),key,(issue.manifest.cut,input.cut),t.horizon,&share)?;
+                        let drift = intake::forecast::number(raw)?;
+                        row["drift"] = json!(qs(&drift));
+                        let pinned = e.pinned_at.is_some_and(|s|s < issue.manifest.cut) && t.receipt["pinned"] == true;
+                        t.include_paid(lower, drift, pinned, row)?;
+                    }
                     let mut recovered=Vec::new();
                     if let (Some(drift),Ok(t))=(&r.recovery_drift,&mut transport){
                         t.alpha=proposer::qmath::q_div(&t.alpha,&Q::from_u64(2)).map_err(|e|e.to_string())?;
-                        recovered=e.feedback.recovery_floors(arm.id(),&r.actions()[program.action],issue.manifest.cut,t.horizon,&t.alpha,drift)?;
+                        recovered=e.feedback.recovery_floors(arm.id(),&r.actions()[program.action],(issue.manifest.cut,input.cut),t.horizon,&t.alpha,drift)?;
                         t.receipt["keeper_recovery"]=json!({"alpha":qs(&t.alpha),"drift":qs(drift),"events":recovered.iter().map(|(v,p)|json!({"quantities":v.iter().map(qs).collect::<Vec<_>>(),"lower":qs(p)})).collect::<Vec<_>>()});
                     }
                     let frontier=support::frontier(&input,&r,p,index,&recovered,contamination.as_ref())?;
                     assessed["frontier"]=frontier.receipt()?;
+                    let (envelope, economics, peak) = frontier.at_capacity();
+                    let competing = winner.competing_rate(&input, &p.unit, &peak.elapsed)?;
+                    assessed["frontier"]["at_capacity"]["native_limits"] = measure(
+                        envelope.price_limits(&input, program, economics, peak));
+                    assessed["frontier"]["log_terms"] = json!(envelope.query().terms);
+                    assessed["frontier"]["at_capacity"]["recovery"] =
+                        measure(economics.recovery(peak, &competing));
                     assessed["frontier"]["displacement_cost"]=json!(r.transfer.as_ref().map(|t|&t.opportunity_cost));
                     assessed["frontier"]["orders"]=program.receipt();
                     if let Some(terms)=&r.transfer {
                         // On this event the full permitted transfer discount is
                         // spent BEFORE the minimum completion mass is compared.
-                        let discount=terms.discount()?;
+                        let discount=terms.discount_for(r.actions()[program.action].legs.iter().map(|l|l.origin.as_str()))?;
                         assessed["frontier"]["required_public_floor_strictly_above"]=json!(frontier.boundary().map(|m|qs(&m.add(&discount))));
                         assessed["frontier"]["arrival_ns"]=json!(terms.arrival_ns);
                         assessed["frontier"]["write_ns"]=json!(terms.write_ns);
                     }
                     let t=transport?;
                     assessed["transport"]=t.receipt.clone();
+                    assessed["frontier"]["learning"]=measure(frontier.learning(&t));
                     assessed["frontier"]["completion_mass_slack"]=json!(frontier.boundary().map(|m|qs(&t.mass.sub(&m))));
                     let identified=frontier.identify(t)?;
                     assessed["horizon"]=identified.diagnostic();
                     assessed["horizon"]["positive_upper"]=json!(qs(&identified.upper));
                     assessed["horizon"]["relative_upper"]=json!(qs(&identified.relative_upper));
-                    assessed["frontier"]["at_evidence"]=identified.economics.limits(&identified.bound)?;
+                    assessed["frontier"]["at_evidence"]=measure(identified.economics.limits(&identified.bound));
+                    assessed["frontier"]["at_evidence"]["native_limits"] = measure(
+                        identified.envelope.price_limits(&input, program, &identified.economics, &identified.bound));
+                    assessed["frontier"]["at_evidence"]["recovery"] = measure(identified.economics.recovery(
+                        &identified.bound, &competing));
                     if !identified.beats_hold(){return Err("no positive paired improvement".into());}
                     let rate=identified.bound.positive_lower.clone();
-                    let mut d=scoped_decision(&input,false,Some(&domain.factors.first().ok_or("empty native problem")?.asset));
+                    let mut d=scoped_decision(&input,false,Some(&p.unit));
                     if !d.admission_reasons.is_empty(){return Err(d.admission_reasons.join("; "));}
                     let paired=qs(&identified.bound.relative_lower);
-                    let admitted=activation(view,&input,&e,&r,p,identified,(index,&mut assessed,arm));
+                    let admitted=activation(view,&input,&e,&r,p,identified,(index,&mut assessed,arm,sources?));
                     if !assessed["native_requirements"].is_null() && recommendation.as_ref().is_none_or(|(best,_)|rate.compare(best)==Cmp::Greater){
                         recommendation=Some((rate.clone(),json!({"issue":issue.seq,"program":index,"tag":tag,"growth_lower":qs(&rate),"paired_lower":paired,"requirements":assessed["native_requirements"],"scope":"conditional on recorded forecast and transfer; not authority"})));
                     }
-                    let (activation,orders)=admitted?;
-                    d.input_identity=json!({"economic_source":crate::persistence::input_identity_digest(&input.identity)?,"issue":issue.seq,"policy_model":super::policy_model_json(&p.policy),"physical_cut":cut,"scope":"native spendable horizon"});
+                    let (mut activation,orders)=admitted?;
+                    if let Some(tree) = &causal {
+                        match tree.select(index, p, &activation.identified.bound) {
+                            Ok(Some(selection)) => {
+                                assessed["policy"] = json!({"first":selection.plan.first,
+                                    "lower":qs(&selection.plan.lower_rate),"upper":qs(&selection.plan.upper_rate)});
+                                activation.continuation = Some(Arc::new(selection));
+                            }
+                            Ok(None) => {}
+                            Err(reason) => assessed["continuation_requirement"] = json!(reason),
+                        }
+                    }
+                    d.input_identity=json!({"economic_source":crate::persistence::input_identity_digest(&input.identity)?,"sources":activation.certificate.sources,"policy_model":super::policy_model_json(&p.policy),"physical_cut":cut,"scope":"native spendable horizon"});
                     d.selected=orders;
                     d.resource_used=program.resources.clone();
-                    d.funding=input.pools.iter().filter(|pool|program.instructions.iter().any(|i|i.pool_id==pool.id)).map(|pool|(pool.id,sum_postings(&program.instructions.iter().filter(|i|i.pool_id==pool.id).map(|i|i.maximum_debit.clone()).collect::<Vec<_>>()))).collect();
-                    d.partial_fill_floor=Some(sum_postings(&d.selected.iter().map(|o|o.worst_debit.clone()).collect::<Vec<_>>()).neg());
+                    let mut funding = std::collections::BTreeMap::<u64, Vec<Q>>::new();
+                    for (pool, required) in program.instructions.iter().flat_map(|i| i.funding()) {
+                        funding.entry(pool).or_default().push(required.clone());
+                    }
+                    d.funding = funding.into_iter().map(|(id, entries)| (id, sum_postings(&entries))).collect();
+                    d.partial_fill_floor=Some(sum_postings(&program.instructions.iter().map(|i|i.maximum_loss().clone()).collect::<Vec<_>>()).neg());
                     d.policy_evidence=p.policy.evidence.clone();
                     d.activation=Some(Arc::new(activation));d.intervention=Some(intervention.clone());
                     d.admitted=true;
-                    winner.consider(d, &domain)
+                    winner.consider(d, &p.unit)
                 })();
                 if let Err(why)=candidate{assessed["refused"]=json!(why);}
                 alternatives.push(assessed);
+            }
+            }
+            if indices.is_none() {
+                row["funded_components"] = json!(components);
             }
             }
             row["alternatives"]=json!(alternatives);

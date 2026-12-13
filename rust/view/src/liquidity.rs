@@ -1037,6 +1037,7 @@ mod tests {
             effective_from: None,
             effective_until: None,
             provenance: vec![TermCitation {
+                cells: None,
                 doc_key: "forecastex_rulebook_pdf".to_owned(),
                 sha256: Digest::from_lower_hex(
                     b"0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a",

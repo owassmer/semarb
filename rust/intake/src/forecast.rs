@@ -3,11 +3,14 @@
 //! is exclusive; it must never be used as a substitute for the receipt's physical seq.
 use exact::decimal::{read, Exponents};
 use exact::name::{Agreement, Scoped};
-use exact::num::{Int, Mag, Sign, Q};
+use exact::num::{Int, Mag, PosQ, Sign, Q};
+use exact::schema::ParamValue;
 use serde::{Deserialize, Serialize};
 use tape::blob::BlobStore;
 use tape::record::{Envelope, Record, Seq};
-use view::{scoped_key, Event, LifecycleKind, View};
+use view::{scoped_key, Event, LifecycleKind, Listing, View};
+
+pub mod measured;
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 #[serde(deny_unknown_fields)]
@@ -49,6 +52,8 @@ pub struct NativeFactor {
     pub claims: Vec<view::Key>,
     pub outcomes: Vec<Vec<String>>,
     pub authority: Vec<SourceVersion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grading: Option<measured::Grading>,
 }
 
 /// One coordinate per factor in each joint row, not independent per-factor draws.
@@ -71,10 +76,15 @@ impl NativeDomain {
         use std::collections::BTreeSet;
         let mut ids = BTreeSet::new();
         let mut names = BTreeSet::new();
-        if self.factors.is_empty() || self.rows.is_empty() {
+        // The empty Cartesian product has a single empty tuple. The
+        // row width and uniqueness checks enforce this even with no claims.
+        if self.rows.is_empty() {
             return Err("empty native domain".into());
         }
         for f in &self.factors {
+            if let Some(grading) = &f.grading {
+                grading.validate(f)?;
+            }
             if f.id.is_empty()
                 || !ids.insert(&f.id)
                 || f.claims.is_empty()
@@ -180,8 +190,27 @@ pub struct MarketProjection {
     pub empirical: Vec<String>,
 }
 
+/// A delivery instruction exchanges units on execution. Its label is the
+/// whole intervention's fill and recovery, never a fictitious payout fix.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct PublicDelivery {
+    pub listing: view::Key,
+    pub origin: String,
+    pub base: view::Key,
+    pub quote: view::Key,
+    pub fee_asset: view::Key,
+    pub book: Option<view::Key>,
+    pub units: String,
+    pub lot: String,
+    pub tick: String,
+    pub term_id: String,
+    pub records: Vec<u64>,
+    pub sources: Vec<SourceVersion>,
+}
+
 /// One realization of the precommitted public order rule. Claim ordinals
-/// name the original domain. Neither the account nor its buying power can
+/// name menu.members(domain). Neither the account nor its buying power can
 /// enter this receipt. A whole alternative is indivisible at custody.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 #[serde(deny_unknown_fields)]
@@ -199,21 +228,275 @@ pub struct PublicMenu {
     /// Native outcomes outside the projected ordinary rows map to this
     /// adverse scoring cell, never to a keeper posting or reported payout.
     pub residual_grade: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deliveries: Vec<PublicDelivery>,
     pub orders: Vec<PublicOrder>,
     pub alternatives: Vec<Vec<usize>>,
     pub refusals: Vec<serde_json::Value>,
 }
 
+/// An exchange is a consequence of filling the order, not a forecast
+/// about how much the base asset will eventually be worth. Keep its native
+/// unit, governing documents and original listing records inseparable.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Delivery {
+    pub origin: String,
+    pub exchange: view::AssetExchange,
+    pub book: Option<view::Key>,
+    pub lot: PosQ,
+    pub tick: PosQ,
+    pub admits_sell: bool,
+    pub term_id: String,
+    pub sources: Vec<SourceVersion>,
+    pub records: Vec<u64>,
+}
+
+impl Delivery {
+    pub fn public(&self, listing: &view::Key) -> PublicDelivery {
+        PublicDelivery {
+            listing: listing.clone(),
+            origin: self.origin.clone(),
+            term_id: self.term_id.clone(),
+            base: scoped_key(self.exchange.base.id()),
+            quote: scoped_key(self.exchange.quote.id()),
+            fee_asset: scoped_key(self.exchange.fee_asset.id()),
+            book: self.book.clone(),
+            units: codec::order_wire::format_ratio(&self.exchange.units),
+            lot: codec::order_wire::format_ratio(&self.lot.to_q()),
+            tick: codec::order_wire::format_ratio(&self.tick.to_q()),
+            records: self.records.clone(),
+            sources: self.sources.clone(),
+        }
+    }
+}
+
+/// Proof inputs for a public contract, measured or physically delivered.
+/// Only the active specification can select versions from the archive.
+pub fn contract_sources(
+    view: &View,
+    term: &view::VenueTermRecord,
+) -> Result<Vec<SourceVersion>, String> {
+    if term.provenance.is_empty() {
+        return Err("contract specification has no citations".into());
+    }
+    let mut sources = Vec::new();
+    for c in &term.provenance {
+        let r = view
+            .term_publication(c)
+            .ok_or("missing contract citation")?;
+        if r.observed_cut >= view.cut_u64() {
+            return Err("future contract citation".into());
+        }
+        let (registry, code) = scoped_key(r.version.source.id());
+        let source = SourceVersion {
+            registry,
+            code,
+            seq: r.observed_cut,
+            sha256: r
+                .version
+                .digest
+                .bytes()
+                .try_into()
+                .map_err(|_| "invalid contract digest")?,
+        };
+        if !sources.contains(&source) {
+            sources.push(source);
+        }
+    }
+    sources.sort_by(|a, b| {
+        (&a.registry, &a.code, a.seq, a.sha256).cmp(&(&b.registry, &b.code, b.seq, b.sha256))
+    });
+    Ok(sources)
+}
+
+pub fn delivery(view: &View, listing: &Listing) -> Result<Option<Delivery>, String> {
+    let Some((term, spec)) = view.public_spec(listing)? else {
+        return Ok(None);
+    };
+    let Some(exchange) = spec.exchange(listing)? else {
+        return Ok(None);
+    };
+    view.check_contract_listing(listing)?;
+    let mut records = listing
+        .records
+        .iter()
+        .map(|seq| match seq {
+            exact::num::Mag::Small { value } if *value < view.cut_u64() => Ok(*value),
+            exact::num::Mag::Small { .. } | exact::num::Mag::Wide { .. } => {
+                Err("invalid exchange declaration record")
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if records.is_empty() {
+        return Err("no exchange listing evidence".into());
+    }
+    let sources = contract_sources(view, term)?;
+    records.extend(sources.iter().map(|source| source.seq));
+    records.sort_unstable();
+    records.dedup();
+    let grid = |name: &[u8]| -> Result<PosQ, String> {
+        let mut found = None;
+        for p in listing
+            .params
+            .iter()
+            .filter(|p| p.quantity.id().code() == name)
+        {
+            let ParamValue::Scalar {
+                value:
+                    Q::Of {
+                        sign: exact::num::Sign::Pos,
+                        size,
+                    },
+            } = &p.value
+            else {
+                return Err("invalid exchange grid".into());
+            };
+            if found.replace(size).is_some_and(|old| old != size) {
+                return Err("ambiguous exchange grid".into());
+            }
+        }
+        found.cloned().ok_or_else(|| "missing exchange grid".into())
+    };
+    let mut book = None;
+    for p in listing
+        .params
+        .iter()
+        .filter(|p| p.quantity.id().code() == b"unified book")
+    {
+        let ParamValue::Quantity { quantity } = &p.value else {
+            return Err("invalid unified book".into());
+        };
+        let id = scoped_key(quantity.id());
+        if id.0.is_empty() || id.1.is_empty() || book.as_ref().is_some_and(|old| old != &id) {
+            return Err("ambiguous unified book".into());
+        }
+        book = Some(id);
+    }
+    Ok(Some(Delivery {
+        origin: term.origin.clone(),
+        exchange,
+        term_id: term.id.clone(),
+        sources,
+        records,
+        book,
+        lot: grid(b"least_fill")?,
+        tick: grid(b"price_tick")?,
+        admits_sell: spec.admits_sell,
+    }))
+}
+
+impl PublicDelivery {
+    pub fn lot_size(&self) -> Result<exact::num::PosQ, String> {
+        let Q::Of {
+            sign: Sign::Pos,
+            size,
+        } = number(&self.lot)?
+        else {
+            return Err("invalid delivery lot".into());
+        };
+        Ok(size)
+    }
+}
+
 impl PublicMenu {
+    pub fn members<'a>(&'a self, domain: &'a NativeDomain) -> impl Iterator<Item = Agreement> + 'a {
+        domain.claims().chain(
+            self.deliveries
+                .iter()
+                .map(|d| Agreement::of(Scoped::of(&d.listing.0, &d.listing.1))),
+        )
+    }
+    pub fn delivery(&self, domain: &NativeDomain, index: usize) -> Option<&PublicDelivery> {
+        if self.deliveries.is_empty() {
+            return None;
+        }
+        self.deliveries
+            .get(index.checked_sub(domain.claims().count())?)
+    }
     fn validate(&self, m: &Manifest) -> Result<(), String> {
-        let members = m.domain.claims().count();
+        let claims = m.domain.claims().count();
+        let members = claims
+            .checked_add(self.deliveries.len())
+            .ok_or("oversized native roster")?;
+        if !self.deliveries.is_empty() {
+            let mut seen = m
+                .domain
+                .claims()
+                .map(|id| scoped_key(id.id()))
+                .collect::<std::collections::BTreeSet<_>>();
+            if self.residual_grade.is_some()
+                || self
+                    .deliveries
+                    .windows(2)
+                    .any(|p| p[0].listing >= p[1].listing)
+            {
+                return Err("delivery outside ordered native domain".into());
+            }
+            for d in &self.deliveries {
+                if !seen.insert(d.listing.clone())
+                    || d.base == d.quote
+                    || d.origin.is_empty()
+                    || d.term_id.is_empty()
+                    || d.book
+                        .as_ref()
+                        .is_some_and(|b| b.0.is_empty() || b.1.is_empty())
+                    || [&d.listing, &d.base, &d.quote, &d.fee_asset]
+                        .iter()
+                        .any(|k| k.0.is_empty() || k.1.is_empty())
+                    || !number(&d.units)?.is_positive()
+                    || !number(&d.lot)?.is_positive()
+                    || !number(&d.tick)?.is_positive()
+                    || d.records.is_empty()
+                    || d.records.windows(2).any(|p| p[0] >= p[1])
+                    || d.records
+                        .iter()
+                        .any(|s| m.evidence_seqs.binary_search(s).is_err())
+                    || d.sources.is_empty()
+                    || d.sources.iter().any(|s| {
+                        s.registry.is_empty()
+                            || s.code.is_empty()
+                            || s.sha256 == [0; 32]
+                            || d.records.binary_search(&s.seq).is_err()
+                    })
+                {
+                    return Err("invalid delivery coordinates or citations".into());
+                }
+            }
+        }
         if self
             .residual_grade
             .is_some_and(|i| i.checked_add(1) != Some(m.domain.rows.len()) || i == 0)
         {
             return Err("invalid public scoring partition".into());
         }
+        let mut delivered = std::collections::BTreeSet::new();
         for order in &self.orders {
+            if let Some(d) = order
+                .claim
+                .checked_sub(claims)
+                .and_then(|i| self.deliveries.get(i))
+            {
+                let valid = |value: &str, unit: &str| -> Result<bool, String> {
+                    let Q::Of {
+                        sign: Sign::Pos,
+                        size,
+                    } = number(unit)?
+                    else {
+                        return Ok(false);
+                    };
+                    Ok(matches!(
+                        exact::funding::least_fills(&number(value)?, &size),
+                        exact::opt::Opt::Some { .. }
+                    ))
+                };
+                if order.origin != d.origin
+                    || !valid(&order.quantity, &d.lot)?
+                    || !valid(&order.limit, &d.tick)?
+                {
+                    return Err("foreign or off-grid delivery ticket".into());
+                }
+                delivered.insert(order.claim);
+            }
             if order.claim >= members
                 || order.origin.is_empty()
                 || !number(&order.quantity)?.is_positive()
@@ -222,6 +505,9 @@ impl PublicMenu {
             {
                 return Err("unbound public order coordinate".into());
             }
+        }
+        if delivered.len() != self.deliveries.len() {
+            return Err("unticketed delivery".into());
         }
         let mut used = std::collections::BTreeSet::new();
         let mut alternatives = std::collections::BTreeSet::new();
@@ -335,6 +621,20 @@ impl Manifest {
         }
         if self.model_bytes == 0 || self.domain.payouts()?.len() != self.probabilities.len() {
             return Err("invalid law dimension or artifact".into());
+        }
+        if self.domain.factors.is_empty() {
+            let plan = self
+                .observation
+                .as_ref()
+                .ok_or("delivery needs an observation plan")?;
+            let menu = plan.menu.as_ref().ok_or("delivery needs a signed roster")?;
+            if plan.before_ns != self.close_wall_ns
+                || plan.plan_sha256 == [0; 32]
+                || menu.deliveries.is_empty()
+                || menu.orders.is_empty()
+            {
+                return Err("missing delivery or mismatched action deadline".into());
+            }
         }
         if wall_ns >= self.close_wall_ns {
             return Err("forecast at or after close".into());
@@ -463,9 +763,10 @@ impl Manifest {
     /// Check the *physical* receipt against the pre-append world, including intervening
     /// close revisions, even preliminary determinations, and explicit early closes.
     pub fn at_receipt(&self, view: &View, seq: Seq, wall_ns: u64) -> Result<Vec<Q>, String> {
-        let mut earliest = u64::MAX;
-        for listing in self.domain.claims() {
-            if view.payout_fix(&listing).is_some()
+        let observed = wall_ns.max(view.last_stamp().ok_or("missing prior receipt")?.wall_ns);
+        let law = self.validate(seq, observed)?;
+        let live = |listing: &Agreement| -> Result<(), String> {
+            if view.payout_fix(listing).is_some()
                 || view
                     .lifecycle_signals()
                     .get(&scoped_key(listing.id()))
@@ -477,13 +778,65 @@ impl Manifest {
             {
                 return Err("forecast follows close or determination".into());
             }
-            earliest = earliest.min(close(view, &listing)?);
+            Ok(())
+        };
+        let mut earliest: Option<u64> = None;
+        for listing in self.domain.claims() {
+            live(&listing)?;
+            let at = close(view, &listing)?;
+            earliest = Some(match earliest {
+                Some(t) => t.min(at),
+                None => at,
+            });
         }
-        if earliest != self.close_wall_ns {
+        if earliest.is_some_and(|at| at != self.close_wall_ns) {
             return Err("declared close changed".into());
         }
-        let observed = wall_ns.max(view.last_stamp().ok_or("missing prior receipt")?.wall_ns);
-        self.validate(seq, observed)
+        if let Some(plan) = &self.observation {
+            if let Some(menu) = &plan.menu {
+                let claims = self.domain.claims().count();
+                let mut grids = Vec::with_capacity(menu.deliveries.len());
+                for d in &menu.deliveries {
+                    let id = Agreement::of(Scoped::of(&d.listing.0, &d.listing.1));
+                    live(&id)?;
+                    if !matches!(
+                        view.scheduled_trading_close(&id),
+                        view::ScheduledTradingClose::Absent
+                    ) && close(view, &id)? < plan.before_ns
+                    {
+                        return Err("delivery intervention exceeds actual close".into());
+                    }
+                    let listing = view.listing(&id).ok_or("missing delivery listing")?;
+                    let signed = delivery(view, &listing)?.ok_or("no signed exchange rule")?;
+                    if signed.public(&d.listing) != *d {
+                        return Err("changed exchange, grid or publication".into());
+                    }
+                    let conditions =
+                        view::terms::OrderConditions::read(&listing, &signed.exchange.units)?;
+                    conditions.limit_mode(false, true)?;
+                    grids.push((conditions, signed.lot, signed.admits_sell));
+                }
+                for order in &menu.orders {
+                    let Some(i) = order.claim.checked_sub(claims) else {
+                        continue;
+                    };
+                    let (conditions, lot, sell) = grids.get(i).ok_or("unknown exchange")?;
+                    if !order.buy && !sell {
+                        return Err("sale prohibited at forecast receipt".into());
+                    }
+                    conditions.check_limit(
+                        lot,
+                        &number(&order.limit)?,
+                        &number(&order.quantity)?,
+                    )?;
+                }
+            }
+        }
+        self.domain.verify_grading(
+            view,
+            self.observation.as_ref().and_then(|o| o.menu.as_ref()),
+        )?;
+        Ok(law)
     }
 }
 
@@ -529,6 +882,10 @@ pub(crate) fn event(
         probabilities: law,
     }))
 }
+
+#[cfg(test)]
+#[path = "forecast_delivery_tests.rs"]
+mod delivery_tests;
 
 #[cfg(test)]
 mod tests {

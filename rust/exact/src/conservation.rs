@@ -170,6 +170,23 @@ pub fn claim_after(position: &ClaimPosition, change: &ClaimPosition) -> ClaimPos
     }
 }
 
+/// A paid-in-full long owns the stated number of awards. The quotation
+/// multiplier belongs in the premium and award formula, never a second
+/// time in the number of contracts.
+pub fn long_claim(quantity: &Q) -> Verdict<ClaimPosition> {
+    if quantity.is_negative() {
+        return Verdict::Rejected {
+            reason: RejectReason::NegativeQuantity,
+        };
+    }
+    Verdict::Established {
+        checked: ClaimPosition {
+            quantity: quantity.clone(),
+            cash_entitlement: Q::zero(),
+        },
+    }
+}
+
 /// The claim purchased by a fully collateralized binary order. This is the same contract
 /// convention as `funding::binary_unit_outlay`: a sell pays for the complementary claim.
 /// Its fixed entitlement must accompany the negative unit-payoff quantity. It is not a cash
@@ -186,10 +203,7 @@ pub fn funded_binary_claim(side: Side, quantity: &Q, full_payout: &Q) -> Verdict
         };
     }
     let checked = match side {
-        Side::Buy => ClaimPosition {
-            quantity: quantity.clone(),
-            cash_entitlement: Q::zero(),
-        },
+        Side::Buy => return long_claim(quantity),
         Side::Sell => ClaimPosition {
             quantity: quantity.neg(),
             cash_entitlement: quantity.mul(full_payout),
@@ -874,6 +888,112 @@ pub fn releasable_after_reconciliation(
         };
     }
     check_continuation_transition(reserved, posted_debit, remaining)
+}
+
+/// Maximum additional spendable cash at a reconciled partial boundary.
+/// The caller binds all four amounts to one keeper, unit and interval.
+/// `after` covers every still possible debit including fees and late fills.
+/// `confirmed_free_increase` is the incremental keeper credit attributable
+/// to this reserve, net of amounts already released. An unposted reduction
+/// in risk cannot finance another order.
+pub fn confirmed_release(
+    before: &Q,
+    posted_debit: &Q,
+    after: &Q,
+    confirmed_free_increase: &Q,
+) -> Verdict<Q> {
+    if confirmed_free_increase.is_negative() {
+        return Verdict::Rejected {
+            reason: RejectReason::InvalidContinuation,
+        };
+    }
+    match check_continuation_transition(before, posted_debit, after) {
+        Verdict::Established { checked } => Verdict::Established {
+            checked: checked.min(confirmed_free_increase),
+        },
+        Verdict::Refuted { kind, loc, violation } => Verdict::Refuted { kind, loc, violation },
+        Verdict::Rejected { reason } => Verdict::Rejected { reason },
+    }
+}
+
+/// Recourse from an included pool to another pool whose unpaid obligation
+/// can consume that pool's cash. The direction matters for asymmetric
+/// guarantees. Both indices refer to the same authenticated account roster.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct LiabilityEdge {
+    pub pool: usize,
+    pub liable: usize,
+}
+
+fn covered_pools(included: &[bool], covered: &[bool]) -> bool {
+    if included.len() != covered.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < included.len() {
+        if included[i] && !covered[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Check a proposed funding component against the complete recourse graph.
+/// `covered` means that current evidence bounds all debits of that vertex.
+/// Unproved segregation supplies a possible edge, never a proof of absence.
+/// Local closure implies closure along every finite path, including cycles.
+pub fn liability_closed(included: &[bool], covered: &[bool], edges: &[LiabilityEdge]) -> bool {
+    if !covered_pools(included, covered) {
+        return false;
+    }
+    let mut j = 0;
+    while j < edges.len() {
+        let edge = edges[j];
+        if edge.pool >= included.len() || edge.liable >= included.len() {
+            return false;
+        }
+        if included[edge.pool] && !included[edge.liable] {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+#[test]
+fn recourse_closure_follows_directed_cycles_without_importing_unrelated_cash() {
+    let edges = [
+        LiabilityEdge { pool: 0, liable: 1 },
+        LiabilityEdge { pool: 1, liable: 2 },
+        LiabilityEdge { pool: 2, liable: 0 },
+        LiabilityEdge { pool: 3, liable: 0 },
+    ];
+    let funded = [true, true, true, false];
+    let missing = [true, true, false, false];
+    assert!(liability_closed(&funded, &funded, &edges));
+    assert!(!liability_closed(&missing, &funded, &edges));
+    assert!(!liability_closed(&funded, &missing, &edges));
+    assert!(!liability_closed(&funded, &funded[..3], &edges));
+    assert!(!liability_closed(&funded[..3], &funded[..3], &edges));
+    assert!(!liability_closed(&[true;4], &funded, &edges));
+}
+
+#[test]
+fn release_requires_both_posted_slack_and_attributed_available_cash() {
+    let before = Q::from_u64(10);
+    let posted = Q::from_u64(3);
+    let after = Q::from_u64(4);
+    let recovered = |confirmed: &Q| confirmed_release(&before, &posted, &after, confirmed);
+    for (confirmed, amount) in [(0, 0), (1, 1), (3, 3), (10, 3)] {
+        assert!(matches!(recovered(&Q::from_u64(confirmed)),
+            Verdict::Established { checked } if checked == Q::from_u64(amount)));
+    }
+    assert!(matches!(recovered(&posted.neg()), Verdict::Rejected { .. }));
+    assert!(matches!(confirmed_release(&before, &posted, &before, &before),
+        Verdict::Refuted { violation, .. } if violation == posted));
+    assert!(matches!(confirmed_release(&before, &posted.neg(), &after, &before),
+        Verdict::Established { checked } if checked == Q::from_u64(9)));
 }
 
 /// A funding request may use reconciled accounts only. An independently proved risk-reducing

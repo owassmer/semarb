@@ -38,13 +38,69 @@ impl Reading {
         false
     }
 }
+// A conditional reading may use retained documents before their own
+// reference graphs are filed. Never use a competing or absent document.
+pub fn applicable(scope: &Closure<'_>) -> Result<(), String> {
+    if scope.owed.is_empty() && scope.disputed.is_empty() {
+        return Ok(());
+    }
+    let mut causes = std::collections::BTreeSet::new();
+    for source in &scope.owed {
+        causes.insert(format!("missing source {}", name(source.id())));
+    }
+    for source in &scope.disputed {
+        causes.insert(format!("competing source {}", name(source.id())));
+    }
+    Err(causes.into_iter().collect::<Vec<_>>().join(", "))
+}
+
+fn name(id: &exact::name::Scoped) -> String {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    for value in [id.registry(), id.code()] {
+        digest.update(value.len().to_string().as_bytes());
+        digest.update([0]);
+        digest.update(value);
+    }
+    format!("{:x}", digest.finalize())
+}
+
 fn complete(book: &Rulebook<'_>, scope: &Closure<'_>) -> Result<(), String> {
     if !book.listing.obligations.is_empty()
         || !scope.owed.is_empty()
         || !scope.unread.is_empty()
         || !scope.disputed.is_empty()
     {
-        return Err("incomplete or competing governing evidence".into());
+        // Preserve the dependency that could change the reading. Exclude
+        // private account and URL parameters from the public explanation.
+        let mut causes = std::collections::BTreeSet::new();
+        if let Err(detail) = applicable(scope) {
+            causes.insert(detail);
+        }
+        for obligation in &book.listing.obligations {
+            use view::ObligationKind;
+            causes.insert(match obligation {
+                ObligationKind::ParentAgreementMissing { agreement } => {
+                    format!("missing parent {}", name(agreement.id()))
+                }
+                ObligationKind::GoverningSourceUnfetched { source, .. } => {
+                    format!("missing source {}", name(source.id()))
+                }
+                ObligationKind::GoverningBodyMissing { source, .. } => {
+                    format!("missing document {}", name(source.id()))
+                }
+                ObligationKind::HistoryStreamIncomplete { .. } => {
+                    "private history dependency".into()
+                }
+            });
+        }
+        for doc in &scope.unread {
+            causes.insert(format!(
+                "unresolved references {}",
+                name(doc.version().source.id())
+            ));
+        }
+        return Err(causes.into_iter().collect::<Vec<_>>().join(", "));
     }
     Ok(())
 }

@@ -485,6 +485,7 @@ fn replay_checks_the_issued_law_at_its_original_cut_before_grading() {
     issuer.catch_up().unwrap();
     let domain = intake::forecast::NativeDomain {
         factors: vec![intake::forecast::NativeFactor {
+            grading: None,
             id: "declared-grade-control".into(),
             asset: (b"asset".to_vec(), b"USD".to_vec()),
             claims: vec![view::scoped_key(listing.id())],
@@ -706,6 +707,7 @@ fn check_handoff(trial: Trial) {
                 })
                 .unwrap();
             NativeFactor {
+                grading: None,
                 id: format!("nominal:{seq}"),
                 asset: (b"asset".to_vec(), b"USD".to_vec()),
                 claims: vec![view::scoped_key(listing.agreement.id())],
@@ -822,6 +824,19 @@ fn check_handoff(trial: Trial) {
             assert!(survivor.pending_stake.is_zero());
             assert_eq!(survivor.settled_stakes, 2);
             overlap_controls(journal.assessment(3).unwrap());
+            // Each physical fix answers two forecasts from distinct
+            // original information sets, yet contributes a single update.
+            let mut streaming = Journal::open(&dir, Latent::new(33), None).unwrap();
+            assert_eq!(streaming.train_through_tail(0.001).unwrap(), 2);
+            let learned = streaming.desk().latent().unwrap();
+            let mut delayed = Journal::open(&dir, Latent::new(33), None).unwrap();
+            delayed.catch_up().unwrap();
+            assert!(delayed.learn(f64::NAN).is_err());
+            assert_eq!(delayed.learn(0.001).unwrap(), 2);
+            assert_eq!(delayed.desk().latent().unwrap().digest(), learned.digest());
+            let mut restored = Journal::open(&dir, learned.clone(), None).unwrap();
+            assert_eq!(restored.train_through_tail(0.001).unwrap(), 0);
+            assert_eq!(restored.desk().latent().unwrap().digest(), learned.digest());
         }
         let outstanding = journal.assessment(1).unwrap();
         assert!(outstanding.history[0].first_usable.is_none());
@@ -1117,6 +1132,67 @@ fn native_rows_are_equivariant_on_the_recorded_pmus_range_ladder() {
     assert!(perm.probabilities.iter().rev().eq(law.probabilities.iter()));
     domain.outcomes[0].pop();
     assert!(model.joint(&state, &view, domain).is_err());
+}
+
+#[test]
+fn the_same_payout_can_report_different_underlying_values() {
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_slice(include_bytes!("btc_pair.json")).unwrap();
+    let mut frame = frame("catalog/rest_market_binary_strike.json", "rest/markets");
+    let Record::Frame { payload, .. } = &mut frame else {
+        panic!("market frame")
+    };
+    *payload = rows[1]["body"].as_str().unwrap().as_bytes().to_vec();
+    let mut events = decode(0, frame);
+    let index = events
+        .iter()
+        .position(|e| matches!(e, Event::Determination { .. }))
+        .unwrap();
+    let Event::Determination {
+        listing,
+        stated_underlying: Some(report),
+        ..
+    } = &events[index]
+    else {
+        panic!("expected a published observation")
+    };
+    assert_eq!(report.text, "47400.24");
+    let subject = latent::Subject::Agreement(listing.clone());
+    let model = Latent::new(43);
+    let read = |events: &[Event]| {
+        let mut view = view::View::new();
+        let stamp = view::Stamp {
+            wall_ns: 1,
+            monotonic_ns: 1,
+        };
+        for event in events {
+            view.apply(0, stamp, event);
+        }
+        let mut state = LatentState::new();
+        model.step(&mut state, &view, stamp, None, events).unwrap();
+        state.subject(&subject).unwrap().state().to_vec()
+    };
+    let observed = read(&events);
+    let Event::Determination {
+        stated_underlying, ..
+    } = &mut events[index]
+    else {
+        unreachable!()
+    };
+    let other: serde_json::Value = serde_json::from_str(rows[3]["body"].as_str().unwrap()).unwrap();
+    let text = other["market"]["expiration_value"].as_str().unwrap();
+    let report = stated_underlying.as_mut().unwrap();
+    report.text = text.to_owned();
+    report.value = Some(intake::forecast::number(text).unwrap());
+    assert_ne!(read(&events), observed);
+    let Event::Determination {
+        stated_underlying, ..
+    } = &mut events[index]
+    else {
+        unreachable!()
+    };
+    *stated_underlying = None;
+    assert_ne!(read(&events), observed);
 }
 
 #[test]

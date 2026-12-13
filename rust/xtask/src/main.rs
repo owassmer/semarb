@@ -1541,7 +1541,7 @@ fn resolve_target_dir(rust_dir: &Path, cargo_target_dir: Option<&std::ffi::OsStr
     }
 }
 
-fn build_release_binaries(paths: &Paths, accel: &CiAccel) -> Result<(String, String), String> {
+fn build_release_binaries(paths: &Paths, accel: &CiAccel) -> Result<Value, String> {
     // Use `--workspace --bins` so Cargo resolves the exact same unified feature graph already
     // compiled by workspace tests (zero duplicate `burn-flex` recompilation).
     let mut cmd = Command::new(&paths.cargo_bin);
@@ -1550,12 +1550,15 @@ fn build_release_binaries(paths: &Paths, accel: &CiAccel) -> Result<(String, Str
         .env("CARGO_INCREMENTAL", "0")
         .args(["build", "--workspace", "--bins", "--locked", "--offline", "--release"]);
     accel.apply(&mut cmd, true);
-    run_checked(&mut cmd, "release build capture & desk")?;
+    run_checked(&mut cmd, "release build capture, desk and zstar")?;
     let target_dir = resolve_target_dir(&paths.rust_dir, env::var_os("CARGO_TARGET_DIR").as_deref());
     let release_dir = target_dir.join("release");
-    let capture_sha = sha256_file(&release_dir.join("capture"))?;
-    let desk_sha = sha256_file(&release_dir.join("desk"))?;
-    Ok((capture_sha, desk_sha))
+    Ok(json!({
+        "capture_sha256": sha256_file(&release_dir.join("capture"))?,
+        "desk_sha256": sha256_file(&release_dir.join("desk"))?,
+        "zstar_sha256": sha256_file(&release_dir.join("zstar"))?,
+        "supervisor_sha256": sha256_file(&paths.repo_root.join(".agents/tools/live_desk.py"))?,
+    }))
 }
 
 fn cmd_extract(paths: &Paths) -> Result<(), String> {
@@ -2233,11 +2236,11 @@ fn cmd_gate_inner(
     //           positive allowlist + byte-identity check -> immediate overlapped `lake build` +
     //           `Audit.lean` (zero serial tail after Rust tests!).
     let (
-        (capture_sha256, desk_sha256, workspace_test_stdout, lane_rust_ms),
+        (release_binaries, workspace_test_stdout, lane_rust_ms),
         (release_profile_json, roadmap_lock_json, no_os_json, crate_graph_json, controls_json, lane_checks_ms),
         (audit, extract_cached, lane_extract_ms, lean_status, lake_build_ms, lean_audit_ms),
     ) = thread::scope(|scope| {
-        let h_rust = scope.spawn(|| -> Result<(String, String, String, u128), String> {
+        let h_rust = scope.spawn(|| -> Result<(Value, String, u128), String> {
             let t0 = Instant::now();
             // 1. Strict Clippy on workspace & exact in --release.
             let mut clippy = Command::new(&paths.cargo_bin);
@@ -2348,13 +2351,13 @@ fn cmd_gate_inner(
             accel.apply(&mut xtask_unit, true);
             run_checked(&mut xtask_unit, "xtask fast unit tests")?;
 
-            // 5. Build shipping release binaries (`capture` and `desk`) under pinned release profile.
-            let (cap_sha, desk_sha) = if skip_repro_build {
-                ("skipped".to_owned(), "skipped".to_owned())
+            // 5. Bind all three live processes and the supervisor to this build.
+            let binaries = if skip_repro_build {
+                Value::Null
             } else {
                 build_release_binaries(paths, &accel)?
             };
-            Ok((cap_sha, desk_sha, test_stdout, t0.elapsed().as_millis()))
+            Ok((binaries, test_stdout, t0.elapsed().as_millis()))
         });
 
         let h_checks = scope.spawn(|| -> Result<(Value, Value, Value, Value, Value, u128), String> {
@@ -2493,10 +2496,7 @@ fn cmd_gate_inner(
         "crate_graph": crate_graph_json,
         "controls": controls_json,
         "live_vs_replay_equivalence": "verified (kalshi, polymarket-us, coinbase, ibkr)",
-        "release_binaries": {
-            "capture_sha256": capture_sha256,
-            "desk_sha256": desk_sha256
-        },
+        "release_binaries": release_binaries,
         "lean_audit": lean_status,
         "timings_ms": {
             "phase1_rust_clippy_test_build": lane_rust_ms,

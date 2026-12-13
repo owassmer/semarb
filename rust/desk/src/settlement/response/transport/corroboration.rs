@@ -83,7 +83,13 @@ impl Corroboration {
                 }
             }
             let id = Agreement::of(Scoped::of(&leg.listing.0, &leg.listing.1));
-            let due = close(view, &id)?;
+            let listing = view.listing(&id).ok_or("missing execution listing")?;
+            let due = if crate::economic::shadow::delivery(view, &listing)?.is_some() {
+                wall.checked_add(self.matched_by_ns)
+                    .ok_or("delivery clock overflow")?
+            } else {
+                close(view, &id)?
+            };
             if due <= wall
                 || due
                     .checked_add(terms.release_lag_ns)
@@ -117,11 +123,7 @@ impl Transfer {
         let keys = orders
             .iter()
             .map(|o| {
-                let claim = m
-                    .domain
-                    .claims()
-                    .nth(o.claim)
-                    .ok_or("foreign trial claim")?;
+                let claim = o.listing(&m.domain)?;
                 Ok((
                     view::scoped_key(claim.id()),
                     &o.origin,

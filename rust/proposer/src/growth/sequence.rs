@@ -14,6 +14,10 @@ use exact::{
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 type Result<T> = std::result::Result<T, ProposerError>;
+mod causal;
+mod conditional;
+pub use causal::{solve_causal, verify_causal, CausalPlan, DomainProof, Intervention, Reference};
+pub use conditional::{conditional_changes, Change};
 fn invalid(reason: &str) -> ProposerError {
     ProposerError::InvalidInput(reason.into())
 }
@@ -27,14 +31,23 @@ struct Flow {
 
 /// Shared one- and multi-decision maximin game. A free value column makes
 /// the price meaningful even when every eligible continuation loses.
-fn saddle(rows: &[Vec<Q>], flows: &[Flow]) -> Result<(Vec<Q>, Vec<Q>)> {
+fn saddle(
+    rows: &[Vec<Q>], flows: &[Flow], choices: &BTreeMap<usize, usize>,
+) -> Result<(Vec<Q>, Vec<Q>)> {
     let n = rows.first().ok_or(ProposerError::EmptyWorldSet)?.len();
     let width = n + 2 + rows.len();
-    let mut a = vec![vec![Q::zero(); width]; flows.len() + rows.len()];
+    let offset = flows.len() + usize::from(!choices.is_empty());
+    let mut a = vec![vec![Q::zero(); width]; offset + rows.len()];
     let mut b = vec![Q::zero(); a.len()];
     for (i, f) in flows.iter().enumerate() {
         for &j in &f.columns {
             a[i][j] = Q::one();
+            // Every realization coordinate is nonnegative. One equation
+            // setting the sum of all forbidden coordinates to zero fixes
+            // each selected menu conditionally on its own incoming flow.
+            if choices.get(&i).is_some_and(|&chosen| chosen != j) {
+                a[flows.len()][j] = Q::one();
+            }
         }
         match f.parent {
             None => b[i] = Q::one(),
@@ -42,7 +55,7 @@ fn saddle(rows: &[Vec<Q>], flows: &[Flow]) -> Result<(Vec<Q>, Vec<Q>)> {
         }
     }
     for (h, row) in rows.iter().enumerate() {
-        let r = &mut a[h + flows.len()];
+        let r = &mut a[h + offset];
         for (j, pay) in row.iter().enumerate() {
             r[j] = pay.neg();
         }
@@ -63,7 +76,7 @@ fn saddle(rows: &[Vec<Q>], flows: &[Flow]) -> Result<(Vec<Q>, Vec<Q>)> {
         return Err(invalid("unbounded or infeasible policy flow"));
     };
     primal.truncate(n);
-    Ok((primal, dual[flows.len()..].iter().map(Q::neg).collect()))
+    Ok((primal, dual[offset..].iter().map(Q::neg).collect()))
 }
 
 pub(super) fn one_decision(rows: &[Vec<Q>]) -> Result<(Vec<Q>, Vec<Q>)> {
@@ -74,6 +87,7 @@ pub(super) fn one_decision(rows: &[Vec<Q>]) -> Result<(Vec<Q>, Vec<Q>)> {
             parent: None,
             columns: (0..n).collect(),
         }],
+        &BTreeMap::new(),
     )
 }
 
@@ -101,8 +115,14 @@ struct Tree {
     sequence: Vec<usize>,
     lower: Vec<Vec<Q>>,
     upper: Vec<Vec<Q>>,
+    observations: Vec<Scope>,
+}
+struct Scope {
+    class: u64,
+    reach: Vec<Q>,
 }
 struct Observation {
+    flow: usize,
     parent: Option<usize>,
     clock: Q,
     menu: BTreeMap<u64, usize>,
@@ -112,6 +132,9 @@ impl Tree {
         // Includes all zero-probability worlds, every postings/maintenance
         // prefix, exact successor balances and normalized scaling laws.
         let gains = verdict_to_result(derive_path_gains(m, terms))?;
+        if m.laws.is_empty() {
+            return Err(ProposerError::EmptyWorldSet);
+        }
         let n = m.states.len();
         if start >= n {
             return Err(invalid("missing initial state"));
@@ -150,6 +173,7 @@ impl Tree {
         }
         let mut todo = VecDeque::from([start]);
         let mut classes = BTreeMap::<u64, Observation>::new();
+        let mut observations = Vec::new();
         let mut flows = Vec::new();
         let mut sequence = vec![0; m.actions.len()];
         let mut predecessor = vec![None; n];
@@ -186,11 +210,14 @@ impl Tree {
                     }
                     menu.insert(*id, col);
                 }
+                let flow = flows.len();
+                observations.push(Scope { class: label, reach: vec![Q::zero();m.laws.len()] });
                 flows.push(Flow {
                     parent: predecessor[s],
                     columns: menu.values().copied().collect(),
                 });
                 Observation {
+                    flow,
                     parent: predecessor[s],
                     clock: t.clone(),
                     menu,
@@ -199,6 +226,9 @@ impl Tree {
             if obs.parent != predecessor[s] || obs.clock != t || !obs.menu.keys().eq(actions.keys())
             {
                 return Err(invalid("hidden menu, clock alias or imperfect recall"));
+            }
+            for (mass, here) in observations[obs.flow].reach.iter_mut().zip(&reach[s]) {
+                *mass = mass.add(here);
             }
             for (&id, &a) in actions {
                 let col = obs.menu[&id];
@@ -238,6 +268,7 @@ impl Tree {
             sequence,
             lower,
             upper,
+            observations,
         })
     }
 
@@ -260,7 +291,7 @@ impl Tree {
         Ok(self.sequence.iter().map(|&i| prob[i].clone()).collect())
     }
 
-    fn lower(&self, p: &[Q]) -> Result<Q> {
+    fn realization(&self, p: &[Q]) -> Result<Vec<Q>> {
         if p.len() != self.sequence.len() {
             return Err(invalid("policy omits an action"));
         }
@@ -287,6 +318,11 @@ impl Tree {
                 }
             }
         }
+        Ok(x)
+    }
+
+    fn lower(&self, p: &[Q]) -> Result<Q> {
+        let x = self.realization(p)?;
         let gain = self
             .lower
             .iter()
@@ -299,7 +335,7 @@ impl Tree {
     }
     /// Independent backward best response against one prior mixture.
     /// Sum distinct observable branches, maximize only within a menu.
-    fn upper(&self, w: &[Q]) -> Result<Q> {
+    fn upper(&self, w: &[Q], choices: &BTreeMap<usize, usize>) -> Result<Q> {
         if w.len() != self.upper.len() || !probability_law(w) {
             return Err(invalid("invalid law separator"));
         }
@@ -310,10 +346,11 @@ impl Tree {
             }
         }
         let mut root = Q::zero();
-        for f in self.flows.iter().rev() {
+        for (i, f) in self.flows.iter().enumerate().rev() {
             let best = f
                 .columns
                 .iter()
+                .filter(|&&j| choices.get(&i).is_none_or(|&choice| choice == j))
                 .map(|&i| &totals[i])
                 .max_by(|x, y| q_cmp(x, y))
                 .ok_or(ProposerError::EmptyWorldSet)?
@@ -335,11 +372,12 @@ pub fn solve(
     end: &Horizon,
 ) -> Result<Plan> {
     let tree = Tree::compile(model, start, terms, end)?;
-    let (x, _) = saddle(&tree.lower, &tree.flows)?;
-    let (_, separator) = saddle(&tree.upper, &tree.flows)?;
+    let choices = BTreeMap::new();
+    let (x, _) = saddle(&tree.lower, &tree.flows, &choices)?;
+    let (_, separator) = saddle(&tree.upper, &tree.flows, &choices)?;
     let action_probability = tree.conditional(&x)?;
     let lower_rate = tree.lower(&action_probability)?;
-    let upper_rate = tree.upper(&separator)?;
+    let upper_rate = tree.upper(&separator, &choices)?;
     let result = Plan {
         horizon: tree.horizon,
         action_probability,
@@ -365,7 +403,7 @@ pub fn verify(
     if gap.is_negative()
         || w.horizon != tree.horizon
         || tree.lower(&w.action_probability)? != w.lower_rate
-        || tree.upper(&w.separator)? != w.upper_rate
+        || tree.upper(&w.separator, &BTreeMap::new())? != w.upper_rate
         || w.upper_rate.sub(&w.lower_rate).is_negative()
         || q_cmp(&w.upper_rate.sub(&w.lower_rate), gap).is_gt()
     {

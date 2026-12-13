@@ -52,17 +52,8 @@ impl CalibrationStep {
         {
             return Err("missing grade coordinate or lookahead".into());
         }
-        let rows = domain.payouts()?;
-        let compatible: Vec<_> = rows
-            .iter()
-            .enumerate()
-            .filter_map(|(i, row)| {
-                row.iter()
-                    .zip(&self.resolved)
-                    .all(|(q, grade)| grade.as_ref().is_none_or(|(_, value)| q == value))
-                    .then_some(i)
-            })
-            .collect();
+        let observed = domain.observed(&self.resolved, cut)?;
+        let compatible = observed.rows;
         let compatible = if let Some(residual) = self
             .issue
             .manifest
@@ -70,7 +61,7 @@ impl CalibrationStep {
             .as_ref()
             .and_then(|o| o.menu.as_ref()?.residual_grade)
         {
-            if residual >= rows.len() {
+            if residual >= domain.rows.len() {
                 return Err("missing adverse scoring grade".into());
             }
             // A partial determination may rule out every ordinary cell, but
@@ -85,9 +76,13 @@ impl CalibrationStep {
         } else {
             compatible
         };
-        let release = self.resolved.iter().try_fold(0, |last, grade| {
-            grade.as_ref().map(|(seq, _)| last.max(*seq))
-        });
+        // A deterministic, empty payout assignment is known at issue.
+        // No keeper's execution or delivery is thereby observed.
+        let release = if domain.factors.is_empty() {
+            Some(self.issue.seq)
+        } else {
+            observed.release
+        };
         Ok((compatible, release))
     }
 }

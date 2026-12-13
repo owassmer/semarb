@@ -9,6 +9,8 @@ use intake::forecast::SourceVersion;
 use reading::formula::{image::VersionSpace, Bindings};
 #[path = "joint.rs"]
 mod joint;
+#[path = "teaching.rs"]
+mod teaching;
 pub use joint::Joint;
 use reading::{
     corpus::Rulebook,
@@ -163,6 +165,19 @@ impl<'a> Publications<'a> {
         let Some(book) = Rulebook::listing(view, &a) else {
             return Ok(None);
         };
+        self.load_documents(&book)?;
+        let corpus = self.corpus.borrow();
+        let scope = book.close(&corpus);
+        governing::applicable(&scope)?;
+        let m = governing::declaration(&book, &scope)?;
+        let sources = self.sources(&book, &scope)?;
+        Ok(Some(Arc::new(Declaration {
+            sources,
+            meaning: m,
+        })))
+    }
+    fn load_documents(&self, book: &Rulebook<'_>) -> Result<(), String> {
+        let view = self.view;
         let mut corpus = self.corpus.borrow_mut();
         let mut documents = vec![];
         let closure = book.close(&corpus);
@@ -184,13 +199,14 @@ impl<'a> Publications<'a> {
         for d in documents {
             corpus.receive(d);
         }
-        let scope = book.close(&corpus);
-        if !scope.owed.is_empty() || !scope.disputed.is_empty() {
-            return Ok(None);
-        }
-        let Ok(m) = governing::declaration(&book, &scope) else {
-            return Ok(None);
-        };
+        Ok(())
+    }
+    fn sources(
+        &self,
+        book: &Rulebook<'_>,
+        scope: &reading::corpus::Closure<'_>,
+    ) -> Result<Vec<SourceVersion>, String> {
+        let view = self.view;
         let mut sources = vec![];
         for doc in &scope.documents {
             let v = doc.version();
@@ -221,10 +237,7 @@ impl<'a> Publications<'a> {
                 .ok_or("source without receipt")?;
             sources.push(receipt(v, seq)?);
         }
-        Ok(Some(Arc::new(Declaration {
-            sources,
-            meaning: m,
-        })))
+        Ok(sources)
     }
     fn read(&self, key: &Key) -> Cached {
         let view = self.view;
@@ -308,15 +321,15 @@ impl<'a> Publications<'a> {
         let Some((term, spec)) = crate::economic::shadow::public_spec(v, &listing)? else {
             return Ok(None);
         };
-        if !spec.is_binary || spec.short_unbounded || !listing.obligations.is_empty() {
+        if (!spec.is_binary && spec.measured.is_none()) || !listing.obligations.is_empty() {
             return Ok(None);
         }
-        let (_, full) = crate::economic::shadow::public_payout(v, &listing)?;
+        let unit = crate::economic::shadow::settlement(v, &listing)?.unit;
         for c in &term.provenance {
             let r = v.term_publication(c).ok_or("missing class reference")?;
             sources.push(receipt(&r.version, r.observed_cut)?);
         }
-        Ok(Some(full))
+        Ok(Some(unit))
     }
     fn projection(&self, key: &Key) -> Cached {
         self.claims

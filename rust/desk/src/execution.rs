@@ -332,6 +332,11 @@ pub(crate) fn check_basket_identity(view: &View, orders: Vec<SelectedOrder>) {
     }
 }
 
+enum Preparation<'a> {
+    Ready(Reservations<'a>),
+    Reprice(String),
+}
+
 pub(crate) struct DecisionAudit {
     cursor: DecisionCursor,
     current: Option<u64>,
@@ -412,7 +417,7 @@ impl DecisionAudit {
                     && d.failure.is_none()
                     && d.admission_reasons.is_empty()
                     && d.selected_declarations.is_empty();
-                let approval = worker::checked(&d, &key, &self.cursor)?;
+                let approval = worker::checked(&d, &key, &self.cursor, feedback)?;
                 self.decisions.insert(
                     seq,
                     Selection {
@@ -563,16 +568,28 @@ impl DecisionAudit {
         Ok(())
     }
 
+    /// An invalid WAL still forbids dispatch of that leg and the rest of its
+    /// basket. Other decisions can proceed only with the exposure accounted
+    /// for by the current keeper fold. Admission charges every open reserve.
+    fn blocked(&self, view: &View, decision: u64) -> bool {
+        self.invalidated.iter().any(|key| {
+            self.leg_by_client.get(key).is_none_or(|(id, _)| *id == decision)
+                || (!view.open_reserves().contains_key(key) && view.capital_release(key).is_none())
+        })
+    }
+
+    /// A quote or keeper revision between decision and WAL is an ordinary
+    /// reprice. A repeated reservation or a malformed receipt is a fault.
     fn prepare<'a>(
         &'a mut self,
         current: &View,
         seq: u64,
         prefix: &str,
         deadline: u64,
-    ) -> Result<Reservations<'a>, String> {
+    ) -> Result<Preparation<'a>, String> {
         let selection = self.decisions.get(&seq).ok_or("no recorded decision")?;
         if !selection.admitted
-            || !self.invalidated.is_empty()
+            || self.blocked(current, seq)
             || self.current != Some(seq)
             || self.next != current.cut_u64()
             || self.batches.contains_key(&seq)
@@ -586,10 +603,13 @@ impl DecisionAudit {
             deadline_monotonic_ns: deadline,
         };
         let recorded = Recorded { selection };
-        recorded.check_current(current, 0)?;
+        if let Err(reason) = recorded.check_current(current, 0) {
+            self.prepared.insert(seq);
+            return Ok(Preparation::Reprice(reason));
+        }
         let input = self.reservation_input.as_deref().ok_or("missing verified reservation inventory")?;
         let plans = Reservations::recorded(self.cursor.at(selection.key.cut)?, &b, &recorded, input)?;
         self.prepared.insert(seq);
-        Ok(plans)
+        Ok(Preparation::Ready(plans))
     }
 }

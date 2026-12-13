@@ -279,6 +279,18 @@ impl Row {
     }
 }
 
+pub(crate) fn catalog_question(terms: usize, scale: &Q) -> Result<[f32; PAYOUT_ROW], LatentError> {
+    let mut row = Row::new();
+    row.flag(true);
+    row.push(count_of(1));
+    row.zeros(1 + NUMBER);
+    row.push(count_of(0));
+    row.push(count_of(0));
+    row.push(count_of(terms));
+    row.extend(&rational(scale));
+    row.finish()
+}
+
 /// A payout question as the model takes it, before it meets the weights.
 pub(crate) struct Prepared {
     question: [f32; PAYOUT_ROW],
@@ -449,6 +461,14 @@ pub(crate) fn normalized(values: &[f32]) -> Result<Vec<Q>, LatentError> {
 impl Latent {
     pub(crate) fn permitted_cut(&self, state: &LatentState, view: &View) -> Result<Mag, Refused> {
         let cut = at_view(state, view)?;
+        if self.archive_origin().is_some_and(|initial| {
+            view.last_stamp()
+                .is_none_or(|s| s.wall_ns < initial.available_ns)
+        }) {
+            return Err(
+                LatentError::Range("historical weights unavailable at this receipt").into(),
+            );
+        }
         if let Some(fitted) = self.fitted_through() {
             if fitted.compare(&cut) == Cmp::Greater {
                 return Err(Refused::WeightsAhead {
@@ -492,7 +512,7 @@ impl Latent {
         }
         let prepared = questions
             .iter()
-            .map(|question| self.prepare_payout(state, view, question))
+            .map(|question| self.prepare_payout(state, view, question, &[]))
             .collect::<Result<Vec<Prepared>, LatentError>>()?;
         let rows: Vec<_> = prepared.iter().collect();
         let laws = likelihoods(Self::payout_logits(
@@ -523,7 +543,7 @@ impl Latent {
         question: &Payout,
     ) -> Result<IssuedPayout, Refused> {
         let cut = self.permitted_cut(state, view)?;
-        let prepared = self.prepare_payout(state, view, question)?;
+        let prepared = self.prepare_payout(state, view, question, &[])?;
         let law = likelihoods(Self::payout_logits(
             &self.weights,
             &self.device,
@@ -574,6 +594,7 @@ impl Latent {
         state: &LatentState,
         view: &View,
         question: &Payout,
+        linked: &[Subject],
     ) -> Result<Prepared, LatentError> {
         let subject = Subject::Agreement(question.listing.clone());
         let key = subject.key();
@@ -599,7 +620,7 @@ impl Latent {
             ),
             None => (Vec::new(), Vec::new(), None),
         };
-        let related_keys = state.related(&parameters, source.as_ref(), &subject);
+        let related_keys = state.related(&parameters, source.as_ref(), &subject, linked);
         let mut fused = vec![subject.clone()];
         let mut related: Vec<Vec<f32>> = Vec::with_capacity(related_keys.len());
         let mut moves: Vec<(usize, Encoded)> = Vec::new();

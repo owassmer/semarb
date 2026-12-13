@@ -46,6 +46,7 @@ pub fn marginal_audit(r: &Responses<'_>) -> Result<Value, String> {
 pub(crate) struct Frontier {
     economics: horizon::Economics,
     envelope: Envelope,
+    optimistic: outer::frontier::At,
     solution: outer::Solution,
     cuts: outer::frontier::Paired,
 }
@@ -74,9 +75,16 @@ impl Frontier {
         let cuts = q.paired(&solution).map_err(|e| e.to_string())?;
         q.verify_paired(&solution, &cuts)
             .map_err(|e| e.to_string())?;
+        let capacity = cuts.positive.iter().chain(&cuts.relative)
+            .map(|l| l.capacity.value.neg())
+            .reduce(|a, b| a.min(&b))
+            .ok_or("empty frontier")?;
+        let optimistic = q.paired_at(&solution, &capacity).map_err(|e| e.to_string())?;
+        q.verify_at(&solution, &capacity, &optimistic).map_err(|e| e.to_string())?;
         Ok(Self {
             economics: envelope.economics()?,
             envelope,
+            optimistic,
             solution,
             cuts,
         })
@@ -92,36 +100,57 @@ impl Frontier {
             .filter_map(|l| l.adverse.as_ref().map(|a| a.0.clone()))
             .reduce(|a, b| a.max(&b))
     }
+    pub(crate) fn at_capacity(&self) -> (&Envelope, &horizon::Economics, &outer::frontier::At) {
+        (&self.envelope, &self.economics, &self.optimistic)
+    }
     pub(crate) fn receipt(&self) -> Result<Value, String> {
-        let all = self.cuts.positive.iter().chain(&self.cuts.relative);
-        let capacity = all
-            .clone()
-            .map(|l| l.capacity.value.neg())
-            .reduce(|a, b| a.min(&b))
-            .ok_or("empty frontier")?;
+        let (_, economics, optimistic) = self.at_capacity();
+        let capacity = &optimistic.mass;
         let limit = self.boundary();
         let rows = |laws: &[outer::frontier::Law]| {
             laws.iter().map(|l|json!({"law":l.id,"capacity":ratio(&l.capacity.value.neg()),"largest_nonpositive_mass":l.adverse.as_ref().map(|(v,_)|ratio(v))})).collect::<Vec<_>>()
         };
-        let optimistic = self
-            .envelope
-            .query()
-            .paired_at(&self.solution, &capacity)
-            .map_err(|e| e.to_string())?;
-        self.envelope
-            .query()
-            .verify_at(&self.solution, &capacity, &optimistic)
-            .map_err(|e| e.to_string())?;
         let required = limit.as_ref().map(ratio);
-        let possible = strict(&self.cuts, &capacity)?;
-        let peak = &self.economics.prefix;
+        let possible = strict(&self.cuts, capacity)?;
+        let peak = &economics.prefix;
         Ok(
             json!({"event":"whole ordered basket completed and usable by the common horizon",
-            "peak_cash_draw":ratio(&peak.cash_draw),"seconds":ratio(&optimistic.elapsed),"required_mass_strictly_above":required,"maximum_compatible_mass":ratio(&capacity),
+            "peak_cash_draw":ratio(&peak.cash_draw),"seconds":ratio(&optimistic.elapsed),"required_mass_strictly_above":required,"maximum_compatible_mass":ratio(capacity),
             "possible":possible,"absolute":rows(&self.cuts.positive),"vs_hold":rows(&self.cuts.relative),"review_envelope":self.envelope.review,
-            "at_capacity":{"cost":self.economics.limits(&optimistic)?,"rate_lower":ratio(&optimistic.positive_lower),"vs_hold_lower":ratio(&optimistic.relative_lower)}}),
+            "at_capacity":{"cost":economics.limits(optimistic)?,"rate_lower":ratio(&optimistic.positive_lower),"vs_hold_lower":ratio(&optimistic.relative_lower)}}),
         )
     }
+    /// Reprice exactly one additional settled trial against the verified
+    /// paired cuts. Keep both the other simultaneous bound and all original
+    /// laws fixed. Do not extrapolate to a different policy or horizon.
+    pub(crate) fn learning(&self, transport: &Transport) -> Result<Value, String> {
+        let current = strict(&self.cuts, &transport.mass)?;
+        let channel = |e: &response::transport::Experiment, other: &Q| -> Result<Value, String> {
+            // Test this source on its own. In particular a hypothetical
+            // paid history cannot help the first paid decision. The limit
+            // may only be approached, and must respect every law's capacity.
+            let ceiling = e.ceiling();
+            let compatible = ceiling.min(&self.optimistic.mass);
+            let project = |hit| -> Result<Value, String> {
+                let mass = e.next(hit)?.max(other);
+                let wins = strict(&self.cuts, &mass)?;
+                Ok(json!({"completion_lower":ratio(&mass),"beats_hold":wins,"changes_decision":wins != current}))
+            };
+            Ok(json!({"n":e.n,"hits":e.hits,"alpha":ratio(&e.alpha),"applicable":e.applicable,
+                "ceiling":ratio(&ceiling), "compatible_ceiling":ratio(&compatible),
+                "beats_hold_at_compatible_ceiling_alone":strict(&self.cuts, &compatible)?,
+                "historical_floor_required_strictly_above":self.boundary().map(|m|ratio(&m.add(&e.discount))),
+                "next_hit":project(true)?,"next_miss":project(false)?}))
+        };
+        let other = match &transport.paid {
+            Some(p) => p.mass.clone(),
+            None => Q::zero(),
+        };
+        Ok(json!({"scope":"one further nonoverlapping trial with fixed costs, horizon, risk and transfer",
+            "public":channel(&transport.public, &other)?,
+            "paid":transport.paid.as_ref().map(|e|channel(e,&transport.public.mass)).transpose()?}))
+    }
+
     pub(crate) fn identify(self, transport: Transport) -> Result<Identified, String> {
         let q = self.envelope.query();
         let bound = q

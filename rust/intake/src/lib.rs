@@ -6,6 +6,7 @@
 pub mod admission;
 pub mod book_lane;
 pub mod clearing;
+pub mod entry;
 pub mod execution;
 pub mod fold;
 pub mod forecast;

@@ -22,6 +22,7 @@ pub mod image;
 mod layout;
 mod ordinal;
 mod structure;
+pub mod synthesis;
 mod terms;
 pub use layout::{Layout, Review};
 pub use terms::{Site, Terms};

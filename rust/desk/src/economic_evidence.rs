@@ -99,11 +99,14 @@ fn tickets(menu: &[Value], item: &Value) -> Result<(), String> {
         previous = Some(i);
         let order = &ticket["order"];
         let lot = rational(&ticket["lot"])?;
+        let first = rational(&ticket["first_lot"])?;
         let count = rational(&ticket["lots"])?;
         let size = rational(amount)?;
         let lots = proposer::qmath::q_div(&size, &lot).map_err(|e| e.to_string())?;
         if !lot.is_positive()
-            || !lots.is_positive()
+            || !first.is_positive()
+            || lots.sub(&first).is_negative()
+            || !matches!(first.floored().part, Part::Whole)
             || !matches!(lots.floored().part, Part::Whole)
             || !matches!(count.floored().part, Part::Whole)
             || lots.sub(&count).is_positive()
@@ -143,6 +146,10 @@ fn gap(item: &Value) -> Result<Value, String> {
     if !f["required_mass_strictly_above"].is_null() {
         let required = rational(&f["required_mass_strictly_above"])?;
         result["capacity_minus_boundary"] = json!(ratio(&capacity.sub(&required)));
+        if let Some(paid) = t.get("paid") {
+            result["paid_drift_strictly_below"] = json!(ratio(&rational(&paid["historical_average_lower"])?.sub(&required)));
+            result["paid_slack"] = json!(ratio(&rational(&paid["completion_lower"])?.sub(&required)));
+        }
         if !f["required_public_floor_strictly_above"].is_null() {
             // The producer has charged the joint violation allowance once.
             // Even perfect observed persistence cannot contribute more than 1.
@@ -168,7 +175,7 @@ fn gap(item: &Value) -> Result<Value, String> {
         "incompatible_completion_floor"
     } else if !possible {
         "no_strict_improvement_at_capacity"
-    } else if transfer_blocked {
+    } else if !passed && transfer_blocked && t.get("paid").is_none() {
         "public_evidence_alone_insufficient"
     } else if t.is_null() {
         "missing_transfer_evidence"
@@ -215,6 +222,18 @@ mod tests {
         let blocked = gap(&row).unwrap();
         assert_eq!(blocked["status"], "public_evidence_alone_insufficient");
         assert_eq!(blocked["perfect_public_slack"], "-9/2");
+        let mut direct = row.clone();
+        direct["transport"] = json!({"historical_average_lower":"1/2","completion_lower":"3/5",
+            "paid":{"historical_average_lower":"7/10","completion_lower":"3/5"}});
+        direct["horizon"] = json!({"positive_lower":"1/10","relative_lower":"1/10"});
+        let diagnostic = gap(&direct).unwrap();
+        assert_eq!(diagnostic["paid_drift_strictly_below"], "1/5");
+        assert_eq!(diagnostic["paid_slack"], "1/10");
+        assert_eq!(diagnostic["status"], "positive_comparison");
+        direct["transport"].as_object_mut().unwrap().remove("paid");
+        assert_eq!(gap(&direct).unwrap()["status"], "positive_comparison");
+        direct["refused"] = json!("expired quote");
+        assert_eq!(gap(&direct).unwrap()["status"], "positive_comparison_not_activated");
         row["frontier"]["required_public_floor_strictly_above"] = json!("1");
         assert_eq!(
             gap(&row).unwrap()["status"],
@@ -238,11 +257,14 @@ mod tests {
     fn priced_size_cannot_change_limit_lot_book_or_column() {
         let leg = json!({"origin":"x","listing":[1],"buy":true,"book_seq":2,"quantity":"3/100","limit":"1/2"});
         let mut ticket =
-            json!({"index":0,"lot":"1/100","lots":"3","order":leg,"listing":[1],"book_group":0});
+            json!({"index":0,"lot":"1/100","first_lot":"1","lots":"3","order":leg,"listing":[1],"book_group":0});
         let mut row = json!({"program":1,"legs":[0],"quantities":["1/100"],"frontier":{"orders":{"instructions":[leg]}}});
         row["frontier"]["orders"]["instructions"][0]["quantity"] = json!("1/100");
         let check = |t: &Value, r: &Value| tickets(std::slice::from_ref(t), r);
         check(&ticket, &row).unwrap();
+        let mut clipped = ticket.clone();
+        clipped["first_lot"] = json!("2");
+        assert!(check(&clipped, &row).is_err());
         for raw in ["0", "-1/100", "1/200", "4/100"] {
             let mut wrong = row.clone();
             wrong["quantities"][0] = json!(raw);

@@ -203,10 +203,36 @@ pub struct SettlementClaimInput {
     pub stated_cash_amount: Option<Q>,
 }
 
+/// A completed wallet transfer identifies its own posting and order. It
+/// need not identify a particular execution within the order.
+#[derive(Clone, PartialEq, Eq)]
+pub struct WalletLeg {
+    pub order_id: String,
+    pub listing: Agreement,
+    pub side: Side,
+    pub price: Q,
+    pub commission: Q,
+}
+
 /// Positive account evidence consumed by the exact conservation kernel. Acquisition progress is
 /// not a world fact: only the completed, source-supported coverage assertion enters here.
 #[derive(Clone, PartialEq, Eq)]
 pub enum AccountFact {
+    /// Obligations in this clearing account can consume the reporting pool.
+    Recourse {
+        origin: String,
+        account: String,
+        asset: Asset,
+    },
+    PhysicalFill {
+        trade_id: String,
+        base: Asset,
+        quote_sized: bool,
+    },
+    WalletLeg {
+        posting_id: String,
+        leg: WalletLeg,
+    },
     AttestationSource {
         source: SourceVersion,
     },

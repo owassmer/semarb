@@ -2,6 +2,7 @@
 //! of collateral are distinct facts. Report each physical witness, including
 //! when an already verified statement does not reach the current balance.
 use exact::certificate::Verdict;
+use exact::name::Asset;
 use serde_json::{json, Value};
 use view::{state::KeeperCoverage, AccountLedger, View};
 
@@ -83,7 +84,7 @@ impl FundingEvidence {
             totals.pools += 1;
             totals.production += usize::from(production.is_ok());
             totals.conserved += usize::from(conserved);
-            totals.eligible += usize::from(admit(&e, production, conserved).is_ok());
+            totals.eligible += usize::from(check(view, ledger, view.cut_u64()).is_ok());
             totals.total_covered += usize::from(e.coverage.total.is_some());
             totals.available_covered += usize::from(e.coverage.available.is_some());
             totals.inventory_covered += usize::from(e.coverage.inventory.is_some());
@@ -111,30 +112,100 @@ impl FundingEvidence {
 }
 fn conserved(view: &View, ledger: &AccountLedger) -> bool {
     matches!(
-        view.check_pool_conservation(&ledger.origin, &ledger.account, &ledger.asset),
+        view.check_account_conservation(&ledger.origin, &ledger.account),
         Verdict::Established { .. }
     )
 }
-fn admit(
-    evidence: &Evidence<'_>,
-    production: Result<(), String>,
-    conserved: bool,
-) -> Result<(), String> {
-    if let Some(why) = evidence.required().next() {
+pub(super) struct Component<'a> {
+    pub root: &'a AccountLedger,
+    pub members: Vec<&'a AccountLedger>,
+}
+
+pub(super) fn check<'a>(
+    view: &'a View,
+    ledger: &'a AccountLedger,
+    cut: u64,
+) -> Result<Component<'a>, String> {
+    if let Some(why) = Evidence::at(view, ledger, cut).required().next() {
         return Err(format!("native keeper requires {why}"));
     }
-    production?;
-    if !conserved {
-        return Err("unconserved native pool".into());
+    let members = view.funding_component(&ledger.origin, &ledger.account, &ledger.asset)?;
+    for member in &members {
+        super::production(view, member)?;
     }
-    Ok(())
+    Ok(Component {
+        root: ledger,
+        members,
+    })
 }
-pub(super) fn check(view: &View, ledger: &AccountLedger, cut: u64) -> Result<(), String> {
-    admit(
-        &Evidence::at(view, ledger, cut),
-        super::production(view, ledger),
-        conserved(view, ledger),
-    )
+
+pub(super) fn components<'a>(view: &'a View, asset: &Asset) -> Result<Vec<Component<'a>>, String> {
+    let mut basis = Vec::new();
+    for ledger in view.accounts().values().filter(|l| l.asset == *asset) {
+        if let Ok(component) = check(view, ledger, view.cut_u64()) {
+            basis.push(component);
+        }
+    }
+    if basis.is_empty() {
+        return Err("no covered production pool for this unit".into());
+    }
+    Ok(basis)
+}
+
+/// The common cash basis for the action and its hold comparator. Account
+/// conservation includes the keeper's other units and its complete inventory.
+/// An incomplete account cannot contribute cash. Its existing commitments
+/// still participate in the independent, desk-wide allocation check.
+pub fn funding_basis<'a>(view: &'a View, asset: &Asset) -> Result<Vec<&'a AccountLedger>, String> {
+    Ok(components(view, asset)?
+        .into_iter()
+        .map(|c| c.root)
+        .collect())
+}
+
+/// Bind both sides of the comparison to the same physical keeper reports.
+/// A member disappearing on a later cut is as material as a new member.
+pub fn funding_basis_sha256(view: &View, asset: &Asset) -> Result<[u8; 32], String> {
+    fingerprint(view, asset, &components(view, asset)?)
+}
+
+pub(super) fn fingerprint(
+    view: &View,
+    asset: &Asset,
+    basis: &[Component<'_>],
+) -> Result<[u8; 32], String> {
+    let mut rows = Vec::with_capacity(basis.len());
+    for component in basis {
+        let mut members = Vec::new();
+        for member in &component.members {
+            let coverage = view.keeper_coverage(&member.origin, &member.account, &member.asset);
+            let confirmation = view.statement_confirmation(member).map(|s| {
+                (
+                    s.window.roster.seq,
+                    s.window.end.seq,
+                    view.execution_span(&member.origin, &member.account)
+                        .map(|e| (e.first_cut, e.last_cut, e.from_ns, e.through_ns)),
+                )
+            });
+            members.push((
+                &member.origin,
+                &member.account,
+                view::scoped_key(member.asset.id()),
+                coverage.total,
+                coverage.available,
+                coverage.hold,
+                coverage.net_liquidation,
+                coverage.inventory,
+                member.active_inception_completion,
+                confirmation,
+                &member.recourse,
+            ));
+        }
+        rows.push((&component.root.origin, &component.root.account, members));
+    }
+    let bytes = serde_json::to_vec(&("funding-basis-v2", view::scoped_key(asset.id()), rows))
+        .map_err(|e| e.to_string())?;
+    Ok(tape::blob::sha256_bytes(&bytes))
 }
 
 fn delivery(w: &view::state::keeper::Window) -> Value {
@@ -169,7 +240,7 @@ fn preview_fee(
         &at,
     )?;
     let Opt::Some { value } =
-        exact::fees::fill_fee(&terms.taker_fee, &p.quantity, &p.limit, &terms.full_payout)
+        terms.fill_fee(&terms.taker_fee, &p.quantity, &p.limit)
     else {
         return Err("no one-fill charge");
     };
@@ -192,6 +263,24 @@ pub fn keeper_receipt(view: &View, ledger: &AccountLedger) -> Value {
         Err(why) => json!({"verified":false,"reason":why}),
     };
     let conserved = conserved(view, ledger);
+    let mut conditional = Vec::new();
+    for (id, post) in &ledger.postings {
+        if post.kind != "commission" || ledger.posting_terms.contains_key(id) {
+            continue;
+        }
+        for (role, label) in [
+            (view::TermRole::Maker, "maker"),
+            (view::TermRole::Taker, "taker"),
+        ] {
+            if let Some(verdict) = view.fill_fee_comparison(ledger, id, role) {
+                conditional.push(json!({
+                    "receipt": post.cut,
+                    "assumed_role": label,
+                    "amount_agrees": matches!(verdict, Verdict::Established { .. })
+                }));
+            }
+        }
+    }
     let summary=view.summary_delivery(ledger).map(|s|json!({"delivery":delivery(&s.window),"fields":s.fields.iter().map(|(name,rows)|(name,rows.iter().map(|r|r.seq).collect::<Vec<_>>())).collect::<std::collections::BTreeMap<_,_>>()}));
     let position = view
         .position_delivery(&ledger.origin, &ledger.account)
@@ -206,9 +295,20 @@ pub fn keeper_receipt(view: &View, ledger: &AccountLedger) -> Value {
         .current_utc()
         .and_then(|at| view.cash_history_spec(&ledger.origin, &at))
         .map(|s| &s.required_streams);
+    let confirmation = view
+        .statement_confirmation(ledger)
+        .map(|s| s.window.end.seq);
+    let activity = view
+        .execution_span(&ledger.origin, &ledger.account)
+        .map(|span| {
+            json!({"first_end":span.first_cut, "last_end":span.last_cut,
+            "from_ns":span.from_ns, "through_ns":span.through_ns})
+        });
     json!({"cut":evidence.cut,"production":production,"conserved":conserved,
-        "reported_not_coverage":{"summary":summary,"positions":position,"executions":executions,"hypotheticals":previews},
-        "history":{"declared":declared,"required":ledger.required_streams,"completed":ledger.completed_streams,"bound_total":history.map(|h|h.attestation_cut),"completed_at":history.map(|h|h.first_received_cut)},
+        "funding_check":check(view, ledger, evidence.cut).map(|c| c.members.len()),
+        "reported_not_coverage":{"summary":summary,"positions":position,"executions":executions,"hypotheticals":previews,"conditional_fill_fees":conditional,
+            "physical_quote_and_base_receipts":view.physical_delivery(ledger)},
+        "history":{"declared":declared,"required":ledger.required_streams,"completed":ledger.completed_streams,"bound_total":history.map(|h|h.attestation_cut),"completed_at":history.map(|h|h.first_received_cut),"confirmed_summary":confirmation,"empty_execution_inquiries":activity},
         "observed":{"total":ledger.attested_cut,"available":ledger.available_cut,"hold":ledger.hold_cut,"net_liquidation":ledger.net_liquidation_cut,"inventory":positions.and_then(|p|p.inventory_cut)},
         "covered":{"total":c.total,"available":c.available,"hold":c.hold,"net_liquidation":c.net_liquidation,"inventory":c.inventory},
         "required_for_funding":evidence.required().collect::<Vec<_>>()})

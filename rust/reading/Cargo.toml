@@ -22,6 +22,8 @@ serde_json = "1"
 sha2 = "0.10"
 tokenizers = { version = "=0.23.2", default-features = false, features = ["fancy-regex"], optional = true }
 view = { path = "../view" }
+xml-rs = "0.8.29"
+zip = { version = "0.6.6", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 codec = { path = "../codec" }

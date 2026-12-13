@@ -121,7 +121,7 @@ impl Decision {
                 let address = crate::prefill::address(g.span).map_err(|e| e.to_string())?;
                 let location = match g.span {
                     PassageText::Verbatim(_) => json!([version, address[3], address[4], g.kind]),
-                    PassageText::Pdf { .. } => json!([version, address, g.kind]),
+                    PassageText::Pdf { .. } | PassageText::Cell { .. } => json!([version, address, g.kind]),
                 };
                 let id: Key = Sha256::new()
                     .chain_update(b"SemArb:effect:v1\0")

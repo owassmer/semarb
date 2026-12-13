@@ -984,11 +984,18 @@ structure fees.PriceLevelAccum where
   prev_rounded : num.Q
 
 /-- [exact::conservation::QuotedOccurrence]
-    Source: 'exact/src/conservation.rs', lines 719:0-723:1 -/
+    Source: 'exact/src/conservation.rs', lines 733:0-737:1 -/
 structure conservation.QuotedOccurrence where
   occurrence : conservation.Occurrence
   price_input : Std.Usize
   price : num.Q
+
+/-- [exact::conservation::LiabilityEdge]
+    Source: 'exact/src/conservation.rs', lines 923:0-926:1
+    Visibility: public -/
+structure conservation.LiabilityEdge where
+  pool : Std.Usize
+  liable : Std.Usize
 
 /-- [exact::cumulative::Cumulative]
     Source: 'exact/src/cumulative.rs', lines 18:0-27:1
@@ -1044,8 +1051,29 @@ inductive fees.CashCheck where
 | Reconciled : num.Q → Std.Usize → fees.CashCheck
 | Residual : num.Q → num.Q → num.Q → Std.Usize → fees.CashCheck
 
+/-- [exact::funding::spot::SpotReserve]
+    Source: 'exact/src/funding/spot.rs', lines 11:0-14:1
+    Visibility: public -/
+structure funding.spot.SpotReserve where
+  base : num.Q
+  quote : num.Q
+
+/-- [exact::funding::spot::SpotPartition]
+    Source: 'exact/src/funding/spot.rs', lines 19:0-22:1
+    Visibility: public -/
+structure funding.spot.SpotPartition where
+  reserve : funding.spot.SpotReserve
+  recovered_quote : num.Q
+
+/-- [exact::funding::spot::SpotExchange]
+    Source: 'exact/src/funding/spot.rs', lines 27:0-30:1
+    Visibility: public -/
+structure funding.spot.SpotExchange where
+  base : num.Q
+  quote : num.Q
+
 /-- [exact::funding::OrderSpec]
-    Source: 'exact/src/funding.rs', lines 29:0-35:1
+    Source: 'exact/src/funding.rs', lines 101:0-107:1
     Visibility: public -/
 structure funding.OrderSpec where
   side : schema.Side
@@ -1054,15 +1082,55 @@ structure funding.OrderSpec where
   least_fill : num.PosQ
   price_tick : num.PosQ
 
+/-- [exact::funding::LotRange]
+    Source: 'exact/src/funding.rs', lines 121:0-124:1
+    Visibility: public -/
+structure funding.LotRange where
+  first : num.Q
+  last : num.Q
+
+/-- [exact::funding::transfer::Conversion]
+    Source: 'exact/src/funding/transfer.rs', lines 12:0-16:1
+    Visibility: public -/
+structure funding.transfer.Conversion where
+  spend : num.PosQ
+  receive : num.PosQ
+  lots : funding.LotRange
+
+/-- [exact::funding::transfer::Movement]
+    Source: 'exact/src/funding/transfer.rs', lines 19:0-23:1
+    Visibility: public -/
+structure funding.transfer.Movement where
+  lots : num.Q
+  paid : num.Q
+  delivered : num.Q
+
+/-- [exact::funding::AwardFunding]
+    Source: 'exact/src/funding.rs', lines 59:0-62:1
+    Visibility: public -/
+@[discriminant isize]
+inductive funding.AwardFunding where
+| Complement : num.Q → funding.AwardFunding
+| Premium : num.Q → funding.AwardFunding
+
+/-- [exact::funding::SizeLimits]
+    Source: 'exact/src/funding.rs', lines 112:0-117:1
+    Visibility: public -/
+structure funding.SizeLimits where
+  base_minimum : num.Q
+  quote_minimum : num.Q
+  base_maximum : opt.Opt num.Q
+  quote_maximum : opt.Opt num.Q
+
 /-- [exact::funding::OrderBounds]
-    Source: 'exact/src/funding.rs', lines 39:0-42:1
+    Source: 'exact/src/funding.rs', lines 177:0-180:1
     Visibility: public -/
 structure funding.OrderBounds where
   worst_debit : num.Q
   worst_loss : num.Q
 
 /-- [exact::funding::FundingInvalid]
-    Source: 'exact/src/funding.rs', lines 46:0-54:1
+    Source: 'exact/src/funding.rs', lines 184:0-192:1
     Visibility: public -/
 @[discriminant isize]
 inductive funding.FundingInvalid where
@@ -1074,7 +1142,7 @@ inductive funding.FundingInvalid where
 | DebitNegative : funding.FundingInvalid
 
 /-- [exact::funding::Funded]
-    Source: 'exact/src/funding.rs', lines 58:0-65:1
+    Source: 'exact/src/funding.rs', lines 196:0-203:1
     Visibility: public -/
 @[discriminant isize]
 inductive funding.Funded where
@@ -1083,7 +1151,7 @@ inductive funding.Funded where
 | Invalid : funding.FundingInvalid → funding.Funded
 
 /-- [exact::funding::LossInvalid]
-    Source: 'exact/src/funding.rs', lines 69:0-73:1
+    Source: 'exact/src/funding.rs', lines 207:0-211:1
     Visibility: public -/
 @[discriminant isize]
 inductive funding.LossInvalid where
@@ -1092,7 +1160,7 @@ inductive funding.LossInvalid where
 | CandidateNegative : funding.LossInvalid
 
 /-- [exact::funding::LossRoom]
-    Source: 'exact/src/funding.rs', lines 77:0-84:1
+    Source: 'exact/src/funding.rs', lines 215:0-222:1
     Visibility: public -/
 @[discriminant isize]
 inductive funding.LossRoom where
@@ -1101,7 +1169,7 @@ inductive funding.LossRoom where
 | Invalid : funding.LossInvalid → funding.LossRoom
 
 /-- [exact::funding::Summed]
-    Source: 'exact/src/funding.rs', lines 871:0-874:1 -/
+    Source: 'exact/src/funding.rs', lines 1009:0-1012:1 -/
 structure funding.Summed where
   total : num.Q
   invalid : opt.Opt funding.FundingInvalid
@@ -1343,8 +1411,70 @@ structure name.State where
 structure name.Step where
   id : name.Scoped
 
+/-- [exact::payout::measured::Shape]
+    Source: 'exact/src/payout/measured.rs', lines 11:0-17:1
+    Visibility: public -/
+structure payout.measured.Shape where
+  below_slope : num.Q
+  below : num.Q
+  at_knot : num.Q
+  above : num.Q
+  above_slope : num.Q
+
+/-- [exact::payout::measured::Measured]
+    Source: 'exact/src/payout/measured.rs', lines 20:0-24:1
+    Visibility: public -/
+structure payout.measured.Measured where
+  left_slope : num.Q
+  left_limit : num.Q
+  piece : certificate.CertAffinePiece
+
+/-- [exact::payout::End]
+    Source: 'exact/src/payout.rs', lines 1300:0-1307:1
+    Visibility: public -/
+@[discriminant isize]
+inductive payout.End where
+| Unbounded : payout.End
+| Open : num.Q → payout.End
+| Closed : num.Q → payout.End
+
+/-- [exact::payout::Interval]
+    Source: 'exact/src/payout.rs', lines 1311:0-1314:1
+    Visibility: public -/
+structure payout.Interval where
+  low : payout.End
+  high : payout.End
+
+/-- [exact::payout::measured::Report]
+    Source: 'exact/src/payout/measured.rs', lines 194:0-197:1
+    Visibility: public -/
+structure payout.measured.Report where
+  point : num.Q
+  interval : payout.Interval
+
+/-- [exact::payout::measured::Mark]
+    Source: 'exact/src/payout/measured.rs', lines 199:0-202:1
+    Visibility: public -/
+structure payout.measured.Mark where
+  column : Std.Usize
+  amount : num.Q
+
+/-- [exact::payout::Cut]
+    Source: 'exact/src/payout.rs', lines 2332:0-2335:1 -/
+structure payout.Cut where
+  interval : payout.Interval
+  point : num.Q
+
+/-- [exact::payout::measured::AwardCell]
+    Source: 'exact/src/payout/measured.rs', lines 250:0-254:1
+    Visibility: public -/
+structure payout.measured.AwardCell where
+  sample : num.Q
+  low : opt.Opt num.Q
+  high : opt.Opt num.Q
+
 /-- [exact::payout::PayInput]
-    Source: 'exact/src/payout.rs', lines 70:0-77:1
+    Source: 'exact/src/payout.rs', lines 72:0-79:1
     Visibility: public -/
 @[discriminant isize]
 inductive payout.PayInput where
@@ -1353,7 +1483,7 @@ inductive payout.PayInput where
 | Constant : Std.Usize → payout.PayInput
 
 /-- [exact::payout::Release]
-    Source: 'exact/src/payout.rs', lines 81:0-84:1
+    Source: 'exact/src/payout.rs', lines 83:0-86:1
     Visibility: public -/
 @[discriminant isize]
 inductive payout.Release where
@@ -1367,7 +1497,7 @@ structure schema.Code where
   code : text.Text
 
 /-- [exact::payout::QuantityRef]
-    Source: 'exact/src/payout.rs', lines 88:0-92:1
+    Source: 'exact/src/payout.rs', lines 90:0-94:1
     Visibility: public -/
 structure payout.QuantityRef where
   party : schema.Code
@@ -1375,7 +1505,7 @@ structure payout.QuantityRef where
   period : Std.Usize
 
 /-- [exact::payout::When]
-    Source: 'exact/src/payout.rs', lines 95:0-109:1
+    Source: 'exact/src/payout.rs', lines 97:0-111:1
     Visibility: public -/
 @[discriminant isize]
 inductive payout.When where
@@ -1384,7 +1514,7 @@ inductive payout.When where
 | Reviewed : schema.Code → payout.When
 
 /-- [exact::payout::Fixes]
-    Source: 'exact/src/payout.rs', lines 112:0-124:1
+    Source: 'exact/src/payout.rs', lines 114:0-126:1
     Visibility: public -/
 @[discriminant isize]
 inductive payout.Fixes where
@@ -1397,7 +1527,7 @@ inductive payout.Fixes where
   payout.Fixes
 
 /-- [exact::payout::Days]
-    Source: 'exact/src/payout.rs', lines 128:0-131:1
+    Source: 'exact/src/payout.rs', lines 130:0-133:1
     Visibility: public -/
 @[discriminant isize]
 inductive payout.Days where
@@ -1405,7 +1535,7 @@ inductive payout.Days where
 | Business : payout.Days
 
 /-- [exact::payout::Owed]
-    Source: 'exact/src/payout.rs', lines 135:0-141:1
+    Source: 'exact/src/payout.rs', lines 137:0-143:1
     Visibility: public -/
 @[discriminant isize]
 inductive payout.Owed where
@@ -1443,7 +1573,7 @@ structure schema.Citation where
   span : schema.ByteSpan
 
 /-- [exact::payout::BasisWritten]
-    Source: 'exact/src/payout.rs', lines 145:0-151:1
+    Source: 'exact/src/payout.rs', lines 147:0-153:1
     Visibility: public -/
 structure payout.BasisWritten where
   basis : schema.FixBasis
@@ -1453,7 +1583,7 @@ structure payout.BasisWritten where
   passages : alloc.vec.Vec schema.Citation
 
 /-- [exact::payout::ConstantWritten]
-    Source: 'exact/src/payout.rs', lines 155:0-160:1
+    Source: 'exact/src/payout.rs', lines 157:0-162:1
     Visibility: public -/
 structure payout.ConstantWritten where
   «name» : text.Text
@@ -1462,7 +1592,7 @@ structure payout.ConstantWritten where
   passages : alloc.vec.Vec schema.Citation
 
 /-- [exact::payout::FormWritten]
-    Source: 'exact/src/payout.rs', lines 164:0-168:1
+    Source: 'exact/src/payout.rs', lines 166:0-170:1
     Visibility: public -/
 structure payout.FormWritten where
   «name» : text.Text
@@ -1470,7 +1600,7 @@ structure payout.FormWritten where
   no : amount.ScalarExpr payout.PayInput
 
 /-- [exact::payout::ProductWritten]
-    Source: 'exact/src/payout.rs', lines 173:0-181:1
+    Source: 'exact/src/payout.rs', lines 175:0-183:1
     Visibility: public -/
 structure payout.ProductWritten where
   product : schema.Code
@@ -1482,13 +1612,13 @@ structure payout.ProductWritten where
   passages : alloc.vec.Vec schema.Citation
 
 /-- [exact::payout::Payouts]
-    Source: 'exact/src/payout.rs', lines 184:0-186:1
+    Source: 'exact/src/payout.rs', lines 186:0-188:1
     Visibility: public -/
 structure payout.Payouts where
   products : alloc.vec.Vec payout.ProductWritten
 
 /-- [exact::payout::Rule]
-    Source: 'exact/src/payout.rs', lines 190:0-207:1
+    Source: 'exact/src/payout.rs', lines 192:0-209:1
     Visibility: public -/
 @[discriminant isize]
 inductive payout.Rule where
@@ -1501,7 +1631,7 @@ inductive payout.Rule where
 | ReleasedByNoRelease : payout.Rule
 
 /-- [exact::payout::Fault]
-    Source: 'exact/src/payout.rs', lines 212:0-237:1
+    Source: 'exact/src/payout.rs', lines 214:0-239:1
     Visibility: public -/
 @[discriminant isize]
 inductive payout.Fault where
@@ -1512,7 +1642,7 @@ inductive payout.Fault where
 | Form : Std.Usize → Std.Usize → payout.Rule → payout.Fault
 
 /-- [exact::payout::Said]
-    Source: 'exact/src/payout.rs', lines 736:0-741:1
+    Source: 'exact/src/payout.rs', lines 738:0-743:1
     Visibility: public -/
 @[discriminant isize]
 inductive payout.Said where
@@ -1522,57 +1652,57 @@ inductive payout.Said where
 | Unsaid : payout.Said
 
 /-- [exact::payout::TheSettled]
-    Source: 'exact/src/payout.rs', lines 745:0-745:18 -/
+    Source: 'exact/src/payout.rs', lines 747:0-747:18 -/
 @[reducible]
 def payout.TheSettled := Unit
 
 /-- [exact::payout::Settling]
-    Source: 'exact/src/payout.rs', lines 750:0-753:1 -/
+    Source: 'exact/src/payout.rs', lines 752:0-755:1 -/
 @[discriminant isize]
 inductive payout.Settling where
 | Input : payout.Settling
 | Barred : payout.Settling
 
 /-- [exact::payout::Reading]
-    Source: 'exact/src/payout.rs', lines 757:0-761:1 -/
+    Source: 'exact/src/payout.rs', lines 759:0-763:1 -/
 structure payout.Reading where
   settling : payout.Settling
   said : Slice payout.Said
   constants : Slice payout.ConstantWritten
 
 /-- [exact::payout::At]
-    Source: 'exact/src/payout.rs', lines 764:0-766:1 -/
+    Source: 'exact/src/payout.rs', lines 766:0-768:1 -/
 structure payout.At where
   settled : num.Q
 
 /-- [exact::payout::Two]
-    Source: 'exact/src/payout.rs', lines 812:0-815:1 -/
+    Source: 'exact/src/payout.rs', lines 814:0-817:1 -/
 structure payout.Two where
   a : amount.ScalarExpr payout.TheSettled
   b : amount.ScalarExpr payout.TheSettled
 
 /-- [exact::payout::Three]
-    Source: 'exact/src/payout.rs', lines 828:0-832:1 -/
+    Source: 'exact/src/payout.rs', lines 830:0-834:1 -/
 structure payout.Three where
   a : amount.ScalarExpr payout.TheSettled
   b : amount.ScalarExpr payout.TheSettled
   c : amount.ScalarExpr payout.TheSettled
 
 /-- [exact::payout::Comparison]
-    Source: 'exact/src/payout.rs', lines 945:0-948:1 -/
+    Source: 'exact/src/payout.rs', lines 947:0-950:1 -/
 structure payout.Comparison where
   a : amount.ScalarExpr payout.PayInput
   b : amount.ScalarExpr payout.PayInput
 
 /-- [exact::payout::Assigned]
-    Source: 'exact/src/payout.rs', lines 1040:0-1044:1 -/
+    Source: 'exact/src/payout.rs', lines 1042:0-1046:1 -/
 structure payout.Assigned where
   a : amount.ScalarExpr payout.PayInput
   b : amount.ScalarExpr payout.PayInput
   le : Bool
 
 /-- [exact::payout::Complement]
-    Source: 'exact/src/payout.rs', lines 1151:0-1158:1
+    Source: 'exact/src/payout.rs', lines 1153:0-1160:1
     Visibility: public -/
 @[discriminant isize]
 inductive payout.Complement where
@@ -1580,7 +1710,7 @@ inductive payout.Complement where
 | Unshown : payout.Complement
 
 /-- [exact::payout::Totals]
-    Source: 'exact/src/payout.rs', lines 1175:0-1179:1 -/
+    Source: 'exact/src/payout.rs', lines 1177:0-1181:1 -/
 @[discriminant isize]
 inductive payout.Totals where
 | NoneYet : payout.Totals
@@ -1588,14 +1718,14 @@ inductive payout.Totals where
 | NotOne : payout.Totals
 
 /-- [exact::payout::Sides]
-    Source: 'exact/src/payout.rs', lines 1243:0-1246:1
+    Source: 'exact/src/payout.rs', lines 1245:0-1248:1
     Visibility: public -/
 structure payout.Sides where
   yes : num.Q
   no : num.Q
 
 /-- [exact::payout::Held]
-    Source: 'exact/src/payout.rs', lines 1279:0-1282:1
+    Source: 'exact/src/payout.rs', lines 1281:0-1284:1
     Visibility: public -/
 @[discriminant isize]
 inductive payout.Held where
@@ -1603,7 +1733,7 @@ inductive payout.Held where
 | No : payout.Held
 
 /-- [exact::payout::Position]
-    Source: 'exact/src/payout.rs', lines 1288:0-1294:1
+    Source: 'exact/src/payout.rs', lines 1290:0-1296:1
     Visibility: public -/
 structure payout.Position where
   listing : schema.Code
@@ -1612,24 +1742,8 @@ structure payout.Position where
   held : payout.Held
   said : alloc.vec.Vec payout.Said
 
-/-- [exact::payout::End]
-    Source: 'exact/src/payout.rs', lines 1298:0-1305:1
-    Visibility: public -/
-@[discriminant isize]
-inductive payout.End where
-| Unbounded : payout.End
-| Open : num.Q → payout.End
-| Closed : num.Q → payout.End
-
-/-- [exact::payout::Interval]
-    Source: 'exact/src/payout.rs', lines 1309:0-1312:1
-    Visibility: public -/
-structure payout.Interval where
-  low : payout.End
-  high : payout.End
-
 /-- [exact::payout::Determination]
-    Source: 'exact/src/payout.rs', lines 1318:0-1323:1
+    Source: 'exact/src/payout.rs', lines 1320:0-1325:1
     Visibility: public -/
 structure payout.Determination where
   listing : schema.Code
@@ -1638,7 +1752,7 @@ structure payout.Determination where
   sum : opt.Opt num.Q
 
 /-- [exact::payout::Paid]
-    Source: 'exact/src/payout.rs', lines 1327:0-1335:1
+    Source: 'exact/src/payout.rs', lines 1329:0-1337:1
     Visibility: public -/
 @[discriminant isize]
 inductive payout.Paid where
@@ -1647,7 +1761,7 @@ inductive payout.Paid where
 | Unresolved : payout.Paid
 
 /-- [exact::payout::Fate]
-    Source: 'exact/src/payout.rs', lines 1339:0-1342:1
+    Source: 'exact/src/payout.rs', lines 1341:0-1344:1
     Visibility: public -/
 @[discriminant isize]
 inductive payout.Fate where
@@ -1655,7 +1769,7 @@ inductive payout.Fate where
 | Unresolved : payout.Fate
 
 /-- [exact::payout::UnderlyingOf]
-    Source: 'exact/src/payout.rs', lines 1346:0-1351:1
+    Source: 'exact/src/payout.rs', lines 1348:0-1353:1
     Visibility: public -/
 @[discriminant isize]
 inductive payout.UnderlyingOf where
@@ -1663,28 +1777,28 @@ inductive payout.UnderlyingOf where
 | Fixed : schema.Code → schema.FixBasis → payout.UnderlyingOf
 
 /-- [exact::payout::Underlying]
-    Source: 'exact/src/payout.rs', lines 1356:0-1359:1
+    Source: 'exact/src/payout.rs', lines 1358:0-1361:1
     Visibility: public -/
 structure payout.Underlying where
   of : payout.UnderlyingOf
   period : text.Text
 
 /-- [exact::payout::Deadline]
-    Source: 'exact/src/payout.rs', lines 1365:0-1368:1
+    Source: 'exact/src/payout.rs', lines 1367:0-1370:1
     Visibility: public -/
 structure payout.Deadline where
   position : Std.Usize
   param : Std.Usize
 
 /-- [exact::payout::Cell]
-    Source: 'exact/src/payout.rs', lines 1372:0-1375:1
+    Source: 'exact/src/payout.rs', lines 1374:0-1377:1
     Visibility: public -/
 structure payout.Cell where
   intervals : alloc.vec.Vec payout.Interval
   paid : alloc.vec.Vec payout.Paid
 
 /-- [exact::payout::World]
-    Source: 'exact/src/payout.rs', lines 1378:0-1396:1
+    Source: 'exact/src/payout.rs', lines 1380:0-1398:1
     Visibility: public -/
 structure payout.World where
   ever : alloc.vec.Vec Bool
@@ -1697,7 +1811,7 @@ structure payout.World where
   cells : alloc.vec.Vec payout.Cell
 
 /-- [exact::payout::Worlds]
-    Source: 'exact/src/payout.rs', lines 1401:0-1409:1
+    Source: 'exact/src/payout.rs', lines 1403:0-1411:1
     Visibility: public -/
 @[discriminant isize]
 inductive payout.Worlds where
@@ -1710,7 +1824,7 @@ inductive payout.Worlds where
 | Unshown : payout.Worlds
 
 /-- [exact::payout::Resolved]
-    Source: 'exact/src/payout.rs', lines 1508:0-1516:1 -/
+    Source: 'exact/src/payout.rs', lines 1510:0-1518:1 -/
 @[discriminant isize]
 inductive payout.Resolved where
 | Released : Std.Usize → opt.Opt Std.Usize → payout.Resolved
@@ -1718,7 +1832,7 @@ inductive payout.Resolved where
 | Reviewed : Std.Usize → payout.Resolved
 
 /-- [exact::payout::Named]
-    Source: 'exact/src/payout.rs', lines 1496:0-1504:1 -/
+    Source: 'exact/src/payout.rs', lines 1498:0-1506:1 -/
 structure payout.Named where
   underlyings : alloc.vec.Vec payout.Underlying
   deadlines : alloc.vec.Vec (alloc.vec.Vec payout.Deadline)
@@ -1729,27 +1843,21 @@ structure payout.Named where
   pays_on : alloc.vec.Vec (alloc.vec.Vec (opt.Opt Std.Usize))
 
 /-- [exact::payout::Order]
-    Source: 'exact/src/payout.rs', lines 1808:0-1811:1 -/
+    Source: 'exact/src/payout.rs', lines 1810:0-1813:1 -/
 @[discriminant isize]
 inductive payout.Order where
 | Sorted : alloc.vec.Vec Std.Usize → Std.Usize → payout.Order
 | Unsorted : payout.Order
 
 /-- [exact::payout::Facts]
-    Source: 'exact/src/payout.rs', lines 1943:0-1947:1 -/
+    Source: 'exact/src/payout.rs', lines 1945:0-1949:1 -/
 structure payout.Facts where
   ever : alloc.vec.Vec Bool
   «by» : alloc.vec.Vec (alloc.vec.Vec Bool)
   reviewed : alloc.vec.Vec Bool
 
-/-- [exact::payout::Cut]
-    Source: 'exact/src/payout.rs', lines 2330:0-2333:1 -/
-structure payout.Cut where
-  interval : payout.Interval
-  point : num.Q
-
 /-- [exact::payout::Way]
-    Source: 'exact/src/payout.rs', lines 2515:0-2524:1 -/
+    Source: 'exact/src/payout.rs', lines 2517:0-2526:1 -/
 @[discriminant isize]
 inductive payout.Way where
 | OnUnderlying :
@@ -1760,7 +1868,7 @@ inductive payout.Way where
 | Unresolved : payout.Way
 
 /-- [exact::payout::Ways]
-    Source: 'exact/src/payout.rs', lines 2528:0-2536:1 -/
+    Source: 'exact/src/payout.rs', lines 2530:0-2538:1 -/
 structure payout.Ways where
   fates : alloc.vec.Vec payout.Fate
   owed : alloc.vec.Vec (opt.Opt payout.Owed)
@@ -1770,7 +1878,7 @@ structure payout.Ways where
   read : Bool
 
 /-- [exact::payout::Together]
-    Source: 'exact/src/payout.rs', lines 2880:0-2888:1
+    Source: 'exact/src/payout.rs', lines 2882:0-2890:1
     Visibility: public -/
 @[discriminant isize]
 inductive payout.Together where
@@ -1779,7 +1887,7 @@ inductive payout.Together where
 | Unshown : payout.Together
 
 /-- [exact::payout::Span]
-    Source: 'exact/src/payout.rs', lines 2891:0-2894:1 -/
+    Source: 'exact/src/payout.rs', lines 2893:0-2896:1 -/
 structure payout.Span where
   least : num.Q
   most : num.Q

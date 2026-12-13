@@ -244,6 +244,7 @@ fn pmus_71_page_capture_reconciles_end_to_end_to_zero_residual() {
             .any(|source| { source.source.id().registry() == b"venue-frame" }));
         assert_eq!(application.unresolved_scope.len(), 1);
         assert_eq!(application.unresolved_scope[0].term, "order_entry");
+        assert_eq!(application.empirical_prefix_agrees(), Some(true));
         assert_eq!(
             application.unresolved_scope[0].values,
             vec!["api".to_owned()]
@@ -304,7 +305,7 @@ fn pmus_71_page_capture_reconciles_end_to_end_to_zero_residual() {
     assert!(published_fees == q(3_114, 100));
     let control = multi_fill_control.expect("a positive matching native multi-fill order");
     assert_order_fee_binding_controls(fold.view(), &usd, &control);
-    // All244 have identified native causes and complete execution prefixes. The API schedule
+    // All 244 have identified native causes and complete execution prefixes. The API schedule
     // comparison remains conditional until original order-entry provenance is retained: the
     // native automatic/manual flag states how an order was generated, not its entry channel.
     let fee_ids: std::collections::BTreeSet<_> = ledger.order_fee_inputs.keys().cloned().collect();
@@ -359,6 +360,9 @@ fn assert_order_fee_binding_controls(
     scope_hypothesis.unresolved_scope.clear();
     assert!(conservation_admits(&scope_hypothesis.check()));
     let last = application.prefix.len() - 1;
+    let mut changed_charge = application.clone();
+    changed_charge.prefix[last].amount = changed_charge.prefix[last].amount.sub(&q(1, 100));
+    assert_eq!(changed_charge.empirical_prefix_agrees(), Some(false));
     let mut wrong = application.clone();
     wrong.prefix.remove(0);
     assert!(matches!(
@@ -774,14 +778,15 @@ fn coinbase_usd_account_reconciles_end_to_end_to_zero_residual() {
             exact::certificate::Verdict::Refuted { .. }
         ));
     }
-    let cb_pos = fold
+    assert_eq!(ledger.physical_fills.len(), 2);
+    assert_eq!(ledger.wallet_legs.len(), 2);
+    assert!(fold
         .view()
         .account_positions("coinbase", "cb-retail")
-        .expect("coinbase position ledger");
-    assert_eq!(
-        cb_pos.posting_terms.len(),
-        2,
-        "both Coinbase fills must acquire published execution_position causes"
+        .is_none_or(|positions| positions.positions.is_empty()));
+    assert!(
+        fold.view().physical_delivery(ledger).is_err(),
+        "USD legs alone cannot prove receipt in the USDT wallet"
     );
     assert!(!exact::conservation::conservation_admits(
         &fold
@@ -2311,10 +2316,24 @@ fn order_intent_projects_four_way_intent_wire_digest_and_governing_term_sources_
     };
     let payload = codec::order_wire::encode_order_submission(&seed_view, &outbound, &at)
         .expect("encode BUY_SHORT order");
+    // The WAL carries the identity in Record::OrderIntent and retains only
+    // the native method, target and body inside the request.
+    let wire: Value = serde_json::from_slice(&payload).unwrap();
+    let payload = serde_json::to_vec(&serde_json::json!({
+        "method": wire["method"], "target": wire["target"], "body": wire["body"]
+    }))
+    .unwrap();
     let expected_digest = view::source::sha256_digest(&payload);
     let expected_len = u64::try_from(payload.len()).expect("len fits u64");
 
     let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("open");
+    writer
+        .append(Record::Began {
+            run_id: 17,
+            monotonic_clock: "test".into(),
+            binary_sha256: [1; 32],
+        })
+        .unwrap();
     writer
         .append(Record::Frame {
             stream_id: 1,
@@ -2326,6 +2345,7 @@ fn order_intent_projects_four_way_intent_wire_digest_and_governing_term_sources_
             payload: pmus_market.to_vec(),
         })
         .expect("append market");
+    let intent_seq = writer.next_seq().0;
     writer
         .append_durable(Record::OrderIntent {
             client_order_id: outbound.client_order_id.clone(),
@@ -2338,15 +2358,48 @@ fn order_intent_projects_four_way_intent_wire_digest_and_governing_term_sources_
             payload: payload.clone(),
         })
         .expect("append durable intent");
+    writer
+        .append_durable(Record::OrderOutcome {
+            client_order_id: outbound.client_order_id.clone(),
+            origin: outbound.origin.clone(),
+            account: outbound.account.clone(),
+            status: DispatchStatus::Accepted,
+            detail: String::new(),
+        })
+        .unwrap();
+    let reply = |run_id, id: &str| {
+        intake::entry::Reply {
+            origin: outbound.origin.clone(),
+            run_id,
+            intent_seq,
+            client: outbound.client_order_id.clone(),
+            body: serde_json::to_vec(&serde_json::json!({"id":id,"executions":[]})).unwrap(),
+        }
+        .frame(&outbound.account, 200)
+        .unwrap()
+    };
+    writer.append_durable(reply(16, "native-order")).unwrap();
+    for _ in 0..2 {
+        writer.append_durable(reply(17, "native-order")).unwrap();
+    }
     writer.close("done").expect("close");
 
     let mut reader = TapeReader::open(&dir).expect("reader");
     let mut fold = Fold::new();
     fold.load_default_venue_terms().expect("load terms");
+    let mut replies = 0;
     while let Some(env) = reader.read_next().expect("read") {
+        if matches!(&env.record, Record::Frame {channel,..} if channel == intake::entry::CHANNEL) {
+            replies += 1;
+            if replies == 1 {
+                assert!(fold.take(&env).decode_error.is_some());
+                continue;
+            }
+        }
         let out = fold.take(&env);
         assert!(out.decode_error.is_none(), "err: {:?}", out.decode_error);
     }
+    assert_eq!(replies, 3);
     let _ = fs::remove_dir_all(&dir);
 
     let rkey = (
@@ -2441,9 +2494,8 @@ fn private_documentary_evidence_isolated_from_governing_lineages_and_pmus_price_
         "both private balance frame and standalone history/request must populate account_evidence_lineages()"
     );
 
-    // 2. Fold real 28-market PMUS `rest_events_price_range.json` fixture: `windowEnd` (Jan 1 05:00Z)
-    //    vs `endDate` (Jan 15 04:00Z) MUST keep `scheduled_trading_close == Absent` while exposing
-    //    `declared_settlement_window_end == 2027-01-01T05:00:00Z` cleanly!
+    // The retained asset-price trading rule names the settlement instant.
+    // The instrument expires two weeks after trading ends.
     let fixture_bytes =
         fs::read(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
             "../../rows/evidence/fixtures/polymarket-us/catalog/rest_events_price_range.json",
@@ -2478,10 +2530,6 @@ fn private_documentary_evidence_isolated_from_governing_lineages_and_pmus_price_
         b"polymarket-us market",
         b"cpc-btc-pricerange-yr-12-31-2026-47500",
     ));
-    assert!(
-        fold.view().scheduled_trading_close(&mkt) == view::ScheduledTradingClose::Absent,
-        "PMUS market with windowEnd Jan 1 vs endDate Jan 15 must NOT fabricate trading close"
-    );
     let win_end = fold
         .view()
         .declared_settlement_window_end(&mkt)
@@ -2489,6 +2537,10 @@ fn private_documentary_evidence_isolated_from_governing_lineages_and_pmus_price_
     let expected_win_end = codec::num::parse_rfc3339("polymarket-us", "2027-01-01T05:00:00Z")
         .expect("parse Jan 1 05:00Z");
     assert!(win_end.ticks_ns() == expected_win_end.ticks_ns());
+    assert!(matches!(
+        fold.view().scheduled_trading_close(&mkt),
+        view::ScheduledTradingClose::Declared(close) if close.ticks_ns() == expected_win_end.ticks_ns()
+    ));
 
     // 3. Real live IBKR Flex XML (`fromDate="20260101" <= dateOpened="20261204"`,
     //    empty `<OpenPositions>`, `$10 + $49 = $59.00` deposits) proves `CompleteFromGenesis`,
@@ -2896,6 +2948,21 @@ fn session_environment_stream_book_retirement_and_flex_cash_report_controls() {
             assert_eq!(receipt["required_for_funding"][0], "cash postings and revisions through newer total cash");
         }
     }
+    let repeated = Envelope {
+        seq: Seq(19),
+        stamp: st(19),
+        record: env_base.record,
+    };
+    assert!(fold.take(&repeated).decode_error.is_none());
+    let ledger = fold
+        .view()
+        .account("ibkr", "U-BASE", &codec::num::usd_asset())
+        .unwrap();
+    let repeated = intake::admission::keeper_receipt(fold.view(), ledger);
+    assert_eq!(repeated["history"]["bound_total"], 14);
+    assert!(repeated["covered"]["inventory"].is_null());
+    assert!(repeated["covered"]["total"].is_null());
+    assert!(repeated["covered"]["available"].is_null());
 }
 
 fn decode_hex(hex: &str) -> Vec<u8> {

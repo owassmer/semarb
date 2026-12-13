@@ -18,6 +18,10 @@ fn listing(name: &str) -> Agreement {
     Agreement::of(Scoped::of(b"ibkr", name.as_bytes()))
 }
 pub(in crate::economic) fn original(depth: bool) -> View {
+    atlanta(depth, false)
+}
+
+pub(in crate::economic) fn atlanta(depth: bool, two_dates: bool) -> View {
     let mut f = Fold::new();
     f.load_default_venue_terms().unwrap();
     let body = include_bytes!("fixtures/atl-public.json");
@@ -53,8 +57,34 @@ pub(in crate::economic) fn original(depth: bool) -> View {
         tape::blob::digest_hex(&tape::blob::sha256_bytes(rows.as_bytes())),
         "5534bc7e18534e7129bd8d62bc20e44186e7c0e9e0aa548b98f11da87f6e6088"
     );
-    for line in rows.lines() {
-        let row: Value = serde_json::from_str(line).unwrap();
+    let mut records: Vec<Value> = rows.lines().map(|s| serde_json::from_str(s).unwrap()).collect();
+    if two_dates {
+        // Distinct measurement date on the same original contract list.
+        // Controlled TWS binding, one lot on each side at the original
+        // public prices. No claim of simultaneous executable depth.
+        let list: Value = serde_json::from_slice(body).unwrap();
+        let day = &list["complex_contracts"][4];
+        assert_eq!(day["expiration"], "20261212");
+        assert_eq!(day["strike"], 54.0);
+        let mut wall = records.last().unwrap()["wall_ns"].as_u64().unwrap();
+        let mut mono = records.last().unwrap()["mono_ns"].as_u64().unwrap();
+        for (leg, right) in [("yes", "C"), ("no", "P")] {
+            let conid = &day["contracts"][0][format!("conid_{leg}")];
+            let name = format!("UHATL_121226_54_{}", leg.to_uppercase());
+            for mut row in [
+                json!({"kind":"contract","conid":conid,"right":right,"exchange":"FORECASTX"}),
+                json!({"kind":"bbo","marketDataType":1,"bid":day[format!("bid_{leg}")].to_string(),"ask":day[format!("ask_{leg}")].to_string(),"bidSize":"1","askSize":"1"}),
+            ] {
+                wall += 1;
+                mono += 1;
+                row["wall_ns"] = json!(wall);
+                row["mono_ns"] = json!(mono);
+                row["localSymbol"] = json!(name);
+                records.push(row);
+            }
+        }
+    }
+    for row in records {
         let stamp = Stamp {
             wall_ns: row["wall_ns"].as_u64().unwrap(),
             monotonic_ns: row["mono_ns"].as_u64().unwrap(),

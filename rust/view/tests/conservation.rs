@@ -982,7 +982,7 @@ fn completion_identities_are_scoped_to_origin_account_and_asset() {
     assert_eq!(completion.attestation_cut, 1);
     assert_eq!(completion.first_received_cut, 1);
     assert!(matches!(
-        original.check_inception_cash(),
+        view.check_inception_cash(original),
         Verdict::Established { .. }
     ));
 }

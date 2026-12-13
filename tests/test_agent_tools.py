@@ -316,6 +316,17 @@ def test_standing_mandate_binds_native_plan_and_custody_tape():
         with service(root,cmd):
             until(lambda:(root/'followed').exists())
             assert 'dispatch=true' in (root/'out').read_text()
+        (root/'followed').unlink()
+        (root/'plan').write_text('{"schema":3,"claims":[{"registry":"market"}],"payouts":[["0"],["1"]]}')
+        cmd[cmd.index('--plan-sha256')+1]=digest(root/'plan')
+        (root/'tape/.live-desk-issuer.json').unlink()
+        (root/'override').write_text(json.dumps({'tape':'b'*64}))
+        with service(root,cmd):
+            until(lambda:'mandate and replay identify different tapes' in (root/'err').read_text())
+            assert not (root/'followed').exists()
+        (root/'override').unlink()
+        with service(root,cmd):
+            until(lambda:(root/'followed').exists())
         path.write_text(json.dumps(dict(mandate,tape=str(root/'other'))))
         p=subprocess.run(cmd,cwd=root,capture_output=True,timeout=5)
         assert p.returncode and b'wrong SHA256' in p.stderr
@@ -357,6 +368,11 @@ def test_check_startup_replays_transition_without_taking_custody(tmp_path):
     assert ok.returncode == 0, ok.stderr
     receipt = json.loads(ok.stdout)
     assert receipt['transition'] and receipt['replay_cut']==17 and not receipt['dispatch']
+    assert receipt['completion_protocol'] is None
+    for ceiling in ("0", "3/4"):
+        protocol = {"completion_ceiling": ceiling, "can_earn_positive_completion": ceiling != "0"}
+        (root/'override').write_text(json.dumps({"completion_protocol": protocol}))
+        assert json.loads(check().stdout)["completion_protocol"] == protocol
     for change in ({'missed':True},{'tape':'b'*64},{'cut':14},{'next_before_ns':1},{'issues':1}):
         (root/'override').write_text(json.dumps(change))
         assert check().returncode != 0
@@ -388,16 +404,34 @@ def test_supervisor_requires_current_reader_and_preserves_writer():
             until(lambda:'"issues": 0' in (root/'out').read_text())
             (root/'issuer-exit').touch()
             until(lambda:'issuer exited' in (root/'err').read_text())
+            (root/'issuer-exit').unlink()
+            until(lambda:(root/'out').read_text().count('ISSUER READY')==2)
             assert p.poll() is None
             (root/'reader-exit').touch()
             until(lambda:'desk exited' in (root/'err').read_text())
             (root/'reader-exit').unlink()
-            until(lambda:(root/'starts').read_text().count('desk ')==2)
+            until(lambda:(root/'out').read_text().count('ISSUER READY')==3)
+            assert (root/'starts').read_text().count('desk ')==2
             assert (root/'starts').read_text().count('capture ')==1
-            assert (root/'starts').read_text().count('zstar ')==1
-        with service(root,cmd):
-            until(lambda:'ISSUER READY' in (root/'out').read_text())
-            assert (root/'starts').read_text().count('zstar ')==2
+            assert (root/'starts').read_text().count('zstar ')==3
+
+
+def test_issuer_recovery_requires_outstanding_receipt_before_follow():
+    with tempfile.TemporaryDirectory(dir='/tmp') as temp:
+        root = Path(temp).resolve()
+        cmd = release(root)
+        (root/'ready').touch()
+        (root/'pending').touch()
+        checkpoint = root/'tape/.live-desk-issuer.json'
+        with service(root, cmd):
+            until(lambda: checkpoint.exists() and json.loads(checkpoint.read_bytes())['pending'] == 16)
+            (root/'followed').unlink()
+            (root/'pending').unlink()
+            (root/'issuer-exit').touch()
+            until(lambda: 'missing outstanding receipt' in (root/'err').read_text())
+            assert json.loads(checkpoint.read_bytes())['pending'] == 16
+            assert not (root/'followed').exists()
+            assert (root/'starts').read_text().count('capture ') == 1
 
 
 def test_adopt_previous_verified_receipt_only():

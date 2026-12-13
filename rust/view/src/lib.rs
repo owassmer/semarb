@@ -32,7 +32,7 @@ pub use state::{
     StreamTickState, TopQuote, View, WordState,
 };
 pub use terms::{
-    BrokerageSessionSpec, CapitalEnvironmentSpec, CashHistorySpec, ContractDiscoveryQuery,
+    AssetExchange, ExchangeRule, BrokerageSessionSpec, CapitalEnvironmentSpec, CashHistorySpec, ContractDiscoveryQuery,
     ContractSpecRule, EndpointDecision, FeeFormulaSpec, FeedManifestSpec, FeedPriority,
     GoverningRootKind, GoverningRootSpec, OrderEndpointConfig, OrderEndpointRule, OrderFeeFoldSpec,
     OrderTransport, PaginationSpec, PostingFormulaSpec, RateQuotaSpec, RateSource, RebateSpec,

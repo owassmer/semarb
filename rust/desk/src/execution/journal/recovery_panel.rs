@@ -42,9 +42,84 @@ impl Feedback {
     pub(crate) fn has_partial_before(&self, cut: u64) -> bool {
         self.trials.range(..cut).any(|(id, t)| {
             t.observed_at <= cut
-                && !self.corrections.get(id).is_some_and(|&at| at < cut)
+                && !self.retracted(*id, cut)
                 && self.recovered.get(id).is_some_and(|r| !r.full)
         })
+    }
+
+    /// A family-wide exclusion must not hide a prior complete release.
+    /// This is only a pruning guard; it never transfers credit across arms.
+    pub(crate) fn has_full_before(&self, cut: u64) -> bool {
+        self.trials.range(..cut).any(|(&id, t)| {
+            t.observed_at <= cut && t.success && !self.retracted(id, cut)
+        })
+    }
+
+    /// Direct full-fill AND spendable recovery by the committed horizon.
+    /// The denominator is decisions, not orders, attempts, or keeper credits.
+    /// Charge each treatment on first appearance, before reading its result:
+    /// one public slot can have several successive governing rule revisions.
+    pub(crate) fn paid_bound(
+        &self,
+        arm: [u8; 32],
+        treatment: [u8; 32],
+        (cut, decision_cut): (u64, u64),
+        horizon: u64,
+        share: &Q,
+    ) -> Result<(Q, Value), String> {
+        if decision_cut < cut {
+            return Err("decision precedes paid evidence".into());
+        }
+        let mut seen = BTreeSet::new();
+        let mut available = 0;
+        let mut n = 0;
+        let mut hits = 0;
+        let mut overlapping = 0u64;
+        let mut retracted = 0u64;
+        let mut pending = None;
+        let mut registered = false;
+        for (&id, t) in self.trials.range(..cut).filter(|(_, t)| t.arm == arm) {
+            if t.treatment != treatment {
+                if !registered {
+                    seen.insert(t.treatment);
+                }
+                continue;
+            }
+            registered = true;
+            let (start, _) = self.floors.get(&id).ok_or("missing treatment prefix")?;
+            if horizon == 0 || t.horizon_ns != horizon || id != t.decision_seq || *start > id
+                || t.observed_at <= id {
+                return Err("inconsistent paid treatment".into());
+            }
+            if *start < available {
+                overlapping += 1;
+                continue;
+            }
+            if t.observed_at > cut {
+                pending = Some(id);
+                break;
+            }
+            available = t.observed_at;
+            let recovered = self.recovered.get(&id);
+            if recovered.is_some_and(|p| p.elapsed_ns > horizon)
+                || recovered.is_some_and(|p| p.full) != t.success {
+                return Err("full treatment lacks matching keeper recovery".into());
+            }
+            n += 1;
+            // Freeze the sample at issuance. Newer evidence can withdraw
+            // a credit but cannot add a hit or change the denominator.
+            let withdrawn = self.retracted(id, decision_cut);
+            retracted += u64::from(withdrawn);
+            hits += u64::from(t.success && !withdrawn);
+        }
+        let index = u64::try_from(seen.len()).map_err(|_| "treatment rank")?;
+        let k = Q::from_u64(index).add(&Q::one());
+        let risk = proposer::qmath::q_div(share, &k.mul(&k.add(&Q::one()))).map_err(|e| e.to_string())?;
+        let lower = crate::settlement::success::sparse(n, hits, &risk)?;
+        Ok((lower.clone(), json!({"arm":arm,"treatment":treatment,"cut":cut,"horizon_ns":horizon,
+            "n":n,"hits":hits,"overlapping":overlapping,"pending":pending,"alpha":ratio(&risk),
+            "decision_cut":decision_cut,"retracted":retracted,
+            "historical_average_lower":ratio(&lower)})))
     }
 
     pub(super) fn paths(&self) -> Value {
@@ -59,11 +134,14 @@ impl Feedback {
         &self,
         arm: [u8; 32],
         action: &Basket,
-        cut: u64,
+        (cut, decision_cut): (u64, u64),
         horizon: u64,
         alpha: &Q,
         drift: &Q,
     ) -> Result<Vec<(Vec<Q>, Q)>, String> {
+        if decision_cut < cut {
+            return Err("decision precedes recovery evidence".into());
+        }
         let mut vectors = vec![vec![Q::zero(); action.legs.len()]];
         for path in &action.outcomes {
             if !path.released || !crate::economic::release::final_executions(action, path) {
@@ -96,9 +174,6 @@ impl Feedback {
         let mut available = 0;
         for (&id, t) in self.trials.range(..cut).filter(|(_, t)| t.arm == arm) {
             let (start, _) = self.floors.get(&id).ok_or("missing decision prefix")?;
-            if self.corrections.get(&id).is_some_and(|s| *s < cut) {
-                return Err("keeper retracted recovery evidence".into());
-            }
             if t.horizon_ns != horizon || t.decision_seq != id || *start > id || t.observed_at <= id
             {
                 return Err("inconsistent paid recovery panel".into());
@@ -115,7 +190,7 @@ impl Feedback {
                 if r.elapsed_ns > horizon || r.full != t.success {
                     return Err("inconsistent recovery horizon".into());
                 }
-                if !r.full {
+                if !r.full && !self.retracted(id, decision_cut) {
                     if r.quantities.len() != action.legs.len()
                         || r.quantities
                             .iter()
@@ -155,6 +230,59 @@ impl Feedback {
             })
             .collect()
     }
+}
+
+#[test]
+fn paid_population_includes_failures_and_excludes_future_and_foreign_credit() -> Result<(), String> {
+    let mut f = Feedback::default();
+    let arm = [1; 32];
+    let target = [2; 32];
+    let risk = intake::forecast::number("1/20")?;
+    let check = |f: &Feedback, cut| f.paid_bound(arm, target, (cut, cut), 90, &risk);
+    for (id, start, end, success) in [(2,1,3,false),(5,4,9,true),(8,7,10,true),(12,11,15,false),(18,16,25,true)] {
+        f.trials.insert(id, ReleaseTrial {decision_seq:id, observed_at:end, arm,
+            treatment:if id==2 {[3;32]} else {target}, horizon_ns:90,success});
+        f.floors.insert(id,(start,Q::zero()));
+        if success {
+            f.recovered.insert(id, Recovered {net:Q::zero(), quantities:vec![Q::one()],
+                unexposed:BTreeSet::new(), full:true, elapsed_ns:85});
+        }
+    }
+    assert!(!f.has_full_before(8) && f.has_full_before(9));
+    assert!(check(&f, 8)?.0.is_zero());
+    let (first, row) = check(&f, 9)?;
+    assert!(first.is_positive());
+    assert_eq!(row["alpha"], "1/120");
+    assert_eq!(row["overlapping"], 1);
+    let (after, row) = check(&f, 19)?;
+    assert!(first.sub(&after).is_positive());
+    assert_eq!(row["n"], 2);
+    assert_eq!(row["hits"], 1);
+    assert_eq!(row["pending"], 18);
+    assert!(f.paid_bound([0;32],target,(25,25),90,&risk)?.0.is_zero());
+    assert!(f.paid_bound(arm,target,(25,25),91,&risk).is_err());
+    assert!(f.paid_bound(arm,target,(25,24),90,&risk).is_err());
+    f.corrections.insert(5, 25);
+    assert_eq!(check(&f,25)?.1["hits"], 2);
+    assert!(f.posted_net(25).contains_key(&5));
+    assert!(!f.posted_net(26).contains_key(&5));
+    let (floor, corrected) = f.paid_bound(arm, target, (19,26), 90, &risk)?;
+    assert!(floor.is_zero());
+    assert_eq!(corrected["retracted"], 1);
+    assert_eq!(corrected["hits"], 0);
+    assert_eq!(corrected["n"], 2);
+    assert_eq!(corrected["overlapping"], 1);
+    assert_eq!(corrected["pending"], 18);
+    let (floor, next) = check(&f,26)?;
+    assert!(floor.is_positive());
+    assert_eq!(next["hits"], 1);
+    assert_eq!(next["n"], 3);
+    f.corrections.insert(8, 26);
+    f.corrections.insert(18, 26);
+    assert!(f.has_full_before(26) && !f.has_full_before(27));
+    f.recovered.remove(&5);
+    assert!(check(&f,25).is_err());
+    Ok(())
 }
 
 #[test]
@@ -206,7 +334,7 @@ fn sparse_partial_quantities_are_joint_previsible_and_retractable() -> Result<()
             },
         );
     }
-    let check = |f: &Feedback, cut| f.recovery_floors(arm, &action, cut, 100, &alpha, &Q::zero());
+    let check = |f: &Feedback, cut| f.recovery_floors(arm, &action, (cut,cut), 100, &alpha, &Q::zero());
     assert!(!f.has_partial_before(3));
     assert!(f.has_partial_before(4));
     f.corrections.insert(3, 4);
@@ -221,7 +349,10 @@ fn sparse_partial_quantities_are_joint_previsible_and_retractable() -> Result<()
     assert!(at[1].0 == partial);
     assert!(at[0].1.is_zero() && at[1].1.is_positive());
     f.corrections.insert(3, 362);
-    assert!(check(&f, 362).is_ok());
-    assert!(check(&f, 363).is_err());
+    assert!(check(&f, 362)? == at);
+    let corrected = f.recovery_floors(arm, &action, (362,363), 100, &alpha, &Q::zero())?;
+    assert!(corrected == check(&f, 363)?);
+    assert!(corrected[1].1.is_positive() && at[1].1.sub(&corrected[1].1).is_positive());
+    assert!(f.recovery_floors(arm, &action, (363,362), 100, &alpha, &Q::zero()).is_err());
     Ok(())
 }

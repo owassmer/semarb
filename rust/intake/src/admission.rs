@@ -4,10 +4,12 @@
 //! bearer credential: accept only the pinned worker's exact one-use response.
 use crate::execution::{DecisionKey, Manifest};
 use crate::forecast::number;
-use codec::order_wire::{decode_order_wire, OrderQtyWire};
+use codec::order_wire::{
+    decode_order_wire, encode_order_submission, OrderQtyWire, OutboundOrderIntent, TimeInForce,
+};
 use exact::certificate::Verdict;
 use exact::conservation::sum_postings;
-use exact::funding::{binary_order_debit, Funded, LossRoom, OrderSpec};
+use exact::funding::{Funded, LossRoom, OrderSpec};
 use exact::num::{Cmp, Mag, Q};
 use exact::opt::Opt;
 use exact::schema::Side;
@@ -19,8 +21,11 @@ use view::{scoped_key, EndpointDecision, View};
 
 pub const PROTOCOL: &str = "semarb-admission-v1";
 
+pub mod cancel;
 mod keeper;
-pub use keeper::{keeper_receipt,FundingEvidence,KeeperCounts};
+mod sources;
+pub use keeper::{funding_basis, funding_basis_sha256, keeper_receipt, FundingEvidence, KeeperCounts};
+pub use sources::{Issue, Slot, Sources, Ticket};
 
 /// Only from immutable evidence. Run, tape, executable digest, word and the
 /// actual WAL envelope are additionally checked by the serial owner.
@@ -31,10 +36,7 @@ pub struct Certificate {
     pub run_seq: u64,
     pub run_id: u64,
     pub word_seq: u64,
-    pub issue_seq: u64,
-    pub evidence_cut: u64,
-    pub issue_sha256: [u8; 32],
-    pub arm_tag: String,
+    pub sources: Sources,
     pub lower: String,
     /// Lower bound on E[log W_action - log W_hold] per second, same law.
     pub relative_lower: String,
@@ -93,26 +95,22 @@ fn current(
     leg: usize,
     wal: Option<u64>,
 ) -> Result<(), String> {
-    let (cut, previous) = match receipt {
-        Some(k) if k.cut <= k.seq && k.seq < view.cut_u64() => (k.cut, k.seq),
+    let cut = match receipt {
+        Some(k) if k.cut <= k.seq && k.seq < view.cut_u64() => k.cut,
         Some(_) => return Err("decision outside current prefix".into()),
-        None => (view.cut_u64(), view.cut_u64()),
+        None => view.cut_u64(),
     };
     m.validate()?;
     let c: Certificate = serde_json::from_value(certificate.clone()).map_err(|e| e.to_string())?;
     let word = view.word().ok_or("no current operator authorization")?;
     let n = m.legs.len();
     let gain = number(&c.lower)?;
-    if c.schema != 1
+    if c.schema != 2
         || c.run_id == 0
         || c.run_seq >= cut
         || c.word_seq < word.started_cut
         || c.word_seq <= c.run_seq
         || c.word_seq >= cut
-        || c.evidence_cut > c.issue_seq
-        || c.issue_seq >= cut
-        || c.issue_sha256 == [0; 32]
-        || c.arm_tag.is_empty()
         || leg >= n
         || c.wires.len() != n
         || c.books.len() != n
@@ -122,6 +120,8 @@ fn current(
     {
         return Err("unbound policy cut, arm, roster or improvement".into());
     }
+    c.sources.check(&c, m, cut, receipt)?;
+    let law = c.sources.law()?;
     if m.legs.iter().any(|leg| !word.acting.contains(&leg.origin)) {
         return Err("unauthorized roster origin".into());
     }
@@ -131,7 +131,7 @@ fn current(
         m,
         Market {
             asset,
-            evidence_cut: c.evidence_cut,
+            evidence_cut: law.evidence_cut,
             books: &c.books,
             wires: &c.wires,
             term_ids: &c.term_ids,
@@ -140,8 +140,13 @@ fn current(
         receipt,
         leg,
         wal,
-        previous,
+        Some(law),
     )?;
+    // Each removal was independently tied to an active predecessor and
+    // checked for nonincreasing exposure. It spends no additional room.
+    if c.wires.iter().all(|w| w.get("cancellation").is_some()) {
+        return Ok(());
+    }
     view.check_shared_allocation(&m.legs[leg].origin, asset, &principal, &losses)?;
     if !matches!(
         view.check_loss_room(&m.legs[leg].origin, asset, &losses),
@@ -174,7 +179,7 @@ pub fn requirements(view: &View, m: &Manifest, c: Market<'_>) -> Result<(Q, Q), 
     {
         return Err("invalid native roster".into());
     }
-    native(view, m, c, None, 0, None, view.cut_u64())
+    native(view, m, c, None, 0, None, None)
 }
 
 fn native(
@@ -184,11 +189,11 @@ fn native(
     receipt: Option<&DecisionKey>,
     leg: usize,
     wal: Option<u64>,
-    mut previous: u64,
+    law: Option<&Issue>,
 ) -> Result<(Q, Q), String> {
-    let cut = match receipt {
-        Some(r) => r.cut,
-        None => view.cut_u64(),
+    let (cut, mut previous) = match receipt {
+        Some(r) => (r.cut, r.seq),
+        None => (view.cut_u64(), view.cut_u64()),
     };
     let now = view.last_stamp().ok_or("no tape stamp")?;
     let margin = view.clock_uncertainty_ns().ok_or("no clock bound")?;
@@ -216,34 +221,32 @@ fn native(
         return Err("governing evidence changed".into());
     }
     let asset = c.asset;
-    // The release objective has one explicit native numeraire. Every pool in
-    // that denominator is rechecked. Foreign segregated wallets are not added
-    // to it, and a foreign liability or shared margin is not free collateral.
-    let scoped = m
-        .legs
-        .iter()
-        .map(|l| (&l.origin, &l.account))
-        .collect::<BTreeSet<_>>();
-    for ledger in view.accounts().values() {
-        let here = scoped.contains(&(&ledger.origin, &ledger.account));
-        if ledger.asset != *asset {
-            if here
-                && (ledger
-                    .attested_total_cash
-                    .as_ref()
-                    .is_none_or(|n| n.is_negative())
-                    || ledger
-                        .attested_available
-                        .as_ref()
-                        .is_none_or(|n| n.is_negative())
-                    || ledger.orders.values().any(|o| !o.terminal)
-                    || !ledger.conflicts.is_empty())
-            {
-                return Err("foreign liability without conversion or isolation".into());
-            }
-            continue;
+    let basis = keeper::components(view, asset)?;
+    if let Some(key) = receipt {
+        if view.decision_funding()?
+            != (key.seq, key.cut, keeper::fingerprint(view, asset, &basis)?)
+        {
+            return Err("funding comparison changed since decision receipt".into());
         }
-        keeper::check(view, ledger, cut)?;
+    }
+    if m.legs.iter().any(|l| {
+        !basis
+            .iter()
+            .any(|pool| pool.root.origin == l.origin && pool.root.account == l.account)
+    }) {
+        return Err("native leg outside covered funding basis".into());
+    }
+    let mut scoped = BTreeSet::new();
+    for component in basis {
+        for member in component.members {
+            scoped.insert((&member.origin, &member.account));
+        }
+    }
+    for ledger in view
+        .accounts()
+        .values()
+        .filter(|l| scoped.contains(&(&l.origin, &l.account)))
+    {
         if view.account_terms_changed_since(&ledger.origin, &ledger.account, c.evidence_cut)
             || ledger.evidence_cut >= cut
             || ledger.postings.values().any(|p| p.cut >= cut)
@@ -268,7 +271,7 @@ fn native(
         }
     }
     for ((o, a), positions) in view.all_account_positions() {
-        if view.account(o, a, asset).is_some()
+        if scoped.contains(&(o, a))
             && (positions.evidence_cut >= cut
                 || positions.positions.values().any(|p| {
                     p.attestation.as_ref().is_some_and(|r| {
@@ -281,14 +284,17 @@ fn native(
     }
     let mut roster = Vec::new();
     for (entry, v) in m.legs.iter().zip(c.wires) {
+        if v.get("cancellation").is_some() {
+            continue;
+        }
         let wire = decode_order_wire(&entry.origin, &v["body"], view)?;
         let listing = view
             .resolved_listing_by_code(&entry.origin, &wire.listing_code)
             .ok_or("missing listing")?;
         roster.push((entry.origin.clone(), listing.agreement));
     }
-    let inventory = view::liquidity::LiquidityInventory::for_orders(view, &at, roster);
-    let existing = view::liquidity::reserved_uses(view, &inventory).map_err(|e| e.to_string())?;
+    let inventory = (!roster.is_empty()).then(||view::liquidity::LiquidityInventory::for_orders(view, &at, roster));
+    let mut cancellations = BTreeSet::new();
     let mut proposed = Vec::new();
     let mut pending = BTreeMap::<(&str, &str), Vec<Q>>::new();
     let mut losses = Vec::new();
@@ -313,6 +319,13 @@ fn native(
         }
         let method = v["method"].as_str().ok_or("missing wire method")?;
         let target = v["target"].as_str().ok_or("missing wire target")?;
+        if v.get("cancellation").is_some() {
+            cancel::Check {
+                asset, receipt, ticket: law.map(|l| &l.tickets[i]), cut, spent:i<spent,
+                wal: if i==leg {wal} else {None},
+            }.apply(view,m,i,v,&mut previous,&mut cancellations)?;
+            continue;
+        }
         if view.check_order_endpoint(o, method, target, &at) != EndpointDecision::AllowedSubmit {
             return Err("unavailable submit endpoint".into());
         }
@@ -340,11 +353,9 @@ fn native(
             return Err("changed or uncovered pricing dependency".into());
         }
         let t = view.resolve_venue_terms(o, a, &wire.listing_code, None, &wire.tags, &at)?;
-        if !t.is_binary
-            || t.short_unbounded
-            || t.term_ids_used != c.term_ids[i]
-            || t.term_ids_used.is_empty()
-        {
+        wire.check_conditions(&t)?;
+        if (t.short_unbounded && (!t.cash_claim() || wire.side == Side::Sell))
+            || t.term_ids_used != c.term_ids[i] || t.term_ids_used.is_empty() {
             return Err(format!(
                 "changed funding law at leg {i}: {:?} vs {:?}",
                 t.term_ids_used, c.term_ids[i]
@@ -374,7 +385,9 @@ fn native(
             }
         }
         let OrderQtyWire::ContractsAtLimit {
-            qty, limit_price, ..
+            qty,
+            limit_price,
+            max_fill_price,
         } = wire.qty
         else {
             return Err("requires a contract-limit funding witness".into());
@@ -385,6 +398,42 @@ fn native(
         ) || exact::amount::Rounding::Up.apply(&t.price_tick, &limit_price) != limit_price
         {
             return Err("off-grid execution".into());
+        }
+        let debit = amount(v, "worst_debit")?;
+        let loss = amount(v, "worst_loss")?;
+        if let Some(law) = law {
+            let ticket = &law.tickets[i];
+            if ticket.canonical_listing != scoped_key(source.authority.listing.id())
+                || ticket.listing != scoped_key(listing.agreement.id())
+                || ticket.buy != (wire.side == Side::Buy)
+                || number(&ticket.quantity)? != qty || number(&ticket.limit)? != limit_price {
+                return Err("forecast citation differs from native wire".into());
+            }
+            let time_in_force = match ticket.condition.as_str() {
+                "limit_ioc" => TimeInForce::ImmediateOrCancel,
+                "limit_gtc" => TimeInForce::GoodTillCanceled,
+                _ => return Err("unsupported forecast execution condition".into()),
+            };
+            if t.cash_claim() && ticket.reduce_only == wire.intent.is_buy() {
+                return Err("forecast and wire disagree on opening or closing intent".into());
+            }
+            let order = OutboundOrderIntent {
+                origin: entry.origin.clone(),
+                account: entry.account.clone(),
+                client_order_id: id.clone(),
+                listing_code: wire.listing_code.clone(),
+                intent: wire.intent,
+                qty: qty.clone(),
+                limit_price: limit_price.clone(),
+                worst_debit: debit.clone(),
+                worst_loss: loss.clone(),
+                time_in_force,
+                post_only: false,
+                deadline_monotonic_ns: m.deadline_monotonic_ns,
+            };
+            if sha256_bytes(&encode_order_submission(view, &order, &at)?) != entry.wire_sha256 {
+                return Err("forecast execution condition differs from the submitted wire".into());
+            }
         }
         let (physical_side, physical_limit) = source.canonical(wire.side, &limit_price);
         let buy = physical_side == Side::Buy;
@@ -402,6 +451,7 @@ fn native(
         {
             return Err("split or crossed roster".into());
         }
+        let funding = t.cash_claim().then(|| t.award_funding()).transpose()?;
         let mut schedules = vec![t.taker_fee];
         if let Some(maker) = t.maker_fee {
             schedules.push(maker);
@@ -413,13 +463,58 @@ fn native(
             least_fill: t.least_fill,
             price_tick: t.price_tick,
         };
-        let Opt::Some { value: required } =
-            binary_order_debit(&spec, &t.full_payout, &schedules, &t.balance_grid)
-        else {
-            return Err("no order partition bound".into());
+        let required = if let Some(law) = funding {
+            let Opt::Some { value } = law.debit(&spec, &schedules, &t.balance_grid)
+            else {
+                return Err("no order partition bound".into());
+            };
+            value
+        } else {
+            let mut contracts = t.term_ids_used.iter().filter_map(|key| {
+                let term = view.venue_terms().get(&(o.to_owned(), key.clone()))?;
+                if let view::VenueTermRule::ContractSpec(rule) = &term.rule {
+                    Some(rule)
+                } else {
+                    None
+                }
+            });
+            let delivery = contracts
+                .next()
+                .ok_or("missing contract law")?
+                .exchange(&listing)?
+                .ok_or("missing delivery assets")?;
+            if contracts.next().is_some()
+                || delivery.quote != *asset
+                || delivery.fee_asset != *asset
+                || delivery.units != t.contract_size
+            {
+                return Err("ambiguous delivery or different fee unit".into());
+            }
+            let wallet = view
+                .account(o, a, &delivery.base)
+                .ok_or("missing delivery wallet")?;
+            keeper::check(view, wallet, cut)?;
+            let high = match max_fill_price {
+                Some(value) => Opt::Some { value },
+                None => Opt::None,
+            };
+            let Opt::Some { value: reserve } = exact::funding::spot_reserve(
+                &spec,
+                &delivery.units,
+                &schedules,
+                &t.balance_grid,
+                &high,
+                false,
+            ) else {
+                return Err("no bounded physical partition".into());
+            };
+            // A sale needs the acquisition basis and a simultaneous
+            // inventory reservation. Quote capacity cannot stand in for either.
+            let Opt::Some { value } = exact::funding::spot_loss(&reserve, &Opt::None) else {
+                return Err("missing funded inventory basis for disposition".into());
+            };
+            value
         };
-        let debit = amount(v, "worst_debit")?;
-        let loss = amount(v, "worst_loss")?;
         if !debit.is_positive()
             || !loss.is_positive()
             || debit.compare(&required) == Cmp::Less
@@ -427,7 +522,8 @@ fn native(
         {
             return Err("underfunded wire".into());
         }
-        let (uses, claim) = crate::liquidity::project(view, &inventory, o, &v["body"])?;
+        let depth=inventory.as_ref().ok_or("missing submission inventory")?;
+        let (uses, claim) = crate::liquidity::project(view, depth, o, &v["body"])?;
         if claim.evidence_seqs.iter().any(|s| s.0 >= cut) {
             return Err("changed mirrored resource".into());
         }
@@ -519,16 +615,19 @@ fn native(
         losses.push(loss);
         proposed.extend(uses);
     }
-    if !matches!(
-        view::liquidity::check_inventory_uses(
-            &inventory.resources,
-            &inventory.routes,
-            &existing,
-            &proposed
-        ),
-        Verdict::Established { .. }
-    ) {
-        return Err("joint depth shortfall".into());
+    if let Some(inventory)=inventory {
+        let existing = view::liquidity::reserved_uses(view, &inventory).map_err(|e| e.to_string())?;
+        if !matches!(
+            view::liquidity::check_inventory_uses(
+                &inventory.resources,
+                &inventory.routes,
+                &existing,
+                &proposed
+            ),
+            Verdict::Established { .. }
+        ) {
+            return Err("joint depth shortfall".into());
+        }
     }
     for ((o, a), debits) in pending {
         if !matches!(

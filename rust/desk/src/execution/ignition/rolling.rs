@@ -3,6 +3,7 @@
 use super::*;
 use crate::settlement::journal::Journal;
 mod publication;
+mod composite;
 
 #[test]
 fn public_frontier_first_issue_replays_without_prior_stakes() -> Result<(), String> {
@@ -103,6 +104,9 @@ fn public_frontier_first_issue_replays_without_prior_stakes() -> Result<(), Stri
         );
         if j == 1 {
             assert_eq!(menu.alternatives.len(), 3);
+            crate::settlement::response::check_roster_evidence(
+                &plan["portfolio"], journal.desk().view(), &m.domain, menu, "limit_ioc",
+            )?;
             let mut bad = m.clone();
             bad.observation
                 .as_mut()
@@ -140,6 +144,9 @@ fn public_frontier_first_issue_replays_without_prior_stakes() -> Result<(), Stri
         current.catch_up()?;
         let (choice, rows) = current.select()?;
         let issue = journal.binding(usize::try_from(j).unwrap())?;
+        let result = live::commit(&mut current, &dir, choice.as_ref(), false, false)?;
+        let status = live::policy(Some(issue.seq), None, current.desk().view().cut_u64(), &rows, &result);
+        assert_eq!(status["evaluations"], 0);
         assert!(
             matches!(journal.at_economic_cut(journal.tape_identity(),m.cut,issue.seq,&m.domain),Err(reason) if reason=="aggregate scoring partition is not a native cash law")
         );
@@ -187,6 +194,7 @@ fn public_frontier_first_issue_replays_without_prior_stakes() -> Result<(), Stri
     assert!(e.grades().unwrap().iter().any(exact::num::Q::is_positive));
     assert!(e
         .scoring_grade()
+        .expect("validated score")
         .unwrap()
         .iter()
         .all(exact::num::Q::is_zero));
@@ -295,6 +303,18 @@ fn rolling_native_portfolio_reprices_learns_and_restarts() -> Result<(), String>
             .ok_or("missing arm refusals")?;
         assert_eq!(missing.len(), [4, 2, 0][usize::try_from(i).unwrap()]);
         let m = recorded_observation(learner.desk(), forecast)?;
+        // Stop immediately before the WAL send and compare the original
+        // issuer bytes against the independent program reconstruction.
+        let mut offered = None;
+        let result = learner.rolling(&plan)?.publish(|deadline, digest| {
+            offered = Some((deadline, digest));
+            Err("control before WAL".into())
+        });
+        assert!(matches!(result, Err(e) if e == "control before WAL"));
+        assert_eq!(offered, Some((
+            m.observation.as_ref().unwrap().before_ns,
+            tape::blob::sha256_bytes(&serde_json::to_vec(&m).unwrap()),
+        )));
         assert_eq!(m.calibration.as_ref().unwrap().previous, prior);
         assert_eq!(m.domain.claims().count(), 2);
         if i == 2 {
@@ -305,7 +325,8 @@ fn rolling_native_portfolio_reprices_learns_and_restarts() -> Result<(), String>
             assert!(plan.rank_trials(learner.desk(), "paired:1", prior).is_err());
             let mut cold = open()?;
             let (_, trained, due) = plan.advance_rolling(&mut cold)?;
-            assert_eq!(trained, 2);
+            // One update per settlement receipt across all issue contexts.
+            assert_eq!(trained, tickers.len());
             assert_eq!(
                 m,
                 recorded_observation(cold.desk(), due.ok_or("missing replay")?)?
@@ -328,7 +349,8 @@ fn rolling_native_portfolio_reprices_learns_and_restarts() -> Result<(), String>
                     ),
                 );
                 let (_, trained, next) = plan.advance_rolling(&mut learner)?;
-                assert_eq!(trained, 2 * j);
+                assert_eq!(trained, 1);
+                assert_eq!(learner.learn(0.001)?, 0);
                 assert_eq!(
                     plan.rank_trials(learner.desk(), "paired", prior)?.0,
                     u64::try_from(j).unwrap()

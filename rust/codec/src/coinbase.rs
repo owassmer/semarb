@@ -173,6 +173,22 @@ fn push_fcm_summary_terms(
     Ok(())
 }
 
+// The balance summary binds two distinct accounts to one margin report.
+// Futures obligations can draw on spot cash. CFM balances cannot be
+// added to the wallet available for spot trading.
+fn margin_recourse(account: &str, futures: &str) -> Event {
+    Event::AccountEvidence {
+        origin: ORIGIN.into(),
+        account: account.into(),
+        asset: usd_asset(),
+        fact: view::AccountFact::Recourse {
+            origin: ORIGIN.into(),
+            account: futures.into(),
+            asset: usd_asset(),
+        },
+    }
+}
+
 fn decode_fcm_balance(
     channel: &str,
     account: &str,
@@ -208,6 +224,7 @@ fn decode_fcm_balance(
         },
     }];
     push_fcm_summary_terms(channel, summary, true, &mut params)?;
+    events.push(margin_recourse(account, &fcm_account));
     events.push(Event::AccountTerms {
         origin: ORIGIN.to_owned(),
         account: fcm_account.clone(),
@@ -246,6 +263,16 @@ fn push_product(channel: &str, events: &mut Vec<Event>, p: &Value) -> Result<(),
         .get("product_id")
         .and_then(Value::as_str)
         .ok_or_else(|| DecodeError::new(ORIGIN, channel, "product missing product_id"))?;
+    declare_product(channel, events, p, pid, None)
+}
+
+fn declare_product(
+    channel: &str,
+    events: &mut Vec<Event>,
+    p: &Value,
+    pid: &str,
+    ws_status: Option<&str>,
+) -> Result<(), DecodeError> {
     let mut params = Vec::new();
     if let Some(ptype) = p.get("product_type").and_then(Value::as_str) {
         params.push(Param {
@@ -255,19 +282,24 @@ fn push_product(channel: &str, events: &mut Vec<Event>, p: &Value) -> Result<(),
             },
         });
     }
-    for (field, role) in [
-        ("base_currency_id", b"base_currency".as_slice()),
-        ("quote_currency_id", b"quote_currency".as_slice()),
+    for (rest_key, stream_key) in [
+        ("base_currency_id", "base_currency"),
+        ("quote_currency_id", "quote_currency"),
     ] {
+        let field = if ws_status.is_some() {
+            stream_key
+        } else {
+            rest_key
+        };
         if let Some(raw) = p.get(field) {
-            let code = raw.as_str().ok_or_else(|| {
-                DecodeError::new(ORIGIN, channel, format!("non-string {field}"))
-            })?;
+            let code = raw
+                .as_str()
+                .ok_or_else(|| DecodeError::new(ORIGIN, channel, format!("non-string {field}")))?;
             // A derivative can explicitly declare no deliverable base. A
             // contract root unit is not a spot asset transfer.
             if !code.is_empty() {
                 params.push(Param {
-                    quantity: Quantity::of(Scoped::of(b"term", role)),
+                    quantity: Quantity::of(Scoped::of(b"term", stream_key.as_bytes())),
                     value: ParamValue::Asset { asset: asset(code) },
                 });
             }
@@ -276,9 +308,9 @@ fn push_product(channel: &str, events: &mut Vec<Event>, p: &Value) -> Result<(),
     // The publisher names the unified book via alias. Keep this distinct
     // from parentage (no term inheritance) and from execution authority.
     if let Some(raw) = p.get("alias") {
-        let alias = raw.as_str().ok_or_else(|| {
-            DecodeError::new(ORIGIN, channel, "non-string product alias")
-        })?;
+        let alias = raw
+            .as_str()
+            .ok_or_else(|| DecodeError::new(ORIGIN, channel, "non-string product alias"))?;
         let book = if alias.is_empty() { pid } else { alias };
         params.push(Param {
             quantity: Quantity::of(Scoped::of(b"quantity", b"unified book")),
@@ -304,6 +336,80 @@ fn push_product(channel: &str, events: &mut Vec<Event>, p: &Value) -> Result<(),
                 }
             }
         }
+    }
+    // Size limits apply in different assets. A published zero (including
+    // the futures quote minimum) is distinct from a missing bound.
+    for field in [
+        "base_min_size",
+        "base_max_size",
+        "quote_min_size",
+        "quote_max_size",
+        "min_market_funds",
+    ] {
+        if let Some(raw) = p
+            .get(field)
+            .filter(|v| !v.is_null() && v.as_str() != Some(""))
+        {
+            let value = parse_q_value(ORIGIN, channel, field, raw)?;
+            if value.is_negative() {
+                return Err(DecodeError::new(
+                    ORIGIN,
+                    channel,
+                    format!("negative {field}"),
+                ));
+            }
+            params.push(Param {
+                quantity: Quantity::of(Scoped::of(b"term", field.as_bytes())),
+                value: ParamValue::Scalar { value },
+            });
+        }
+    }
+    for field in [
+        "limit_only",
+        "post_only",
+        "cancel_only",
+        "view_only",
+        "is_disabled",
+        "trading_disabled",
+        "auction_mode",
+    ] {
+        // An online stream can still describe a limit-only product. Only an
+        // explicit mode change or a product flag revises that restriction.
+        let declared = p
+            .get(field)
+            .filter(|v| !v.is_null())
+            .map(|raw| {
+                raw.as_bool().ok_or_else(|| {
+                    DecodeError::new(ORIGIN, channel, format!("non-boolean {field}"))
+                })
+            })
+            .transpose()?;
+        if declared == Some(false) && ws_status == Some(field) {
+            return Err(DecodeError::new(
+                ORIGIN,
+                channel,
+                format!("conflicting {field}"),
+            ));
+        }
+        if let Some(value) = declared.or((ws_status == Some(field)).then_some(true)) {
+            params.push(Param {
+                quantity: Quantity::of(Scoped::of(b"term", field.as_bytes())),
+                value: ParamValue::Flag { value },
+            });
+        }
+    }
+    let session = p.get("fcm_trading_session_details");
+    if let Some(close) = session
+        .and_then(|s| s.get("close_time"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        let value = parse_rfc3339(ORIGIN, close)
+            .ok_or_else(|| DecodeError::new(ORIGIN, channel, "invalid session close_time"))?;
+        params.push(Param {
+            quantity: Quantity::of(Scoped::of(b"term", b"session_close")),
+            value: ParamValue::Instant { value },
+        });
     }
     if let Some(fpd) = p.get("future_product_details").filter(|v| v.is_object()) {
         if let Some(cs) = fpd.get("contract_size").filter(|v| !v.is_null()) {
@@ -337,6 +443,27 @@ fn push_product(channel: &str, events: &mut Vec<Event>, p: &Value) -> Result<(),
         params,
         legs: Vec::new(),
     });
+    if ws_status.is_some() {
+        return Ok(());
+    }
+    let trading = p.get("trading_disabled").and_then(Value::as_bool);
+    let open = session
+        .and_then(|s| s.get("is_session_open"))
+        .and_then(Value::as_bool);
+    if trading.is_some() || open.is_some() {
+        let halted = trading == Some(true) || open == Some(false);
+        events.push(Event::LifecycleSignal {
+            origin: ORIGIN.to_owned(),
+            target: listing(pid),
+            kind: if halted {
+                view::LifecycleKind::Halted
+            } else {
+                view::LifecycleKind::Activated
+            },
+            detail: format!("trading_disabled={trading:?} is_session_open={open:?}"),
+            effective_at: None,
+        });
+    }
     Ok(())
 }
 
@@ -432,6 +559,18 @@ fn decode_fills(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>,
             Some(v) if !v.is_null() => parse_q_value(ORIGIN, channel, "commission", v)?,
             _ => return Err(DecodeError::new(ORIGIN, channel, "fill missing commission")),
         };
+        if let Some(total) = f
+            .pointer("/commission_detail_total/total_commission")
+            .filter(|value| !value.is_null() && value.as_str() != Some(""))
+        {
+            if parse_q_value(ORIGIN, channel, "total_commission", total)? != fee {
+                return Err(DecodeError::new(
+                    ORIGIN,
+                    channel,
+                    "inconsistent fill commission",
+                ));
+            }
+        }
         let effective_at = f
             .get("trade_time")
             .and_then(Value::as_str)
@@ -448,8 +587,36 @@ fn decode_fills(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>,
         // `keeperQuoteFeeOnce`: Coinbase v2 transactions omit quote-sized fill commissions, so
         // post `-commission` strictly when `size_in_quote == true` in the product's quote asset.
         if size_in_quote && !fee.is_zero() {
-            events.push(Event::AccountEvidence{origin:ORIGIN.to_owned(),account:fill_account.clone(),asset:quote_asset.clone(),
-                fact:view::AccountFact::ExecutionPosting{order_id:order_id.to_owned(),trade_id:trade_id.to_owned(),posting_id:format!("cb_fee:{trade_id}")}});
+            let kind = match f.get("liquidity_indicator").and_then(Value::as_str) {
+                Some("TAKER") => "execution_taker_fee",
+                Some("MAKER") => "execution_maker_fee",
+                _ => "execution_fee",
+            };
+            events.push(Event::AccountEvidence {
+                origin: ORIGIN.to_owned(),
+                account: fill_account.clone(),
+                asset: quote_asset.clone(),
+                fact: view::AccountFact::PostingInputs {
+                    posting: view::PostingInputs {
+                        occurrence_id: crate::accounting::identity(&[
+                            ORIGIN,
+                            &fill_account,
+                            "fill",
+                            trade_id,
+                        ]),
+                        record_id: trade_id.to_owned(),
+                        posting_id: format!("cb_fee:{trade_id}"),
+                        kind: kind.to_owned(),
+                        listing: listing(product_id),
+                        inputs: vec![
+                            ("quantity".into(), base_qty.clone()),
+                            ("price".into(), price.clone()),
+                        ],
+                        effective_at: effective_at.clone(),
+                        order_id: Some(order_id.to_owned()),
+                    },
+                },
+            });
             events.push(Event::CashPosting {
                 origin: ORIGIN.to_owned(),
                 account: fill_account.clone(),
@@ -460,44 +627,63 @@ fn decode_fills(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>,
                 effective_at: effective_at.clone(),
             });
         }
-        let pos_dir = match side {
-            Side::Buy => Q::one(),
-            Side::Sell => Q::one().neg(),
-        };
-        let pos_id = format!("position:{trade_id}");
-        events.push(Event::PositionEvidence {
-            origin: ORIGIN.to_owned(),
-            account: fill_account.clone(),
-            fact: view::PositionFact::Posting {
-                listing: listing(product_id),
-                posting_id: pos_id.clone(),
-                quantity: base_qty.mul(&pos_dir),
-            },
-        });
-        events.push(Event::PositionEvidence {
-            origin: ORIGIN.to_owned(),
-            account: fill_account.clone(),
-            fact: view::PositionFact::PostingInputs {
-                posting: view::PostingInputs {
-                    occurrence_id: crate::accounting::identity(&[
-                        ORIGIN,
-                        &fill_account,
-                        "fill",
-                        trade_id,
-                    ]),
-                    record_id: trade_id.to_owned(),
-                    posting_id: pos_id,
-                    kind: "execution_position".to_owned(),
-                    listing: listing(product_id),
-                    inputs: vec![
-                        ("quantity".to_owned(), base_qty.clone()),
-                        ("position_direction".to_owned(), pos_dir),
-                    ],
-                    effective_at,
-                    order_id: Some(order_id.to_owned()),
+        // A delivered balance is held in the base wallet. Posting a second
+        // long contract here would survive even a later wallet withdrawal.
+        if f["product_type"] == "SPOT" {
+            let (base, _) = product_id
+                .rsplit_once('-')
+                .filter(|(base, _)| !base.is_empty() && !is_cde_product(product_id))
+                .ok_or_else(|| DecodeError::new(ORIGIN, channel, "invalid physical pair"))?;
+            events.push(Event::AccountEvidence {
+                origin: ORIGIN.to_owned(),
+                account: fill_account.clone(),
+                asset: quote_asset.clone(),
+                fact: view::AccountFact::PhysicalFill {
+                    trade_id: trade_id.to_owned(),
+                    base: asset(base),
+                    quote_sized: size_in_quote,
                 },
-            },
-        });
+            });
+        } else {
+            let pos_dir = match side {
+                Side::Buy => Q::one(),
+                Side::Sell => Q::one().neg(),
+            };
+            let pos_id = format!("position:{trade_id}");
+            events.push(Event::PositionEvidence {
+                origin: ORIGIN.to_owned(),
+                account: fill_account.clone(),
+                fact: view::PositionFact::Posting {
+                    listing: listing(product_id),
+                    posting_id: pos_id.clone(),
+                    quantity: base_qty.mul(&pos_dir),
+                },
+            });
+            events.push(Event::PositionEvidence {
+                origin: ORIGIN.to_owned(),
+                account: fill_account.clone(),
+                fact: view::PositionFact::PostingInputs {
+                    posting: view::PostingInputs {
+                        occurrence_id: crate::accounting::identity(&[
+                            ORIGIN,
+                            &fill_account,
+                            "fill",
+                            trade_id,
+                        ]),
+                        record_id: trade_id.to_owned(),
+                        posting_id: pos_id,
+                        kind: "execution_position".to_owned(),
+                        listing: listing(product_id),
+                        inputs: vec![
+                            ("quantity".to_owned(), base_qty.clone()),
+                            ("position_direction".to_owned(), pos_dir),
+                        ],
+                        effective_at,
+                        order_id: Some(order_id.to_owned()),
+                    },
+                },
+            });
+        }
         events.push(Event::Fill {
             origin: ORIGIN.to_owned(),
             account: fill_account,
@@ -570,7 +756,7 @@ fn parse_order_object(
     };
     let terminal = matches!(
         status.as_str(),
-        "FILLED" | "CANCELLED" | "EXPIRED" | "FAILED" | "CANCEL_QUEUED"
+        "FILLED" | "CANCELLED" | "EXPIRED" | "FAILED"
     );
     let client_order_id = match o.get("client_order_id").and_then(Value::as_str) {
         Some(s) => s.to_owned(),
@@ -915,6 +1101,59 @@ fn decode_transactions(
             .and_then(Value::as_str)
             .and_then(|t| parse_rfc3339("coinbase", t));
         let tx_posting_id = format!("cb_tx:{id}");
+        if kind == "advanced_trade_fill" {
+            let detail = &tx["advanced_trade_fill"];
+            let field = |name: &str| {
+                detail[name]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        DecodeError::new(ORIGIN, channel, format!("missing wallet leg {name}"))
+                    })
+            };
+            let product = field("product_id")?;
+            let side = match field("order_side")? {
+                "buy" => Side::Buy,
+                "sell" => Side::Sell,
+                _ => {
+                    return Err(DecodeError::new(
+                        ORIGIN,
+                        channel,
+                        "unknown wallet order side",
+                    ))
+                }
+            };
+            let (base, quote) = product
+                .rsplit_once('-')
+                .ok_or_else(|| DecodeError::new(ORIGIN, channel, "missing wallet pair"))?;
+            if base == quote || (cur != base && cur != quote) {
+                return Err(DecodeError::new(
+                    ORIGIN,
+                    channel,
+                    "foreign wallet denomination",
+                ));
+            }
+            events.push(Event::AccountEvidence {
+                origin: ORIGIN.to_owned(),
+                account: account.to_owned(),
+                asset: asset(cur),
+                fact: view::AccountFact::WalletLeg {
+                    posting_id: tx_posting_id.clone(),
+                    leg: view::event::WalletLeg {
+                        listing: listing(product),
+                        order_id: field("order_id")?.to_owned(),
+                        side,
+                        price: parse_q_value(ORIGIN, channel, "fill_price", &detail["fill_price"])?,
+                        commission: parse_q_value(
+                            ORIGIN,
+                            channel,
+                            "commission",
+                            &detail["commission"],
+                        )?,
+                    },
+                },
+            });
+        }
         events.push(Event::CashPosting {
             origin: ORIGIN.to_owned(),
             account: account.to_owned(),
@@ -1050,6 +1289,7 @@ fn decode_ws_user(channel: &str, account: &str, val: &Value) -> Result<Vec<Event
                 };
                 let mut params = Vec::new();
                 push_fcm_summary_terms(channel, fcm, false, &mut params)?;
+                events.push(margin_recourse(account, &fcm_account));
                 if !params.is_empty() {
                     events.push(Event::AccountTerms {
                         origin: ORIGIN.to_owned(),

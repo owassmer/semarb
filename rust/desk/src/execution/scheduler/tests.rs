@@ -28,6 +28,59 @@ fn actual() -> Vec<u8> {
 }
 
 #[test]
+fn queued_book_blocks_its_own_market_and_control_still_orders_the_prefix() {
+    use tape::store::{TapeConfig, TapeWriter};
+    let dir = std::env::temp_dir().join(format!(
+        "desk-footprints-{}-{}",
+        std::process::id(),
+        tape::clock::now().monotonic_ns
+    ));
+    let writer = TapeWriter::open_live(&dir, TapeConfig::unbounded()).unwrap();
+    let client = tape::live::Client::connect(&dir).unwrap();
+    let mut feed = Feed::new(tape::live::Intake::start(client).unwrap());
+    let frame = receipt(0, 7, &actual(), 1, 1);
+    let book = writer.append_durable(frame.record.clone()).unwrap();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let next = book.seq.0;
+    while feed.received_cut(next).unwrap() == next {
+        assert!(std::time::Instant::now() < until);
+        thread::yield_now();
+    }
+    let cut = feed.received_cut(next).unwrap();
+    assert_eq!(cut, next + 1);
+    let control = writer.append_durable(Record::Began {
+        run_id: 2,
+        monotonic_clock: "test".into(),
+        binary_sha256: [2; 32],
+    }).unwrap();
+    while feed.received_cut(next).unwrap() == cut {
+        assert!(std::time::Instant::now() < until);
+        thread::yield_now();
+    }
+    // The new control is already in the intake. It cannot stretch the
+    // first comparison, and must be folded before the next comparison.
+    while !feed.prepare_comparison(next, cut).unwrap() {
+        assert!(std::time::Instant::now() < until);
+        thread::yield_now();
+    }
+    assert!(feed.blocks(&(b"coinbase product".to_vec(), b"BIP-20DEC30-CDE".to_vec())));
+    assert!(!feed.blocks(&(b"coinbase product".to_vec(), b"BTC-USD".to_vec())));
+    let later = feed.received_cut(next).unwrap();
+    assert_eq!(later, control.seq.0 + 1);
+    assert!(!feed.prepare_comparison(next, later).unwrap());
+    assert_eq!(feed.receive(true, later).unwrap().unwrap().env.seq, book.seq);
+    assert!(!feed.prepare_comparison(cut, later).unwrap());
+    assert_eq!(feed.receive(true, later).unwrap().unwrap().env.seq, control.seq);
+    assert!(feed.through().is_none());
+    writer.close("complete").unwrap();
+    while feed.received_cut(later).is_ok() {
+        assert!(std::time::Instant::now() < until);
+        thread::yield_now();
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn out_of_order_workers_do_not_move_the_evidence_cut() {
     let mut q = Pending::default();
     let mut lane = BookLane::new(7);

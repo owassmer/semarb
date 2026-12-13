@@ -12,10 +12,14 @@ use sha2::{Digest as _, Sha256};
 use crate::corpus::{Document, DocumentError};
 use crate::pdf::{self, Layout};
 
+mod workbook;
+pub use workbook::Address as CellAddress;
+
 #[derive(Debug)]
 pub enum Fault {
     Text(std::str::Utf8Error),
     Pdf(pdf_extract::OutputError),
+    Workbook(String),
     Span(DocumentError),
 }
 
@@ -24,6 +28,7 @@ impl fmt::Display for Fault {
         match self {
             Self::Text(error) => error.fmt(f),
             Self::Pdf(error) => error.fmt(f),
+            Self::Workbook(error) => error.fmt(f),
             Self::Span(error) => error.fmt(f),
         }
     }
@@ -40,12 +45,22 @@ pub enum PassageText {
         layer: Digest,
         bytes: Range<usize>,
     },
+    Cell {
+        original: Passage,
+        page: usize,
+        address: Box<CellAddress>,
+        layer: Digest,
+        bytes: Range<usize>,
+    },
 }
 
 impl PassageText {
     pub fn original(&self) -> &Passage {
         match self {
             Self::Verbatim(passage)
+            | Self::Cell {
+                original: passage, ..
+            }
             | Self::Pdf {
                 original: passage, ..
             } => passage,
@@ -62,6 +77,7 @@ impl From<Passage> for PassageText {
 enum Layers<'a> {
     Verbatim(&'a str),
     Pdf(Vec<Page>),
+    Workbook(Vec<workbook::Cell>),
 }
 
 struct Page {
@@ -105,6 +121,9 @@ impl<'a> SourceText<'a> {
                     })
                     .collect(),
             ),
+            Some([b'P', b'K', 3, 4, _]) => {
+                Layers::Workbook(workbook::cells(bytes).map_err(Fault::Workbook)?)
+            }
             Some(_) | None => Layers::Verbatim(std::str::from_utf8(bytes).map_err(Fault::Text)?),
         };
         Ok(Self { original, layers })
@@ -119,6 +138,7 @@ impl<'a> SourceText<'a> {
         match &self.layers {
             Layers::Verbatim(_) => 1,
             Layers::Pdf(pages) => pages.len(),
+            Layers::Workbook(cells) => cells.len(),
         }
     }
 
@@ -126,6 +146,7 @@ impl<'a> SourceText<'a> {
         match &self.layers {
             Layers::Verbatim(text) if number == 1 => Some(text),
             Layers::Verbatim(_) => None,
+            Layers::Workbook(cells) => cells.get(number.checked_sub(1)?).map(|c| c.text.as_str()),
             Layers::Pdf(pages) => pages
                 .get(number.checked_sub(1)?)
                 .map(|page| page.text.as_str()),
@@ -135,7 +156,7 @@ impl<'a> SourceText<'a> {
     /// The layout of a paged medium, addressed by the same page number as its text layer.
     pub fn layout(&self, number: usize) -> Option<&Layout> {
         match &self.layers {
-            Layers::Verbatim(_) => None,
+            Layers::Verbatim(_) | Layers::Workbook(_) => None,
             Layers::Pdf(pages) => pages.get(number.checked_sub(1)?).map(|page| &page.layout),
         }
     }
@@ -145,6 +166,16 @@ impl<'a> SourceText<'a> {
         text.get(bytes.clone()).ok_or(DocumentError::Span)?;
         match &self.layers {
             Layers::Verbatim(_) => self.original.passage(bytes).map(PassageText::Verbatim),
+            Layers::Workbook(cells) => {
+                let cell = &cells[page - 1];
+                Ok(PassageText::Cell {
+                    original: self.original.passage(0..self.original.bytes().len())?,
+                    page,
+                    address: Box::new(cell.address.clone()),
+                    layer: cell.digest.clone(),
+                    bytes,
+                })
+            }
             Layers::Pdf(pages) => Ok(PassageText::Pdf {
                 original: self.original.passage(0..self.original.bytes().len())?,
                 page,
@@ -168,6 +199,48 @@ impl<'a> SourceText<'a> {
         {
             return Err(Fault::Span(DocumentError::Version));
         }
+        if let Layers::Workbook(cells) = &self.layers {
+            let coordinates = citation
+                .cells
+                .as_ref()
+                .ok_or(Fault::Span(DocumentError::Span))?;
+            let locate = |coordinate: &str, quote: &str| -> Result<PassageText, Fault> {
+                let (index, cell) = cells
+                    .iter()
+                    .enumerate()
+                    .find(|(_, cell)| {
+                        cell.address.sheet.as_ref() == coordinates.sheet
+                            && cell.address.coordinate == coordinate
+                    })
+                    .ok_or(Fault::Span(DocumentError::Span))?;
+                if quote.trim().is_empty() {
+                    return Err(Fault::Span(DocumentError::Span));
+                }
+                let mut offsets = cell
+                    .text
+                    .as_bytes()
+                    .windows(quote.len())
+                    .enumerate()
+                    .filter(|(_, bytes)| *bytes == quote.as_bytes());
+                let (start, _) = offsets.next().ok_or(Fault::Span(DocumentError::Span))?;
+                if offsets.next().is_some() {
+                    return Err(Fault::Span(DocumentError::Span));
+                }
+                self.cite(index + 1, start..start + quote.len())
+                    .map_err(Fault::Span)
+            };
+            let first = locate(&coordinates.from, &citation.from)?;
+            let last = locate(&coordinates.through, &citation.through)?;
+            let (i, a) = checked_address(&first)?;
+            let (j, b) = checked_address(&last)?;
+            if (i, a.start) > (j, b.start) {
+                return Err(Fault::Span(DocumentError::Span));
+            }
+            return Ok([first, last]);
+        }
+        if citation.cells.is_some() {
+            return Err(Fault::Span(DocumentError::Version));
+        }
         let locate = |quote: &str, first: usize, start: usize| -> Result<PassageText, Fault> {
             if quote.trim().is_empty() {
                 return Err(Fault::Span(DocumentError::Span));
@@ -177,6 +250,7 @@ impl<'a> SourceText<'a> {
                 let offset = if page == first { start } else { 0 };
                 let tail = text.get(offset..).ok_or(Fault::Span(DocumentError::Span))?;
                 let range = match &self.layers {
+                    Layers::Workbook(_) => return Err(Fault::Span(DocumentError::Version)),
                     Layers::Verbatim(_) => tail
                         .as_bytes()
                         .windows(quote.len())
@@ -244,7 +318,9 @@ impl<'a> SourceText<'a> {
                 .passage(start..stop)
                 .map(PassageText::Verbatim)
                 .map_err(Fault::Span),
-            PassageText::Pdf { .. } => self.cite(page, start..stop).map_err(Fault::Span),
+            PassageText::Pdf { .. } | PassageText::Cell { .. } => {
+                self.cite(page, start..stop).map_err(Fault::Span)
+            }
         }
     }
 
@@ -272,6 +348,15 @@ impl<'a> SourceText<'a> {
             PassageText::Verbatim(passage) => {
                 let bytes = self.original.bytes_at(passage).map_err(Fault::Span)?;
                 std::str::from_utf8(bytes).map_err(Fault::Text)
+            }
+            PassageText::Cell { page, bytes, .. } => {
+                let current = self.cite(*page, bytes.clone()).map_err(Fault::Span)?;
+                if current != *cited {
+                    return Err(Fault::Span(DocumentError::Version));
+                }
+                self.page(*page)
+                    .and_then(|t| t.get(bytes.clone()))
+                    .ok_or(Fault::Span(DocumentError::Span))
             }
             PassageText::Pdf {
                 original,
@@ -386,7 +471,9 @@ fn checked_address(passage: &PassageText) -> Result<(usize, Range<usize>), Fault
             1,
             machine(passage.span.start())?..machine(passage.span.stop())?,
         )),
-        PassageText::Pdf { page, bytes, .. } => Ok((*page, bytes.clone())),
+        PassageText::Pdf { page, bytes, .. } | PassageText::Cell { page, bytes, .. } => {
+            Ok((*page, bytes.clone()))
+        }
     }
 }
 
@@ -497,4 +584,67 @@ fn publication_endpoints_are_compiler_passages() {
 
 fn text_digest(text: &str) -> Digest {
     Digest::from_bytes(&Sha256::digest(text.as_bytes())).expect("SHA-256 gives 32 bytes")
+}
+
+#[cfg(test)]
+#[test]
+fn issuer_workbook_keeps_the_column_and_both_compressed_members() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows");
+    let rows = std::fs::read(root.join("sources/ibkr.json")).unwrap();
+    let terms = codec::terms::decode_venue_terms(&rows).unwrap();
+    let citations = terms
+        .iter()
+        .find_map(|event| {
+            let view::Event::VenueTermDeclared(t) = event else {
+                return None;
+            };
+            (t.id == "ibkr.ecnfp_call").then_some(&t.provenance)
+        })
+        .unwrap();
+    let mut checked = Vec::new();
+    for c in citations.iter().filter(|c| c.cells.is_some()) {
+        let bytes = std::fs::read(root.join("evidence").join(&c.file)).unwrap();
+        let doc =
+            Document::field(b"governing-document", c.doc_key.as_bytes(), bytes.into()).unwrap();
+        let compiled = SourceText::read(&doc).unwrap();
+        let [first, last] = compiled.quoted_passages(c).unwrap();
+        for (passage, quote) in [(&first, &c.from), (&last, &c.through)] {
+            assert_eq!(compiled.text_at(passage).unwrap(), *quote);
+            let PassageText::Cell { address, .. } = passage else {
+                panic!("lost cell")
+            };
+            assert_eq!(&*address.sheet, "Economic");
+            checked.push(address.coordinate.clone());
+            let (strings, _) = address.shared.as_ref().unwrap();
+            for part in [&address.worksheet, strings] {
+                assert!(!doc.bytes()[part.compressed.clone()].is_empty());
+            }
+            let mut stale = passage.clone();
+            let PassageText::Cell { address, .. } = &mut stale else {
+                unreachable!()
+            };
+            address.coordinate.replace_range(..1, "D");
+            assert!(compiled.text_at(&stale).is_err());
+            let mut stale = passage.clone();
+            let PassageText::Cell { address, .. } = &mut stale else {
+                unreachable!()
+            };
+            address.shared.as_mut().unwrap().1 += 1;
+            assert!(compiled.text_at(&stale).is_err());
+        }
+        let mut wrong = c.clone();
+        wrong.cells = None;
+        assert!(compiled.quoted_passages(&wrong).is_err());
+        wrong.cells = c.cells.clone();
+        wrong.cells.as_mut().unwrap().through = "E5".to_owned();
+        assert!(compiled.quoted_passages(&wrong).is_err());
+        let changed = Document::field(
+            b"governing-document",
+            c.doc_key.as_bytes(),
+            doc.bytes()[..doc.bytes().len() / 2].into(),
+        )
+        .unwrap();
+        assert!(SourceText::read(&changed).is_err());
+    }
+    assert_eq!(checked, ["E5", "E14", "E10", "E12"]);
 }

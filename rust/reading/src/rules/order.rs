@@ -177,6 +177,28 @@ impl Orders {
                 }
             }
         }
+        // Align punctuation independently of the consequence. A connective
+        // can carry the boundary without a comma only where another attested
+        // frame shares the entire consequence after that connective.
+        let attested = std::mem::take(&mut table.frames);
+        for (head, tail) in &attested {
+            let mut endings = vec![tail.as_str()];
+            if let Some(("", rest)) = tail.split_once(',') {
+                if let Some((_, clause)) = rest.trim_start().split_once(char::is_whitespace) {
+                    if attested.contains(&(head.clone(), format!(", {clause}"))) {
+                        endings.push(rest);
+                    }
+                }
+            }
+            for opening in [head.clone(), format!("{head},")] {
+                for ending in &endings {
+                    table.frames.insert((opening.clone(), (*ending).to_owned()));
+                    if let Some((body, "")) = ending.rsplit_once('.') {
+                        table.frames.insert((opening.clone(), body.to_owned()));
+                    }
+                }
+            }
+        }
         assert!(!table.frames.is_empty());
         table
     }
@@ -373,39 +395,41 @@ pub(crate) fn read_inside(text: &str, range: Range<usize>) -> Option<Reading<'_>
         relative: None,
     })
 }
-pub(crate) fn single_frame(text: &str) -> bool {
+// Both numerical orders and event propositions require the complete
+// consequence learned from aligned issuer text. A matching prefix alone
+// does not license a free-standing assertion.
+fn frames(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
     fit()
         .frames
         .iter()
-        .any(|(head, tail)| slot(text, head, tail).is_some())
-        || fit()
-            .before
-            .iter()
-            .any(|prefix| slot(text, prefix, "").is_some())
-}
-pub(crate) fn parse(text: &str) -> Option<Reading<'_>> {
-    let (first, rest) = text.split_once(char::is_whitespace)?;
-    let start = text.len() - rest.len();
-    let mut hits = fit()
-        .frames
-        .iter()
-        .filter_map(|(head, tail)| {
+        .filter_map(move |(head, tail)| {
+            let (first, rest) = text.split_once(char::is_whitespace)?;
             if first != head {
                 return None;
             }
-            let stop = slot(text, "", tail)?.len();
-            if stop <= start {
+            let start = text.len() - rest.len();
+            let body = slot(text, "", tail)?;
+            if tail.as_bytes().first() == Some(&b' ') && body.as_bytes().last() == Some(&b',') {
                 return None;
             }
-            read_inside(text, start..stop)
+            let stop = body.len();
+            (stop > start).then_some(start..stop)
         })
-        .chain(
-            fit()
-                .before
-                .iter()
-                .filter(|p| slot(text, p, "").is_some())
-                .filter_map(|p| read_inside(text, p.len()..text.len())),
-        );
+        .chain(fit().before.iter().filter_map(move |prefix| {
+            let body = slot(text, prefix, "")?;
+            (!body.trim().is_empty()).then_some(prefix.len()..text.len())
+        }))
+}
+pub(crate) fn single_frame(text: &str) -> bool {
+    frames(text).next().is_some()
+}
+pub(crate) fn predicate(text: &str) -> Option<Range<usize>> {
+    let mut spans = frames(text);
+    let one = spans.next()?;
+    (spans.all(|s| s == one) && !text[one.clone()].trim().is_empty()).then_some(one)
+}
+pub(crate) fn parse(text: &str) -> Option<Reading<'_>> {
+    let mut hits = frames(text).filter_map(|span| read_inside(text, span));
     let only = hits.next()?;
     hits.next().is_none().then_some(only)
 }

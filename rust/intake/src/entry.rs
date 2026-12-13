@@ -1,0 +1,139 @@
+//! Original order-entry proof, not a fill. The private HTTP executor owns
+//! the association between the WAL and its reply; event proximity, spelling
+//! of a client id or a manual/automated indicator cannot create this edge.
+use exact::name::{Scoped, Source};
+use exact::schema::SourceVersion;
+use serde::{Deserialize, Serialize};
+use tape::record::{Direction, Record};
+use view::{DispatchOutcome, EndpointDecision, Event, RetainedSourceDocument, View};
+
+pub const CHANNEL: &str = "order/entry-receipt";
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reply {
+    pub origin: String,
+    pub run_id: u64,
+    pub intent_seq: u64,
+    pub client: String,
+    pub body: Vec<u8>,
+}
+fn name(role: &[u8], seq: u64) -> Source {
+    Source::of(Scoped::of(role, &seq.to_be_bytes()))
+}
+pub(crate) fn request(seq: u64, payload: &[u8]) -> RetainedSourceDocument {
+    RetainedSourceDocument::from_bytes(name(b"order-entry-request", seq), payload.to_vec())
+}
+impl Reply {
+    pub fn frame(self, account: &str, status: u16) -> Result<Record, serde_json::Error> {
+        Ok(Record::Frame {
+            origin: "capture".into(),
+            channel: CHANNEL.into(),
+            account: account.to_owned(),
+            direction: Direction::In,
+            kind: status,
+            stream_id: 0,
+            payload: serde_json::to_vec(&self)?,
+        })
+    }
+}
+pub(crate) fn accept(
+    view: &mut View,
+    env: &tape::record::Envelope,
+    run: Option<(u64, u64)>,
+) -> Result<Event, &'static str> {
+    let Record::Frame {
+        stream_id: 0,
+        kind,
+        account,
+        payload,
+        direction: Direction::In,
+        ..
+    } = &env.record
+    else {
+        return Err("invalid order entry envelope");
+    };
+    let (began, run_id) = run.ok_or("reply outside run")?;
+    let x: Reply =
+        serde_json::from_slice(payload).map_err(|_| "invalid order entry association")?;
+    if x.run_id != run_id
+        || x.intent_seq <= began
+        || x.intent_seq >= env.seq.0
+        || !(200..300).contains(kind)
+        || account.is_empty()
+        || x.client.is_empty()
+    {
+        return Err("foreign order entry response");
+    }
+    let key = (x.origin.clone(), account.clone(), x.client.clone());
+    let (cut, reserve) = view
+        .entry_intent(&key)
+        .ok_or("missing original entry intent")?;
+    if cut != x.intent_seq || reserve.dispatch_status != Some(DispatchOutcome::Accepted) {
+        return Err("unaccepted order entry intent");
+    }
+    let version = SourceVersion {
+        source: name(b"order-entry-request", cut),
+        digest: reserve
+            .body_sha256
+            .clone()
+            .ok_or("missing order request digest")?,
+    };
+    let bytes = view
+        .retained_account_evidence(&version)
+        .ok_or("missing order request bytes")?
+        .bytes();
+    let sent: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|_| "invalid order request")?;
+    let method = sent["method"].as_str().ok_or("missing order method")?;
+    let target = sent["target"].as_str().ok_or("missing order endpoint")?;
+    let at = view::terms::utc_from_wall_ns(env.stamp.wall_ns);
+    let endpoint = view
+        .order_endpoint_config(&x.origin, &at)
+        .ok_or("missing order endpoint")?;
+    if endpoint.ack_channel.as_deref() != Some(CHANNEL) {
+        return Err("unbound response channel");
+    }
+    let doc = RetainedSourceDocument::from_bytes(
+        name(b"order-entry-response", env.seq.0),
+        payload.clone(),
+    );
+    // Cancellations share a transport, never the creation proof.
+    if view.check_order_endpoint(&x.origin, method, target, &at) == EndpointDecision::AllowedSubmit
+    {
+        let mut clients = endpoint
+            .idempotency_body_keys
+            .iter()
+            .filter_map(|k| sent["body"].get(k.as_str()))
+            .peekable();
+        if clients.peek().is_none() || clients.any(|value| value != &x.client) {
+            return Err("order body changes client identity");
+        }
+        let wire = codec::order_wire::decode_order_wire(&x.origin, &sent["body"], view)?;
+        if reserve.order_intent != Some(wire.intent)
+            || reserve
+                .listing
+                .as_ref()
+                .is_none_or(|l| l.id().code() != wire.listing_code.as_bytes())
+            || !wire
+                .tags
+                .iter()
+                .any(|(k, v)| k == "order_entry" && v == "api")
+        {
+            return Err("unbound order entry wire");
+        }
+        let reply: serde_json::Value =
+            serde_json::from_slice(&x.body).map_err(|_| "invalid submit response")?;
+        let id = reply["id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or("missing native submission id")?;
+        if let Some(executions) = reply.get("executions") {
+            let rows = executions.as_array().ok_or("invalid execution array")?;
+            if rows.iter().any(|e| e["order"]["id"].as_str() != Some(id)) {
+                return Err("submission response changes native order");
+            }
+        }
+        view.bind_entry(key, id, version, doc.version().clone(), env.seq.0)?;
+    }
+    Ok(doc.into_account_event(x.origin, account))
+}

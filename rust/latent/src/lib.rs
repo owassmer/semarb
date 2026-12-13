@@ -17,8 +17,9 @@
 //! - **Cut-guarded exact rational reads:** every payout read checks `state.cut == view.cut` and
 //!   `weights.fitted_through <= view.cut`, outputs exact rationals summing to `1`, supports
 //!   counterfactual `Branch` moves without mutating state, and trains on native joint
-//!   payout vectors through `fit_native`.
+//!   payout vectors through `begin_receipt`.
 
+pub mod archive;
 pub mod discovery;
 mod encode;
 pub mod factor;
@@ -34,7 +35,7 @@ mod subject;
 mod training;
 
 pub use fit::{Fit, PayoutLesson};
-pub use joint::{JointDomain, JointLaw, JointLesson};
+pub use joint::{JointDomain, JointEvidence, JointLaw, JointLesson, ReceiptFit, Revelation};
 pub use model::{Latent, LatentError};
 pub use read::{Branch, Evidence, IssuedPayout, Paid, Payout, PayoutLaw, Reading, Refused};
 pub use state::{LatentState, SubjectState};

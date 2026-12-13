@@ -54,7 +54,18 @@ const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const WS_POLL_SLICE: Duration = Duration::from_secs(5);
 const WS_PING_INTERVAL: Duration = Duration::from_secs(15);
 const WS_IDLE_RECONNECT: Duration = Duration::from_secs(45);
-const WS_SUB_ACK_TIMEOUT: Duration = Duration::from_millis(500);
+const WS_UNCORRELATED_SEND_INTERVAL: Duration = Duration::from_millis(500);
+
+// A correlated reply shares the socket with an entire snapshot burst.
+// Keep its command outstanding for the connection's liveness window, even
+// when the peer continues to send data without acknowledging the command.
+fn subscription_wait(grammar: &WsSubscribeGrammar) -> Duration {
+    match grammar {
+        WsSubscribeGrammar::JsonCmdParams { .. } => WS_IDLE_RECONNECT,
+        WsSubscribeGrammar::NestedSubscribeObject { .. }
+        | WsSubscribeGrammar::TypedChannelEnvelope { .. } => WS_UNCORRELATED_SEND_INTERVAL,
+    }
+}
 const HTTP_OK_FRAME_KIND: u16 = 200;
 
 fn map_priority(p: FeedPriority) -> Priority {
@@ -398,6 +409,12 @@ fn record_http_body(
     )
 }
 
+// Distinct selectors on one channel (spot, futures, different event
+// populations) have independent walks and therefore independent withdrawals.
+fn catalogue_source(host: &str, endpoint: &view::RestEndpointSpec) -> String {
+    format!("{host}{}", endpoint.path)
+}
+
 fn extract_symbols_from_page(
     spec: &SymbolExtractSpec,
     val: &Value,
@@ -434,8 +451,17 @@ fn extract_symbols_from_page(
         } => {
             if let Some(arr) = val.get(array_field.as_str()).and_then(Value::as_array) {
                 for p in arr {
-                    let is_online = p.get(status_field.as_str()).and_then(Value::as_str)
-                        == Some(online_value.as_str());
+                    let status = if status_field.as_bytes().first() == Some(&b'/') {
+                        p.pointer(status_field)
+                    } else {
+                        p.get(status_field.as_str())
+                    };
+                    let is_online = match status {
+                        Some(Value::Bool(true)) => online_value == "true",
+                        Some(Value::Bool(false)) => online_value == "false",
+                        Some(Value::String(text)) => text == online_value,
+                        _ => false,
+                    };
                     let is_disabled = match disabled_field.as_deref() {
                         Some(df) => p.get(df).and_then(Value::as_bool) == Some(true),
                         None => false,
@@ -862,6 +888,115 @@ fn enqueue_governing_from_frame(
 // Engine 1: Generic Declarative REST Manifest Poller (Persistent Keep-Alive, ZERO venue names!)
 // ================================================================================================
 
+/// Linked lookups use only keys observed in the current cycle. The poller
+/// refreshes them on the next parent walk, including after a failed request,
+/// a partial response or a correction to an already archived result.
+#[derive(Default)]
+struct PageKeys(BTreeMap<usize, BTreeSet<String>>);
+
+impl PageKeys {
+    fn observe(&mut self, endpoints: &[view::RestEndpointSpec], channel: &str, page: &Value) {
+        for (index, endpoint) in endpoints.iter().enumerate() {
+            let Some(query) = &endpoint.key_query else { continue };
+            for input in query.inputs.iter().filter(|input| input.channel == channel) {
+                let Some(rows) = page.get(&input.array).and_then(Value::as_array) else {
+                    continue;
+                };
+                for row in rows {
+                    for field in &input.fields {
+                        if let Some(key) = row.get(field).and_then(Value::as_str).filter(|k| !k.is_empty()) {
+                            self.0.entry(index).or_default().insert(key.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn paths(&mut self, index: usize, endpoint: &view::RestEndpointSpec) -> Vec<String> {
+        let Some(query) = &endpoint.key_query else {
+            return vec![endpoint.path.clone()];
+        };
+        let keys: Vec<_> = self.0.remove(&index).into_iter().flatten().collect();
+        if matches!(endpoint.pagination, PaginationSpec::Single) {
+            let (base, _) = endpoint
+                .path
+                .rsplit_once('/')
+                .expect("validated path parameter");
+            return keys
+                .iter()
+                .map(|key| format!("{base}/{}", percent_encode_query(key)))
+                .collect();
+        }
+        keys.chunks(query.batch_size.get())
+            .map(|batch| {
+                append_query_param(
+                    &endpoint.path,
+                    &query.parameter,
+                    &percent_encode_query(&batch.join(",")),
+                )
+            })
+            .collect()
+    }
+}
+
+/// Child -> requested parent. One event may contain several children.
+/// A response for one child cannot discharge another, and a failed or
+/// incomplete walk leaves the absent children eligible for the next pass.
+#[derive(Default)]
+struct LifecycleKeys {
+    targets: BTreeMap<String, symbols::LifecycleTarget>,
+    advanced: bool,
+}
+
+impl LifecycleKeys {
+    fn prepare(
+        &mut self,
+        bus: &SymbolBus,
+        index: usize,
+        ep: &view::RestEndpointSpec,
+        keys: &mut PageKeys,
+    ) {
+        bus.take_nominations(&mut self.targets);
+        keys.0.entry(index).or_default().extend(
+            self.targets
+                .values()
+                .filter(|target| target.channel == ep.channel)
+                .map(|target| target.key.clone()),
+        );
+    }
+
+    fn delivered(&mut self, bus: &SymbolBus, channel: &str, events: &[view::Event]) {
+        for event in events {
+            let view::Event::ListingDeclared {
+                listing, params, ..
+            } = event
+            else {
+                continue;
+            };
+            let Ok(child) = std::str::from_utf8(listing.id().code()) else {
+                continue;
+            };
+            let Some(requested) = self.targets.get_mut(child) else {
+                continue;
+            };
+            if requested.channel != channel {
+                continue;
+            }
+            if let Some(parent) = &requested.follow {
+                if let Some(next) = bus.parent_target(parent, params) {
+                    *requested = next;
+                    self.advanced = true;
+                }
+                continue;
+            }
+            if bus.matches_target(requested, child, params) {
+                self.targets.remove(child);
+            }
+        }
+    }
+}
+
 /// Generic REST acquisition poller driven strictly by [`FeedManifestSpec`] data loaded from
 /// `rows/sources/<origin>.json`. Reuses persistent HTTP/1.1 keep-alive connections, runs in
 /// isolated `LiveDiscovery` vs `HistoryBackfill` lanes, walks cycle-safe cursor/offset/page-token
@@ -911,7 +1046,10 @@ pub(crate) fn run_rest_manifest_poller(
         }
     }
     let mut genesis_done: Vec<bool> = vec![false; manifest.rest_endpoints.len()];
-    let mut fetched_historical_tickers: BTreeSet<String> = BTreeSet::new();
+    let mut live_keys = LifecycleKeys::default();
+    let listens = manifest.rest_endpoints.iter().any(|ep| {
+        ep.key_query.as_ref().is_some_and(|q| q.lifecycle.is_some())
+    });
     let mut page_dedup = SemanticPageDedup::new();
     let mut err_log_seen: BTreeSet<(String, u16)> = BTreeSet::new();
     let mut env_recorded_hosts: BTreeSet<String> = BTreeSet::new();
@@ -920,6 +1058,7 @@ pub(crate) fn run_rest_manifest_poller(
     while !stop.is_stopped() {
         // A roster belongs to this cycle only; no page can nominate
         // wallets before the complete parent list has closed.
+        let mut page_keys = PageKeys::default();
         let mut roster:Option<(String,intake::wallets::Roster)>=None;
         for (ep_idx, ep) in manifest.rest_endpoints.iter().enumerate() {
             if stop.is_stopped() {
@@ -948,16 +1087,15 @@ pub(crate) fn run_rest_manifest_poller(
                 origin.clone()
             };
 
+            let catalogue = catalogue_source(host, ep);
             let mut ep_symbols: Vec<String> = Vec::new();
             let mut ep_seen_symbols: BTreeSet<String> = BTreeSet::new();
             let mut ep_walk_completed = false;
-            let mut ep_historical_tickers: Vec<String> = Vec::new();
-            let collect_hist_tickers = origin == "kalshi"
-                && matches!(
-                    ep.channel.as_str(),
-                    "rest/historical_fills" | "rest/historical_positions"
-                );
-
+            let live_query = ep.key_query.as_ref().and_then(|query| query.lifecycle.as_ref());
+            if live_query.is_some() {
+                live_keys.prepare(&symbol_bus, ep_idx, ep, &mut page_keys);
+            }
+            let paths = page_keys.paths(ep_idx, ep);
             let mut handle_page = |body: &[u8], val: &Value, _page_num: usize| {
                 if ep.extract_governing_urls {
                     enqueue_governing_from_frame(
@@ -973,26 +1111,14 @@ pub(crate) fn run_rest_manifest_poller(
                 if let Some(ref sym_spec) = ep.extract_symbols {
                     let prev_len = ep_symbols.len();
                     extract_symbols_from_page(sym_spec, val, &mut ep_symbols, &mut ep_seen_symbols);
-                    symbol_bus.publish_page(&ep.channel, &ep_symbols[prev_len..]);
+                    symbol_bus.publish_page(&catalogue, &ep_symbols[prev_len..]);
                 }
-                if collect_hist_tickers {
-                    for arr_key in ["fills", "market_positions", "positions"] {
-                        if let Some(arr) = val.get(arr_key).and_then(Value::as_array) {
-                            for item in arr {
-                                if let Some(t) = item
-                                    .get("ticker")
-                                    .or_else(|| item.get("market_ticker"))
-                                    .and_then(Value::as_str)
-                                    .filter(|s| !s.is_empty())
-                                {
-                                    if !fetched_historical_tickers.contains(t) {
-                                        ep_historical_tickers.push(t.to_owned());
-                                    }
-                                }
-                            }
-                        }
+                if live_query.is_some() {
+                    if let Ok(events) = codec::decode_frame(&origin, &ep.channel, &account, stream_id, body) {
+                        live_keys.delivered(&symbol_bus, &ep.channel, &events);
                     }
                 }
+                page_keys.observe(&manifest.rest_endpoints, &ep.channel, val);
                 if let Some(ref rl_path) = ep.live_rate_limit_path {
                     if let Some(rl) = extract_nested_u64(val, rl_path) {
                         let div = u64::from(ep.live_rate_limit_divisor.max(1));
@@ -1008,69 +1134,71 @@ pub(crate) fn run_rest_manifest_poller(
 
             match &ep.pagination {
                 PaginationSpec::Single => {
-                    let Ok(hdrs) =
-                        sign_headers(&creds, &origin, "GET", host, &ep.path, ep.require_auth)
-                    else {
-                        continue;
-                    };
-                    let Ok(resp) = pool.get(
-                        &rate_key, priority, &governor, host, 443, &ep.path, &hdrs, &trust, &stop,
-                    ) else {
-                        continue;
-                    };
-                    let status = resp.status;
-                    if !status_accepted(status, &ep.accept_statuses) {
-                        log_http_status_once(
-                            &mut err_log_seen,
+                    for target in paths {
+                        let Ok(hdrs) =
+                            sign_headers(&creds, &origin, "GET", host, &target, ep.require_auth)
+                        else {
+                            continue;
+                        };
+                        let Ok(resp) = pool.get(
+                            &rate_key, priority, &governor, host, 443, &target, &hdrs, &trust, &stop,
+                        ) else {
+                            continue;
+                        };
+                        let status = resp.status;
+                        if !status_accepted(status, &ep.accept_statuses) {
+                            log_http_status_once(
+                                &mut err_log_seen,
+                                &origin,
+                                &ep.channel,
+                                status,
+                                &target,
+                            );
+                            continue;
+                        }
+                        let Ok((_, body)) = gunzip_strict(resp) else {
+                            continue;
+                        };
+                        if let Ok(val) = serde_json::from_slice::<Value>(&body) {
+                            handle_page(&body, &val, 1);
+                            ep_walk_completed = true;
+                        }
+                        if ep.require_auth && status==200
+                            && !account.is_empty()
+                            && env_recorded_hosts.insert(host.to_owned())
+                        {
+                            record_session_environment(
+                                &writer,
+                                &stop,
+                                stream_id,
+                                &origin,
+                                &account,
+                                host,
+                                true,
+                                &ep.channel,
+                            );
+                        }
+                        let pk = format!("{ep_idx}:{target}");
+                        if page_dedup.should_record_page(
+                            ep.dedup_unchanged,
                             &origin,
                             &ep.channel,
-                            status,
-                            &ep.path,
-                        );
-                        continue;
-                    }
-                    let Ok((_, body)) = gunzip_strict(resp) else {
-                        continue;
-                    };
-                    if let Ok(val) = serde_json::from_slice::<Value>(&body) {
-                        handle_page(&body, &val, 1);
-                        ep_walk_completed = true;
-                    }
-                    if ep.require_auth && status==200
-                        && !account.is_empty()
-                        && env_recorded_hosts.insert(host.to_owned())
-                    {
-                        record_session_environment(
+                            &account,
+                            stream_id,
+                            pk,
+                            &body,
+                        ) && !record_http_body(
                             &writer,
                             &stop,
                             stream_id,
                             &origin,
-                            &account,
-                            host,
-                            true,
                             &ep.channel,
-                        );
-                    }
-                    let pk = format!("{ep_idx}:single");
-                    if page_dedup.should_record_page(
-                        ep.dedup_unchanged,
-                        &origin,
-                        &ep.channel,
-                        &account,
-                        stream_id,
-                        pk,
-                        &body,
-                    ) && !record_http_body(
-                        &writer,
-                        &stop,
-                        stream_id,
-                        &origin,
-                        &ep.channel,
-                        &account,
-                        status,
-                        body,
-                    ) {
-                        return;
+                            &account,
+                            status,
+                            body,
+                        ) {
+                            return;
+                        }
                     }
                 }
                 PaginationSpec::Cursor {
@@ -1082,152 +1210,154 @@ pub(crate) fn run_rest_manifest_poller(
                     full_walk_once,
                     stamp_genesis,
                 } => {
-                    let full_walk = *stamp_genesis || !*full_walk_once || !genesis_done[ep_idx];
-                    let history_walk_id =
-                        format!("{origin}:{stream_id}:{ep_idx}:{}", clock::now().wall_ns);
-                    let mut cursor: Option<String> = None;
-                    let mut seen_cursors: BTreeSet<String> = BTreeSet::new();
-                    let mut page_num: usize = 0;
-                    let mut walk_completed_cleanly = false;
-                    let mut wallets=intake::wallets::Roster::new();
-                    loop {
-                        if stop.is_stopped() {
-                            return;
-                        }
-                        let with_limit = append_query_param(&ep.path, "limit", &limit.to_string());
-                        let target = match &cursor {
-                            Some(c) => append_query_param(
-                                &with_limit,
-                                cursor_param,
-                                &percent_encode_query(c),
-                            ),
-                            None => with_limit,
-                        };
-                        let Ok(hdrs) =
-                            sign_headers(&creds, &origin, "GET", host, &target, ep.require_auth)
-                        else {
-                            break;
-                        };
-                        if *stamp_genesis
-                            && !append_or_stop(
-                                &writer,
-                                &stop,
-                                Record::Frame {
-                                    stream_id,
-                                    origin: "capture".to_owned(),
-                                    channel: "history/request".to_owned(),
-                                    account: account.clone(),
-                                    direction: Direction::Out,
-                                    kind: 1,
-                                    payload: serde_json::to_vec(
-                                        &json!({ "schema": 1, "origin": origin,
-                                "channel": ep.channel, "target": target, "base_path": ep.path,
-                                "cursor": cursor, "cursor_param": cursor_param, "limit": limit,
-                                "walk_id": history_walk_id, "page": page_num + 1 }),
-                                    )
-                                    .expect("history request JSON"),
-                                },
-                            )
-                        {
-                            return;
-                        }
-                        let Ok(resp) = pool.get(
-                            &rate_key, priority, &governor, host, 443, &target, &hdrs, &trust,
-                            &stop,
-                        ) else {
-                            break;
-                        };
-                        let status = resp.status;
-                        if !status_accepted(status, &ep.accept_statuses) {
-                            log_http_status_once(
-                                &mut err_log_seen,
-                                &origin,
-                                &ep.channel,
-                                status,
-                                &target,
-                            );
-                            break;
-                        }
-                        let Ok((_, body)) = gunzip_strict(resp) else {
-                            break;
-                        };
-                        let val = match serde_json::from_slice::<Value>(&body) {
-                            Ok(v) => v,
-                            Err(_) => break,
-                        };
-                        if ep.require_auth && status==200 && !account.is_empty() && env_recorded_hosts.insert(host.to_owned()) {
-                            record_session_environment(&writer,&stop,stream_id,&origin,&account,host,true,&ep.channel);
-                        }
-                        page_num += 1;
-                        handle_page(&body, &val, page_num);
-                        let eof_flag = match eof_field.as_deref() {
-                            Some(ef) => val.get(ef).and_then(Value::as_bool) == Some(true),
-                            None => false,
-                        };
-                        let has_next_ok = match has_next_field.as_deref() {
-                            Some(hf) => val.get(hf).and_then(Value::as_bool) == Some(true),
-                            None => true,
-                        };
-                        let next_cursor = if eof_flag || !has_next_ok {
-                            None
-                        } else {
-                            val.get(cursor_field.as_str())
-                                .or_else(|| val.get("cursor"))
-                                .and_then(Value::as_str)
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_owned)
-                        };
-                        let page_eof = eof_flag || next_cursor.is_none();
-                        let reached_genesis = *stamp_genesis && full_walk && page_eof;
-                        let kind = if reached_genesis {
-                            FRAME_KIND_HISTORY_COMPLETE
-                        } else {
-                            status
-                        };
-                        let pk = format!("{ep_idx}:p{page_num}");
-                        let must_record = *stamp_genesis
-                            || reached_genesis
-                            || page_dedup.should_record_page(
-                                ep.dedup_unchanged,
-                                &origin,
-                                &ep.channel,
-                                &account,
-                                stream_id,
-                                pk,
-                                &body,
-                            );
-                        if must_record
-                            && !record_http_body(
-                                &writer,
-                                &stop,
-                                stream_id,
-                                &origin,
-                                &ep.channel,
-                                &account,
-                                kind,
-                                body,
-                            )
-                        {
-                            return;
-                        }
-                        if ep.extract_wallet_uuids && intake::wallets::add_page(&mut wallets,&val).is_err(){break;}
-                        if page_eof {
-                            walk_completed_cleanly = true;
-                            if full_walk {
-                                genesis_done[ep_idx] = true;
+                    for base_path in paths {
+                        let full_walk = *stamp_genesis || !*full_walk_once || !genesis_done[ep_idx];
+                        let record_walk = *stamp_genesis || (ep.require_auth && full_walk);
+                        let history_walk_id =
+                            format!("{origin}:{stream_id}:{ep_idx}:{}", clock::now().wall_ns);
+                        let mut cursor: Option<String> = None;
+                        let mut seen_cursors: BTreeSet<String> = BTreeSet::new();
+                        let mut page_num: usize = 0;
+                        let mut walk_completed_cleanly = false;
+                        let mut wallets=intake::wallets::Roster::new();
+                        loop {
+                            if stop.is_stopped() {
+                                return;
                             }
-                            break;
+                            let with_limit = append_query_param(&base_path, "limit", &limit.to_string());
+                            let target = match &cursor {
+                                Some(c) => append_query_param(
+                                    &with_limit,
+                                    cursor_param,
+                                    &percent_encode_query(c),
+                                ),
+                                None => with_limit,
+                            };
+                            let Ok(hdrs) =
+                                sign_headers(&creds, &origin, "GET", host, &target, ep.require_auth)
+                            else {
+                                break;
+                            };
+                            if record_walk
+                                && !append_or_stop(
+                                    &writer,
+                                    &stop,
+                                    Record::Frame {
+                                        stream_id,
+                                        origin: "capture".to_owned(),
+                                        channel: "history/request".to_owned(),
+                                        account: account.clone(),
+                                        direction: Direction::Out,
+                                        kind: 1,
+                                        payload: serde_json::to_vec(
+                                            &json!({ "schema": 1, "origin": origin,
+                                    "channel": ep.channel, "target": target, "base_path": base_path,
+                                    "cursor": cursor, "cursor_param": cursor_param, "limit": limit,
+                                    "walk_id": history_walk_id, "page": page_num + 1 }),
+                                        )
+                                        .expect("history request JSON"),
+                                    },
+                                )
+                            {
+                                return;
+                            }
+                            let Ok(resp) = pool.get(
+                                &rate_key, priority, &governor, host, 443, &target, &hdrs, &trust,
+                                &stop,
+                            ) else {
+                                break;
+                            };
+                            let status = resp.status;
+                            if !status_accepted(status, &ep.accept_statuses) {
+                                log_http_status_once(
+                                    &mut err_log_seen,
+                                    &origin,
+                                    &ep.channel,
+                                    status,
+                                    &target,
+                                );
+                                break;
+                            }
+                            let Ok((_, body)) = gunzip_strict(resp) else {
+                                break;
+                            };
+                            let val = match serde_json::from_slice::<Value>(&body) {
+                                Ok(v) => v,
+                                Err(_) => break,
+                            };
+                            if ep.require_auth && status==200 && !account.is_empty() && env_recorded_hosts.insert(host.to_owned()) {
+                                record_session_environment(&writer,&stop,stream_id,&origin,&account,host,true,&ep.channel);
+                            }
+                            page_num += 1;
+                            handle_page(&body, &val, page_num);
+                            let eof_flag = match eof_field.as_deref() {
+                                Some(ef) => val.get(ef).and_then(Value::as_bool) == Some(true),
+                                None => false,
+                            };
+                            let has_next_ok = match has_next_field.as_deref() {
+                                Some(hf) => val.get(hf).and_then(Value::as_bool) == Some(true),
+                                None => true,
+                            };
+                            let next_cursor = if eof_flag || !has_next_ok {
+                                None
+                            } else {
+                                val.get(cursor_field.as_str())
+                                    .or_else(|| val.get("cursor"))
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_owned)
+                            };
+                            let page_eof = eof_flag || next_cursor.is_none();
+                            let reached_genesis = *stamp_genesis && full_walk && page_eof;
+                            let kind = if reached_genesis {
+                                FRAME_KIND_HISTORY_COMPLETE
+                            } else {
+                                status
+                            };
+                            let pk = format!("{ep_idx}:{base_path}:p{page_num}");
+                            let must_record = record_walk
+                                || page_dedup.should_record_page(
+                                    ep.dedup_unchanged,
+                                    &origin,
+                                    &ep.channel,
+                                    &account,
+                                    stream_id,
+                                    pk,
+                                    &body,
+                                );
+                            if must_record
+                                && !record_http_body(
+                                    &writer,
+                                    &stop,
+                                    stream_id,
+                                    &origin,
+                                    &ep.channel,
+                                    &account,
+                                    kind,
+                                    body,
+                                )
+                            {
+                                return;
+                            }
+                            if ep.extract_wallet_uuids && intake::wallets::add_page(&mut wallets,&val).is_err(){break;}
+                            if page_eof {
+                                walk_completed_cleanly = true;
+                                if full_walk {
+                                    genesis_done[ep_idx] = true;
+                                }
+                                break;
+                            }
+                            if !full_walk {
+                                break;
+                            }
+                            match next_cursor {
+                                Some(c) if seen_cursors.insert(c.clone()) => cursor = Some(c),
+                                _ => break,
+                            }
                         }
-                        if !full_walk {
-                            break;
-                        }
-                        match next_cursor {
-                            Some(c) if seen_cursors.insert(c.clone()) => cursor = Some(c),
-                            _ => break,
-                        }
+                        ep_walk_completed = walk_completed_cleanly;
+                        if ep.extract_wallet_uuids && full_walk && ep_walk_completed && !wallets.is_empty(){roster=Some((history_walk_id,wallets));}
                     }
-                    ep_walk_completed = walk_completed_cleanly;
-                    if ep.extract_wallet_uuids && full_walk && ep_walk_completed && !wallets.is_empty(){roster=Some((history_walk_id,wallets));}
                 }
                 PaginationSpec::Offset {
                     limit,
@@ -1269,7 +1399,7 @@ pub(crate) fn run_rest_manifest_poller(
                         let Ok((_, body)) = gunzip_strict(resp) else {
                             break;
                         };
-                        let mut page_len: usize = 0;
+                        let mut page_len = None;
                         if let Ok(val) = serde_json::from_slice::<Value>(&body) {
                             let arr_opt = if array_field.is_empty() {
                                 val.as_array()
@@ -1277,7 +1407,7 @@ pub(crate) fn run_rest_manifest_poller(
                                 val.get(array_field.as_str()).and_then(Value::as_array)
                             };
                             if let Some(arr) = arr_opt {
-                                page_len = arr.len();
+                                page_len = Some(arr.len());
                             }
                             page_num += 1;
                             handle_page(&body, &val, page_num);
@@ -1303,6 +1433,8 @@ pub(crate) fn run_rest_manifest_poller(
                         ) {
                             return;
                         }
+                        // A malformed page cannot withdraw the remainder of a catalogue.
+                        let Some(page_len) = page_len else { break };
                         if page_len < *limit {
                             walk_completed_cleanly = true;
                             if full_walk {
@@ -1439,60 +1571,9 @@ pub(crate) fn run_rest_manifest_poller(
             }
 
             if ep.extract_symbols.is_some() && ep_walk_completed {
-                symbol_bus.replace(&ep.channel, ep_seen_symbols);
+                symbol_bus.replace(&catalogue, ep_seen_symbols);
             }
             symbol_bus.prune_expired_live_declared(clock::now().wall_ns / 1_000_000_000);
-
-            // Close pre-cutoff historical market settlement results (`B2` Kalshi inception):
-            // batch-fetch `/trade-api/v2/historical/markets?tickers=...` for every newly seen
-            // pre-cutoff ticker from `rest/historical_fills` / `rest/historical_positions`.
-            if !ep_historical_tickers.is_empty() {
-                let mut novel: Vec<String> = Vec::new();
-                for t in ep_historical_tickers {
-                    if fetched_historical_tickers.insert(t.clone()) {
-                        novel.push(t);
-                    }
-                }
-                for chunk in novel.chunks(50) {
-                    if stop.is_stopped() {
-                        return;
-                    }
-                    let csv = chunk.join(",");
-                    let path = format!(
-                        "/trade-api/v2/historical/markets?tickers={}",
-                        percent_encode_query(&csv)
-                    );
-                    let Ok(hdrs) = sign_headers(&creds, &origin, "GET", host, &path, false) else {
-                        continue;
-                    };
-                    let Ok(resp) = pool.get(
-                        &rate_key, priority, &governor, host, 443, &path, &hdrs, &trust, &stop,
-                    ) else {
-                        continue;
-                    };
-                    if resp.status != 200 {
-                        for t in chunk {
-                            fetched_historical_tickers.remove(t);
-                        }
-                        continue;
-                    }
-                    let Ok((_, body)) = gunzip_strict(resp) else {
-                        continue;
-                    };
-                    if !record_http_body(
-                        &writer,
-                        &stop,
-                        stream_id,
-                        &origin,
-                        "rest/historical_markets",
-                        &account,
-                        200,
-                        body,
-                    ) {
-                        return;
-                    }
-                }
-            }
         }
 
         if let Some(n) = cycle.checked_add(1) {
@@ -1500,7 +1581,15 @@ pub(crate) fn run_rest_manifest_poller(
         } else {
             cycle = 1;
         }
-        stop.sleep_interruptible(Duration::from_secs(manifest.poll_interval_secs.max(1)));
+        let interval = Duration::from_secs(manifest.poll_interval_secs.max(1));
+        if std::mem::take(&mut live_keys.advanced) {
+            continue;
+        }
+        if !listens {
+            stop.sleep_interruptible(interval);
+        } else {
+            symbol_bus.wait_for_nominations(&stop, interval);
+        }
     }
 }
 
@@ -1787,6 +1876,7 @@ enum SyncStep {
     Current,
     Sent,
     Wait(Duration),
+    Reconnect(&'static str),
 }
 
 /// Send at most ONE chunk of subscription additions or removals so the caller returns immediately
@@ -1856,12 +1946,12 @@ fn sync_ws_symbol_diff(
             }
             return Ok(SyncStep::Sent);
         }
-        return Err("subscription removal requires reconnect".to_owned());
+        return Ok(SyncStep::Reconnect("subscription_removal"));
     }
     let to_add: Vec<String> = live_set.difference(subscribed).cloned().collect();
     let chunk_size = spec.chunk_size.max(1);
     if budget.sent > 0 && to_add.chunks(chunk_size).next() != Some(budget.chunk.as_slice()) {
-        return Err("subscription changed during partial send".to_owned());
+        return Ok(SyncStep::Reconnect("subscription_changed"));
     }
     if !to_add.is_empty() {
         let channels_per_chunk = match &spec.grammar {
@@ -1878,7 +1968,7 @@ fn sync_ws_symbol_diff(
             .ok_or("invalid channel progress")?;
         if let Some(max_subs) = spec.max_subs_per_connection {
             if *subs_sent + msgs_needed > max_subs {
-                return Err("ws subscription budget requires consolidated reconnect".to_owned());
+                return Ok(SyncStep::Reconnect("subscription_budget"));
             }
         }
     }
@@ -2232,6 +2322,7 @@ fn publish_ws_lifecycle_symbols(
                 if let Ok(code) = std::str::from_utf8(listing.id().code()) {
                     let close_ts = extract_close_ts_secs(params);
                     symbol_bus.publish_live_declared_with_expiry(code, close_ts);
+                    symbol_bus.nominate(payload, code, params);
                 }
             }
             view::Event::LifecycleSignal { target, kind, .. } => {
@@ -2241,6 +2332,7 @@ fn publish_ws_lifecycle_symbols(
                         | view::LifecycleKind::Activated
                         | view::LifecycleKind::Resumed => {
                             symbol_bus.publish_live_declared(code);
+                            symbol_bus.nominate(payload, code, &[]);
                         }
                         view::LifecycleKind::Closed | view::LifecycleKind::Finalized => {
                             symbol_bus.retire_live_declared(code);
@@ -2557,18 +2649,18 @@ pub fn run_dynamic_ws_pool(
                 slot_idx: slot.slot_idx,
                 capacity: cap,
             };
-            let mut drop_conn = false;
+            let mut failure = None;
             if let Some(ref mut c) = slot.conn {
                 if let Some(sent_at) = c.in_flight_sub_since {
-                    if sync_now.duration_since(sent_at) >= WS_SUB_ACK_TIMEOUT {
+                    if sync_now.duration_since(sent_at) >= subscription_wait(&spec.grammar) {
                         if matches!(spec.grammar, WsSubscribeGrammar::JsonCmdParams { .. }) {
-                            drop_conn = true;
+                            failure = Some("subscription_ack_timeout");
                         } else {
                             c.in_flight_sub_since = None;
                         }
                     }
                 }
-                if !drop_conn
+                if failure.is_none()
                     && (c.sync_pending
                         || c.last_synced_version != slot.revision.load(Ordering::Acquire))
                 {
@@ -2618,16 +2710,15 @@ pub fn run_dynamic_ws_pool(
                                 c.sync_pending = false;
                                 c.last_synced_version = s_ver;
                             }
-                            Err(_) => {
-                                drop_conn = true;
-                            }
+                            Ok(SyncStep::Reconnect(reason)) => failure = Some(reason),
+                            Err(_) => failure = Some("symbol_sync_error"),
                         }
                     }
                 }
             }
-            if drop_conn {
+            if let Some(reason) = failure {
                 if let Some(old) = slot.conn.take() {
-                    record_stream_closed(&sink, &stop, old.stream_id, &origin, "symbol_sync_error");
+                    record_stream_closed(&sink, &stop, old.stream_id, &origin, reason);
                 }
                 slot.next_dial_at = Instant::now() + Duration::from_millis(250);
             }
@@ -2871,7 +2962,7 @@ pub fn run_sharded_ws_worker(
         while !stop.is_stopped() {
             if spec.uses_discovered_symbols {
                 if let Some(sent_at) = conn.in_flight_sub_since {
-                    if sent_at.elapsed() >= WS_SUB_ACK_TIMEOUT {
+                    if sent_at.elapsed() >= subscription_wait(&spec.grammar) {
                         if matches!(spec.grammar, WsSubscribeGrammar::JsonCmdParams { .. }) {
                             break;
                         }
@@ -2915,7 +3006,7 @@ pub fn run_sharded_ws_worker(
                             conn.sync_pending = false;
                             conn.last_synced_version = s_ver;
                         }
-                        Err(_) => break,
+                        Ok(SyncStep::Reconnect(_)) | Err(_) => break,
                     }
                 }
             }
@@ -3118,29 +3209,34 @@ pub(crate) fn run_brokerage_session_worker(
         let mut lines=lines::Lines::default();
         let mut definitions = details::Session::default();
         catalog.reconnect();
-        let send_lines=|tws:&mut TwsConnection, changes:Result<Vec<codec::ibkr::Request>,String>|{
-            match changes {
-                Ok(requests)=>requests.iter().all(|req|brokerage_send_recorded(tws,&writer,&governor,&stop,&origin,&spec.channel,stream_id,Priority::LiveDiscovery,req)),
-                Err(e)=>{eprintln!("capture: broker subscriptions: {e}"); false}
-            }
-        };
-        let mut depth_keys: BTreeSet<(String, String)> = BTreeSet::new();
-        let mut subscribed_con_ids: BTreeSet<i32> = BTreeSet::new();
+        let mut line_requests = std::collections::VecDeque::new();
         let mut whatif_done_groups: BTreeSet<(String, String)> = BTreeSet::new();
         let mut expanded_underlyings: BTreeSet<i32> = BTreeSet::new();
         let mut req_to_query: BTreeMap<i32, ContractDiscoveryQuery> = BTreeMap::new();
-        let mut opt_param_reqs: BTreeMap<i32, (String, ContractDiscoveryQuery)> = BTreeMap::new();
-        let mut expanded_expiries: BTreeSet<String> = BTreeSet::new();
+        let mut options = details::Options::default();
+        let mut options_turn = false;
         let mut bag_candidates: BTreeMap<String, Vec<codec::ibkr::ContractSpec>> = BTreeMap::new();
         let mut bag_sent: BTreeSet<String> = BTreeSet::new();
 
         while !stop.is_stopped() {
+            let refresh = ready && last_poll.elapsed() >= refresh_every;
             if ready {
-                if let Some(demand)=&demand {
-                    if !send_lines(&mut tws,lines.update(demand,&mut next_req_id)){break;}
+                match lines.update(demand.as_ref(), &spec, refresh, &mut next_req_id) {
+                    Ok(changes) => line_requests.extend(changes),
+                    Err(e) => { eprintln!("capture: broker subscriptions: {e}"); break; }
+                }
+                // Preserve cancellation-before-replacement order without
+                // waiting for market-data permits on the socket reader.
+                if !line_requests.is_empty()
+                    && governor.try_acquire(&origin, Priority::LiveDiscovery).is_none()
+                {
+                    let request = line_requests.pop_front().expect("queued line request");
+                    if !brokerage_write(&mut tws, &writer, &stop, &origin, &spec.channel, stream_id, &request) {
+                        break;
+                    }
                 }
             }
-            if ready && last_poll.elapsed() >= refresh_every {
+            if refresh {
                 let cancel_req = codec::ibkr::Request::CancelAccountSummary {
                     req_id: summary_req_id,
                 };
@@ -3215,8 +3311,24 @@ pub(crate) fn run_brokerage_session_worker(
             }
 
             if ready {
-                let request = definitions.next(&catalog, &cfg.excluded_publishers, &mut next_req_id,
-                    Instant::now(), refresh_every, || governor.try_acquire(&origin, Priority::HistoryBackfill).is_none());
+                // Rotate first access to the shared discovery allowance. A
+                // busy calendar cannot hold up line changes or account reads.
+                let permit = || governor.try_acquire(&origin, Priority::HistoryBackfill).is_none();
+                let mut next = |chain| {
+                    if chain {
+                        options.next(&mut next_req_id, &mut req_to_query, permit)
+                    } else {
+                        definitions.next(&catalog, &cfg.excluded_publishers, &mut next_req_id,
+                            Instant::now(), refresh_every, permit)
+                    }
+                };
+                let request = match next(options_turn) {
+                    Ok(None) => next(!options_turn),
+                    result => result,
+                };
+                if matches!(request, Ok(Some(_))) {
+                    options_turn = !options_turn;
+                }
                 match request {
                     Ok(Some(req)) => {
                         if !brokerage_write(&mut tws, &writer, &stop, &origin, &spec.channel, stream_id, &req) { break; }
@@ -3356,13 +3468,21 @@ pub(crate) fn run_brokerage_session_worker(
                     {
                         match lines.resolved(req_id,&contract,&mut next_req_id){
                             Ok(None)=>{},
-                            Ok(Some(changes))=>{if !send_lines(&mut tws,Ok(changes)){break;} continue;},
+                            Ok(Some(changes)) => { line_requests.extend(changes); continue; }
                             Err(e)=>{eprintln!("capture: {e}");break;}
                         }
+                        let Some(con_id) = contract.con_id else { continue };
+                        if lines::expired(&contract, tape::clock::now().wall_ns) { continue; }
                         let Some(query) = req_to_query.get(&req_id).cloned() else {
-                            continue;
-                        };
-                        let Some(con_id) = contract.con_id else {
+                            // Catalog lookups have a native id rather than a seed query.
+                            if definitions.matches(req_id, con_id)
+                                && contract.exchange.as_ref().is_some_and(|e| !e.is_empty() && !cfg.excluded_publishers.contains(e))
+                            {
+                                match lines.discovered(contract, true, false, &spec, &mut next_req_id) {
+                                    Ok(changes) => line_requests.extend(changes),
+                                    Err(e) => { eprintln!("capture: catalog subscription: {e}"); break; }
+                                }
+                            }
                             continue;
                         };
                         let exch = match contract.exchange.as_deref() {
@@ -3379,13 +3499,13 @@ pub(crate) fn run_brokerage_session_worker(
                             _ => query.sec_type.clone(),
                         };
 
-                        // Declarative option-chain expansion: request `SecDefOptParams` first so
-                        // we query the exact nearest active expiration rather than flooding the
-                        // security-definition farm with an unbounded all-expiries wildcard.
+                        // Ask the broker for the underlier's current option families.
                         if query.expand_options && expanded_underlyings.insert(con_id) {
                             let param_rid = next_req_id;
                             next_req_id += 1;
-                            opt_param_reqs.insert(param_rid, (sym.clone(), query.clone()));
+                            let mut seed = query.clone();
+                            seed.symbol = sym.clone();
+                            options.seeds.insert(param_rid, (con_id, seed));
                             let _ = brokerage_send_recorded(
                                 &mut tws,
                                 &writer,
@@ -3406,28 +3526,6 @@ pub(crate) fn run_brokerage_session_worker(
                             continue;
                         }
 
-                        if !subscribed_con_ids.insert(con_id) {
-                            continue;
-                        }
-
-                        // Skip already-expired contracts when choosing live market-data / `whatIf`
-                        // subscriptions (the full `ContractData` frame was still recorded onto tape).
-                        if let Some(ref exp_raw) = contract.last_trade_date_or_contract_month {
-                            let exp_digits: String =
-                                exp_raw.chars().take_while(|c| c.is_ascii_digit()).collect();
-                            let today = utc_yyyymmdd_now();
-                            let is_expired = if exp_digits.len() >= 8 {
-                                exp_digits.as_str()[..8] < today.as_str()[..8]
-                            } else if exp_digits.len() >= 6 {
-                                exp_digits.as_str()[..6] < today.as_str()[..6]
-                            } else {
-                                false
-                            };
-                            if is_expired {
-                                continue;
-                            }
-                        }
-
                         let suffix_ok = match query.canonical_suffix_filter.as_deref() {
                             Some(suf) => contract
                                 .local_symbol
@@ -3436,11 +3534,14 @@ pub(crate) fn run_brokerage_session_worker(
                             None => true,
                         };
 
-                        if demand.is_none() && suffix_ok {
+                        let depth = suffix_ok && query.subscribe_depth;
+                        if query.subscribe_top || depth {
                             let mut md_contract = contract.clone();
                             md_contract.exchange = Some(exch.clone());
-                            let depth = query.subscribe_depth && depth_keys.insert((exch.clone(),sym.clone()));
-                            if !send_lines(&mut tws,lines.discovered(md_contract,query.subscribe_top,depth,&spec,&mut next_req_id)){break;}
+                            match lines.discovered(md_contract, query.subscribe_top, depth, &spec, &mut next_req_id) {
+                                Ok(changes) => line_requests.extend(changes),
+                                Err(e) => { eprintln!("capture: broker discovery: {e}"); break; }
+                            }
                         }
 
                         if query.whatif_preview
@@ -3487,6 +3588,10 @@ pub(crate) fn run_brokerage_session_worker(
                                     Some(first) => {
                                         first.last_trade_date_or_contract_month
                                             == contract.last_trade_date_or_contract_month
+                                            && first.right == contract.right
+                                            && first.trading_class == contract.trading_class
+                                            && first.multiplier == contract.multiplier
+                                            && first.exchange == contract.exchange
                                             && first.strike != contract.strike
                                     }
                                 };
@@ -3548,53 +3653,9 @@ pub(crate) fn run_brokerage_session_worker(
                                 }
                             }
                         }
-                    } else if let Ok(codec::ibkr::TwsMessage::SecDefOptParameter {
-                        req_id,
-                        expirations,
-                        ..
-                    }) = decoded
-                    {
-                        if let Some((sym, query)) = opt_param_reqs.get(&req_id).cloned() {
-                            let today = utc_yyyymmdd_now();
-                            let nearest_exp = expirations
-                                .into_iter()
-                                .filter(|e| e.len() >= 8 && e.as_str()[..8] >= today.as_str()[..8])
-                                .min();
-                            if let Some(exp) = nearest_exp {
-                                if expanded_expiries.insert(format!("{sym}:{exp}")) {
-                                    let opt_rid = next_req_id;
-                                    next_req_id += 1;
-                                    let mut child_query = query.clone();
-                                    child_query.sec_type = "OPT".to_owned();
-                                    child_query.exchange = "SMART".to_owned();
-                                    child_query.expand_options = false;
-                                    req_to_query.insert(opt_rid, child_query);
-                                    let _ = brokerage_send_recorded(
-                                        &mut tws,
-                                        &writer,
-                                        &governor,
-                                        &stop,
-                                        &origin,
-                                        &spec.channel,
-                                        stream_id,
-                                        Priority::LiveDiscovery,
-                                        &codec::ibkr::Request::ReqContractData {
-                                            req_id: opt_rid,
-                                            contract: codec::ibkr::ContractSpec {
-                                                symbol: Some(sym),
-                                                sec_type: Some("OPT".to_owned()),
-                                                exchange: Some("SMART".to_owned()),
-                                                currency: Some(query.currency),
-                                                last_trade_date_or_contract_month: Some(exp),
-                                                right: query.right.or_else(|| Some("C".to_owned())),
-                                                ..codec::ibkr::ContractSpec::default()
-                                            },
-                                        },
-                                    );
-                                }
-                            }
-                        }
                     } else if let Ok(msg) = decoded {
+                        lines.observe(&msg, &mut line_requests);
+                        options.observe(&msg, &cfg.excluded_publishers);
                         // Auto-subscribe active contracts exposed via live `Position` or
                         // `OpenOrder` messages (beyond static seed queries).
                         if let codec::ibkr::TwsMessage::ContractDataEnd{req_id}= &msg {
@@ -3639,27 +3700,14 @@ pub(crate) fn run_brokerage_session_worker(
                             | codec::ibkr::TwsMessage::OtherDocumented { .. } => None,
                         };
                         if let Some(c) = active_contract {
-                            if let Some(cid) = c.con_id {
-                                let not_expired =
-                                    match c.last_trade_date_or_contract_month.as_deref() {
-                                        Some(exp_raw) => {
-                                            let exp_digits: String = exp_raw
-                                                .chars()
-                                                .take_while(|ch| ch.is_ascii_digit())
-                                                .collect();
-                                            let today = utc_yyyymmdd_now();
-                                            if exp_digits.len() >= 8 {
-                                                exp_digits.as_str()[..8] >= today.as_str()[..8]
-                                            } else if exp_digits.len() >= 6 {
-                                                exp_digits.as_str()[..6] >= today.as_str()[..6]
-                                            } else {
-                                                true
-                                            }
-                                        }
-                                        None => true,
-                                    };
-                                if demand.is_none() && not_expired && !c.exchange.as_ref().is_some_and(|e| cfg.excluded_publishers.contains(e)) && subscribed_con_ids.insert(cid)
-                                    && !send_lines(&mut tws,lines.discovered(c,true,false,&spec,&mut next_req_id)) {break;}
+                            if c.con_id.is_some()
+                                && c.exchange.as_ref().is_some_and(|e| !e.is_empty() && !cfg.excluded_publishers.contains(e))
+                                && !lines::expired(&c, tape::clock::now().wall_ns)
+                            {
+                                match lines.discovered(c, true, false, &spec, &mut next_req_id) {
+                                    Ok(changes) => line_requests.extend(changes),
+                                    Err(e) => { eprintln!("capture: active contract: {e}"); break; }
+                                }
                             }
                         }
                     }
@@ -3699,10 +3747,6 @@ pub(crate) fn utc_yyyymmdd_from_wall_ns(wall_ns: u64) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if m <= 2 { y + 1 } else { y };
     format!("{year:04}{m:02}{d:02}")
-}
-
-fn utc_yyyymmdd_now() -> String {
-    utc_yyyymmdd_from_wall_ns(tape::clock::now().wall_ns)
 }
 
 /// Cloudflare NTPv4 UDP clock grounding worker.
@@ -3910,6 +3954,164 @@ mod tests {
     use super::{
         append_query_param, ends_with_bytes, flex_error_is_retryable, shard_of_symbol,
     };
+
+    #[test]
+    fn lifecycle_parent_lookup_retries_missing_children_and_survives_inflight_corrections() {
+        let declarations =
+            codec::terms::decode_venue_terms(include_bytes!("../../../rows/sources/kalshi.json"))
+                .unwrap();
+        let manifest = declarations
+            .iter()
+            .find_map(|event| {
+                if let view::Event::VenueTermDeclared(term) = event {
+                    if let view::VenueTermRule::FeedManifest(manifest) = &term.rule {
+                        return Some(manifest);
+                    }
+                }
+                None
+            })
+            .unwrap();
+        let bus = super::SymbolBus::for_manifest(manifest);
+        let lookup = |channel: &str| {
+            manifest
+                .rest_endpoints
+                .iter()
+                .enumerate()
+                .find(|(_, ep)| ep.channel == channel)
+                .unwrap()
+        };
+        let (market_idx, market) = lookup("rest/markets");
+        for (raw, parent_channel) in [
+            (
+                include_str!("../../../rows/evidence/fixtures/kalshi/lifecycle_activated.json"),
+                "rest/events",
+            ),
+            (
+                include_str!(
+                    "../../../rows/evidence/fixtures/kalshi/mve_lifecycle_close_date_updated.json"
+                ),
+                "rest/lifecycle_multivariate_events",
+            ),
+        ] {
+            let frame: serde_json::Value = serde_json::from_str(raw).unwrap();
+            let child = &frame["payload"]["msg"]["market_ticker"];
+            let wire = serde_json::to_vec(&frame["payload"]).unwrap();
+            super::publish_ws_lifecycle_symbols("kalshi", "ws/v2", "", 1, &wire, &bus);
+            let mut pending = super::LifecycleKeys::default();
+            let mut pages = super::PageKeys::default();
+            pending.prepare(&bus, market_idx, market, &mut pages);
+            let paths = pages.paths(market_idx, market);
+            assert_eq!(
+                paths,
+                vec![format!(
+                    "{}?tickers={}",
+                    market.path,
+                    child.as_str().unwrap()
+                )]
+            );
+
+            // An incomplete market reply must not satisfy the parent request.
+            let receipt = |market: serde_json::Value| {
+                let body = serde_json::to_vec(&serde_json::json!({"markets":[market]})).unwrap();
+                codec::decode_frame("kalshi", "rest/markets", "", 1, &body).unwrap()
+            };
+            let partial = receipt(serde_json::json!({"ticker":child}));
+            pending.delivered(&bus, &market.channel, &partial);
+            pending.prepare(&bus, market_idx, market, &mut pages);
+            assert_eq!(pages.paths(market_idx, market), paths);
+            let reply = receipt(serde_json::json!({"ticker":child,"event_ticker":"DECLARED"}));
+            pending.delivered(&bus, &market.channel, &reply);
+            assert!(pending.advanced);
+            let (idx, parent) = lookup(parent_channel);
+            pending.prepare(&bus, idx, parent, &mut pages);
+            assert_eq!(
+                pages.paths(idx, parent),
+                vec![format!("{}&tickers=DECLARED", parent.path)]
+            );
+            pending.delivered(&bus, &market.channel, &reply);
+            assert!(!pending.targets.is_empty());
+            let nested = serde_json::json!({"events":[{"event_ticker":"DECLARED",
+                "markets":[{"ticker":child}]}]});
+            let response = codec::decode_frame(
+                "kalshi",
+                parent_channel,
+                "",
+                1,
+                &serde_json::to_vec(&nested).unwrap(),
+            )
+            .unwrap();
+            pending.delivered(&bus, parent_channel, &response);
+            assert!(pending.targets.is_empty());
+        }
+        let fixture: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../rows/evidence/fixtures/kalshi/lifecycle_created.json"
+        ))
+        .unwrap();
+        let wire = serde_json::to_vec(&fixture["payload"]).unwrap();
+        let publish = || super::publish_ws_lifecycle_symbols("kalshi", "ws/v2", "", 1, &wire, &bus);
+        let (idx, endpoint) = lookup("rest/events");
+        let mut pending = super::LifecycleKeys::default();
+        let mut pages = super::PageKeys::default();
+        publish();
+        pending.prepare(&bus, idx, endpoint, &mut pages);
+        let paths = pages.paths(idx, endpoint);
+        assert_eq!(paths,vec!["/trade-api/v2/events?with_nested_markets=true&tickers=KXNBATEAMTOTAL-26DEC07GSWNOP"]);
+        let events = codec::decode_frame("kalshi", "ws/v2", "", 1, &wire).unwrap();
+        let mut other = fixture["payload"].clone();
+        other["msg"]["additional_metadata"]["event_ticker"] = "different".into();
+        let wrong = codec::decode_frame(
+            "kalshi",
+            "ws/v2",
+            "",
+            1,
+            &serde_json::to_vec(&other).unwrap(),
+        )
+        .unwrap();
+        pending.delivered(&bus, &endpoint.channel, &wrong);
+        pending.prepare(&bus, idx, endpoint, &mut pages);
+        assert_eq!(pages.paths(idx, endpoint), paths);
+        publish();
+        pending.delivered(&bus, &endpoint.channel, &events);
+        pending.prepare(&bus, idx, endpoint, &mut pages);
+        assert_eq!(pages.paths(idx, endpoint), paths);
+        pending.delivered(&bus, &endpoint.channel, &events);
+        pending.prepare(&bus, idx, endpoint, &mut pages);
+        assert!(pages.paths(idx, endpoint).is_empty());
+    }
+
+    #[test]
+    fn archive_market_batches_refresh_from_the_native_walk() {
+        let declarations = codec::terms::decode_venue_terms(include_bytes!(
+            "../../../rows/sources/kalshi.json"
+        )).expect("retained source");
+        let manifest = declarations.iter().find_map(|event| {
+            if let view::Event::VenueTermDeclared(term) = event {
+                if let view::VenueTermRule::FeedManifest(manifest) = &term.rule {
+                    return Some(manifest);
+                }
+            }
+            None
+        }).expect("manifest");
+        let endpoints = &manifest.rest_endpoints;
+        let (i, endpoint) = endpoints.iter().enumerate()
+            .find(|(_, ep)| ep.channel == "rest/historical_markets").expect("archive");
+        let fixture: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../rows/evidence/fixtures/kalshi/account/rest_portfolio_fills.json"
+        )).expect("portfolio fills");
+        let page = &fixture["payload"];
+        let keys: std::collections::BTreeSet<_> = page["fills"].as_array().unwrap()
+            .iter().map(|f| f["market_ticker"].as_str().unwrap()).collect();
+        assert!(!keys.is_empty());
+        let mut observed = super::PageKeys::default();
+        observed.observe(endpoints, "rest/fills", page);
+        assert!(observed.paths(i, endpoint).is_empty());
+        for _ in 0..2 {
+            observed.observe(endpoints, "rest/historical_fills", page);
+            observed.observe(endpoints, "rest/historical_fills", page);
+            let expected = keys.iter().copied().collect::<Vec<_>>().join("%2C");
+            assert_eq!(observed.paths(i, endpoint), [format!("{}?tickers={expected}", endpoint.path)]);
+        }
+    }
 
     #[test]
     fn flex_error_retry_policy_handles_documented_transient_codes_only() {
@@ -4159,6 +4361,85 @@ mod tests {
     }
 
     #[test]
+    fn independent_catalogue_walks_on_one_channel_keep_spot_and_open_futures() {
+        let terms =
+            codec::terms::decode_venue_terms(include_bytes!("../../../rows/sources/coinbase.json"))
+                .unwrap();
+        let manifest = terms
+            .iter()
+            .find_map(|event| {
+                if let view::Event::VenueTermDeclared(term) = event {
+                    if let view::VenueTermRule::FeedManifest(m) = &term.rule {
+                        return Some(m);
+                    }
+                }
+                None
+            })
+            .unwrap();
+        let bus = super::SymbolBus::for_manifest(manifest);
+        let (index, endpoint) = manifest
+            .rest_endpoints
+            .iter()
+            .enumerate()
+            .find(|(_, ep)| ep.channel == "rest/product")
+            .unwrap();
+        let status: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../rows/evidence/fixtures/coinbase/ws_status.json"
+        ))
+        .unwrap();
+        let wire = serde_json::to_vec(&status["payload"]).unwrap();
+        let publish =
+            || super::publish_ws_lifecycle_symbols("coinbase", "ws/advanced", "", 1, &wire, &bus);
+        let mut pending = super::LifecycleKeys::default();
+        let mut pages = super::PageKeys::default();
+        publish();
+        pending.prepare(&bus, index, endpoint, &mut pages);
+        assert_eq!(
+            pages.paths(index, endpoint),
+            ["/api/v3/brokerage/market/products/BTC-USD"]
+        );
+        let mut sources = Vec::new();
+        let fixtures = [
+            include_str!("../../../rows/evidence/fixtures/coinbase/rest_product_spot.json"),
+            include_str!("../../../rows/evidence/fixtures/coinbase/rest_product_cde_future.json"),
+        ];
+        for (ep, raw) in manifest
+            .rest_endpoints
+            .iter()
+            .filter(|ep| ep.channel == "rest/products")
+            .zip(fixtures)
+        {
+            let source = super::catalogue_source(manifest.public_rest_host.as_deref().unwrap(), ep);
+            let frame: serde_json::Value = serde_json::from_str(raw).unwrap();
+            let val = serde_json::json!({"products":[frame["payload"]]});
+            let mut seen = std::collections::BTreeSet::new();
+            let mut symbols = Vec::new();
+            super::extract_symbols_from_page(
+                ep.extract_symbols.as_ref().unwrap(),
+                &val,
+                &mut symbols,
+                &mut seen,
+            );
+            bus.publish_page(&source, &symbols);
+            bus.replace(&source, seen);
+            sources.push(source);
+        }
+        publish();
+        pending.prepare(&bus, index, endpoint, &mut pages);
+        assert!(pages.paths(index, endpoint).is_empty());
+        bus.retire_live_declared("BTC-USD");
+        assert_eq!(bus.len(), 2);
+        bus.replace(&sources[1], std::collections::BTreeSet::new());
+        assert_eq!(bus.len(), 1);
+        assert!(bus
+            .snapshot_for(super::WsSlotAssignment::RangeSlot {
+                slot_idx: 0,
+                capacity: 2
+            })
+            .contains("BTC-USD"));
+    }
+
+    #[test]
     fn symbol_bus_multi_source_union_and_ws_lifecycle_tick_zero_push() {
         let bus = super::SymbolBus::new();
         // 1. Pre-open source discovers upcoming 15m contracts BEFORE open.
@@ -4280,6 +4561,7 @@ mod tests {
             wait_for_symbols: false,
         };
         let mut public_book_spec = private_spec.clone();
+        assert!(super::subscription_wait(&json_grammar) > std::time::Duration::from_millis(599));
         public_book_spec.uses_discovered_symbols = true;
         public_book_spec.max_symbols_per_connection = Some(5000);
         let mut public_global_spec = private_spec.clone();

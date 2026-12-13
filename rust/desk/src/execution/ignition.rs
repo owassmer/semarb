@@ -205,6 +205,15 @@ fn explicit_refusal_returns_zero_exposure_but_never_a_success() -> Result<(), St
     first_order(None, true, true)
 }
 fn first_order(through: Option<bool>, armed: bool, refused: bool) -> Result<(), String> {
+    exercise(through, armed, refused, false)
+}
+
+#[test]
+fn registered_same_treatment_does_not_require_or_invent_an_initial_fill() -> Result<(), String> {
+    exercise(None, true, true, true)
+}
+
+fn exercise(through: Option<bool>, armed: bool, refused: bool, direct: bool) -> Result<(), String> {
     let dir = std::env::temp_dir().join(format!(
         "desk-first-{}-{}",
         std::process::id(),
@@ -212,6 +221,11 @@ fn first_order(through: Option<bool>, armed: bool, refused: bool) -> Result<(), 
     ));
     let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).unwrap();
     let mut raw = schedule();
+    if direct {
+        let mut program: Value = serde_json::from_slice(&raw).unwrap();
+        program["responses"]["transport"]["paid_drift"] = json!("1");
+        raw = serde_json::to_vec(&program).unwrap();
+    }
     if through.is_some() {
         let mut program: Value = serde_json::from_slice(&raw).unwrap();
         let menu = program["responses"]["baskets"].as_array_mut().unwrap();
@@ -235,7 +249,17 @@ fn first_order(through: Option<bool>, armed: bool, refused: bool) -> Result<(), 
     let fixture: Value = serde_json::from_str(include_str!("../bin/zstar/eth_leg.json")).unwrap();
     let doc: Value = serde_json::from_str(fixture[0]["body"].as_str().unwrap()).unwrap();
     let original = &doc["markets"][0];
-    let issue = |issuer: &mut Issuer, i: u64, previous| -> Result<_,String> {
+    // A distinct prospective observation can cite a ticket without
+    // granting a fill law, a second unit of depth or a second trial.
+    let mut component: Value = serde_json::from_slice(&raw).unwrap();
+    component["operator"] = json!("separate constituent observation");
+    component["start_s"] = json!(CLOSE - 2 * PERIOD);
+    component["responses"]["transport"] = Value::Null;
+    let bytes = serde_json::to_vec(&component).unwrap();
+    let constituent = Program::parse(&bytes)?;
+    let registered = archive(issuer.desk(), &bytes);
+    let mut prior = None;
+    let mut issue = |issuer: &mut Issuer, i: u64, previous| -> Result<_,String> {
         let close = (CLOSE - HISTORY * PERIOD) + i * PERIOD;
         let at = (close - 170) * NS;
         let mut market = original.clone();
@@ -283,6 +307,15 @@ fn first_order(through: Option<bool>, armed: bool, refused: bool) -> Result<(), 
                 "{e} {:?}",
                 issuer.desk().counts().decode_error_counts
             ));
+        }
+        if refused && (HISTORY - 1..=HISTORY).contains(&i) {
+            let d = issuer.desk();
+            let forecast = constituent.derive(d, registered, "eth", ticker.as_bytes(), prior)?;
+            let m = recorded_observation(d, forecast)?;
+            let loc = archive(d, &serde_json::to_vec(&m).unwrap());
+            append(&writer, at + 500_000, m.record(loc));
+            prior = Some(loc.0);
+            issuer.advance()?;
         }
         let d = issuer.desk();
         let f = plan.derive(d, reference, "eth", ticker.as_bytes(), previous)?;
@@ -338,10 +371,21 @@ fn first_order(through: Option<bool>, armed: bool, refused: bool) -> Result<(), 
     let cut = journal.catch_up()?;
     assert!(journal.release_trials()?.is_empty());
     let (choice, rows) = journal.select()?;
+    let result = live::commit(&mut journal, &dir, choice.as_ref(), false, false)?;
+    let public = live::policy(None, None, cut, &rows, &result);
+    assert!(public["evaluations"].as_u64().is_some_and(|n| n > 0));
     let current=rows.iter().rev().find(|r|r["keeper"].is_object()).ok_or("no active funding status")?;
     assert_eq!(current["keeper"]["pools"],1);
     assert_eq!(current["keeper"]["eligible"],1);
     assert_eq!(current["keeper"]["production"],1);
+    if direct {
+        let t = &current["alternatives"][0]["transport"];
+        assert_eq!(t["paid"]["n"], 0);
+        assert_eq!(t["paid"]["completion_lower"], "0");
+        assert_eq!(t["paid"]["pinned_before_issue"], true);
+        assert_eq!(t["completion_lower"], t["public_completion_lower"]);
+        assert_eq!(t["sparse"]["hits"], HISTORY);
+    }
     if !armed {
         assert!(choice.is_none());
         let last = rows.last().unwrap();
@@ -444,9 +488,15 @@ fn first_order(through: Option<bool>, armed: bool, refused: bool) -> Result<(), 
         intake::forecast::number(selection[key].as_str().ok_or("missing bound")?)
     };
     let winner = &d.activation.as_ref().ok_or("missing activation")?.identified;
-    assert!(rate("lower")? == winner.bound.positive_lower);
+    // This menu has only fixed actions. Its guaranteed rate must satisfy
+    // both absolute growth and the paired improvement over holding.
+    let lower = winner.bound.positive_lower.min(&winner.bound.relative_lower);
+    let upper = winner.upper.min(&winner.relative_upper);
+    assert!(selection["successor_root"].is_null());
+    assert!(rate("funded_first_command_floor")? == lower);
+    assert!(rate("lower")? == lower);
     assert!(rate("seconds")? == winner.bound.elapsed);
-    assert!(rate("upper")? == winner.upper.max(&rate("competing_upper")?));
+    assert!(rate("upper")? == upper.max(&rate("competing_upper")?));
     assert!(rate("regret_upper")?.is_zero());
     assert!(!winner.relative_upper.sub(&winner.bound.relative_lower).is_negative());
     assert!(selection["admitted_programs"] == if passive { 2 } else { 1 });
@@ -462,7 +512,8 @@ fn first_order(through: Option<bool>, armed: bool, refused: bool) -> Result<(), 
         again.is_none()
             && report
                 .iter()
-                .any(|r| r["refused"] == "issued menu already committed")
+                .flat_map(|r| r["alternatives"].as_array().into_iter().flatten())
+                .any(|r| r["refused"] == "issued ticket already committed")
     );
     let mut physical = tape::store::TapeReader::open(&dir).unwrap();
     let origin = physical.read_next().unwrap().unwrap();
@@ -478,6 +529,16 @@ fn first_order(through: Option<bool>, armed: bool, refused: bool) -> Result<(), 
     cold.advance_prefix(cut)?;
     let verified = cold.verify_request(&key)?;
     assert_eq!(verified["certificate"], d.outcome_json()["certificate"]);
+    let sources=&verified["certificate"]["sources"]["issues"];
+    assert_eq!(sources.as_array().unwrap().len(), 1+usize::from(refused));
+    if refused {
+        assert_eq!(sources[0]["seq"],cut-2);
+        assert_eq!(sources[1]["seq"],cut-1);
+        assert_ne!(sources[0]["manifest_sha256"],sources[1]["manifest_sha256"]);
+        assert_eq!(sources[0]["tickets"],sources[1]["tickets"]);
+        assert_eq!(journal.release_trials()?.len(),1);
+        assert_eq!(journal.receipt()?["decisions"][0]["sources"]["issues"], *sources);
+    }
     assert!(cold.verify_request(&key).is_err());
     let manifest: Manifest = serde_json::from_value(verified["execution"].clone()).unwrap();
     let bound = journal.reservations(cut, &manifest.prefix, manifest.deadline_monotonic_ns)?;
@@ -491,7 +552,7 @@ fn first_order(through: Option<bool>, armed: bool, refused: bool) -> Result<(), 
     };
     assert_eq!(actual["body"]["price"], original[price]);
     assert_eq!(actual["body"]["time_in_force"], tif);
-    assert_eq!(verified["certificate"]["arm_tag"], tag);
+    assert_eq!(verified["certificate"]["sources"]["arm_tag"], tag);
     assert!(crate::decide::build_economic_order_submissions(&bound, 0).is_err());
     eprintln!(
         "cold verified cut={cut} first paid arms=0 positive={} contrast={}",
@@ -510,6 +571,13 @@ fn first_order(through: Option<bool>, armed: bool, refused: bool) -> Result<(), 
     let wal = writer.next_seq().0;
     let client = actual["client_order_id"].as_str().unwrap().to_owned();
     let meta = json!({"method":actual["method"],"target":actual["target"],"body":actual["body"],"liquidity":capacity.encoded()?,"economic_decision":actual["economic_decision"]});
+    // A delayed pre-send refusal can straddle another decision. Without
+    // custody coverage the uncertain leg is still a shared liability.
+    let mut interrupted = DecisionAudit::new(&dir, None, None);
+    let stale = ("kalshi".into(), ACCOUNT.into(), client.clone());
+    interrupted.leg_by_client.insert(stale.clone(), (cut, 0));
+    interrupted.invalidated.insert(stale);
+    assert!(interrupted.blocked(view, wal + 1));
     let intent = Record::OrderIntent {
         origin: "kalshi".into(),
         account: ACCOUNT.into(),
@@ -523,8 +591,28 @@ fn first_order(through: Option<bool>, armed: bool, refused: bool) -> Result<(), 
     append(&writer, now + 1, intent);
     journal.catch_up()?;
     let post = journal.desk().view();
+    assert!(interrupted.blocked(post, cut));
+    assert!(!interrupted.blocked(post, wal + 1));
     intake::admission::verify_after(post, &key, &manifest, &verified["certificate"], 0, wal)?;
     assert!(intake::admission::verify(post, &key, &manifest, &verified["certificate"], 0).is_err());
+    if refused {
+        for change in ["seq","manifest_sha256","before_ns","tickets","condition","reduce_only","omitted","reordered"] {
+            let mut bad = verified["certificate"].clone();
+            let refs = &mut bad["sources"]["issues"];
+            match change {
+                "seq" => refs[0]["seq"] = json!(cut),
+                "manifest_sha256" => refs[0]["manifest_sha256"] = sources[1]["manifest_sha256"].clone(),
+                "before_ns" => refs[0]["before_ns"] = json!(now),
+                "tickets" => refs[0]["tickets"][0]["quantity"] = json!("2"),
+                "condition" => refs[0]["tickets"][0]["condition"] = json!("market_fok"),
+                "reduce_only" => refs[0]["tickets"][0]["reduce_only"] = json!(true),
+                "omitted" => *refs = json!([sources[1]]),
+                "reordered" => refs.as_array_mut().unwrap().swap(0,1),
+                _ => unreachable!(),
+            }
+            assert!(intake::admission::verify_after(post, &key, &manifest, &bad, 0, wal).is_err(),"{change}");
+        }
+    }
     let reserve = post
         .open_reserves()
         .get(&("kalshi".into(), ACCOUNT.into(), client.clone()))
@@ -555,6 +643,11 @@ fn first_order(through: Option<bool>, armed: bool, refused: bool) -> Result<(), 
         assert_eq!(hold["funding_seq"], after - 1);
         let path = &hold["continuation"];
         assert_eq!(path["predecessor"]["seq"], cut);
+        let instruction = &path["instructions"][0];
+        assert_eq!(instruction["decision"], path["predecessor"]);
+        assert_eq!(instruction["leg"], 0);
+        assert_eq!(instruction["cut"], after);
+        assert_eq!(instruction["reports"], json!([wal, after - 1]));
         assert_eq!(path["open_intents"], json!([]));
         assert_eq!(path["events"][1][1][0]["intent"]["decision_leg"], json!([cut, 0]));
         assert_eq!(path["events"][1][1][0]["outcome"], "pre_send_refused");
@@ -590,6 +683,11 @@ fn first_order(through: Option<bool>, armed: bool, refused: bool) -> Result<(), 
     assert_eq!(replay.receipt()?, journal.receipt()?);
     let trials = replay.release_trials()?;
     assert_eq!(trials.len(), 1);
+    if direct {
+        let t = &current["alternatives"][0]["transport"];
+        assert_eq!(json!(trials[0].treatment), t["paid"]["treatment"]);
+        assert_eq!(json!(trials[0].arm), t["paid"]["arm"]);
+    }
     assert!(!trials[0].success && trials[0].observed_at != u64::MAX);
     assert_eq!(replay.desk().view().open_reserves().len(),usize::from(!refused));
     let result=replay.receipt()?;
@@ -606,7 +704,7 @@ fn first_order(through: Option<bool>, armed: bool, refused: bool) -> Result<(), 
         assert_eq!(path["predecessor"]["seq"], cut);
         assert_eq!(path["events"][0][0], wal);
         let next = next.ok_or_else(|| format!("fresh decision refused: {:?}",rows.iter().rev().take(2).collect::<Vec<_>>()))?;
-        assert_eq!(next.input_identity["issue"], successor_cut - 1);
+        assert_eq!(next.input_identity["sources"]["issues"][0]["seq"], successor_cut - 1);
         assert_eq!(next.input_identity["continuation_sha256"], json!(persistence::input_identity_digest(path)?));
         let mut forged = next.clone();
         forged.input_identity["continuation_sha256"] = json!([0]);
@@ -618,6 +716,20 @@ fn first_order(through: Option<bool>, armed: bool, refused: bool) -> Result<(), 
         assert_eq!(journal.receipt()?, replay.receipt()?);
         assert_eq!(journal.receipt()?["continuation"]["predecessor"]["seq"], successor_cut);
         assert!(journal.select()?.0.is_none());
+        // Once a fresh comparison has won, its lease can still expire
+        // before the first WAL. Keep the same consumer and custody history.
+        let expired = next.activation.as_ref().unwrap().manifest.deadline_monotonic_ns;
+        append(&writer, expired, frame("kraken", "rest/ticker", "",
+            json!({"error":[],"result":{"XETHZUSD":{"a":["1456.01","1","1.00"],"b":["1456.00","1","1.00"]}}})));
+        let after_expiry = journal.catch_up()?;
+        let outcome = journal.dispatch(successor_cut)?;
+        assert_eq!(outcome["decision"], "reprice");
+        assert_eq!(outcome["durable_intents"], 0);
+        assert_eq!(outcome["observed_through"], after_expiry);
+        assert!(journal.dispatch(successor_cut).is_err());
+        assert!(journal.select()?.0.is_none());
+        replay.catch_up()?;
+        assert_eq!(journal.receipt()?, replay.receipt()?);
     } else {assert_eq!(result["realized_paths"],json!([]));}
     writer.close("test").unwrap();
     std::fs::remove_dir_all(dir).unwrap();

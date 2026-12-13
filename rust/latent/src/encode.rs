@@ -401,6 +401,10 @@ impl Builder {
     /// Every byte participates, including repeated blocks and trailing NULs. Absolute
     /// block coordinates preserve word order without relying on catalog identifiers.
     fn content(&mut self, bytes: &[u8]) {
+        self.content_field(bytes, 0.0);
+    }
+
+    fn content_field(&mut self, bytes: &[u8], field: f32) {
         for (i, chunk) in bytes.chunks(8).enumerate() {
             let mut at = [0.0; MEMBER];
             for (slot, b) in at.iter_mut().zip(i.to_le_bytes()) {
@@ -411,6 +415,7 @@ impl Builder {
             }
             at[16] = count_of(chunk.len());
             at[17] = count_of(bytes.len());
+            at[18] = field;
             self.members.push(Member {
                 set: Set::Content,
                 at,
@@ -422,9 +427,9 @@ impl Builder {
         &mut self,
         p: &Param,
         subject: &Subject,
-        wall: &Mag,
+        wall: Option<&Mag>,
     ) -> Result<(), EncodingOverflow> {
-        self.member(Set::Params, &term(p, subject, Some(wall))?);
+        self.member(Set::Params, &term(p, subject, wall)?);
         match &p.value {
             ParamValue::Inline { text, .. } => self.content(text.bytes()),
             ParamValue::Legs { items } => {
@@ -456,6 +461,27 @@ impl Builder {
     }
 }
 
+/// Historical catalogs provide declarations without a prospective receipt
+/// clock. In that case all instant coordinates have their missing-time bit.
+pub(crate) fn declaration(
+    params: &[Param],
+    legs: &[Leg],
+    subject: &Subject,
+    since_ns: Option<&Int>,
+    wall: Option<&Mag>,
+) -> Result<Encoded, EncodingOverflow> {
+    let mut b = Builder::new(Kind::ListingDeclared, subject, since_ns);
+    b.push(count_of(params.len()));
+    b.push(count_of(legs.len()));
+    for p in params {
+        b.parameter(p, subject, wall)?;
+    }
+    for leg in legs {
+        b.member(Set::Legs, &leg_row(leg));
+    }
+    b.finish()
+}
+
 /// Encode one canonical `view::Event` for `subject` at host `stamp`.
 pub(crate) fn event(
     ev: &Event,
@@ -467,22 +493,13 @@ pub(crate) fn event(
     let wall = Mag::from_u64(stamp.wall_ns);
     match ev {
         Event::ListingDeclared { params, legs, .. } => {
-            let mut b = Builder::new(Kind::ListingDeclared, subject, since_ns);
-            b.push(count_of(params.len()));
-            b.push(count_of(legs.len()));
-            for p in params {
-                b.parameter(p, subject, &wall)?;
-            }
-            for leg in legs {
-                b.member(Set::Legs, &leg_row(leg));
-            }
-            b.finish()
+            declaration(params, legs, subject, since_ns, Some(&wall))
         }
         Event::AgreementTerms { params, .. } => {
             let mut b = Builder::new(Kind::AgreementTerms, subject, since_ns);
             b.push(count_of(params.len()));
             for p in params {
-                b.parameter(p, subject, &wall)?;
+                b.parameter(p, subject, Some(&wall))?;
             }
             b.finish()
         }
@@ -628,12 +645,23 @@ pub(crate) fn event(
             unit,
             basis,
             preliminary,
+            label,
+            stated_underlying,
             ..
         } => {
             let mut b = Builder::new(Kind::Determination, subject, since_ns);
             b.valued(value, unit);
             b.extend(&basis_bits(*basis));
             b.flag(*preliminary);
+            // The issuer can report the same award for different fixings.
+            // Preserve the published spelling, numeric value and their
+            // presence independently, only on receipt of the determination.
+            b.content(label.as_bytes());
+            b.flag(stated_underlying.is_some());
+            if let Some(report) = stated_underlying {
+                b.opt_q(report.value.as_ref());
+                b.content_field(report.text.as_bytes(), 1.0);
+            }
             b.finish()
         }
         Event::SettlementFinalized { .. } => {

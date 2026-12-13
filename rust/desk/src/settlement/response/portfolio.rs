@@ -18,47 +18,98 @@ pub(in crate::settlement) struct Portfolio {
 }
 
 impl Portfolio {
+    pub(in crate::settlement) fn recovery_terms(&self) -> (u64, Option<&str>) {
+        (
+            self.horizon_ns,
+            self.transport.as_ref().map(|t| t.opportunity_cost.as_str()),
+        )
+    }
+
+    pub(in crate::settlement) fn ceilings(&self) -> Result<Option<serde_json::Value>, String> {
+        self.transport
+            .as_ref()
+            .map(transport::Transfer::ceilings)
+            .transpose()
+    }
+
     pub(in crate::settlement) fn has_transport(&self) -> bool {
         self.transport.is_some()
     }
-    pub(in crate::settlement) fn generated(&self) -> bool {
+    fn generated(&self) -> bool {
         self.orders.is_empty()
             && self.groups.is_empty()
             && self.scenarios.is_empty()
             && (self.recovery_drift.is_none() || self.transport.is_some())
     }
+    pub(in crate::settlement) fn check_generated(&self, condition: &str) -> Result<(), String> {
+        if !self.generated() || self.estimator_sha256 == [0; 32] || self.horizon_ns == 0 {
+            return Err("ambiguous discovery portfolio".into());
+        }
+        time_in_force(condition)?;
+        check_transport(
+            self.transport.as_ref(),
+            self.horizon_ns,
+            self.recovery_drift.as_deref(),
+        )
+    }
+
+    /// All limits on a native sweep use the same touch and original book
+    /// lineage for a given claim, route and side. The actual ordered tickets
+    /// and all combinations stay in the manifest for valuation and replay.
+    pub(in crate::settlement) fn sweep_evidence(
+        &self,
+        view: &View,
+        domain: &NativeDomain,
+        menu: &intake::forecast::PublicMenu,
+        condition: &str,
+    ) -> Result<Vec<u64>, String> {
+        use std::collections::btree_map::{BTreeMap, Entry};
+        self.check_generated(condition)?;
+        let mut receipts = BTreeSet::new();
+        let mut sides = BTreeMap::new();
+        let may_rest = !self.has_transport()
+            && time_in_force(condition)? == intake::order_wire::TimeInForce::GoodTillCanceled;
+        for ticket in &menu.orders {
+            let slot = (ticket.claim, ticket.origin.as_str(), ticket.buy);
+            let (seq, touch) = match sides.entry(slot) {
+                Entry::Occupied(e) => e.into_mut(),
+                Entry::Vacant(e) => {
+                    let order = Order::public(ticket, menu, domain, condition);
+                    let (_, book) = order.quoted(view, domain)?;
+                    cite_book(&mut receipts, &book, Some(ticket.book_seq))?;
+                    let side = if ticket.buy { Side::Sell } else { Side::Buy };
+                    let price = book.touch(side).map(|(price, _)| price);
+                    e.insert((book.authority.cut, price))
+                }
+            };
+            if *seq != ticket.book_seq || !number(&ticket.quantity)?.is_positive() {
+                return Err("unbound sweep ticket".into());
+            }
+            let price = number(&ticket.limit)?;
+            if !may_rest && !crosses(ticket.buy, &price, touch.as_ref()) {
+                return Err("nonmarketable sweep ticket".into());
+            }
+        }
+        Ok(receipts.into_iter().collect())
+    }
+
     // A variable roster is lifted from public declarations inside derive(),
     // then sealed in the manifest. No caller can amend the level, quantity,
     // membership or term evidence on the way to the activation boundary.
     pub(in crate::settlement) fn realize_roster(
         &self,
         m: &intake::forecast::PublicMenu,
-        grades: usize,
+        domain: &NativeDomain,
         condition: &str,
     ) -> Result<Option<Design>, String> {
-        if !self.generated() || self.estimator_sha256 == [0; 32] || self.horizon_ns == 0 {
-            return Err("ambiguous discovery portfolio".into());
-        }
-        time_in_force(condition)?;
-        if let Some(t) = &self.transport {
-            t.check(self.horizon_ns)?;
-        }
+        self.check_generated(condition)?;
         if m.orders.is_empty() && m.alternatives.is_empty() {
             return Ok(None);
         }
         let orders = m
             .orders
             .iter()
-            .map(|leg| Order {
-                claim: leg.claim,
-                origin: leg.origin.clone(),
-                buy: leg.buy,
-                limit: leg.limit.clone(),
-                quantity: leg.quantity.clone(),
-                condition: condition.into(),
-                rest_until_ns: None,
-                reduce_only: false,
-            })
+            .map(|leg| Order::public(leg, m, domain, condition))
             .collect();
         let menu = Self {
             orders,
@@ -69,7 +120,7 @@ impl Portfolio {
             estimator_sha256: self.estimator_sha256,
             recovery_drift: self.recovery_drift.clone(),
         };
-        let mut design = menu.design(grades)?;
+        let mut design = menu.design(domain.rows.len())?;
         for (index, b) in design.baskets.iter_mut().enumerate() {
             // Cohorts track the public rule and its execution shape. Rank
             // alone cannot transfer a singleton's fills to a portfolio.
@@ -214,5 +265,26 @@ impl Portfolio {
             horizon_ns: self.horizon_ns,
             baskets,
         })
+    }
+}
+
+impl Order {
+    fn public(
+        leg: &intake::forecast::PublicOrder,
+        m: &intake::forecast::PublicMenu,
+        domain: &NativeDomain,
+        condition: &str,
+    ) -> Self {
+        Self {
+            claim: leg.claim,
+            delivery: m.delivery(domain, leg.claim).cloned(),
+            origin: leg.origin.clone(),
+            buy: leg.buy,
+            limit: leg.limit.clone(),
+            quantity: leg.quantity.clone(),
+            condition: condition.into(),
+            rest_until_ns: None,
+            reduce_only: false,
+        }
     }
 }

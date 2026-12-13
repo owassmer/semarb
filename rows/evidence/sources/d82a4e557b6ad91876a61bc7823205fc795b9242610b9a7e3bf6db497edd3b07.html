@@ -1,0 +1,1819 @@
+
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <!-- Google Consent Mode v2 - must initialize before GTM -->
+<script>
+    window.dataLayer = window.dataLayer || [];
+    function gtag() { dataLayer.push(arguments); }
+
+</script>
+<!-- Google Tag Manager -->
+<script>(function(w,d,s,l,i){w[l]=w[l]||[];w[l].push({'gtm.start':
+new Date().getTime(),event:'gtm.js'});var f=d.getElementsByTagName(s)[0],
+j=d.createElement(s),dl=l!='dataLayer'?'&l='+l:'';j.async=true;j.src=
+'https://www.googletagmanager.com/gtm.js?id='+i+dl;f.parentNode.insertBefore(j,f);
+})(window,document,'script','dataLayer','GTM-W59BBZV');</script>
+<!-- End Google Tag Manager -->
+
+    <meta charset="utf-8">
+    <meta http-equiv="X-UA-Compatible" content="IE=edge">
+    <meta name="viewport" content="width=device-width,initial-scale=1.0">
+    <title>Equity vs. Index Options</title>
+    <link rel="canonical" href="https://www.optionseducation.org/advancedconcepts/equity-vs-index-options">
+    <meta name="description" content="Explore the distinctions between equity and index options on OIC: settlement types, market tactics, and how volatility shapes option pricing in a concise guide.">
+    <meta property="og:title" content="Equity vs. Index Options">
+    <meta property="og:description" content="Explore the distinctions between equity and index options on OIC: settlement types, market tactics, and how volatility shapes option pricing in a concise guide.">
+    <meta property="og:url" content="https://www.optionseducation.org/advancedconcepts/equity-vs-index-options">
+<meta property="og:type" content="website">
+    <meta property="twitter:title" content="Equity vs. Index Options">
+    <meta property="twitter:description" content="Explore the distinctions between equity and index options on OIC: settlement types, market tactics, and how volatility shapes option pricing in a concise guide.">
+    <script type="application/ld&#x2B;json">
+        {"@context":"https://schema.org","@type":"WebPage","name":"Equity vs. Index Options","description":"Explore the distinctions between equity and index options on OIC: settlement types, market tactics, and how volatility shapes option pricing in a concise guide.","url":"https://www.optionseducation.org/advancedconcepts/equity-vs-index-options","sourceOrganization":{"@type":"Organization"}}
+    </script>
+
+
+
+    <link href="/thirdparty/pro.fontawesome.com/v5.6.3/css/all.subset.css?v=9695xK_mWG8g4uOF1jQmdBjyidxUmrYRR2SvvVky-RA" rel="stylesheet">
+<style>
+	/* cyrillic-ext */
+	@font-face {
+		font-family: 'Lora';
+		font-style: italic;
+		font-weight: 400;
+		src: url('https://fonts.gstatic.com/s/lora/v15/0QI8MX1D_JOuMw_hLdO6T2wV9KnW-MoFoqJ2nOeZ.woff2') format('woff2');
+		unicode-range: U+0460-052F, U+1C80-1C88, U+20B4, U+2DE0-2DFF, U+A640-A69F, U+FE2E-FE2F;
+	}
+	/* cyrillic */
+	@font-face {
+		font-family: 'Lora';
+		font-style: italic;
+		font-weight: 400;
+		src: url('https://fonts.gstatic.com/s/lora/v15/0QI8MX1D_JOuMw_hLdO6T2wV9KnW-MoFoqt2nOeZ.woff2') format('woff2');
+		unicode-range: U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+	}
+	/* vietnamese */
+	@font-face {
+		font-family: 'Lora';
+		font-style: italic;
+		font-weight: 400;
+		src: url('https://fonts.gstatic.com/s/lora/v15/0QI8MX1D_JOuMw_hLdO6T2wV9KnW-MoFoqB2nOeZ.woff2') format('woff2');
+		unicode-range: U+0102-0103, U+0110-0111, U+0128-0129, U+0168-0169, U+01A0-01A1, U+01AF-01B0, U+1EA0-1EF9, U+20AB;
+	}
+	/* latin-ext */
+	@font-face {
+		font-family: 'Lora';
+		font-style: italic;
+		font-weight: 400;
+		src: url('https://fonts.gstatic.com/s/lora/v15/0QI8MX1D_JOuMw_hLdO6T2wV9KnW-MoFoqF2nOeZ.woff2') format('woff2');
+		unicode-range: U+0100-024F, U+0259, U+1E00-1EFF, U+2020, U+20A0-20AB, U+20AD-20CF, U+2113, U+2C60-2C7F, U+A720-A7FF;
+	}
+	/* latin */
+	@font-face {
+		font-family: 'Lora';
+		font-style: italic;
+		font-weight: 400;
+		src: url('https://fonts.gstatic.com/s/lora/v15/0QI8MX1D_JOuMw_hLdO6T2wV9KnW-MoFoq92nA.woff2') format('woff2');
+		unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+2074, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+	}
+	/* cyrillic-ext */
+	@font-face {
+		font-family: 'Lora';
+		font-style: italic;
+		font-weight: 700;
+		src: url('https://fonts.gstatic.com/s/lora/v15/0QI8MX1D_JOuMw_hLdO6T2wV9KnW-C0CoqJ2nOeZ.woff2') format('woff2');
+		unicode-range: U+0460-052F, U+1C80-1C88, U+20B4, U+2DE0-2DFF, U+A640-A69F, U+FE2E-FE2F;
+	}
+	/* cyrillic */
+	@font-face {
+		font-family: 'Lora';
+		font-style: italic;
+		font-weight: 700;
+		src: url('https://fonts.gstatic.com/s/lora/v15/0QI8MX1D_JOuMw_hLdO6T2wV9KnW-C0Coqt2nOeZ.woff2') format('woff2');
+		unicode-range: U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+	}
+	/* vietnamese */
+	@font-face {
+		font-family: 'Lora';
+		font-style: italic;
+		font-weight: 700;
+		src: url('https://fonts.gstatic.com/s/lora/v15/0QI8MX1D_JOuMw_hLdO6T2wV9KnW-C0CoqB2nOeZ.woff2') format('woff2');
+		unicode-range: U+0102-0103, U+0110-0111, U+0128-0129, U+0168-0169, U+01A0-01A1, U+01AF-01B0, U+1EA0-1EF9, U+20AB;
+	}
+	/* latin-ext */
+	@font-face {
+		font-family: 'Lora';
+		font-style: italic;
+		font-weight: 700;
+		src: url('https://fonts.gstatic.com/s/lora/v15/0QI8MX1D_JOuMw_hLdO6T2wV9KnW-C0CoqF2nOeZ.woff2') format('woff2');
+		unicode-range: U+0100-024F, U+0259, U+1E00-1EFF, U+2020, U+20A0-20AB, U+20AD-20CF, U+2113, U+2C60-2C7F, U+A720-A7FF;
+	}
+	/* latin */
+	@font-face {
+		font-family: 'Lora';
+		font-style: italic;
+		font-weight: 700;
+		src: url('https://fonts.gstatic.com/s/lora/v15/0QI8MX1D_JOuMw_hLdO6T2wV9KnW-C0Coq92nA.woff2') format('woff2');
+		unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+2074, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+	}
+	/* cyrillic-ext */
+	@font-face {
+		font-family: 'Lora';
+		font-style: normal;
+		font-weight: 400;
+		src: url('https://fonts.gstatic.com/s/lora/v15/0QI6MX1D_JOuGQbT0gvTJPa787weuxJMkq1umA.woff2') format('woff2');
+		unicode-range: U+0460-052F, U+1C80-1C88, U+20B4, U+2DE0-2DFF, U+A640-A69F, U+FE2E-FE2F;
+	}
+	/* cyrillic */
+	@font-face {
+		font-family: 'Lora';
+		font-style: normal;
+		font-weight: 400;
+		src: url('https://fonts.gstatic.com/s/lora/v15/0QI6MX1D_JOuGQbT0gvTJPa787weuxJFkq1umA.woff2') format('woff2');
+		unicode-range: U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+	}
+	/* vietnamese */
+	@font-face {
+		font-family: 'Lora';
+		font-style: normal;
+		font-weight: 400;
+		src: url('https://fonts.gstatic.com/s/lora/v15/0QI6MX1D_JOuGQbT0gvTJPa787weuxJOkq1umA.woff2') format('woff2');
+		unicode-range: U+0102-0103, U+0110-0111, U+0128-0129, U+0168-0169, U+01A0-01A1, U+01AF-01B0, U+1EA0-1EF9, U+20AB;
+	}
+	/* latin-ext */
+	@font-face {
+		font-family: 'Lora';
+		font-style: normal;
+		font-weight: 400;
+		src: url('https://fonts.gstatic.com/s/lora/v15/0QI6MX1D_JOuGQbT0gvTJPa787weuxJPkq1umA.woff2') format('woff2');
+		unicode-range: U+0100-024F, U+0259, U+1E00-1EFF, U+2020, U+20A0-20AB, U+20AD-20CF, U+2113, U+2C60-2C7F, U+A720-A7FF;
+	}
+	/* latin */
+	@font-face {
+		font-family: 'Lora';
+		font-style: normal;
+		font-weight: 400;
+		src: url('https://fonts.gstatic.com/s/lora/v15/0QI6MX1D_JOuGQbT0gvTJPa787weuxJBkq0.woff2') format('woff2');
+		unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+2074, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+	}
+	/* cyrillic-ext */
+	@font-face {
+		font-family: 'Lora';
+		font-style: normal;
+		font-weight: 700;
+		src: url('https://fonts.gstatic.com/s/lora/v15/0QI6MX1D_JOuGQbT0gvTJPa787z5vBJMkq1umA.woff2') format('woff2');
+		unicode-range: U+0460-052F, U+1C80-1C88, U+20B4, U+2DE0-2DFF, U+A640-A69F, U+FE2E-FE2F;
+	}
+	/* cyrillic */
+	@font-face {
+		font-family: 'Lora';
+		font-style: normal;
+		font-weight: 700;
+		src: url('https://fonts.gstatic.com/s/lora/v15/0QI6MX1D_JOuGQbT0gvTJPa787z5vBJFkq1umA.woff2') format('woff2');
+		unicode-range: U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+	}
+	/* vietnamese */
+	@font-face {
+		font-family: 'Lora';
+		font-style: normal;
+		font-weight: 700;
+		src: url('https://fonts.gstatic.com/s/lora/v15/0QI6MX1D_JOuGQbT0gvTJPa787z5vBJOkq1umA.woff2') format('woff2');
+		unicode-range: U+0102-0103, U+0110-0111, U+0128-0129, U+0168-0169, U+01A0-01A1, U+01AF-01B0, U+1EA0-1EF9, U+20AB;
+	}
+	/* latin-ext */
+	@font-face {
+		font-family: 'Lora';
+		font-style: normal;
+		font-weight: 700;
+		src: url('https://fonts.gstatic.com/s/lora/v15/0QI6MX1D_JOuGQbT0gvTJPa787z5vBJPkq1umA.woff2') format('woff2');
+		unicode-range: U+0100-024F, U+0259, U+1E00-1EFF, U+2020, U+20A0-20AB, U+20AD-20CF, U+2113, U+2C60-2C7F, U+A720-A7FF;
+	}
+	/* latin */
+	@font-face {
+		font-family: 'Lora';
+		font-style: normal;
+		font-weight: 700;
+		src: url('https://fonts.gstatic.com/s/lora/v15/0QI6MX1D_JOuGQbT0gvTJPa787z5vBJBkq0.woff2') format('woff2');
+		unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+2074, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+	}
+	/* cyrillic-ext */
+	@font-face {
+		font-family: 'Montserrat';
+		font-style: italic;
+		font-weight: 100;
+		src: local('Montserrat Thin Italic'), local('Montserrat-ThinItalic'), url('https://fonts.gstatic.com/s/montserrat/v14/JTUOjIg1_i6t8kCHKm459WxZqh7p29NNpQ.woff2') format('woff2');
+		unicode-range: U+0460-052F, U+1C80-1C88, U+20B4, U+2DE0-2DFF, U+A640-A69F, U+FE2E-FE2F;
+	}
+	/* cyrillic */
+	@font-face {
+		font-family: 'Montserrat';
+		font-style: italic;
+		font-weight: 100;
+		src: local('Montserrat Thin Italic'), local('Montserrat-ThinItalic'), url('https://fonts.gstatic.com/s/montserrat/v14/JTUOjIg1_i6t8kCHKm459WxZqh7g29NNpQ.woff2') format('woff2');
+		unicode-range: U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+	}
+	/* vietnamese */
+	@font-face {
+		font-family: 'Montserrat';
+		font-style: italic;
+		font-weight: 100;
+		src: local('Montserrat Thin Italic'), local('Montserrat-ThinItalic'), url('https://fonts.gstatic.com/s/montserrat/v14/JTUOjIg1_i6t8kCHKm459WxZqh7r29NNpQ.woff2') format('woff2');
+		unicode-range: U+0102-0103, U+0110-0111, U+0128-0129, U+0168-0169, U+01A0-01A1, U+01AF-01B0, U+1EA0-1EF9, U+20AB;
+	}
+	/* latin-ext */
+	@font-face {
+		font-family: 'Montserrat';
+		font-style: italic;
+		font-weight: 100;
+		src: local('Montserrat Thin Italic'), local('Montserrat-ThinItalic'), url('https://fonts.gstatic.com/s/montserrat/v14/JTUOjIg1_i6t8kCHKm459WxZqh7q29NNpQ.woff2') format('woff2');
+		unicode-range: U+0100-024F, U+0259, U+1E00-1EFF, U+2020, U+20A0-20AB, U+20AD-20CF, U+2113, U+2C60-2C7F, U+A720-A7FF;
+	}
+	/* latin */
+	@font-face {
+		font-family: 'Montserrat';
+		font-style: italic;
+		font-weight: 100;
+		src: local('Montserrat Thin Italic'), local('Montserrat-ThinItalic'), url('https://fonts.gstatic.com/s/montserrat/v14/JTUOjIg1_i6t8kCHKm459WxZqh7k29M.woff2') format('woff2');
+		unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+2074, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+	}
+	/* cyrillic-ext */
+	@font-face {
+		font-family: 'Montserrat';
+		font-style: italic;
+		font-weight: 200;
+		src: local('Montserrat ExtraLight Italic'), local('Montserrat-ExtraLightItalic'), url('https://fonts.gstatic.com/s/montserrat/v14/JTUPjIg1_i6t8kCHKm459WxZBg_z8fZwnCo.woff2') format('woff2');
+		unicode-range: U+0460-052F, U+1C80-1C88, U+20B4, U+2DE0-2DFF, U+A640-A69F, U+FE2E-FE2F;
+	}
+	/* cyrillic */
+	@font-face {
+		font-family: 'Montserrat';
+		font-style: italic;
+		font-weight: 200;
+		src: local('Montserrat ExtraLight Italic'), local('Montserrat-ExtraLightItalic'), url('https://fonts.gstatic.com/s/montserrat/v14/JTUPjIg1_i6t8kCHKm459WxZBg_z-PZwnCo.woff2') format('woff2');
+		unicode-range: U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+	}
+	/* vietnamese */
+	@font-face {
+		font-family: 'Montserrat';
+		font-style: italic;
+		font-weight: 200;
+		src: local('Montserrat ExtraLight Italic'), local('Montserrat-ExtraLightItalic'), url('https://fonts.gstatic.com/s/montserrat/v14/JTUPjIg1_i6t8kCHKm459WxZBg_z8_ZwnCo.woff2') format('woff2');
+		unicode-range: U+0102-0103, U+0110-0111, U+0128-0129, U+0168-0169, U+01A0-01A1, U+01AF-01B0, U+1EA0-1EF9, U+20AB;
+	}
+	/* latin-ext */
+	@font-face {
+		font-family: 'Montserrat';
+		font-style: italic;
+		font-weight: 200;
+		src: local('Montserrat ExtraLight Italic'), local('Montserrat-ExtraLightItalic'), url('https://fonts.gstatic.com/s/montserrat/v14/JTUPjIg1_i6t8kCHKm459WxZBg_z8vZwnCo.woff2') format('woff2');
+		unicode-range: U+0100-024F, U+0259, U+1E00-1EFF, U+2020, U+20A0-20AB, U+20AD-20CF, U+2113, U+2C60-2C7F, U+A720-A7FF;
+	}
+	/* latin */
+	@font-face {
+		font-family: 'Montserrat';
+		font-style: italic;
+		font-weight: 200;
+		src: local('Montserrat ExtraLight Italic'), local('Montserrat-ExtraLightItalic'), url('https://fonts.gstatic.com/s/montserrat/v14/JTUPjIg1_i6t8kCHKm459WxZBg_z_PZw.woff2') format('woff2');
+		unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+2074, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+	}
+	/* cyrillic-ext */
+	@font-face {
+		font-family: 'Montserrat';
+		font-style: italic;
+		font-weight: 300;
+		src: local('Montserrat Light Italic'), local('Montserrat-LightItalic'), url('https://fonts.gstatic.com/s/montserrat/v14/JTUPjIg1_i6t8kCHKm459WxZYgzz8fZwnCo.woff2') format('woff2');
+		unicode-range: U+0460-052F, U+1C80-1C88, U+20B4, U+2DE0-2DFF, U+A640-A69F, U+FE2E-FE2F;
+	}
+	/* cyrillic */
+	@font-face {
+		font-family: 'Montserrat';
+		font-style: italic;
+		font-weight: 300;
+		src: local('Montserrat Light Italic'), local('Montserrat-LightItalic'), url('https://fonts.gstatic.com/s/montserrat/v14/JTUPjIg1_i6t8kCHKm459WxZYgzz-PZwnCo.woff2') format('woff2');
+		unicode-range: U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+	}
+	/* vietnamese */
+	@font-face {
+		font-family: 'Montserrat';
+		font-style: italic;
+		font-weight: 300;
+		src: local('Montserrat Light Italic'), local('Montserrat-LightItalic'), url('https://fonts.gstatic.com/s/montserrat/v14/JTUPjIg1_i6t8kCHKm459WxZYgzz8_ZwnCo.woff2') format('woff2');
+		unicode-range: U+0102-0103, U+0110-0111, U+0128-0129, U+0168-0169, U+01A0-01A1, U+01AF-01B0, U+1EA0-1EF9, U+20AB;
+	}
+	/* latin-ext */
+	@font-face {
+		font-family: 'Montserrat';
+		font-style: italic;
+		font-weight: 300;
+		src: local('Montserrat Light Italic'), local('Montserrat-LightItalic'), url('https://fonts.gstatic.com/s/montserrat/v14/JTUPjIg1_i6t8kCHKm459WxZYgzz8vZwnCo.woff2') format('woff2');
+		unicode-range: U+0100-024F, U+0259, U+1E00-1EFF, U+2020, U+20A0-20AB, U+20AD-20CF, U+2113, U+2C60-2C7F, U+A720-A7FF;
+	}
+	/* latin */
+	@font-face {
+		font-family: 'Montserrat';
+		font-style: italic;
+		font-weight: 300;
+		src: local('Montserrat Light Italic'), local('Montserrat-LightItalic'), url('https://fonts.gstatic.com/s/montserrat/v14/JTUPjIg1_i6t8kCHKm459WxZYgzz_PZw.woff2') format('woff2');
+		unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+2074, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+	}
+	/* cyrillic-ext */
+	@font-face {
+		font-family: 'Montserrat';
+		font-style: normal;
+		font-weight: 100;
+		src: local('Montserrat Thin'), local('Montserrat-Thin'), url('https://fonts.gstatic.com/s/montserrat/v14/JTUQjIg1_i6t8kCHKm45_QpRxC7mw9c.woff2') format('woff2');
+		unicode-range: U+0460-052F, U+1C80-1C88, U+20B4, U+2DE0-2DFF, U+A640-A69F, U+FE2E-FE2F;
+	}
+	/* cyrillic */
+	@font-face {
+		font-family: 'Montserrat';
+		font-style: normal;
+		font-weight: 100;
+		src: local('Montserrat Thin'), local('Montserrat-Thin'), url('https://fonts.gstatic.com/s/montserrat/v14/JTUQjIg1_i6t8kCHKm45_QpRzS7mw9c.woff2') format('woff2');
+		unicode-range: U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+	}
+	/* vietnamese */
+	@font-face {
+		font-family: 'Montserrat';
+		font-style: normal;
+		font-weight: 100;
+		src: local('Montserrat Thin'), local('Montserrat-Thin'), url('https://fonts.gstatic.com/s/montserrat/v14/JTUQjIg1_i6t8kCHKm45_QpRxi7mw9c.woff2') format('woff2');
+		unicode-range: U+0102-0103, U+0110-0111, U+0128-0129, U+0168-0169, U+01A0-01A1, U+01AF-01B0, U+1EA0-1EF9, U+20AB;
+	}
+	/* latin-ext */
+	@font-face {
+		font-family: 'Montserrat';
+		font-style: normal;
+		font-weight: 100;
+		src: local('Montserrat Thin'), local('Montserrat-Thin'), url('https://fonts.gstatic.com/s/montserrat/v14/JTUQjIg1_i6t8kCHKm45_QpRxy7mw9c.woff2') format('woff2');
+		unicode-range: U+0100-024F, U+0259, U+1E00-1EFF, U+2020, U+20A0-20AB, U+20AD-20CF, U+2113, U+2C60-2C7F, U+A720-A7FF;
+	}
+	/* latin */
+	@font-face {
+		font-family: 'Montserrat';
+		font-style: normal;
+		font-weight: 100;
+		src: local('Montserrat Thin'), local('Montserrat-Thin'), url('https://fonts.gstatic.com/s/montserrat/v14/JTUQjIg1_i6t8kCHKm45_QpRyS7m.woff2') format('woff2');
+		unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+2074, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+	}
+	/* cyrillic-ext */
+	@font-face {
+		font-family: 'Montserrat';
+		font-style: normal;
+		font-weight: 200;
+		src: local('Montserrat ExtraLight'), local('Montserrat-ExtraLight'), url('https://fonts.gstatic.com/s/montserrat/v14/JTURjIg1_i6t8kCHKm45_aZA3gTD_u50.woff2') format('woff2');
+		unicode-range: U+0460-052F, U+1C80-1C88, U+20B4, U+2DE0-2DFF, U+A640-A69F, U+FE2E-FE2F;
+	}
+	/* cyrillic */
+	@font-face {
+		font-family: 'Montserrat';
+		font-style: normal;
+		font-weight: 200;
+		src: local('Montserrat ExtraLight'), local('Montserrat-ExtraLight'), url('https://fonts.gstatic.com/s/montserrat/v14/JTURjIg1_i6t8kCHKm45_aZA3g3D_u50.woff2') format('woff2');
+		unicode-range: U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+	}
+	/* vietnamese */
+	@font-face {
+		font-family: 'Montserrat';
+		font-style: normal;
+		font-weight: 200;
+		src: local('Montserrat ExtraLight'), local('Montserrat-ExtraLight'), url('https://fonts.gstatic.com/s/montserrat/v14/JTURjIg1_i6t8kCHKm45_aZA3gbD_u50.woff2') format('woff2');
+		unicode-range: U+0102-0103, U+0110-0111, U+0128-0129, U+0168-0169, U+01A0-01A1, U+01AF-01B0, U+1EA0-1EF9, U+20AB;
+	}
+	/* latin-ext */
+	@font-face {
+		font-family: 'Montserrat';
+		font-style: normal;
+		font-weight: 200;
+		src: local('Montserrat ExtraLight'), local('Montserrat-ExtraLight'), url('https://fonts.gstatic.com/s/montserrat/v14/JTURjIg1_i6t8kCHKm45_aZA3gfD_u50.woff2') format('woff2');
+		unicode-range: U+0100-024F, U+0259, U+1E00-1EFF, U+2020, U+20A0-20AB, U+20AD-20CF, U+2113, U+2C60-2C7F, U+A720-A7FF;
+	}
+	/* latin */
+	@font-face {
+		font-family: 'Montserrat';
+		font-style: normal;
+		font-weight: 200;
+		src: local('Montserrat ExtraLight'), local('Montserrat-ExtraLight'), url('https://fonts.gstatic.com/s/montserrat/v14/JTURjIg1_i6t8kCHKm45_aZA3gnD_g.woff2') format('woff2');
+		unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+2074, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+	}
+	/* cyrillic-ext */
+	@font-face {
+		font-family: 'Montserrat';
+		font-style: normal;
+		font-weight: 300;
+		src: local('Montserrat Light'), local('Montserrat-Light'), url('https://fonts.gstatic.com/s/montserrat/v14/JTURjIg1_i6t8kCHKm45_cJD3gTD_u50.woff2') format('woff2');
+		unicode-range: U+0460-052F, U+1C80-1C88, U+20B4, U+2DE0-2DFF, U+A640-A69F, U+FE2E-FE2F;
+	}
+	/* cyrillic */
+	@font-face {
+		font-family: 'Montserrat';
+		font-style: normal;
+		font-weight: 300;
+		src: local('Montserrat Light'), local('Montserrat-Light'), url('https://fonts.gstatic.com/s/montserrat/v14/JTURjIg1_i6t8kCHKm45_cJD3g3D_u50.woff2') format('woff2');
+		unicode-range: U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+	}
+	/* vietnamese */
+	@font-face {
+		font-family: 'Montserrat';
+		font-style: normal;
+		font-weight: 300;
+		src: local('Montserrat Light'), local('Montserrat-Light'), url('https://fonts.gstatic.com/s/montserrat/v14/JTURjIg1_i6t8kCHKm45_cJD3gbD_u50.woff2') format('woff2');
+		unicode-range: U+0102-0103, U+0110-0111, U+0128-0129, U+0168-0169, U+01A0-01A1, U+01AF-01B0, U+1EA0-1EF9, U+20AB;
+	}
+	/* latin-ext */
+	@font-face {
+		font-family: 'Montserrat';
+		font-style: normal;
+		font-weight: 300;
+		src: local('Montserrat Light'), local('Montserrat-Light'), url('https://fonts.gstatic.com/s/montserrat/v14/JTURjIg1_i6t8kCHKm45_cJD3gfD_u50.woff2') format('woff2');
+		unicode-range: U+0100-024F, U+0259, U+1E00-1EFF, U+2020, U+20A0-20AB, U+20AD-20CF, U+2113, U+2C60-2C7F, U+A720-A7FF;
+	}
+	/* latin */
+	@font-face {
+		font-family: 'Montserrat';
+		font-style: normal;
+		font-weight: 300;
+		src: local('Montserrat Light'), local('Montserrat-Light'), url('https://fonts.gstatic.com/s/montserrat/v14/JTURjIg1_i6t8kCHKm45_cJD3gnD_g.woff2') format('woff2');
+		unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+2074, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+	}
+	/* cyrillic-ext */
+	@font-face {
+		font-family: 'Montserrat';
+		font-style: normal;
+		font-weight: 400;
+		src: local('Montserrat Regular'), local('Montserrat-Regular'), url('https://fonts.gstatic.com/s/montserrat/v14/JTUSjIg1_i6t8kCHKm459WRhyzbi.woff2') format('woff2');
+		unicode-range: U+0460-052F, U+1C80-1C88, U+20B4, U+2DE0-2DFF, U+A640-A69F, U+FE2E-FE2F;
+	}
+	/* cyrillic */
+	@font-face {
+		font-family: 'Montserrat';
+		font-style: normal;
+		font-weight: 400;
+		src: local('Montserrat Regular'), local('Montserrat-Regular'), url('https://fonts.gstatic.com/s/montserrat/v14/JTUSjIg1_i6t8kCHKm459W1hyzbi.woff2') format('woff2');
+		unicode-range: U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+	}
+	/* vietnamese */
+	@font-face {
+		font-family: 'Montserrat';
+		font-style: normal;
+		font-weight: 400;
+		src: local('Montserrat Regular'), local('Montserrat-Regular'), url('https://fonts.gstatic.com/s/montserrat/v14/JTUSjIg1_i6t8kCHKm459WZhyzbi.woff2') format('woff2');
+		unicode-range: U+0102-0103, U+0110-0111, U+0128-0129, U+0168-0169, U+01A0-01A1, U+01AF-01B0, U+1EA0-1EF9, U+20AB;
+	}
+	/* latin-ext */
+	@font-face {
+		font-family: 'Montserrat';
+		font-style: normal;
+		font-weight: 400;
+		src: local('Montserrat Regular'), local('Montserrat-Regular'), url('https://fonts.gstatic.com/s/montserrat/v14/JTUSjIg1_i6t8kCHKm459Wdhyzbi.woff2') format('woff2');
+		unicode-range: U+0100-024F, U+0259, U+1E00-1EFF, U+2020, U+20A0-20AB, U+20AD-20CF, U+2113, U+2C60-2C7F, U+A720-A7FF;
+	}
+	/* latin */
+	@font-face {
+		font-family: 'Montserrat';
+		font-style: normal;
+		font-weight: 400;
+		src: local('Montserrat Regular'), local('Montserrat-Regular'), url('https://fonts.gstatic.com/s/montserrat/v14/JTUSjIg1_i6t8kCHKm459Wlhyw.woff2') format('woff2');
+		unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+2074, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+	}
+	/* cyrillic-ext */
+	@font-face {
+		font-family: 'Montserrat';
+		font-style: normal;
+		font-weight: 500;
+		src: local('Montserrat Medium'), local('Montserrat-Medium'), url('https://fonts.gstatic.com/s/montserrat/v14/JTURjIg1_i6t8kCHKm45_ZpC3gTD_u50.woff2') format('woff2');
+		unicode-range: U+0460-052F, U+1C80-1C88, U+20B4, U+2DE0-2DFF, U+A640-A69F, U+FE2E-FE2F;
+	}
+	/* cyrillic */
+	@font-face {
+		font-family: 'Montserrat';
+		font-style: normal;
+		font-weight: 500;
+		src: local('Montserrat Medium'), local('Montserrat-Medium'), url('https://fonts.gstatic.com/s/montserrat/v14/JTURjIg1_i6t8kCHKm45_ZpC3g3D_u50.woff2') format('woff2');
+		unicode-range: U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+	}
+	/* vietnamese */
+	@font-face {
+		font-family: 'Montserrat';
+		font-style: normal;
+		font-weight: 500;
+		src: local('Montserrat Medium'), local('Montserrat-Medium'), url('https://fonts.gstatic.com/s/montserrat/v14/JTURjIg1_i6t8kCHKm45_ZpC3gbD_u50.woff2') format('woff2');
+		unicode-range: U+0102-0103, U+0110-0111, U+0128-0129, U+0168-0169, U+01A0-01A1, U+01AF-01B0, U+1EA0-1EF9, U+20AB;
+	}
+	/* latin-ext */
+	@font-face {
+		font-family: 'Montserrat';
+		font-style: normal;
+		font-weight: 500;
+		src: local('Montserrat Medium'), local('Montserrat-Medium'), url('https://fonts.gstatic.com/s/montserrat/v14/JTURjIg1_i6t8kCHKm45_ZpC3gfD_u50.woff2') format('woff2');
+		unicode-range: U+0100-024F, U+0259, U+1E00-1EFF, U+2020, U+20A0-20AB, U+20AD-20CF, U+2113, U+2C60-2C7F, U+A720-A7FF;
+	}
+	/* latin */
+	@font-face {
+		font-family: 'Montserrat';
+		font-style: normal;
+		font-weight: 500;
+		src: local('Montserrat Medium'), local('Montserrat-Medium'), url('https://fonts.gstatic.com/s/montserrat/v14/JTURjIg1_i6t8kCHKm45_ZpC3gnD_g.woff2') format('woff2');
+		unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+2074, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+	}
+	/* cyrillic-ext */
+	@font-face {
+		font-family: 'Montserrat';
+		font-style: normal;
+		font-weight: 600;
+		src: local('Montserrat SemiBold'), local('Montserrat-SemiBold'), url('https://fonts.gstatic.com/s/montserrat/v14/JTURjIg1_i6t8kCHKm45_bZF3gTD_u50.woff2') format('woff2');
+		unicode-range: U+0460-052F, U+1C80-1C88, U+20B4, U+2DE0-2DFF, U+A640-A69F, U+FE2E-FE2F;
+	}
+	/* cyrillic */
+	@font-face {
+		font-family: 'Montserrat';
+		font-style: normal;
+		font-weight: 600;
+		src: local('Montserrat SemiBold'), local('Montserrat-SemiBold'), url('https://fonts.gstatic.com/s/montserrat/v14/JTURjIg1_i6t8kCHKm45_bZF3g3D_u50.woff2') format('woff2');
+		unicode-range: U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+	}
+	/* vietnamese */
+	@font-face {
+		font-family: 'Montserrat';
+		font-style: normal;
+		font-weight: 600;
+		src: local('Montserrat SemiBold'), local('Montserrat-SemiBold'), url('https://fonts.gstatic.com/s/montserrat/v14/JTURjIg1_i6t8kCHKm45_bZF3gbD_u50.woff2') format('woff2');
+		unicode-range: U+0102-0103, U+0110-0111, U+0128-0129, U+0168-0169, U+01A0-01A1, U+01AF-01B0, U+1EA0-1EF9, U+20AB;
+	}
+	/* latin-ext */
+	@font-face {
+		font-family: 'Montserrat';
+		font-style: normal;
+		font-weight: 600;
+		src: local('Montserrat SemiBold'), local('Montserrat-SemiBold'), url('https://fonts.gstatic.com/s/montserrat/v14/JTURjIg1_i6t8kCHKm45_bZF3gfD_u50.woff2') format('woff2');
+		unicode-range: U+0100-024F, U+0259, U+1E00-1EFF, U+2020, U+20A0-20AB, U+20AD-20CF, U+2113, U+2C60-2C7F, U+A720-A7FF;
+	}
+	/* latin */
+	@font-face {
+		font-family: 'Montserrat';
+		font-style: normal;
+		font-weight: 600;
+		src: local('Montserrat SemiBold'), local('Montserrat-SemiBold'), url('https://fonts.gstatic.com/s/montserrat/v14/JTURjIg1_i6t8kCHKm45_bZF3gnD_g.woff2') format('woff2');
+		unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+2074, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+	}
+	/* cyrillic-ext */
+	@font-face {
+		font-family: 'Montserrat';
+		font-style: normal;
+		font-weight: 700;
+		src: local('Montserrat Bold'), local('Montserrat-Bold'), url('https://fonts.gstatic.com/s/montserrat/v14/JTURjIg1_i6t8kCHKm45_dJE3gTD_u50.woff2') format('woff2');
+		unicode-range: U+0460-052F, U+1C80-1C88, U+20B4, U+2DE0-2DFF, U+A640-A69F, U+FE2E-FE2F;
+	}
+	/* cyrillic */
+	@font-face {
+		font-family: 'Montserrat';
+		font-style: normal;
+		font-weight: 700;
+		src: local('Montserrat Bold'), local('Montserrat-Bold'), url('https://fonts.gstatic.com/s/montserrat/v14/JTURjIg1_i6t8kCHKm45_dJE3g3D_u50.woff2') format('woff2');
+		unicode-range: U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+	}
+	/* vietnamese */
+	@font-face {
+		font-family: 'Montserrat';
+		font-style: normal;
+		font-weight: 700;
+		src: local('Montserrat Bold'), local('Montserrat-Bold'), url('https://fonts.gstatic.com/s/montserrat/v14/JTURjIg1_i6t8kCHKm45_dJE3gbD_u50.woff2') format('woff2');
+		unicode-range: U+0102-0103, U+0110-0111, U+0128-0129, U+0168-0169, U+01A0-01A1, U+01AF-01B0, U+1EA0-1EF9, U+20AB;
+	}
+	/* latin-ext */
+	@font-face {
+		font-family: 'Montserrat';
+		font-style: normal;
+		font-weight: 700;
+		src: local('Montserrat Bold'), local('Montserrat-Bold'), url('https://fonts.gstatic.com/s/montserrat/v14/JTURjIg1_i6t8kCHKm45_dJE3gfD_u50.woff2') format('woff2');
+		unicode-range: U+0100-024F, U+0259, U+1E00-1EFF, U+2020, U+20A0-20AB, U+20AD-20CF, U+2113, U+2C60-2C7F, U+A720-A7FF;
+	}
+	/* latin */
+	@font-face {
+		font-family: 'Montserrat';
+		font-style: normal;
+		font-weight: 700;
+		src: local('Montserrat Bold'), local('Montserrat-Bold'), url('https://fonts.gstatic.com/s/montserrat/v14/JTURjIg1_i6t8kCHKm45_dJE3gnD_g.woff2') format('woff2');
+		unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+2074, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+	}
+
+	/* cyrillic-ext */
+	@font-face {
+		font-family: 'Roboto Slab';
+		font-style: normal;
+		font-weight: 300;
+		src: url('https://fonts.gstatic.com/s/robotoslab/v13/BngMUXZYTXPIvIBgJJSb6ufA5qW54A.woff2') format('woff2');
+		unicode-range: U+0460-052F, U+1C80-1C88, U+20B4, U+2DE0-2DFF, U+A640-A69F, U+FE2E-FE2F;
+		font-display: swap;
+	}
+	/* cyrillic */
+	@font-face {
+		font-family: 'Roboto Slab';
+		font-style: normal;
+		font-weight: 300;
+		src: url('https://fonts.gstatic.com/s/robotoslab/v13/BngMUXZYTXPIvIBgJJSb6ufJ5qW54A.woff2') format('woff2');
+		unicode-range: U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+		font-display: swap;
+	}
+	/* greek-ext */
+	@font-face {
+		font-family: 'Roboto Slab';
+		font-style: normal;
+		font-weight: 300;
+		src: url('https://fonts.gstatic.com/s/robotoslab/v13/BngMUXZYTXPIvIBgJJSb6ufB5qW54A.woff2') format('woff2');
+		unicode-range: U+1F00-1FFF;
+		font-display: swap;
+	}
+	/* greek */
+	@font-face {
+		font-family: 'Roboto Slab';
+		font-style: normal;
+		font-weight: 300;
+		src: url('https://fonts.gstatic.com/s/robotoslab/v13/BngMUXZYTXPIvIBgJJSb6ufO5qW54A.woff2') format('woff2');
+		unicode-range: U+0370-03FF;
+		font-display: swap;
+	}
+	/* vietnamese */
+	@font-face {
+		font-family: 'Roboto Slab';
+		font-style: normal;
+		font-weight: 300;
+		src: url('https://fonts.gstatic.com/s/robotoslab/v13/BngMUXZYTXPIvIBgJJSb6ufC5qW54A.woff2') format('woff2');
+		unicode-range: U+0102-0103, U+0110-0111, U+0128-0129, U+0168-0169, U+01A0-01A1, U+01AF-01B0, U+1EA0-1EF9, U+20AB;
+		font-display: swap;
+	}
+	/* latin-ext */
+	@font-face {
+		font-family: 'Roboto Slab';
+		font-style: normal;
+		font-weight: 300;
+		src: url('https://fonts.gstatic.com/s/robotoslab/v13/BngMUXZYTXPIvIBgJJSb6ufD5qW54A.woff2') format('woff2');
+		unicode-range: U+0100-024F, U+0259, U+1E00-1EFF, U+2020, U+20A0-20AB, U+20AD-20CF, U+2113, U+2C60-2C7F, U+A720-A7FF;
+		font-display: swap;
+	}
+	/* latin */
+	@font-face {
+		font-family: 'Roboto Slab';
+		font-style: normal;
+		font-weight: 300;
+		src: url('https://fonts.gstatic.com/s/robotoslab/v13/BngMUXZYTXPIvIBgJJSb6ufN5qU.woff2') format('woff2');
+		unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+2074, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+		font-display: swap;
+	}
+	/* cyrillic-ext */
+	@font-face {
+		font-family: 'Roboto Slab';
+		font-style: normal;
+		font-weight: 400;
+		src: url('https://fonts.gstatic.com/s/robotoslab/v13/BngMUXZYTXPIvIBgJJSb6ufA5qW54A.woff2') format('woff2');
+		unicode-range: U+0460-052F, U+1C80-1C88, U+20B4, U+2DE0-2DFF, U+A640-A69F, U+FE2E-FE2F;
+		font-display: swap;
+	}
+	/* cyrillic */
+	@font-face {
+		font-family: 'Roboto Slab';
+		font-style: normal;
+		font-weight: 400;
+		src: url('https://fonts.gstatic.com/s/robotoslab/v13/BngMUXZYTXPIvIBgJJSb6ufJ5qW54A.woff2') format('woff2');
+		unicode-range: U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+		font-display: swap;
+	}
+	/* greek-ext */
+	@font-face {
+		font-family: 'Roboto Slab';
+		font-style: normal;
+		font-weight: 400;
+		src: url('https://fonts.gstatic.com/s/robotoslab/v13/BngMUXZYTXPIvIBgJJSb6ufB5qW54A.woff2') format('woff2');
+		unicode-range: U+1F00-1FFF;
+		font-display: swap;
+	}
+	/* greek */
+	@font-face {
+		font-family: 'Roboto Slab';
+		font-style: normal;
+		font-weight: 400;
+		src: url('https://fonts.gstatic.com/s/robotoslab/v13/BngMUXZYTXPIvIBgJJSb6ufO5qW54A.woff2') format('woff2');
+		unicode-range: U+0370-03FF;
+		font-display: swap;
+	}
+	/* vietnamese */
+	@font-face {
+		font-family: 'Roboto Slab';
+		font-style: normal;
+		font-weight: 400;
+		src: url('https://fonts.gstatic.com/s/robotoslab/v13/BngMUXZYTXPIvIBgJJSb6ufC5qW54A.woff2') format('woff2');
+		unicode-range: U+0102-0103, U+0110-0111, U+0128-0129, U+0168-0169, U+01A0-01A1, U+01AF-01B0, U+1EA0-1EF9, U+20AB;
+		font-display: swap;
+	}
+	/* latin-ext */
+	@font-face {
+		font-family: 'Roboto Slab';
+		font-style: normal;
+		font-weight: 400;
+		src: url('https://fonts.gstatic.com/s/robotoslab/v13/BngMUXZYTXPIvIBgJJSb6ufD5qW54A.woff2') format('woff2');
+		unicode-range: U+0100-024F, U+0259, U+1E00-1EFF, U+2020, U+20A0-20AB, U+20AD-20CF, U+2113, U+2C60-2C7F, U+A720-A7FF;
+		font-display: swap;
+	}
+	/* latin */
+	@font-face {
+		font-family: 'Roboto Slab';
+		font-style: normal;
+		font-weight: 400;
+		src: url('https://fonts.gstatic.com/s/robotoslab/v13/BngMUXZYTXPIvIBgJJSb6ufN5qU.woff2') format('woff2');
+		unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+2074, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+		font-display: swap;
+	}
+	/* cyrillic-ext */
+	@font-face {
+		font-family: 'Roboto Slab';
+		font-style: normal;
+		font-weight: 700;
+		src: url('https://fonts.gstatic.com/s/robotoslab/v13/BngMUXZYTXPIvIBgJJSb6ufA5qW54A.woff2') format('woff2');
+		unicode-range: U+0460-052F, U+1C80-1C88, U+20B4, U+2DE0-2DFF, U+A640-A69F, U+FE2E-FE2F;
+		font-display: swap;
+	}
+	/* cyrillic */
+	@font-face {
+		font-family: 'Roboto Slab';
+		font-style: normal;
+		font-weight: 700;
+		src: url('https://fonts.gstatic.com/s/robotoslab/v13/BngMUXZYTXPIvIBgJJSb6ufJ5qW54A.woff2') format('woff2');
+		unicode-range: U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+		font-display: swap;
+	}
+	/* greek-ext */
+	@font-face {
+		font-family: 'Roboto Slab';
+		font-style: normal;
+		font-weight: 700;
+		src: url('https://fonts.gstatic.com/s/robotoslab/v13/BngMUXZYTXPIvIBgJJSb6ufB5qW54A.woff2') format('woff2');
+		unicode-range: U+1F00-1FFF;
+		font-display: swap;
+	}
+	/* greek */
+	@font-face {
+		font-family: 'Roboto Slab';
+		font-style: normal;
+		font-weight: 700;
+		src: url('https://fonts.gstatic.com/s/robotoslab/v13/BngMUXZYTXPIvIBgJJSb6ufO5qW54A.woff2') format('woff2');
+		unicode-range: U+0370-03FF;
+		font-display: swap;
+	}
+	/* vietnamese */
+	@font-face {
+		font-family: 'Roboto Slab';
+		font-style: normal;
+		font-weight: 700;
+		src: url('https://fonts.gstatic.com/s/robotoslab/v13/BngMUXZYTXPIvIBgJJSb6ufC5qW54A.woff2') format('woff2');
+		unicode-range: U+0102-0103, U+0110-0111, U+0128-0129, U+0168-0169, U+01A0-01A1, U+01AF-01B0, U+1EA0-1EF9, U+20AB;
+		font-display: swap;
+	}
+	/* latin-ext */
+	@font-face {
+		font-family: 'Roboto Slab';
+		font-style: normal;
+		font-weight: 700;
+		src: url('https://fonts.gstatic.com/s/robotoslab/v13/BngMUXZYTXPIvIBgJJSb6ufD5qW54A.woff2') format('woff2');
+		unicode-range: U+0100-024F, U+0259, U+1E00-1EFF, U+2020, U+20A0-20AB, U+20AD-20CF, U+2113, U+2C60-2C7F, U+A720-A7FF;
+		font-display: swap;
+	}
+	/* latin */
+	@font-face {
+		font-family: 'Roboto Slab';
+		font-style: normal;
+		font-weight: 700;
+		src: url('https://fonts.gstatic.com/s/robotoslab/v13/BngMUXZYTXPIvIBgJJSb6ufN5qU.woff2') format('woff2');
+		unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+2074, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+		font-display: swap;
+	}
+
+	/* fallback */
+	@font-face {
+		font-family: 'Material Icons';
+		font-style: normal;
+		font-weight: 400;
+		src: url('https://fonts.gstatic.com/s/materialicons/v85/flUhRq6tzZclQEJ-Vdg-IuiaDsNc.woff2') format('woff2');
+	}
+	/* fallback */
+	@font-face {
+		font-family: 'Material Icons Outlined';
+		font-style: normal;
+		font-weight: 400;
+		src: url('https://fonts.gstatic.com/s/materialiconsoutlined/v56/gok-H7zzDkdnRel8-DQ6KAXJ69wP1tGnf4ZGhUce.woff2') format('woff2');
+	}
+
+	.material-icons {
+		font-family: 'Material Icons';
+		font-weight: normal;
+		font-style: normal;
+		font-size: 24px;
+		line-height: 1;
+		letter-spacing: normal;
+		text-transform: none;
+		display: inline-block;
+		white-space: nowrap;
+		word-wrap: normal;
+		direction: ltr;
+		-webkit-font-feature-settings: 'liga';
+		-webkit-font-smoothing: antialiased;
+	}
+
+	.material-icons-outlined {
+		font-family: 'Material Icons Outlined';
+		font-weight: normal;
+		font-style: normal;
+		font-size: 24px;
+		line-height: 1;
+		letter-spacing: normal;
+		text-transform: none;
+		display: inline-block;
+		white-space: nowrap;
+		word-wrap: normal;
+		direction: ltr;
+		-webkit-font-feature-settings: 'liga';
+		-webkit-font-smoothing: antialiased;
+	}
+
+    @import url("//hello.myfonts.net/count/37a6c2");
+	
+	/* Gilroy */
+	@font-face {
+		font-family: 'Gilroy-Thin';
+		src: url('/fonts/Gilroy-Thin.woff2') format('woff2'),
+				 url('/fonts/37A6C2_0_0.eot'),
+				 url('/fonts/37A6C2_0_0.eot?#iefix') format('embedded-opentype');
+		font-display: swap;
+	}
+	@font-face {
+		font-family: 'Gilroy-UltraLightItalic';
+		src: url('/fonts/37A6C2_1_0.eot');
+		src: url('/fonts/37A6C2_1_0.eot?#iefix') format('embedded-opentype');
+		font-display: swap;
+	}
+	@font-face {
+		font-family: 'Gilroy-ThinItalic';
+		src: url('/fonts/37A6C2_2_0.eot');
+		src: url('/fonts/37A6C2_2_0.eot?#iefix') format('embedded-opentype');
+		font-display: swap;
+	}
+	@font-face {
+		font-family: 'Gilroy-SemiBoldItalic';
+		src: url('/fonts/37A6C2_3_0.eot');
+		src: url('/fonts/37A6C2_3_0.eot?#iefix') format('embedded-opentype');
+		font-display: swap;
+	}
+	@font-face {
+		font-family: 'Gilroy-SemiBold';
+		src: url('/fonts/37A6C2_4_0.eot');
+		src: url('/fonts/Gilroy-Semibold.woff2') format('woff2'),
+				 url('/fonts/Gilroy-Semibold.woff') format('woff'),
+				 url('/fonts/Gilroy-Semibold.ttf') format('truetype'),
+				 url('/fonts/37A6C2_4_0.eot?#iefix') format('embedded-opentype');
+		font-display: swap;
+	}
+	@font-face {
+		font-family: 'Gilroy-UltraLight';
+		src: url('/fonts/37A6C2_5_0.eot');
+		src: url('/fonts/37A6C2_5_0.eot?#iefix') format('embedded-opentype');
+		font-display: swap;
+	}
+	@font-face {
+		font-family: 'Gilroy-Regular';
+		src: url('/fonts/37A6C2_6_0.eot');
+		src: url('/fonts/Gilroy-Regular.woff2') format('woff2'),
+				 url('/fonts/Gilroy-Regular.woff') format('woff'),
+				 url('/fonts/Gilroy-Regular.ttf') format('truetype'),
+				 url('/fonts/37A6C2_6_0.eot?#iefix') format('embedded-opentype');
+		font-display: swap;
+	}
+	@font-face {
+		font-family: 'Gilroy-RegularItalic';
+		src: url('/fonts/37A6C2_7_0.eot');
+		src: url('/fonts/37A6C2_7_0.eot?#iefix') format('embedded-opentype');
+		font-display: swap;
+	}
+	@font-face {
+		font-family: 'Gilroy-MediumItalic';
+		src: url('/fonts/37A6C2_8_0.eot');
+		src: url('/fonts/37A6C2_8_0.eot?#iefix') format('embedded-opentype');
+		font-display: swap;
+	}
+	@font-face {
+		font-family: 'Gilroy-Medium';
+		src: url('/fonts/37A6C2_9_0.eot');
+		src: url('/fonts/Gilroy-Medium.woff2') format('woff2'),
+				 url('/fonts/Gilroy-Medium.woff') format('woff'),
+				 url('/fonts/Gilroy-Medium.ttf') format('truetype'),
+				 url('/fonts/37A6C2_9_0.eot?#iefix') format('embedded-opentype');
+		font-display: swap;
+	}
+	@font-face {
+		font-family: 'Gilroy-LightItalic';
+		src: url('/fonts/37A6C2_A_0.eot');
+		src: url('/fonts/37A6C2_A_0.eot?#iefix') format('embedded-opentype');
+		font-display: swap;
+	}
+	@font-face {
+		font-family: 'Gilroy-Light';
+		src: url('/fonts/37A6C2_B_0.eot');
+		src: url('/fonts/37A6C2_B_0.eot?#iefix') format('embedded-opentype');
+		font-display: swap;
+	}
+	@font-face {
+		font-family: 'Gilroy-HeavyItalic';
+		src: url('/fonts/37A6C2_C_0.eot');
+		src: url('/fonts/37A6C2_C_0.eot?#iefix') format('embedded-opentype');
+		font-display: swap;
+	}
+	@font-face {
+		font-family: 'Gilroy-Heavy';
+		src: url('/fonts/37A6C2_D_0.eot');
+		src: url('/fonts/37A6C2_D_0.eot?#iefix') format('embedded-opentype');
+		font-display: swap;
+	}
+	@font-face {
+		font-family: 'Gilroy-ExtraBoldItalic';
+		src: url('/fonts/37A6C2_E_0.eot');
+		src: url('/fonts/37A6C2_E_0.eot?#iefix') format('embedded-opentype');
+		font-display: swap;
+	}
+	@font-face {
+		font-family: 'Gilroy-ExtraBold';
+		src: url('/fonts/37A6C2_F_0.eot');
+		src: url('/fonts/Gilroy-Extrabold.woff2') format('woff2'),
+				 url('/fonts/Gilroy-Extrabold.woff') format('woff'),
+				 url('/fonts/37A6C2_F_0.eot?#iefix') format('embedded-opentype'),
+				 url('/fonts/Gilroy-Extrabold.ttf') format('truetype');
+		font-display: swap;
+	}
+	@font-face {
+		font-family: 'Gilroy-BoldItalic';
+		src: url('/fonts/37A6C2_10_0.eot');
+		src: url('/fonts/37A6C2_10_0.eot?#iefix') format('embedded-opentype');
+		font-display: swap;
+	}
+	@font-face {
+		font-family: 'Gilroy-Bold';
+		src: url('/fonts/37A6C2_11_0.eot');
+		src: url('/fonts/Gilroy-Bold.woff2') format('woff2'),
+				 url('/fonts/Gilroy-Bold.woff') format('woff'),
+				 url('/fonts/37A6C2_11_0.eot?#iefix') format('embedded-opentype'),
+				 url('/fonts/Gilroy-Bold.ttf') format('truetype');
+		font-display: swap;
+	}
+	@font-face {
+		font-family: 'Gilroy-BlackItalic';
+		src: url('/fonts/37A6C2_12_0.eot');
+		src: url('/fonts/37A6C2_12_0.eot?#iefix') format('embedded-opentype');
+		font-display: swap;
+	}
+	@font-face {
+		font-family: 'Gilroy-Black';
+		src: url('/fonts/37A6C2_13_0.eot');
+		src: url('/fonts/37A6C2_13_0.eot?#iefix') format('embedded-opentype');
+		font-display: swap;
+	}
+</style>
+<link id="maincss" href="/dist/styles/main.css?v=RjBUqD83HE8D1mXT_nG4gPiLYnCXbW-MemskmaaMELg" rel="preload" as="style" onload="this.rel='stylesheet'">
+<script>
+	const html = document.documentElement;
+	const head = html.querySelector('head');
+	const css = document.getElementById('maincss');
+
+	html.classList.add('no-css');
+	head.insertAdjacentHTML("beforeend", "<style>.no-css header {visibility: hidden}</style>")
+	if (css.rel === 'stylesheet' || css.sheet) {
+		html.classList.remove('no-css');
+	} else {
+		css.addEventListener("load", () => {
+			html.classList.remove('no-css');
+		});
+	}
+</script>
+<link href="/dist/styles/legacy.css?v=awfYsXyjha_DMg9dkd9TXUhJAW4WnfCABG4qyRiivRc" rel="stylesheet">
+
+    
+    
+
+    
+
+    <link href="/getContentAsset/64cecc19-5797-4427-b442-dcbec1b960c9/dfc3d011-8f63-43f6-9ed8-4b444333a1d0/oic-favicon.ico?language=en-US" rel="shortcut icon" type="image/x-icon" /><link href="/getContentAsset/64cecc19-5797-4427-b442-dcbec1b960c9/dfc3d011-8f63-43f6-9ed8-4b444333a1d0/oic-favicon.ico?language=en-US" rel="icon" type="image/x-icon" />
+</head>
+<body>
+    <a class="nav-skip" href="#main-content">Skip to main content</a>
+    <!-- Google Tag Manager (noscript) -->
+<noscript><iframe src="https://www.googletagmanager.com/ns.html?id=GTM-W59BBZV"
+height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>
+<!-- End Google Tag Manager (noscript) -->
+    <div class="page ">
+        <header class="header">
+            <div class="header-rail">
+    <a class="header-logo" href="/" aria-label="Go to the Home page">
+        <img class="logo-img" src="/img/logo-light.svg?v=fYLu-uTM1O9TLdkXvYkhCncuArHuPKaHH1ChrGfVUo8" alt="The Options Industry Council" />
+    </a>
+    <div class="header-controls">
+        <div class="header-nav">
+            <button type="button" class="nav-toggle" aria-controls="primary-nav-panel" aria-expanded="false"><img src="/img/explore-white.svg" alt=""><span>Explore</span></button>
+            <div class="nav-inner" id="primary-nav-panel" role="region" aria-label="Main menu">
+                <div class="nav-rail">
+                    <a class="nav-logo" href="/" aria-label="Go to the Home page">
+                        <img src="/img/logo-dark.svg?v=2mFoKrdex0l6rEUk9pdfC6nYE0FHGE2wHvZnFlxYGZI" alt="The Options Industry Council">
+                    </a>
+                    <button type="button" class="nav-toggle" aria-controls="primary-nav-panel" aria-expanded="false"><i class="fas fa-times"></i><span>Close</span></button>
+                </div>
+
+                <div class="nav-search">
+                    <p class="nav-searchHeading">Search</p>
+                    <form class="nav-searchForm" method="get" action="/search" role="search" aria-label="Site">
+                        <input name="searchtext" type="text" id="searchtext" class="nav-searchInput" placeholder="Keyword or Phrase" aria-label="Search"/>
+                        <button class="nav-searchSubmit js-searchBtn" id="btnSearch" aria-label="Search"><span class="hideVisually">Submit Search</span><i class="fas fa-search"></i></button>
+                    </form>
+                </div>
+                
+<nav class="nav-main" aria-label="Main">
+    <ul class="nav-list">
+            <li class="nav-item">
+                    <a class="nav-label" href="/Home" aria-label="Home">
+                        <span>Home</span>
+                    </a>
+            </li>
+            <li class="nav-item">
+                        <a class="nav-label" href="/optionsprofessionals/options-professionals">
+                            <span>Options Professionals</span>
+                        </a>
+                    <ul class="nav-subList">
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/optionsprofessionals/advisor-resources" aria-label="Financial Advisor Resources">
+                                                <i class="fas fa-arrow-right"></i><span>Financial Advisor Resources </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/optionsprofessionals/institutional-investor-resources-1" aria-label="Institutional Investor Resources">
+                                                <i class="fas fa-arrow-right"></i><span>Institutional Investor Resources </span>
+                                            </a>
+                                        </li>
+                    </ul>
+            </li>
+            <li class="nav-item">
+                    <a class="nav-label" href="/news" aria-label="Articles and Updates">
+                        <span>Articles and Updates</span>
+                    </a>
+            </li>
+            <li class="nav-item">
+                    <a class="nav-label" href="/Podcasts" aria-label="Podcasts">
+                        <span>Podcasts</span>
+                    </a>
+            </li>
+            <li class="nav-item">
+                    <a class="nav-label" href="/videolibrary" aria-label="Video Library">
+                        <span>Video Library</span>
+                    </a>
+            </li>
+            <li class="nav-item">
+                        <span class="nav-label"><span>Events</span></span>
+                    <ul class="nav-subList">
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/events/upcoming-events" aria-label="Upcoming Events">
+                                                <i class="fas fa-arrow-right"></i><span>Upcoming Events </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/events/on-demand-webinars" aria-label="On-Demand Webinars">
+                                                <i class="fas fa-arrow-right"></i><span>On-Demand Webinars </span>
+                                            </a>
+                                        </li>
+                    </ul>
+            </li>
+            <li class="nav-item">
+                        <span class="nav-label"><span>The Options Education Center</span></span>
+                    <ul class="nav-subList">
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/theoptionseducationcenter/occ-learning" aria-label="OCC Learning">
+                                                <i class="fas fa-arrow-right"></i><span>OCC Learning </span>
+                                            </a>
+                                        </li>
+                    </ul>
+            </li>
+            <li class="nav-item">
+                        <span class="nav-label"><span>Options Overview</span></span>
+                    <ul class="nav-subList">
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/optionsoverview/getting-started-with-options" aria-label="Getting Started with Options">
+                                                <i class="fas fa-arrow-right"></i><span>Getting Started with Options </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/optionsoverview/what-is-an-option" aria-label="What is an Option?">
+                                                <i class="fas fa-arrow-right"></i><span>What is an Option? </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/optionsoverview/options-basics" aria-label="Options Basics">
+                                                <i class="fas fa-arrow-right"></i><span>Options Basics </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/optionsoverview/leverage-risk" aria-label="Leverage &amp; Risk">
+                                                <i class="fas fa-arrow-right"></i><span>Leverage &amp; Risk </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/optionsoverview/exercising-options" aria-label="Exercising Options">
+                                                <i class="fas fa-arrow-right"></i><span>Exercising Options </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/optionsoverview/what-are-the-benefits-risks" aria-label="What are the Benefits &amp; Risks?">
+                                                <i class="fas fa-arrow-right"></i><span>What are the Benefits &amp; Risks? </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/optionsoverview/how-leaps-work" aria-label="How LEAPS&#xAE; Work">
+                                                <i class="fas fa-arrow-right"></i><span>How LEAPS&#xAE; Work </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/optionsoverview/options-pricing" aria-label="Options Pricing">
+                                                <i class="fas fa-arrow-right"></i><span>Options Pricing </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/optionsoverview/leaps-overview" aria-label="LEAPS&#xAE; - Options for the Long Term">
+                                                <i class="fas fa-arrow-right"></i><span>LEAPS&#xAE; - Options for the Long Term </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/optionsoverview/availability-of-leaps" aria-label="Availability of LEAPS&#xAE;">
+                                                <i class="fas fa-arrow-right"></i><span>Availability of LEAPS&#xAE; </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/optionsoverview/leaps-pricing" aria-label="LEAPS&#xAE; Pricing">
+                                                <i class="fas fa-arrow-right"></i><span>LEAPS&#xAE; Pricing </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/optionsoverview/leaps-time-erosion-versus-delta-effect" aria-label="Time Erosion vs. Delta Effect">
+                                                <i class="fas fa-arrow-right"></i><span>Time Erosion vs. Delta Effect </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/optionsoverview/leaps-strategies" aria-label="LEAPS&#xAE; Strategies">
+                                                <i class="fas fa-arrow-right"></i><span>LEAPS&#xAE; Strategies </span>
+                                            </a>
+                                        </li>
+                    </ul>
+            </li>
+            <li class="nav-item">
+                        <span class="nav-label"><span>Strategies</span></span>
+                    <ul class="nav-subList">
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/strategies/choosing-the-right-strategy" aria-label="Choosing the Right Strategy">
+                                                <i class="fas fa-arrow-right"></i><span>Choosing the Right Strategy </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/strategies/all-strategies-en" aria-label="All Strategies">
+                                                <i class="fas fa-arrow-right"></i><span>All Strategies </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/strategies/bullish-outlook" aria-label="Bullish Outlook">
+                                                <i class="fas fa-arrow-right"></i><span>Bullish Outlook </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/strategies/bearish-outlook" aria-label="Bearish Outlook">
+                                                <i class="fas fa-arrow-right"></i><span>Bearish Outlook </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/strategies/neutral-outlook" aria-label="Neutral Outlook">
+                                                <i class="fas fa-arrow-right"></i><span>Neutral Outlook </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/strategies/hedge-stock" aria-label="Hedge Stock">
+                                                <i class="fas fa-arrow-right"></i><span>Hedge Stock </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/strategies/acquire-stock" aria-label="Acquire Stock">
+                                                <i class="fas fa-arrow-right"></i><span>Acquire Stock </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/strategies/produce-income" aria-label="Produce Income">
+                                                <i class="fas fa-arrow-right"></i><span>Produce Income </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/strategies/implied-volatility-increase" aria-label="Implied Volatility Increase">
+                                                <i class="fas fa-arrow-right"></i><span>Implied Volatility Increase </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/strategies/implied-volatility-decrease" aria-label="Implied Volatility Decrease">
+                                                <i class="fas fa-arrow-right"></i><span>Implied Volatility Decrease </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/strategies/sharp-move-up-or-down" aria-label="Sharp Move Up or Down">
+                                                <i class="fas fa-arrow-right"></i><span>Sharp Move Up or Down </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/strategies/buying-index-calls-puts" aria-label="Buying Index Calls &amp; Puts">
+                                                <i class="fas fa-arrow-right"></i><span>Buying Index Calls &amp; Puts </span>
+                                            </a>
+                                        </li>
+                    </ul>
+            </li>
+            <li class="nav-item">
+                        <span class="nav-label"><span>Advanced Concepts</span></span>
+                    <ul class="nav-subList">
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/advancedconcepts/getting-started" aria-label="Getting Started">
+                                                <i class="fas fa-arrow-right"></i><span>Getting Started </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/advancedconcepts/index-options" aria-label="Index Options">
+                                                <i class="fas fa-arrow-right"></i><span>Index Options </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/advancedconcepts/equity-vs-index-options" aria-label="Equity vs. Index Options">
+                                                <i class="fas fa-arrow-right"></i><span>Equity vs. Index Options </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/advancedconcepts/understanding-options-greeks" aria-label="Understanding Options Greeks">
+                                                <i class="fas fa-arrow-right"></i><span>Understanding Options Greeks </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/advancedconcepts/delta" aria-label="Delta">
+                                                <i class="fas fa-arrow-right"></i><span>Delta </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/advancedconcepts/gamma" aria-label="Gamma">
+                                                <i class="fas fa-arrow-right"></i><span>Gamma </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/advancedconcepts/theta" aria-label="Theta">
+                                                <i class="fas fa-arrow-right"></i><span>Theta </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/advancedconcepts/vega" aria-label="Vega">
+                                                <i class="fas fa-arrow-right"></i><span>Vega </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/advancedconcepts/rho" aria-label="Rho">
+                                                <i class="fas fa-arrow-right"></i><span>Rho </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/advancedconcepts/putting-it-all-together" aria-label="Putting It All Together">
+                                                <i class="fas fa-arrow-right"></i><span>Putting It All Together </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/advancedconcepts/volatility-the-greeks" aria-label="Volatility &amp; the Greeks">
+                                                <i class="fas fa-arrow-right"></i><span>Volatility &amp; the Greeks </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/advancedconcepts/put-call-parity" aria-label="Put/Call Parity">
+                                                <i class="fas fa-arrow-right"></i><span>Put/Call Parity </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/advancedconcepts/black-scholes-formula" aria-label="Black-Scholes Formula">
+                                                <i class="fas fa-arrow-right"></i><span>Black-Scholes Formula </span>
+                                            </a>
+                                        </li>
+                    </ul>
+            </li>
+            <li class="nav-item">
+                        <span class="nav-label"><span>Virtual Options Trading Simulator</span></span>
+                    <ul class="nav-subList">
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/oic-practice-pit-virtual-options-trading-simulator" aria-label="OIC Practice Pit">
+                                                <i class="fas fa-arrow-right"></i><span>OIC Practice Pit </span>
+                                            </a>
+                                        </li>
+                    </ul>
+            </li>
+            <li class="nav-item">
+                        <a class="nav-label" href="/options-quotes-calculators">
+                            <span>Option Quotes &amp; Calculators</span>
+                        </a>
+                    <ul class="nav-subList">
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/toolsoptionquotes/trending-options-volume" aria-label="Trending Options Volume">
+                                                <i class="fas fa-arrow-right"></i><span>Trending Options Volume </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/toolsoptionquotes/options-monitor" aria-label="Options Monitor">
+                                                <i class="fas fa-arrow-right"></i><span>Options Monitor </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/toolsoptionquotes/stock-monitor" aria-label="Stock Monitor">
+                                                <i class="fas fa-arrow-right"></i><span>Stock Monitor </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/toolsoptionquotes/options-calculator" aria-label="Options Calculator">
+                                                <i class="fas fa-arrow-right"></i><span>Options Calculator </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/toolsoptionquotes/probability-calculator" aria-label="Probability Calculator">
+                                                <i class="fas fa-arrow-right"></i><span>Probability Calculator </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/toolsoptionquotes/pnl-calculator" aria-label="Position Profit &amp; Loss Simulator">
+                                                <i class="fas fa-arrow-right"></i><span>Position Profit &amp; Loss Simulator </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/toolsoptionquotes/historical-and-implied-volatility-new" aria-label="Historical and Implied Volatility">
+                                                <i class="fas fa-arrow-right"></i><span>Historical and Implied Volatility </span>
+                                            </a>
+                                        </li>
+                    </ul>
+            </li>
+            <li class="nav-item">
+                        <span class="nav-label"><span>Reference Library</span></span>
+                    <ul class="nav-subList">
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/referencelibrary/expiration-calendar" aria-label="Options Expiration Calendar">
+                                                <i class="fas fa-arrow-right"></i><span>Options Expiration Calendar </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/referencelibrary/optionsglossary" aria-label="Options Glossary">
+                                                <i class="fas fa-arrow-right"></i><span>Options Glossary </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/referencelibrary/faq" aria-label="FAQ">
+                                                <i class="fas fa-arrow-right"></i><span>FAQ </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/referencelibrary/odd-quick-guide" aria-label="ODD Quick Guide">
+                                                <i class="fas fa-arrow-right"></i><span>ODD Quick Guide </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/referencelibrary/options-product-specifications" aria-label="Options Product Specifications">
+                                                <i class="fas fa-arrow-right"></i><span>Options Product Specifications </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/referencelibrary/brochures-and-literature" aria-label="Brochures &amp; Literature">
+                                                <i class="fas fa-arrow-right"></i><span>Brochures &amp; Literature </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/referencelibrary/white-papers" aria-label="White Papers">
+                                                <i class="fas fa-arrow-right"></i><span>White Papers </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/referencelibrary/research-articles" aria-label="Research">
+                                                <i class="fas fa-arrow-right"></i><span>Research </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/referencelibrary/market-data" aria-label="Market Data">
+                                                <i class="fas fa-arrow-right"></i><span>Market Data </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/referencelibrary/related-links" aria-label="Related Links">
+                                                <i class="fas fa-arrow-right"></i><span>Related Links </span>
+                                            </a>
+                                        </li>
+                    </ul>
+            </li>
+            <li class="nav-item">
+                        <span class="nav-label"><span>About The Options Industry Council</span></span>
+                    <ul class="nav-subList">
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/abouttheoptionsindustrycouncil/about-oic" aria-label="About OIC">
+                                                <i class="fas fa-arrow-right"></i><span>About OIC </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/abouttheoptionsindustrycouncil/oic-biographies-en" aria-label="OIC Biographies">
+                                                <i class="fas fa-arrow-right"></i><span>OIC Biographies </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/abouttheoptionsindustrycouncil/investor-services" aria-label="Investor Education">
+                                                <i class="fas fa-arrow-right"></i><span>Investor Education </span>
+                                            </a>
+                                        </li>
+                    </ul>
+            </li>
+            <li class="nav-item">
+                        <span class="nav-label"><span>Contact</span></span>
+                    <ul class="nav-subList">
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/feedback" aria-label="Feedback &amp; Contact">
+                                                <i class="fas fa-arrow-right"></i><span>Feedback &amp; Contact </span>
+                                            </a>
+                                        </li>
+                                        <li class="nav-subItem">
+                                            <a class="nav-subLabel" href="/account/subscription-center" aria-label="Subscription Preferences">
+                                                <i class="fas fa-arrow-right"></i><span>Subscription Preferences </span>
+                                            </a>
+                                        </li>
+                                    <ul class="nav-social">
+                                            <li class="nav-socialItem">
+                                                <a class="nav-socialLabel" href="https://www.youtube.com/optionsedu" aria-label="YouTube" target="_blank" rel="noopener noreferrer">
+                                                    <i class="fab fa-youtube"></i>
+                                                </a>
+                                            </li>
+                                            <li class="nav-socialItem">
+                                                <a class="nav-socialLabel" href="https://www.linkedin.com/company/the-options-industry-council-oic-" aria-label="LinkedIn" target="_blank" rel="noopener noreferrer">
+                                                    <i class="fab fa-linkedin-in"></i>
+                                                </a>
+                                            </li>
+                                            <li class="nav-socialItem">
+                                                <a class="nav-socialLabel" href="https://www.facebook.com/OptionsIndustryCouncil" aria-label="Facebook" target="_blank" rel="noopener noreferrer">
+                                                    <i class="fab fa-facebook"></i>
+                                                </a>
+                                            </li>
+                                            <li class="nav-socialItem">
+                                                <a class="nav-socialLabel" href="https://twitter.com/options_edu" aria-label="Twitter/X" target="_blank" rel="noopener noreferrer">
+                                                    <i class="fab fa-x-twitter"></i>
+                                                </a>
+                                            </li>
+                                    </ul>
+                    </ul>
+            </li>
+    </ul>
+</nav>
+
+            </div>
+        </div>
+        <div id="p_lt_WebPartZone3_Login_OIC_SignIn_PnlSignIn">
+            <button id="p_lt_WebPartZone3_Login_OIC_SignIn_BtnSignIn" class="header-profile js-login-button" aria-label="Go to Login" disabled>
+								<i class="fas fa-user"></i>
+								<span>Profile</span>
+						</button>
+        </div>
+    </div>
+</div>
+ 
+        </header>
+
+        
+
+
+<main id="main-content" tabindex="-1" class="content legacy contentMain">
+    <div class="pageContent">
+        
+
+
+
+    
+    
+
+
+
+
+<h1 class="pageHeading">Equity vs. Index Options </h1>
+
+
+
+
+
+
+
+<section class="section--split">
+    <div class="section__inner">
+        <div class="section__main">
+<p>An equity <a alt="Link index option" href="/referencelibrary/optionsglossary?filter=I">index option</a> is a security which is intangible and whose underlying instrument is composed of equities: an equity index. The market value of an index put and call tends to rise and fall in relation to the underlying index. &nbsp;</p>
+
+<ul>
+	<li>The price of an index call generally changes in tandem with its underlying index. Its purchaser has substantial profit potential when the index increases, however, a decrease in the index can potentially lead to the loss of the entire call premium paid.&nbsp;</li>
+	<li>The price of an index put generally moves inversely with its underlying index. Its purchaser has substantial profit potential when the index decreases, however, an increase in the index can potentially lead to the loss of the entire put premium paid.</li>
+</ul>
+
+<h2>Pricing Factors</h2>
+
+<p>Generally, the factors that affect the price of an index option are the same as those that affect the price of an equity option:</p>
+
+<ul>
+	<li>Value of the underlying instrument (an index in this case)</li>
+	<li>Strike price</li>
+	<li>Volatility</li>
+	<li>Time until expiration</li>
+	<li>Interest rates</li>
+	<li>Dividends paid by the component securities</li>
+</ul>
+
+<h2>Underlying Instrument</h2>
+
+<p>The underlying instrument of an equity option is a number of shares of a specific stock, usually 100 shares. Cash-settled index options do not correspond to a particular number of shares. Rather, the underlying instrument of an index option is usually the value of the underlying index of stocks times a multiplier, which is generally $100.</p>
+
+<h2>Volatility</h2>
+
+<p>Indexes, by nature, are less volatile than their individual component stocks. The up and down movements of component stock prices tend to cancel one another out. This lessens the volatility of the index as a whole. However, factors more general than those affecting individual equities can influence the volatility of an index. These can range from investors&#39; expectations of changes in inflation, unemployment, interest rates or other fundamental data.</p>
+
+<h2>Risk</h2>
+
+<p>As with an equity option, an index option buyer&#39;s risk is limited to the amount of the premium paid for the option. The premium received and kept by the index option writer is the maximum profit a writer can realize from the sale of the option. However, the loss potential from writing an uncovered index option is generally unlimited. Any investor considering writing index options should recognize that there are significant risks involved.</p>
+
+<h2>Cash Settlement</h2>
+
+<p>The differences between equity and index options occur primarily in the underlying instrument and the method of settlement. Standard equity options are physically-settled, meaning an exchange of underlying shares (e.g., stock or ETF) occurs between the exerciser and the assignee. Index options are traditionally cash-settled, meaning that cash changes hands when an option holder exercises an index option and when an index option writer is assigned.</p>
+
+<h2>Purchasing Rights</h2>
+
+<p>Purchasing an index option does not give the investor the right to purchase or sell all of the stocks contained in the underlying index. Because an index is simply an intangible, representative number, you might view the purchase of an index option as buying a value that changes over time as market sentiment and prices fluctuate.</p>
+
+<p>An investor purchasing an index option obtains certain rights per the terms of the contract. In general, this includes the right to demand and receive a specified amount of cash from the writer of a contract with the same terms.</p>
+
+<h2>Option Classes</h2>
+
+<p>An option class is a term used for option contracts of the same type (call or put) and style (American or European) that cover the same underlying index. Available strike prices, expiration months and the last trading day can vary with each index option class. To determine the contract terms for an option class, contact the exchange where the option is traded or OIC <a alt="Link Investor Services" href="/abouttheoptionsindustrycouncil/investor-services">Investor Services</a>.</p>
+
+<h2>Strike Price</h2>
+
+<p>The strike price, or exercise price, of a cash-settled option is the basis for determining the amount of cash, if any, that the option holder is entitled to receive upon exercise. See <a alt="Exercise Settlement" href="/referencelibrary/optionsglossary?filter=E">Exercise Settlement</a> for further explanation.</p>
+
+<h2>In-the-money, At-the-money, Out-of-the-money</h2>
+
+<p>An index call option is:</p>
+
+<ul>
+	<li>In-the-money when its strike price is less than the reported level of the underlying index.</li>
+	<li>At-the-money when its strike price is the same as the level of that index.</li>
+	<li>Out-of-the-money when its strike price is greater than the level of that index</li>
+</ul>
+
+<p>An index put option is:</p>
+
+<ul>
+	<li>In-the-money when its strike price is greater than the reported level of the underlying index.</li>
+	<li>At-the-money when its strike price is the same as the level of that index.</li>
+	<li>Out-of-the-money when its strike price is less than the level of that index.</li>
+</ul>
+
+<h2>Premium</h2>
+
+<p>Premiums for index options are quoted like those for equity options, in dollars and cents. An index option buyer generally pays a total of the quoted premium amount multiplied by $100 per contract. The writer, on the other hand, receives and keeps this amount.</p>
+
+<p>The amount by which an index option is in-the-money is called its intrinsic value. Any amount of premium in excess of intrinsic value is called an option&#39;s time value. As with equity options, changes in volatility, time until expiration, interest rates and dividend amounts paid by the component securities of the underlying index affect time value.</p>
+
+<h2>Exercise &amp; Assignment</h2>
+
+<p>The exercise settlement value is an index value used to determine how much money will change hands (the exercise settlement amount) when a given index option is exercised at expiration, as an Index option cannot be exercised before expiration.&nbsp;The reporting authority designated by the market where the option is traded determines the value of every index underlying an option, including the exercise settlement value. Unless OCC directs otherwise, this value is presumed accurate and deemed final for calculating the exercise settlement amount.</p>
+
+<p>In order to ensure that an index option is exercised on a particular day before expiration, the holder must notify his brokerage firm before the firm&#39;s exercise cut-off time for accepting exercise instructions on that day. On expiration days, the cut-off time for exercise may be different from that for an early exercise (before expiration). Note: Different firms may have different cut-off times for accepting exercise instructions from customers. Those cut-off times may be different for different classes of options. In addition, the cut-off times for index options may be different from those for equity options.</p>
+
+<p>Upon receipt of an exercise notice, OCC assigns it to one or more clearing members with short positions in the same series in accordance with its established procedures. The clearing member then assigns one or more of its customers who hold short positions in that series, either randomly or on a first-in first-out basis. Upon assignment of the exercise notice, the writer of the index option has the obligation to pay a cash amount. Settlement and the resulting transfer of cash generally occur on the next business day after exercise.</p>
+
+<p>Note: Many firms require their customers to notify the firm of the customer&#39;s intention to exercise at expiration, even if an option is in-the-money. You should ask your firm to explain its exercise procedures thoroughly, including any deadline for exercise instructions on the last trading day before expiration.</p>
+
+<h2>AM &amp; PM Settlement</h2>
+
+<p>Reporting authorities determine the exercise settlement values of index options in a variety of ways. The two most common are:</p>
+
+<ul>
+	<li>PM settlement - Exercise settlement values based on the reported level of the index calculated with the last reported prices of the index&#39;s component stocks at the close of market hours on the day of exercise.&nbsp;As these values are calculated upon market close, investors have the ability to open new positions or close existing ones throughout expiration day.</li>
+	<li>AM settlement - Exercise settlement values based on the reported level of the index calculated with the opening prices of the index&#39;s component stocks on the day of exercise. As these values are calculated upon market open, the last day to trade AM-settled index options is the day prior to expiration. No trading of AM-settled index options is permitted on expiration day.</li>
+</ul>
+
+<p>If a particular component security does not open for trading on the day the exercise settlement value is determined, the last reported price of that security is used.</p>
+
+<p>When the exercise settlement value of an index option is derived from the opening prices of the component securities, investors should be aware that value might not be reported for several hours following the opening of trading in those securities. A number of updated index levels may be reported at and after the opening before the exercise settlement value is reported. There could be a substantial divergence between those reported index levels and the reported exercise settlement value.</p>
+
+<h2>American vs. European Exercise</h2>
+
+<p>Although equity option contracts generally have only American-style exercise, index options can have either American- or European-style.</p>
+
+<p>In the case of an American-style option, the holder of the option has the right to exercise it on or any business day before its expiration date. The writer of an American-style option can be assigned at any time, either when or before the option expires. Early assignment is possible but not always predictable.</p>
+
+<p>An investor can only exercise a European-style option on the day of expiration. Likewise, the writer of a European-style option can be assigned upon expiration as early exercise is not permitted.</p>
+
+<h2>Exercise Settlement</h2>
+
+<p>The amount of cash received upon exercise of an index option or at expiration depends on the closing value of the underlying index in comparison to the strike price of the index option. The amount of cash changing hands is called the exercise settlement amount. This amount is calculated as the difference between the strike price of the option and the level of the underlying index reported as its exercise settlement value (in other words, the option&#39;s intrinsic value and is generally multiplied by $100.)&nbsp;</p>
+
+<p>In the case of a call, if the underlying index value is above the strike price, the holder may exercise the option and receive the exercise settlement amount. For example, with the settlement value of the index reported as $8,000, the holder of a long call contract with a $7,950 strike price would exercise and receive $5,000 [($8,000 - $7,950) x 100 = $5,000]. The writer of the option pays the holder this cash amount.</p>
+
+<p>In the case of a put, if the underlying index value is below the strike price, the holder may exercise the option and receive the exercise settlement amount. For example, with the settlement value of the index reported as $8,000, the holder of a long put contract with an $8,025 strike price would exercise and receive $2,500 [($8,025 - $8,000) x 100 = $2,500]. The writer of the option pays the holder this cash amount.</p>
+
+<h2>Closing Transactions</h2>
+
+<p>As with equity options, an index option writer wishing to close out his position buys a contract with the same terms in the marketplace. In order to avoid assignment and its inherent obligations, the option writer must buy this contract before the close of the market on any given day to avoid potential notification of assignment on the next business day. To close out a long position, the purchaser of an index option can either sell the contract in the marketplace or exercise it if profitable to do so.</p>
+        </div>
+    </div>
+</section>
+
+
+
+
+    
+        
+        
+
+<nav class="navSub" aria-labelledby="navSub-title">
+	<h2 class="navSub-title" id="navSub-title">Advanced Concepts</h2>
+	<ul class="navsub-list">
+				<li class="navSub-item "><a class="navSub-link" href="/advancedconcepts/getting-started" data-prefix="7.0" aria-label="Getting Started">Getting Started</a></li>
+				<li class="navSub-item "><a class="navSub-link" href="/advancedconcepts/index-options" data-prefix="7.0" aria-label="Index Options">Index Options</a></li>
+                <li class="navSub-item is-current"><span class="navSub-link" data-prefix="7.0" aria-label="Equity vs. Index Options">Equity vs. Index Options</span></li>
+				<li class="navSub-item "><a class="navSub-link" href="/advancedconcepts/understanding-options-greeks" data-prefix="7.0" aria-label="Understanding Options Greeks">Understanding Options Greeks</a></li>
+				<li class="navSub-item "><a class="navSub-link" href="/advancedconcepts/delta" data-prefix="7.0" aria-label="Delta">Delta</a></li>
+				<li class="navSub-item "><a class="navSub-link" href="/advancedconcepts/gamma" data-prefix="7.0" aria-label="Gamma">Gamma</a></li>
+				<li class="navSub-item "><a class="navSub-link" href="/advancedconcepts/theta" data-prefix="7.0" aria-label="Theta">Theta</a></li>
+				<li class="navSub-item "><a class="navSub-link" href="/advancedconcepts/vega" data-prefix="7.0" aria-label="Vega">Vega</a></li>
+				<li class="navSub-item "><a class="navSub-link" href="/advancedconcepts/rho" data-prefix="7.0" aria-label="Rho">Rho</a></li>
+				<li class="navSub-item "><a class="navSub-link" href="/advancedconcepts/putting-it-all-together" data-prefix="7.0" aria-label="Putting It All Together">Putting It All Together</a></li>
+				<li class="navSub-item "><a class="navSub-link" href="/advancedconcepts/volatility-the-greeks" data-prefix="7.0" aria-label="Volatility &amp; the Greeks">Volatility &amp; the Greeks</a></li>
+				<li class="navSub-item "><a class="navSub-link" href="/advancedconcepts/put-call-parity" data-prefix="7.0" aria-label="Put/Call Parity">Put/Call Parity</a></li>
+				<li class="navSub-item "><a class="navSub-link" href="/advancedconcepts/black-scholes-formula" data-prefix="7.0" aria-label="Black-Scholes Formula">Black-Scholes Formula</a></li>
+	</ul>
+</nav>
+    
+
+
+    </div>
+
+</main>
+
+
+
+
+
+<footer class="footer">   
+    <div class="footer-inner">
+    <div class="footer-logos">
+        <div class="footer-logoGroups">
+            <div class="footer-logoGroup">
+                <a href="https://www.theocc.com/" target="_blank" aria-label="Go to: OCC" class="footer-logo footer-logo--occ">
+                    <img src="/getContentAsset/5ae7d693-c2f4-42bd-ab86-e195599a717f/dfc3d011-8f63-43f6-9ed8-4b444333a1d0/logo-footer.svg?language=en-US" alt="" class="footer-img" />
+                </a>
+                <p class="footer-logoGroupTitle">OCC Participant Exchanges:</p>
+            </div>
+            <div class="footer-logoGroup">
+                        <a href="https://boxoptions.com/" target="_blank" aria-label="Go to: BOX" class="footer-logo">
+                            <img src="/getContentAsset/2570bcc2-873d-4f11-a650-3c6188fd8c63/dfc3d011-8f63-43f6-9ed8-4b444333a1d0/logo-box.png?language=en-US" alt="" class="footer-img" />
+                        </a>
+                        <a href="https://www.cboe.com/" target="_blank" aria-label="Go to: Cboe" class="footer-logo">
+                            <img src="/getContentAsset/402988dd-cec5-4f58-940d-f4b837436d33/dfc3d011-8f63-43f6-9ed8-4b444333a1d0/logo-cboe.png?language=en-US" alt="" class="footer-img" />
+                        </a>
+                        <a href="https://memx.com/" target="_blank" aria-label="Go to: MEMX" class="footer-logo">
+                            <img src="/getContentAsset/de16545b-0e18-446a-81ed-95efeea55438/50c2bc4c-a8ff-46ba-95c2-0e74752d147f/MEMX_Logo_RBG_blueandyellow-75.png?language=en-US" alt="" class="footer-img" />
+                        </a>
+                        <a href="https://www.miaxoptions.com/" target="_blank" aria-label="Go to: Miax" class="footer-logo">
+                            <img src="/getContentAsset/39c349d4-4f96-4075-9d8c-607c27aa94b7/dfc3d011-8f63-43f6-9ed8-4b444333a1d0/MIAX-NewLogo-Charcoal-Final-RGB-175x75.png?language=en-US" alt="" class="footer-img" />
+                        </a>
+                        <a href="https://www.nasdaq.com/" target="_blank" aria-label="Go to: NASDAQ" class="footer-logo">
+                            <img src="/getContentAsset/b5fee9c4-1ba3-4e93-b677-8918af13edbf/50c2bc4c-a8ff-46ba-95c2-0e74752d147f/Nasdaq.png?language=en-US" alt="" class="footer-img" />
+                        </a>
+                        <a href="https://www.nyse.com/markets/nyse" target="_blank" aria-label="Go to: NYSE" class="footer-logo">
+                            <img src="/getContentAsset/99227f8d-4b70-42b9-ae23-50819701b5d8/dfc3d011-8f63-43f6-9ed8-4b444333a1d0/logo-nyse.png?language=en-US" alt="" class="footer-img" />
+                        </a>
+                        <a href="" target="_blank" aria-label="Go to: IEX" class="footer-logo">
+                            <img src="/getContentAsset/73e1d61d-c27f-483c-98e9-5688b46e6756/dfc3d011-8f63-43f6-9ed8-4b444333a1d0/IEX_Logo_Color_RGB.png?language=en-US" alt="" class="footer-img" />
+                        </a>
+            </div>
+        </div>
+    </div>
+    <small class="footer-legal">
+        <p>OCC 125 South Franklin Street, Suite 1200 | Chicago, IL 60606</p><p></p>
+        <p>This web site discusses exchange-traded options issued by The Options Clearing Corporation. No statement in this web site is to be construed as a recommendation to purchase or sell a security, or to provide investment advice. Options involve risk and are not suitable for all investors. Prior to buying or selling an option, a person must receive a copy of <u><strong><a alt="Characteristics and Risks of Standardized Options" href="https://www.theocc.com/Company-Information/Documents-and-Archives/Options-Disclosure-Document" target="_blank">Characteristics and Risks of Standardized Options</a></strong></u>. Copies of this document may be obtained from your broker, from any exchange on which options are traded or by contacting The Options Clearing Corporation, 125 S. Franklin Street, Suite 1200, Chicago, IL 60606.<br />
+<br />
+All OIC material is provided for educational purposes only. Completing or viewing any OIC content does not guarantee that an individual has obtained a minimum level of knowledge or skill, is not an indication of investor suitability to trade options, and should not be used to determine an individual&rsquo;s trading or investing competency or sophistication. Any strategies discussed, including examples using actual securities and price data, are strictly for illustrative and educational purposes. Past performance is not a guarantee of future results.</p>
+
+        &copy;2026 The Options Clearing Corporation. All rights reserved.<br />
+&nbsp;
+        <p>User acknowledges review of the <u><strong><a href="/specialpages/termsandconditions">Terms and Conditions</a></strong></u>&nbsp;and <a href="/specialpages/privacypolicy"><b><u>Privacy Policy</u></b></a>&nbsp;governing this site. Continued use constitutes acceptance of the terms and conditions stated therein.</p>
+
+<p>&nbsp;</p>
+
+    </small>
+    <nav class="footer-social" aria-label="Social media">
+                <a class="footer-socialLink" target="_blank" href="https://www.facebook.com/OptionsIndustryCouncil/" title="Facebook" aria-label="Facebook">
+                    <img aria-hidden="true" alt="" src="/getContentAsset/a5fcaddd-1071-4178-881a-029d16cf49cf/dfc3d011-8f63-43f6-9ed8-4b444333a1d0/icon-facebook.svg?language=en-US" />
+                    <span class="hideVisually">Facebook</span>
+                </a>
+                <a class="footer-socialLink" target="_blank" href="https://twitter.com/Options_Edu" title="Twitter" aria-label="Twitter">
+                    <img aria-hidden="true" alt="" src="/getContentAsset/f626a0e7-9cc9-42bf-8e78-183baab4fff0/dfc3d011-8f63-43f6-9ed8-4b444333a1d0/icon-x-black.svg?language=en-US" />
+                    <span class="hideVisually">Twitter</span>
+                </a>
+                <a class="footer-socialLink" target="_blank" href="https://www.linkedin.com/showcase/the-options-industry-council-oic-" title="LinkedIn" aria-label="LinkedIn">
+                    <img aria-hidden="true" alt="" src="/getContentAsset/fe19a5e5-3f94-4c8c-88af-d4dcd7102c22/dfc3d011-8f63-43f6-9ed8-4b444333a1d0/icon-linkedin.svg?language=en-US" />
+                    <span class="hideVisually">LinkedIn</span>
+                </a>
+                <a class="footer-socialLink" target="_blank" href="https://www.youtube.com/user/OptionsEdu" title="Youtube" aria-label="Youtube">
+                    <img aria-hidden="true" alt="" src="/getContentAsset/14c999cd-325b-4834-8ee7-a04fc128b4bb/dfc3d011-8f63-43f6-9ed8-4b444333a1d0/icon-youtube.svg?language=en-US" />
+                    <span class="hideVisually">Youtube</span>
+                </a>
+    </nav>
+</div>
+</footer>
+
+
+
+
+
+
+
+        
+    
+    <script>
+        const mainElement = document.querySelector('main .section__main');
+        const olElement = document.getElementById('ol-toc');
+
+        if (mainElement) {
+            const h3TagsInMain = mainElement.querySelectorAll('h3');
+
+            h3TagsInMain.forEach((h3, index) => {
+                var headingId = `h3-item-${index + 1}`;
+                h3.id = headingId;
+
+                const li = document.createElement('li');
+                li.className = 'table-of-contents__item';
+
+                const link = document.createElement("a");
+                link.href = "#" + headingId;
+                link.textContent = h3.textContent;
+                link.ariaLabel = h3.textContent;
+                link.className = 'table-of-contents__link';
+                li.appendChild(link);
+
+                if (olElement) {
+                    olElement.appendChild(li);
+                }
+            });
+        }
+    </script>
+
+
+
+        <script src="https://ajax.googleapis.com/ajax/libs/jquery/3.2.1/jquery.min.js" defer crossorigin="anonymous"></script>
+<script src="/static/legacy-vendor.js?v=MDRbpm5opWXwGTSBOF8dYgdQd7lMzUz95d-nF27nuME" defer></script>
+<script src="/dist/js/polyfills.js?v=0bmiWuUBolpa0h-ycNwk3pvcYrtRa7M_zR_goeFRhT8" defer></script>
+<script src="/dist/js/index.js?v=zilxX7_obMpYmha57zwfAimCjgyl4XGbNUNd0aCUzR4" defer></script>
+<script src="/static/legacy.js?v=i364yhz8SxzZERCcvyWhT_cF43WXys_GiMYZpC0oW3E" defer></script>
+
+
+        
+    
+
+
+
+        
+        <script type="text/javascript" src="/Kentico.Resource/Activities/KenticoActivityLogger/LoggerV2.js?webPageIdentifier=68d01820-a849-4fc1-b49d-71dd5ea1b5ca&amp;languageName=en-US&amp;logPageVisit=True&amp;logCustomActivity=True&amp;functionName=kxt" async></script><script type="text/javascript">window['kxt']=window['kxt']||function(){(window['kxt'].q=window['kxt'].q||[]).push(arguments)};</script>
+
+        <style type="text/css">
+            .embeddedServiceHelpButton .helpButton .uiButton {
+                background-color: #005290;
+                font-family: "Arial", sans-serif;
+            }
+
+                .embeddedServiceHelpButton .helpButton .uiButton:focus {
+                    outline: 1px solid #005290;
+                }
+
+            .slds-icon_container {
+                min-height: 32px;
+                min-width: 32px;
+            }
+        </style>
+        
+        
+<div class="login-page-wrapper">
+    <link href="/styles/loginPage.css?v=U8pqNwwc7x3ilkE2HlN6R53KUOx-vNJFgDlz52gYfgY" rel="stylesheet" />
+    <script type="module" src="/js/loginPage.js?v=KwUHucfnJgzQWG-VfzPAAHrwc-ATddA_311IDPXPPb8"></script>
+    <div id="loginPage" data-token="CfDJ8KdwwmnAJ2VEhoJV0skIdixPI4VpvupT42tatk2KHfRdOuT8fHwMckHGtlwASx9qvntkCx9OAaHWp9rCLltVNoD1af1C3nin3hWE88gJQR4dQj-0HV2R0snwMxwJqm2qTlyUl_kofPQ9cu2Nh7GgXUM">
+        &nbsp;
+        <input name="__RequestVerificationToken" type="hidden" value="CfDJ8KdwwmnAJ2VEhoJV0skIdixPI4VpvupT42tatk2KHfRdOuT8fHwMckHGtlwASx9qvntkCx9OAaHWp9rCLltVNoD1af1C3nin3hWE88gJQR4dQj-0HV2R0snwMxwJqm2qTlyUl_kofPQ9cu2Nh7GgXUM" />
+    </div>
+</div>
+
+
+            
+
+     </div>
+     
+</body>
+</html>

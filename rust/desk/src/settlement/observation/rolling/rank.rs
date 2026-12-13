@@ -10,6 +10,10 @@ use exact::{
 };
 use intake::forecast::Manifest;
 
+pub(super) fn ordinary_floor(historical: &Q, drift: &Q, eps: &Q) -> Q {
+    historical.sub(drift).sub(eps).max(&Q::zero())
+}
+
 fn ranking(p: &[Q]) -> Vec<Option<usize>> {
     let mut order = (0..p.len()).collect::<Vec<_>>();
     order.sort_by(|&a, &b| match p[b].compare(&p[a]) {
@@ -112,21 +116,21 @@ impl History {
                         return Err("wrong time or denomination in rank evidence".into());
                     }
                     records.insert(seq);
-                    grade.push(fix.unit.quantity(&fix.value));
+                    grade.push(Some((seq, fix.unit.quantity(&fix.value))));
                 }
             }
             start = records.last().ok_or("empty rank trial")? + 1;
             history.records.extend(records);
-            let outcomes = m.domain.payouts()?;
+            let observed = m.domain.observed(&grade, view.cut_u64())?;
             let p = m
                 .probabilities
                 .iter()
                 .map(|x| number(x))
                 .collect::<Result<Vec<_>, _>>()?;
-            if p.len() != outcomes.len() {
+            if p.len() != m.domain.rows.len() {
                 return Err("unmatched native law".into());
             }
-            history.record(&p, outcomes.iter().position(|row| row == &grade));
+            history.record(&p, observed.rows.first().copied());
         }
         Ok(history)
     }
@@ -160,7 +164,7 @@ impl History {
             let k = Q::from_u64(u64::try_from(rank).map_err(|_| "rank overflow")?).add(&Q::one());
             let budget = divide(alpha, &k.mul(&k.add(&Q::one())))?;
             let historical = success::bound(self.n, hits, &budget)?;
-            floors[i] = historical.sub(drift).sub(eps).max(&Q::zero());
+            floors[i] = ordinary_floor(&historical, drift, eps);
             free = free.sub(&floors[i]);
         }
         if free.is_negative() {

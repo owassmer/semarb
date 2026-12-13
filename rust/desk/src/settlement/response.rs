@@ -16,6 +16,32 @@ use view::{scoped_key, Key, TermRole, View};
 mod completion;
 mod portfolio;
 pub(super) use portfolio::Portfolio;
+#[cfg(test)]
+pub(crate) fn check_roster_evidence(
+    portfolio: &serde_json::Value,
+    view: &View,
+    domain: &NativeDomain,
+    menu: &intake::forecast::PublicMenu,
+    condition: &str,
+) -> Result<(), String> {
+    let plan: Portfolio = serde_json::from_value(portfolio.clone()).map_err(|e| e.to_string())?;
+    let expanded = plan.realize_roster(menu, domain, condition)?.ok_or("missing design")?;
+    let original = expanded.book_evidence(view, domain)?;
+    let evidence = |m: &intake::forecast::PublicMenu| {
+        plan.sweep_evidence(view, domain, m, condition)
+    };
+    assert_eq!(original, evidence(menu)?);
+    let mut larger = menu.clone();
+    let mut ticket = larger.orders[0].clone();
+    let index = larger.orders.len();
+    larger.alternatives.push(vec![index]);
+    larger.orders.push(ticket.clone());
+    assert_eq!(original, evidence(&larger)?);
+    ticket.book_seq = view.cut_u64();
+    larger.orders[index] = ticket;
+    assert!(evidence(&larger).is_err());
+    Ok(())
+}
 pub mod outer;
 pub mod persistence;
 pub(crate) mod transport;
@@ -130,6 +156,9 @@ struct Offer {
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Order {
+    // Bound exclusively by the issued menu, never supplied by a plan.
+    #[serde(skip)]
+    delivery: Option<intake::forecast::PublicDelivery>,
     origin: String,
     claim: usize,
     buy: bool,
@@ -176,12 +205,51 @@ impl Kernel {
     }
 }
 
+fn crosses(buy: bool, limit: &Q, touch: Option<&Q>) -> bool {
+    touch.is_some_and(|price| {
+        if buy {
+            !limit.sub(price).is_negative()
+        } else {
+            !price.sub(limit).is_negative()
+        }
+    })
+}
+
 impl Order {
-    fn at(&self, view: &View, domain: &NativeDomain) -> Result<Leg, String> {
-        let listing = domain
+    fn listing(&self, domain: &NativeDomain) -> Result<exact::name::Agreement, String> {
+        if let Some(d) = &self.delivery {
+            return Ok(exact::name::Agreement::of(exact::name::Scoped::of(
+                &d.listing.0,
+                &d.listing.1,
+            )));
+        }
+        domain
             .claims()
             .nth(self.claim)
-            .ok_or("foreign response leg")?;
+            .ok_or_else(|| "foreign response leg".into())
+    }
+
+    fn at(&self, view: &View, domain: &NativeDomain) -> Result<Leg, String> {
+        Ok(self.quoted(view, domain)?.0)
+    }
+
+    fn quoted<'a>(
+        &self,
+        view: &'a View,
+        domain: &NativeDomain,
+    ) -> Result<(Leg, view::liquidity::ExecutionBook<'a>), String> {
+        let listing = self.listing(domain)?;
+        if let Some(expected) = &self.delivery {
+            let declaration = view.listing(&listing).ok_or("retired delivery")?;
+            let current = crate::economic::shadow::delivery(view, &declaration)?
+                .ok_or("lost delivery terms")?;
+            if current.public(&expected.listing) != *expected
+                || self.origin != current.origin
+                || (!self.buy && !current.admits_sell)
+            {
+                return Err("changed delivery or inadmissible side".into());
+            }
+        }
         let quantity = number(&self.quantity)?;
         if self.origin.is_empty()
             || self.condition.is_empty()
@@ -213,11 +281,8 @@ impl Order {
             fixed => number(fixed)?,
         };
         let tif = time_in_force(&self.condition)?;
-        let crosses = if self.buy {
-            ask.is_some_and(|(p, _)| !limit.sub(&p).is_negative())
-        } else {
-            bid.is_some_and(|(p, _)| !p.sub(&limit).is_negative())
-        };
+        let touch = if self.buy { ask } else { bid };
+        let crosses = crosses(self.buy, &limit, touch.as_ref().map(|(price, _)| price));
         let liquidity = if crosses {
             if self.rest_until_ns.is_some() {
                 return Err("marketable order requested a resting observation".into());
@@ -232,7 +297,7 @@ impl Order {
             }
         };
         let book_seq = Some(b.cut);
-        Ok(Leg {
+        let leg = Leg {
             liquidity,
             origin: self.origin.clone(),
             listing: scoped_key(listing.id()),
@@ -242,7 +307,8 @@ impl Order {
             condition: self.condition.clone(),
             reduce_only: self.reduce_only,
             book_seq,
-        })
+        };
+        Ok((leg, quote))
     }
 }
 
@@ -328,21 +394,61 @@ struct Menu {
     kernels: Vec<Kernel>,
     unavailable: Vec<Unavailable>,
 }
+fn check_transport(
+    transport: Option<&transport::Transfer>,
+    horizon_ns: u64,
+    recovery_drift: Option<&str>,
+) -> Result<(), String> {
+    if let Some(t) = transport {
+        t.check(horizon_ns)?;
+    }
+    if let Some(s) = recovery_drift {
+        let x = number(s)?;
+        if transport.is_none() || x.is_negative() || x.sub(&Q::one()).is_positive() {
+            return Err("invalid keeper transfer bound".into());
+        }
+    }
+    Ok(())
+}
+
 impl Design {
     // The settlement population is fixed by public declarations, not by
     // the success of a particular account route. Preserve failed starts
     // (including the entire basket) under their original registered tags.
     // Panel::step independently counts the whole precommitted population.
+    /// Resolve transitive aliases across the complete issued roster before
+    /// projecting any subset. An omitted bridge can join two selected legs.
+    fn book_groups(
+        &self,
+        view: &View,
+        domain: &NativeDomain,
+    ) -> Result<std::collections::BTreeMap<String, usize>, String> {
+        let now = view.current_utc().ok_or("missing exposure clock")?;
+        let mut tags = Vec::new();
+        let mut books = Vec::new();
+        for basket in &self.baskets {
+            let [order] = basket.legs.as_slice() else {
+                continue;
+            };
+            let listing = order.listing(domain)?;
+            let Some(book) = view.execution_book(&order.origin, &listing, &now) else {
+                continue;
+            };
+            books.push((
+                order.origin.clone(),
+                scoped_key(book.authority.listing.id()),
+                order.delivery.as_ref().and_then(|d| d.book.clone()),
+            ));
+            tags.push(basket.tag.clone());
+        }
+        Ok(tags
+            .into_iter()
+            .zip(crate::economic::shadow::book_groups(&books))
+            .collect())
+    }
+
     fn compile(&self, view: &View, domain: &NativeDomain) -> Result<Menu, String> {
-        if let Some(t) = &self.transport {
-            t.check(self.horizon_ns)?;
-        }
-        if let Some(s) = &self.recovery_drift {
-            let x = number(s)?;
-            if self.transport.is_none() || x.is_negative() || x.sub(&Q::one()).is_positive() {
-                return Err("invalid keeper transfer bound".into());
-            }
-        }
+        check_transport(self.transport.as_ref(), self.horizon_ns, self.recovery_drift.as_deref())?;
         let mut tags = BTreeSet::new();
         if self.estimator_sha256 == [0; 32]
             || self.horizon_ns == 0
@@ -365,10 +471,7 @@ impl Design {
             }
             let previous = menu.unavailable.len();
             for (leg, o) in offer.legs.iter().enumerate() {
-                let listing = domain
-                    .claims()
-                    .nth(o.claim)
-                    .ok_or("foreign portfolio claim")?;
+                let listing = o.listing(domain)?;
                 if o.origin.is_empty() || !number(&o.quantity)?.is_positive() {
                     return Err("invalid portfolio instruction".into());
                 }
@@ -490,23 +593,32 @@ impl Design {
                 let source = view
                     .execution_book(&leg.origin, &native, &at)
                     .ok_or("missing response book")?;
-                if let Some(m) = source.mirror {
-                    for record in &m.records {
-                        receipts.insert(super::journal::ordinal(record)?);
-                    }
-                }
-                let book = source.authority;
-                if Some(book.cut) != leg.book_seq || book.records.is_empty() {
-                    return Err("missing original book evidence".into());
-                }
-                receipts.insert(book.cut);
-                for r in &book.records {
-                    receipts.insert(super::journal::ordinal(r)?);
-                }
+                cite_book(&mut receipts, &source, leg.book_seq)?;
             }
         }
         Ok(receipts.into_iter().collect())
     }
+}
+
+fn cite_book(
+    receipts: &mut BTreeSet<u64>,
+    source: &view::liquidity::ExecutionBook<'_>,
+    expected: Option<u64>,
+) -> Result<(), String> {
+    if let Some(mirror) = &source.mirror {
+        for record in &mirror.records {
+            receipts.insert(super::journal::ordinal(record)?);
+        }
+    }
+    let book = source.authority;
+    if Some(book.cut) != expected || book.records.is_empty() {
+        return Err("missing original book evidence".into());
+    }
+    receipts.insert(book.cut);
+    for record in &book.records {
+        receipts.insert(super::journal::ordinal(record)?);
+    }
+    Ok(())
 }
 
 /// Lift each surviving settlement vertex with the precommitted conditional
@@ -536,6 +648,7 @@ pub(crate) struct Registered<'a> {
     design: Design,
     native: bool,
     sweep: bool,
+    books: std::collections::BTreeMap<String, usize>,
 }
 impl<'a> Registered<'a> {
     pub(crate) fn load(assessment: &'a ShadowAssessment) -> Result<Option<Self>, String> {
@@ -551,11 +664,20 @@ impl<'a> Registered<'a> {
         let program = Program::parse(&bytes)?;
         let native = program.native_menu();
         let sweep = program.sweep();
-        Ok(program.responses(obs, &m.domain)?.map(|design| Self {
+        let Some(design) = program.responses(obs, &m.domain)? else {
+            return Ok(None);
+        };
+        let books = if native {
+            design.book_groups(assessment.view(), &m.domain)?
+        } else {
+            Default::default()
+        };
+        Ok(Some(Self {
             assessment,
             design,
             native,
             sweep,
+            books,
         }))
     }
     pub(crate) fn declared(&self) -> Result<Responses<'a>, String> {
@@ -606,22 +728,22 @@ impl<'a> Registered<'a> {
             {
                 return Err("quantity outside registered ticket".into());
             }
-            let claim = m
-                .domain
-                .claims()
-                .nth(leg.claim)
-                .ok_or("unknown issued claim")?;
-            let book = view
-                .execution_book(&leg.origin, &claim, &at)
-                .ok_or("missing original authority")?;
-            if !books.insert((&leg.origin, scoped_key(book.authority.listing.id()))) {
+            let claim = leg.listing(&m.domain)?;
+            if !books.insert(
+                self.books
+                    .get(&ticket.tag)
+                    .ok_or("missing original authority")?,
+            ) {
                 return Err("split or self-crossing issued depth".into());
             }
             let mut order = leg.clone();
             if sweep {
-                let listing = view.listing(&claim).ok_or("retired ticket")?;
-                let lot =
-                    crate::decide::venue_terms_at(view, &leg.origin, "", &listing, &at)?.least_fill;
+                let lot = if let Some(d) = &leg.delivery {
+                    d.lot_size()?
+                } else {
+                    let listing = view.listing(&claim).ok_or("retired ticket")?;
+                    crate::decide::venue_terms_at(view, &leg.origin, "", &listing, &at)?.least_fill
+                };
                 if !matches!(
                     exact::funding::least_fills(quantity, &lot),
                     exact::opt::Opt::Some { .. }

@@ -182,13 +182,7 @@ pub fn measure(
     {
         return Err("stale information measurement".into());
     }
-    let asset = &issue
-        .manifest
-        .domain
-        .factors
-        .first()
-        .ok_or("empty observation domain")?
-        .asset;
+    let asset = &p.unit;
     let pools = input
         .pools
         .iter()

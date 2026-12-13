@@ -378,6 +378,19 @@ pub struct ExecutionDetailsMsg {
     pub last_liquidity: Option<i32>,
 }
 
+/// ContractDetails facts that accompany the broker's Contract identity.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ContractDetails {
+    pub under_con_id: Option<i32>,
+    pub price_magnifier: Option<i32>,
+    pub under_symbol: Option<String>,
+    pub under_sec_type: Option<String>,
+    pub settlement_method: Option<String>,
+    pub topic: Option<String>,
+    pub description: Option<String>,
+    pub question: Option<String>,
+}
+
 /// Full typed inbound TWS message decoded from either `v226..228` protobuf or `v100..187` text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TwsMessage {
@@ -459,6 +472,7 @@ pub enum TwsMessage {
         req_id: i32,
         contract: ContractSpec,
         min_tick: Option<String>,
+        details: Box<ContractDetails>,
     },
     ContractDataEnd {
         req_id: i32,
@@ -497,6 +511,7 @@ pub enum TwsMessage {
         exchange: Option<String>,
         underlying_con_id: Option<i32>,
         trading_class: Option<String>,
+        multiplier: Option<String>,
         expirations: Vec<String>,
     },
     SecDefOptParameterEnd {
@@ -1975,6 +1990,7 @@ pub fn decode_v228(payload: &[u8]) -> Result<TwsMessage, DecodeError> {
             let mut req_id = None;
             let mut contract = ContractSpec::default();
             let mut min_tick = None;
+            let mut details = Box::<ContractDetails>::default();
             for (f, v) in parse_proto_fields(body)? {
                 match f {
                     1 => req_id = Some(pb_as_i32(v, "ContractData.reqId")?),
@@ -1985,8 +2001,32 @@ pub fn decode_v228(payload: &[u8]) -> Result<TwsMessage, DecodeError> {
                         for (df, dv) in
                             parse_proto_fields(pb_as_bytes(v, "ContractData.contractDetails")?)?
                         {
-                            if df == 2 {
-                                match dv {
+                            match df {
+                                5 => {
+                                    details.price_magnifier =
+                                        Some(pb_as_i32(dv, "ContractDetails.priceMagnifier")?)
+                                }
+                                6 => {
+                                    details.under_con_id =
+                                        Some(pb_as_i32(dv, "ContractDetails.underConId")?)
+                                }
+                                19 | 20 | 59 | 60 | 61 | 65 => {
+                                    let text = pb_as_str(dv, "ContractDetails")?;
+                                    if text.trim().is_empty() {
+                                        continue;
+                                    }
+                                    let field = match df {
+                                        19 => &mut details.under_symbol,
+                                        20 => &mut details.under_sec_type,
+                                        59 => &mut details.topic,
+                                        60 => &mut details.description,
+                                        61 => &mut details.question,
+                                        65 => &mut details.settlement_method,
+                                        _ => unreachable!(),
+                                    };
+                                    *field = Some(text.to_owned());
+                                }
+                                2 => match dv {
                                     ProtoVal::Fixed64(bits) => {
                                         min_tick = Some(f64_to_exact_decimal_string(
                                             f64::from_bits(bits),
@@ -1997,7 +2037,8 @@ pub fn decode_v228(payload: &[u8]) -> Result<TwsMessage, DecodeError> {
                                         min_tick = Some(proto_utf8("tws", b)?);
                                     }
                                     ProtoVal::Varint(_) | ProtoVal::Fixed32 => {}
-                                }
+                                },
+                                _ => {}
                             }
                         }
                     }
@@ -2009,6 +2050,7 @@ pub fn decode_v228(payload: &[u8]) -> Result<TwsMessage, DecodeError> {
                     .ok_or_else(|| DecodeError::new(ORIGIN, "tws", "ContractData missing reqId"))?,
                 contract,
                 min_tick,
+                details,
             })
         }
         11 => {
@@ -2227,6 +2269,7 @@ pub fn decode_v228(payload: &[u8]) -> Result<TwsMessage, DecodeError> {
             let mut exchange = None;
             let mut underlying_con_id = None;
             let mut trading_class = None;
+            let mut multiplier = None;
             let mut expirations = Vec::new();
             for (f, v) in parse_proto_fields(body)? {
                 match f {
@@ -2240,6 +2283,7 @@ pub fn decode_v228(payload: &[u8]) -> Result<TwsMessage, DecodeError> {
                         trading_class =
                             Some(pb_as_str(v, "SecDefOptParameter.tradingClass")?.to_owned())
                     }
+                    5 => multiplier = Some(pb_as_str(v, "SecDefOptParameter.multiplier")?.to_owned()),
                     6 => {
                         expirations.push(pb_as_str(v, "SecDefOptParameter.expirations")?.to_owned())
                     }
@@ -2253,6 +2297,7 @@ pub fn decode_v228(payload: &[u8]) -> Result<TwsMessage, DecodeError> {
                 exchange,
                 underlying_con_id,
                 trading_class,
+                multiplier,
                 expirations,
             })
         }
@@ -2525,6 +2570,21 @@ pub fn contract_agreement(con_id: i32) -> Agreement {
     Agreement::of(Scoped::of(b"ibkr conid", con_id.to_string().as_bytes()))
 }
 
+/// Field 4 can also be just a trading day or contract month. Only a
+/// fully zoned instant identifies a close, including across DST changes.
+pub fn last_trade_instant(value: &str) -> Option<UtcInstant> {
+    use chrono::{NaiveDateTime, TimeZone};
+    let (local, zone) = value.trim().rsplit_once(' ')?;
+    let Ok(zone) = zone.parse::<chrono_tz::Tz>() else {
+        return None;
+    };
+    let Ok(local) = NaiveDateTime::parse_from_str(local.trim(), "%Y%m%d %H:%M:%S") else {
+        return None;
+    };
+    let instant = zone.from_local_datetime(&local).single()?;
+    Some(unix_secs_instant(ORIGIN, instant.timestamp()))
+}
+
 fn contract_to_listing_event(
     contract: &ContractSpec,
     min_tick: Option<&str>,
@@ -2566,6 +2626,13 @@ fn contract_to_listing_event(
         if !sym.is_empty() {
             params.push(param_sym("symbol", sym));
         }
+    }
+    if let Some(raw) = &contract.strike {
+        let value = parse_q_str(ORIGIN, channel, "Contract.strike", raw)?;
+        params.push(Param {
+            quantity: term_quantity("strike"),
+            value: ParamValue::Scalar { value },
+        });
     }
     if let Some(ref right) = contract.right {
         if !right.is_empty() {
@@ -2777,11 +2844,111 @@ pub fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>
             }
         }
         TwsMessage::ContractData {
-            contract, min_tick, ..
-        } => match contract_to_listing_event(&contract, min_tick.as_deref(), channel)? {
-            Some(ev) => Ok(vec![ev]),
-            None => Ok(Vec::new()),
-        },
+            contract,
+            min_tick,
+            details,
+            ..
+        } => {
+            let Some(mut listing) =
+                contract_to_listing_event(&contract, min_tick.as_deref(), channel)?
+            else {
+                return Ok(Vec::new());
+            };
+            let Event::ListingDeclared { params, .. } = &mut listing else {
+                unreachable!("contract declaration")
+            };
+            if let Some(value) = contract
+                .last_trade_date_or_contract_month
+                .as_deref()
+                .and_then(last_trade_instant)
+            {
+                params.push(Param {
+                    quantity: term_quantity("close time"),
+                    value: ParamValue::Instant { value },
+                });
+            }
+            for (field, text) in [
+                ("under_symbol", details.under_symbol.as_deref()),
+                ("under_sec_type", details.under_sec_type.as_deref()),
+                ("settlement_method", details.settlement_method.as_deref()),
+                ("event_topic", details.topic.as_deref()),
+                ("event_description", details.description.as_deref()),
+            ] {
+                if let Some(value) = text {
+                    params.push(param_sym(field, value));
+                }
+            }
+            if let Some(scale) = details.price_magnifier {
+                params.push(Param {
+                    quantity: term_quantity("price_magnifier"),
+                    value: ParamValue::Scalar {
+                        value: parse_q_str(ORIGIN, channel, "priceMagnifier", &scale.to_string())?,
+                    },
+                });
+            }
+            if let Some(id) = details.under_con_id.filter(|id| *id > 0) {
+                params.push(Param {
+                    quantity: term_quantity("underlying_conid"),
+                    value: ParamValue::Scalar {
+                        value: Q::from_u64(u64::from(id.unsigned_abs())),
+                    },
+                });
+                // The identity of the thing measured is independent of
+                // the currency in which the option premium is paid.
+                let basis: Option<&[u8]> = if details.question.is_some()
+                    || details.topic.is_some()
+                    || details.description.is_some()
+                    || contract.exchange.as_deref() == Some("FORECASTX")
+                {
+                    Some(b"ibkr event measurement")
+                } else if details.under_sec_type.is_some()
+                    && contract.right.as_ref().is_some_and(|r| !r.is_empty())
+                {
+                    Some(b"ibkr underlier price")
+                } else {
+                    None
+                };
+                if let (Some(registry), Some(_)) = (basis, &contract.strike) {
+                    params.push(Param {
+                        quantity: term_quantity("strike_unit"),
+                        value: ParamValue::Quantity {
+                            quantity: Quantity::of(Scoped::of(registry, id.to_string().as_bytes())),
+                        },
+                    });
+                }
+            }
+            let mut related = Vec::new();
+            if let (Some(cid), Some(text)) =
+                (contract.con_id.filter(|id| *id > 0), details.question)
+            {
+                if !params
+                    .iter()
+                    .any(|p| p.quantity == term_quantity("contract"))
+                {
+                    params.push(Param {
+                        quantity: term_quantity("contract"),
+                        value: ParamValue::Agreement {
+                            agreement: contract_agreement(cid),
+                        },
+                    });
+                }
+                related.push(Event::AgreementTerms {
+                    agreement: contract_agreement(cid),
+                    params: vec![Param {
+                        quantity: term_quantity("question"),
+                        value: ParamValue::Inline {
+                            source: Source::of(Scoped::of(
+                                b"ibkr contract question",
+                                cid.to_string().as_bytes(),
+                            )),
+                            text: exact::text::Text::from_bytes(text.as_bytes()),
+                        },
+                    }],
+                });
+            }
+            related.insert(0, listing);
+            Ok(related)
+        }
         TwsMessage::OpenOrder(oo_box) => {
             let OpenOrderMsg {
                 order_id,
@@ -3275,6 +3442,7 @@ struct TopSubState {
 #[derive(Default)]
 pub struct IbkrSessionFold {
     pub(crate) reportable: Option<crate::delivery::ReportablePrint>,
+    pub(crate) retired_subscription: Option<(Agreement, BookExtent)>,
     pub(crate) reports:reports::Session,
     depth_subs: BTreeMap<(u64, i32), DepthSubState>,
     top_subs: BTreeMap<(u64, i32), TopSubState>,
@@ -3324,6 +3492,12 @@ impl IbkrSessionFold {
 
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn retire_top(&mut self, stream_id: u64, req_id: i32) -> Option<(Agreement, BookExtent)> {
+        self.top_subs
+            .remove(&(stream_id, req_id))
+            .map(|sub| (listing_agreement(&sub.listing_code), BookExtent::Top))
     }
 
     /// Observe an outbound (`Direction::Out`) TWS v228 request frame to bind `(stream_id, req_id)`
@@ -3378,12 +3552,7 @@ impl IbkrSessionFold {
                     );
                 }
             }
-            Request::CancelMktData { req_id } => {
-                return self
-                    .top_subs
-                    .remove(&(stream_id, req_id))
-                    .map(|s| (listing_agreement(&s.listing_code), BookExtent::Top));
-            }
+            Request::CancelMktData { req_id } => return self.retire_top(stream_id, req_id),
             Request::StartApi { .. }
             | Request::ReqMarketDataType { .. }
             | Request::ReqContractData { .. }
@@ -3418,7 +3587,22 @@ impl IbkrSessionFold {
         payload: &[u8],
     ) -> Result<Vec<Event>, DecodeError> {
         self.reportable = None;
+        self.retired_subscription = None;
         let msg = decode_v228(payload).inspect_err(|_|self.reports.interrupt(stream_id))?;
+        // These ticker replies cannot interrupt an in-flight account report.
+        // 10090 preserves subscription-independent ticks. 300 can follow
+        // cancellation of a request already terminated by 354.
+        if let TwsMessage::ErrorMessage {
+            id,
+            error_code: Some(code @ (300 | 354 | 10090)),
+            ..
+        } = &msg
+        {
+            if *code == 354 {
+                self.retired_subscription = id.and_then(|req| self.retire_top(stream_id, req));
+            }
+            return Ok(Vec::new());
+        }
         self.reports.receive(stream_id,&msg,payload);
         match msg {
             TwsMessage::MarketDepth {
@@ -4924,6 +5108,77 @@ mod tests {
             fold.close_stream(1);
             fold.decode_inbound("tws/v228","",1,&tick(77,true)).unwrap();
             assert!(fold.reportable.is_none());
+        }
+    }
+
+    #[test]
+    fn strike_is_optional_signed_and_scoped_to_the_underlier() {
+        for raw in [None, Some("0"), Some("-500000"), Some("420.125")] {
+            let contract = ContractSpec {
+                con_id: Some(17),
+                currency: Some("USD".into()),
+                strike: raw.map(str::to_owned),
+                right: Some("C".into()),
+                ..ContractSpec::default()
+            };
+            let mut wire = MSG_CONTRACT_DATA.to_be_bytes().to_vec();
+            pb_put_int32(&mut wire, 1, 7);
+            pb_put_bytes(&mut wire, 2, &encode_contract_proto(&contract).unwrap());
+            let read = |bytes: &[u8]| {
+                let mut events = decode("tws/v228", "", bytes).unwrap();
+                let Event::ListingDeclared { params, .. } = events.remove(0) else {
+                    panic!("expected contract")
+                };
+                params
+            };
+            assert!(!read(&wire)
+                .iter()
+                .any(|p| p.quantity == term_quantity("strike_unit")));
+            let mut details = Vec::new();
+            pb_put_int32(&mut details, 6, 99);
+            pb_put_str(&mut details, 20, "IND");
+            pb_put_bytes(&mut wire, 3, &details);
+            let terms = read(&wire);
+            let strike = terms.iter().find(|p| p.quantity == term_quantity("strike"));
+            let unit = terms
+                .iter()
+                .find(|p| p.quantity == term_quantity("strike_unit"));
+            if let Some(raw) = raw {
+                assert!(
+                    strike.unwrap().value
+                        == ParamValue::Scalar {
+                            value: parse_q_str(ORIGIN, "tws", "strike", raw).unwrap(),
+                        }
+                );
+                assert!(
+                    matches!(&unit.unwrap().value, ParamValue::Quantity { quantity }
+                    if quantity.id().registry() == b"ibkr underlier price" && quantity.id().code() == b"99")
+                );
+            } else {
+                assert!(strike.is_none() && unit.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn last_trade_uses_the_exchange_zone_and_requires_a_unique_instant() {
+        for (local, utc) in [
+            ("20270127 13:00:00 US/Central", "2027-01-27T19:00:00Z"),
+            ("20270727 13:00:00 US/Central", "2027-07-27T18:00:00Z"),
+        ] {
+            assert!(
+                last_trade_instant(local).expect("zoned close").ticks_ns()
+                    == parse_rfc3339(ORIGIN, utc).expect("UTC close").ticks_ns()
+            );
+        }
+        for incomplete in [
+            "202701",
+            "20270127",
+            "20270127 13:00:00",
+            "20270314 02:30:00 US/Central",
+            "20271107 01:30:00 US/Central",
+        ] {
+            assert!(last_trade_instant(incomplete).is_none());
         }
     }
 

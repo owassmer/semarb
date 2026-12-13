@@ -353,11 +353,12 @@ impl Cursor {
                 result.no_observation += 1;
                 continue;
             }
+            let (factor_index, claim) = order.claim_index()?;
             let factor = input
                 .factors
-                .get(order.factor)
+                .get(factor_index)
                 .ok_or("unbound payoff factor")?;
-            if factor.claims.get(order.claim) != Some(&order.listing) {
+            if factor.claims.get(claim) != Some(&order.listing) {
                 return Err("inconsistent claim incidence".into());
             }
             for change in state.challenges.iter().filter(|c| c.material()) {
@@ -764,7 +765,7 @@ fn award_impact(
     let (key, payment) = effects
         .first_key_value()
         .ok_or("missing active obligation")?;
-    if key.asset != scoped_key(asset.id()) || payment != &order.terms.full_payout {
+    if key.asset != scoped_key(asset.id()) || payment != order.terms.binary_unit()? {
         return Err("different payable or asset".into());
     }
     // Compare a single native proposal at the same quote, quantity and fee
@@ -777,7 +778,7 @@ fn award_impact(
     let claim = super::checked(exact::conservation::funded_binary_claim(
         order.side,
         &qty,
-        &order.terms.full_payout,
+        order.terms.binary_unit()?,
     ))?;
     let after_debit = exact::conservation::claim_value(&claim, payment).sub(&proposal.worst_debit);
     Ok(Impact {

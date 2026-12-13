@@ -1,10 +1,9 @@
 //! Rank *admissible* whole interventions. An issuer's public screen is not a
 //! price and an unarmed recommendation cannot cut off a funded competitor.
 use super::{checked, qs, release, scoped_key, EconomicDecision, EconomicInput, Responses};
-use crate::economic::opt;
+use crate::economic::{opt, order_debit};
 use exact::{
-    conservation::{claim_value, funded_binary_claim, sum_postings},
-    funding::{binary_order_debit, binary_unit_outlay, OrderSpec},
+    conservation::{claim_value, sum_postings},
     num::{Cmp, Q},
     schema::Side,
 };
@@ -20,13 +19,28 @@ struct Basis {
     pools: Vec<(u64, Q)>,
 }
 impl Basis {
-    fn at(input: &EconomicInput, domain: &NativeDomain, seconds: Q) -> Result<Self, String> {
-        let asset = &domain
-            .factors
-            .first()
-            .ok_or("empty comparison domain")?
-            .asset;
-        if domain.factors.iter().any(|f| &f.asset != asset) || !seconds.is_positive() {
+    fn funded(input: &EconomicInput, unit: &Key, seconds: Q) -> Result<Self, String> {
+        let mandate = input.authorized_loss_asset.as_ref().ok_or("no authorized settlement asset")?;
+        if scoped_key(mandate.id()) != *unit {
+            return Err("no funded conversion from this path to the mandate asset".into());
+        }
+        let basis = Self::at(input, unit, seconds)?;
+        if basis.pools.is_empty() {
+            return Err("missing opening balance for mandate asset".into());
+        }
+        Ok(basis)
+    }
+
+    // Each paired proof uses the same clock for its act and hold. The
+    // optimized unit is already log gain per second. Actions with different
+    // durations compete on the same opening bankroll without assuming any
+    // renewal, reinvestment, or conversion between denominations.
+    fn same_opening(&self, other: &Self) -> bool {
+        self.asset == other.asset && self.pools == other.pools
+    }
+
+    fn at(input: &EconomicInput, asset: &Key, seconds: Q) -> Result<Self, String> {
+        if !seconds.is_positive() {
             return Err("missing common numeraire or horizon".into());
         }
         let pools = input
@@ -59,10 +73,11 @@ pub(super) fn locked_witness(
         return Ok(None);
     };
     let cut = r.assessment().issue().manifest.cut;
-    let discount = t.discount()?;
+    let discount = t.discount_for(std::iter::empty())?;
     let evidence = panel.zero_sweep_floor(r);
     if (discount.compare(&Q::one()) == Cmp::Less && evidence.is_none())
         || (r.recovery_drift.is_some() && feedback.has_partial_before(cut))
+        || (t.paid_drift.is_some() && feedback.has_full_before(cut))
     {
         return Ok(None);
     }
@@ -110,7 +125,7 @@ impl Ceiling {
         r: &Responses<'_>,
         sweep: bool,
     ) -> Result<Self, String> {
-        if menu.residual_grade.is_some() || r.transfer.is_none() {
+        if menu.residual_grade.is_some() || r.transfer.is_none() || !menu.deliveries.is_empty() {
             return Err("no native completion face".into());
         }
         let mut marginals = Vec::new();
@@ -156,7 +171,11 @@ impl Ceiling {
     ) -> Result<Self, String> {
         let seconds =
             proposer::q_ratio_u64(horizon_ns, 1_000_000_000).map_err(|e| e.to_string())?;
-        let basis = Basis::at(input, domain, seconds)?;
+        let asset = &domain.factors.first().ok_or("missing payout column")?.asset;
+        if domain.factors.iter().any(|f| &f.asset != asset) {
+            return Err("multiple native units require a conversion bound".into());
+        }
+        let basis = Basis::at(input, asset, seconds)?;
         let opening = sum_postings(
             &basis
                 .pools
@@ -165,7 +184,7 @@ impl Ceiling {
                 .collect::<Vec<_>>(),
         );
         let claims = domain.claims().collect::<Vec<_>>();
-        let grades = domain.payouts()?;
+        let grades = domain.cash_bounds()?;
         let mut columns = Vec::new();
         let mut slots = Vec::new();
         let mut debit_floor = Vec::new();
@@ -183,20 +202,7 @@ impl Ceiling {
                     && o.provenance.cut == ticket.book_seq
             }) {
                 let t = &order.terms;
-                let spec = OrderSpec {
-                    side,
-                    quantity: quantity.clone(),
-                    limit: limit.clone(),
-                    least_fill: t.least_fill.clone(),
-                    price_tick: t.price_tick.clone(),
-                };
-                let fees = std::iter::once(t.taker_fee.clone())
-                    .chain(t.maker_fee.clone())
-                    .collect::<Vec<_>>();
-                let cap = opt(
-                    binary_order_debit(&spec, &t.full_payout, &fees, &t.balance_grid),
-                    "missing native debit bound",
-                )?;
+                let cap = order_debit(t, side, &quantity, &limit)?;
                 // For a single legal lot the only partial sizes are zero
                 // and the full lot. For larger tickets relax all charges
                 // to zero: every partition cap in the spendable envelope
@@ -204,7 +210,7 @@ impl Ceiling {
                 // rounded, tiered or minimum ticket charge.
                 let debit = if (partial || sweep) && quantity != t.least_fill.to_q() {
                     let principal = quantity.mul(&opt(
-                        binary_unit_outlay(side, &limit, &t.full_payout),
+                        t.award_funding()?.outlay(side, &limit),
                         "unbounded principal",
                     )?);
                     if cap.sub(&principal).is_negative() {
@@ -218,14 +224,18 @@ impl Ceiling {
                     Some(cost) => cost.min(&debit),
                     None => debit.clone(),
                 });
-                let position = checked(funded_binary_claim(side, &quantity, &t.full_payout))?;
-                let net = grades
-                    .iter()
-                    .map(|g| claim_value(&position, &g[ticket.claim]).sub(&debit));
+                let position = checked(t.award_funding()?.position(side, &quantity))?;
+                // A ceiling must use the favorable face. An uncapped
+                // upper ray prevents this prune, never the underlying act.
+                let opposite = if ticket.buy { Side::Sell } else { Side::Buy };
+                let net = grades.iter().map(|g| {
+                    let value = g[ticket.claim].adverse(opposite)?;
+                    Ok(claim_value(&position, value).sub(&debit))
+                }).collect::<Result<Vec<_>, String>>()?;
                 // Let each grade pick its best account. This strictly relaxes
                 // private assignment, potentially *raising* the ceiling.
                 match &mut best {
-                    None => best = Some(net.collect()),
+                    None => best = Some(net),
                     Some(prev) => {
                         for (v, x) in prev.iter_mut().zip(net) {
                             *v = Q::max(v, &x);
@@ -305,7 +315,7 @@ impl Ceiling {
             .relaxation
             .bound_box(&bounds)
             .map_err(|e| e.to_string())?;
-        if w.upper.compare(&floor) == Cmp::Greater {
+        if w.upper.compare(&floor) == Cmp::Greater || (floor.is_positive() && w.upper == floor) {
             return Ok(None);
         }
         self.relaxation
@@ -326,6 +336,26 @@ pub(crate) fn check_recorded_bounds(
     domain: &NativeDomain,
 ) -> Result<(), String> {
     let a = d.activation.as_ref().ok_or("missing admission")?;
+    let unit = scoped_key(a.input.authorized_loss_asset.as_ref().ok_or("no mandate")?.id());
+    let foreign = (unit.0.clone(), b"EUR".to_vec());
+    assert_ne!(unit, foreign);
+    let mut alone = Search::default();
+    alone.consider(d.clone(), &unit)?;
+    let expected = alone.finish(d.cut);
+    assert!(expected.0.is_some());
+    for foreign_first in [true, false] {
+        let mut search = Search::default();
+        if foreign_first {
+            assert!(search.consider(d.clone(), &foreign).is_err());
+        }
+        search.consider(d.clone(), &unit)?;
+        if !foreign_first {
+            assert!(search.consider(d.clone(), &foreign).is_err());
+        }
+        let (selected, row) = search.finish(d.cut);
+        assert_eq!(row, expected.1);
+        assert_eq!(selected.ok_or("unrelated unit veto")?.outcome_json(), d.outcome_json());
+    }
     let [o] = d.selected.as_slice() else {
         return Err("expected a single recorded order".into());
     };
@@ -344,6 +374,7 @@ pub(crate) fn check_recorded_bounds(
     let mut stale = ticket.clone();
     stale.book_seq = a.input.cut;
     let menu = PublicMenu {
+        deliveries: vec![],
         orders: vec![stale, ticket],
         alternatives: vec![vec![0], vec![1]],
         residual_grade: None,
@@ -452,25 +483,29 @@ struct Incumbent {
     upper: Q,
     gap: Q,
     basis: Basis,
+    fixed: Q,
 }
 #[derive(Default)]
 pub(super) struct Search {
     best: Option<Incumbent>,
     other_upper: Option<Q>,
     count: usize,
-    incompatible: bool,
 }
 impl Search {
     fn floor(&self, basis: &Basis) -> Q {
         match &self.best {
-            Some(b) if &b.basis == basis => b.lower.clone(),
+            Some(b) if b.basis.same_opening(basis) => b.lower.clone(),
             _ => Q::zero(),
         }
+    }
+    pub(super) fn competing_rate(&self, input: &EconomicInput, unit: &Key, elapsed: &Q) -> Result<Q, String> {
+        let basis = Basis::at(input, unit, elapsed.clone())?;
+        Ok(self.floor(&basis))
     }
     pub(super) fn consider(
         &mut self,
         d: EconomicDecision,
-        domain: &NativeDomain,
+        unit: &Key,
     ) -> Result<(), String> {
         let a = d
             .activation
@@ -480,33 +515,41 @@ impl Search {
         if !d.admitted || !m.beats_hold() {
             return Err("unadmitted policy incumbent".into());
         }
-        let lower = m.bound.positive_lower.clone();
-        let upper = m.upper.clone();
-        let basis = Basis::at(&a.input, domain, m.bound.elapsed.clone())?;
-        if let Some(b) = &self.best {
-            self.incompatible |= b.basis != basis;
+        let (lower,upper,fixed,seconds,gap) = if let Some(price)=&a.recourse {
+            (price.lower.clone(), price.upper.clone(), Q::zero(),price.elapsed.clone(),price.gap.clone())
+        } else {
+            let fixed = m.bound.positive_lower.min(&m.bound.relative_lower);
+            let fixed_upper = m.upper.min(&m.relative_upper);
+            let (lower, upper) = match a.successor_policy() {
+                Some(policy) => (
+                    fixed.max(&policy.lower_rate),
+                    fixed_upper.max(&policy.upper_rate),
+                ),
+                None => (fixed.clone(), fixed_upper),
+            };
+            let gap = d.intervention.as_ref().ok_or("unbound intervention")?
+                .release.as_ref().map_err(Clone::clone)?.policy.maximum_gap.clone();
+            (lower,upper,fixed,m.bound.elapsed.clone(),gap)
+        };
+        let basis = Basis::funded(&a.input, unit, seconds)?;
+        if self.best.as_ref().is_some_and(|b| !b.basis.same_opening(&basis)) {
+            return Err("candidate does not spend the selected opening balances".into());
         }
-        let better = self
-            .best
-            .as_ref()
-            .is_none_or(|b| lower.compare(&b.lower) == Cmp::Greater);
+        // Compare the whole policy first. The fallback breaks an exact
+        // tie and is independently safe to leave in custody at the root.
+        let better = self.best.as_ref().is_none_or(|b| match lower.compare(&b.lower) {
+            Cmp::Greater => true,
+            Cmp::Equal => fixed.compare(&b.fixed) == Cmp::Greater,
+            Cmp::Less => false,
+        });
         let displaced = if better {
-            let gap = d
-                .intervention
-                .as_ref()
-                .ok_or("unbound intervention")?
-                .release
-                .as_ref()
-                .map_err(Clone::clone)?
-                .policy
-                .maximum_gap
-                .clone();
             self.best
                 .replace(Incumbent {
                     decision: d,
                     lower,
                     upper,
                     basis,
+                    fixed,
                     gap,
                 })
                 .map(|b| b.upper)
@@ -529,26 +572,21 @@ impl Search {
                 json!({"decision":"hold","cut":cut,"admitted_programs":0}),
             );
         };
-        if self.incompatible {
-            return (
-                None,
-                json!({"decision":"hold","cut":cut,"admitted_programs":self.count,"refused":"different funded bases or clocks require joint continuation"}),
-            );
-        }
         let rival = match self.other_upper {
             Some(x) => x,
             None => Q::zero(),
         };
         let upper = best.upper.max(&rival);
         let regret = rival.sub(&best.lower).max(&Q::zero());
-        let scope = json!({"objective":"worst expected joint log growth per second, admitted native programs at one spendable horizon", "admitted_programs":self.count,"seconds":qs(&best.basis.seconds),"asset":best.basis.asset,"lower":qs(&best.lower),"upper":qs(&upper),"competing_upper":qs(&rival),"regret_upper":qs(&regret)});
+        // The incumbent's strict paired and absolute certificates stand
+        // independently of how closely a runner-up was priced. Report
+        // comparison precision separately from economic eligibility.
+        let scope = json!({"objective":"worst expected joint log growth per second on the same opening pools, each act paired with holding through its own spendable horizon", "admitted_programs":self.count,"seconds":qs(&best.basis.seconds),"asset":best.basis.asset,"lower":qs(&best.lower),"upper":qs(&upper),"competing_upper":qs(&rival),"regret_upper":qs(&regret),
+            "comparison_tolerance":qs(&best.gap),"within_tolerance":regret.compare(&best.gap)!=Cmp::Greater,
+            "funded_first_command_floor":qs(&best.fixed),
+            "conditional_continuation_increment":qs(&best.lower.sub(&best.fixed)),
+            "successor_root":best.decision.activation.as_ref().and_then(|a|a.successor_policy()).map(|p|p.first)});
         let d = best.decision;
-        if regret.compare(&best.gap) == Cmp::Greater {
-            return (
-                None,
-                json!({"decision":"hold","cut":cut,"choice":scope,"refused":"policy comparison gap exceeds verified tolerance"}),
-            );
-        }
         let row = json!({"decision":"intervene","cut":cut,"choice":scope,"selected":d.activation.as_ref().map(|a|&a.certificate)});
         (Some(d), row)
     }

@@ -4,7 +4,7 @@
 use super::{Cursor, State};
 use crate::economic::{
     self, qs,
-    shadow::{native_domain, public_payout, JointValuation},
+    shadow::{native_domain, settlement, JointValuation},
     EconomicDecision, EconomicInput,
 };
 use crate::settlement::calibration::Survivor;
@@ -47,7 +47,7 @@ fn coordinate(
     let listing = view
         .listing(&Agreement::of(Scoped::of(&k.0, &k.1)))
         .ok_or("retired agreement")?;
-    let (asset, _) = public_payout(view, &listing)?;
+    let asset = settlement(view, &listing)?.asset;
     if scoped_key(asset.id()) != flow.asset {
         return Err("non-native award".into());
     }
@@ -94,6 +94,7 @@ fn coordinate(
         return Err("activation has no verified native correspondence".into());
     }
     Ok(Some(NativeFactor {
+        grading: None,
         id: json!(k).to_string(),
         asset: flow.asset.clone(),
         claims: vec![k.clone()],
@@ -267,7 +268,7 @@ impl Cursor {
                     let listing = view
                         .listing(&Agreement::of(Scoped::of(&k.0, &k.1)))
                         .ok_or("missing native listing")?;
-                    let (_, scale) = public_payout(view, &listing)?;
+                    let scale = settlement(view, &listing)?.unit;
                     if facts
                         .insert(name.clone(), scale.clone())
                         .is_some_and(|x| x != scale)

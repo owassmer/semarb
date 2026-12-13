@@ -85,10 +85,8 @@ pub(super) fn check(row: &Value) -> Result<(), String> {
     let mut cells = BTreeMap::<Shape, Cells>::new();
     let mut visited = 0usize;
     let mut bounded = Q::zero();
-    for x in row["conditional"]["excluded_allocations"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    for x in row["funded_components"].as_array().into_iter().flatten()
+        .flat_map(|component| component["conditional"]["excluded_allocations"].as_array().into_iter().flatten())
     {
         let action = usize::try_from(x["action"].as_u64().ok_or("missing allocation action")?)
             .map_err(|_| "action overflow")?;
@@ -169,15 +167,22 @@ pub(super) fn check(row: &Value) -> Result<(), String> {
             }
             previous = Some(i);
             let n = rational(&t["lots"])?;
+            let first = rational(&t["first_lot"])?;
+            if !first.is_positive() || n.sub(&first).is_negative()
+                || !matches!(first.floored().part, Part::Whole)
+                || !matches!(n.floored().part, Part::Whole)
+            {
+                return Err("invalid lot interval".into());
+            }
             if let Some(r) = ranges.get(j) {
                 books.insert(b);
                 let (lo, hi) = (rational(&r[0])?, rational(&r[1])?);
-                if !lo.is_positive()
+                if lo.sub(&first).is_negative()
                     || hi.sub(&lo).is_negative()
                     || hi.sub(&n).is_positive()
                     || !matches!(lo.floored().part, Part::Whole)
                     || !matches!(hi.floored().part, Part::Whole)
-                    || (!optional.is_empty() && (lo != Q::one() || hi != n))
+                    || (!optional.is_empty() && (lo != first || hi != n))
                 {
                     return Err("invalid quantity box".into());
                 }
@@ -186,7 +191,7 @@ pub(super) fn check(row: &Value) -> Result<(), String> {
                 region.push((lo, hi));
             } else {
                 let f = factors.entry(b).or_insert_with(Q::one);
-                *f = f.add(&n);
+                *f = f.add(&n.sub(&first).add(&Q::one()));
             }
         }
         for v in factors.values() {

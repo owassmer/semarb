@@ -78,28 +78,11 @@ pub fn domain(view: &View, l: &AccountLedger) -> Result<Domain, String> {
         .designated_account(origin, account)
         .filter(|s| managed.began < *s && *s < managed.source.seq)
         .ok_or("managed account outside production selection for this run")?;
-    let statement = terms(b"statement_identity").ok_or("missing carrying entity on statement")?;
-    let opened = std::str::from_utf8(field(statement, b"opened").ok_or("missing opening date")?)
-        .map_err(|_| "invalid opening date")?;
-    let through =
-        std::str::from_utf8(field(statement, b"through").ok_or("missing statement date")?)
-            .map_err(|_| "invalid statement date")?;
-    if field(statement, b"entity") != Some(entity.as_bytes()) || opened > through {
+    let statement = view
+        .statement(l)
+        .ok_or("statement identity does not bind this account history")?;
+    if statement.entity != entity {
         return Err("statement outside declared clearing domain".into());
-    }
-    let end = l
-        .active_inception_completion
-        .and_then(|k| l.inception_completions.get(&k))
-        .ok_or("missing statement history")?;
-    let total = l
-        .attestation_sources
-        .get(&end.attestation_cut)
-        .ok_or("missing statement balance source")?;
-    if field(statement, b"statement") != Some(total.digest.lower_hex().as_slice())
-        || !end.sources.contains(total)
-        || view.retained_account_evidence(total).is_none()
-    {
-        return Err("statement identity does not bind this account history".into());
     }
     Ok(Domain {
         environment: "production".into(),
@@ -111,9 +94,9 @@ pub fn domain(view: &View, l: &AccountLedger) -> Result<Domain, String> {
             roster: managed.source.seq,
             run: managed.run_id,
             stream: managed.stream,
-            statement: end.attestation_cut,
-            through: through.to_owned(),
-            opened: opened.to_owned(),
+            statement: statement.cut,
+            through: statement.through.to_owned(),
+            opened: statement.opened.to_owned(),
         }),
     })
 }

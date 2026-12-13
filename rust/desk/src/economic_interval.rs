@@ -2,13 +2,11 @@
 //! not a hard relation across contracts: review can pay each sibling a
 //! different value, including interior amounts. The public choices carry no
 //! keeper inputs and do not become actions except via a recorded issue.
-use super::{qs, quote_asset};
+use super::{order_debit, qs, quote_asset};
 use exact::{
     amount::Rounding,
-    funding::{binary_order_debit, OrderSpec},
     name::Agreement,
     num::{Mag, Q},
-    opt::Opt,
     payout::{End, Interval},
     schema::{ParamValue, Side},
 };
@@ -242,6 +240,12 @@ fn native_interval(l: &Listing) -> Result<Interval, String> {
 }
 pub(crate) fn evidence(view: &View, l: &Listing) -> Result<Vec<SourceVersion>, String> {
     let mut versions = Vec::new();
+    if let Some((term, spec)) = view.public_spec(l)? {
+        if spec.measured.is_some() {
+            super::policy::current_contract(view, term)?;
+            versions = intake::forecast::contract_sources(view, term)?;
+        }
+    }
     for param in &l.params {
         let v = match &param.value {
             ParamValue::Inline { source, text } => {
@@ -315,40 +319,8 @@ struct Route {
 fn debit(terms: &ResolvedVenueTerms, leg: &Order) -> Result<Q, String> {
     order_debit(terms, leg.side, &leg.quantity, &leg.limit)
 }
-fn order_debit(
-    terms: &ResolvedVenueTerms,
-    side: Side,
-    quantity: &Q,
-    limit: &Q,
-) -> Result<Q, String> {
-    if !quantity.is_positive()
-        || (side == Side::Sell && !terms.admits_sell)
-        || Rounding::Down.apply(&terms.price_tick, limit) != *limit
-    {
-        return Err("unsupported side or off-grid public limit".into());
-    }
-    let spec = OrderSpec {
-        quantity: quantity.clone(),
-        limit: limit.clone(),
-        side,
-        least_fill: terms.least_fill.clone(),
-        price_tick: terms.price_tick.clone(),
-    };
-    let schedules = std::iter::once(terms.taker_fee.clone())
-        .chain(terms.maker_fee.clone())
-        .collect::<Vec<_>>();
-    match binary_order_debit(&spec, &terms.full_payout, &schedules, &terms.balance_grid) {
-        Opt::Some { value } => Ok(value),
-        Opt::None => Err("native order partition is not funded".into()),
-    }
-}
 
-fn public_terms(view: &View, origin: &str, l: &Listing) -> Result<ResolvedVenueTerms, String> {
-    let at = view.current_utc().ok_or("no public clock")?;
-    let close_ns = close(view, &l.agreement)?;
-    if view.last_stamp().is_none_or(|s| s.wall_ns >= close_ns) {
-        return Err("retired offer".into());
-    }
+fn public_listing(view: &View, l: &Listing, delivery: bool) -> Result<(), String> {
     if matches!(
         field(l, b"publication restricted")?,
         Some(ParamValue::Flag { value: true })
@@ -358,11 +330,22 @@ fn public_terms(view: &View, origin: &str, l: &Listing) -> Result<ResolvedVenueT
     ) {
         return Err("publisher restriction".into());
     }
-    // Empty account forces refusal of an account-tier rate, never a private
-    // feature or a zero fee. Actual custody resolves terms per account.
+    if !delivery || !matches!(view.scheduled_trading_close(&l.agreement), view::ScheduledTradingClose::Absent) {
+        let close_ns = close(view, &l.agreement)?;
+        if view.last_stamp().is_none_or(|s| s.wall_ns >= close_ns) {
+            return Err("retired offer".into());
+        }
+    }
+    Ok(())
+}
+
+fn public_terms(view: &View, origin: &str, l: &Listing, delivery: bool) -> Result<ResolvedVenueTerms, String> {
+    let at = view.current_utc().ok_or("no public clock")?;
+    // The public grid remains observable if the rate depends on the
+    // account. Only a covered account can fill in the private charge.
     let terms = crate::decide::venue_terms_at(view, origin, "", l, &at)?;
-    if !terms.is_binary || terms.short_unbounded {
-        return Err("unbounded or nonbinary grade".into());
+    if terms.cash_claim() == delivery || (delivery && terms.short_unbounded) {
+        return Err("inconsistent payout or delivery authority".into());
     }
     Ok(terms)
 }
@@ -404,7 +387,7 @@ fn routes(binder: &Binder<'_>, origin: &str, id: &Agreement) -> Result<Vec<Route
             asset: asset.clone(),
             close_ns,
             authority: authority.to_vec(),
-            full: terms.full_payout.clone(),
+            full: terms.binary_unit()?.clone(),
             pays: pays.clone(),
         };
         out.push(Route {

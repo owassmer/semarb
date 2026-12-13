@@ -31,7 +31,7 @@ use crate::DecodeError;
 
 const ORIGIN: &str = "kalshi";
 
-fn listing(ticker: &str) -> Agreement {
+pub(super) fn listing(ticker: &str) -> Agreement {
     Agreement::of(Scoped::of(b"kalshi market", ticker.as_bytes()))
 }
 
@@ -124,7 +124,8 @@ pub(crate) fn decode_delivery(
         | "rest/events_closed"
         | "rest/events_settled"
         | "rest/event"
-        | "rest/multivariate_events" => decode_markets_or_events(channel, &val),
+        | "rest/multivariate_events"
+        | "rest/lifecycle_multivariate_events" => decode_markets_or_events(channel, &val),
         "rest/series" => decode_series(channel, &val),
         "ws/v2" => decode_ws(channel, account, stream_id, &val, use_yes_price, trade),
         other => {
@@ -1306,6 +1307,9 @@ fn is_explicit_declaration_market_field(key: &str) -> bool {
             | "cap_strike"
             | "notional_value_dollars"
             | "price_ranges"
+            | "close_ts"
+            | "open_ts"
+            | "expected_expiration_ts"
             | "fractional_trading_enabled"
             | "close_time"
             | "created_time"
@@ -1421,6 +1425,22 @@ fn push_market(
             ));
         }
     }
+    // A creation message can name both sides without publishing the
+    // price bands (multivariate markets). Settlement and tick evidence
+    // are independent.
+    if m.get("notional_value_dollars").is_none_or(Value::is_null)
+        && m.get("market_type").is_none_or(|v| v == "binary")
+        && ["yes_sub_title", "no_sub_title"]
+            .iter()
+            .all(|key| m.get(key).is_some_and(Value::is_string))
+    {
+        params.push(term_param(
+            b"payoff sides",
+            ParamValue::Quantity {
+                quantity: Quantity::of(Scoped::of(b"kalshi payoff sides", b"yes_no")),
+            },
+        ));
+    }
     if let Some(ranges) = m.get("price_ranges").and_then(Value::as_array) {
         let mut min_step: Option<Q> = None;
         for r in ranges {
@@ -1519,6 +1539,30 @@ fn push_market(
         }
     }
 
+    // Lifecycle messages publish epoch seconds. REST uses RFC 3339.
+    for (key, name) in [
+        ("close_ts", b"close time".as_slice()),
+        ("open_ts", b"open_time".as_slice()),
+        (
+            "expected_expiration_ts",
+            b"expected_expiration_time".as_slice(),
+        ),
+    ] {
+        if let Some(raw) = m.get(key).filter(|v| !v.is_null()) {
+            let seconds = raw
+                .as_i64()
+                .ok_or_else(|| DecodeError::new(ORIGIN, channel, format!("invalid {key}")))?;
+            if key == "expected_expiration_ts" && seconds == 0 {
+                continue;
+            }
+            params.push(term_param(
+                name,
+                ParamValue::Instant {
+                    value: unix_secs_instant(ORIGIN, seconds),
+                },
+            ));
+        }
+    }
     // Constituting schedule instants.
     push_instant_param(&mut params, m, "close_time", b"close time");
     push_instant_param(&mut params, m, "created_time", b"created_time");
@@ -1997,9 +2041,30 @@ fn decode_positions(channel: &str, account: &str, val: &Value) -> Result<Vec<Eve
                 Some(v) => Some(parse_q_value(ORIGIN, channel, "realized_pnl_dollars", v)?),
                 None => None,
             };
+            // An archive reports settled rows. They must never replace
+            // a current inventory mark, including during a handoff retry.
+            if channel == "rest/historical_positions" {
+                let mut params = vec![term_param(b"position", ParamValue::Scalar { value: qty })];
+                if let Some(value) = cost_basis {
+                    params.push(term_param(b"exposure", ParamValue::Scalar { value }));
+                }
+                if let Some(value) = realized_pnl {
+                    params.push(term_param(b"realized_pnl", ParamValue::Scalar { value }));
+                }
+                events.push(Event::AccountTerms {
+                    origin: ORIGIN.to_owned(),
+                    account: json_subaccount(channel, account, p)?,
+                    scope: Agreement::of(Scoped::of(
+                        b"kalshi archived position",
+                        ticker.as_bytes(),
+                    )),
+                    params,
+                });
+                continue;
+            }
             events.push(Event::PositionAttested {
                 origin: ORIGIN.to_owned(),
-                account: account.to_owned(),
+                account: json_subaccount(channel, account, p)?,
                 asset: Some(usd_asset()),
                 listing: listing(ticker),
                 qty,
@@ -2033,8 +2098,15 @@ fn decode_positions(channel: &str, account: &str, val: &Value) -> Result<Vec<Eve
             if !params.is_empty() {
                 events.push(Event::AccountTerms {
                     origin: ORIGIN.to_owned(),
-                    account: account.to_owned(),
-                    scope: Agreement::of(Scoped::of(b"kalshi event", ev_ticker.as_bytes())),
+                    account: json_subaccount(channel, account, ep)?,
+                    scope: Agreement::of(Scoped::of(
+                        if channel == "rest/historical_positions" {
+                            b"kalshi archived event"
+                        } else {
+                            b"kalshi event"
+                        },
+                        ev_ticker.as_bytes(),
+                    )),
                     params,
                 });
             }
@@ -2056,6 +2128,10 @@ fn decode_historical_cutoff(channel: &str, val: &Value) -> Result<Vec<Event>, De
         ("market_settled_ts", b"market_settled_cutoff".as_slice()),
         ("trades_created_ts", b"trades_created_cutoff".as_slice()),
         ("orders_updated_ts", b"orders_updated_cutoff".as_slice()),
+        (
+            "market_positions_last_updated_ts",
+            b"market_positions_last_updated_cutoff".as_slice(),
+        ),
     ] {
         if let Some(s) = val.get(field).and_then(Value::as_str) {
             if let Some(inst) = parse_rfc3339("kalshi", s) {
@@ -2805,152 +2881,58 @@ fn decode_ws(
                         listing: listing(ticker),
                     }])
                 }
-                "created" => {
-                    let mut params = Vec::new();
-                    if let Some(meta) = m.get("additional_metadata") {
-                        if let Some(ev) = meta.get("event_ticker").and_then(Value::as_str) {
-                            params.push(term_param(
-                                b"event",
-                                ParamValue::Agreement {
-                                    agreement: Agreement::of(Scoped::of(
-                                        b"kalshi event",
-                                        ev.as_bytes(),
-                                    )),
-                                },
-                            ));
-                        }
-                        if let Some(rp) = meta.get("rules_primary").and_then(Value::as_str) {
-                            if !rp.is_empty() {
-                                params.push(term_param(
-                                    b"primary rules",
-                                    ParamValue::Inline {
-                                        source: Source::of(Scoped::of(
-                                            b"kalshi rules_primary",
-                                            ticker.as_bytes(),
-                                        )),
-                                        text: Text::from_bytes(rp.as_bytes()),
-                                    },
-                                ));
-                            }
-                        }
-                        if let Some(rs) = meta.get("rules_secondary").and_then(Value::as_str) {
-                            if !rs.is_empty() {
-                                params.push(term_param(
-                                    b"secondary rules",
-                                    ParamValue::Inline {
-                                        source: Source::of(Scoped::of(
-                                            b"kalshi rules_secondary",
-                                            ticker.as_bytes(),
-                                        )),
-                                        text: Text::from_bytes(rs.as_bytes()),
-                                    },
-                                ));
-                            }
-                        }
-                    }
-                    if let Some(close_ts) = m.get("close_ts").and_then(Value::as_i64) {
-                        params.push(term_param(
-                            b"close time",
-                            ParamValue::Instant {
-                                value: unix_secs_instant("kalshi", close_ts),
-                            },
+                "created"
+                | "metadata_updated"
+                | "price_level_structure_updated"
+                | "close_date_updated" => {
+                    if event_type == "close_date_updated"
+                        && m.get("close_ts").and_then(Value::as_i64).is_none()
+                    {
+                        return Err(DecodeError::new(
+                            ORIGIN,
+                            channel,
+                            "close_date_updated missing close_ts",
                         ));
                     }
-                    Ok(vec![Event::ListingDeclared {
-                        listing: listing(ticker),
-                        constituting_source: source("kalshi_rulebook"),
-                        params,
-                        legs: Vec::new(),
-                    }])
-                }
-                "close_date_updated" => {
-                    let close_ts = m.get("close_ts").and_then(Value::as_i64).ok_or_else(|| {
-                        DecodeError::new(ORIGIN, channel, "close_date_updated missing close_ts")
-                    })?;
-                    Ok(vec![Event::ListingDeclared {
-                        listing: listing(ticker),
-                        constituting_source: source("kalshi_rulebook"),
-                        params: vec![term_param(
-                            b"close time",
-                            ParamValue::Instant {
-                                value: unix_secs_instant("kalshi", close_ts),
-                            },
-                        )],
-                        legs: Vec::new(),
-                    }])
-                }
-                "metadata_updated" => {
-                    let mut params = Vec::new();
-                    if let Some(st) = m.get("strike_type").and_then(Value::as_str) {
-                        params.push(term_param(
-                            b"strike type",
-                            ParamValue::Quantity {
-                                quantity: Quantity::of(Scoped::of(
-                                    b"kalshi strike_type",
-                                    st.as_bytes(),
-                                )),
-                            },
+                    if event_type == "price_level_structure_updated"
+                        && m.get("price_level_structure")
+                            .and_then(Value::as_str)
+                            .is_none()
+                    {
+                        return Err(DecodeError::new(
+                            ORIGIN,
+                            channel,
+                            "price_level_structure_updated missing price_level_structure",
                         ));
                     }
-                    if let Some(floor) = m.get("floor_strike") {
-                        if !floor.is_null() {
-                            let q = parse_q_value(ORIGIN, channel, "floor_strike", floor)?;
-                            params
-                                .push(term_param(b"floor strike", ParamValue::Scalar { value: q }));
-                        }
-                    }
-                    if let Some(cap) = m.get("cap_strike") {
-                        if !cap.is_null() {
-                            let q = parse_q_value(ORIGIN, channel, "cap_strike", cap)?;
-                            params.push(term_param(b"cap strike", ParamValue::Scalar { value: q }));
-                        }
-                    }
-                    if let Some(sub) = m.get("yes_sub_title").and_then(Value::as_str) {
-                        if !sub.is_empty() {
-                            params.push(term_param(
-                                b"yes_sub_title",
-                                ParamValue::Inline {
-                                    source: Source::of(Scoped::of(
-                                        b"kalshi yes_sub_title",
-                                        ticker.as_bytes(),
-                                    )),
-                                    text: Text::from_bytes(sub.as_bytes()),
-                                },
-                            ));
-                        }
-                    }
-                    Ok(vec![Event::ListingDeclared {
-                        listing: listing(ticker),
-                        constituting_source: source("kalshi_rulebook"),
-                        params,
-                        legs: Vec::new(),
-                    }])
-                }
-                "price_level_structure_updated" => {
-                    let structure = m
-                        .get("price_level_structure")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| {
-                            DecodeError::new(
+                    // Lifecycle declarations carry the same constituting fields as
+                    // the catalogue, split across the message and additional_metadata.
+                    let mut market = match m.get("additional_metadata") {
+                        Some(Value::Object(meta)) => meta.clone(),
+                        None | Some(Value::Null) => serde_json::Map::new(),
+                        _ => {
+                            return Err(DecodeError::new(
                                 ORIGIN,
                                 channel,
-                                "price_level_structure_updated missing price_level_structure",
-                            )
-                        })?;
-                    Ok(vec![Event::ListingDeclared {
-                        listing: listing(ticker),
-                        constituting_source: source("kalshi_rulebook"),
-                        params: vec![term_param(
-                            b"price level structure",
-                            ParamValue::Quantity {
-                                quantity: Quantity::of(Scoped::of(
-                                    b"kalshi price_level_structure",
-                                    structure.as_bytes(),
-                                )),
-                            },
-                        )],
-                        legs: Vec::new(),
-                    }])
+                                "invalid additional_metadata",
+                            ))
+                        }
+                    };
+                    for (key, value) in m
+                        .as_object()
+                        .ok_or_else(|| DecodeError::new(ORIGIN, channel, "invalid lifecycle"))?
+                    {
+                        if !matches!(
+                            key.as_str(),
+                            "event_type" | "market_ticker" | "additional_metadata"
+                        ) {
+                            market.insert(key.clone(), value.clone());
+                        }
+                    }
+                    market.insert("ticker".into(), Value::String(ticker.to_owned()));
+                    let mut events = Vec::new();
+                    push_market(channel, &mut events, &Value::Object(market), None, None)?;
+                    Ok(events)
                 }
                 "activated" | "deactivated" => {
                     let kind = if event_type == "activated" {

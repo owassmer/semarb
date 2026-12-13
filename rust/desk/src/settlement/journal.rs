@@ -97,11 +97,19 @@ fn public_binding(view: &View, name: &Agreement, a: &SourceVersion) -> bool {
 /// Recomputed on replay, never supplied by a forecaster. A registered
 /// order policy does not change which predictor generated the law.
 struct Prepared {
+    effects: super::reader::Relation,
     program: Option<super::observation::Program>,
     manifest: Manifest,
     forecast: JointLaw,
     bytes: Vec<u8>,
     native_prediction: bool,
+}
+
+// Only the journal's own rolling step can supply the just-derived law.
+// A received manifest always runs the registered program independently.
+struct Derived {
+    evidence: Vec<u64>,
+    prediction: super::observation::Prediction,
 }
 
 fn prepare(
@@ -111,69 +119,103 @@ fn prepare(
     reading: Option<intake::forecast::Reading>,
     prior: Option<intake::forecast::MarketPrior>,
     observation: Option<intake::forecast::Observation>,
+    derived: Option<Derived>,
 ) -> Result<Prepared, String> {
     if desk.counts().decode_errors != 0 {
         return Err("broken issuer prefix".into());
     }
     let view = desk.view();
     let model = desk.latent().ok_or("no issuer")?;
-    let query = JointDomain {
-        claims: domain.claims().collect(),
-        outcomes: domain.payouts()?,
-    };
     let mut book_seqs = BTreeSet::new();
-    let (profile, market) = match prior {
-        Some(p) => {
-            let (fit, stats) = super::market::fit(desk, &query, p, &mut book_seqs)?;
-            (Some(fit), Some(stats))
-        }
-        None => (None, None),
-    };
-    let mut forecast = model
-        .conditioned(desk.state().ok_or("no state")?, view, query, profile)
-        .map_err(|e| e.to_string())?;
-    let mut native_prediction = true;
+    let mut market = None;
+    let mut effects = super::reader::Relation::default();
+    let mut native_prediction = !domain.factors.is_empty();
     let mut verified_program = None;
-    if let Some(o) = &observation {
+    let forecast = if let Some(o) = &observation {
         let program = desk
             .blob_store()
             .get_verified(&o.plan_sha256)
             .map_err(|e| e.to_string())?;
         if u64::try_from(program.len()).map_err(|_| "program length")? != o.plan_bytes
-            || market.is_some()
+            || prior.is_some()
         {
             return Err("observation program mismatch".into());
         }
-        let claim = domain.claims().next().ok_or("empty observation domain")?;
-        let parsed = super::observation::Program::parse(&program)?;
-        let expected = parsed.derive(
-            desk,
-            (o.plan_sha256, o.plan_bytes),
-            &o.role,
-            claim.id().code(),
-            calibration.as_ref().and_then(|t| t.previous),
-        )?;
-        if expected.domain != domain
-            || &expected.observation != o
-            || Some(&expected.calibration) != calibration.as_ref()
-        {
-            return Err("forecast differs from registered program".into());
+        let claim = match &o.menu {
+            Some(menu) => menu.members(&domain).next(),
+            None => domain.claims().next(),
         }
+        .ok_or("empty observation domain")?;
+        let parsed = super::observation::Program::parse(&program)?;
+        parsed.check_initialization(desk, model)?;
+        let derived = if let Some(current) = derived {
+            current
+        } else {
+            let expected = parsed.derive(
+                desk,
+                (o.plan_sha256, o.plan_bytes),
+                &o.role,
+                claim.id().code(),
+                calibration.as_ref().and_then(|t| t.previous),
+            )?;
+            if expected.domain != domain
+                || &expected.observation != o
+                || Some(&expected.calibration) != calibration.as_ref()
+            {
+                return Err("forecast differs from registered program".into());
+            }
+            Derived { evidence: expected.evidence, prediction: expected.prediction }
+        };
         // An aggregate target is useful for a shadow score only. It is
         // not a supervised vector of the individual contracts' payouts.
-        if o.menu.as_ref().is_some_and(|menu|menu.residual_grade.is_some()) {
-            native_prediction=false;
+        if o.menu
+            .as_ref()
+            .is_some_and(|menu| menu.residual_grade.is_some())
+        {
+            native_prediction = false;
         }
         verified_program = Some(parsed);
-        book_seqs.extend(expected.evidence);
-        match expected.prediction {
+        book_seqs.extend(derived.evidence);
+        match derived.prediction {
             super::observation::Prediction::Measured(point) => {
                 native_prediction = false;
-                forecast.probabilities = point;
+                let mut measured = super::observation::joint_law(
+                    desk,
+                    &domain,
+                    latent::JointEvidence::default(),
+                    None,
+                )?;
+                measured.probabilities = point;
+                measured
             }
-            super::observation::Prediction::NativeJoint => {}
+            super::observation::Prediction::NativeJoint { law, ordinary } => {
+                if !ordinary.is_empty() {
+                    // The public image is one event on the entire roster,
+                    // including the exceptional rows retained at issuance.
+                    let id = sha256_bytes(
+                        &serde_json::to_vec(&(&domain, &ordinary)).map_err(|e| e.to_string())?,
+                    );
+                    effects.ordinary(id, ordinary);
+                }
+                *law
+            }
         }
-    }
+    } else if let Some(prior) = prior {
+        let query = JointDomain {
+            claims: domain.claims().collect(),
+            outcomes: domain.payouts()?,
+        };
+        let (profile, stats) = super::market::fit(desk, &query, prior, &mut book_seqs)?;
+        market = Some(stats);
+        super::observation::joint_law(
+            desk,
+            &domain,
+            latent::JointEvidence::default(),
+            Some(profile),
+        )?
+    } else {
+        super::observation::joint_law(desk, &domain, latent::JointEvidence::default(), None)?
+    };
     let mut seqs = forecast
         .term_records
         .iter()
@@ -181,7 +223,16 @@ fn prepare(
         .collect::<Result<BTreeSet<_>, _>>()?;
     seqs.extend(book_seqs);
     let mut sources = Vec::new();
-    let mut close_wall_ns = u64::MAX;
+    let mut close_wall_ns = if domain.factors.is_empty() {
+        let obs = observation.as_ref().ok_or("missing delivery observation")?;
+        let menu = obs.menu.as_ref().ok_or("missing delivery roster")?;
+        if menu.deliveries.is_empty() || reading.is_some() || market.is_some() {
+            return Err("unbound standalone delivery".into());
+        }
+        obs.before_ns
+    } else {
+        u64::MAX
+    };
     for claim in &forecast.domain.claims {
         close_wall_ns = close_wall_ns.min(close(view, claim)?);
         for source in lineage(view, claim, &mut seqs)? {
@@ -209,7 +260,8 @@ fn prepare(
             .blob_store()
             .get_verified(&r.decision_id)
             .map_err(|e| e.to_string())?;
-        super::reader::Projection::parse(&bytes)?.bind(r, &sources)?;
+        let projection = super::reader::Projection::parse(&bytes)?;
+        effects.attach(projection, r, &sources)?;
     }
     let bytes = model.to_bytes().map_err(|e| e.to_string())?;
     let m = Manifest {
@@ -242,7 +294,14 @@ fn prepare(
         Seq(view.cut_u64()),
         view.last_stamp().ok_or("no wall clock")?.wall_ns,
     )?;
-    Ok(Prepared { manifest: m, forecast, bytes, native_prediction, program: verified_program })
+    Ok(Prepared {
+        manifest: m,
+        forecast,
+        bytes,
+        native_prediction,
+        program: verified_program,
+        effects,
+    })
 }
 
 #[cfg(test)]
@@ -250,13 +309,16 @@ pub(crate) fn recorded_observation(
     desk: &Desk,
     f: super::observation::Forecast,
 ) -> Result<Manifest, String> {
-    let Prepared { manifest, bytes, .. } = prepare(
+    let Prepared {
+        manifest, bytes, ..
+    } = prepare(
         desk,
         f.domain,
         Some(f.calibration),
         None,
         None,
         Some(f.observation),
+        None,
     )?;
     if desk.blob_store().put(&bytes).map_err(|e| e.to_string())? != manifest.model_sha256 {
         return Err("changed model hash".into());
@@ -271,7 +333,9 @@ pub fn archive_model(
     reading: Option<intake::forecast::Reading>,
     prior: Option<intake::forecast::MarketPrior>,
 ) -> Result<Manifest, String> {
-    let Prepared { manifest, bytes, .. } = prepare(desk, domain, calibration, reading, prior, None)?;
+    let Prepared {
+        manifest, bytes, ..
+    } = prepare(desk, domain, calibration, reading, prior, None, None)?;
     if desk.blob_store().put(&bytes).map_err(|e| e.to_string())? != manifest.model_sha256 {
         return Err("model digest".into());
     }
@@ -287,6 +351,8 @@ pub struct Market {
 }
 
 pub struct Entry {
+    /// Propositions in the same row coordinates as the priced joint law.
+    pub effects: super::reader::Relation,
     // Retain the exact program whose derivation matched this physical issue.
     // Publication changes recheck its evidence, not the filesystem.
     pub(crate) program: Option<super::observation::Program>,
@@ -295,7 +361,6 @@ pub struct Entry {
     pub markets: Vec<Market>,
     pub first_usable: Option<u64>,
     pub resolved: Vec<Option<(u64, Q)>>,
-    consumed: bool,
     native_prediction: bool,
     // Commitment of the independent model replay at manifest.cut, not issue.seq.
     evidence_prefix: Option<Prefix>,
@@ -309,16 +374,42 @@ impl Entry {
     }
 
     pub fn grades(&self) -> Option<Vec<Q>> {
-        self.resolved.iter().map(|s|s.as_ref().map(|(_,q)|q.clone())).collect()
+        self.resolved
+            .iter()
+            .map(|s| s.as_ref().map(|(_, q)| q.clone()))
+            .collect()
     }
-    /// Only the shadow target may use the registered aggregate cell. Actual
-    /// amounts and their individual release times never change.
-    pub fn scoring_grade(&self)->Option<Vec<Q>>{
-        let raw=self.grades()?;
-        let residual=self.issue.manifest.observation.as_ref().and_then(|o|o.menu.as_ref()?.residual_grade);
+    pub fn revealed(&self, cut: u64) -> Result<latent::Revelation, String> {
+        let domain = &self.issue.manifest.domain;
+        if domain.factors.iter().all(|f| f.grading.is_none()) {
+            return self.forecast.domain.revealed(&self.resolved, cut).map_err(|e| e.to_string());
+        }
+        let observed = domain.observed(&self.resolved, cut)?;
+        self.forecast.domain.revealed_rows(&observed.rows, observed.release).map_err(|e| e.to_string())
+    }
+
+    /// Use the committed score coordinates. Custody always reads the
+    /// original amounts and the actual release records.
+    pub fn scoring_grade(&self) -> Result<Option<Vec<Q>>, String> {
+        let Some(scores) = self.grades() else {
+            return Ok(None);
+        };
+        if self.issue.manifest.domain.factors.iter().any(|f| f.grading.is_some()) {
+            let visible = self.revealed(u64::MAX)?;
+            let row = visible.rows().next().ok_or("no compatible measured score")?;
+            return Ok(Some(self.forecast.domain.outcomes[row].clone()));
+        }
+        let residual = self
+            .issue
+            .manifest
+            .observation
+            .as_ref()
+            .and_then(|o| o.menu.as_ref()?.residual_grade);
         match residual {
-            Some(i) if !self.forecast.domain.outcomes.contains(&raw)=>self.forecast.domain.outcomes.get(i).cloned(),
-            _=>Some(raw),
+            Some(i) if !self.forecast.domain.outcomes.contains(&scores) => {
+                Ok(Some(self.forecast.domain.outcomes.get(i).ok_or("missing residual score")?.clone()))
+            }
+            _ => Ok(Some(scores)),
         }
     }
 }
@@ -361,25 +452,23 @@ impl Issuer {
         &self,
         f: super::observation::Forecast,
     ) -> Result<(u64, Manifest), String> {
-        Self::publish(&self.desk,&self.dir,f, |_| Ok(()))
-    }
-    fn publish(desk:&Desk,dir:&Path,f:super::observation::Forecast, before_send:impl FnOnce([u8;32])->Result<(),String>)->Result<(u64,Manifest),String>{
-        let Prepared { manifest, bytes, .. } = prepare(
-            desk,
-            f.domain,
-            Some(f.calibration),
-            None,
-            None,
-            Some(f.observation),
+        let prepared = prepare(
+            &self.desk, f.domain, Some(f.calibration), None, None, Some(f.observation), None,
         )?;
-        if desk.blob_store().put(&bytes)
-            .map_err(|e| e.to_string())?
-            != manifest.model_sha256
-        {
+        Self::publish(&self.desk, &self.dir, prepared, |_| Ok(()))
+    }
+
+    fn publish(
+        desk: &Desk,
+        dir: &Path,
+        prepared: Prepared,
+        before_send: impl FnOnce([u8; 32]) -> Result<(), String>,
+    ) -> Result<(u64, Manifest), String> {
+        let Prepared { manifest, bytes, .. } = prepared;
+        if desk.blob_store().put(&bytes).map_err(|e| e.to_string())? != manifest.model_sha256 {
             return Err("model digest".into());
         }
-        before_send(sha256_bytes(&serde_json::to_vec(&manifest).map_err(|e|e.to_string())?))?;
-        let seq = Self::persist(desk,dir,&manifest)?;
+        let seq = Self::persist(desk, dir, &manifest, before_send)?;
         Ok((seq, manifest))
     }
     /// No live trade or custody capability. The acknowledgement is a locator,
@@ -392,14 +481,16 @@ impl Issuer {
         prior: Option<intake::forecast::MarketPrior>,
     ) -> Result<u64, String> {
         let m = archive_model(&self.desk, domain, calibration, reading, prior)?;
-        Self::persist(&self.desk,&self.dir,&m)
+        Self::persist(&self.desk, &self.dir, &m, |_| Ok(()))
     }
-    fn persist(desk:&Desk,dir:&Path, m: &Manifest) -> Result<u64, String> {
+    fn persist(
+        desk: &Desk,
+        dir: &Path,
+        m: &Manifest,
+        before_send: impl FnOnce([u8; 32]) -> Result<(), String>,
+    ) -> Result<u64, String> {
         let bytes = serde_json::to_vec(m).map_err(|e| e.to_string())?;
-        let digest = desk
-            .blob_store()
-            .put(&bytes)
-            .map_err(|e| e.to_string())?;
+        let digest = desk.blob_store().put(&bytes).map_err(|e| e.to_string())?;
         let locator = intake::forecast::Submission {
             kind: m.kind.clone(),
             schema: m.schema,
@@ -407,6 +498,7 @@ impl Issuer {
             bytes: u64::try_from(bytes.len()).map_err(|_| "manifest length")?,
         };
         let request = serde_json::to_vec(&locator).map_err(|e| e.to_string())?;
+        before_send(digest)?;
         let ack = Submitter::decisions(dir)
             .send(&request)
             .map_err(|e| e.to_string())?;
@@ -434,6 +526,9 @@ pub struct CheckedAssessment {
 mod comparison;
 pub(crate) use comparison::{EconomicCursor, Prefix};
 
+mod windows;
+pub(super) use windows::{Gap, Presence};
+
 pub struct Journal {
     dir: PathBuf,
     archive: Option<PathBuf>,
@@ -445,22 +540,61 @@ pub struct Journal {
     seen: BTreeMap<[u8; 32], usize>,
     pending: BTreeMap<Key, Vec<(usize, usize)>>,
     entries: Vec<Entry>,
-    ready: BTreeSet<usize>,
+    // Receipt sequence and issue slot. Several columns on one receipt
+    // release one increment. Retries cannot create an additional one.
+    ready: BTreeSet<(u64, usize)>,
     duplicates: u64,
     delivered: usize,
+    // Reconstructible from the tape. Unlike forecasts these confer no
+    // calibration stake, arm, execution evidence or update to the model.
+    empty_windows: BTreeMap<([u8; 32], u64), (u64, u64)>,
+    window_replays: BTreeMap<[u8; 32], windows::Replay>,
     failed: bool,
 }
 
+/// Holds the exact journal borrow used to derive the next observation.
+/// Publication consumes the step before any further ingestion or learning.
+pub struct RollingStep<'a> {
+    journal: &'a Journal,
+    trained: usize,
+    due: Option<super::observation::Forecast>,
+}
+
+impl RollingStep<'_> {
+    pub fn journal(&self) -> &Journal {
+        self.journal
+    }
+
+    pub fn trained(&self) -> usize {
+        self.trained
+    }
+
+    pub fn publish(
+        self,
+        before_send: impl FnOnce(u64, [u8; 32]) -> Result<(), String>,
+    ) -> Result<Option<(u64, Manifest)>, String> {
+        let Some(f) = self.due else { return Ok(None) };
+        let deadline = f.observation.before_ns;
+        let derived = Derived { evidence: f.evidence, prediction: f.prediction };
+        let prepared = prepare(
+            self.journal.desk(), f.domain, Some(f.calibration), None, None, Some(f.observation),
+            Some(derived),
+        )?;
+        Issuer::publish(self.journal.desk(), &self.journal.dir, prepared, |digest| {
+            before_send(deadline, digest)
+        }).map(Some)
+    }
+}
+
 impl Journal {
-    /// Publish directly from the advancing, graded model. Audit the original
-    /// receipt on the next step; never send order instructions from this lane.
-    pub fn publish(&self, f:super::observation::Forecast)->Result<(u64,Manifest),String>{
-        self.publish_with(f, |_| Ok(()))
+    pub fn rolling(&mut self, program: &super::observation::Program) -> Result<RollingStep<'_>, String> {
+        let (_, trained, due) = program.advance_rolling(self)?;
+        if self.failed || !self.ready.is_empty() {
+            return Err("incomplete issuer journal".into());
+        }
+        Ok(RollingStep { journal: self, trained, due })
     }
-    pub fn publish_with(&self,f:super::observation::Forecast,before_send:impl FnOnce([u8;32])->Result<(),String>)->Result<(u64,Manifest),String>{
-        if self.failed || !self.ready.is_empty(){return Err("incomplete issuer journal".into());}
-        Issuer::publish(&self.desk,&self.dir,f,before_send)
-    }
+
     pub fn open(dir: &Path, initial: Latent, blobs: Option<PathBuf>) -> Result<Self, String> {
         Self::from_desk(
             dir,
@@ -498,23 +632,31 @@ impl Journal {
             return Err("missing origin".into());
         }
         let tape = sha256_bytes(&encode_envelope(&first).map_err(|e| e.to_string())?);
-        Ok(Self::from_origin(dir,desk,archive,tape))
+        Ok(Self::from_origin(dir, desk, archive, tape))
     }
-    pub(crate) fn receipt_audit(dir:&Path, blobs:tape::blob::BlobStore, archive:Option<&Path>, rows:crate::receipts::Receipts)->Result<Self,String>{
-        let tape=rows.identity()?;
-        let desk=Desk::from_reader(crate::receipts::Reader::prefix(rows,dir,archive,blobs),None);
-        let mut audit=Self::from_origin(dir,desk,archive,tape);
-        audit.receipt_prefix=Some(Prefix::default());
+    pub(crate) fn receipt_audit(
+        dir: &Path,
+        blobs: tape::blob::BlobStore,
+        archive: Option<&Path>,
+        rows: crate::receipts::Receipts,
+    ) -> Result<Self, String> {
+        let tape = rows.identity()?;
+        let desk = Desk::from_reader(
+            crate::receipts::Reader::prefix(rows, dir, archive, blobs),
+            None,
+        );
+        let mut audit = Self::from_origin(dir, desk, archive, tape);
+        audit.receipt_prefix = Some(Prefix::default());
         Ok(audit)
     }
-    fn from_origin(dir:&Path,desk:Desk,archive:Option<&Path>,tape:[u8;32])->Self {
+    fn from_origin(dir: &Path, desk: Desk, archive: Option<&Path>, tape: [u8; 32]) -> Self {
         Self {
             dir: dir.to_owned(),
             desk,
             tape,
             archive: archive.map(Path::to_path_buf),
             verifier: None,
-            receipt_prefix: None,
+            receipt_prefix: retired::contains_tape(&tape).then(Prefix::default),
             verifier_prefix: None,
             seen: BTreeMap::new(),
             pending: BTreeMap::new(),
@@ -522,6 +664,8 @@ impl Journal {
             ready: BTreeSet::new(),
             duplicates: 0,
             delivered: 0,
+            empty_windows: BTreeMap::new(),
+            window_replays: BTreeMap::new(),
             failed: false,
         }
     }
@@ -569,17 +713,24 @@ impl Journal {
                 .map_err(|e| e.to_string())?
                 .ok_or("truncated prefix")?;
         }
-        let Prepared { manifest: expected, forecast, native_prediction, program, .. } = prepare(
-            replay,
-            m.domain.clone(),
-            m.calibration.clone(),
-            m.reading.clone(),
-            m.market.as_ref().map(|p| p.prior.clone()),
-            m.observation.clone(),
-        )?;
-        if expected != *m {
-            return Err("issued manifest differs from replay".into());
-        }
+        let (forecast, native_prediction, program, effects) =
+            if let Some(archived) = retired::score(&issue, self.receipt_prefix, replay)? {
+                (archived, false, None, super::reader::Relation::default())
+            } else {
+                let p = prepare(
+                    replay,
+                    m.domain.clone(),
+                    m.calibration.clone(),
+                    m.reading.clone(),
+                    m.market.as_ref().map(|p| p.prior.clone()),
+                    m.observation.clone(),
+                    None,
+                )?;
+                if p.manifest != *m {
+                    return Err("issued manifest differs from replay".into());
+                }
+                (p.forecast, p.native_prediction, p.program, p.effects)
+            };
         let claims: BTreeSet<_> = forecast
             .domain
             .claims
@@ -603,13 +754,13 @@ impl Journal {
             })
             .collect();
         Ok(Entry {
+            effects,
             program,
             issue,
             forecast,
             markets,
             first_usable: None,
             resolved: vec![None; claims.len()],
-            consumed: false,
             native_prediction,
             evidence_prefix: self.verifier_prefix,
         })
@@ -700,7 +851,15 @@ impl Journal {
                 if test.previous != prev.map(|x| x.issue.manifest_sha256)
                     || prev.is_some_and(|x| {
                         x.issue.seq >= issue.manifest.cut
-                            || x.issue.manifest.observation.as_ref().zip(issue.manifest.observation.as_ref()).is_none_or(|(last,next)| last.before_ns >= next.before_ns || last.before_ns > issue.wall_ns)
+                            || x.issue
+                                .manifest
+                                .observation
+                                .as_ref()
+                                .zip(issue.manifest.observation.as_ref())
+                                .is_none_or(|(last, next)| {
+                                    last.before_ns >= next.before_ns
+                                        || last.before_ns > issue.wall_ns
+                                })
                     })
                 {
                     return Err("repeated window or disconnected observation protocol".into());
@@ -770,11 +929,14 @@ impl Journal {
                             return Err("settlement denomination mismatch".into());
                         }
                         entry.resolved[j] = Some((seq, fix.unit.quantity(&fix.value)));
-                        // Do not optimize an unrelated neural score for a source model.
                         if entry.native_prediction
-                            && entry.resolved.iter().all(Option::is_some)
+                            && self.desk.latent().is_some_and(|model| {
+                                model.fitted_through().is_none_or(|cut| {
+                                    cut.compare(&Mag::from_u64(seq)) != exact::num::Cmp::Greater
+                                })
+                            })
                         {
-                            self.ready.insert(i);
+                            self.ready.insert((seq, i));
                         }
                     }
                 }
@@ -816,6 +978,12 @@ impl Journal {
             }
         }
         Ok(ShadowAssessment { current, history })
+    }
+
+    pub fn empty_windows(&self, plan: [u8; 32]) -> impl Iterator<Item = (u64, u64, u64)> + '_ {
+        self.empty_windows
+            .range((plan, 0)..=(plan, u64::MAX))
+            .map(|((_, index), (first, last))| (*index, *first, *last))
     }
 
     pub fn tape_identity(&self) -> [u8; 32] {
@@ -902,7 +1070,10 @@ impl Journal {
         }
         let witness = audit.assessment(i)?;
         if witness.current.manifest.observation.is_some() {
-            audit.entries[i].program.as_ref().ok_or("missing verified observation program")?
+            audit.entries[i]
+                .program
+                .as_ref()
+                .ok_or("missing verified observation program")?
                 .check_population(&witness)?;
         }
         if witness
@@ -921,7 +1092,12 @@ impl Journal {
         {
             return Err("unbound public authority".into());
         }
-        if current.manifest.observation.as_ref().is_some_and(|o|o.menu.as_ref().is_some_and(|m|m.residual_grade.is_some())) {
+        if current
+            .manifest
+            .observation
+            .as_ref()
+            .is_some_and(|o| o.menu.as_ref().is_some_and(|m| m.residual_grade.is_some()))
+        {
             return Err("aggregate scoring partition is not a native cash law".into());
         }
         let survivors = witness.invert_with_reading(compiled, evidence_cut, reading)?;
@@ -929,7 +1105,13 @@ impl Journal {
         // restriction or the full adverse envelope even at its first cut.
         // A surviving test is not an execution or cash guarantee. Other
         // protocols based on the forecast alone still require history.
-        if current.manifest.observation.as_ref().is_none_or(|o|o.menu.is_none()) && survivors.iter().any(|s| s.settled_stakes == 0) {
+        if current
+            .manifest
+            .observation
+            .as_ref()
+            .is_none_or(|o| o.menu.is_none())
+            && survivors.iter().any(|s| s.settled_stakes == 0)
+        {
             return Err("no prior resolved calibration evidence".into());
         }
         // Every prior settlement must come from the recorded prefix, even when
@@ -958,6 +1140,11 @@ impl Journal {
             let (_, state) = replay.latent.as_mut().ok_or("no training cursor")?;
             *state = LatentState::training_replay();
         }
+        Self::replay_to(&mut replay, cut)?;
+        Ok(replay)
+    }
+
+    fn replay_to(replay: &mut Desk, cut: u64) -> Result<(), String> {
         while replay.view().cut_u64() < cut {
             replay
                 .step_one()
@@ -967,57 +1154,57 @@ impl Journal {
         if replay.view().cut_u64() != cut || replay.counts().decode_errors != 0 {
             return Err("incomplete model rebuild".into());
         }
-        Ok(replay)
+        Ok(())
     }
 
+    /// Consume each newly informative physical receipt once, including
+    /// when several issue horizons ask about the same determination.
     pub fn learn(&mut self, rate: f64) -> Result<usize, String> {
+        if self.failed {
+            return Err("invalid training prefix".into());
+        }
         if self.ready.is_empty() {
             return Ok(0);
         }
         let mut candidate = self.desk.latent().ok_or("read-only audit")?.clone();
-        let mut groups: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
-        let mut through = 0;
-        for &i in &self.ready {
+        let mut groups = BTreeMap::<u64, BTreeMap<u64, Vec<JointLesson<'_>>>>::new();
+        for &(seq, i) in &self.ready {
             let item = &self.entries[i];
-            if item.consumed {
-                return Err("duplicate training delivery".into());
-            }
-            through = through.max(
-                item.resolved
-                    .iter()
-                    .flatten()
-                    .map(|(s, _)| s)
-                    .max()
-                    .ok_or("unresolved")?
-                    .checked_add(1)
-                    .ok_or("cut overflow")?,
-            );
-            groups.entry(item.issue.manifest.cut).or_default().push(i);
-        }
-        for (cut, indices) in groups {
-            let replay = self.rebuild(candidate.clone(), cut, true)?;
-            let labels = indices
-                .iter()
-                .map(|&i| self.entries[i].grades().ok_or("unresolved"))
-                .collect::<Result<Vec<_>, _>>()?;
-            let lessons = indices
-                .iter()
-                .zip(&labels)
-                .map(|(&i, y)| JointLesson {
-                    issued: &self.entries[i].forecast,
-                    realized: y,
-                })
-                .collect::<Vec<_>>();
-            candidate = candidate
-                .fit_native(
-                    replay.state().ok_or("no state")?,
-                    replay.view(),
-                    &lessons,
-                    &Mag::from_u64(through),
-                    rate,
-                )
+            let cut = seq.checked_add(1).ok_or("lesson cut overflow")?;
+            if let Some(lesson) = JointLesson::from_revelations(
+                &item.forecast, &item.resolved, seq, item.revealed(seq)?, item.revealed(cut)?,
+            )
                 .map_err(|e| e.to_string())?
-                .model;
+            {
+                groups
+                    .entry(seq)
+                    .or_default()
+                    .entry(item.issue.manifest.cut)
+                    .or_default()
+                    .push(lesson);
+            }
+        }
+        let receipts = groups.len();
+        if receipts == 0 {
+            self.ready.clear();
+            return Ok(0);
+        }
+        // Revisit the original issuance prefixes in increasing order
+        // before changing the weights for this receipt.
+        for (seq, contexts) in groups {
+            let through = seq.checked_add(1).ok_or("cut overflow")?;
+            let count = contexts.values().map(Vec::len).sum();
+            let mut update = candidate
+                .begin_receipt(Mag::from_u64(through), count)
+                .map_err(|e| e.to_string())?;
+            let mut replay = self.rebuild(candidate.clone(), 0, true)?;
+            for (cut, lessons) in contexts {
+                Self::replay_to(&mut replay, cut)?;
+                update
+                    .observe(replay.state().ok_or("no state")?, replay.view(), &lessons)
+                    .map_err(|e| e.to_string())?;
+            }
+            candidate = update.finish(rate).map_err(|e| e.to_string())?.model;
         }
         let rebuilt = self.rebuild(candidate.clone(), self.desk.view().cut_u64(), false)?;
         self.desk
@@ -1025,11 +1212,8 @@ impl Journal {
             .put(&candidate.to_bytes().map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
         self.desk.latent = rebuilt.latent;
-        let n = self.ready.len();
-        for i in std::mem::take(&mut self.ready) {
-            self.entries[i].consumed = true;
-        }
-        Ok(n)
+        self.ready.clear();
+        Ok(receipts)
     }
     pub fn train_through_tail(&mut self, rate: f64) -> Result<usize, String> {
         let mut n = 0;
@@ -1043,3 +1227,5 @@ impl Journal {
         Ok(())
     }
 }
+
+mod retired;

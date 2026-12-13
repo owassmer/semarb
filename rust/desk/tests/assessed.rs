@@ -101,6 +101,7 @@ fn recorded_issues() -> RecordedIssues {
             .collect();
         let proposal = NativeDomain {
             factors: vec![NativeFactor {
+                grading: None,
                 id: "btc-payout".into(),
                 asset: (b"asset".to_vec(), b"USD".to_vec()),
                 claims: vec![view::scoped_key(listing.agreement.id())],

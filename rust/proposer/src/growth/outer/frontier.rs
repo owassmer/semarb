@@ -296,9 +296,8 @@ impl Scope {
 
 impl Query<'_> {
     fn faces(&self, solution: &Solution, paired: bool) -> Result<Scope> {
-        let m = self.model;
         verify(
-            m,
+            self.model,
             self.censored,
             self.open,
             self.hold,
@@ -306,6 +305,18 @@ impl Query<'_> {
             self.support,
             solution,
         )?;
+        let hurdle = if paired {
+            None
+        } else {
+            Some(solution.comparison.hold_uniform_upper.max(&Q::zero()))
+        };
+        self.price_faces(hurdle)
+    }
+
+    // A paired comparison uses the actual hold columns inside each joint
+    // law. Only the unpaired question requires an external rate on hold.
+    fn price_faces(&self, uniform_hurdle: Option<Q>) -> Result<Scope> {
+        let m = self.model;
         let gains = prepare(
             m,
             self.censored,
@@ -314,11 +325,6 @@ impl Query<'_> {
             self.terms,
             self.support,
         )?;
-        let hurdle = if paired {
-            Q::zero()
-        } else {
-            solution.comparison.hold_uniform_upper.max(&Q::zero())
-        };
         if self.policy.len() != m.actions.len()
             || !probability_law(self.policy)
             || self.event.len() != m.actions.len()
@@ -326,7 +332,7 @@ impl Query<'_> {
             return Err(invalid("policy or event population"));
         }
         let mut contrast = vec![];
-        if paired {
+        if uniform_hurdle.is_none() {
             let hold = &m.actions[self.hold];
             let clock = &hold
                 .outcomes
@@ -350,6 +356,10 @@ impl Query<'_> {
                 contrast.push((start + j, coefficient.mul(&g.upper)));
             }
         }
+        let hurdle = match uniform_hurdle {
+            Some(rate) => rate,
+            None => Q::zero(),
+        };
         let mut faces = vec![];
         for (h, law) in m.laws.iter().enumerate() {
             let d = Domain::build(self.support, h)?;
@@ -388,7 +398,18 @@ impl Query<'_> {
     /// Require a feasible whole-law witness at the proposed floor in every
     /// law. No removal of grades, conditional outcomes or cross-arm rows.
     pub fn paired_at(&self, solution: &Solution, mass: &Q) -> Result<At> {
-        let mut scope = self.faces(solution, true)?;
+        self.price_at(self.faces(solution, true)?, mass)
+    }
+
+    /// Reconstruct the two paired objectives on a changed native cash
+    /// path. Verify all path gains, marginal and action identities, each
+    /// primal/dual pair and the common horizon. This local inverse question
+    /// needs neither the earlier nominal optimum nor a reused price witness.
+    pub fn reprice(&self, mass: &Q) -> Result<At> {
+        self.price_at(self.price_faces(None)?, mass)
+    }
+
+    fn price_at(&self, mut scope: Scope, mass: &Q) -> Result<At> {
         let elapsed = self.model.actions[self.hold].outcomes[0].elapsed.clone();
         let positive = scope.at(mass)?;
         let positive_lower = scope.checked_rate(mass, &elapsed, &positive)?;

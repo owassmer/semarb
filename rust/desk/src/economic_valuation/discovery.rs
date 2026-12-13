@@ -2,6 +2,7 @@
 //! A dependency is a query, not a settlement constraint. An unquoted member
 //! stays in its population; no depth is minted by a top or by a group edge.
 use super::{Corpus, Cursor, Key, Valuation, View};
+use crate::economic::shadow::{delivery, Delivery};
 use latent::discovery::{Domain, Kind};
 use reading::governing::Input;
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,6 +12,10 @@ pub struct Frontier {
     pub cut: u64,
     pub domain: Domain,
     pub inventory: LiquidityInventory,
+    /// Public delivery programs, whether quoted or not. Authoritative
+    /// depth is indexed separately; a shared asset never creates a fill.
+    pub exchanges: BTreeMap<Key, Delivery>,
+    pub exchange_errors: BTreeMap<Key, String>,
     /// Offsets into inventory.route_bindings at this cut only. Resource
     /// identities, not these offsets, constrain simultaneous uses.
     pub by_claim: BTreeMap<Key, Vec<usize>>,
@@ -107,13 +112,39 @@ impl Valuation {
             return Err("public discovery cut mismatch".into());
         }
         let at = view.current_utc().ok_or("missing public clock")?;
-        let mut domain = Domain::from_view(view);
+        let mut domain = Domain::default();
+        let mut exchanges = BTreeMap::new();
+        let mut exchange_errors = BTreeMap::new();
+        let scopes = view
+            .venue_terms()
+            .values()
+            .filter(|t| {
+                matches!(&t.rule, view::VenueTermRule::ContractSpec(s) if s.exchange.is_some())
+                    && view::terms::is_term_active_at(t, &at)
+            })
+            .collect::<Vec<_>>();
+        for listing in view.resolved_listings() {
+            domain.revise(None, Some(&listing));
+            if !scopes.iter().any(|term| listing.belongs_to(&term.origin)) {
+                continue;
+            }
+            let key = scoped_key(listing.agreement.id());
+            match delivery(view, &listing) {
+                Ok(Some(program)) => {
+                    exchanges.insert(key, program);
+                }
+                Ok(None) => {}
+                Err(reason) => {
+                    exchange_errors.insert(key, reason);
+                }
+            }
+        }
         // Ports also include units, guards and exercise decisions. Only D's
         // measurement inputs name a measurement. Neither a matching port
         // nor an exploratory reading narrows hard support.
         for (key, basis) in &self.bases {
             for (port, input) in &basis.inputs {
-                if matches!(input, Input::Measurement | Input::Participant { .. }) {
+                if matches!(input, Input::Measurement | Input::Proposition | Input::Participant { .. }) {
                     domain.measurement(key, port, true);
                 }
             }
@@ -144,6 +175,8 @@ impl Valuation {
             cut: self.cut(),
             domain,
             inventory,
+            exchanges,
+            exchange_errors,
             by_claim,
             origins,
             faults: self.faults().clone(),

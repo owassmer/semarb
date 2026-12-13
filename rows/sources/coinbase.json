@@ -152,15 +152,34 @@
           "doc_key": "coinbase_advanced_openapi",
           "sha256": "e1edecbc619a505853dfa5b7457f5660f0053c596af39d949899bd7993bba4b2",
           "file": "sources/e1edecbc619a505853dfa5b7457f5660f0053c596af39d949899bd7993bba4b2.yaml",
-          "from": "The amount of the first Asset in the Trading Pair. For example,",
+          "from": "The amount of the second Asset in the Trading Pair. For example,",
           "through": "BTC is the Base Asset."
+        },
+        {
+          "doc_key": "coinbase_advanced_openapi",
+          "sha256": "e1edecbc619a505853dfa5b7457f5660f0053c596af39d949899bd7993bba4b2",
+          "file": "sources/e1edecbc619a505853dfa5b7457f5660f0053c596af39d949899bd7993bba4b2.yaml",
+          "from": "Symbol of the quote currency.",
+          "through": "Symbol of the base currency."
+        },
+        {
+          "doc_key": "coinbase_rest_list_public_products",
+          "sha256": "718df1e3a33de1805bbcefa8bec65bd9cdf19b5c87c08d6b71c8e1b2b001cf06",
+          "file": "sources/718df1e3a33de1805bbcefa8bec65bd9cdf19b5c87c08d6b71c8e1b2b001cf06.md",
+          "from": "Minimum amount quote value can be increased or decreased at once.",
+          "through": "Minimum amount quote value can be increased or decreased at once."
         }
       ],
       "why": "Coinbase SPOT products are linear (non-binary) spot trades where 1 unit of base_size equals 1 unit of the base asset (contract_size = 1, fully owned spot sale is not an unbounded short).",
       "scope": {
         "role": null,
         "when": [
-          { "term": "product_type", "in": ["SPOT"] }
+          {
+            "term": "product_type",
+            "in": [
+              "SPOT"
+            ]
+          }
         ]
       },
       "rule": {
@@ -168,6 +187,11 @@
         "is_binary": false,
         "full_payout": "1",
         "contract_size": "1",
+        "exchange": {
+          "base": "base_currency",
+          "fee": "quote_currency",
+          "quote_increment": "quote_increment"
+        },
         "short_unbounded": false,
         "admits_sell": true
       }
@@ -183,13 +207,25 @@
           "file": "sources/0d01c7258d9488bb038e88ec2e5fa33787e2275f024509fd6212117b578a0ae2.json",
           "from": "\"product_type\":\"FUTURE\"",
           "through": "\"contract_size\":"
+        },
+        {
+          "doc_key": "coinbase_rest_list_public_products",
+          "sha256": "718df1e3a33de1805bbcefa8bec65bd9cdf19b5c87c08d6b71c8e1b2b001cf06",
+          "file": "sources/718df1e3a33de1805bbcefa8bec65bd9cdf19b5c87c08d6b71c8e1b2b001cf06.md",
+          "from": "is_session_open:",
+          "through": "session_state:"
         }
       ],
       "why": "Coinbase US CFTC FUTURE products carry their multiplier in future_product_details.contract_size on each product payload (zero fallback if omitted), and short futures carry unbounded upside liability.",
       "scope": {
         "role": null,
         "when": [
-          { "term": "product_type", "in": ["FUTURE"] }
+          {
+            "term": "product_type",
+            "in": [
+              "FUTURE"
+            ]
+          }
         ]
       },
       "rule": {
@@ -198,7 +234,8 @@
         "full_payout": "1",
         "contract_size": null,
         "short_unbounded": true,
-        "admits_sell": true
+        "admits_sell": true,
+        "trading_close": [{ "field": "session_close", "when": [] }]
       }
     },
     {
@@ -338,7 +375,7 @@
             "require_auth": true,
             "auth_only": true,
             "priority": "live_discovery",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 100, "has_next_field": "has_next", "full_walk_once": true, "stamp_genesis": false },
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 100, "has_next_field": "has_next", "full_walk_once": false, "stamp_genesis": false },
             "every_n_cycles": 1,
             "phase_offset": 0
           },
@@ -400,6 +437,25 @@
             "phase_offset": 0
           },
           {
+            "channel": "rest/product",
+            "path": "/api/v3/brokerage/market/products/{product_id}",
+            "host_kind": "public",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "live_discovery",
+            "key_query": {
+              "parameter": "product_id",
+              "batch_size": 1,
+              "inputs": [],
+              "lifecycle": "unlisted_symbol"
+            },
+            "pagination": { "kind": "single" },
+            "every_n_cycles": 1,
+            "phase_offset": 0,
+            "extract_governing_urls": true,
+            "dedup_unchanged": true
+          },
+          {
             "channel": "rest/products",
             "path": "/api/v3/brokerage/market/products?product_type=SPOT",
             "host_kind": "public",
@@ -437,8 +493,8 @@
               "kind": "online_products",
               "array_field": "products",
               "symbol_field": "product_id",
-              "status_field": "status",
-              "online_value": "online",
+              "status_field": "/fcm_trading_session_details/is_session_open",
+              "online_value": "true",
               "disabled_field": "trading_disabled",
               "allowed_quotes": []
             }
@@ -573,7 +629,7 @@
         "role": null,
         "when": []
       },
-      "why": "Each Coinbase fill changes the product's base-asset position by signed base quantity (+1 BUY, -1 SELL).",
+      "why": "Contract executions post signed quantity. Physical spot delivery is recorded by the native base and quote wallets.",
       "rule": {
         "kind": "posting_formula",
         "posting_kind": "execution_position",

@@ -15,7 +15,7 @@ use std::{
     },
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, Receiver, SyncSender},
         Arc, Mutex, MutexGuard, Weak,
     },
@@ -119,12 +119,12 @@ impl Client {
 }
 
 /// Drain the sequenced transport independently of model replay, selection and
-/// output. Unclassified input remains a global barrier until the fold receives
-/// it. A disconnected or overflowing reader can never attest a current cut.
+/// output. A disconnected or overflowing reader cannot attest a current cut.
 pub struct Intake {
     rx: Receiver<(Envelope, usize)>,
     socket: UnixStream,
     queued: Arc<AtomicUsize>,
+    received: Arc<AtomicU64>,
     failed: Arc<AtomicBool>,
 }
 impl Intake {
@@ -134,6 +134,8 @@ impl Intake {
         let queued = Arc::new(AtomicUsize::new(0));
         let failed = Arc::new(AtomicBool::new(false));
         let bytes = Arc::clone(&queued);
+        let received = Arc::new(AtomicU64::new(client.cut()));
+        let published = Arc::clone(&received);
         let revoked = Arc::clone(&failed);
         thread::Builder::new().name("journal-receive".into()).spawn(move || {
             while let Ok(env) = client.recv() {
@@ -143,13 +145,20 @@ impl Intake {
                     || tx.send((env, size)).is_err() {
                     break;
                 }
+                published.store(client.cut(), Ordering::Release);
             }
             revoked.store(true, Ordering::Release);
         })?;
-        Ok(Self { rx, socket, queued, failed })
+        Ok(Self { rx, socket, queued, received, failed })
     }
-    pub fn pending(&self) -> bool {
-        self.failed.load(Ordering::Acquire) || self.queued.load(Ordering::Acquire) != 0
+    /// Exclusive end of a contiguous prefix already delivered to the queue.
+    /// A consumer may dequeue the last item before its publication here.
+    pub fn received_cut(&self) -> io::Result<u64> {
+        let cut = self.received.load(Ordering::Acquire);
+        if self.failed.load(Ordering::Acquire) {
+            return Err(broken());
+        }
+        Ok(cut)
     }
     pub fn receive(&self, wait: bool) -> io::Result<Option<Envelope>> {
         let (env,size) = if wait {

@@ -5,6 +5,8 @@
 use super::*;
 use exact::conservation::sum_postings;
 use proposer::growth::outer::{frontier::Query, Restriction, Support};
+#[path = "economic_inverse.rs"]
+mod inverse;
 
 pub(crate) struct Envelope {
     pub model: PolicyModel,
@@ -17,7 +19,9 @@ pub(crate) struct Envelope {
     quantities: Vec<Option<Vec<Q>>>,
     draw: [Q; 2],
     terms: u64,
+    widths: [Q; 2],
     single_purchase: Option<Q>,
+    opportunity: Q,
 }
 
 /// Price sensitivity of the already checked native cash paths. The same
@@ -80,14 +84,17 @@ impl Economics {
         Ok(result)
     }
 }
-impl Envelope {
-    pub(crate) fn economics(&self) -> Result<Economics, String> {
-        let prefix = proposer::growth::prefix::requirements(&self.model, 1, self.terms)
-            .map_err(|e| e.to_string())?;
-        let gains = checked(exact::policy_certificate::derive_path_gains(
-            &self.model,
-            self.terms,
-        ))?;
+/// The upper witness reuses the feasible adverse weights at the opposite
+/// log endpoints. Each row integrates to one, so the sum of the two
+/// maximum widths controls both absolute and paired regret, for every
+/// compatible completion mass. Set precision before doing any LP work.
+fn precision(model: &PolicyModel, mut terms: u64, seconds: &Q, gap: &Q) -> Result<(u64, [Q; 2]), String> {
+    if gap.is_negative() {
+        return Err("negative comparison tolerance".into());
+    }
+    let allowance = gap.mul(seconds);
+    loop {
+        let gains = checked(exact::policy_certificate::derive_path_gains(model, terms))?;
         let width = |i: usize| {
             gains[i]
                 .iter()
@@ -95,6 +102,18 @@ impl Envelope {
                 .reduce(|a, b| a.max(&b))
                 .ok_or("missing gain row")
         };
+        let widths = [width(0)?, width(1)?];
+        if gap.is_zero() || !widths[0].add(&widths[1]).sub(&allowance).is_positive() {
+            return Ok((terms, widths));
+        }
+        terms = terms.max(1).checked_mul(2).ok_or("log precision exhausted")?;
+    }
+}
+
+impl Envelope {
+    pub(crate) fn economics(&self) -> Result<Economics, String> {
+        let prefix = proposer::growth::prefix::requirements(&self.model, 1, self.terms)
+            .map_err(|e| e.to_string())?;
         let mut levels = self.model.actions[1].outcomes.iter().map(|o| {
             sum_postings(
                 &self.model.states[o.next_state]
@@ -121,8 +140,8 @@ impl Envelope {
             prefix,
             smallest,
             largest,
-            action_width: width(1)?,
-            hold_width: width(0)?,
+            action_width: self.widths[1].clone(),
+            hold_width: self.widths[0].clone(),
             single_purchase: self.single_purchase.clone(),
             pools,
         })
@@ -261,12 +280,19 @@ pub(crate) fn build(
                     && scoped_key(o.listing.id()) == i.listing
             })
             .ok_or("wrong horizon leg")?;
-        let column = domain
-            .claims()
-            .position(|a| scoped_key(a.id()) == i.listing)
-            .ok_or("missing grade")?;
+        let column = domain.claims().position(|a| scoped_key(a.id()) == i.listing);
+        match (&i.settlement, &native.binding) {
+            (LegSettlement::Claim(j), crate::economic::NativeBinding::Claim { .. })
+                if column == Some(*j) => {}
+            (LegSettlement::Delivery { base_pool, .. }, crate::economic::NativeBinding::Delivery(d))
+                if column.is_none() && input.pools.iter().any(|p| {
+                    p.id == *base_pool && p.asset == d.exchange.base
+                        && p.account == i.account && p.origin == i.origin
+                }) => {}
+            _ => return Err("settlement basis differs from the funded leg".into()),
+        }
         gross[k] = sum_postings(&[gross[k].clone(), i.maximum_debit.clone()]);
-        bindings.push((i, k, column, &native.terms));
+        bindings.push((i, k, native));
     }
     if bindings.is_empty() {
         return Err("holding is not a paid alternative".into());
@@ -296,36 +322,20 @@ pub(crate) fn build(
             return Err("invalid recovered quantity event".into());
         }
         let mut unspent = empty.clone();
-        for (qty, &(leg, k, _, terms)) in amounts.iter().zip(&bindings) {
+        for (qty, &(leg, k, native)) in amounts.iter().zip(&bindings) {
             if qty.is_negative() || qty.sub(&leg.quantity).is_positive() {
                 return Err("overfilled recovery path".into());
             }
-            let draw = if qty.is_zero() {
-                Q::zero()
-            } else {
-                let spec = OrderSpec {
-                    side: if leg.buy { Side::Buy } else { Side::Sell },
-                    quantity: qty.clone(),
-                    limit: leg.limit.clone(),
-                    least_fill: terms.least_fill.clone(),
-                    price_tick: terms.price_tick.clone(),
-                };
-                let mut charges = vec![terms.taker_fee.clone()];
-                charges.extend(terms.maker_fee.iter().cloned());
-                opt(
-                    binary_order_debit(&spec, &terms.full_payout, &charges, &terms.balance_grid),
-                    "invalid partial order debit",
-                )?
-                .min(&leg.maximum_debit)
-            };
-            unspent[k] = unspent[k].add(&checked(remaining_commitment(&leg.maximum_debit, &draw))?);
+            let (draw, returned) = leg.partition_at(native, qty, &leg.limit)?;
+            let unused = checked(remaining_commitment(&leg.maximum_debit, &draw.min(&leg.maximum_debit)))?;
+            unspent[k] = unspent[k].add(&unused).add(&returned);
         }
         recoveries.push((amounts, lower, unspent));
     }
     let mut quantities = vec![None, Some(bindings.iter().map(|(leg, ..)| leg.quantity.clone()).collect())];
     quantities.extend(recovered.iter().map(|(amounts, _)| Some(amounts.clone())));
     let width = quantities.len();
-    let payouts = domain.payouts()?;
+    let payouts = domain.cash_bounds()?;
     for (grade, payout) in payouts.iter().enumerate() {
         let mut upper = empty.clone();
         let mut found = false;
@@ -346,6 +356,9 @@ pub(crate) fn build(
         if !found {
             return Err("no matching hold grade".into());
         }
+        for (value, outside) in upper.iter_mut().zip(&p.external_hold) {
+            *value = value.add(outside);
+        }
         upper[0] = upper[0].add(opportunity);
         baseline.push(endpoint(&mut states, &mut book, &seconds, &empty, &upper)?);
         // A failure may lock every debit indefinitely. The comparison values
@@ -353,18 +366,23 @@ pub(crate) fn build(
         action.push(endpoint(&mut states, &mut book, &seconds, &gross, &empty)?);
         let mut credits = vec![empty.clone()];
         credits.extend(recoveries.iter().map(|(_, _, unspent)| unspent.clone()));
-        for (j, &(leg, k, column, terms)) in bindings.iter().enumerate() {
-            let full = &terms.full_payout;
-            let value = payout.get(column).ok_or("missing payout")?;
-            let complement = checked(remaining_commitment(full, value))?;
+        for (j, &(leg, k, native)) in bindings.iter().enumerate() {
+            let column = match &leg.settlement {
+                LegSettlement::Claim(column) => *column,
+                LegSettlement::Delivery { partition, .. } => {
+                    credits[0][k] = credits[0][k].add(&partition.recovered_quote);
+                    continue;
+                }
+            };
+            let value = payout.get(column).ok_or("missing payout")?.adverse(native.side)?;
             // A disposal's debit was conservatively priced as the complementary
             // acquisition. Credit exactly the fixed collateral, no retained right.
             let unit = if leg.reduce_only {
-                full
+                native.terms.binary_unit()?
             } else if leg.buy {
                 value
             } else {
-                &complement
+                &checked(remaining_commitment(native.terms.binary_unit()?, value))?
             };
             credits[0][k] = credits[0][k].add(&leg.quantity.mul(unit));
             for (paid, (amounts, _, _)) in credits[1..].iter_mut().zip(&recoveries) {
@@ -445,15 +463,7 @@ pub(crate) fn build(
         (0..action.len()).map(|i| i % width == 1).collect(),
     ];
     let flags = vec![vec![false; baseline.len()], vec![false; action.len()]];
-    Ok(Envelope {
-        law: Support {
-            grades: vec![grades, expanded],
-            marginals,
-            mixtures,
-            restrictions,
-        },
-        review,
-        model: PolicyModel {
+    let model = PolicyModel {
             coordinates: PolicyCoordinates::NativeBalances,
             states,
             actions: vec![
@@ -469,7 +479,18 @@ pub(crate) fn build(
                 },
             ],
             laws,
+    };
+    let (terms, widths) = precision(&model, p.policy.log_terms, &seconds, &p.policy.maximum_gap)?;
+    Ok(Envelope {
+        model,
+        opportunity: opportunity.clone(),
+        law: Support {
+            grades: vec![grades, expanded],
+            marginals,
+            mixtures,
+            restrictions,
         },
+        review,
         event,
         quantities,
         flags,
@@ -478,6 +499,7 @@ pub(crate) fn build(
             [leg] if !leg.reduce_only => Some(leg.quantity.clone()),
             _ => None,
         },
-        terms: p.policy.log_terms,
+        terms,
+        widths,
     })
 }

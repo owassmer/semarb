@@ -5,7 +5,7 @@
 use super::{agreement, scoped_key, Binder, Request, Side, Q};
 use crate::economic::{checked, qs};
 use exact::{
-    conservation::{claim_value, funded_binary_claim, sum_postings},
+    conservation::{claim_value, sum_postings},
     sparse::{SparseCoefficient, SparseMatrix},
 };
 use proposer::{
@@ -209,16 +209,19 @@ impl Binder<'_> {
         let at = self.view.current_utc().ok_or("missing price time")?;
         for (i, r) in requests.iter().enumerate() {
             let one = self.bind(std::slice::from_ref(r))?;
+            let terms = self.terms(&r.origin, &r.listing)?;
+            if one.debits.len() != 1 || !terms.cash_claim() {
+                return Err("ordinary award table cannot value a physical delivery".into());
+            }
             let (asset, debit) = one.debits.first_key_value().ok_or("no public debit")?;
             if currency.get_or_insert_with(|| asset.clone()) != asset || debit.is_negative() {
                 return Err("incomparable ordinary cash".into());
             }
-            let full = &self.terms(&r.origin, &r.listing)?.full_payout;
-            let position = checked(funded_binary_claim(r.side, &r.quantity, full))?;
+            let position = checked(terms.award_funding()?.position(r.side, &r.quantity))?;
             let mut net = Vec::new();
             for row in ordinary {
                 let q = &row[i];
-                if q.is_negative() || q_cmp(q, full).is_gt() {
+                if q.is_negative() || terms.full_payout.as_ref().is_some_and(|full| q_cmp(q, full).is_gt()) {
                     return Err("ordinary award outside native claim".into());
                 }
                 net.push(claim_value(&position, q).sub(debit));

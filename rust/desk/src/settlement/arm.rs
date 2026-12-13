@@ -12,6 +12,9 @@ use proposer::q_to_ratio_string as ratio;
 use serde::{Deserialize, Serialize};
 use tape::blob::sha256_bytes;
 
+mod sources;
+pub(crate) use sources::Issuances;
+
 pub type Digest = [u8; 32];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,6 +59,7 @@ pub struct PublicArm {
     decision_seq: u64,
     id: Digest,
     realization: Digest,
+    tag: String,
     instructions: Vec<Instruction>,
 }
 fn hash(value: &impl Serialize) -> Result<Digest, String> {
@@ -154,6 +158,7 @@ impl PublicArm {
             decision_seq,
             id,
             realization,
+            tag: citation.tag.clone(),
             instructions,
         })
     }

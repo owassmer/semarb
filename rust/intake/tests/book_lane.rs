@@ -101,6 +101,18 @@ fn sealed_receipts_preserve_global_order_socket_identity_and_retirement() {
     f.take(&closed);
     cold.take(&closed);
     assert!(f.view().book(origin, listing).is_none());
+    let delayed = frame(5, 8, Direction::In, snapshot());
+    let late = f
+        .take_prepared(b.prepare(delayed.clone()).unwrap())
+        .unwrap();
+    assert_eq!(late.decode_error, cold.take(&delayed).decode_error);
+    assert!(late.decode_error.is_some() && late.events.is_empty());
+    assert!(f.view().book(origin, listing).is_none());
+    let replacement = frame(6, 9, Direction::In, snapshot());
+    let fresh = BookLane::new(9).prepare(replacement.clone()).unwrap();
+    assert!(f.take_prepared(fresh).unwrap().events == cold.take(&replacement).events);
+    let book = f.view().book(origin, listing).unwrap();
+    assert_eq!((book.stream_id, book.cut), (9, 6));
     assert_eq!(cold.count(), f.count());
 }
 

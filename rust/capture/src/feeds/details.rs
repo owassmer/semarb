@@ -188,13 +188,22 @@ impl Session {
         Ok(None)
     }
 
+    pub(super) fn matches(&self, req_id: i32, conid: i32) -> bool {
+        self.requests
+            .get(&req_id)
+            .is_some_and(|row| row.key.1 == conid)
+    }
+
     pub(super) fn observe(&mut self, msg: &TwsMessage, now: Instant, refresh: Duration) {
         if let TwsMessage::ContractData {
             req_id, contract, ..
         } = msg
         {
-            if let Some(row) = self.requests.get_mut(req_id) {
-                row.matched |= contract.con_id == Some(row.key.1);
+            if contract.con_id.is_some_and(|id| self.matches(*req_id, id)) {
+                self.requests
+                    .get_mut(req_id)
+                    .expect("matched native request")
+                    .matched = true;
             }
             return;
         }
@@ -216,12 +225,157 @@ impl Session {
     }
 }
 
+/// A broker reply enumerates option families. Expiration, class, route
+/// and multiplier jointly qualify the request. Omitted rights request
+/// both sides. Shares the ordinary request budget with conId discovery.
+#[derive(Default)]
+pub(super) struct Options {
+    pub seeds: BTreeMap<i32, (i32, view::ContractDiscoveryQuery)>,
+    seen: BTreeSet<Series>,
+    pending: BTreeMap<Series, view::ContractDiscoveryQuery>,
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Series {
+    expiry: String,
+    underlying: i32,
+    exchange: String,
+    trading_class: Option<String>,
+    multiplier: Option<String>,
+}
+
+impl Options {
+    pub(super) fn observe(&mut self, msg: &TwsMessage, excluded: &BTreeSet<String>) {
+        let TwsMessage::SecDefOptParameter {
+            req_id,
+            exchange: Some(exchange),
+            underlying_con_id: Some(underlying),
+            trading_class,
+            multiplier,
+            expirations,
+        } = msg
+        else {
+            return;
+        };
+        let Some((expected, seed)) = self.seeds.get(req_id) else {
+            return;
+        };
+        if expected != underlying || exchange.is_empty() || excluded.contains(exchange) {
+            return;
+        }
+        for expiry in expirations.iter().filter(|e| !e.is_empty()) {
+            let series = Series {
+                expiry: expiry.clone(),
+                underlying: *underlying,
+                exchange: exchange.clone(),
+                trading_class: trading_class.clone().filter(|s| !s.is_empty()),
+                multiplier: multiplier.clone().filter(|s| !s.is_empty()),
+            };
+            if self.seen.insert(series.clone()) {
+                self.pending.insert(series, seed.clone());
+            }
+        }
+    }
+
+    pub(super) fn next(
+        &mut self,
+        id: &mut i32,
+        queries: &mut BTreeMap<i32, view::ContractDiscoveryQuery>,
+        permit: impl FnOnce() -> bool,
+    ) -> Result<Option<Request>, String> {
+        if self.pending.is_empty() || !permit() {
+            return Ok(None);
+        }
+        let req_id = *id;
+        *id = id.checked_add(1).ok_or("broker request id overflow")?;
+        let (series, mut query) = self.pending.pop_first().expect("pending contract family");
+        query.sec_type = "OPT".to_owned();
+        query.exchange = series.exchange;
+        query.expand_options = false;
+        let contract = ContractSpec {
+            symbol: Some(query.symbol.clone()),
+            sec_type: Some(query.sec_type.clone()),
+            exchange: Some(query.exchange.clone()),
+            currency: Some(query.currency.clone()),
+            last_trade_date_or_contract_month: Some(series.expiry),
+            trading_class: series.trading_class,
+            multiplier: series.multiplier,
+            right: query.right.clone(),
+            ..ContractSpec::default()
+        };
+        queries.insert(req_id, query);
+        Ok(Some(Request::ReqContractData { req_id, contract }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use codec::ibkr_public::contract_page;
     const SOURCE: &str = "rest/prediction/contract/list:FORECASTX:751047542";
     const PAGE: &[u8] = include_bytes!("../../../../rows/evidence/sources/a8675efa6fb939fc283a8066cb43b40cdb87532691ff3c9364f48caff7c080e0.json");
+
+    #[test]
+    fn chain_walk_preserves_routes_classes_expirations_and_unspecified_rights() {
+        let declarations =
+            codec::terms::decode_venue_terms(include_bytes!("../../../../rows/sources/ibkr.json"))
+                .unwrap();
+        let query = declarations
+            .iter()
+            .find_map(|event| {
+                let view::Event::VenueTermDeclared(term) = event else {
+                    return None;
+                };
+                let view::VenueTermRule::FeedManifest(m) = &term.rule else {
+                    return None;
+                };
+                m.brokerage_session
+                    .as_ref()?
+                    .discovery_queries
+                    .iter()
+                    .find(|q| q.expand_options)
+            })
+            .unwrap();
+        let mut options = Options::default();
+        options.seeds.insert(7, (137851301, query.clone()));
+        let mut requests = BTreeMap::new();
+        let mut id = 8;
+        for route in ["IBUSOPT", "CBOE", "SMART", "SMART"] {
+            let msg = TwsMessage::SecDefOptParameter {
+                req_id: 7,
+                exchange: Some(route.into()),
+                underlying_con_id: Some(137851301),
+                trading_class: Some("XSP".into()),
+                multiplier: Some("100".into()),
+                expirations: vec!["20261214".into(), "20281215".into()],
+            };
+            options.observe(&msg, &BTreeSet::new());
+        }
+        assert!(options
+            .next(&mut id, &mut requests, || false)
+            .unwrap()
+            .is_none());
+        assert_eq!(id, 8);
+        let mut classes = BTreeSet::new();
+        while let Some(req) = options.next(&mut id, &mut requests, || true).unwrap() {
+            req.to_v228_payload().unwrap();
+            let Request::ReqContractData { contract, req_id } = req else {
+                panic!("contract request")
+            };
+            assert_eq!(contract.trading_class.as_deref(), Some("XSP"));
+            assert_eq!(contract.multiplier.as_deref(), Some("100"));
+            assert!(contract.right.is_none());
+            assert_eq!(
+                contract.exchange.as_ref(),
+                Some(&requests[&req_id].exchange)
+            );
+            assert!(classes.insert((
+                contract.exchange,
+                contract.last_trade_date_or_contract_month
+            )));
+        }
+        assert_eq!(classes.len(), 6);
+    }
 
     #[test]
     fn catalog_walk_is_paced_route_aware_and_independent_of_market_lines() {
@@ -260,17 +414,23 @@ mod tests {
                 panic!("unexpected subscription");
             };
             assert!(contract.exchange.is_none());
-            assert!(expected.remove(&contract.con_id.unwrap()));
+            let native = contract.con_id.unwrap();
+            assert!(expected.remove(&native));
+            assert!(session.matches(req_id, native));
+            assert!(!session.matches(req_id, 0));
+            assert!(!session.matches(-1, native));
             session.observe(
                 &TwsMessage::ContractData {
                     req_id,
                     contract,
                     min_tick: None,
+                    details: Box::default(),
                 },
                 now,
                 refresh,
             );
             session.observe(&TwsMessage::ContractDataEnd { req_id }, now, refresh);
+            assert!(!session.matches(req_id, native));
         }
         assert!(expected.is_empty());
         catalog.publish(SOURCE, read());

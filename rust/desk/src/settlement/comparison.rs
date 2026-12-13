@@ -20,6 +20,9 @@ use reading::corpus::Corpus;
 pub(crate) struct Prefix([u8; 32]);
 
 impl Prefix {
+    pub(super) fn digest(&self) -> String {
+        tape::blob::digest_hex(&self.0)
+    }
     pub(crate) fn push(&mut self, envelope: &Envelope) -> Result<(), DeskError> {
         self.commit(&encode_envelope(envelope).map_err(DeskError::Tape)?);
         Ok(())

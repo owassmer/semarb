@@ -85,9 +85,19 @@ impl Catalog {
     }
 }
 
+pub(super) struct LifecycleTarget {
+    pub channel: String,
+    pub key: String,
+    // A symbol-only announcement needs the market reply to identify its parent.
+    pub follow: Option<String>,
+}
+
 #[derive(Default)]
 pub struct SymbolBus {
     catalog: RwLock<Catalog>,
+    lookups: BTreeMap<String, view::terms::LifecycleQuery>,
+    nominations: Mutex<BTreeMap<String, LifecycleTarget>>,
+    nominated: std::sync::Condvar,
     // REST walks compare only with their own source. Never hold the catalog
     // while building or comparing a whole page sequence.
     sources: Mutex<BTreeMap<String, BTreeSet<String>>>,
@@ -99,6 +109,140 @@ impl SymbolBus {
     pub fn new() -> Self {
         Self::default()
     }
+    pub(crate) fn for_manifest(manifest: &view::FeedManifestSpec) -> Self {
+        let lookups = manifest
+            .rest_endpoints
+            .iter()
+            .filter_map(|ep| {
+                let lookup = ep.key_query.as_ref()?.lifecycle.as_ref()?;
+                Some((ep.channel.clone(), lookup.clone()))
+            })
+            .collect();
+        Self {
+            lookups,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn parent_target(
+        &self,
+        channel: &str,
+        params: &[exact::schema::Param],
+    ) -> Option<LifecycleTarget> {
+        let view::terms::LifecycleQuery::Parent { field, .. } = self.lookups.get(channel)? else {
+            return None;
+        };
+        let key = params.iter().find_map(|param| {
+            if param.quantity.id().code() != field.as_bytes() {
+                return None;
+            }
+            let exact::schema::ParamValue::Agreement { agreement } = &param.value else {
+                return None;
+            };
+            let Ok(key) = std::str::from_utf8(agreement.id().code()) else {
+                return None;
+            };
+            (!key.is_empty() && !key.as_bytes().contains(&b',')).then_some(key)
+        })?;
+        Some(LifecycleTarget {
+            channel: channel.to_owned(),
+            key: key.to_owned(),
+            follow: None,
+        })
+    }
+
+    pub(super) fn matches_target(
+        &self,
+        target: &LifecycleTarget,
+        child: &str,
+        params: &[exact::schema::Param],
+    ) -> bool {
+        match self.lookups.get(&target.channel) {
+            Some(view::terms::LifecycleQuery::Symbol { .. }) => target.key == child,
+            Some(view::terms::LifecycleQuery::Parent { .. }) => self
+                .parent_target(&target.channel, params)
+                .is_some_and(|parent| parent.key == target.key),
+            None => false,
+        }
+    }
+
+    pub(super) fn nominate(&self, payload: &[u8], symbol: &str, params: &[exact::schema::Param]) {
+        if self.lookups.is_empty() || symbol.is_empty() || symbol.as_bytes().contains(&b',') {
+            return;
+        }
+        use view::terms::LifecycleQuery;
+        let frame = if self
+            .lookups
+            .values()
+            .any(|q| matches!(q, LifecycleQuery::Parent { .. }))
+        {
+            let Ok(frame) = serde_json::from_slice::<serde_json::Value>(payload) else {
+                return;
+            };
+            frame
+        } else {
+            serde_json::Value::Null
+        };
+        let parent = self.lookups.iter().find_map(|(channel, query)| {
+            matches!(query, LifecycleQuery::Parent { message, .. }
+                if frame["type"].as_str() == Some(message.as_str()))
+            .then_some(channel)
+        });
+        let target = parent
+            .and_then(|channel| self.parent_target(channel, params))
+            .or_else(|| {
+                self.lookups.iter().find_map(|(channel, query)| {
+                    matches!(query, LifecycleQuery::Symbol { .. }).then(|| LifecycleTarget {
+                        channel: channel.clone(),
+                        key: symbol.to_owned(),
+                        follow: parent.cloned(),
+                    })
+                })
+            });
+        if let Some(target) = target {
+            self.nominations
+                .lock()
+                .expect("lifecycle requests")
+                .insert(symbol.to_owned(), target);
+            self.nominated.notify_one();
+        }
+    }
+
+    pub(super) fn wait_for_nominations(
+        &self,
+        stop: &crate::StopSignal,
+        retry: std::time::Duration,
+    ) {
+        let deadline = std::time::Instant::now() + retry;
+        let mut queue = self.nominations.lock().expect("lifecycle requests");
+        while queue.is_empty() && !stop.is_stopped() {
+            let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                break;
+            };
+            (queue, _) = self
+                .nominated
+                .wait_timeout(queue, left.min(std::time::Duration::from_millis(50)))
+                .expect("lifecycle wait");
+        }
+    }
+
+    // Move nominations to the poller. A correction received during a
+    // request stays in the bus for the next pass, even on successful reply.
+    pub(super) fn take_nominations(&self, pending: &mut BTreeMap<String, LifecycleTarget>) {
+        pending.append(&mut self.nominations.lock().expect("lifecycle requests"));
+        let catalog = self.catalog.read().expect("catalog");
+        pending.retain(|symbol, target| {
+            let unlisted_only = matches!(
+                self.lookups.get(&target.channel),
+                Some(view::terms::LifecycleQuery::Symbol {
+                    unlisted_only: true
+                })
+            );
+            catalog.live.contains_key(symbol)
+                && !(unlisted_only && catalog.references.contains_key(symbol))
+        });
+    }
+
     pub fn version(&self) -> u64 {
         self.version.load(Ordering::Acquire)
     }

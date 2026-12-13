@@ -76,6 +76,94 @@ fn ledger(f: &Fold) -> &view::AccountLedger {
         .unwrap()
 }
 #[test]
+fn delivered_assets_follow_the_wallet_and_the_native_order_total() {
+    let x = fixture();
+    let mut f = feed();
+    let word = Envelope {
+        seq: Seq(0),
+        stamp: balance(0).stamp,
+        record: Record::Word {
+            said: "control".into(),
+            at: "control".into(),
+            given_in: "control".into(),
+            bound_asset: "USD".into(),
+            bound_loss: "50".into(),
+            acting: vec!["kalshi".into()],
+        },
+    };
+    send(&mut f, word);
+    let mut accounts = x[1]["body"].clone();
+    let wallet = accounts["accounts"][0]["uuid"].as_str().unwrap().to_owned();
+    accounts["accounts"].as_array_mut().unwrap().push(json!({
+        "uuid":"zz-usdt","currency":"USDT",
+        "available_balance":{"value":"0.0000007087960663","currency":"USDT"},
+        "hold":{"value":"0","currency":"USDT"}
+    }));
+    start(&mut f, &accounts);
+    let mut transfers = Vec::new();
+    for (i, row) in x[4..].iter().enumerate() {
+        let n = u64::try_from(i).unwrap() * 2 + 3;
+        send(&mut f, page(n, &wallet, i + 1, row));
+        send(&mut f, body(n + 1, "rest/transactions", &row["body"]));
+        for tx in row["body"]["data"].as_array().unwrap() {
+            if tx["type"] != "advanced_trade_fill" {
+                continue;
+            }
+            // Native USDT amounts from the two matching Ashburn wallet
+            // records, with local transaction identities for this control.
+            let (id, amount) = match tx["amount"]["amount"].as_str().unwrap() {
+                "-0.010012911902881" => ("base-small", "0.0100097087960663"),
+                "-90.0187968" => ("base-large", "89.99"),
+                _ => panic!("unexpected native quote transfer"),
+            };
+            let mut base = tx.clone();
+            base["id"] = json!(id);
+            base["amount"] = json!({"currency":"USDT","amount":amount});
+            transfers.push(base);
+        }
+    }
+    transfers.push(json!({
+        "id":"base-disposal","type":"trade","status":"completed",
+        "amount":{"currency":"USDT","amount":"-90.000009"},
+        "created_at":"2024-12-08T00:00:00Z"
+    }));
+    let posted = json!({"target":"/v2/accounts/zz-usdt/transactions?limit=10","body":{
+        "data":transfers,"pagination":{"limit":10,"starting_after":null,
+        "next_starting_after":null,"next_uri":null}}});
+    send(&mut f, page(9, "zz-usdt", 4, &posted));
+    send(&mut f, body(10, "rest/transactions", &posted["body"]));
+    send(&mut f, req(11, "rest/fills", FILLS, "fills", 100));
+    send(&mut f, body(12, "rest/fills", &x[3]["body"]));
+    let unrelated = |f: &Fold| {
+        f.view().check_shared_allocation(
+            "kalshi",
+            &codec::num::usd_asset(),
+            &exact::num::Q::one(),
+            &exact::num::Q::one(),
+        )
+    };
+    assert!(unrelated(&f).is_err());
+    send(&mut f, body(13, "rest/orders", &x[2]["body"]));
+    send(&mut f, body(14, "rest/orders", &x[2]["body"]));
+    assert_eq!(f.view().physical_delivery(ledger(&f)).unwrap().len(), 2);
+    assert!(matches!(
+        f.view().check_pool_conservation(
+            "coinbase",
+            "coverage-control",
+            &codec::num::asset("USDT")
+        ),
+        Verdict::Established { .. }
+    ));
+    unrelated(&f).expect("settled pre-word inventory cannot consume an independent USD allocation");
+    assert!(intake::admission::funding_basis(f.view(), &codec::num::usd_asset()).is_err());
+    let mut changed = x[2]["body"].clone();
+    changed["orders"][0]["filled_size"] = json!("90.0000097087960664");
+    send(&mut f, body(15, "rest/orders", &changed));
+    assert!(f.view().physical_delivery(ledger(&f)).is_err());
+    assert!(unrelated(&f).is_err());
+}
+
+#[test]
 fn all_wallet_pages_and_fills_bind_the_account_snapshot() {
     let x = fixture();
     let accounts = &x[1]["body"];
@@ -92,8 +180,27 @@ fn all_wallet_pages_and_fills_bind_the_account_snapshot() {
     send(&mut f, body(10, "rest/fills", &x[3]["body"]));
     let l = ledger(&f);
     assert_eq!(l.postings.len(), 23);
+    let report = intake::admission::keeper_receipt(f.view(), l);
+    let fees = report["reported_not_coverage"]["conditional_fill_fees"]
+        .as_array()
+        .unwrap();
+    assert_eq!(fees.len(), 2);
+    assert!(fees
+        .iter()
+        .all(|fee| fee["assumed_role"] == "taker" && fee["amount_agrees"] == true));
+    for (id, p) in &l.postings {
+        if p.kind == "commission" {
+            let mut altered = l.clone();
+            altered.postings.get_mut(id).unwrap().amount = exact::num::Q::zero();
+            assert!(matches!(
+                f.view()
+                    .fill_fee_comparison(&altered, id, view::TermRole::Taker),
+                Some(Verdict::Refuted { .. })
+            ));
+        }
+    }
     assert!(matches!(
-        l.check_inception_cash(),
+        f.view().check_inception_cash(l),
         Verdict::Established { .. }
     ));
     assert_eq!(
@@ -107,7 +214,7 @@ fn all_wallet_pages_and_fills_bind_the_account_snapshot() {
     ));
     send(&mut f, body(11, "rest/accounts", accounts));
     assert!(!matches!(
-        ledger(&f).check_inception_cash(),
+        f.view().check_inception_cash(ledger(&f)),
         Verdict::Established { .. }
     ));
 }

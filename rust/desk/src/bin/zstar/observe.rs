@@ -75,7 +75,7 @@ impl Observer {
                     if self.graded.contains(&entry.issue.seq) {
                         continue;
                     }
-                    if let Some(y) = entry.scoring_grade() {
+                    if let Some(y) = entry.scoring_grade()? {
                         let mut metrics = Vec::new();
                         let family = entry
                             .issue
@@ -175,8 +175,19 @@ impl Observer {
 /// The recorder is the sole writer. Receipt, not an attempted publication,
 /// advances the schedule. A missed slot cannot be backfilled after the fact.
 pub(super) fn roll(args: &[String]) -> Result<(), String> {
-    let [path, plan, options @ ..] = args else {
-        return Err(super::USAGE.into());
+    let (path, plan, options) = match args {
+        [flag, plan] if flag == "--protocol" => {
+            let bytes = std::fs::read(plan).map_err(|e| e.to_string())?;
+            let program = Program::parse(&bytes)?;
+            let report = json!({
+                "plan":digest_hex(&program.plan_sha256()),
+                "completion_protocol":program.completion_protocol()?
+            });
+            println!("{report}");
+            return Ok(());
+        }
+        [path, plan, options @ ..] => (path, plan, options),
+        _ => return Err(super::USAGE.into()),
     };
     let (retire,options)=match options {
         [rest @ ..,flag] if flag=="--reconcile-only"=>(true,rest),
@@ -204,36 +215,58 @@ pub(super) fn roll(args: &[String]) -> Result<(), String> {
     let bytes = std::fs::read(plan).map_err(|e| e.to_string())?;
     let program = Program::parse(&bytes)?;
     if inspect {
-        let mut journal = Journal::audit(Path::new(path), blobs)?;
-        journal.catch_up()?;
-        println!("{}", program.inspect_rolling(journal.desk().view())?);
+        // Inspect the whole tape with today's reader. A changed reading
+        // can change membership at a past cut. Reproducing a registered
+        // forecast still requires its original law in the journal below.
+        let mut desk = desk::Desk::open_view_only(Path::new(path)).map_err(|e| e.to_string())?;
+        if let Some(root) = blobs {
+            desk.set_blob_dir(root);
+        }
+        let records = desk.catch_up().map_err(|e| e.to_string())?;
+        if records == 0 || records != desk.view().cut_u64() || desk.counts().decode_errors != 0 {
+            return Err("incomplete public inspection prefix".into());
+        }
+        let model = program.initial_model(&desk.blob_store())?;
+        let mut report = program.inspect_rolling(desk.view())?;
+        report["scope"] = json!("current public reading with read-only economic comparisons");
+        report["initial_weights_sha256"] = json!(digest_hex(model.digest()));
+        if let Some(origin) = model.archive_origin() {
+            report["initial_training"] = json!({
+                "sha256":digest_hex(&origin.training),"available_ns":origin.available_ns
+            });
+        }
+        println!("{report}");
         return Ok(());
     }
     let mut audit = Journal::audit(Path::new(path), blobs.clone())?;
-    let plan = tape::blob::sha256_bytes(&bytes);
+    let plan = program.plan_sha256();
     let mut pending = None;
     let mut last = None;
+    let mut empty_count = 0;
     let mut output = std::io::stdout().lock();
     // Reconcile the plan before allowing submission. Re-read the prefix
     // after authorization: the supervisor may have waited for a selector.
-    let next=program.reconcile_rolling(&mut audit)?;
+    let next = program.reconcile_rolling(&mut audit)?;
     if retire {
-        let receipt=recovery::status(Path::new(path),&bytes,&audit,next)?;
+        let receipt = recovery::status(Path::new(path), &audit, next, &program)?;
         println!("{receipt}");
         return Ok(());
     }
-    let guard = recovery::Guard::start(Path::new(path), &bytes, &audit, next, &mut output)?;
+    let initial = program.initial_model(&audit.desk().blob_store())?;
+    let guard = recovery::Guard::start(Path::new(path), &bytes, &audit, next, &program, &mut output)?;
     let tape=audit.tape_identity();
     let verified_cut=audit.desk().view().cut_u64();
     drop(audit);
-    let mut journal = Journal::open(Path::new(path), Latent::new(43), blobs)?;
+    let mut journal = Journal::open(Path::new(path), initial, blobs)?;
     if journal.tape_identity()!=tape {return Err("issuer tape replaced after supervisor handshake".into());}
     loop {
-        let (cut, trained, due) = program.advance_rolling(&mut journal)?;
+        let step = journal.rolling(&program)?;
+        let cut = step.journal().desk().view().cut_u64();
+        let trained = step.trained();
         if cut<verified_cut {return Err("issuer prefix regressed after supervisor handshake".into());}
-        let mut row = json!({"plan":digest_hex(&plan),"cut":cut,"issues":journal.entries().len(),"trained":trained});
+        let mut row = json!({"plan":digest_hex(&plan),"cut":cut,"issues":step.journal().entries().len(),"trained":trained});
         if let Some((seq, expected)) = pending.take() {
-            let receipt = journal
+            let receipt = step.journal()
                 .entries()
                 .iter()
                 .find(|i| i.issue.seq == seq)
@@ -244,16 +277,17 @@ pub(super) fn roll(args: &[String]) -> Result<(), String> {
             guard.clear()?;
             row["verified_issue"] = json!(seq);
         }
-        if let Some(f) = due {
-            if tape::clock::now().wall_ns >= f.observation.before_ns {
-                return Err("portfolio expired before publication".into());
-            }
-            let deadline = f.observation.before_ns;
-            let (seq, m) = journal.publish_with(f, |digest| guard.prepare(cut, deadline, digest))?;
+        if let Some((seq, m)) = step.publish(|deadline, digest| guard.prepare(cut, deadline, digest))? {
             row["submitted"] = json!(seq);
             pending = Some((seq, m));
         }
+        let empty = journal.empty_windows(plan).skip(empty_count).collect::<Vec<_>>();
+        if !empty.is_empty() {
+            empty_count += empty.len();
+            row["empty_windows"] = json!(empty);
+        }
         if last.is_none()
+            || row.get("empty_windows").is_some()
             || trained != 0
             || pending.is_some()
             || row.get("verified_issue").is_some()

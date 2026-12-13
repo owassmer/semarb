@@ -106,6 +106,47 @@ fn receipt_qualified_trade_prints_exclude_blocks_and_preserve_both_clocks() {
 }
 
 #[test]
+fn withdrawn_symbols_need_a_new_subscription_and_snapshot() {
+    let mut snapshot = fixture(include_str!(
+        "../../../rows/evidence/fixtures/kalshi/orderbook_snapshot_populated.json"
+    ));
+    let ticker = snapshot["msg"]["market_ticker"].clone();
+    let command = |cut, action| {
+        let mut request = frame(
+            cut,
+            7,
+            &json!({
+                "cmd":"update_subscription",
+                "params":{"sid":1,"action":action,"market_tickers":[ticker,"OTHER"]}
+            }),
+        );
+        if let Record::Frame { direction, .. } = &mut request.record {
+            *direction = Direction::Out;
+        }
+        request
+    };
+    let mut f = Fold::new();
+    for (seq, symbol) in [(1, ticker.clone()), (2, json!("OTHER")), (3, json!("KEEP"))] {
+        snapshot["seq"] = json!(seq);
+        snapshot["msg"]["market_ticker"] = symbol;
+        assert!(f.take(&frame(seq, 7, &snapshot)).decode_error.is_none());
+    }
+    assert_eq!(f.view().books().len(), 3);
+    f.take(&command(4, "delete_markets"));
+    assert_eq!(f.view().books().len(), 1);
+    snapshot["seq"] = json!(4);
+    snapshot["msg"]["market_ticker"] = ticker.clone();
+    assert!(f.take(&frame(5, 7, &snapshot)).decode_error.is_none());
+    assert_eq!(f.view().books().len(), 1);
+    f.take(&command(6, "add_markets"));
+    assert_eq!(f.view().books().len(), 1);
+    snapshot["seq"] = json!(5);
+    f.take(&frame(7, 7, &snapshot));
+    assert_eq!(f.view().books().len(), 2);
+    assert!(f.view().books().values().any(|b| b.cut == 3));
+}
+
+#[test]
 fn subscription_sequence_is_not_a_listing_sequence() {
     let base = fixture(include_str!(
         "../../../rows/evidence/fixtures/kalshi/orderbook_snapshot_populated.json"

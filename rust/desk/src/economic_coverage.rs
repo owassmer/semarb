@@ -19,6 +19,51 @@ fn retired_authority_removes_only_its_own_ticket_sets() -> Result<(), String> {
         .map_err(|e| format!("{e}: {inspected}"))?;
     let menu: PublicMenu = serde_json::from_value(inspected["menu"].clone()).unwrap();
     assert_eq!(menu.orders.len(), 4);
+    let ordinary = serde_json::from_value(inspected["ordinary_grades"].clone()).unwrap();
+    let surface = crate::economic::surface::at(
+        &original, &domain, &menu, &ordinary, 600_000_000_000, Some("0"), Some("1/2"),
+    )?;
+    assert_eq!(surface["cut"], original.cut_u64());
+    assert_eq!(surface["orders"].as_array().unwrap().len(), menu.orders.len());
+    for (i, order) in menu.orders.iter().enumerate() {
+        let price = &surface["orders"][i];
+        assert_eq!(price["lot"], "1", "{price}");
+        assert_eq!(price["book"], order.book_seq);
+        let first = &price["points"][0];
+        assert_eq!(first["partition_charge_and_rounding"], "1/100");
+        let cash = Q::from_u64(50);
+        let debit = number(first["debit"].as_str().unwrap())?;
+        let surface = proposer::growth::surface::Surface::price(
+            &cash, &debit, &Q::zero(), &[Q::one(), Q::zero(), Q::one()],
+        ).map_err(|e| e.to_string())?;
+        let second = Q::one();
+        let (lo,hi) = surface.steps[0].boundary.clone().ok_or("no profitable payout")?;
+        assert!(surface.steps.len()==1 && lo.is_positive() && hi.sub(&second).is_negative());
+        let down = surface.rate(&[lo], &second).unwrap();
+        let up = surface.rate(&[hi], &second).unwrap();
+        assert!(!down.upper.is_positive() && !up.lower.is_negative());
+        assert!(surface.rate(&[Q::from_u64(2)], &second).is_err());
+        assert!(surface.rate(&[Q::one()], &Q::zero()).is_err());
+        assert!(proposer::growth::surface::Surface::price(
+            &debit, &debit, &Q::zero(), &[Q::one()],
+        ).is_err());
+        let draw = proposer::growth::surface::Surface::price(
+            &cash, &debit, &second.sub(&debit), &[Q::one()],
+        ).unwrap();
+        assert!(draw.steps[0].boundary.is_none());
+        assert!(!draw.rate(&[Q::one()],&second).unwrap().lower.is_positive());
+        let axis = &first["perfect_recovery_price"];
+        assert_eq!(axis["last_strict"]["limit"], "49/50");
+        assert_eq!(axis["first_non_strict"]["limit"], "99/100");
+        let credits = price["credit_per_unit_by_grade"].as_array().unwrap();
+        for (payout, credit) in domain.payouts()?.iter().zip(credits) {
+            assert_eq!(credit, &json!(ratio(&payout[order.claim])));
+        }
+    }
+    for (seed, ids) in surface["seeds"].as_array().unwrap().iter().zip(&menu.alternatives) {
+        assert_eq!(seed["orders"], json!(ids));
+        assert!(seed["surface"]["debit"].is_string(), "{seed}");
+    }
     let mut changed = original.clone();
     let target = domain
         .claims()
@@ -35,6 +80,12 @@ fn retired_authority_removes_only_its_own_ticket_sets() -> Result<(), String> {
         sequence: None,
     };
     changed.apply(changed.cut_u64(), stamp, &replacement);
+    let after = crate::economic::surface::at(
+        &changed, &domain, &menu, &ordinary, 600_000_000_000, Some("0"), Some("1/2"),
+    )?;
+    assert_ne!(surface["market_sha256"], after["market_sha256"]);
+    assert!(after["orders"].as_array().unwrap().iter().any(|r| r["requires"].is_string()));
+    assert!(after["orders"].as_array().unwrap().iter().any(|r| r["points"].is_array()));
     for (current, n) in [(&original, "8"), (&changed, "2")] {
         let mut row = json!({});
         let mut family = Family::new(&original, &domain, Some(&menu), true, false, &mut row)?;
@@ -63,6 +114,25 @@ fn retired_authority_removes_only_its_own_ticket_sets() -> Result<(), String> {
     let inspected = sweep.inspect_rolling(&original)?;
     let menu: PublicMenu = serde_json::from_value(inspected["menu"].clone()).unwrap();
     let domain: NativeDomain = serde_json::from_value(inspected["domain"].clone()).unwrap();
+    let closed = |v: &View, m: &PublicMenu| {
+        crate::economic::surface::sweep(&original, v, &domain, m, "0")
+    };
+    let mutations: [fn(&mut PublicMenu); 5] = [
+        |m| m.orders[0].quantity = "999999".into(),
+        |m| m.orders[0].limit = "0.005".into(),
+        |m| m.orders[0].book_seq += 1,
+        |m| m.alternatives.push(vec![0]),
+        |m| {
+            let i = m.orders.len();
+            m.orders.push(m.orders[0].clone());
+            m.alternatives.insert(i, vec![i]);
+        },
+    ];
+    for mutate in mutations {
+        let mut forged = menu.clone();
+        mutate(&mut forged);
+        assert!(closed(&original, &forged).is_err());
+    }
     let claims = domain.claims().collect::<Vec<_>>();
     let mut a = vec![vec![]];
     let mut b = vec![vec![]];
@@ -95,6 +165,14 @@ fn retired_authority_removes_only_its_own_ticket_sets() -> Result<(), String> {
             }
         }
         assert_eq!(expected.len(), if retired { 30 } else { 1549 });
+        let bound = closed(current, &menu)?;
+        assert_eq!(bound["physical_books"], 2);
+        let receipt = &bound["coverage"];
+        assert_eq!(receipt["original"], "1549");
+        assert_eq!(receipt["current"], expected.len().to_string());
+        assert_eq!(receipt["retired"], (1549 - expected.len()).to_string());
+        let covered = |key: &str| number(receipt[key].as_str().expect("count"));
+        assert!(covered("additional_bounded")?.add(&covered("declared_bounded")?) == covered("current")?);
         let mut row = json!({});
         let mut f = Family::new(&original, &domain, Some(&menu), true, true, &mut row)?;
         f.refresh(&original, current, &domain, &menu, &mut row)?;
@@ -154,6 +232,64 @@ fn retired_authority_removes_only_its_own_ticket_sets() -> Result<(), String> {
     Ok(())
 }
 
+#[test]
+fn one_prospective_family_across_measurement_dates() -> Result<(), String> {
+    use crate::settlement::observation::Program;
+    let view = crate::economic::interval::controls::atlanta(true, true);
+    let stamp = view.last_stamp().ok_or("no time")?;
+    let plan = |schema, sweep| {
+        let raw = json!({"schema":schema,"role":"events","first_ns":stamp.wall_ns,"period_ns":60000000000_u64,"width_ns":5000000000_u64,"cadence_ns":60000000000_u64,"windows_per_period":1,"risk":"1/20","floor":"1/2","contamination":"1/20","learning_rate":0.001,"claims":[],"payouts":[],"group":{"native":true,"sweep":sweep,"unit":["asset","USD"],"buy":true,"lots":1,"condition":"limit_ioc"},"portfolio":{"estimator_sha256":vec![4u8;32],"horizon_ns":600000000000_u64,"orders":[],"groups":[],"scenarios":[]}});
+        Program::parse(&serde_json::to_vec(&raw).unwrap())
+    };
+    assert!(plan(4, false).is_err());
+    let old = plan(3, true)?.inspect_rolling(&view)?;
+    let new = plan(4, true)?.inspect_rolling(&view)?;
+    let active = |row: &Value| {
+        row["cohorts"].as_array().unwrap().iter()
+            .filter(|c| c["tickets"].as_u64().unwrap() > 0).count()
+    };
+    assert_eq!(active(&old), 2, "{} {}", old["cohorts"], old["census"]);
+    assert_eq!(active(&new), 1, "{} {}", new["cohorts"], new["candidates"]);
+    // Ordinary seed attempts can conflict differently. Compare actual
+    // membership and support, not the number of rejected seed attempts.
+    for field in ["candidates", "eligible", "refused", "with_order", "without_order", "joint_refused"] {
+        assert_eq!(new["census"][field], old["census"][field]);
+    }
+    let domain: NativeDomain = serde_json::from_value(new["domain"].clone()).unwrap();
+    let menu: PublicMenu = serde_json::from_value(new["menu"].clone()).unwrap();
+    assert_eq!(menu.orders.len(), 6);
+    // Neither measurement can identify the other day's outcome. Compare
+    // payout vectors, not row counts: the two mirrors always sum to one.
+    let claims = domain.claims().collect::<Vec<_>>();
+    let index = |code: &[u8]| claims.iter().position(|id| id.id().code() == code).unwrap();
+    let cols = [index(b"UHATL_121226_54_YES"),index(b"UHATL_121326_54_YES"),index(b"UHATL_121326_55_YES")];
+    let values = domain.payouts()?;
+    let mut outcomes = BTreeSet::new();
+    for grade in new["ordinary_grades"].as_array().unwrap() {
+        let row = &values[usize::try_from(grade.as_u64().unwrap()).unwrap()];
+        outcomes.insert(cols.map(|j| row[j].is_positive()));
+    }
+    let expected = [false,true].into_iter().flat_map(|a| [[a,false,false],[a,true,false],[a,true,true]]).collect::<BTreeSet<_>>();
+    assert_eq!(outcomes,expected);
+    let mut report = json!({});
+    let mut f = Family::new(&view,&domain,Some(&menu),true,true,&mut report)?;
+    f.refresh(&view,&view,&domain,&menu,&mut report)?;
+    let mut crossed = false;
+    while let Some(batch) = f.next(|_,_,_| Ok(None))? {
+        if let Batch::Joint(ids, qty) = batch {
+            let keys = ids.iter().map(|&i| menu.orders[i].claim).collect::<BTreeSet<_>>();
+            if keys == BTreeSet::from([cols[0],cols[1]]) && qty.iter().all(|q| q == &Q::one()) {
+                crossed = true;
+            }
+        }
+    }
+    assert!(crossed);
+    f.finish(&mut report)?;
+    // One skip or two orientations of the additional one-lot book.
+    assert_eq!(report["family"]["coverage"]["current"], "4649");
+    Ok(())
+}
+
 fn count(n: usize) -> Result<Q, String> {
     Ok(Q::from_u64(
         u64::try_from(n).map_err(|_| "ticket count overflow")?,
@@ -171,27 +307,17 @@ impl Family {
         menu: &PublicMenu,
         row: &mut Value,
     ) -> Result<(), String> {
-        let claims = domain.claims().collect::<Vec<_>>();
-        let then = original.current_utc().ok_or("no issue clock")?;
-        let now = current.current_utc().ok_or("no current market clock")?;
+        let claims = menu.members(domain).collect::<Vec<_>>();
+        let claim_count = domain.claims().count();
+        let mut status = BTreeMap::new();
         for (i, o) in menu.orders.iter().enumerate() {
-            let claim = claims.get(o.claim).ok_or("foreign issue claim")?;
-            let prior = original
-                .execution_book(&o.origin, claim, &then)
-                .ok_or("missing original book")?;
-            let reason = match current.execution_book(&o.origin, claim, &now) {
-                None => "book retired",
-                Some(b) if b.authority.cut != o.book_seq => "book replaced",
-                Some(b)
-                    if b.authority.listing != prior.authority.listing
-                        || b.mirror != prior.mirror
-                        || b.authority.epoch != prior.authority.epoch
-                        || b.authority.stream_id != prior.authority.stream_id =>
-                {
-                    "physical authority changed"
-                }
-                Some(_) => continue,
-            };
+            let key = (o.claim, o.origin.as_str(), o.book_seq);
+            let result = status.entry(key).or_insert_with(|| {
+                let claim = claims.get(o.claim).ok_or("foreign issue claim")?;
+                let delivery = o.claim.checked_sub(claim_count).and_then(|j| menu.deliveries.get(j));
+                ladder::retirement(original, current, claim, &o.origin, o.book_seq, delivery)
+            });
+            let Some(reason) = result.clone()? else { continue };
             self.retired.insert(i, reason.into());
             row["family"]["orders"][i]["refused"] = json!(reason);
         }
@@ -212,7 +338,7 @@ impl Family {
         let mut counts = BTreeMap::new();
         for i in available {
             let total = counts.entry(self.book[*i]).or_insert_with(Q::one);
-            *total = total.add(&self.grid[*i].lots);
+            *total = total.add(&self.grid[*i].lots.count());
         }
         Ok(counts
             .into_values()
@@ -229,10 +355,10 @@ impl Family {
     ) -> Result<Q, String> {
         if spans.len() != selected.len()
             || selected.iter().zip(spans).any(|(&i, s)| {
-                s.total != self.grid[i].lots
-                    || !s.lo.is_positive()
+                s.total != self.grid[i].lots.last
+                    || !self.grid[i].lots.contains(&s.lo)
+                    || !self.grid[i].lots.contains(&s.hi)
                     || s.hi.sub(&s.lo).is_negative()
-                    || s.total.sub(&s.hi).is_negative()
             })
         {
             return Err("malformed ticket interval".into());

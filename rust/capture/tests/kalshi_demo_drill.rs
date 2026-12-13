@@ -757,7 +757,7 @@ fn replay_reviewer_kalshi_demo_capture_through_our_stack() {
             yes_price: parse_q("0.0300"),
             outlay_price: parse_q("0.0300"),
         }],
-        &terms_11.full_payout,
+        terms_11.full_payout.as_ref().expect("declared finite settlement"),
     ) else {
         panic!("eval_accumulator_order_fees failed");
     };
@@ -1029,7 +1029,7 @@ fn replay_rust_custodian_kalshi_demo_capture_through_our_stack() {
             yes_price: parse_q("0.0500"),
             outlay_price: parse_q("0.0500"),
         }],
-        &terms_ioc.full_payout,
+        terms_ioc.full_payout.as_ref().expect("declared finite settlement"),
     ) else {
         panic!("eval_accumulator_order_fees failed");
     };
@@ -2037,7 +2037,7 @@ fn live_kalshi_demo_order_drill() {
             &tr_q,
             &terms_ioc.balance_grid,
             &fts,
-            &terms_ioc.full_payout,
+            terms_ioc.full_payout.as_ref().expect("declared finite settlement"),
         ) else {
             panic!("eval_accumulator_order_fees failed");
         };

@@ -12,12 +12,16 @@ use std::sync::Arc;
 use exact::certificate::{
     check_partial_fill_exposure, check_pool_funding, CertPoolBalance, CertPoolEntry, Verdict,
 };
-use exact::conservation::{claim_after, claim_value, funded_binary_claim, ClaimPosition};
+use exact::conservation::{claim_after, claim_value, ClaimPosition};
+#[cfg(test)]
+use exact::conservation::funded_binary_claim;
 use exact::fees::{
-    eval_accumulator_order_fees, eval_cumulative_cap_order_fees, eval_rebate, fill_fee,
+    eval_accumulator_order_fees, eval_cumulative_cap_order_fees, eval_rebate,
     FeeSchedule, FillTerm,
 };
-use exact::funding::{binary_order_debit, OrderSpec};
+use exact::funding::OrderSpec;
+#[cfg(test)]
+use exact::funding::binary_order_debit;
 use exact::growth_certificate::ProjectedCredalDomain;
 use exact::instant::UtcInstant;
 use exact::liquidity::{ResourceCapacity, RouteCapacity, RouteUse};
@@ -43,6 +47,8 @@ pub mod interval;
 pub mod information;
 #[path = "economic_identity.rs"]
 mod identity;
+#[path = "economic_fixing.rs"]
+mod fixing;
 #[path = "economic_positions.rs"]
 mod positions;
 #[path = "economic_policy.rs"]
@@ -53,6 +59,8 @@ pub mod release;
 pub mod reserve;
 #[path = "economic_shadow.rs"]
 pub mod shadow;
+#[path = "economic_surface.rs"]
+pub mod surface;
 #[path = "economic_valuation.rs"]
 pub mod valuation;
 
@@ -178,7 +186,7 @@ fn fee_identity(schedule: &FeeSchedule) -> Value {
 }
 fn terms_identity(terms: &ResolvedVenueTerms) -> Value {
     json!({"origin":terms.origin,"is_binary":terms.is_binary,"short_unbounded":terms.short_unbounded,"admits_sell":terms.admits_sell,
-        "full_payout":qs(&terms.full_payout),"contract_size":qs(&terms.contract_size),"least_fill":qs(&terms.least_fill.to_q()),"price_tick":qs(&terms.price_tick.to_q()),"balance_grid":qs(&terms.balance_grid.to_q()),
+        "full_payout":terms.full_payout.as_ref().map(qs),"contract_size":qs(&terms.contract_size),"least_fill":qs(&terms.least_fill.to_q()),"price_tick":qs(&terms.price_tick.to_q()),"balance_grid":qs(&terms.balance_grid.to_q()),
         "taker_fee":fee_identity(&terms.taker_fee),"maker_fee":terms.maker_fee.as_ref().map(fee_identity),"taker_rate":qs(&terms.taker_rate),"maker_rate":terms.maker_rate.as_ref().map(qs),
         "taker_trade_rounding":terms.taker_trade_rounding.as_ref().map(|(r,q)|json!([rounding_name(*r),qs(&q.to_q())])),
         "maker_trade_rounding":terms.maker_trade_rounding.as_ref().map(|(r,q)|json!([rounding_name(*r),qs(&q.to_q())])),
@@ -404,6 +412,12 @@ pub struct NativeLevel {
 }
 
 #[derive(Clone)]
+pub enum NativeBinding {
+    Claim { factor: usize, claim: usize },
+    Delivery(Arc<shadow::Delivery>),
+}
+
+#[derive(Clone)]
 pub struct NativeOrder {
     pub id: String,
     /// Open vocabulary: the same portfolio mechanism consumes declared actions of any kind.
@@ -416,8 +430,16 @@ pub struct NativeOrder {
     pub terms: ResolvedVenueTerms,
     pub levels: Vec<NativeLevel>,
     pub provenance: BookProvenance,
-    pub factor: usize,
-    pub claim: usize,
+    pub binding: NativeBinding,
+}
+
+impl NativeOrder {
+    pub fn claim_index(&self) -> Result<(usize, usize), String> {
+        match &self.binding {
+            NativeBinding::Claim { factor, claim } => Ok((*factor, *claim)),
+            NativeBinding::Delivery(_) => Err("physical exchange needs a funded disposition path".into()),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -579,6 +601,7 @@ impl PolicyValue {
 #[derive(Clone)]
 pub struct EconomicInput {
     pub cut: u64,
+    route_scope: Option<Arc<BTreeMap<NameKey, Agreement>>>,
     /// Only an independent evidence subscriber supplies this snapshot.
     /// Never an input to exact admission or its identity.
     pub public_valuation: Option<Arc<valuation::Valuation>>,
@@ -690,6 +713,34 @@ pub fn compile_view(view: &View, corpus: &Corpus, at: &UtcInstant) -> EconomicIn
     compile_routes(view, corpus, at, None)
 }
 
+/// Resolve membership before assigning dense pool IDs. A second account in
+/// the same currency must neither enlarge the denominator nor veto a funded
+/// route unless custody establishes that it belongs to the funding basis.
+/// Outstanding depth and the shared loss word remain desk-wide.
+fn funded_accounts(view: &View, obligations: &mut Vec<EvidenceObligation>) -> BTreeSet<view::state::AccountKey> {
+    let mut units = BTreeMap::new();
+    for ledger in view.accounts().values() {
+        units.entry(scoped_key(ledger.asset.id())).or_insert(&ledger.asset);
+    }
+    let mut accounts = BTreeSet::new();
+    for (key, asset) in units {
+        match intake::admission::funding_basis(view, asset) {
+            Ok(basis) => {
+                for ledger in basis {
+                    accounts.insert((ledger.origin.clone(), ledger.account.clone(), key.clone()));
+                }
+            }
+            Err(reason) => obligation(
+                obligations,
+                "funding-basis",
+                "source-covered cash and liable inventory",
+                json!({"asset":key, "cut":view.cut_u64(), "reason":reason}),
+            ),
+        }
+    }
+    accounts
+}
+
 /// A registered program can only price the claims it named. The closure
 /// still includes every pool, holding, reserve and inverse route. Other
 /// programs compete at the same cut, not as independent spenders.
@@ -698,6 +749,7 @@ pub(crate) fn compile_routes(view:&View, corpus:&Corpus, at:&UtcInstant, scope:O
     profile.mark("compile_view_begin");
     let mut input = EconomicInput {
         cut: view.cut_u64(),
+        route_scope: scope.cloned().map(Arc::new),
         public_valuation: None,
         identity: Value::Null,
         pools: Vec::new(),
@@ -732,7 +784,17 @@ pub(crate) fn compile_routes(view:&View, corpus:&Corpus, at:&UtcInstant, scope:O
             }
         }
     }
-    for ((origin, account, _), ledger) in view.accounts() {
+    let funded = scope.map(|_| funded_accounts(view, &mut input.obligations));
+    for (key @ (origin, account, _), ledger) in view.accounts() {
+        if funded.as_ref().is_some_and(|basis| !basis.contains(key)) {
+            obligation(
+                &mut input.obligations,
+                format!("{origin}:{account}"),
+                "membership in the current funding basis",
+                json!({"asset":name(ledger.asset.id()),"keeper":intake::admission::keeper_receipt(view,ledger)}),
+            );
+            continue;
+        }
         let Some(cash) = ledger.attested_available.as_ref() else {
             obligation(
                 &mut input.obligations,
@@ -813,7 +875,11 @@ pub(crate) fn compile_routes(view:&View, corpus:&Corpus, at:&UtcInstant, scope:O
                 "keeper":intake::admission::keeper_receipt(view,ledger),
                 "evidence_sources":conservation.sources.iter().map(|(s,cut)|json!({"source":name(s.source.id()),"digest":s.digest.bytes(),"cut":cut})).collect::<Vec<_>>()}) });
     }
-    let positions = positions::compile(view);
+    let positions = if funded.is_some() {
+        positions::compile(view, &input.pools)
+    } else {
+        positions::compile_accounts(view, |_, _| true)
+    };
     let mut dependencies = scope.cloned();
     if let Some(claims) = &mut dependencies {
         for position in &positions {
@@ -900,7 +966,14 @@ pub(crate) fn compile_routes(view:&View, corpus:&Corpus, at:&UtcInstant, scope:O
     }
     let mut inventory = match &dependencies {
         None=>view.liquidity_inventory(at),
-        Some(ids)=>view::liquidity::LiquidityInventory::for_orders(view,at,input.pools.iter().flat_map(|pool| ids.values().map(move |id| (pool.origin.clone(),id.clone())))),
+        Some(ids) => {
+            // A reserve on an excluded account can still consume a shared
+            // resource. Keep its physical book in the reservation proof.
+            let origins = view.accounts().keys().map(|(origin, _, _)| origin).collect::<BTreeSet<_>>();
+            view::liquidity::LiquidityInventory::for_orders(
+                view, at, origins.into_iter().flat_map(|origin| ids.values().map(move |id| (origin.clone(),id.clone())))
+            )
+        }
     };
     profile.mark(&format!(
         "liquidity_inventory_resources_{}_routes_{}",
@@ -973,8 +1046,9 @@ pub(crate) fn compile_routes(view:&View, corpus:&Corpus, at:&UtcInstant, scope:O
             });
         *entry = claim_after(entry, &claim);
     }
-    let mut groups: BTreeMap<String, Vec<(String, Agreement, Q, Asset)>> = BTreeMap::new();
+    let mut groups = BTreeMap::new();
     let mut resolved: Vec<(String, Agreement, ResolvedVenueTerms, u64)> = Vec::new();
+    let mut deliveries = BTreeMap::new();
     let mut native_listings: BTreeMap<(String, NameKey), Agreement> = inventory
         .eligible_listings()
         .map(|(origin, listing)| {
@@ -1041,16 +1115,36 @@ pub(crate) fn compile_routes(view:&View, corpus:&Corpus, at:&UtcInstant, scope:O
             if asset != pool.asset {
                 continue;
             }
-            if !terms.is_binary {
-                obligation(
-                    &mut input.obligations,
-                    origin,
-                    "complete native payoff, margin and tail support",
-                    acquisition.clone(),
-                );
+            if !terms.cash_claim() {
+                let binding = shadow::delivery(view, listing).and_then(|declaration| {
+                    let d = declaration.ok_or("missing native payoff, margin and tail support")?;
+                    if d.origin != *origin || d.exchange.quote != pool.asset
+                        || d.exchange.units != terms.contract_size || d.lot != terms.least_fill
+                        || d.tick != terms.price_tick || terms.short_unbounded
+                        || !terms.term_ids_used.contains(&d.term_id)
+                    {
+                        return Err("current private and public delivery terms disagree".into());
+                    }
+                    Ok(d)
+                });
+                match binding {
+                    Ok(d) if scope.is_some() => {
+                        deliveries.insert((origin.clone(), key.clone()), Arc::new(d));
+                        resolved.push((origin.clone(), agreement.clone(), terms, pool.id));
+                        seen_claim = true;
+                    }
+                    Ok(d) => obligation(&mut input.obligations, origin,
+                        "price the funded physical exchange with an issued execution law",
+                        json!({"delivery":d.public(key),"listing":acquisition})),
+                    Err(reason) => obligation(&mut input.obligations, origin, &reason, acquisition.clone()),
+                }
                 continue;
             }
             if !seen_claim {
+                let Ok(_) = terms.award_funding() else {
+                    obligation(&mut input.obligations, origin, "missing cash acquisition terms", acquisition.clone());
+                    continue;
+                };
                 if matches!(
                     listing_param(listing, b"mutually_exclusive"),
                     Some(ParamValue::Flag { value: true })
@@ -1068,11 +1162,8 @@ pub(crate) fn compile_routes(view:&View, corpus:&Corpus, at:&UtcInstant, scope:O
                     "claim:{}",
                     json!([origin, name(agreement.id()), name(asset.id())])
                 );
-                groups.entry(group).or_default().push((
-                    origin.clone(),
-                    agreement.clone(),
-                    terms.full_payout.clone(),
-                    asset.clone(),
+                groups.insert(group, (
+                    origin.clone(), agreement.clone(), terms.full_payout.clone(), asset.clone(),
                 ));
                 seen_claim = true;
             }
@@ -1091,34 +1182,37 @@ pub(crate) fn compile_routes(view:&View, corpus:&Corpus, at:&UtcInstant, scope:O
     drop(positions);
     let mut claim_factor: BTreeMap<(String, NameKey), (usize, usize)> = BTreeMap::new();
     profile.mark(&format!("native_terms_resolved_{}", resolved.len()));
-    for (id, members) in groups {
-        let factor = input.factors.len();
-        let mut outcomes = vec![vec![Q::zero(); members.len()]];
-        for (claim, (origin, listing, payout, _)) in members.iter().enumerate() {
-            claim_factor.insert((origin.clone(), scoped_key(listing.id())), (factor, claim));
-            let mut row = vec![Q::zero(); members.len()];
-            row[claim] = payout.clone();
-            outcomes.push(row);
+    for (id, (origin, listing, cap, asset)) in groups {
+        let key = (origin.clone(), scoped_key(listing.id()));
+        let held = match holdings_by_listing.get(&key) {
+            Some(position) => position.clone(),
+            // The inventory checker separately requires whole-account
+            // coverage before it can certify a zero balance.
+            None => ClaimPosition { quantity: Q::zero(), cash_entitlement: Q::zero() },
+        };
+        // Each public name has its own support. A paid long has no
+        // liability on the upper ray. Its attainable cash cells are
+        // supplied by the shared fixing at valuation.
+        let mut outcomes = vec![vec![Q::zero()]];
+        if let Some(upper) = &cap {
+            outcomes.push(vec![upper.clone()]);
+        } else if held.quantity.is_negative() {
+            obligation(&mut input.obligations, &id,
+                "uncapped held liability requires a joint margin certificate",
+                json!({"listing":name(listing.id()),"origin":origin}));
         }
-        let holdings = members
-            .iter()
-            .map(|(origin, listing, _, _)| {
-                match holdings_by_listing.get(&(origin.clone(), scoped_key(listing.id()))) {
-                    Some(position) => position.clone(),
-                    // An absent held coordinate is the zero in the supplied inventory;
-                    // whole-inventory completeness is separately required for admission.
-                    None => ClaimPosition {
-                        quantity: Q::zero(),
-                        cash_entitlement: Q::zero(),
-                    },
-                }
-            })
-            .collect();
-        let asset = members[0].3.clone();
-        input.factors.push(PayoffFactor{id,asset,claims:members.iter().map(|(_,l,_,_)|l.clone()).collect(),outcomes,holdings,
-            authority:members.iter().map(|(o,l,_,a)|json!({"origin":o,"listing":name(l.id()),"asset":name(a.id()),"support":"complete declared native payout interval; no ordinary-case relation promoted to every basis",
-                "holding_sources":holding_sources.get(&(o.clone(),scoped_key(l.id()))),
-                "unresolved_holding_basis":unresolved_holding_bases.get(&(o.clone(),scoped_key(l.id())))})).collect()});
+        let authority = json!({
+            "origin":origin, "listing":name(listing.id()), "asset":name(asset.id()),
+            "support":"independent solvency faces for fully funded claims",
+            "upper":cap.as_ref().map(qs),
+            "holding_sources":holding_sources.get(&key),
+            "unresolved_holding_basis":unresolved_holding_bases.get(&key)
+        });
+        claim_factor.insert(key, (input.factors.len(), 0));
+        input.factors.push(PayoffFactor {
+            id, asset, claims: vec![listing], outcomes,
+            holdings: vec![held], authority: vec![authority],
+        });
     }
     for missing in &inventory.obligations {
         obligation(
@@ -1130,9 +1224,15 @@ pub(crate) fn compile_routes(view:&View, corpus:&Corpus, at:&UtcInstant, scope:O
     }
     for (origin, agreement, terms, pool_id) in resolved {
         let pool = &input.pools[usize::try_from(pool_id - 1).expect("pool index")];
-        let (factor, claim) = claim_factor[&(origin.clone(), scoped_key(agreement.id()))];
+        let key = (origin.clone(), scoped_key(agreement.id()));
+        let binding = if let Some(d) = deliveries.get(&key) {
+            NativeBinding::Delivery(d.clone())
+        } else {
+            let (factor, claim) = claim_factor[&key];
+            NativeBinding::Claim { factor, claim }
+        };
         for side in [Side::Buy, Side::Sell] {
-            if matches!(side, Side::Sell) && !terms.admits_sell {
+            if side == Side::Sell && (!terms.admits_sell || (terms.cash_claim() && !terms.is_binary)) {
                 continue;
             }
             let bindings: Vec<_> = inventory
@@ -1168,13 +1268,13 @@ pub(crate) fn compile_routes(view:&View, corpus:&Corpus, at:&UtcInstant, scope:O
                     }
                 }
             });
-            let Some(binding) = bindings.first() else {
+            let Some(route) = bindings.first() else {
                 continue;
             };
             if levels.is_empty() {
                 continue;
             }
-            let source = &binding.authoritative;
+            let source = &route.authoritative;
             let id = json!([
                 origin,
                 pool.account,
@@ -1223,8 +1323,7 @@ pub(crate) fn compile_routes(view:&View, corpus:&Corpus, at:&UtcInstant, scope:O
                     listing: agreement.clone(),
                     rule_sources: rules,
                 },
-                factor,
-                claim,
+                binding: binding.clone(),
             });
         }
     }
@@ -1278,6 +1377,10 @@ pub(crate) fn compile_routes(view:&View, corpus:&Corpus, at:&UtcInstant, scope:O
     // Inserting owned Values avoids serde_json's macro serializing an existing Value into a
     // second complete copy of the large, immutable source tables.
     input.identity["liquidity"] = liquidity_identity;
+    if !deliveries.is_empty() {
+        input.identity["deliveries"] = json!(deliveries.iter()
+            .map(|((_,key),d)| d.public(key)).collect::<Vec<_>>());
+    }
     input.identity["resources"] = identity::resource_capacities(&input.resources);
     input.identity["routes"] = identity::route_capacities(&input.routes);
     profile.mark("source_identity_complete");
@@ -1371,11 +1474,12 @@ fn compile_problem(input: &EconomicInput) -> Result<CompiledProblem, String> {
         }
     }
     for order in &input.orders {
+        let (factor_index, claim) = order.claim_index()?;
         let factor = input
             .factors
-            .get(order.factor)
+            .get(factor_index)
             .ok_or("native order references an unknown payout factor")?;
-        if order.claim >= factor.claims.len() || factor.claims[order.claim] != order.listing {
+        if factor.claims.get(claim) != Some(&order.listing) {
             return Err("native order and payout claim identity disagree".to_owned());
         }
         if !input
@@ -1596,7 +1700,7 @@ fn compile_problem(input: &EconomicInput) -> Result<CompiledProblem, String> {
     drop(constant_bounds);
     let mut orders_by_factor = vec![Vec::new(); factor_ids.len()];
     for (index, (order, columns)) in input.orders.iter().zip(&order_columns).enumerate() {
-        orders_by_factor[order.factor].push(index);
+        orders_by_factor[order.claim_index()?.0].push(index);
         rows[*pool_rows
             .get(&order.pool_id)
             .ok_or("native order cash pool is missing")?]
@@ -1653,11 +1757,10 @@ fn compile_problem(input: &EconomicInput) -> Result<CompiledProblem, String> {
         reserve.coefficients[columns.reserve] = Q::one().neg();
         reserve.coefficients[columns.fee] = Q::one();
         for (level, &column) in order.levels.iter().zip(&columns.levels) {
-            reserve.coefficients[column] = if matches!(order.side, Side::Buy) {
-                level.price.clone()
-            } else {
-                order.terms.full_payout.sub(&level.price)
-            };
+            reserve.coefficients[column] = opt(
+                order.terms.award_funding()?.outlay(order.side, &level.price),
+                "unsupported native principal",
+            )?;
         }
         rows.push(reserve);
         let mut rebate_rate = row(next, Q::zero(), format!("rebate-source:{}", order.id));
@@ -1761,12 +1864,8 @@ fn compile_problem(input: &EconomicInput) -> Result<CompiledProblem, String> {
                 for &order_index in &orders_by_factor[factor_index] {
                     let order = &input.orders[order_index];
                     let columns = &order_columns[order_index];
-                    let payoff = &f.outcomes[world][order.claim];
-                    let change = checked(funded_binary_claim(
-                        order.side,
-                        &Q::one(),
-                        &order.terms.full_payout,
-                    ))?;
+                    let payoff = &f.outcomes[world][order.claim_index()?.1];
+                    let change = checked(order.terms.award_funding()?.position(order.side, &Q::one()))?;
                     let coefficient = claim_value(&change, payoff).neg();
                     for &column in &columns.levels {
                         r.coefficients[column] = coefficient.clone();
@@ -1813,13 +1912,9 @@ fn compile_problem(input: &EconomicInput) -> Result<CompiledProblem, String> {
     };
     let mut cash_flow = vec![Q::zero(); columns];
     for (order, columns) in input.orders.iter().zip(&order_columns) {
-        let change = checked(funded_binary_claim(
-            order.side,
-            &Q::one(),
-            &order.terms.full_payout,
-        ))?;
+        let law = order.terms.award_funding()?;
         for (level, &column) in order.levels.iter().zip(&columns.levels) {
-            cash_flow[column] = claim_value(&change, &level.price).neg();
+            cash_flow[column] = opt(law.outlay(order.side, &level.price), "unfunded level")?.neg();
         }
         cash_flow[columns.fee] = Q::one().neg();
         cash_flow[columns.rebate] = Q::one();
@@ -1858,6 +1953,147 @@ fn compile_problem(input: &EconomicInput) -> Result<CompiledProblem, String> {
         discharged_capacity_rows,
         discharged_capacity_count,
     })
+}
+
+/// Invert a monotone predicate over an arbitrary-precision integral grid.
+/// Both adjacent observations are retained, including exact boundary ties.
+fn lattice_boundary<T>(
+    mut lo: Q,
+    mut hi: Q,
+    mut price: impl FnMut(&Q) -> Result<(bool, T), String>,
+) -> Result<(Option<T>, Option<T>), String> {
+    let mut strict = None;
+    let mut rejected = None;
+    let half = proposer::q_ratio_u64(1, 2).map_err(|e| e.to_string())?;
+    while !hi.sub(&lo).is_negative() {
+        let mid = exact::amount::Rounding::Down.apply(&PosQ::one(), &lo.add(&hi).mul(&half));
+        let (passes, point) = price(&mid)?;
+        if passes {
+            lo = mid.add(&Q::one());
+            strict = Some(point);
+        } else {
+            hi = mid.sub(&Q::one());
+            rejected = Some(point);
+        }
+    }
+    Ok((strict, rejected))
+}
+
+fn order_spec(terms: &ResolvedVenueTerms, side: Side, quantity: &Q, limit: &Q) -> OrderSpec {
+    OrderSpec {
+        quantity: quantity.clone(),
+        limit: limit.clone(),
+        side,
+        least_fill: terms.least_fill.clone(),
+        price_tick: terms.price_tick.clone(),
+    }
+}
+
+fn schedules(terms: &ResolvedVenueTerms) -> Vec<FeeSchedule> {
+    std::iter::once(terms.taker_fee.clone())
+        .chain(terms.maker_fee.clone())
+        .collect()
+}
+
+/// The current and inverse native questions must price exactly the same
+/// partition of a posted order, including all possible liquidity roles.
+fn order_debit(terms: &ResolvedVenueTerms, side: Side, quantity: &Q, limit: &Q) -> Result<Q, String> {
+    if !terms.cash_claim() || !quantity.is_positive()
+        || (side == Side::Sell && !terms.admits_sell)
+        || exact::amount::Rounding::Down.apply(&terms.price_tick, limit) != *limit
+    {
+        return Err("unsupported contract, side or off-grid native limit".into());
+    }
+    terms.conditions.check_limit(&terms.least_fill, limit, quantity)?;
+    claim_partition(terms, side, quantity, limit)
+}
+
+/// A recovered prefix can be smaller than the order minimum. The
+/// submission is checked once and each prefix still obeys the fill grid.
+fn claim_partition(terms: &ResolvedVenueTerms, side: Side, quantity: &Q, limit: &Q) -> Result<Q, String> {
+    let spec = order_spec(terms, side, quantity, limit);
+    opt(terms.award_funding()?.debit(&spec, &schedules(terms), &terms.balance_grid),
+        "native order partition is not funded")
+}
+
+/// A price above the entire available budget already fails on principal.
+/// This supplies a finite rejection witness even for unbounded awards.
+fn price_lattice(terms: &ResolvedVenueTerms, quantity: &Q, budget: &Q) -> Result<(Q, Q), String> {
+    let tick = &terms.price_tick;
+    if terms.is_binary {
+        let max = exact::amount::Rounding::Down.apply(tick, terms.binary_unit()?);
+        return Ok((Q::zero(), max.over(exact::num::Sign::Pos, tick)));
+    }
+    let premium = opt(terms.award_funding()?.outlay(Side::Buy, &tick.to_q()), "invalid premium tick")?;
+    let affordable = proposer::qmath::q_div(&budget.max(&Q::zero()), &quantity.mul(&premium))
+        .map_err(|e| e.to_string())?;
+    let ticks = exact::amount::Rounding::Down.apply(&PosQ::one(), &affordable);
+    Ok((Q::one(), ticks.add(&Q::one())))
+}
+
+fn delivery_partition(
+    terms: &ResolvedVenueTerms, exchange: &view::AssetExchange,
+    spec: &OrderSpec, fee_netted: bool,
+) -> Result<exact::funding::SpotPartition, String> {
+    terms.conditions.check_limit(&spec.least_fill, &spec.limit, &spec.quantity)?;
+    delivery_prefix(terms, exchange, spec, fee_netted)
+}
+
+fn delivery_prefix(
+    terms: &ResolvedVenueTerms, exchange: &view::AssetExchange,
+    spec: &OrderSpec, fee_netted: bool,
+) -> Result<exact::funding::SpotPartition, String> {
+    if terms.cash_claim() || terms.short_unbounded || terms.contract_size != exchange.units
+        || (spec.side == Side::Sell && !terms.admits_sell)
+        || !matches!(terms.order_fold, OrderFeeFoldSpec::PerFill)
+    {
+        return Err("incompatible physical order or charge fold".into());
+    }
+    if exchange.fee_asset != exchange.quote
+        && schedules(terms).iter().any(|s| !matches!(s, FeeSchedule::Zero)) {
+        return Err("delivery needs an independent reserve in its charge asset".into());
+    }
+    opt(exact::funding::spot_partition(
+        spec, &exchange.units, &schedules(terms), &terms.balance_grid, &Opt::None, fee_netted,
+    ), "no physical reserve under the declared partition and sale price bounds")
+}
+
+/// A fully delivered asset contributes only its future net spendable proceeds.
+/// Sales give up a holding, so compare against the value of keeping that lot.
+fn physical_threshold(
+    terms: &ResolvedVenueTerms,
+    exchange: &view::AssetExchange,
+    side: Side,
+    quantity: &Q,
+    limit: &Q,
+    opportunity: &Q,
+) -> Result<Value, String> {
+    let spec = order_spec(terms, side, quantity, limit);
+    let partition = delivery_partition(terms, exchange, &spec, false)?;
+    let principal = opt(
+        exact::funding::spot_exchange(side, quantity, &exchange.units, limit),
+        "invalid delivery principal",
+    )?;
+    let quote_cost = partition.reserve.quote.add(opportunity).sub(&partition.recovered_quote);
+    let boundary = match side {
+        Side::Buy => json!({
+            "net_disposition_total_strictly_above":qs(&quote_cost),
+            "net_per_delivered_unit_strictly_above":qs(
+                &proposer::qmath::q_div(&quote_cost,&principal.base).map_err(|e| e.to_string())?
+            ),
+            "requires":"executable disposition, including costs and keeper-confirmed proceeds by the horizon",
+        }),
+        Side::Sell => json!({
+            "forgone_holding_total_strictly_below":qs(&quote_cost.neg()),
+            "requires":"owned lot with acquisition basis and a spendable upper bound on its value if held",
+        }),
+    };
+    Ok(json!({
+        "base":scoped_key(exchange.base.id()),"quote":scoped_key(exchange.quote.id()),
+        "delivered_change":qs(&principal.base),"gross_quote_change":qs(&principal.quote),
+        "base_reserve":qs(&partition.reserve.base),"quote_reserve":qs(&partition.reserve.quote),
+        "recovered_quote":qs(&partition.recovered_quote),"boundary":boundary,
+    }))
 }
 
 /// Apply the published order fee fold to a native execution sequence. Empirical
@@ -1901,7 +2137,7 @@ fn role_fees(
                     quantum,
                     false,
                     fills,
-                    &terms.full_payout,
+                    terms.binary_unit()?,
                 ),
                 "source order fee fold failed",
             )?,
@@ -1916,7 +2152,7 @@ fn role_fees(
                         quantum,
                         &terms.balance_grid,
                         fills,
-                        &terms.full_payout,
+                        terms.binary_unit()?,
                     ),
                     "source order accumulator failed",
                 )?
@@ -1928,10 +2164,8 @@ fn role_fees(
                     fills
                         .iter()
                         .map(|f| {
-                            opt(
-                                fill_fee(schedule, &f.qty, &f.yes_price, &terms.full_payout),
-                                "source fill fee failed",
-                            )
+                            let charge = terms.fill_fee(schedule, &f.qty, &f.yes_price);
+                            opt(charge, "source fill fee failed")
                         })
                         .collect::<Result<Vec<_>, _>>()?
                 }
@@ -1957,11 +2191,10 @@ fn evaluate_order(order: &NativeOrder, quantity: &Q) -> Result<Option<SelectedOr
         fills.push(FillTerm {
             qty: take.clone(),
             yes_price: level.price.clone(),
-            outlay_price: if matches!(order.side, Side::Buy) {
-                level.price.clone()
-            } else {
-                order.terms.full_payout.sub(&level.price)
-            },
+            outlay_price: opt(
+                order.terms.award_funding()?.outlay(order.side, &level.price),
+                "unsupported native principal",
+            )?,
         });
         route_uses.push(RouteUse {
             route_id: level.route_id,
@@ -1997,9 +2230,8 @@ fn evaluate_order(order: &NativeOrder, quantity: &Q) -> Result<Option<SelectedOr
         price_tick: order.terms.price_tick.clone(),
     };
     let worst_debit = opt(
-        binary_order_debit(
+        order.terms.award_funding()?.debit(
             &spec,
-            &order.terms.full_payout,
             std::slice::from_ref(&order.terms.taker_fee),
             &order.terms.balance_grid,
         ),
@@ -2087,12 +2319,8 @@ fn executable_candidate(
                 for &i in &problem.orders_by_factor[factor_index] {
                     let order = &input.orders[i];
                     {
-                        let change = checked(funded_binary_claim(
-                            order.side,
-                            &quantities[i],
-                            &order.terms.full_payout,
-                        ))?;
-                        payoff = payoff.add(&claim_value(&change, &f.outcomes[world][order.claim]));
+                        let change = checked(order.terms.award_funding()?.position(order.side, &quantities[i]))?;
+                        payoff = payoff.add(&claim_value(&change, &f.outcomes[world][order.claim_index()?.1]));
                     }
                 }
             }
@@ -2196,9 +2424,10 @@ fn decide_input_conditioned(
             .iter()
             .filter(|o| pool_ids.contains(&o.pool_id))
         {
-            if let Some(&factor) = factor_map.get(&order.factor) {
+            let NativeBinding::Claim {factor: old, claim} = &order.binding else { continue };
+            if let Some(&factor) = factor_map.get(old) {
                 let mut order = order.clone();
-                order.factor = factor;
+                order.binding = NativeBinding::Claim { factor, claim: *claim };
                 orders.push(order);
             }
         }
@@ -2218,6 +2447,7 @@ fn decide_input_conditioned(
         reserved.extend(proposed.iter().cloned());
         let native = EconomicInput {
             cut: input.cut,
+            route_scope: input.route_scope.clone(),
             public_valuation: input.public_valuation.clone(),
             identity: json!({"native_currency":name(asset.id()),"pool_ids":pool_ids,
                 "orders":orders.iter().map(|o|&o.id).collect::<Vec<_>>(),
@@ -2361,13 +2591,23 @@ fn initial_decision(input: &EconomicInput, retain_source_identity: bool) -> Econ
     scoped_decision(input,retain_source_identity,None)
 }
 fn scoped_decision(input:&EconomicInput,retain_source_identity:bool,native:Option<&view::Key>)->EconomicDecision{
+    // Missing terms can affect every pool of their liable account. An
+    // unrelated account outside this opening has no such claim on it.
+    let held_here = |record: &Value| native.is_none_or(|unit| {
+        input.pools.iter().any(|pool| {
+            scoped_key(pool.asset.id()) == *unit && record["origin"] == pool.origin
+                && record["account"] == pool.account
+                && (record["asset"].is_null() || record["asset"] == name(pool.asset.id()))
+        })
+    });
     let holding_basis_conditional = input.identity["unresolved_holding_bases"]
         .as_array()
-        .is_some_and(|records| !records.is_empty())
+        .is_some_and(|records| records.iter().any(held_here))
         || input.factors.iter().any(|factor| {
+            native.is_none_or(|unit| scoped_key(factor.asset.id()) == *unit) &&
             factor.authority.iter().any(|source| {
                 source.get("unresolved_holding_basis").is_some_and(|basis| {
-                    basis.as_array().is_some_and(|records| !records.is_empty())
+                    basis.as_array().is_some_and(|records| records.iter().any(held_here))
                 })
             })
         });
@@ -2692,10 +2932,12 @@ fn decide_currency_input(
             if local.is_empty() {
                 continue;
             }
+            let columns = local.iter().map(|(_, o)| o.claim_index().map(|(_, j)| j))
+                .collect::<Result<Vec<_>, _>>()?;
             let world_payoffs: Vec<Vec<Q>> = factor
                 .outcomes
                 .iter()
-                .map(|world| local.iter().map(|(_, o)| world[o.claim].clone()).collect())
+                .map(|world| columns.iter().map(|&j| world[j].clone()).collect())
                 .collect();
             let weights: Vec<Q> = local
                 .iter()
@@ -2993,7 +3235,9 @@ mod tests {
                 is_binary: true,
                 short_unbounded: false,
                 admits_sell: true,
-                full_payout: Q::one(),
+                full_payout: Some(Q::one()),
+                measured: None,
+                conditions: view::terms::OrderConditions::default(),
                 contract_size: Q::one(),
                 least_fill: PosQ::one(),
                 price_tick: cent.clone(),
@@ -3024,8 +3268,7 @@ mod tests {
                 listing,
                 rule_sources: vec![json!({"term_id":"declared-cent-limit-grid"})],
             },
-            factor: 0,
-            claim: 0,
+            binding: NativeBinding::Claim { factor: 0, claim: 0 },
         }
     }
 
@@ -3141,6 +3384,7 @@ mod tests {
         let asset = Asset::of(exact::name::Scoped::of(b"unit", b"cash"));
         EconomicInput {
             cut: 1,
+            route_scope: None,
             public_valuation: None,
             identity: json!({"source":"constant-constraint algebra control"}),
             pools: vec![NativePool {

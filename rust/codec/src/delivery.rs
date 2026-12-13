@@ -63,7 +63,25 @@ impl SessionDecoder {
         }
         if origin == "kalshi" {
             self.kalshi_books.remove(&stream);
+            self.kalshi_removed.remove(&stream);
             self.kalshi_use_yes_price.remove(&stream);
+        }
+    }
+
+    /// Frames already in transit when a subscription is withdrawn still
+    /// consume sequence numbers. They cannot recreate the withdrawn book.
+    pub fn retain_subscribed(&self, origin: &str, stream: u64, events: &mut Vec<Event>) {
+        if origin != "kalshi" {
+            return;
+        }
+        if let Some(removed) = self.kalshi_removed.get(&stream) {
+            events.retain(|event| {
+                if let Event::BookSnapshot { listing, .. } | Event::BookUpdates { listing, .. } = event {
+                    matches!(std::str::from_utf8(listing.id().code()), Ok(s) if !removed.contains(s))
+                } else {
+                    true
+                }
+            });
         }
     }
 

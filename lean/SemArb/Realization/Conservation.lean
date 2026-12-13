@@ -340,20 +340,23 @@ def RemainingCommitmentSpec (cap paid : ℚ) : certificate.Verdict num.Q → Pro
 
 /-- The exact receiving boundary derives the residual of a cumulative cap; it does not certify
 that cap's source coverage. In particular, an overdraw is refuted rather than clamped to zero. -/
-theorem remaining_commitment_spec (cap paid : num.Q) (hc : QWF cap) (hp : QWF paid)
+private theorem remaining_commitment_bounded_spec (cap paid : num.Q) (hc : QWF cap) (hp : QWF paid)
     (hcap : 2 * (qLimbs cap + qLimbs paid) + 4 < Usize.max) :
     conservation.remaining_commitment cap paid ⦃ result =>
-      RemainingCommitmentSpec (absQ cap) (absQ paid) result ⦄ := by
+      RemainingCommitmentSpec (absQ cap) (absQ paid) result ∧
+      match result with
+      | .Established q => qLimbs q ≤ qLimbs cap + qLimbs paid + 1
+      | _ => True ⦄ := by
   unfold conservation.remaining_commitment
   apply WP.spec_bind (q_is_negative_spec cap hc)
   intro negative hn
   by_cases hnegative : negative = true
   · rw [ite_eq_left hnegative, spec_ok]
-    exact ⟨rfl, hn.mp hnegative⟩
+    exact ⟨⟨rfl, hn.mp hnegative⟩, trivial⟩
   · rw [ite_eq_right hnegative]
     have hcn : 0 ≤ absQ cap := le_of_not_gt (fun h => hnegative (hn.mpr h))
     apply WP.spec_bind (q_sub_spec cap paid hc hp hcap)
-    intro remaining ⟨hr, hrwf, _⟩
+    intro remaining ⟨hr, hrwf, hrl⟩
     apply WP.spec_bind (q_is_negative_spec remaining hrwf)
     intro overdraw ho
     by_cases hoverdraw : overdraw = true
@@ -361,11 +364,17 @@ theorem remaining_commitment_spec (cap paid : num.Q) (hc : QWF cap) (hp : QWF pa
       apply WP.spec_bind (q_neg_spec remaining hrwf)
       intro violation ⟨hv, hvwf, _⟩
       rw [spec_ok]
-      exact ⟨rfl, rfl, hvwf, hcn, by rw [hv]; linarith [ho.mp hoverdraw],
-        by rw [hv, hr]; ring⟩
+      exact ⟨⟨rfl, rfl, hvwf, hcn, by rw [hv]; linarith [ho.mp hoverdraw],
+        by rw [hv, hr]; ring⟩, trivial⟩
     · rw [ite_eq_right hoverdraw, spec_ok]
       have hrn : 0 ≤ absQ remaining := le_of_not_gt (fun h => hoverdraw (ho.mpr h))
-      exact ⟨hrwf, hcn, by linarith, hr⟩
+      exact ⟨⟨hrwf, hcn, by linarith, hr⟩, hrl⟩
+
+theorem remaining_commitment_spec (cap paid : num.Q) (hc : QWF cap) (hp : QWF paid)
+    (hcap : 2 * (qLimbs cap + qLimbs paid) + 4 < Usize.max) :
+    conservation.remaining_commitment cap paid ⦃ result =>
+      RemainingCommitmentSpec (absQ cap) (absQ paid) result ⦄ :=
+  spec_mono (remaining_commitment_bounded_spec cap paid hc hp hcap) (fun _ h => h.1)
 
 theorem remaining_commitment_positive (cap paid : num.Q) (hc : QWF cap) (hp : QWF paid)
     (hcap : 2 * (qLimbs cap + qLimbs paid) + 4 < Usize.max)
@@ -389,31 +398,94 @@ def ContinuationSpec (before debit after : ℚ) : certificate.Verdict num.Q → 
   | .Rejected reason => reason = .InvalidContinuation ∧ (before < 0 ∨ after < 0)
 
 /-- Extracted continuation acceptance establishes the Bellman inequality and exact release slack. -/
-theorem check_continuation_transition_spec (before debit after : num.Q)
+private theorem check_continuation_transition_bounded_spec (before debit after : num.Q)
     (hb : QWF before) (hd : QWF debit) (ha : QWF after)
     (hcap : 2 * (qLimbs before + qLimbs debit + qLimbs after + 1) + 4 < Usize.max) :
     conservation.check_continuation_transition before debit after ⦃ result =>
-      ContinuationSpec (absQ before) (absQ debit) (absQ after) result ⦄ := by
+      ContinuationSpec (absQ before) (absQ debit) (absQ after) result ∧
+      match result with
+      | .Established q => qLimbs q ≤ qLimbs before + qLimbs debit + qLimbs after + 2
+      | _ => True ⦄ := by
   unfold conservation.check_continuation_transition
   apply WP.spec_bind (q_is_negative_spec after ha)
   intro an han
   by_cases hat : an = true
   · rw [ite_eq_left hat, spec_ok]
-    exact ⟨rfl, Or.inr (han.mp hat)⟩
+    exact ⟨⟨rfl, Or.inr (han.mp hat)⟩, trivial⟩
   · rw [ite_eq_right hat]
     have han0 : 0 ≤ absQ after := le_of_not_gt (fun h => hat (han.mpr h))
     apply WP.spec_bind (q_add_spec debit after hd ha (by omega))
     intro needed ⟨hn, hnwf, hnl⟩
-    refine spec_mono (remaining_commitment_spec before needed hb hnwf (by omega)) ?_
-    intro result hresult
+    refine spec_mono (remaining_commitment_bounded_spec before needed hb hnwf (by omega)) ?_
+    rintro result ⟨hresult, hrl⟩
     cases result with
     | Established slack =>
-      exact ⟨hresult.1, hresult.2.1, han0, by simpa [hn] using hresult.2.2.1,
-        by simpa [hn] using hresult.2.2.2⟩
-    | Rejected reason => exact ⟨hresult.1, Or.inl hresult.2⟩
+      change qLimbs slack ≤ qLimbs before + qLimbs needed + 1 at hrl
+      exact ⟨⟨hresult.1, hresult.2.1, han0, by simpa [hn] using hresult.2.2.1,
+        by simpa [hn] using hresult.2.2.2⟩, by dsimp; omega⟩
+    | Rejected reason => exact ⟨⟨hresult.1, Or.inl hresult.2⟩, trivial⟩
     | Refuted kind loc violation =>
-      exact ⟨hresult.1, hresult.2.2.1, hresult.2.2.2.2.1,
-        by simpa [hn] using hresult.2.2.2.2.2⟩
+      exact ⟨⟨hresult.1, hresult.2.2.1, hresult.2.2.2.2.1,
+        by simpa [hn] using hresult.2.2.2.2.2⟩, trivial⟩
+
+theorem check_continuation_transition_spec (before debit after : num.Q)
+    (hb : QWF before) (hd : QWF debit) (ha : QWF after)
+    (hcap : 2 * (qLimbs before + qLimbs debit + qLimbs after + 1) + 4 < Usize.max) :
+    conservation.check_continuation_transition before debit after ⦃ result =>
+      ContinuationSpec (absQ before) (absQ debit) (absQ after) result ⦄ :=
+  spec_mono (check_continuation_transition_bounded_spec before debit after hb hd ha hcap)
+    (fun _ h => h.1)
+
+/-- At a reconciled prefix, the returned amount is the greatest amount
+simultaneously covered by the keeper and by the continuation inequality. -/
+def ConfirmedReleaseSpec (before debit after free : ℚ) : certificate.Verdict num.Q → Prop
+  | .Established amount =>
+      QWF amount ∧ 0 ≤ before ∧ 0 ≤ after ∧ 0 ≤ absQ amount ∧
+      absQ amount ≤ free ∧ debit + after + absQ amount ≤ before ∧
+      ∀ x : ℚ, x ≤ free → debit + after + x ≤ before → x ≤ absQ amount
+  | .Rejected reason => reason = .InvalidContinuation ∧
+      (free < 0 ∨ before < 0 ∨ after < 0)
+  | .Refuted kind loc violation =>
+      ContinuationSpec before debit after (.Refuted kind loc violation)
+
+theorem confirmed_release_spec (before debit after free : num.Q)
+    (hb : QWF before) (hd : QWF debit) (ha : QWF after) (hf : QWF free)
+    (hcap : 2 * (qLimbs before + qLimbs debit + qLimbs after + qLimbs free + 1) + 4 < Usize.max) :
+    conservation.confirmed_release before debit after free ⦃ result =>
+      ConfirmedReleaseSpec (absQ before) (absQ debit) (absQ after) (absQ free) result ⦄ := by
+  unfold conservation.confirmed_release
+  apply WP.spec_bind (q_is_negative_spec free hf)
+  intro negative hn
+  by_cases hneg : negative = true
+  · rw [ite_eq_left hneg, spec_ok]
+    exact ⟨rfl, Or.inl (hn.mp hneg)⟩
+  rw [ite_eq_right hneg]
+  have hfree : 0 ≤ absQ free := le_of_not_gt (fun h => hneg (hn.mpr h))
+  apply WP.spec_bind (check_continuation_transition_bounded_spec before debit after hb hd ha (by omega))
+  rintro result ⟨hs, hlimbs⟩
+  cases result with
+  | Rejected reason =>
+    rw [spec_ok]
+    exact ⟨hs.1, Or.inr hs.2⟩
+  | Refuted kind loc violation =>
+    rw [spec_ok]
+    exact hs
+  | Established slack =>
+    change qLimbs slack ≤ qLimbs before + qLimbs debit + qLimbs after + 2 at hlimbs
+    obtain ⟨hwf, hbefore, hafter, hvalid, hslack⟩ := hs
+    apply WP.spec_bind (q_min_spec slack free hwf hf (by omega))
+    rintro amount ⟨heq, hawf, _⟩
+    rw [spec_ok]
+    refine ⟨hawf, hbefore, hafter, ?_, ?_, ?_, ?_⟩
+    · rw [heq, hslack]
+      exact le_min (sub_nonneg.mpr hvalid) hfree
+    · rw [heq]
+      exact min_le_right _ _
+    · have h := min_le_left (absQ slack) (absQ free)
+      linarith
+    · intro x hx hx'
+      rw [heq, hslack]
+      exact le_min (by linarith) hx
 
 
 /-- Exactly the finite indices the term names; no lookup outside this domain is assumed. -/
@@ -1175,6 +1247,26 @@ def NativeClaimRefines (quantity entitlement : ℚ) (claim : conservation.ClaimP
   QWF claim.quantity ∧ QWF claim.cash_entitlement ∧
     absQ claim.quantity = quantity ∧ absQ claim.cash_entitlement = entitlement
 
+def LongClaimSpec (quantity : ℚ) : certificate.Verdict conservation.ClaimPosition → Prop
+  | .Established claim => 0 ≤ quantity ∧ NativeClaimRefines quantity 0 claim
+  | .Rejected reason => reason = .NegativeQuantity ∧ quantity < 0
+  | .Refuted _ _ _ => False
+
+theorem long_claim_spec (quantity : num.Q) (hq : QWF quantity) :
+    conservation.long_claim quantity ⦃ result => LongClaimSpec (absQ quantity) result ⦄ := by
+  unfold conservation.long_claim
+  apply WP.spec_bind (q_is_negative_spec quantity hq)
+  intro negative hn
+  by_cases hnegative : negative = true
+  · rw [ite_eq_left hnegative, spec_ok]
+    exact ⟨rfl, hn.mp hnegative⟩
+  rw [ite_eq_right hnegative, q_clone_eq]
+  simp only [ok_bind]
+  apply WP.spec_bind q_zero_spec
+  intro zero ⟨hz, hzwf, _⟩
+  rw [spec_ok]
+  exact ⟨le_of_not_gt (fun h => hnegative (hn.mpr h)), hq, hzwf, rfl, hz⟩
+
 def FundedBinaryClaimSpec (side : schema.Side) (quantity payout : ℚ) :
     certificate.Verdict conservation.ClaimPosition → Prop
   | .Established claim => 0 ≤ quantity ∧ 0 < payout ∧
@@ -1207,11 +1299,12 @@ theorem funded_binary_claim_spec (side : schema.Side) (quantity payout : num.Q)
       have hpayout : 0 < absQ payout := hpos.mp hpositive
       cases side with
       | Buy =>
-        rw [q_clone_eq]; simp only [ok_bind]
-        apply WP.spec_bind q_zero_spec
-        intro zero ⟨hz, hzwf, _⟩
-        rw [spec_ok]
-        exact ⟨hquantity, hpayout, hq, hzwf, rfl, hz⟩
+        refine spec_mono (long_claim_spec quantity hq) ?_
+        intro r h
+        cases r with
+        | Established _ => exact ⟨hquantity, hpayout, h.2⟩
+        | Rejected _ => exact False.elim ((not_lt.mpr hquantity) h.2)
+        | Refuted _ _ _ => exact False.elim h
       | Sell =>
         apply WP.spec_bind (q_neg_spec quantity hq)
         intro signed ⟨hs, hswf, _⟩

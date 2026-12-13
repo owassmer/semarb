@@ -269,3 +269,55 @@ fn published_definition_disambiguates_while_an_outcome_only_scores() {
     c.withdraw(doc.version());
     assert_eq!(declaration(&b, &b.close(&c)).unwrap().basis.inputs.len(), 3);
 }
+
+#[test]
+fn native_event_evidence_distinguishes_truth_from_the_cash_consequence() {
+    let rows = include_str!("fixtures/combination/seven.jsonl");
+    let mut event: serde_json::Value = serde_json::from_str(rows.lines().nth(1).unwrap()).unwrap();
+    let view = load(&serde_json::to_vec(&event).unwrap());
+    let book = Rulebook::listings(&view).next().unwrap();
+    let c = Corpus::default();
+    let m = declaration(&book, &book.close(&c)).unwrap();
+    assert_eq!(m.basis.answer, Some(true));
+    assert!(m.basis.reported.is_none());
+    let (key, role) = m.basis.inputs.first_key_value().unwrap();
+    assert_eq!(role, &Input::Proposition);
+    assert!(m.basis.project(&m.graph, &Bindings::new()).is_err());
+    let project = |value: &str| {
+        m.basis
+            .project(&m.graph, &Bindings::from([(key.clone(), q(value))]))
+    };
+    assert!(matches!(project("0"),Ok(Effects::Identified(a)) if a.is_empty()));
+    assert!(
+        matches!(project("1"),Ok(Effects::Identified(a)) if a.len()==1 && a.values().next()==Some(&Q::one()))
+    );
+    assert!(project("0.5").is_err());
+    assert!(m.graph.flows[0].evidence.len() >= 3);
+    // The same event description, with no declared consequence, cannot award cash.
+    event["market"]["rules_primary"] =
+        "Pittsburgh wins the Houston vs Pittsburgh Pro Football game".into();
+    let view = load(&serde_json::to_vec(&event).unwrap());
+    let book = Rulebook::listings(&view).next().unwrap();
+    assert!(declaration(&book, &book.close(&c)).is_err());
+}
+
+#[test]
+fn written_and_structured_strikes_switch_as_whole_guards() {
+    let raw = include_str!("fixtures/combination/seven.jsonl")
+        .lines()
+        .nth(2)
+        .unwrap();
+    let view = load(raw.as_bytes());
+    let book = Rulebook::listings(&view).next().unwrap();
+    let c = Corpus::default();
+    let m = declaration(&book, &book.close(&c)).unwrap();
+    let key = m.basis.reported.as_ref().expect("passing touchdowns");
+    let project = |value: &str| {
+        m.basis
+            .project(&m.graph, &Bindings::from([(key.clone(), q(value))]))
+            .unwrap()
+    };
+    assert!(matches!(project("0.5"),Effects::Identified(a) if a.is_empty()));
+    assert!(matches!(project("0.75"), Effects::Disputed(_)));
+    assert!(matches!(project("1"),Effects::Identified(a) if a.len()==1));
+}

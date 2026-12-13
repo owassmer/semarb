@@ -243,8 +243,14 @@ def mandate_word(args):
     authorization = json.loads(pinned(args.mandate, args.mandate_sha256), object_pairs_hook=unique_fields)
     if Path(authorization['tape']) != args.tape:
         raise ValueError('mandate belongs to a different custody tape')
-    plan = json.loads(pinned(args.plan, args.plan_sha256))
-    if plan.get('group', {}).get('native') is not True:
+    plan = json.loads(pinned(args.plan, args.plan_sha256), object_pairs_hook=unique_fields)
+    # Native coordinates can be generated from the public population or
+    # declared explicitly. The pinned issuer validates the complete law.
+    group = plan.get('group')
+    payouts = plan.get('payouts')
+    generated = isinstance(group, dict) and group.get('native') is True
+    explicit = isinstance(payouts, list) and payouts and all(isinstance(row, list) and row for row in payouts)
+    if not (generated or explicit):
         raise ValueError('funded selection requires native per-claim payouts')
     # A public declaration or clock does not deliver private balances. Check
     # acquisition at launch, then check fresh observed totals at reconciliation.
@@ -304,8 +310,9 @@ def natural(n):
 
 class Recovery:
     """Only verified issuer replay may clear an uncertain writer boundary."""
-    def __init__(self,args):
+    def __init__(self, args, word):
         self.path=args.tape/'.live-desk-issuer.json'
+        self.custody = None if word is None else bytes(json.loads(word)['verifier']['custody_tape']).hex()
         self.approved=False
         self.buffer=bytearray()
         self.plan=args.plan_sha256
@@ -337,6 +344,8 @@ class Recovery:
             raise ValueError('issuer did not reconcile the pinned plan')
         if not isinstance(tape,str) or len(tape)!=64 or bytes.fromhex(tape).hex()!=tape:
             raise ValueError('invalid tape identity')
+        if self.custody is not None and self.custody != tape:
+            raise ValueError('mandate and replay identify different tapes')
         if n==0:
             if last is not None or deadline is not None: raise ValueError('inconsistent empty replay')
         elif not natural(last) or last>=cut or not natural(deadline) or not deadline:
@@ -407,6 +416,11 @@ class Recovery:
         child.stdin.flush()
         self.approved=True
         print(f'ISSUER READY plan={self.plan} replay_cut={cut} last_issue={last}',flush=True)
+        if row.get('completion_protocol') is not None:
+            print('COMPLETION ' + json.dumps({
+                'plan': self.plan, 'cut': cut,
+                'completion_protocol': row['completion_protocol'],
+            }), flush=True)
 
     def read(self,chunk,child,live):
         self.buffer.extend(chunk)
@@ -458,7 +472,7 @@ def check_startup(args):
         # subscription validation against the live brokerage allocation.
         if not isinstance(json.loads(args.demand.read_bytes(), object_pairs_hook=unique_fields), dict):
             raise ValueError('invalid demand document')
-    recovery = Recovery(args)
+    recovery = Recovery(args, word)
     while True:
         payload = recovery.payload(args)
         # zstar's audit mode consumes the WAL without acquiring the issuer
@@ -480,11 +494,10 @@ def check_startup(args):
     if row.get('missed') is not False or not natural(row.get('next_before_ns')) or row['next_before_ns'] <= time.time_ns():
         raise ValueError('expired or missing next issuer window')
     recovery.reconcile(row)
-    if word is not None and bytes(json.loads(word)['verifier']['custody_tape']).hex() != row['tape']:
-        raise ValueError('mandate and replay identify different tapes')
     print(json.dumps({'check': 'startup', 'release': args.release_sha256, 'sources': args.sources_sha256,
                       'plan': recovery.plan, 'replay_cut': row['cut'], 'issues': row['issues'],
                       'next_before_ns': row['next_before_ns'], 'transition': recovery.retirement is not None,
+                      'completion_protocol': row.get('completion_protocol'),
                       'dispatch': False}))
     return 0
 
@@ -499,7 +512,9 @@ def supervise(args, shutdown, lock):
     children = {}
     selector = selectors.DefaultSelector()
     ready = False
-    paused = False
+    # A clean pipe closure can lose the final acknowledgement. Reopen
+    # through the normal replay handshake. A failed proof stays paused.
+    issuer_retry_at = 0.0
     recovery = None
     retry_at = 0.0
     current = None
@@ -576,6 +591,13 @@ def supervise(args, shutdown, lock):
                 except (OSError, ValueError) as error:
                     warn(f'selector start failed: {error}')
                     retry_at = time.monotonic() + 2
+            if live() and issuer_retry_at is not None and time.monotonic() >= issuer_retry_at:
+                issuer_retry_at = None
+                try:
+                    recovery = Recovery(args, word)
+                    launch()
+                except (OSError, ValueError, KeyError, TypeError) as error:
+                    warn(f'issuer paused: {error}')
             for key, _ in selector.select(0.25):
                 role = key.data
                 if role not in children or key.fileobj is not children[role].stdout:
@@ -602,9 +624,11 @@ def supervise(args, shutdown, lock):
                         if 'issuer' in children or 'retirement' in children:
                             remove('issuer')
                             remove('retirement')
-                            paused=False  # fresh reader and verified startup required
+                            issuer_retry_at = 0.0
                         ready = False
                         retry_at = time.monotonic() + 2
+                    elif role == 'issuer' and recovery.approved:
+                        issuer_retry_at = time.monotonic() + 2
                     remove(role)
                     continue
                 sys.stdout.buffer.write(chunk)
@@ -634,15 +658,8 @@ def supervise(args, shutdown, lock):
                     retry_at = time.monotonic() + 2
                     continue
                 ready = True
-                if paused:
+                if issuer_retry_at is None:
                     warn('issuer paused pending explicit recovery')
-                    continue
-                paused = True
-                try:
-                    recovery=Recovery(args)
-                    launch()
-                except (OSError, ValueError, KeyError, TypeError) as error:
-                    warn(f'issuer paused: {error}')
     finally:
         remove('issuer')
         remove('retirement')

@@ -2,6 +2,7 @@
 //! timer, polling an archive, or an order sent by an external caller. A lost
 //! sequence or a disconnect terminates this cursor and disables further sends.
 mod status;
+pub(super) use status::policy;
 use super::ExecutionJournal;
 use crate::{economic::EconomicDecision, persistence::persist_live_with_blob_store};
 use serde_json::{json, Value};
@@ -56,7 +57,7 @@ pub fn serve(
         let (choice, rows) = journal.select().map_err(|_|format!("selection_failed issue={issue:?} cut={cut}"))?;
         let result = commit(&mut journal, tape, choice.as_ref(), persist, dispatch)
             .map_err(|_|format!("commit_requires_reconciliation issue={issue:?} cut={cut}"))?;
-        println!("POLICY {}",status::policy(issue,funding,cut,&rows,&result));
+        println!("POLICY {}",policy(issue,funding,cut,&rows,&result));
     }
 }
 

@@ -211,6 +211,7 @@ pub fn recompute_wire_order_bounds_at(
     };
     let wire = decode_order_wire(origin, raw_body, v)?;
     let terms = v.resolve_venue_terms(origin, account, &wire.listing_code, None, &wire.tags, at)?;
+    wire.check_conditions(&terms)?;
     if !terms.admits_sell && matches!(wire.side, Side::Sell) {
         return Err("sell_prohibited_by_contract_terms");
     }
@@ -239,6 +240,7 @@ pub fn recompute_wire_order_bounds_at(
             if !terms.is_binary {
                 return Err("invalid_order_body_bounds");
             }
+            let full = terms.binary_unit()?.clone();
             let mut schedules = vec![terms.taker_fee];
             if let Some(mf) = terms.maker_fee {
                 schedules.push(mf);
@@ -248,7 +250,7 @@ pub fn recompute_wire_order_bounds_at(
                 if !bid.is_positive() {
                     continue;
                 }
-                let taker_px = terms.full_payout.sub(&bid);
+                let taker_px = full.sub(&bid);
                 let Q::Of {
                     sign: Sign::Pos,
                     size: taker_pos,
@@ -277,7 +279,7 @@ pub fn recompute_wire_order_bounds_at(
                     price_tick: terms.price_tick.clone(),
                 };
                 let Opt::Some { value } =
-                    binary_order_debit(&spec, &terms.full_payout, &schedules, &terms.balance_grid)
+                    binary_order_debit(&spec, &full, &schedules, &terms.balance_grid)
                 else {
                     return Err("invalid_order_body_bounds");
                 };
@@ -296,7 +298,10 @@ pub fn recompute_wire_order_bounds_at(
             limit_price,
             max_fill_price,
         } => {
-            if terms.is_binary {
+            if terms.cash_claim() {
+                let funding = terms.award_funding()?;
+                let mut schedules = vec![terms.taker_fee];
+                schedules.extend(terms.maker_fee);
                 let spec = OrderSpec {
                     side: wire.side,
                     quantity: qty,
@@ -304,12 +309,7 @@ pub fn recompute_wire_order_bounds_at(
                     least_fill: terms.least_fill,
                     price_tick: terms.price_tick,
                 };
-                match binary_order_debit(
-                    &spec,
-                    &terms.full_payout,
-                    &[terms.taker_fee],
-                    &terms.balance_grid,
-                ) {
+                match funding.debit(&spec, &schedules, &terms.balance_grid) {
                     Opt::Some { value } => Ok((value.clone(), value)),
                     Opt::None => Err("invalid_order_body_bounds"),
                 }
@@ -2480,15 +2480,33 @@ impl Dispatch {
         );
         if let Some(ack_ch) = ack_channel.as_deref() {
             for (frame_kind, ack_body) in ack_frames {
-                if let Err(err) = writer.append(Record::Frame {
-                    stream_id: 0,
-                    origin: origin.to_owned(),
-                    channel: ack_ch.to_owned(),
-                    account: account.to_owned(),
-                    direction: Direction::In,
-                    kind: frame_kind,
-                    payload: ack_body,
-                }) {
+                let frame = if ack_ch == intake::entry::CHANNEL {
+                    let reply = intake::entry::Reply {
+                        origin: origin.to_owned(),
+                        run_id,
+                        intent_seq,
+                        client: client_order_id.to_owned(),
+                        body: ack_body,
+                    };
+                    match reply.frame(account, frame_kind) {
+                        Ok(frame) => frame,
+                        Err(_) => {
+                            stop.trigger("invalid_entry_receipt");
+                            return;
+                        }
+                    }
+                } else {
+                    Record::Frame {
+                        stream_id: 0,
+                        origin: origin.to_owned(),
+                        channel: ack_ch.to_owned(),
+                        account: account.to_owned(),
+                        direction: Direction::In,
+                        kind: frame_kind,
+                        payload: ack_body,
+                    }
+                };
+                if let Err(err) = writer.append_durable(frame) {
                     eprintln!("capture: record order response: {err}");
                     stop.trigger("order_boundary_record_failed");
                 }

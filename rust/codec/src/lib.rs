@@ -172,11 +172,18 @@ pub struct SessionDecoder {
     /// outbound `Direction::Out` `cmd == "subscribe"` frames (defaults to `false` = NO-price mode).
     kalshi_use_yes_price: std::collections::BTreeMap<u64, bool>,
     kalshi_books: std::collections::BTreeMap<u64, (u64, u64)>,
+    kalshi_removed: std::collections::BTreeMap<u64, std::collections::BTreeSet<String>>,
 }
 
 impl SessionDecoder {
     pub fn take_reportable(&mut self) -> Option<delivery::ReportablePrint> {
         self.tws_v228.reportable.take()
+    }
+    /// A terminal reply withdraws the same scoped quote as a client cancellation.
+    pub fn take_retired_subscription(
+        &mut self,
+    ) -> Option<(exact::name::Agreement, exact::schema::BookExtent)> {
+        self.tws_v228.retired_subscription.take()
     }
     pub fn new() -> Self {
         Self::default()
@@ -200,11 +207,45 @@ impl SessionDecoder {
         channel: &str,
         stream_id: u64,
         payload: &[u8],
-    ) -> Option<(exact::name::Agreement, exact::schema::BookExtent)> {
+    ) -> Vec<(exact::name::Agreement, exact::schema::BookExtent)> {
         if origin == "ibkr" && channel == "tws/v228" {
-            return self.tws_v228.on_outbound(stream_id, payload);
+            return self
+                .tws_v228
+                .on_outbound(stream_id, payload)
+                .into_iter()
+                .collect();
         } else if origin == "kalshi" && channel == "ws/v2" {
             if let Ok(val) = serde_json::from_slice::<serde_json::Value>(payload) {
+                let params = &val["params"];
+                let command = val["cmd"].as_str();
+                let action = params["action"].as_str();
+                let tickers = params["market_tickers"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(serde_json::Value::as_str)
+                    .chain(params["market_ticker"].as_str());
+                if command == Some("update_subscription") && action == Some("delete_markets") {
+                    let removed = self.kalshi_removed.entry(stream_id).or_default();
+                    return tickers
+                        .map(|ticker| {
+                            removed.insert(ticker.to_owned());
+                            (kalshi::listing(ticker), exact::schema::BookExtent::Full)
+                        })
+                        .collect();
+                }
+                if (command == Some("subscribe")
+                    && params["channels"]
+                        .as_array()
+                        .is_some_and(|channels| channels.iter().any(|ch| ch == "orderbook_delta")))
+                    || (command == Some("update_subscription") && action == Some("add_markets"))
+                {
+                    if let Some(removed) = self.kalshi_removed.get_mut(&stream_id) {
+                        for ticker in tickers {
+                            removed.remove(ticker);
+                        }
+                    }
+                }
                 if val.get("cmd").and_then(serde_json::Value::as_str) == Some("subscribe") {
                     if let Some(flag) = val
                         .get("params")
@@ -216,7 +257,7 @@ impl SessionDecoder {
                 }
             }
         }
-        None
+        Vec::new()
     }
 
     /// Decode one inbound (`Direction::In`) wire frame using session-level protocol state where
@@ -243,6 +284,7 @@ impl SessionDecoder {
         payload: &[u8],
     ) -> Result<(Vec<Event>, Option<delivery::TradeDelivery>), DecodeError> {
         self.tws_v228.reportable = None;
+        self.tws_v228.retired_subscription = None;
         if channel == "tws/v228" {
             if origin != "ibkr" {
                 return Err(DecodeError::new(origin, channel, "TWS origin mismatch"));
@@ -957,12 +999,15 @@ mod tests {
                 .count(),
             0
         );
-        assert_eq!(
-            evs.iter()
-                .filter(|event| matches!(event, Event::AccountEvidence { .. }))
-                .count(),
-            1
-        );
+        assert!(evs.iter().any(|event| matches!(event,
+            Event::AccountEvidence { account, fact: view::AccountFact::AttestationSource { .. }, .. }
+                if account == "cb:fcm"
+        )));
+        assert!(evs.iter().any(|event| matches!(event,
+            Event::AccountEvidence { account, asset, fact: view::AccountFact::Recourse {
+                account: liable, asset: other, .. }, .. }
+                if account == "cb" && liable == "cb:fcm" && asset == other && asset == &num::usd_asset()
+        )));
 
         // IBKR: atomic multi-leg BAG ComboLegSpec protobuf round-trip
         let bag_req = ibkr::Request::PlaceOrder {

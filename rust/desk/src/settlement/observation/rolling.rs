@@ -3,7 +3,7 @@
 //! on price, account eligibility, later settlement or an operator's ticker.
 use super::super::{
     calibration::ShadowAssessment,
-    journal::Journal,
+    journal::{Gap, Journal, Presence},
     response::{Design, Portfolio},
 };
 use super::*;
@@ -11,8 +11,24 @@ use view::{Listing, View};
 
 mod group;
 mod rank;
+#[cfg(test)]
+mod windows;
 use intake::forecast::PublicMenu;
 type Ref = ([u8; 32], u64);
+type History = std::collections::BTreeMap<u64, (u64, [u8; 32])>;
+struct Calendar {
+    next: u64,
+    history: History,
+    missed_at: Option<u64>,
+}
+
+fn missed(index: u64, cut: Option<u64>) -> String {
+    let mut message = format!("missed native rolling issue {index}");
+    if let Some(cut) = cut {
+        message.push_str(&format!(" at cut {cut}"));
+    }
+    message
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Schedule {
@@ -30,6 +46,9 @@ pub(super) struct Schedule {
     /// Optional precommitted bound on downward drift of each rank's
     /// conditional hit probability vs its prospective historical average.
     rank_drift: Option<String>,
+    /// Content address of an archive initialization fixed before this
+    /// calendar. Plans without an archive start at the registered seed.
+    initial_model: Option<[u8; 32]>,
     learning_rate: f64,
     claims: Vec<Selector>,
     group: Option<group::Group>,
@@ -101,6 +120,7 @@ impl Selector {
 
 struct Selection {
     domain: NativeDomain,
+    evidence: latent::JointEvidence,
     permitted: BTreeSet<usize>,
     records: Vec<u64>,
     menu: Option<PublicMenu>,
@@ -109,6 +129,7 @@ impl Selection {
     fn unconditioned(domain: NativeDomain) -> Self {
         Self {
             domain,
+            evidence: latent::JointEvidence::default(),
             permitted: BTreeSet::new(),
             records: Vec::new(),
             menu: None,
@@ -138,6 +159,7 @@ impl Selection {
                     .ok_or("unrepresented trigger grade")?,
             );
         }
+        link_sources(&mut self.evidence, &t.sources);
         self.records = t.sources.iter().map(|s| s.seq).collect();
         let key = sha256_bytes(
             &serde_json::to_vec(&(t.seq, t.sha256, &t.sources, &self.permitted))
@@ -161,6 +183,7 @@ fn conditional_image_binds_every_source_and_keeps_review() -> Result<(), String>
     };
     let d = NativeDomain {
         factors: vec![NativeFactor {
+            grading: None,
             id: "ordinal".into(),
             asset: (b"asset".to_vec(), b"USD".to_vec()),
             claims: vec![(b"venue".to_vec(), b"contract".to_vec())],
@@ -198,9 +221,13 @@ impl Schedule {
             .and_then(|i| i.checked_mul(p.cadence_ns))
             .and_then(|t| t.checked_add(p.width_ns))
             .ok_or("invalid calendar span")?;
-        if p.schema != 3
+        // Schema 4 registers one same-cut intervention over all quoted
+        // components. Never reinterpret an older paid trial as a joint one.
+        if !matches!(p.schema, 3 | 4)
+            || (p.schema == 4 && !p.group.as_ref().is_some_and(|g| g.native && g.sweep))
             || p.role.is_empty()
             || p.first_ns == 0
+            || p.initial_model == Some([0; 32])
             || p.width_ns == 0
             || p.width_ns > p.cadence_ns
             || span > p.period_ns
@@ -237,8 +264,8 @@ impl Schedule {
         }
         if let Some(g) = &p.group {
             g.validate()?;
-            if !p.portfolio.generated()
-                || (g.native && !p.payouts.is_empty())
+            p.portfolio.check_generated(&g.condition)?;
+            if (g.native && !p.payouts.is_empty())
                 || (!p.require_trigger && !p.payouts.is_empty())
                 || (!g.native && p.payouts.is_empty() && p.portfolio.has_transport())
             {
@@ -257,9 +284,7 @@ impl Schedule {
     ) -> Result<Option<Design>, String> {
         self.slot(role)?;
         match (&self.group, menu) {
-            (Some(g), Some(m)) => self
-                .portfolio
-                .realize_roster(m, domain.rows.len(), &g.condition),
+            (Some(g), Some(m)) => self.portfolio.realize_roster(m, domain, &g.condition),
             (None, None) => self.menu(role).map(Some),
             _ => Err("public realization differs from registered scope".into()),
         }
@@ -443,6 +468,7 @@ impl Schedule {
             if g.native {
                 return g
                     .cohorts(self, view, before, report)?
+                    .sets
                     .into_iter()
                     .next()
                     .ok_or_else(|| "no eligible native cohort".into());
@@ -528,6 +554,7 @@ impl Schedule {
             let asset =
                 crate::economic::quote_asset(&l).ok_or("missing portfolio settlement unit")?;
             factors.push(NativeFactor {
+                grading: None,
                 id: format!("{}:{column}", self.role),
                 asset: scoped_key(asset.id()),
                 claims: vec![scoped_key(l.agreement.id())],
@@ -552,22 +579,8 @@ impl Schedule {
         role: &str,
         id: Ref,
         previous: Option<[u8; 32]>,
-    ) -> Result<TestFamily, String> {
-        let domain = &selected.domain;
-        let query = latent::JointDomain {
-            claims: domain.claims().collect(),
-            outcomes: domain.payouts()?,
-        };
-        let law = desk
-            .latent()
-            .ok_or("missing native model")?
-            .conditioned(
-                desk.state().ok_or("missing native state")?,
-                desk.view(),
-                query,
-                None,
-            )
-            .map_err(|e| e.to_string())?;
+    ) -> Result<(TestFamily, latent::JointLaw), String> {
+        let law = joint_law(desk, &selected.domain, selected.evidence.clone(), None)?;
         let eps = number(&self.contamination)?;
         let base: Vec<_> = law
             .probabilities
@@ -633,7 +646,7 @@ impl Schedule {
         } else {
             self.risk.clone()
         };
-        Ok(TestFamily {
+        let family = TestFamily {
             protocol,
             risk,
             previous,
@@ -646,7 +659,8 @@ impl Schedule {
                 floor: self.floor.clone(),
                 e,
             }],
-        })
+        };
+        Ok((family, law))
     }
     pub(super) fn derive(
         &self,
@@ -670,11 +684,11 @@ impl Schedule {
             role,
         )?;
         if anchor.is_some_and(|code| {
-            selected
-                .domain
-                .claims()
-                .next()
-                .is_none_or(|c| c.id().code() != code)
+            match &selected.menu {
+                Some(menu) => menu.members(&selected.domain).next(),
+                None => selected.domain.claims().next(),
+            }
+            .is_none_or(|c| c.id().code() != code)
         }) {
             return Err("foreign portfolio anchor".into());
         }
@@ -686,6 +700,7 @@ impl Schedule {
             let mut report = Vec::new();
             return g
                 .cohorts(self, view, end, &mut report)?
+                .sets
                 .into_iter()
                 .nth(usize::try_from(slot).map_err(|_| "role index")?)
                 .ok_or_else(|| "native roster changed".into());
@@ -703,12 +718,18 @@ impl Schedule {
     ) -> Result<Forecast, String> {
         let view = desk.view();
         let domain = &selected.domain;
-        let mut evidence = match self.realized(role, domain, selected.menu.as_ref())? {
-            Some(menu) => menu.book_evidence(view, domain)?,
-            None => Vec::new(),
+        let mut evidence = match (&self.group, &selected.menu) {
+            (Some(group), Some(menu)) if group.sweep => {
+                self.slot(role)?;
+                self.portfolio.sweep_evidence(view, domain, menu, &group.condition)?
+            }
+            _ => match self.realized(role, domain, selected.menu.as_ref())? {
+                Some(menu) => menu.book_evidence(view, domain)?,
+                None => Vec::new(),
+            },
         };
         evidence.extend_from_slice(&selected.records);
-        let calibration = self.family(desk, &selected, &mut evidence, role, id, previous)?;
+        let (calibration, law) = self.family(desk, &selected, &mut evidence, role, id, previous)?;
         evidence.sort_unstable();
         evidence.dedup();
         Ok(Forecast {
@@ -719,7 +740,10 @@ impl Schedule {
                 before_ns,
                 menu: selected.menu,
             },
-            prediction: Prediction::NativeJoint,
+            prediction: Prediction::NativeJoint {
+                law: Box::new(law),
+                ordinary: selected.permitted,
+            },
             domain: selected.domain,
             calibration,
             evidence,
@@ -727,6 +751,49 @@ impl Schedule {
     }
 }
 impl Program {
+    /// Bind the trained artifact independently of the mutable training
+    /// service, including on a restart with no outstanding grade.
+    pub fn initial_model(&self, store: &tape::blob::BlobStore) -> Result<latent::Latent, String> {
+        let Source::Rolling(schedule) = &self.source else {
+            return Err("a rolling schedule is required".into());
+        };
+        let Some(hash) = &schedule.initial_model else {
+            return Ok(latent::Latent::new(43));
+        };
+        let bytes = store.get_verified(hash).map_err(|e| e.to_string())?;
+        let model = latent::Latent::from_bytes(&bytes).map_err(|e| e.to_string())?;
+        let origin = model
+            .archive_origin()
+            .ok_or("missing archive training receipt")?;
+        if origin.available_ns >= schedule.first_ns || model.fitted_through().is_some() {
+            return Err("initial model postdates calendar or belongs to another tape".into());
+        }
+        Ok(model)
+    }
+
+    pub(in crate::settlement) fn check_initialization(
+        &self,
+        desk: &Desk,
+        model: &latent::Latent,
+    ) -> Result<(), String> {
+        if let Source::Rolling(schedule) = &self.source {
+            match schedule.initial_model {
+                Some(_) => {
+                    let initial = self.initial_model(&desk.blob_store())?;
+                    if model.archive_origin() != initial.archive_origin()
+                        || (model.fitted_through().is_none() && model.digest() != initial.digest())
+                    {
+                        return Err("forecast outside archived model lineage".into());
+                    }
+                }
+                None if model.archive_origin().is_some() => {
+                    return Err("unregistered archive initialization".into());
+                }
+                None => {}
+            }
+        }
+        Ok(())
+    }
     pub(crate) fn sweep(&self) -> bool {
         matches!(&self.source, Source::Rolling(p) if p.group.as_ref().is_some_and(|g|g.sweep))
     }
@@ -764,8 +831,33 @@ impl Program {
         }
         Ok(())
     }
-    /// Public readiness only. No prediction, historical license, WAL append
-    /// or assignment of a physical intervention identity.
+    /// Best possible completion floor permitted by this registration.
+    pub fn completion_protocol(&self) -> Result<Option<serde_json::Value>, String> {
+        let Source::Rolling(p) = &self.source else {
+            return Err("rolling plan required".into());
+        };
+        let Some(mut report) = p.portfolio.ceilings()? else {
+            return Ok(None);
+        };
+        if p.native() {
+            // A public execution history cannot identify a contingent grade.
+            // A basket may also pay over the entire ordinary support, without
+            // requiring an individual rank to get a positive lower bound.
+            let eps = number(&p.contamination)?;
+            let limit = match &p.rank_drift {
+                Some(raw) => rank::ordinary_floor(&Q::one(), &number(raw)?, &eps),
+                None => Q::zero(),
+            };
+            report["ordinary_rank"] = serde_json::json!({
+                "drift":p.rank_drift, "contamination":ratio(&eps),
+                "single_rank_floor_ceiling":ratio(&limit)
+            });
+        }
+        Ok(Some(report))
+    }
+
+    /// Read-only census. The cash comparison is attached after membership
+    /// and menu selection, outside the predictive and issuance paths.
     pub fn inspect_rolling(&self, view: &View) -> Result<serde_json::Value, String> {
         use serde_json::json;
         let Source::Rolling(p) = &self.source else {
@@ -788,7 +880,8 @@ impl Program {
         }
         let (start, end) = p.window(index)?;
         let base = p.window(index - index % p.windows_per_period)?.0;
-        let mut output = json!({"cut":view.cut_u64(),"time":now,"role":p.role,"inspection_window":[start,end],"books":view.books().len(),"tops":view.top_quotes().len()});
+        let mut output = json!({"cut":view.cut_u64(),"time":now,"role":p.role,"inspection_window":[start,end],"books":view.books().len(),"tops":view.top_quotes().len(),
+            "completion_protocol":self.completion_protocol()?});
         let scan = if p.group.is_some() {
             None
         } else {
@@ -805,20 +898,51 @@ impl Program {
         // The displayed domain is the first due cohort. Its arity is not
         // the population: every other signed cohort can also be issued.
         let first = if let Some(group) = p.group.as_ref().filter(|g| g.native) {
-            let cohorts = group.cohorts(p, view, end, &mut candidates)?;
+            let cohorts = group.cohorts(p, view, end, &mut candidates)?.sets;
+            output["settlement_learning"] =
+                crate::economic::valuation::Publications::new(view).teaching();
             let mut assigned = BTreeSet::new();
             let mut offered = BTreeSet::new();
             let mut summary = Vec::new();
+            let (horizon_ns, displacement) = p.portfolio.recovery_terms();
             for (slot, selection) in cohorts.iter().enumerate() {
-                let claims = selection.domain.claims().map(|id| scoped_key(id.id())).collect::<Vec<_>>();
                 let menu = selection.menu.as_ref().ok_or("absent native menu")?;
+                let claims = menu
+                    .members(&selection.domain)
+                    .map(|id| scoped_key(id.id()))
+                    .collect::<Vec<_>>();
                 for key in &claims {
-                    if !assigned.insert(key.clone()) { return Err("duplicate cohort membership".into()); }
+                    if !assigned.insert(key.clone()) {
+                        return Err("duplicate cohort membership".into());
+                    }
                 }
                 for order in &menu.orders {
-                    offered.insert(claims.get(order.claim).ok_or("unbound native ticket")?.clone());
+                    offered.insert(
+                        claims
+                            .get(order.claim)
+                            .ok_or("unbound native ticket")?
+                            .clone(),
+                    );
                 }
-                summary.push(json!({"slot":slot,"claims":claims.len(),"ordinary":selection.permitted.len(),"tickets":menu.orders.len(),"seeds":menu.alternatives.len()}));
+                let break_even = match crate::economic::surface::at(
+                    view,
+                    &selection.domain,
+                    menu,
+                    &selection.permitted,
+                    horizon_ns,
+                    displacement,
+                    Some(&p.contamination),
+                ) {
+                    Ok(surface) => surface,
+                    Err(error) => json!({"measurement_error":error}),
+                };
+                let mut row = json!({
+                    "slot":slot, "claims":selection.domain.claims().count(),
+                    "deliveries":menu.deliveries.len(), "ordinary":selection.permitted.len(),
+                    "tickets":menu.orders.len(), "seeds":menu.alternatives.len()
+                });
+                row["break_even"] = break_even;
+                summary.push(row);
             }
             let eligible = assigned.len();
             let mut joint_refused = 0usize;
@@ -833,17 +957,27 @@ impl Program {
                     _ => continue,
                 };
                 for raw in rejected {
-                    let key = serde_json::from_value(raw.clone()).map_err(|e|e.to_string())?;
-                    if !assigned.insert(key) {return Err("overlapping cohort refusal".into());}
+                    let key = serde_json::from_value(raw.clone()).map_err(|e| e.to_string())?;
+                    if !assigned.insert(key) {
+                        return Err("overlapping cohort refusal".into());
+                    }
                 }
             }
-            let all = view.resolved_listings().map(|l|scoped_key(l.agreement.id())).collect::<BTreeSet<_>>();
-            if assigned != all { return Err("incomplete native issuance population".into()); }
-            output["cohorts"] = json!(summary);
+            let all = view
+                .resolved_listings()
+                .map(|l| scoped_key(l.agreement.id()))
+                .collect::<BTreeSet<_>>();
+            if assigned != all {
+                return Err("incomplete native issuance population".into());
+            }
+            output["cohorts"] = serde_json::Value::Array(summary);
             output["census"] = json!({"candidates":assigned.len(),"eligible":eligible,"refused":assigned.len()-eligible,"joint_refused":joint_refused,"with_order":offered.len(),"without_order":eligible-offered.len()});
-            cohorts.into_iter().next().ok_or_else(||"no eligible native cohort".to_owned())
+            cohorts
+                .into_iter()
+                .next()
+                .ok_or_else(|| "no eligible native cohort".to_owned())
         } else {
-            p.choose(view,base,end,scan.as_ref(),&mut candidates)
+            p.choose(view, base, end, scan.as_ref(), &mut candidates)
         };
         let ready = first.and_then(|selected| {
                 output["domain"] = json!(selected.domain);
@@ -882,7 +1016,8 @@ impl Program {
                 None => 0,
             };
             if !p.native() {
-                output["census"] = json!({"eligible":eligible,"refused":rejected,"candidates":eligible+rejected});
+                output["census"] =
+                    json!({"eligible":eligible,"refused":rejected,"candidates":eligible+rejected});
             }
             output["census"]["by_stage_and_reason"] = json!(refusals);
         }
@@ -902,8 +1037,14 @@ impl Program {
         // Verification replays each recorded model. Training is deferred
         // until after the supervisor barrier: learning can persist weights.
         journal.catch_up()?;
-        let mut history = std::collections::BTreeMap::new();
+        Ok(p.window(self.calendar(journal, p)?.next)?.1)
+    }
+
+    fn calendar(&self, journal: &mut Journal, p: &Schedule) -> Result<Calendar, String> {
+        let mut history = History::new();
         let mut next = 0u64;
+        let mut missed_at = None;
+        let mut gaps = Vec::new();
         for e in journal.entries() {
             let i = &e.issue;
             let Some(o) = i
@@ -929,18 +1070,54 @@ impl Program {
             {
                 return Err("disconnected rolling history".into());
             }
-            // Slot zero is the continuous calendar. Further slots exist
-            // only in windows with additional simultaneous cohorts.
             if slot == 0 {
-                if next != index {
+                if next > index || (!p.native() && next != index) {
                     return Err("missing primary rolling issue".into());
                 }
-                next = next.checked_add(1).ok_or("calendar overflow")?;
+                if next < index {
+                    gaps.push(next..index);
+                }
+                next = index.checked_add(1).ok_or("calendar overflow")?;
             } else if index.checked_add(1) != Some(next) {
                 return Err("cohort without primary receipt".into());
             }
         }
-        Ok(p.window(next)?.1)
+        if let Some(group) = p.group.as_ref().filter(|g| g.native) {
+            let now = journal
+                .desk()
+                .view()
+                .last_stamp()
+                .ok_or("no portfolio clock")?
+                .wall_ns;
+            let mut verified_empty = |index| {
+                let window = p.window(index)?;
+                journal.verify_empty(self.identity.0, index, window, |view| {
+                    group.presence(p, view, window.1)
+                })
+            };
+            for index in gaps.into_iter().flatten() {
+                match verified_empty(index)? {
+                    Gap::Empty => {}
+                    Gap::Eligible(cut) => return Err(missed(index, Some(cut))),
+                    Gap::Unobserved => return Err(missed(index, None)),
+                }
+            }
+            while p.window(next)?.1 <= now {
+                match verified_empty(next)? {
+                    Gap::Empty => next = next.checked_add(1).ok_or("calendar overflow")?,
+                    Gap::Eligible(cut) => {
+                        missed_at = Some(cut);
+                        break;
+                    }
+                    Gap::Unobserved => break,
+                }
+            }
+        }
+        Ok(Calendar {
+            next,
+            history,
+            missed_at,
+        })
     }
     /// Advance the same learner used to issue. A restart replays each lesson
     /// at its first complete grade, not in a batch chosen at restart time.
@@ -953,6 +1130,11 @@ impl Program {
         };
         let trained = journal.train_through_tail(p.learning_rate)?;
         // Register only against an intact chronological prefix.
+        let calendar = if p.native() {
+            Some(self.calendar(journal, p)?)
+        } else {
+            None
+        };
         let desk = journal.desk();
         let cut = desk.view().cut_u64();
         let now = desk
@@ -976,47 +1158,20 @@ impl Program {
             if now >= end {
                 return Ok((cut, trained, None));
             }
-            let mut history = std::collections::BTreeMap::new();
-            let mut first_unissued = 0u64;
-            for entry in journal.entries() {
-                let i = &entry.issue;
-                let Some(o) = i
-                    .manifest
-                    .observation
-                    .as_ref()
-                    .filter(|o| o.plan_sha256 == self.identity.0)
-                else {
-                    continue;
-                };
-                let slot = p.slot(&o.role)?;
-                if slot == 0 {
-                    if p.index(i.wall_ns)? != first_unissued {
-                        return Err("missing primary native receipt".into());
-                    }
-                    first_unissued = first_unissued.checked_add(1).ok_or("calendar overflow")?;
-                }
-                let prior = history.insert(slot, (o.before_ns, i.manifest_sha256));
-                if p.window(p.index(i.wall_ns)?)?.1 != o.before_ns
-                    || prior.is_some_and(|(t, _)| t >= o.before_ns)
-                    || i.manifest
-                        .calibration
-                        .as_ref()
-                        .is_none_or(|c| c.previous != prior.map(|(_, d)| d))
-                {
-                    return Err("disconnected native portfolio receipts".into());
-                }
-            }
-            if index > first_unissued {
-                return Err(format!("missed native rolling issue {first_unissued}"));
+            let calendar = calendar.ok_or("missing native calendar")?;
+            if index > calendar.next {
+                return Err(missed(calendar.next, calendar.missed_at));
             }
             let mut report = Vec::new();
-            let sets = g.cohorts(p, desk.view(), end, &mut report)?;
+            let sets = g.cohorts(p, desk.view(), end, &mut report)?.sets;
+            // No issue or grade is invented on an empty prefix. A later
+            // receipt in this window may make a first cohort eligible.
             if sets.is_empty() {
-                return Err(format!("no native cohort at {cut}: {report:?}"));
+                return Ok((cut, trained, None));
             }
             for (i, selected) in sets.into_iter().enumerate() {
                 let slot = u64::try_from(i).map_err(|_| "role index")?;
-                let prior = history.get(&slot);
+                let prior = calendar.history.get(&slot);
                 if prior.is_some_and(|(t, _)| *t == end) {
                     continue;
                 }

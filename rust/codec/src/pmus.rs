@@ -917,6 +917,17 @@ fn push_pmus_market(
             value: ParamValue::Scalar { value: q },
         });
     }
+    let schedule: &[u8] = if m.get("assetPriceTerms").is_some_and(Value::is_object) {
+        b"asset_window"
+    } else {
+        b"expiration"
+    };
+    params.push(Param {
+        quantity: Quantity::of(Scoped::of(b"term", b"schedule_basis")),
+        value: ParamValue::Quantity {
+            quantity: Quantity::of(Scoped::of(b"polymarket-us schedule", schedule)),
+        },
+    });
     // Public declaration timestamps (`startDate`, `endDate`).
     for (json_key, param_code) in [
         ("startDate", b"start_date".as_slice()),
@@ -1280,6 +1291,25 @@ fn push_pmus_market(
             }
         }
     }
+    // Closure withdraws executable depth even when side identity or
+    // settlement amounts have yet to be published.
+    let status = m.get("status").and_then(Value::as_str);
+    if matches!(
+        status,
+        Some("MARKET_STATUS_CLOSED" | "MARKET_STATUS_RESOLVED")
+    ) || m.get("closed").and_then(Value::as_bool) == Some(true)
+    {
+        events.push(Event::LifecycleSignal {
+            origin: ORIGIN.to_owned(),
+            target: listing(slug),
+            kind: LifecycleKind::Closed,
+            detail: match status {
+                Some(value) => value.to_owned(),
+                None => "closed".to_owned(),
+            },
+            effective_at: None,
+        });
+    }
     Ok(())
 }
 
@@ -1350,6 +1380,40 @@ fn parse_pmus_book_levels(
     Ok(out)
 }
 
+fn push_book_state(events: &mut Vec<Event>, md: &Value, slug: &str) {
+    if let Some(state_s) = md.get("state").and_then(Value::as_str) {
+        let lifecycle = match state_s {
+            "MARKET_STATE_SUSPENDED"
+            | "MARKET_STATE_HALTED"
+            | "INSTRUMENT_STATE_SUSPENDED"
+            | "INSTRUMENT_STATE_HALTED"
+            | "INSTRUMENT_STATE_CLOSED"
+            | "INSTRUMENT_STATE_PENDING"
+            | "INSTRUMENT_STATE_PREOPEN"
+            | "INSTRUMENT_STATE_MATCH_AND_CLOSE_AUCTION" => Some(LifecycleKind::Halted),
+            "MARKET_STATE_EXPIRED"
+            | "MARKET_STATE_TERMINATED"
+            | "INSTRUMENT_STATE_EXPIRED"
+            | "INSTRUMENT_STATE_TERMINATED" => Some(LifecycleKind::Closed),
+            "INSTRUMENT_STATE_OPEN" | "MARKET_STATE_OPEN" => Some(LifecycleKind::Activated),
+            _ => None,
+        };
+        if let Some(kind) = lifecycle {
+            let effective_at = md
+                .get("transactTime")
+                .and_then(Value::as_str)
+                .and_then(|t| parse_rfc3339("polymarket-us", t));
+            events.push(Event::LifecycleSignal {
+                origin: ORIGIN.to_owned(),
+                target: listing(slug),
+                kind,
+                detail: state_s.to_owned(),
+                effective_at,
+            });
+        }
+    }
+}
+
 fn decode_rest_book(channel: &str, stream_id: u64, val: &Value) -> Result<Vec<Event>, DecodeError> {
     let md = match val.get("marketData") {
         Some(v) => v,
@@ -1371,6 +1435,7 @@ fn decode_rest_book(channel: &str, stream_id: u64, val: &Value) -> Result<Vec<Ev
         asks,
         sequence: None,
     });
+    push_book_state(&mut events, md, slug);
     Ok(events)
 }
 
@@ -1661,26 +1726,7 @@ fn decode_ws_markets(
             asks,
             sequence: seq,
         });
-        if let Some(state_s) = md.get("state").and_then(Value::as_str) {
-            let lifecycle = match state_s {
-                "MARKET_STATE_SUSPENDED" | "MARKET_STATE_HALTED" => Some(LifecycleKind::Halted),
-                "MARKET_STATE_EXPIRED" | "MARKET_STATE_TERMINATED" => Some(LifecycleKind::Closed),
-                _ => None,
-            };
-            if let Some(kind) = lifecycle {
-                let effective_at = md
-                    .get("transactTime")
-                    .and_then(Value::as_str)
-                    .and_then(|t| parse_rfc3339("polymarket-us", t));
-                events.push(Event::LifecycleSignal {
-                    origin: ORIGIN.to_owned(),
-                    target: listing(slug),
-                    kind,
-                    detail: state_s.to_owned(),
-                    effective_at,
-                });
-            }
-        }
+        push_book_state(&mut events, md, slug);
         return Ok(events);
     }
     if let Some(mdl) = val.get("marketDataLite") {
@@ -1702,6 +1748,7 @@ fn decode_ws_markets(
             asks,
             sequence: None,
         });
+        push_book_state(&mut events, mdl, slug);
         return Ok(events);
     }
     if let Some(tr) = val.get("trade") {
@@ -2176,8 +2223,8 @@ mod tests {
         let evs = decode("rest/markets", "", 1, inverted_resolved).expect("decode resolved");
         assert_eq!(
             evs.len(),
-            2,
-            "must emit ListingDeclared + orthogonal Determination"
+            3,
+            "declaration, determination and closure"
         );
         let Event::ListingDeclared { params, .. } = &evs[0] else {
             panic!("expected ListingDeclared first");
@@ -2254,7 +2301,7 @@ mod tests {
             }
         }]}"#;
         let evs_xrp = decode("rest/markets", "", 1, xrp_no_opening).expect("decode xrp");
-        assert_eq!(evs_xrp.len(), 2);
+        assert_eq!(evs_xrp.len(), 3);
         let Event::ListingDeclared {
             params: xrp_params, ..
         } = &evs_xrp[0]
@@ -2303,7 +2350,7 @@ mod tests {
         let evs2 = decode("rest/markets", "", 1, closed_unresolved).expect("decode unresolved");
         assert_eq!(
             evs2.len(),
-            1,
+            2,
             "closed-but-unresolved market must emit zero Determination"
         );
         assert!(matches!(evs2[0], Event::ListingDeclared { .. }));
@@ -2337,10 +2384,11 @@ mod tests {
             let evs_adv = decode("rest/markets", "", 1, payload).expect("decode adv");
             assert_eq!(
                 evs_adv.len(),
-                1,
+                2,
                 "adversarial case `{name}` MUST refuse named Determination"
             );
             assert!(matches!(evs_adv[0], Event::ListingDeclared { .. }));
+            assert!(matches!(evs_adv[1], Event::LifecycleSignal { kind: LifecycleKind::Closed, .. }));
         }
     }
 

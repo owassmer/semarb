@@ -6,7 +6,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 mod depth;
+mod funding;
 pub mod keeper;
+mod physical;
 pub use depth::DepthSide;
 mod recovery;
 pub use recovery::{CapitalRelease, ClaimCash};
@@ -178,6 +180,16 @@ pub struct Listing {
     /// Identified unresolved acquisition obligations (missing parent agreements, unfetched
     /// governing sources, or missing bodies) affecting this listing. Empty when closed.
     pub obligations: Vec<ObligationKind>,
+}
+
+impl Listing {
+    /// Origin qualification is part of the agreement registry, not a
+    /// search for a first listing with matching display text.
+    pub fn belongs_to(&self, origin: &str) -> bool {
+        let registry = self.agreement.id().registry();
+        registry == origin.as_bytes()
+            || registry.split(|&b| b == b'/' || b == b' ').next() == Some(origin.as_bytes())
+    }
 }
 
 /// Stored parent agreement terms alongside the cuts that established them.
@@ -521,6 +533,8 @@ pub struct AccountPositions {
     pub inventory_cut: Option<u64>,
     pub covered_inventory_cut: Option<u64>,
     pub latest_posting_cut: Option<u64>,
+    last_quantity_change: u64,
+    execution_span: Option<keeper::ExecutionSpan>,
     pub required: Vec<CoverageRequirement>,
     pub coverage: Vec<HistoryCoverage>,
     pub conflicts: Vec<String>,
@@ -543,6 +557,13 @@ impl AccountPositions {
                 postings: BTreeMap::new(),
                 attestation: None,
             });
+        let changed = match &position.attestation {
+            Some(prior) => prior.qty != record.qty,
+            None => !record.qty.is_zero(),
+        };
+        if changed {
+            self.last_quantity_change = record.cut;
+        }
         position.attestation = Some(record);
     }
 }
@@ -590,6 +611,7 @@ pub struct AccountLedger {
     pub orders: BTreeMap<String, OrderRecord>,
     pub order_cancellations: BTreeMap<String, Vec<OrderCancellationRecord>>,
     pub attested_total_cash: Option<Q>,
+    last_total_change: u64,
     pub attested_available: Option<Q>,
     pub attested_hold: Option<Q>,
     pub attested_net_liquidation: Option<Q>,
@@ -621,6 +643,10 @@ pub struct AccountLedger {
     /// Posting ID -> (keeper order ID, execution ID), scoped to this ledger.
     pub execution_postings: BTreeMap<String, (String, String)>,
     pub separate_commissions: BTreeMap<String, String>,
+    /// Trade -> delivered asset and denomination of the native size.
+    pub physical_fills: BTreeMap<String, (Asset, bool)>,
+    pub wallet_legs: BTreeMap<String, crate::event::WalletLeg>,
+    pub recourse: BTreeSet<AccountKey>,
 }
 
 impl AccountLedger {
@@ -637,6 +663,7 @@ impl AccountLedger {
             orders: BTreeMap::new(),
             order_cancellations: BTreeMap::new(),
             attested_total_cash: None,
+            last_total_change: 0,
             attested_available: None,
             attested_hold: None,
             attested_net_liquidation: None,
@@ -662,6 +689,9 @@ impl AccountLedger {
             order_fee_inputs: BTreeMap::new(),
             execution_postings: BTreeMap::new(),
             separate_commissions: BTreeMap::new(),
+            physical_fills: BTreeMap::new(),
+            wallet_legs: BTreeMap::new(),
+            recourse: BTreeSet::new(),
         }
     }
 
@@ -865,9 +895,7 @@ impl AccountLedger {
         Some(cumulative(&stated_filled, order.terminal, &fill_qtys))
     }
 
-    /// Admission requires explicit source-supported inception coverage. A recent-history
-    /// endpoint's EOF or a legacy witnessed opening cannot silently establish this.
-    pub fn check_inception_cash(&self) -> Verdict<Q> {
+    fn check_cash_binding(&self, confirmation: Option<u64>) -> Verdict<Q> {
         if !self.conflicts.is_empty() {
             return Verdict::Rejected {
                 reason: RejectReason::AccountConflict,
@@ -882,7 +910,10 @@ impl AccountLedger {
             };
         };
         let covered_cut = Opt::Some {
-            value: completion.attestation_cut,
+            value: match confirmation {
+                Some(current) => current,
+                None => completion.attestation_cut,
+            },
         };
         if completion.sources.is_empty() {
             return Verdict::Rejected {
@@ -1287,6 +1318,10 @@ impl Listing {
 #[derive(Default, Clone)]
 pub struct View {
     cut: u64,
+    session_start: u64,
+    /// The last private funding comparison pinned by the physical
+    /// decision receipt. Superseded decisions cannot authorize dispatch.
+    decision_funding: Option<Result<funding::Receipt, String>>,
     last_stamp: Option<Stamp>,
     listings: BTreeMap<Key, Listing>,
     agreements: BTreeMap<Key, AgreementEntry>,
@@ -2116,6 +2151,9 @@ impl View {
                     AccountLedger::new(origin.clone(), account.clone(), asset.clone())
                 });
                 if let Some(v) = total_cash {
+                    if ledger.attested_total_cash.as_ref() != Some(v) {
+                        ledger.last_total_change = cut;
+                    }
                     ledger.attested_total_cash = Some(v.clone());
                     ledger.attested_cut = Some(cut);
                     ledger.attested_stamp = Some(stamp);
@@ -2721,6 +2759,7 @@ impl View {
                 bound_loss,
                 acting,
             } => {
+                self.decision_funding = None;
                 // Monotone across restarts: first valid authorization establishes the run's word;
                 // any subsequent `--word` on the same asset can ONLY tighten `bound_loss` via
                 // `#![no_std]` `exact::funding::tighten_loss_bound` and restrict `acting`, NEVER
@@ -2931,6 +2970,139 @@ impl View {
         }
     }
 
+    fn select_contract(
+        &self,
+        listing: &Listing,
+        context: &BTreeMap<String, String>,
+        at: &UtcInstant,
+    ) -> Result<Option<(&VenueTermRecord, &ContractSpecRule)>, &'static str> {
+        let mut best = None;
+        let mut tied = false;
+        for ((origin, _), term) in &self.venue_terms {
+            let VenueTermRule::ContractSpec(spec) = &term.rule else {
+                continue;
+            };
+            if !listing.belongs_to(origin) || !is_term_active_at(term, at) {
+                continue;
+            }
+            let Some(score) = scope_specificity(&term.scope, None, context) else {
+                continue;
+            };
+            match best {
+                Some((higher, _, _)) if score < higher => {}
+                Some((equal, _, _)) if score == equal => tied = true,
+                _ => {
+                    best = Some((score, term, spec));
+                    tied = false;
+                }
+            }
+        }
+        if tied {
+            return Err("ambiguous_venue_terms");
+        }
+        let Some((_, term, spec)) = best else {
+            return Ok(None);
+        };
+        if let Some(unit) = &spec.settlement_currency {
+            if listing.params.iter().any(|p| {
+                p.quantity.id().code() == b"quote_currency"
+                    && !matches!(&p.value, ParamValue::Asset { asset } if asset == unit)
+            }) {
+                return Err("ambiguous_native_denomination");
+            }
+        }
+        Ok(Some((term, spec)))
+    }
+
+    pub fn public_spec(
+        &self,
+        listing: &Listing,
+    ) -> Result<Option<(&VenueTermRecord, &ContractSpecRule)>, String> {
+        let code = String::from_utf8_lossy(listing.agreement.id().code());
+        let context = build_term_context(&code, Some(listing), &[]);
+        let at = self
+            .current_utc()
+            .ok_or("public payout has no recorded time")?;
+        self.select_contract(listing, &context, &at)
+            .map_err(str::to_owned)
+    }
+
+    /// Resolve the contract's published fields at read time. A source
+    /// withdrawal or specification correction therefore reaches existing
+    /// listings without waiting for a second catalogue download.
+    fn bind_contract_fields(&self, listing: &mut Listing) {
+        let Some(at) = self.current_utc() else { return };
+        let code = String::from_utf8_lossy(listing.agreement.id().code());
+        let context = build_term_context(&code, Some(listing), &[]);
+        let Ok(Some((term, spec))) = self.select_contract(listing, &context, &at) else {
+            return;
+        };
+        if (spec.settlement_currency.is_none() && spec.trading_close.is_empty())
+            || term.provenance.is_empty()
+        {
+            return;
+        }
+        let mut records = Vec::new();
+        for citation in &term.provenance {
+            let Some(publication) = self.term_publication(citation) else {
+                return;
+            };
+            records.push(Mag::from_u64(publication.observed_cut));
+        }
+        let mut derived = false;
+        if let Some(asset) = &spec.settlement_currency {
+            if !listing
+                .params
+                .iter()
+                .any(|p| p.quantity.id().code() == b"quote_currency")
+            {
+                listing.params.push(Param {
+                    quantity: Quantity::of(Scoped::of(b"term", b"quote_currency")),
+                    value: ParamValue::Asset {
+                        asset: asset.clone(),
+                    },
+                });
+                derived = true;
+            }
+        }
+        for (scope, field) in &spec.trading_close {
+            if scope_specificity(scope, None, &context).is_none() {
+                continue;
+            }
+            let source = Quantity::of(Scoped::of(b"term", field.as_bytes()));
+            let times: Vec<_> = listing
+                .params
+                .iter()
+                .filter_map(|p| {
+                    if let ParamValue::Instant { value } = &p.value {
+                        if p.quantity == source {
+                            return Some(value.clone());
+                        }
+                    }
+                    None
+                })
+                .collect();
+            for value in times {
+                let close = Param {
+                    quantity: Quantity::of(Scoped::of(b"term", b"close time")),
+                    value: ParamValue::Instant { value },
+                };
+                if !listing.params.contains(&close) {
+                    listing.params.push(close);
+                    derived = true;
+                }
+            }
+        }
+        if derived {
+            for seq in records
+                .iter()
+                .chain(self.venue_term_records(&term.origin, &term.id))
+            {
+                push_unique_record(&mut listing.records, seq.clone());
+            }
+        }
+    }
+
     /// Combine the native declaration with terms stated on that same agreement, then traverse
     /// stated parents by FIFO BFS. Same-agreement disagreements remain visible; only parent
     /// inheritance follows listing -> direct parent -> grandparent precedence.
@@ -2971,7 +3143,8 @@ impl View {
                     if let ParamValue::Agreement { agreement } = &p.value {
                         queue.push_back(agreement.clone());
                     }
-                    if !out.params.iter().any(|old| old.quantity == p.quantity) {
+                    if !out.params.iter().any(|old| old.quantity == p.quantity
+                        && (p.quantity.id().code() != b"close time" || old.value == p.value)) {
                         out.params.push(p.clone());
                     }
                 }
@@ -2995,6 +3168,7 @@ impl View {
             }
         }
 
+        self.bind_contract_fields(&mut out);
         // Identify every referenced external governing source whose version or body is missing.
         for p in &out.params {
             if let ParamValue::Source { source } = &p.value {
@@ -3330,6 +3504,50 @@ impl View {
         });
         ledger.evidence_cut = cut;
         match fact {
+            AccountFact::Recourse {
+                origin,
+                account,
+                asset,
+            } => {
+                ledger
+                    .recourse
+                    .insert((origin.clone(), account.clone(), scoped_key(asset.id())));
+            }
+            AccountFact::PhysicalFill {
+                trade_id,
+                base,
+                quote_sized,
+            } => {
+                let link = (base.clone(), *quote_sized);
+                if trade_id.is_empty()
+                    || base == asset
+                    || ledger
+                        .physical_fills
+                        .get(trade_id)
+                        .is_some_and(|old| old != &link)
+                {
+                    ledger
+                        .conflicts
+                        .push(format!("conflicting physical fill {trade_id}"));
+                } else {
+                    ledger.physical_fills.insert(trade_id.clone(), link);
+                }
+            }
+            AccountFact::WalletLeg { posting_id, leg } => {
+                if posting_id.is_empty()
+                    || leg.order_id.is_empty()
+                    || ledger
+                        .wallet_legs
+                        .get(posting_id)
+                        .is_some_and(|old| old != leg)
+                {
+                    ledger
+                        .conflicts
+                        .push(format!("conflicting wallet posting {posting_id}"));
+                } else {
+                    ledger.wallet_legs.insert(posting_id.clone(), leg.clone());
+                }
+            }
             AccountFact::AttestationSource { source } => {
                 match ledger.attestation_sources.get(&cut) {
                     Some(existing) if existing != source => ledger
@@ -3902,6 +4120,13 @@ impl View {
                         .conflicts
                         .push("duplicate instrument in position inventory".to_owned());
                 }
+                if ledger.inventory.as_ref().is_some_and(|prior| prior.keys().any(|key| {
+                    !inventory.contains_key(key) && ledger.positions.get(key)
+                        .and_then(|position| position.attestation.as_ref())
+                        .is_some_and(|a| !a.qty.is_zero())
+                })) {
+                    ledger.last_quantity_change = cut;
+                }
                 ledger.inventory = Some(inventory);
                 ledger.inventory_cut = Some(cut);
             }
@@ -3995,7 +4220,7 @@ impl View {
                 reason: RejectReason::IncompleteHistory,
             };
         }
-        let covered = match ledger.covered_inventory_cut {
+        let covered = match self.covered_inventory_receipt(origin, account) {
             Some(value) => Opt::Some { value },
             None => Opt::None,
         };
@@ -4292,6 +4517,10 @@ impl View {
         self.check_conserved_ledgers(origin, account, self.account(origin, account, asset))
     }
 
+    pub fn check_inception_cash(&self, ledger: &AccountLedger) -> Verdict<Q> {
+        ledger.check_cash_binding(self.statement_confirmation(ledger).map(|s| s.total.seq))
+    }
+
     /// The total-cash proof cannot migrate to a later unrelated coordinate.
     /// Join a split coordinate only when the licensed closing history
     /// also retained the complete report and its matching source.
@@ -4299,18 +4528,21 @@ impl View {
         let Some(ledger) = self.account(origin, account, asset) else {
             return KeeperCoverage::default();
         };
-        let inventory = self.account_positions(origin, account).and_then(|p| {
-            p.covered_inventory_cut.filter(|_| conservation_admits(&self.check_account_positions(origin, account)))
+        let inventory = self.covered_inventory_receipt(origin, account).filter(|cut| {
+                *cut >= self.session_start
+                    && conservation_admits(&self.check_account_positions(origin, account))
         });
+        let confirmed = self.statement_confirmation(ledger);
         let total = ledger.attested_cut.filter(|cut| {
-            *cut < self.cut_u64()
-                && conservation_admits(&ledger.check_inception_cash())
+            *cut >= self.session_start
+                && *cut < self.cut_u64()
+                && conservation_admits(&ledger.check_cash_binding(confirmed.map(|s| s.total.seq)))
                 && ledger.active_inception_completion
                     .and_then(|id| ledger.inception_completions.get(&id))
                     .is_some_and(|completion| {
                         completion.first_received_cut < self.cut_u64()
                             && completion.sources.iter().all(|s| self.has_retained_source(s))
-                            && ledger.attestation_sources.get(cut)
+                            && ledger.attestation_sources.get(&completion.attestation_cut)
                                 .is_some_and(|s| completion.sources.contains(s))
                     })
         });
@@ -4322,8 +4554,10 @@ impl View {
         let covered = |seq:Option<u64>, row:Option<&keeper::Record>| seq.filter(|&cut| {
             if Some(cut)==total {return true;}
             let (Some(batch),Some(field),Some(history))=(report,row,completion) else{return false};
-            field.seq==cut && history.first_received_cut>=batch.window.end.seq && ledger.attestation_sources.get(&cut).is_some_and(|source|
-                source.digest==field.digest && history.sources.contains(source) && self.retained_account_evidence(source).is_some())
+            field.seq == cut && ledger.attestation_sources.get(&cut).is_some_and(|source|
+                source.digest == field.digest && self.retained_account_evidence(source).is_some()
+                    && (confirmed.is_some() || (history.first_received_cut >= batch.window.end.seq
+                        && history.sources.contains(source))))
         });
         KeeperCoverage {
             total,
@@ -4340,7 +4574,12 @@ impl View {
         for ledger in ledgers
         {
             found = true;
-            let cash = ledger.check_inception_cash();
+            if self.physical_delivery(ledger).is_err() {
+                return Verdict::Rejected {
+                    reason: RejectReason::IncompleteHistory,
+                };
+            }
+            let cash = self.check_inception_cash(ledger);
             if !conservation_admits(&cash) {
                 return cash;
             }
@@ -4839,7 +5078,7 @@ impl View {
         asset: &Asset,
         candidate_debit: &Q,
     ) -> Funded {
-        if !conservation_admits(&self.check_account_conservation(origin, account)) {
+        if self.funding_component(origin, account, asset).is_err() {
             return Funded::Invalid {
                 reason: FundingInvalid::ConservationRefused,
             };
@@ -4919,14 +5158,8 @@ impl View {
     /// parent-agreement term inheritance.
     pub fn resolved_listing_by_code(&self, origin: &str, ticker_or_code: &str) -> Option<Listing> {
         let code_bytes = ticker_or_code.as_bytes();
-        let origin_bytes = origin.as_bytes();
         for listing in self.listings.values() {
-            let reg = listing.agreement.id().registry();
-            let code = listing.agreement.id().code();
-            if code == code_bytes
-                && (reg == origin_bytes
-                    || reg.split(|&b| b == b'/' || b == b' ').next() == Some(origin_bytes))
-            {
+            if listing.agreement.id().code() == code_bytes && listing.belongs_to(origin) {
                 return Some(self.resolved_listing(listing));
             }
         }
@@ -5244,6 +5477,10 @@ impl View {
     /// world and account state (listings, governing documents, venue terms, accounts, postings,
     /// positions, reserves, determinations, and settlements) is strictly preserved.
     pub fn retire_all_session_books(&mut self) -> usize {
+        self.session_start = self.cut;
+        self.decision_funding = None;
+        self.account_terms
+            .retain(|(_, _, (scope, _)), _| scope != b"capital_environment");
         let removed = self.full_books.len();
         self.socket_books.clear();
         self.alternate_books.clear();
@@ -5651,8 +5888,14 @@ impl View {
             .id()
             .code();
 
-        let mut contract_spec: Option<(usize, String, ContractSpecRule)> = None;
-        let mut contract_tied = false;
+        let Some((contract, spec)) = self.select_contract(listing, &ctx, at)? else {
+            return Err("missing_venue_terms");
+        };
+        if contract.origin != origin {
+            return Err("foreign_contract_spec");
+        }
+        let c_id = contract.id.clone();
+        let c_spec = spec.clone();
         let mut order_fold: Option<(usize, String, OrderFeeFoldSpec)> = None;
         let mut fold_tied = false;
         let mut balance_prec: Option<(usize, String, PosQ)> = None;
@@ -5673,24 +5916,7 @@ impl View {
                 continue;
             }
             match &rec.rule {
-                VenueTermRule::ContractSpec(spec) => {
-                    if let Some(score) = scope_specificity(&rec.scope, None, &ctx) {
-                        match &contract_spec {
-                            None => {
-                                contract_spec = Some((score, rec.id.clone(), spec.clone()));
-                                contract_tied = false;
-                            }
-                            Some((cur, _, _)) => match score.cmp(cur) {
-                                std::cmp::Ordering::Greater => {
-                                    contract_spec = Some((score, rec.id.clone(), spec.clone()));
-                                    contract_tied = false;
-                                }
-                                std::cmp::Ordering::Equal => contract_tied = true,
-                                std::cmp::Ordering::Less => {}
-                            },
-                        }
-                    }
-                }
+                VenueTermRule::ContractSpec(_) => {}
                 VenueTermRule::OrderFeeFold(fold) => {
                     if let Some(score) = scope_specificity(&rec.scope, None, &ctx) {
                         match &order_fold {
@@ -5833,8 +6059,7 @@ impl View {
             }
         }
 
-        if contract_tied
-            || fold_tied
+        if fold_tied
             || bal_tied
             || lf_tied
             || pt_tied
@@ -5845,20 +6070,33 @@ impl View {
             return Err("ambiguous_venue_terms");
         }
 
-        let Some((_, c_id, c_spec)) = contract_spec else {
-            return Err("missing_venue_terms");
-        };
         let Some((_, f_id, fold_spec)) = order_fold else {
             return Err("missing_venue_terms");
         };
-        let Some((_, b_id, balance_grid)) = balance_prec else {
-            return Err("missing_venue_terms");
+        let mut term_ids_used = vec![c_id, f_id];
+        let balance_grid = match balance_prec {
+            Some((_, id, grid)) => {
+                term_ids_used.push(id);
+                grid
+            }
+            None => {
+                // Product quote increments bound the cash reserved for a
+                // delivery order. Fees retain their independent posting grid.
+                let field = spec
+                    .exchange
+                    .as_ref()
+                    .and_then(|exchange| exchange.quote_increment.as_ref())
+                    .ok_or("missing_venue_terms")?;
+                find_scalar(field.as_bytes())
+                    .and_then(to_pos_q)
+                    .ok_or("invalid_listing_quote_increment")?
+            }
         };
         let Some((_, tf_id, t_formula)) = taker_formula else {
             return Err("missing_venue_terms");
         };
 
-        let mut term_ids_used = vec![c_id, f_id, b_id, tf_id];
+        term_ids_used.push(tf_id);
 
         let price_tick = match find_scalar(b"price_tick") {
             Some(q) => to_pos_q(q).ok_or("invalid_listing_price_tick")?,
@@ -5880,18 +6118,26 @@ impl View {
                 None => return Err("missing_listing_terms"),
             },
         };
-        let full_payout = match find_scalar(b"full_payout")
+        if c_spec.measured.is_some() || c_spec.exchange.is_some() {
+            self.check_contract_listing(listing)?;
+        }
+        let measured = c_spec.award(listing)?;
+        let stated = find_scalar(b"full_payout")
             .or_else(|| find_scalar(b"notional value"))
-            .or_else(|| find_scalar(b"payout_scale"))
-        {
-            Some(fp) if fp.is_positive() => fp,
-            Some(_) => return Err("invalid_listing_full_payout"),
-            None => match c_spec.full_payout {
-                Some(fp) if fp.is_positive() => fp,
-                Some(_) => return Err("invalid_venue_full_payout"),
-                None => return Err("missing_listing_terms"),
-            },
-        };
+            .or_else(|| find_scalar(b"payout_scale"));
+        if stated.is_some() && measured.as_ref().is_some_and(|m| m.upper != stated) {
+            return Err("conflicting_measurement_cap");
+        }
+        if stated.as_ref().is_some_and(|q| !q.is_positive()) {
+            return Err("invalid_listing_full_payout");
+        }
+        let full_payout = stated.or(c_spec.full_payout).or_else(|| measured.as_ref()?.upper.clone());
+        if full_payout.as_ref().is_some_and(|q| !q.is_positive()) {
+            return Err("invalid_venue_full_payout");
+        }
+        if full_payout.is_none() && measured.is_none() && c_spec.exchange.is_none() {
+            return Err("missing_listing_terms");
+        }
         let contract_size = match find_scalar(b"contract_size") {
             Some(cs) if cs.is_positive() => cs,
             Some(_) => return Err("invalid_listing_contract_size"),
@@ -5979,6 +6225,8 @@ impl View {
             short_unbounded: c_spec.short_unbounded,
             admits_sell: c_spec.admits_sell,
             full_payout,
+            measured,
+            conditions: crate::terms::OrderConditions::read(listing, &contract_size)?,
             contract_size,
             least_fill,
             price_tick,

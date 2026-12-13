@@ -1,0 +1,19 @@
+[
+  {
+    "manifest": "1ec662f09088c63bd64269e43884e11cf9ebaa24e5746a450e07055e329f9e85",
+    "prefix": "0a331ad0f564b61a9695502347905058a1eac2bec4182f1996b66e66715cb35a",
+    "receipt": {
+      "cut": 77738,
+      "issues": 1,
+      "last_before_ns": 1797127500000000000,
+      "last_issue": 31852,
+      "missed": true,
+      "next_before_ns": 1797127800000000000,
+      "plan": "bddd8fd715cfedce6fbce7e3d3c3b0d34be476d6d223c2462434559284701135",
+      "reconciled": true,
+      "recovered_issue": null,
+      "tape": "e742db20fa6405f5439e298881d9e22ca73c400c0b0e2c804d223153e07365fe"
+    },
+    "release": "09b2d2dd9055e3bf4a347b11f120a0e4cb1bef76076e8a1c122635db0b199ffb"
+  }
+]

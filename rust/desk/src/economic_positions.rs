@@ -604,9 +604,20 @@ fn compile_claim(
 
 /// Inventory absence means zero only under the checked whole-account inventory. Historical
 /// attestation rows and zero net quantities remain visible until their claim history is closed.
-pub(super) fn compile(view: &View) -> Vec<Holding> {
+pub(super) fn compile(view: &View, pools: &[super::NativePool]) -> Vec<Holding> {
+    let accounts = pools.iter().map(|p| (p.origin.as_str(), p.account.as_str())).collect::<std::collections::BTreeSet<_>>();
+    compile_accounts(view, |origin, account| accounts.contains(&(origin, account)))
+}
+
+pub(super) fn compile_accounts(
+    view: &View,
+    included: impl Fn(&str, &str) -> bool,
+) -> Vec<Holding> {
     let mut holdings = Vec::new();
     for ((origin, account), ledger) in view.all_account_positions() {
+        if !included(origin, account) {
+            continue;
+        }
         let conservation = conservation_admits(&view.check_account_positions(origin, account));
         let sources = ClaimSources::new(
             view.accounts()
@@ -862,7 +873,8 @@ mod tests {
         );
         // A real first page is deliberately incomplete. Correct execution arithmetic cannot
         // promote it to a source-bound current account inventory.
-        assert!(compile(view).iter().all(|holding| holding.claim.is_err()));
+        let claims = compile_accounts(view, |_, _| true);
+        assert!(!claims.is_empty() && claims.iter().all(|holding| holding.claim.is_err()));
     }
 
     #[test]
@@ -965,7 +977,8 @@ mod tests {
         );
         // An activity traversal is still not a whole-account inventory completion. These
         // positive claim applications do not manufacture that independent admission evidence.
-        assert!(compile(view).iter().all(|holding| holding.claim.is_err()));
+        let claims = compile_accounts(view, |_, _| true);
+        assert!(!claims.is_empty() && claims.iter().all(|holding| holding.claim.is_err()));
     }
 
     #[test]

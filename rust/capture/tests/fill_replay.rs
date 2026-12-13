@@ -242,7 +242,7 @@ fn eval_order_fees_from_terms(
                 quantum,
                 per_price,
                 fills,
-                &terms.full_payout,
+                terms.full_payout.as_ref().expect("declared finite settlement"),
             ) {
                 Opt::Some { value } => Ok(value),
                 Opt::None => Err("eval_cumulative_cap_order_fees_failed"),
@@ -258,7 +258,7 @@ fn eval_order_fees_from_terms(
                 &trade_quantum,
                 &terms.balance_grid,
                 fills,
-                &terms.full_payout,
+                terms.full_payout.as_ref().expect("declared finite settlement"),
             ) {
                 Opt::Some { value } => Ok(value),
                 Opt::None => Err("eval_accumulator_order_fees_failed"),
@@ -267,7 +267,7 @@ fn eval_order_fees_from_terms(
         OrderFeeFoldSpec::PerFill => {
             let mut out = Vec::with_capacity(fills.len());
             for f in fills {
-                match fill_fee(sched, &f.qty, &f.yes_price, &terms.full_payout) {
+                match fill_fee(sched, &f.qty, &f.yes_price, terms.full_payout.as_ref().expect("declared finite settlement")) {
                     Opt::Some { value } => out.push(value),
                     Opt::None => return Err("fill_fee_failed"),
                 }
@@ -512,7 +512,7 @@ fn replay_pmus_with_terms(pmus_terms_json: &[u8]) -> VenueReport {
                         &terms.taker_rate,
                         &ft.qty,
                         &ft.yes_price,
-                        &terms.full_payout,
+                        terms.full_payout.as_ref().expect("declared finite settlement"),
                     ) else {
                         panic!("valid raw quadratic fee");
                     };
@@ -1159,7 +1159,7 @@ fn replay_coinbase_with_terms(coinbase_terms_json: &[u8]) -> VenueReport {
             &terms.taker_fee,
             &quote_notional,
             &Q::one(),
-            &terms.full_payout,
+            &terms.contract_size,
         ) else {
             rep.fee_equality_mismatches.push("coinbase fill_fee failed".to_owned());
             continue;
@@ -1387,7 +1387,7 @@ fn replay_ibkr_with_terms(ibkr_terms_bytes: &[u8]) -> VenueReport {
         }
     };
     let Opt::Some { value: model_fee } =
-        exact::fees::fill_fee(&terms.taker_fee, &qty, &limit_px, &terms.full_payout)
+        exact::fees::fill_fee(&terms.taker_fee, &qty, &limit_px, terms.full_payout.as_ref().expect("declared finite settlement"))
     else {
         rep.fee_equality_mismatches
             .push(format!("ibkr fill_fee returned None for {listing_code}"));

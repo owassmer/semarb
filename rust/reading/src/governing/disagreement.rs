@@ -119,6 +119,7 @@ impl Basis {
                 }
                 (
                     Input::Boundary { .. }
+                    | Input::Proposition
                     | Input::Structured
                     | Input::Qualifier { .. }
                     | Input::Coded,

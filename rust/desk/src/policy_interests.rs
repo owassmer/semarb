@@ -7,10 +7,32 @@ use exact::name::Agreement;
 use std::collections::{BTreeMap, BTreeSet};
 use view::{scoped_key, Event, Key, View};
 
+struct Window {
+    members: Vec<Agreement>,
+    delivery_terms: BTreeSet<(String, String)>,
+}
+
+impl Window {
+    fn issued(domain: &intake::forecast::NativeDomain, menu: Option<&intake::forecast::PublicMenu>) -> Self {
+        match menu {
+            Some(menu) => Self {
+                members: menu.members(domain).collect(),
+                delivery_terms: menu.deliveries.iter()
+                    .map(|d| (d.origin.clone(), d.term_id.clone()))
+                    .collect(),
+            },
+            None => Self {
+                members: domain.claims().collect(),
+                delivery_terms: BTreeSet::new(),
+            },
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Interests {
     /// (exclusive deadline, physical forecast sequence) -> complete support.
-    windows: BTreeMap<(u64, u64), Vec<Agreement>>,
+    windows: BTreeMap<(u64, u64), Window>,
     observed: BTreeSet<[u8; 32]>,
     claims: BTreeMap<Key, Agreement>,
     books: BTreeSet<Key>,
@@ -81,7 +103,7 @@ impl Interests {
         for id in self
             .windows
             .values()
-            .flatten()
+            .flat_map(|window| &window.members)
             .chain(
                 view.open_reserves()
                     .values()
@@ -144,8 +166,7 @@ impl Interests {
                 if let Some(o) = &m.observation {
                     let end = o.before_ns.min(m.close_wall_ns);
                     if end > clock.wall_ns {
-                        self.windows
-                            .insert((end, out.cut), m.domain.claims().collect());
+                        self.windows.insert((end, out.cut), Window::issued(&m.domain, o.menu.as_ref()));
                     }
                 }
             }
@@ -209,6 +230,11 @@ impl Interests {
     /// At the current cut every viable allocation's term ids must have
     /// completed compilation. Unrelated jobs do not hold this barrier.
     pub(super) fn ready(&self, view: &View, docs: &Publications) -> Result<bool, String> {
+        for (origin, term) in self.windows.values().flat_map(|w| &w.delivery_terms) {
+            if docs.waiting(view, origin, term) {
+                return Ok(false);
+            }
+        }
         let at = view.current_utc().ok_or("no publication time")?;
         for claim in self.claims.values() {
             let Some(listing) = view.listing(claim) else {

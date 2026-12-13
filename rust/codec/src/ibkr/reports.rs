@@ -26,7 +26,9 @@ struct Stream {
     run_id: u64,
     roster: Record,
     accounts: BTreeSet<String>,
+    suspended: bool,
     cash: BTreeMap<i32, SummaryRequest>,
+    subscriptions: BTreeSet<i32>,
     positions: Option<Inventory>,
     ambiguous_positions: bool,
     previews: BTreeMap<i32, (Record, Request)>,
@@ -132,6 +134,7 @@ impl Stream {
                 net_liquidation: last("NetLiquidation"),
                 fields: fields.into_iter().map(|(k, v)| (k, v.receipts)).collect(),
             };
+            self.subscriptions.insert(id);
             out.push(deliver(
                 account,
                 Report::Summary {
@@ -264,6 +267,7 @@ impl Session {
             // Retire eligibility, never the set of already issued request IDs.
             s.accounts.clear();
             s.cash.clear();
+            s.subscriptions.clear();
             s.previews.clear();
             s.executions.clear();
             s.ambiguous_positions |= s.positions.take().is_some();
@@ -282,6 +286,7 @@ impl Session {
             return;
         };
         let receipt = || record(seq, stamp, bytes);
+        // Consume IDs during an outage, but only open requests while connected.
         if let Request::ReqAccountSummary {
             req_id,
             group,
@@ -290,6 +295,7 @@ impl Session {
         {
             let mut fields = BTreeSet::new();
             if !s.summary_ids.insert(*req_id)
+                || s.suspended
                 || *req_id < 0
                 || group != "All"
                 || !tags
@@ -297,6 +303,7 @@ impl Session {
                     .all(|k| !k.trim().is_empty() && fields.insert(k.trim().to_owned()))
             {
                 s.cash.remove(req_id);
+                s.subscriptions.remove(req_id);
                 return;
             }
             s.cash.insert(
@@ -310,6 +317,7 @@ impl Session {
         }
         if let Request::CancelAccountSummary { req_id } = req {
             s.cash.remove(req_id);
+            s.subscriptions.remove(req_id);
         }
         if let Request::ReqExecutions {
             req_id,
@@ -320,7 +328,11 @@ impl Session {
             last_n_days: Some(days),
         } = req
         {
-            if *req_id >= 0 && (1..=7).contains(days) && s.execution_ids.insert(*req_id) {
+            if s.execution_ids.insert(*req_id)
+                && !s.suspended
+                && *req_id >= 0
+                && (1..=7).contains(days)
+            {
                 s.executions.insert(
                     *req_id,
                     ExecutionRequest {
@@ -341,7 +353,7 @@ impl Session {
             s.execution_ids.insert(*req_id);
             s.executions.remove(req_id);
         }
-        if matches!(req, Request::ReqPositions) {
+        if matches!(req, Request::ReqPositions) && !s.suspended {
             if s.positions.is_some() {
                 s.ambiguous_positions = true;
                 s.positions = None;
@@ -365,7 +377,7 @@ impl Session {
             order_id, what_if, ..
         } = req
         {
-            if s.preview_ids.insert(*order_id) && *what_if {
+            if s.preview_ids.insert(*order_id) && !s.suspended && *what_if {
                 s.previews.insert(*order_id, (receipt(), req.clone()));
             } else {
                 s.previews.remove(order_id);
@@ -412,7 +424,9 @@ impl Session {
                         run_id,
                         roster: receipt(),
                         accounts: ids,
+                        suspended: false,
                         cash: BTreeMap::new(),
+                        subscriptions: BTreeSet::new(),
                         positions: None,
                         ambiguous_positions,
                         previews: BTreeMap::new(),
@@ -433,12 +447,39 @@ impl Session {
             return;
         };
         if let TwsMessage::ErrorMessage { id, error_code, .. } = msg {
-            if matches!(error_code, Some(1100 | 1101 | 1102 | 2110 | 1300)) {
+            if matches!(error_code, Some(1101 | 1300)) {
                 self.interrupt(stream);
+                return;
+            }
+            if matches!(error_code, Some(1100 | 2110 | 1102)) {
+                // TWS keeps its client socket across upstream outages. Only
+                // data-maintained restoration can reassert the original
+                // roster. Each report must be requested again afterwards.
+                self.retired = Some(stream);
+                s.suspended = *error_code != Some(1102);
+                s.cash.clear();
+                s.subscriptions.clear();
+                s.executions.clear();
+                s.previews.clear();
+                s.ambiguous_positions |= s.positions.take().is_some();
+                if !s.suspended {
+                    for account in &s.accounts {
+                        self.deliveries.push(deliver(
+                            account.clone(),
+                            Report::Managed(view::state::keeper::Managed {
+                                stream,
+                                began,
+                                run_id,
+                                source: s.roster.clone(),
+                            }),
+                        ));
+                    }
+                }
                 return;
             }
             if let Some(id) = id {
                 s.cash.remove(id);
+                s.subscriptions.remove(id);
                 s.previews.remove(id);
                 s.executions.remove(id);
             }
@@ -455,6 +496,19 @@ impl Session {
         } = msg
         {
             let Some(batch) = s.cash.get_mut(req_id) else {
+                if let (Some(acct), Some(ccy)) = (account, currency) {
+                    if s.subscriptions.contains(req_id) && s.accounts.contains(acct) {
+                        self.deliveries.push(deliver(
+                            acct.clone(),
+                            Report::SummaryUpdate {
+                                asset: scoped_key(asset(ccy).id()),
+                                stream,
+                                id: *req_id,
+                                row: receipt(),
+                            },
+                        ));
+                    }
+                }
                 return;
             };
             let (Some(acct), Some(name), Some(v), Some(ccy)) = (account, tag, value, currency)

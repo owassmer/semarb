@@ -16,14 +16,48 @@ use super::*;
 use crate::decide::ShadowAssessment;
 use crate::settlement::calibration::Survivor;
 use exact::name::{Scoped, Source};
-use intake::forecast::{number, NativeDomain, NativeFactor, SourceVersion};
-use view::terms::{build_term_context, is_term_active_at, scope_specificity};
-use view::VenueTermRule;
+use intake::forecast::{NativeDomain, NativeFactor, SourceVersion};
 
-/// Read the public contract's unit and bounded payout independently of our accounts,
-/// books, holdings, fee tier, or authorization. A contract-class rule is selected only
-/// by its declared public scope and recorded effective time.
-pub(crate) fn public_payout(view: &View, listing: &Listing) -> Result<(Asset, Q), String> {
+/// The quotation multiplier and the upper bound on a settlement are
+/// different dimensions. In particular a call's finite premium and
+/// multiplier imply no upper bound on its cash award.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Settlement {
+    pub asset: Asset,
+    pub unit: Q,
+    pub full: Option<Q>,
+    pub measured: Option<Box<view::terms::MeasuredAward>>,
+    pub binary: bool,
+}
+
+impl Settlement {
+    pub(super) fn award_funding(&self) -> Result<exact::funding::AwardFunding, String> {
+        use exact::funding::AwardFunding;
+        if self.binary {
+            return Ok(AwardFunding::Complement { full: self.binary_unit()?.clone() });
+        }
+        if self.measured.is_none() {
+            return Err("missing funded cash award".into());
+        }
+        Ok(AwardFunding::Premium { multiplier: self.unit.clone() })
+    }
+
+    pub fn contains(&self, amount: &Q) -> bool {
+        if let Some(m) = &self.measured {
+            return m.contains(amount);
+        }
+        self.full.as_ref().is_some_and(|cap| !amount.is_negative() && !q_lt(cap, amount))
+    }
+
+    pub fn binary_unit(&self) -> Result<&Q, String> {
+        self.full.as_ref().filter(|_| self.binary).ok_or_else(|| {
+            "this intervention requires a funded complementary claim".to_owned()
+        })
+    }
+}
+
+/// Public, source-checked support, independent of custody and forecasts.
+pub fn settlement(view: &View, listing: &Listing) -> Result<Settlement, String> {
     let asset = quote_asset(listing).ok_or("public native settlement currency is missing")?;
     let mut full = None;
     let mut binary = listing.params.iter().any(|p| {
@@ -54,14 +88,29 @@ pub(crate) fn public_payout(view: &View, listing: &Listing) -> Result<(Asset, Q)
         if full.is_none() {
             full = spec.full_payout.clone();
         }
+        if let Some(measured) = spec.award(listing)? {
+            view.check_contract_listing(listing)?;
+            if full.is_some() && full != measured.upper {
+                return Err("measured payout contradicts a native cap".into());
+            }
+            full.clone_from(&measured.upper);
+            let unit = spec.contract_size.clone().ok_or("missing quotation multiplier")?;
+            return Ok(Settlement { asset, unit, full, measured: Some(measured), binary });
+        }
     }
     if !binary {
-        return Err("public native payoff requires its complete declared support".into());
+        return Err("missing scoped cash payoff declaration".into());
     }
     let full = full
         .filter(Q::is_positive)
         .ok_or("public payout scale is missing")?;
-    Ok((asset, full))
+    Ok(Settlement { asset, unit: full.clone(), full: Some(full), measured: None, binary })
+}
+
+pub(crate) fn public_payout(view: &View, listing: &Listing) -> Result<(Asset, Q), String> {
+    let s = settlement(view, listing)?;
+    let full = s.binary_unit()?.clone();
+    Ok((s.asset, full))
 }
 
 /// One selection rule for both the numerical scale and its warrant.
@@ -71,37 +120,75 @@ pub(super) fn public_spec<'a>(
     view: &'a View,
     listing: &Listing,
 ) -> Result<Option<(&'a view::VenueTermRecord, &'a view::ContractSpecRule)>, String> {
-    let code = String::from_utf8_lossy(listing.agreement.id().code());
-    let context = build_term_context(&code, Some(listing), &[]);
-    let at = view
-        .current_utc()
-        .ok_or("public payout has no recorded time")?;
-    let mut specifications = Vec::new();
-    for ((origin, _), term) in view.venue_terms() {
-        let VenueTermRule::ContractSpec(spec) = &term.rule else {
-            continue;
-        };
-        if !is_term_active_at(term, &at)
-            || view
-                .resolved_listing_by_code(origin, &code)
-                .is_none_or(|l| l.agreement != listing.agreement)
-        {
-            continue;
-        }
-        if let Some(score) = scope_specificity(&term.scope, None, &context) {
-            specifications.push((score, term, spec));
-        }
-    }
-    if let Some(best) = specifications.iter().map(|(score, _, _)| *score).max() {
-        specifications.retain(|(score, _, _)| *score == best);
-        if specifications.len() != 1 {
-            return Err("public contract specification is ambiguous".into());
-        }
-        let (_, term, spec) = specifications[0];
+    let specification = view.public_spec(listing)?;
+    if let Some((term,_)) = specification {
         super::policy::current_contract(view, term)?;
-        return Ok(Some((term, spec)));
     }
-    Ok(None)
+    Ok(specification)
+}
+
+pub use intake::forecast::Delivery;
+
+pub fn delivery(view: &View, listing: &Listing) -> Result<Option<Delivery>, String> {
+    let Some(exchange) = intake::forecast::delivery(view, listing)? else {
+        return Ok(None);
+    };
+    let term = view.venue_terms()
+        .get(&(exchange.origin.clone(), exchange.term_id.clone()))
+        .ok_or("retired exchange term")?;
+    super::policy::current_contract(view, term)?;
+    Ok(Some(exchange))
+}
+
+/// Distinct listing aliases can share an authority, a unified order book,
+/// or both. A later bridge joins earlier components, including tickets
+/// whose own declarations mention only one identity.
+pub(crate) fn book_groups(books: &[(String, NameKey, Option<NameKey>)]) -> Vec<usize> {
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    let mut parent = Vec::with_capacity(books.len());
+    let mut physical = BTreeMap::new();
+    let mut unified = BTreeMap::new();
+    for (i, (origin, authority, declared)) in books.iter().enumerate() {
+        parent.push(i);
+        let a = *physical.entry((origin, authority)).or_insert(i);
+        let first = root(&mut parent, a);
+        parent[i] = first;
+        if let Some(book) = declared {
+            let b = *unified.entry(book).or_insert(i);
+            let second = root(&mut parent, b);
+            parent[first.max(second)] = first.min(second);
+        }
+    }
+    let mut ids = BTreeMap::new();
+    (0..books.len()).map(|i| {
+        let n = ids.len();
+        *ids.entry(root(&mut parent, i)).or_insert(n)
+    }).collect()
+}
+
+#[test]
+fn a_late_shared_book_declaration_joins_both_prior_ladders() {
+    let key = |x| (b"book".to_vec(), vec![x]);
+    let leg = |venue: &str, name, shared: Option<u8>| {
+        (venue.to_owned(), key(name), shared.map(key))
+    };
+    let books = [
+        leg("a", 1, None),
+        leg("b", 1, None),
+        leg("a", 2, Some(10)),
+        leg("b", 3, Some(11)),
+        leg("a", 1, Some(11)),
+        leg("a", 2, Some(11)),
+        leg("c", 4, Some(10)),
+        leg("a", 4, None),
+    ];
+    assert_eq!(book_groups(&books), [0, 1, 0, 0, 0, 0, 0, 2]);
 }
 
 fn public_authority(
@@ -170,7 +257,8 @@ pub fn native_domain(
     _corpus: &Corpus,
     proposal: &NativeDomain,
 ) -> Result<NativeDomain, String> {
-    proposal.payouts()?;
+    let payouts = proposal.payouts()?;
+    let mut laws = Vec::new();
     let mut factors = Vec::new();
     for factor in &proposal.factors {
         let listings = factor
@@ -183,33 +271,39 @@ pub fn native_domain(
             .collect::<Result<Vec<_>, _>>()?;
         let declarations = listings
             .iter()
-            .map(|l| public_payout(view, l))
+            .map(|l| settlement(view, l))
             .collect::<Result<Vec<_>, _>>()?;
         if declarations
             .iter()
-            .any(|(asset, _)| scoped_key(asset.id()) != factor.asset)
+            .any(|s| scoped_key(s.asset.id()) != factor.asset)
         {
             return Err("forecast payout unit differs from the public native currency".into());
-        }
-        for outcome in &factor.outcomes {
-            for (raw, (_, full)) in outcome.iter().zip(&declarations) {
-                let payout = number(raw)?;
-                if payout.is_negative() || q_lt(full, &payout) {
-                    return Err("forecast payout lies outside the public native domain".into());
-                }
-            }
         }
         if factor.authority.is_empty() {
             return Err("native factor requires public governing authority".into());
         }
+        let mut publications = Vec::new();
+        for (listing, settlement) in listings.iter().zip(&declarations) {
+            if settlement.measured.is_some() {
+                let (term, _) = view.public_spec(listing)?.ok_or("missing fixing authority")?;
+                publications.extend(intake::forecast::contract_sources(view, term)?);
+            }
+        }
+        if publications.iter().any(|p| !factor.authority.contains(p)) {
+            return Err("forecast omits a governing measurement publication".into());
+        }
         let authority = factor
             .authority
             .iter()
-            .map(|a| public_authority(view, &listings, a))
+            .map(|a| match publications.iter().find(|p| *p == a) {
+                Some(v) => Ok(v.clone()),
+                None => public_authority(view, &listings, a),
+            })
             .collect::<Result<Vec<_>, _>>()?;
         factors.push(NativeFactor {
+            grading: factor.grading.clone(),
             id: factor.id.clone(),
-            asset: scoped_key(declarations[0].0.id()),
+            asset: scoped_key(declarations[0].asset.id()),
             claims: listings
                 .iter()
                 .map(|l| scoped_key(l.agreement.id()))
@@ -217,6 +311,11 @@ pub fn native_domain(
             outcomes: factor.outcomes.clone(),
             authority,
         });
+        laws.extend(declarations);
+    }
+    let support = super::fixing::Support::new(&laws)?;
+    if payouts.iter().any(|row| !support.accepts(row, true)) {
+        return Err("forecast payout lies outside the public native domain".into());
     }
     Ok(NativeDomain {
         factors,
@@ -288,7 +387,7 @@ pub(super) fn condition_problem(
     problem: &mut CompiledProblem,
     law: &JointValuation<'_>,
 ) -> Result<(), String> {
-    let payouts = law.domain.payouts()?;
+    let payouts = law.domain.cash_bounds()?;
     let columns: BTreeMap<_, _> = law
         .domain
         .claims()
@@ -316,19 +415,16 @@ pub(super) fn condition_problem(
             }
             base = base.sub(&problem.factor_baseline[i]);
             for (held, &col) in factor.holdings.iter().zip(&covered) {
-                base = base.add(&claim_value(held, &world[col]));
+                let side = if held.quantity.is_negative() { Side::Sell } else { Side::Buy };
+                base = base.add(&claim_value(held, world[col].adverse(side)?));
             }
             let (positive, negative) = problem.factor_columns[i];
             flow[positive] = Q::zero();
             flow[negative] = Q::zero();
             for &j in &problem.orders_by_factor[i] {
                 let order = &input.orders[j];
-                let change = checked(funded_binary_claim(
-                    order.side,
-                    &Q::one(),
-                    &order.terms.full_payout,
-                ))?;
-                let payoff = claim_value(&change, &world[covered[order.claim]]);
+                let change = checked(order.terms.award_funding()?.position(order.side, &Q::one()))?;
+                let payoff = claim_value(&change, world[covered[order.claim_index()?.1]].adverse(order.side)?);
                 for &column in &problem.order_columns[j].levels {
                     flow[column] = flow[column].add(&payoff);
                 }
@@ -381,11 +477,15 @@ pub(crate) fn decide(
         domain: &domain,
         survivors: assessment.survivors(),
     };
-    let intervention = crate::settlement::response::committed(assessment)?
-        .map(|r| super::release::intervention(input, &r).map(Arc::new))
-        .transpose()?;
     let mut decision = super::decide_input_conditioned(input, Some(&law));
-    decision.intervention = intervention;
+    if let Some(response) = crate::settlement::response::committed(assessment)? {
+        let mut population = super::release::intervention_at(view, input, &response)?;
+        if population.alternatives.len() == 1 && population.excluded.is_empty() {
+            decision.intervention = population.alternatives.pop().map(Arc::new);
+        } else {
+            decision.input_identity["interventions"] = population.receipt();
+        }
+    }
     decision.input_identity["source_identity_sha256"] =
         json!(crate::persistence::input_identity_digest(&input.identity)?);
     decision.input_identity["assessment"] = json!({

@@ -65,6 +65,8 @@ use crate::num::{Cmp, Mag, PosMag, PosQ, Sign, Q};
 use crate::opt::Opt;
 use crate::text::{same_bytes, Text};
 
+pub mod measured;
+
 /// What a side's amount reads.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PayInput {

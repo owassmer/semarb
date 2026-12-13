@@ -713,7 +713,7 @@ impl PolicyContext {
         if self.next != desk.view().cut_u64() || desk.counts().decode_errors != 0 {
             return Err("policy context differs from economic cut".into());
         }
-        let continuation = feedback.continuation(desk.view());
+        let continuation = feedback.continuation(desk.view())?;
         if !self.issued {
             let rows = if self.last_funding().is_some() || continuation.is_some() {
                 vec![json!({"decision":"hold", "cut":self.next, "refused":"no current forecast window",

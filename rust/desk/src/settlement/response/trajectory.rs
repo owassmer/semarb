@@ -72,6 +72,13 @@ pub struct Cursor<'a> {
 }
 
 impl Strategy {
+    /// The immediate dispatch path cannot implement subsequent commands,
+    /// including cancellations of a previously submitted leg.
+    pub(crate) fn needs_successor(&self) -> bool {
+        self.epochs.iter().skip(1).any(|(_, classes)| {
+            classes.values().any(|node| !node.commands.is_empty())
+        })
+    }
     pub fn cursor(&self) -> Cursor<'_> {
         Cursor {
             strategy: self,
@@ -111,6 +118,12 @@ impl Cursor<'_> {
     }
 }
 type Trace = BTreeMap<Clock, Vec<Mark>>;
+
+impl Path {
+    pub(crate) fn timeline(&self) -> Result<Trace, String> {
+        trace(self, self.trajectory.as_deref().ok_or("missing command history")?)
+    }
+}
 
 fn trace(path: &Path, steps: &[Step]) -> Result<Trace, String> {
     let mut last = None;
@@ -263,14 +276,7 @@ pub(crate) fn compile(paths: &[Path]) -> Result<Option<Strategy>, String> {
     }
     let traces = paths
         .iter()
-        .map(|p| {
-            trace(
-                p,
-                p.trajectory
-                    .as_deref()
-                    .ok_or("incomplete contingent plan")?,
-            )
-        })
+        .map(Path::timeline)
         .collect::<Result<Vec<_>, _>>()?;
     let mut epochs = BTreeSet::new();
     let mut sequenced = BTreeMap::new();

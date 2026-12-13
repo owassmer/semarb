@@ -171,6 +171,72 @@ fn parse_scope(origin: &str, v: &Value) -> Result<TermScope, DecodeError> {
     Ok(TermScope { role, when })
 }
 
+fn measurement(origin: &str, v: &Value) -> Result<Box<view::terms::MeasurementRule>, DecodeError> {
+    use exact::payout::measured::Shape;
+    use view::terms::MeasurementRule;
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Measurement {
+        reference: String,
+        unit_registry: String,
+        domain: String,
+        scale: Value,
+        below_slope: Value,
+        below: Value,
+        at: Value,
+        above: Value,
+        above_slope: Value,
+        payment_business_days: Option<u32>,
+        delayed: Option<(u32, Value)>,
+        determination: Option<(Value, Value)>,
+    }
+
+    let invalid = || DecodeError::new(origin, "venue/terms", "invalid measured award");
+    let m: Measurement = serde_json::from_value(v.clone()).map_err(|_| invalid())?;
+    if [&m.reference, &m.unit_registry].iter().any(|s| {
+        s.is_empty() || s.trim() != s.as_str() || s.chars().any(char::is_control)
+    }) {
+        return Err(invalid());
+    }
+    let number = |value| parse_q_value(origin, "venue/terms", "contract_spec.measured", value);
+    let delayed = match &m.delayed {
+        Some((days, value)) => Some((*days, number(value)?)),
+        None => None,
+    };
+    let determination = match &m.determination {
+        Some((from, through)) => {
+            let lo = number(from)?;
+            let hi = number(through)?;
+            if lo.is_negative() || hi.sub(&lo).is_negative() {
+                return Err(invalid());
+            }
+            Some((lo, hi))
+        }
+        None => None,
+    };
+    Ok(Box::new(MeasurementRule {
+        reference: m.reference,
+        unit_registry: m.unit_registry,
+        domain: match m.domain.as_str() {
+            "rational" => exact::certificate::UnderlyingDomain::FullLine,
+            "nonnegative" => exact::certificate::UnderlyingDomain::NonNegative,
+            _ => return Err(invalid()),
+        },
+        scale: parse_pos_q(origin, "contract_spec.measured.scale", &m.scale)?,
+        shape: Shape {
+            below_slope: number(&m.below_slope)?,
+            below: number(&m.below)?,
+            at_knot: number(&m.at)?,
+            above: number(&m.above)?,
+            above_slope: number(&m.above_slope)?,
+        },
+        payment_business_days: m.payment_business_days,
+        delayed,
+        determination,
+    }))
+}
+
 fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
     let obj = v
         .as_object()
@@ -524,9 +590,106 @@ fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
                 .ok_or_else(|| {
                     DecodeError::new(origin, "venue/terms", "contract_spec missing admits_sell")
                 })?;
+            let exchange = match obj.get("exchange") {
+                None => None,
+                Some(value) => {
+                    let invalid = || {
+                        DecodeError::new(
+                            origin,
+                            "venue/terms",
+                            "invalid asset exchange declaration",
+                        )
+                    };
+                    let map = value.as_object().ok_or_else(invalid)?;
+                    let name = |key| {
+                        map.get(key)
+                            .and_then(Value::as_str)
+                            .filter(|s| {
+                                !s.is_empty() && s.trim() == *s && !s.chars().any(char::is_control)
+                            })
+                            .map(str::to_owned)
+                            .ok_or_else(invalid)
+                    };
+                    if map
+                        .keys()
+                        .any(|k| !matches!(k.as_str(), "base" | "fee" | "quote_increment"))
+                        || is_binary
+                        || short_unbounded
+                        || !contract_size.as_ref().is_some_and(Q::is_positive)
+                    {
+                        return Err(invalid());
+                    }
+                    let rule = view::ExchangeRule {
+                        base: name("base")?,
+                        fee: name("fee")?,
+                        quote_increment: map
+                            .get("quote_increment")
+                            .map(|_| name("quote_increment"))
+                            .transpose()?,
+                    };
+                    if rule.base == "quote_currency" {
+                        return Err(invalid());
+                    }
+                    Some(rule)
+                }
+            };
+            let name = |key: &str| {
+                obj.get(key)
+                    .map(|v| {
+                        v.as_str()
+                            .filter(|s| {
+                                !s.is_empty() && s.trim() == *s && !s.chars().any(char::is_control)
+                            })
+                            .ok_or_else(|| {
+                                DecodeError::new(
+                                    origin,
+                                    "venue/terms",
+                                    format!("invalid contract {key}"),
+                                )
+                            })
+                    })
+                    .transpose()
+            };
+            let mut trading_close = Vec::new();
+            if let Some(rules) = obj.get("trading_close") {
+                let invalid =
+                    || DecodeError::new(origin, "venue/terms", "invalid trading close clause");
+                for clause in rules
+                    .as_array()
+                    .filter(|a| !a.is_empty())
+                    .ok_or_else(invalid)?
+                {
+                    let scope = parse_scope(origin, clause)?;
+                    if scope.role.is_some() || !clause.get("when").is_some_and(Value::is_array) {
+                        return Err(invalid());
+                    }
+                    let field = clause
+                        .get("field")
+                        .and_then(Value::as_str)
+                        .filter(|s| {
+                            !s.is_empty() && s.trim() == *s && !s.chars().any(char::is_control)
+                        })
+                        .ok_or_else(invalid)?;
+                    trading_close.push((scope, field.to_owned()));
+                }
+            }
+            let measured = obj.get("measured").map(|m| measurement(origin, m)).transpose()?;
+            if measured.is_some()
+                && (exchange.is_some()
+                    || contract_size.as_ref().is_none_or(|q| !q.is_positive())
+                    || name("settlement_currency")?.is_none()
+                    || (short_unbounded && full_payout.is_some())
+                    || (is_binary && full_payout.is_none()))
+            {
+                return Err(DecodeError::new(origin, "venue/terms", "inconsistent measured specification"));
+            }
             Ok(VenueTermRule::ContractSpec(ContractSpecRule {
+                measured,
+                exchange,
                 is_binary,
                 full_payout,
+                settlement_currency: name("settlement_currency")?.map(crate::num::asset),
+                trading_close,
                 contract_size,
                 short_unbounded,
                 admits_sell,
@@ -754,23 +917,68 @@ fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
                 })?;
                 required_streams.push(s.to_owned());
             }
-            let balance_stream=obj.get("balance_stream").map(|v|v.as_str().filter(|s| !s.is_empty() && supports_genesis_from_api).map(str::to_owned).ok_or_else(||DecodeError::new(origin,"venue/terms","invalid account history anchor"))).transpose()?;
+            let named_stream = |value: &Value, error: &str| {
+                value
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .ok_or_else(|| DecodeError::new(origin, "venue/terms", error))
+            };
+            let balance_stream = obj
+                .get("balance_stream")
+                .map(|v| named_stream(v, "invalid account history anchor"))
+                .transpose()?;
+            if balance_stream.is_some() && !supports_genesis_from_api {
+                return Err(DecodeError::new(
+                    origin,
+                    "venue/terms",
+                    "invalid account history anchor",
+                ));
+            }
+            let position_inventory_stream = obj
+                .get("position_inventory_stream")
+                .filter(|v| !v.is_null())
+                .map(|v| named_stream(v, "position inventory stream must be named"))
+                .transpose()?;
+            let mut unfiltered_paths = std::collections::BTreeMap::new();
+            if let Some(paths) = obj.get("unfiltered_paths") {
+                let paths = paths.as_object().ok_or_else(|| {
+                    DecodeError::new(origin, "venue/terms", "unfiltered_paths must be an object")
+                })?;
+                for (channel, value) in paths {
+                    let path = value
+                        .as_str()
+                        .filter(|p| p.as_bytes().first() == Some(&b'/'))
+                        .ok_or_else(|| {
+                            DecodeError::new(
+                                origin,
+                                "venue/terms",
+                                "history requires an absolute path",
+                            )
+                        })?;
+                    // The same declaration also names ancillary walks, such as
+                    // Kalshi positions with settlement_status=all.
+                    if supports_genesis_from_api
+                        && path.split_once('?').is_some()
+                        && (required_streams.contains(channel)
+                            || balance_stream.as_ref() == Some(channel)
+                            || position_inventory_stream.as_ref() == Some(channel))
+                    {
+                        return Err(DecodeError::new(
+                            origin,
+                            "venue/terms",
+                            format!("inception forbids query filters on {channel}"),
+                        ));
+                    }
+                    unfiltered_paths.insert(channel.clone(), path.to_owned());
+                }
+            }
             Ok(VenueTermRule::CashHistoryStreams(CashHistorySpec {
                 balance_stream,
                 supports_genesis_from_api,
                 required_streams,
-                unfiltered_paths: match obj.get("unfiltered_paths") {
-                    None => std::collections::BTreeMap::new(),
-                    Some(value) => value.as_object().ok_or_else(|| DecodeError::new(origin, "venue/terms", "unfiltered_paths must be an object"))?
-                        .iter().map(|(channel, path)| path.as_str().filter(|path| path.as_bytes().first() == Some(&b'/') && path.split_once('?').is_none())
-                            .map(|path| (channel.clone(), path.to_owned()))
-                            .ok_or_else(|| DecodeError::new(origin, "venue/terms", "unfiltered history path must be an absolute path without query filters")))
-                        .collect::<Result<_, _>>()?,
-                },
-                position_inventory_stream: match obj.get("position_inventory_stream") {
-                    None | Some(Value::Null) => None,
-                    Some(value) => Some(value.as_str().filter(|s| !s.is_empty()).ok_or_else(|| DecodeError::new(origin, "venue/terms", "position inventory stream must be named"))?.to_owned()),
-                },
+                unfiltered_paths,
+                position_inventory_stream,
             }))
         }
         "feed_manifest" => parse_feed_manifest(origin, obj).map(VenueTermRule::FeedManifest),
@@ -983,7 +1191,7 @@ fn parse_feed_manifest(
         }
     };
 
-    let mut rest_endpoints = Vec::new();
+    let mut rest_endpoints: Vec<RestEndpointSpec> = Vec::new();
     if let Some(arr) = obj.get("rest_endpoints").and_then(Value::as_array) {
         for ep in arr {
             let channel = ep
@@ -1393,9 +1601,87 @@ fn parse_feed_manifest(
                     }
                 }
             };
+            let key_query = if let Some(query) = ep.get("key_query") {
+                let invalid = || DecodeError::new(origin, "venue/terms", "invalid key query");
+                let parameter = query["parameter"].as_str().ok_or_else(invalid)?;
+                let batch_size = std::num::NonZeroUsize::try_from(
+                    usize::try_from(query["batch_size"].as_u64().ok_or_else(invalid)?)
+                        .map_err(|_| invalid())?,
+                ).map_err(|_| invalid())?;
+                let item_path = matches!(pagination, PaginationSpec::Single)
+                    && batch_size.get() == 1
+                    && path.rsplit_once('/').is_some_and(|(_, segment)| segment == format!("{{{parameter}}}"));
+                let page_query = matches!(pagination, PaginationSpec::Cursor {
+                    stamp_genesis: false, full_walk_once: false, ..
+                });
+                if parameter.is_empty() || !parameter.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                    || require_auth || extract_wallet_uuids || extract_symbols.is_some()
+                    || !(item_path || page_query)
+                {
+                    return Err(invalid());
+                }
+                let mut inputs = Vec::new();
+                for input in query["inputs"].as_array().ok_or_else(invalid)? {
+                    let source = input["channel"].as_str().ok_or_else(invalid)?;
+                    let array = input["array"].as_str().ok_or_else(invalid)?;
+                    let fields = parse_str_array(origin, "fields", input.get("fields"))?;
+                    if !rest_endpoints.iter().any(|p| p.channel == source
+                        && every_n_cycles.is_multiple_of(p.every_n_cycles)
+                        && phase_offset % p.every_n_cycles == p.phase_offset % p.every_n_cycles)
+                        || array.is_empty() || fields.is_empty() || fields.iter().any(String::is_empty)
+                    {
+                        return Err(invalid());
+                    }
+                    inputs.push(view::terms::KeyRows { channel: source.to_owned(), array: array.to_owned(), fields });
+                }
+                let lifecycle = if let Some(source) = query.get("lifecycle") {
+                    use view::terms::LifecycleQuery;
+                    if !inputs.is_empty()
+                        || auth_only
+                        || !matches!(priority, FeedPriority::LiveDiscovery)
+                    {
+                        return Err(invalid());
+                    }
+                    let lookup = if matches!(source.as_str(), Some("symbol" | "unlisted_symbol")) {
+                        LifecycleQuery::Symbol { unlisted_only: source.as_str() == Some("unlisted_symbol") }
+                    } else {
+                        let fields = source.as_object().filter(|m| m.len() == 2).ok_or_else(invalid)?;
+                        let name = |key: &str| {
+                            fields.get(key).and_then(Value::as_str)
+                                .filter(|s| !s.is_empty()).map(str::to_owned).ok_or_else(invalid)
+                        };
+                        LifecycleQuery::Parent {
+                            message: name("message")?,
+                            field: name("parent")?,
+                        }
+                    };
+                    if rest_endpoints
+                        .iter()
+                        .filter_map(|ep| ep.key_query.as_ref()?.lifecycle.as_ref())
+                        .any(|other| other == &lookup)
+                    {
+                        return Err(invalid());
+                    }
+                    Some(lookup)
+                } else {
+                    if inputs.is_empty() {
+                        return Err(invalid());
+                    }
+                    None
+                };
+                Some(view::terms::KeyQuery {
+                    parameter: parameter.to_owned(),
+                    batch_size,
+                    inputs,
+                    lifecycle,
+                })
+            } else {
+                None
+            };
             rest_endpoints.push(RestEndpointSpec {
                 channel,
                 path,
+                key_query,
                 host_kind,
                 require_auth,
                 auth_only,
@@ -2159,7 +2445,22 @@ pub fn decode_venue_terms(bytes: &[u8]) -> Result<Vec<Event>, DecodeError> {
                     format!("{id}: citation from/through must be non-empty"),
                 ));
             }
+            let cells = if let Some(cells) = c.get("cells") {
+                let cell = |name: &str| cells.get(name)
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .ok_or_else(|| DecodeError::new(origin, "venue/terms", format!("{id}: invalid cell {name}")));
+                Some(view::terms::CellRange {
+                    sheet: cell("sheet")?,
+                    from: cell("from")?,
+                    through: cell("through")?,
+                })
+            } else {
+                None
+            };
             provenance.push(TermCitation {
+                cells,
                 doc_key: doc_key.to_owned(),
                 sha256: parse_hex_digest(origin, "provenance.sha256", sha_str)?,
                 file: file.to_owned(),

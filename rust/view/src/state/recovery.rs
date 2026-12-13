@@ -228,6 +228,7 @@ pub(super) struct Recoveries {
     last_change: Option<u64>,
     history: Vec<CapitalRelease>,
     submitted: BTreeMap<ReserveKey, (u64, Reserve)>,
+    entries: BTreeMap<ReserveKey, (ReserveKey, [SourceVersion; 2])>,
     limits: BTreeMap<ReserveKey, (Q, Q)>,
     // Once-only identity and sticky transport evidence survive disposition.
     contradicted: BTreeSet<ReserveKey>,
@@ -355,8 +356,43 @@ impl View {
         // claims already being funded by this word.
         let mut positions = BTreeMap::<(String, String, Key), BTreeSet<String>>::new();
         for ledger in self.accounts.values().filter(|l| l.asset == *asset) {
-            if !ledger.conflicts.is_empty() {
+            if !ledger.conflicts.is_empty()
+                && (self.has_submissions(&ledger.origin, &ledger.account)
+                    || !ledger.fills.is_empty()
+                    || !ledger.orders.is_empty()
+                    || !ledger.order_cancellations.is_empty()
+                    || ledger.attested_hold.as_ref().is_some_and(|q| !q.is_zero()))
+            {
                 return Err("keeper conflict in shared allocation".into());
+            }
+            // A reconnect can deliver the keeper's entire archive after the
+            // word. A dated principal identifies a pre-word execution only
+            // through its retained occurrence and independently checked law.
+            let mut historical = BTreeSet::new();
+            let start = Int::of(Sign::Pos, Mag::from_u64(word.started_stamp.wall_ns));
+            let prior_delivery = self.preword_physical_orders(ledger, &start);
+            for (id, input) in &ledger.posting_inputs {
+                if input.kind != "execution_principal" {
+                    continue;
+                }
+                let Some(fill) = ledger.fills.get(&input.record_id) else {
+                    continue;
+                };
+                if input.order_id.as_ref() == Some(&fill.order_id)
+                    && input.listing == fill.listing
+                    && input
+                        .effective_at
+                        .as_ref()
+                        .is_some_and(|at| matches!(at.ticks_ns().compare(&start), Cmp::Less))
+                    && ledger.postings.get(id).is_some_and(|p| {
+                        p.effective_at == input.effective_at
+                            && conservation_admits(
+                                &self.check_recorded_posting(ledger, id, &p.amount),
+                            )
+                    })
+                {
+                    historical.insert(&fill.trade_id);
+                }
             }
             let client = |id: &str| {
                 self.order_id_to_client
@@ -366,7 +402,11 @@ impl View {
             for o in ledger.orders.values() {
                 if !o.terminal
                     || o.cut >= word.started_cut
-                        && !matches!(ledger.check_order_cumulative(&o.order_id),Some(Cumulative::Agrees{ref filled,..}) if filled.is_zero())
+                        && !prior_delivery.contains(o.order_id.as_str())
+                        && !matches!(
+                            ledger.check_order_cumulative(&o.order_id),
+                            Some(Cumulative::Agrees { .. })
+                        )
                 {
                     let key = client(&o.order_id).ok_or("untracked keeper order")?;
                     if !covered.contains(&key)
@@ -418,7 +458,10 @@ impl View {
                         .or_default()
                         .insert(f.trade_id.clone());
                 } else if key.as_ref().and_then(|k| self.capital_release(k)).is_none() {
-                    if f.cut >= word.started_cut {
+                    if prior_delivery.contains(f.order_id.as_str()) {
+                        continue;
+                    }
+                    if f.cut >= word.started_cut && !historical.contains(&f.trade_id) {
                         return Err("untracked execution since word start".into());
                     }
                     prior.insert(scoped_key(f.listing.id()));
@@ -629,6 +672,96 @@ impl View {
     pub fn submission_cut(&self, key: &ReserveKey) -> Option<u64> {
         self.recoveries.submitted.get(key).map(|(at, _)| *at)
     }
+    pub fn entry_intent(&self, key: &ReserveKey) -> Option<(u64, &Reserve)> {
+        self.recoveries.submitted.get(key).map(|(seq, r)| (*seq, r))
+    }
+    /// A native acknowledgement names a ticket, not an execution. Bind
+    /// each id in both directions once, even across terminal releases.
+    pub fn bind_entry(
+        &mut self,
+        key: ReserveKey,
+        id: &str,
+        request: SourceVersion,
+        reply: SourceVersion,
+        cut: u64,
+    ) -> Result<(), &'static str> {
+        let native = (key.0.clone(), key.1.clone(), id.to_owned());
+        let (_, intent) = self.entry_intent(&key).ok_or("entry without submission")?;
+        if let Some((existing, sources)) = self.recoveries.entries.get(&native) {
+            if existing == &key && sources[0] == request && sources[1].digest == reply.digest {
+                return Ok(());
+            }
+        }
+        if id.is_empty()
+            || intent.dispatch_status != Some(DispatchOutcome::Accepted)
+            || intent.body_sha256.as_ref() != Some(&request.digest)
+            || self.recoveries.entries.contains_key(&native)
+            || self
+                .order_id_to_client
+                .get(&native)
+                .is_some_and(|c| c != &key.2)
+            || self
+                .order_id_to_client
+                .iter()
+                .any(|((o, a, n), c)| o == &key.0 && a == &key.1 && c == &key.2 && n != id)
+        {
+            self.recoveries.contradicted.insert(key.clone());
+            if let Some((old, _)) = self.recoveries.entries.get(&native) {
+                self.recoveries.contradicted.insert(old.clone());
+            }
+            self.refresh_recovery(&key.0, &key.1, cut);
+            return Err("conflicting native order association");
+        }
+        self.order_id_to_client
+            .insert(native.clone(), key.2.clone());
+        self.recoveries
+            .entries
+            .insert(native, (key, [request, reply]));
+        Ok(())
+    }
+    pub(crate) fn api_entry(
+        &self,
+        origin: &str,
+        account: &str,
+        fee: &crate::source::OrderFeeInputs,
+    ) -> Result<Option<&[SourceVersion; 2]>, RejectReason> {
+        let native = (origin.to_owned(), account.to_owned(), fee.order_id.clone());
+        let Some((key, sources)) = self.recoveries.entries.get(&native) else {
+            return Ok(None);
+        };
+        let (_, r) = self
+            .entry_intent(key)
+            .ok_or(RejectReason::AccountConflict)?;
+        let (qty, limit) = self
+            .recoveries
+            .limits
+            .get(key)
+            .ok_or(RejectReason::AccountConflict)?;
+        let fill = self
+            .account(origin, account, &r.asset)
+            .and_then(|l| l.fills.get(&fee.record_id))
+            .ok_or(RejectReason::AccountConflict)?;
+        if self.recoveries.contradicted.contains(key)
+            || r.listing.as_ref() != Some(&fee.listing)
+            || r.order_intent != Some(fill.intent)
+            || self.order_id_to_client.get(&native) != Some(&key.2)
+            || r.dispatch_status != Some(DispatchOutcome::Accepted)
+            || sources
+                .iter()
+                .any(|s| self.retained_account_evidence(s).is_none())
+            || fee
+                .cumulative_quantity
+                .as_ref()
+                .is_none_or(|c| c.sub(qty).is_positive())
+            || match fill.side {
+                Side::Buy => fee.yes_price.sub(limit).is_positive(),
+                Side::Sell => limit.sub(&fee.yes_price).is_positive(),
+            }
+        {
+            return Err(RejectReason::AccountConflict);
+        }
+        Ok(Some(sources))
+    }
     pub fn last_capital_change(&self) -> Option<u64> {
         self.recoveries.last_change
     }
@@ -727,6 +860,7 @@ impl View {
             );
             let (sent, reserve) = self.recoveries.submitted.get(&key)?;
             if self.recoveries.active.contains_key(&key)
+                || self.recoveries.contradicted.contains(&key)
                 || !clients.insert(key.clone())
                 || !(self.open_reserves.contains_key(&key)
                     || self.committed_filled_loss.contains_key(&key))
@@ -879,6 +1013,9 @@ impl View {
                 .filter(|(_, r)| &r.pool == pool && r.retracted_at.is_none())
             {
                 if !ledger.conflicts.is_empty()
+                    || r.clients
+                        .iter()
+                        .any(|key| self.recoveries.contradicted.contains(key))
                     || (!r.cash.trades.is_empty()
                         && (!ledger.discharged_units(&r.cash)
                             || !matches!(&groups, Ok(g) if g.get(&r.listing)==Some(&r.cash))

@@ -447,6 +447,7 @@ pub mod information;
 pub mod outer;
 pub mod prefix;
 pub mod sequence;
+pub mod surface;
 mod release;
 mod robust;
 pub use release::{

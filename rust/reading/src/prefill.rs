@@ -245,6 +245,15 @@ pub fn address(passage: &PassageText) -> Result<Value, ComparisonFault> {
     ]);
     Ok(match passage {
         PassageText::Verbatim(_) => original,
+        PassageText::Cell { page, address, layer, bytes, .. } => {
+            let worksheet = &address.worksheet;
+            let shared = address.shared.as_ref().map(|(p, index)| {
+                json!([p.name, p.compressed.start, p.compressed.end, index])
+            });
+            json!([original, page, layer.bytes(), bytes.start, bytes.end,
+                address.sheet.as_ref(), address.coordinate,
+                [worksheet.name, worksheet.compressed.start, worksheet.compressed.end], shared])
+        }
         PassageText::Pdf {
             page, layer, bytes, ..
         } => json!([original, page, layer.bytes(), bytes.start, bytes.end]),

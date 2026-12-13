@@ -203,8 +203,9 @@ impl LatentState {
         terms: &[Param],
         source: Option<&exact::name::Source>,
         own: &Subject,
+        linked: &[Subject],
     ) -> Vec<Vec<u8>> {
-        let mut out: BTreeSet<Vec<u8>> = BTreeSet::new();
+        let mut out: BTreeSet<Vec<u8>> = linked.iter().map(Subject::key).collect();
         if let Some(source) = source {
             let key = Subject::Source(source.clone()).key();
             if self.subjects.contains_key(&key) {

@@ -53,6 +53,11 @@ impl Panel {
             .range(..issue.seq)
             .filter(|(_, v)| v.plan == c.plan && v.protocol == c.protocol)
             .count();
+        // Sparse bets have unbounded stakes. Even one earlier opportunity
+        // can supply a positive lower bound; never prune it as low-power.
+        if c.transfer.paid_drift.is_some() {
+            return (n == 0).then(|| json!({"issue":issue.seq,"prior_trials_at_most":0,"witness":"no prior public trial in registered protocol"}));
+        }
         insufficient(&c.alpha,n).then(||json!({"issue":issue.seq,"prior_trials_at_most":n,"alpha_at_most":ratio(&c.alpha),"witness":"alpha * 2^prior_trials <= 1, including all-success history"}))
     }
     pub(super) fn sized(
@@ -122,10 +127,8 @@ impl Panel {
                         && o.limit == ratio(&original.limit)
                         && o.quantity == ratio(&original.quantity)
                         && Some(o.book_seq) == original.book_seq
-                        && issue
-                            .manifest
-                            .domain
-                            .claims()
+                        && menu
+                            .members(&issue.manifest.domain)
                             .nth(o.claim)
                             .is_some_and(|id| view::scoped_key(id.id()) == original.listing)
                 })
@@ -134,14 +137,18 @@ impl Panel {
                 return Err("noncanonical sweep order".into());
             }
             previous = Some(ordinal);
-            let key = &leg.listing;
-            let listing = view
-                .listing(&Agreement::of(Scoped::of(&key.0, &key.1)))
-                .ok_or("missing sweep claim")?;
-            let terms = crate::decide::venue_terms_at(view, &leg.origin, "", &listing, &time)?;
-            weight = weight
-                .mul(&arm.weight)
-                .mul(&charge(&qty, &terms.least_fill)?);
+            let lot = if let Some(d) =
+                menu.delivery(&issue.manifest.domain, menu.orders[ordinal].claim)
+            {
+                d.lot_size()?
+            } else {
+                let key = &leg.listing;
+                let listing = view
+                    .listing(&Agreement::of(Scoped::of(&key.0, &key.1)))
+                    .ok_or("missing sweep claim")?;
+                crate::decide::venue_terms_at(view, &leg.origin, "", &listing, &time)?.least_fill
+            };
+            weight = weight.mul(&arm.weight).mul(&charge(&qty, &lot)?);
             thresholds.push((arm.id, raw));
             quantities.insert(label.clone(), qty);
         }
@@ -160,6 +167,9 @@ impl Panel {
                 weight: &weight,
                 observation_ns: &c.transfer.observation_ns(),
                 rules: action.legs.iter().map(|l| &l.liquidity).collect(),
+                discount: c
+                    .transfer
+                    .discount_for(action.legs.iter().map(|l| l.origin.as_str()))?,
             },
         )?;
         result.receipt["size_query"] = json!(action

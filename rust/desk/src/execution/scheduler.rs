@@ -248,14 +248,35 @@ impl Feed {
             inbox,
         }
     }
-    pub fn pending(&self) -> bool {
-        self.client.pending() || !self.pending.queue.is_empty()
+    fn queued_cut(&self, next: u64) -> u64 {
+        match self.pending.queue.back() {
+            Some(slot) => slot.env.seq.next().0,
+            None => next,
+        }
     }
-    pub fn barrier(&self) -> bool {
-        self.client.pending() || self.pending.barriers != 0
+    pub fn received_cut(&self, next: u64) -> Result<u64, String> {
+        let received = self.client.received_cut().map_err(|e| e.to_string())?;
+        // Include anything already prefetched even if the receiving thread
+        // was descheduled between enqueue and publishing its watermark.
+        Ok(received.max(self.queued_cut(next)))
+    }
+    /// Classify all traffic through this wake's exclusive cut. On a
+    /// control or storage pressure, advance the ordered fold first.
+    pub fn prepare_comparison(&mut self, next: u64, cut: u64) -> Result<bool, String> {
+        self.refresh()?;
+        while self.pending.barriers == 0 && self.queued_cut(next) < cut {
+            if self.pending.bytes >= MAX_ENVELOPE_BYTES {
+                return Ok(false);
+            }
+            let Some(env) = self.client.receive(false).map_err(|e| e.to_string())? else {
+                return Ok(false);
+            };
+            self.submit(env)?;
+        }
+        Ok(self.pending.barriers == 0)
     }
     pub fn blocks(&self, key: &Key) -> bool {
-        self.barrier() || self.pending.books.contains_key(key)
+        self.pending.books.contains_key(key)
     }
     pub fn through(&self) -> Option<Stamp> {
         self.pending.through()
@@ -317,7 +338,7 @@ impl Feed {
         };
         self.pending.insert(env, bytes, state)
     }
-    pub fn receive(&mut self, wait: bool) -> Result<Option<Receipt>, String> {
+    pub fn receive(&mut self, wait: bool, cut: u64) -> Result<Option<Receipt>, String> {
         if self.pending.queue.is_empty() {
             let Some(env) = self.client.receive(wait).map_err(|e|e.to_string())? else {
                 return Ok(None);
@@ -336,7 +357,7 @@ impl Feed {
                     .pending
                     .queue
                     .back()
-                    .is_some_and(|s| matches!(s.env.record, Record::Frame { .. }))
+                    .is_some_and(|s| s.env.seq.next().0 < cut && matches!(s.env.record, Record::Frame { .. }))
             {
                 if let Some(next) = self.client.receive(false).map_err(|e| e.to_string())? {
                     self.submit(next)?;

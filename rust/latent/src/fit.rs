@@ -104,7 +104,7 @@ impl Latent {
                 {
                     return Err(LatentError::Range("training beyond forecast prefix"));
                 }
-                reconstructed.push(self.prepare_payout(state, view, &read.question)?);
+                reconstructed.push(self.prepare_payout(state, view, &read.question, &[])?);
             } else {
                 prepared.push(&lesson.issued.prepared);
             }
@@ -149,9 +149,26 @@ impl Latent {
             return Err(LatentError::Range("the training loss"));
         }
         let gradients = GradientsParams::from_grads(loss.backward(), &weights);
+        self.apply_gradients(weights, gradients, mean_log_loss, through, rate, lessons)
+    }
+
+    pub(crate) fn apply_gradients(
+        &self,
+        weights: Weights,
+        gradients: GradientsParams,
+        mean_log_loss: f32,
+        through: &Mag,
+        rate: f64,
+        lessons: usize,
+    ) -> Result<Fit, LatentError> {
         let mut adam = AdamConfig::new().init();
         let updated = adam.step(rate, weights, gradients).host()?;
-        let model = Self::of(&updated, self.device.clone(), Some(through.clone()));
+        let model = Self::of(
+            &updated,
+            self.device.clone(),
+            Some(through.clone()),
+            self.archive_origin(),
+        );
         if updated.values.iter().flatten().any(|v| !v.is_finite()) {
             return Err(LatentError::Range("nonfinite optimized weight"));
         }

@@ -19,10 +19,82 @@
 //! `0 <= limit <= full_payout`, `full_payout > 0`, and non-negative reserves, debits, and losses.
 
 use crate::amount::Rounding;
+use crate::certificate::{RejectReason, Verdict};
+use crate::conservation::{funded_binary_claim, long_claim, ClaimPosition};
 use crate::fees::{max_tiered_rate, raw_quadratic_fee, FeeSchedule};
 use crate::num::{Cmp, Part, PosQ, Sign, Q};
 use crate::opt::Opt;
 use crate::schema::Side;
+
+mod spot;
+pub mod transfer;
+pub use spot::{
+    spot_exchange, spot_fill_fee, spot_loss, spot_partition, spot_reserve, SpotExchange, SpotPartition,
+    SpotReserve,
+};
+
+/// A nonnegative cash award bought outright has no subsequent funding
+/// liability. Its premium trades in quote points per contract, and every
+/// permissible partial fill must be covered at the same quote multiplier.
+/// An opening sale requires a different collateral or inventory proof.
+pub fn paid_award_debit(
+    order: &OrderSpec,
+    multiplier: &Q,
+    schedules: &[FeeSchedule],
+    grid: &PosQ,
+) -> Opt<Q> {
+    match order.side {
+        Side::Sell => Opt::None,
+        Side::Buy => match spot_reserve(order, multiplier, schedules, grid, &Opt::None, false) {
+            Opt::Some { value } => Opt::Some { value: value.quote },
+            Opt::None => Opt::None,
+        },
+    }
+}
+
+/// Terms of a funded cash acquisition. A complementary sale acquires
+/// the opposite right for the remaining collateral. A premium paid in
+/// points acquires one award per lot, regardless of the point value.
+#[derive(Clone, PartialEq, Eq)]
+pub enum AwardFunding {
+    Complement { full: Q },
+    Premium { multiplier: Q },
+}
+
+impl AwardFunding {
+    pub fn position(&self, side: Side, quantity: &Q) -> Verdict<ClaimPosition> {
+        match self {
+            Self::Complement { full } => funded_binary_claim(side, quantity, full),
+            Self::Premium { multiplier } => {
+                if !multiplier.is_positive() || side == Side::Sell {
+                    return Verdict::Rejected {
+                        reason: RejectReason::InvalidBasis,
+                    };
+                }
+                long_claim(quantity)
+            }
+        }
+    }
+
+    pub fn outlay(&self, side: Side, price: &Q) -> Opt<Q> {
+        match self {
+            Self::Complement { full } => binary_unit_outlay(side, price, full),
+            Self::Premium { multiplier } => {
+                if !multiplier.is_positive() || price.is_negative() || side == Side::Sell {
+                    return Opt::None;
+                }
+                Opt::Some { value: price.mul(multiplier) }
+            }
+        }
+    }
+
+    pub fn debit(&self, order: &OrderSpec, schedules: &[FeeSchedule], grid: &PosQ) -> Opt<Q> {
+        match self {
+            Self::Complement { full } => binary_order_debit(order, full, schedules, grid),
+            Self::Premium { multiplier } => paid_award_debit(order, multiplier, schedules, grid),
+        }
+    }
+}
 
 /// Parameters of an order relevant to worst-case funding admission.
 #[derive(Clone, PartialEq, Eq)]
@@ -32,6 +104,72 @@ pub struct OrderSpec {
     pub limit: Q,
     pub least_fill: PosQ,
     pub price_tick: PosQ,
+}
+
+/// Bounds on a submitted order. A legal order may trade in smaller
+/// partial fills, so these cannot be folded into the execution lot.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SizeLimits {
+    pub base_minimum: Q,
+    pub quote_minimum: Q,
+    pub base_maximum: Opt<Q>,
+    pub quote_maximum: Opt<Q>,
+}
+
+/// Inclusive endpoints in counts of least fills. Empty iff first > last.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LotRange {
+    pub first: Q,
+    pub last: Q,
+}
+
+impl LotRange {
+    pub fn count(&self) -> Q {
+        self.last.sub(&self.first).add(&Q::one()).max(&Q::zero())
+    }
+
+    pub fn contains(&self, lots: &Q) -> bool {
+        le_q(&self.first, lots) && le_q(lots, &self.last) && on_whole(lots.floored().part)
+    }
+}
+
+impl SizeLimits {
+    pub fn quote_allowed(&self, quote: &Q) -> bool {
+        let within = match &self.quote_maximum {
+            Opt::Some { value } => le_q(quote, value),
+            Opt::None => true,
+        };
+        quote.is_positive() && within && le_q(&self.quote_minimum, quote)
+    }
+}
+
+fn cap_lots(lots: &Q, max: &Opt<Q>, unit: &PosQ) -> Q {
+    match max {
+        Opt::None => lots.clone(),
+        Opt::Some { value } => lots.min(&value.over(Sign::Pos, unit)),
+    }
+}
+
+/// Base size and depth are in the same native order quantity as the
+/// lot. Only the quote notional includes the contract multiplier.
+pub fn order_lots(
+    sizes: &SizeLimits,
+    lot: &PosQ,
+    units: &PosQ,
+    limit: &PosQ,
+    depth: &Q,
+) -> LotRange {
+    let quote = lot.times(units).times(limit);
+    let first = Q::one()
+        .max(&sizes.base_minimum.over(Sign::Pos, lot))
+        .max(&sizes.quote_minimum.over(Sign::Pos, &quote));
+    let lots = depth.over(Sign::Pos, lot);
+    let available = cap_lots(&lots, &sizes.base_maximum, lot);
+    let last = cap_lots(&available, &sizes.quote_maximum, &quote);
+    LotRange {
+        first: Rounding::Up.apply(&PosQ::one(), &first),
+        last: Rounding::Down.apply(&PosQ::one(), &last),
+    }
 }
 
 /// Exact worst-case cash debit and worst-case loss derived inside `#![no_std]` `exact::funding`.
@@ -1059,6 +1197,144 @@ mod tests {
 
     fn some(value: Q) -> Opt<Q> {
         Opt::Some { value }
+    }
+
+    #[test]
+    fn native_quantity_and_limit_notional_use_distinct_units() {
+        use super::{order_lots, SizeLimits};
+        // rows/evidence/fixtures/coinbase/rest_product_cde_future.json
+        let mut limits = SizeLimits {
+            base_minimum: Q::one(),
+            base_maximum: some(Q::from_u64(5_000)),
+            quote_minimum: Q::zero(),
+            quote_maximum: some(Q::from_u64(100_000_000)),
+        };
+        let price = PosQ::whole(PosMag::from_u64(100_000).expect("positive"));
+        let range = |sizes: &SizeLimits, depth| {
+            order_lots(sizes, &PosQ::one(), &quantum(100), &price, &Q::from_u64(depth))
+        };
+        let bids = range(&limits, 500_000);
+        assert!(bids.contains(&Q::one()));
+        assert!(bids.contains(&Q::from_u64(5_000)));
+        assert!(!bids.contains(&Q::from_u64(5_001)));
+        assert!(!bids.contains(&ratio(3, 2)));
+        assert!(range(&limits, 1).count() == Q::one());
+        limits.quote_minimum = Q::from_u64(1_001);
+        limits.quote_maximum = some(Q::from_u64(4_999_999));
+        let constrained = range(&limits, 5_000);
+        assert!(constrained.first == Q::from_u64(2));
+        assert!(constrained.last == Q::from_u64(4_999));
+        assert!(range(&limits, 1).count().is_zero());
+    }
+
+    #[test]
+    fn delivery_reserves_both_assets_and_charges_each_ticket_once() {
+        use super::{spot_exchange, spot_loss, spot_partition};
+        let mut order = OrderSpec {
+            side: Side::Sell,
+            limit: ratio(123, 100),
+            quantity: Q::from_u64(3),
+            least_fill: quantum(1),
+            price_tick: quantum(100),
+        };
+        let lot = Q::from_u64(2);
+        let grid = quantum(100);
+        let fees = [FeeSchedule::Zero, FeeSchedule::FlatTicket { fee: ratio(301, 100) }];
+        let settled = |o: &OrderSpec, net| {
+            let Opt::Some { value } = spot_partition(o, &lot, &fees, &grid, &Opt::None, net)
+                else { panic!("bounded flat ticket") };
+            value
+        };
+        let sale = settled(&order, true);
+        assert!(sale.reserve.base == Q::from_u64(6));
+        // First receipt 2.46 pays the 3.01 ticket. The next two are free.
+        assert!(sale.reserve.quote == ratio(55, 100));
+        assert!(sale.recovered_quote == ratio(492, 100));
+        assert!(spot_loss(&sale.reserve, &Opt::None) == Opt::None);
+        assert!(spot_loss(&sale.reserve, &some(Q::from_u64(4))) == some(ratio(455, 100)));
+        let gross = settled(&order, false);
+        assert!(gross.reserve.quote == ratio(301, 100));
+        assert!(gross.recovered_quote == ratio(738, 100));
+        assert!(gross.recovered_quote.sub(&gross.reserve.quote)
+            == sale.recovered_quote.sub(&sale.reserve.quote));
+        let Opt::Some { value } = spot_exchange(order.side, &order.quantity, &lot, &order.limit)
+            else { panic!("physical trade") };
+        assert!(value.base == sale.reserve.base.neg());
+        assert!(value.quote == gross.recovered_quote);
+        order.side = Side::Buy;
+        let buy = settled(&order, false);
+        assert!(buy.reserve.base.is_zero() && buy.recovered_quote.is_zero());
+        assert!(buy.reserve.quote == ratio(1039, 100));
+        assert!(spot_loss(&buy.reserve, &Opt::None) == some(buy.reserve.quote.clone()));
+        assert!(spot_loss(&buy.reserve, &some(Q::zero())) == Opt::None);
+    }
+
+    #[test]
+    fn sale_price_improvement_needs_same_fill_netting_or_a_hard_fee_cap() {
+        use super::spot_partition;
+        let mut order = OrderSpec {
+            side: Side::Sell, limit: Q::from_u64(2), quantity: Q::from_u64(4),
+            least_fill: quantum(1), price_tick: quantum(100),
+        };
+        let grid = quantum(100);
+        let fees = [FeeSchedule::Notional {
+            rate: ratio(1, 100), rounding: Rounding::Up, quantum: grid.clone()
+        }];
+        let evaluate = |o: &OrderSpec, high, net| {
+            spot_partition(o, &Q::one(), &fees, &grid, &high, net)
+        };
+        assert!(evaluate(&order, Opt::None, false) == Opt::None);
+        assert!(evaluate(&order, some(Q::one()), false) == Opt::None);
+        let Opt::Some { value } = evaluate(&order, some(Q::from_u64(5)), false)
+            else { panic!("capped sale") };
+        assert!(value.reserve.quote == ratio(20, 100));
+        assert!(value.recovered_quote == Q::from_u64(8));
+        let Opt::Some { value } = evaluate(&order, Opt::None, true)
+            else { panic!("netted sale") };
+        assert!(value.reserve.quote.is_zero());
+        for ticks in [200, 201, 202, 295, 300, 51001] {
+            let price = ratio(ticks,100);
+            let Opt::Some { value: fee } = fill_fee(&fees[0], &Q::one(), &price, &Q::one())
+                else { panic!("notional") };
+            assert!(!price.sub(&fee).mul(&order.quantity).sub(&value.recovered_quote).is_negative());
+        }
+        order.quantity = ratio(1,2);
+        assert!(evaluate(&order, Opt::None, true) == Opt::None);
+        order.quantity = Q::one();
+        order.limit = ratio(2001,1000);
+        assert!(evaluate(&order, Opt::None, true) == Opt::None);
+    }
+
+    #[test]
+    fn paid_award_scales_the_quote_once_and_cannot_write_an_uncovered_right() {
+        use super::AwardFunding;
+        use crate::certificate::Verdict;
+        use crate::conservation::claim_value;
+
+        let law = AwardFunding::Premium { multiplier: Q::from_u64(100) };
+        let mut order = OrderSpec {
+            side: Side::Buy,
+            quantity: Q::from_u64(3),
+            limit: ratio(17, 100),
+            least_fill: quantum(1),
+            price_tick: quantum(100),
+        };
+        let fees = [FeeSchedule::Zero, FeeSchedule::PerContract {
+            rate: ratio(65, 100),
+            rounding: Rounding::Up,
+            quantum: quantum(100),
+        }];
+        let grid = quantum(100);
+        assert!(law.debit(&order, &fees, &grid) == some(ratio(5295, 100)));
+        assert!(law.outlay(order.side, &order.limit) == some(Q::from_u64(17)));
+        let Verdict::Established { checked } = law.position(order.side, &order.quantity)
+        else { panic!("cash acquisition") };
+        assert!(claim_value(&checked, &Q::zero()).is_zero());
+        assert!(claim_value(&checked, &ratio(10003, 3)) == Q::from_u64(10003));
+        order.side = Side::Sell;
+        assert!(law.debit(&order, &fees, &grid) == Opt::None);
+        assert!(law.outlay(order.side, &order.limit) == Opt::None);
+        assert!(matches!(law.position(order.side, &order.quantity), Verdict::Rejected { .. }));
     }
 
     fn kalshi_least_fill(price: &Q) -> Q {

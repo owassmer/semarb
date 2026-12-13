@@ -86,9 +86,11 @@ struct Trade<'a> {
 #[derive(Deserialize)]
 struct Product<'a> {
     #[serde(borrow)]
-    id: Option<Cow<'a, str>>,
+    id: Cow<'a, str>,
     #[serde(borrow)]
-    status: Option<Cow<'a, str>>,
+    status: Cow<'a, str>,
+    #[serde(flatten)]
+    terms: serde_json::Map<String, serde_json::Value>,
 }
 
 // At most 19 unsigned digits and 19 fractional places: 10^19 fits u64.
@@ -312,27 +314,25 @@ pub(super) fn decode(
             }
             "status" => {
                 for p in block.products.into_iter().flatten() {
-                    let Some(pid) = p.id else { continue };
-                    let status = p
-                        .status
-                        .ok_or_else(|| err("status product missing status"))?;
-                    let kind = match status.as_ref() {
-                        "online" => LifecycleKind::Activated,
+                    let pid = p.id.as_ref();
+                    let status = p.status.as_ref();
+                    let kind = match status {
+                        "online" | "limit_only" | "post_only" => LifecycleKind::Activated,
                         "delisted" | "internal" => LifecycleKind::Closed,
-                        "offline" | "limit_only" | "post_only" | "cancel_only" => {
-                            LifecycleKind::Halted
-                        }
+                        "offline" | "cancel_only" => LifecycleKind::Halted,
                         other => {
                             return Err(err(&format!(
                                 "unhandled Coinbase product status {other:?}"
                             )))
                         }
                     };
+                    let terms = serde_json::Value::Object(p.terms);
+                    super::declare_product(channel, &mut events, &terms, pid, Some(status))?;
                     events.push(Event::LifecycleSignal {
                         origin: ORIGIN.into(),
-                        target: listing(&pid),
+                        target: listing(pid),
                         kind,
-                        detail: status.into_owned(),
+                        detail: p.status.into_owned(),
                         effective_at: None,
                     });
                 }

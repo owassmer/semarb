@@ -199,9 +199,58 @@
           "file": "sources/199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9.md",
           "from": "There is one order book per market, expressed in instrument (YES) terms.",
           "through": "SELL q NO @ p ≡ BUY q YES @ (1 − p)"
+        },
+        {
+          "doc_key": "pmus_orders_data_model",
+          "sha256": "199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9",
+          "file": "sources/199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9.md",
+          "from": "Positive USD principal in the instrument's fixed-point price scale.",
+          "through": "Positive USD principal in the instrument's fixed-point price scale."
+        },
+        {
+          "doc_key": "pmus_collateral_and_margin",
+          "sha256": "a9219a064e721606ecae9414657b314d8a226340541039445e146d956df4a35a",
+          "file": "sources/a9219a064e721606ecae9414657b314d8a226340541039445e146d956df4a35a.md",
+          "from": "Winners receive",
+          "through": "per contract**"
+        },
+        {
+          "doc_key": "pmus_markets_api_overview",
+          "sha256": "e0028f0b24438e2f64c782da1efc8eb605aabbb71029bb42ef301d236d93c17c",
+          "file": "sources/e0028f0b24438e2f64c782da1efc8eb605aabbb71029bb42ef301d236d93c17c.md",
+          "from": "Filter markets with an end/expiration date on or after this timestamp",
+          "through": "Filter markets with an end/expiration date on or after this timestamp"
+        },
+        {
+          "doc_key": "pmus_stream_mktdata",
+          "sha256": "e44cc8582b29f8bc18ac34b7ac3c3a905cf988a4d4f49ceee684d276dda98c09",
+          "file": "sources/e44cc8582b29f8bc18ac34b7ac3c3a905cf988a4d4f49ceee684d276dda98c09.md",
+          "from": "An instrument moves to this state when its Expiration Date/Time is reached.",
+          "through": "no new orders can be entered."
+        },
+        {
+          "doc_key": "pmus_markets_api_overview",
+          "sha256": "e0028f0b24438e2f64c782da1efc8eb605aabbb71029bb42ef301d236d93c17c",
+          "file": "sources/e0028f0b24438e2f64c782da1efc8eb605aabbb71029bb42ef301d236d93c17c.md",
+          "from": "End of the measurement window, i.e. the settlement instant.",
+          "through": "End of the measurement window, i.e. the settlement instant."
+        },
+        {
+          "doc_key": "pmus_crypto_faqs",
+          "sha256": "ca2f795f5a12bda02d8eebe6822d2e57f92aebf961ef90cbcf683b1ce3f70931",
+          "file": "sources/ca2f795f5a12bda02d8eebe6822d2e57f92aebf961ef90cbcf683b1ce3f70931.md",
+          "from": "Trading ends at the settlement instant regardless.",
+          "through": "Trading ends at the settlement instant regardless."
+        },
+        {
+          "doc_key": "pmus_crypto_faqs",
+          "sha256": "ca2f795f5a12bda02d8eebe6822d2e57f92aebf961ef90cbcf683b1ce3f70931",
+          "file": "sources/ca2f795f5a12bda02d8eebe6822d2e57f92aebf961ef90cbcf683b1ce3f70931.md",
+          "from": "Only One-Touch markets.",
+          "through": "trading stops."
         }
       ],
-      "why": "Polymarket US event contracts are binary $1.00-settlement contracts quoted on the YES side (`BUY q NO @ p == SELL q YES @ (1 - p)`). Tick (`orderPriceMinTickSize`) and lot (`minimumTradeQty`) come strictly from each market payload.",
+      "why": "Polymarket US event contracts are binary $1.00-settlement contracts quoted on the YES side (`BUY q NO @ p == SELL q YES @ (1 - p)`). Tick (`orderPriceMinTickSize`) and lot (`minimumTradeQty`) come strictly from each market payload. Order entry ends by the declared expiration or earlier venue closure. Asset-price markets stop trading at the measurement window end, subject to earlier One-Touch settlement. The later instrument expiration allows time for resolution.",
       "scope": {
         "role": null,
         "when": []
@@ -212,7 +261,32 @@
         "full_payout": "1",
         "contract_size": null,
         "short_unbounded": false,
-        "admits_sell": true
+        "admits_sell": true,
+        "settlement_currency": "USD",
+        "trading_close": [
+          {
+            "field": "end_date",
+            "when": [
+              {
+                "term": "schedule_basis",
+                "in": [
+                  "expiration"
+                ]
+              }
+            ]
+          },
+          {
+            "field": "window_end",
+            "when": [
+              {
+                "term": "schedule_basis",
+                "in": [
+                  "asset_window"
+                ]
+              }
+            ]
+          }
+        ]
       }
     },
     {
@@ -244,7 +318,7 @@
         "kind": "order_endpoints",
         "transport": "http1_tls",
         "default_host": "api.polymarket.us",
-        "ack_channel": null,
+        "ack_channel": "order/entry-receipt",
         "idempotency_body_keys": ["clientOrderId", "client_order_id"],
         "endpoints": [
           { "method": "POST", "path": "/v1/orders", "is_cancel": false },

@@ -1,5 +1,5 @@
 //! Shadow-only native forecast journal. All conclusions use physical WAL receipts.
-use desk::settlement::journal::{Issuer, Journal};
+use desk::settlement::journal::{Entry, Issuer, Journal};
 use desk::settlement::score::{LogLoss, Score};
 use exact::schema::BookLevel;
 use latent::Latent;
@@ -7,6 +7,41 @@ use proposer::q_to_ratio_string as ratio;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use tape::blob::digest_hex;
+
+fn evidence_path(entry: &Entry) -> Result<Vec<Value>, String> {
+    let issued = &entry.forecast;
+    let effects = entry.effects.effects();
+    let receipts = std::iter::once(entry.issue.seq)
+        .chain(entry.resolved.iter().flatten().map(|(seq, _)| *seq))
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut path = Vec::new();
+    for receipt in receipts {
+        let cut = receipt.checked_add(1).ok_or("evidence cut overflow")?;
+        let visible = entry.revealed(cut)?;
+        let mass = visible
+            .mass(&issued.probabilities)
+            .map_err(|e| e.to_string())?;
+        let mut activations = serde_json::Map::new();
+        for id in &effects {
+            let event = std::collections::BTreeMap::from([(*id, true)]);
+            let range = entry
+                .effects
+                .bounds(&visible, &issued.probabilities, &event)?;
+            activations.insert(
+                digest_hex(id),
+                json!(range.map(|(lo, hi)| [ratio(&lo), ratio(&hi)])),
+            );
+        }
+        path.push(json!({
+            "cut":cut,
+            "joint_rows":visible.rows().collect::<Vec<_>>(),
+            "issued_mass":ratio(&mass),
+            "activation_bounds":activations
+        }));
+    }
+    Ok(path)
+}
+
 fn level(l: &BookLevel) -> Value {
     json!({"price":ratio(&l.price),"size":ratio(&l.qty)})
 }
@@ -92,7 +127,15 @@ pub fn run(cmd: &str, args: &[String]) -> Result<(), String> {
                 let issue = &entry.issue;
                 let books:Vec<_>=entry.markets.iter().map(|m|json!({"claim":m.claim,"origin":m.origin,"seq":m.seq,"bid":m.bid.as_ref().map(level),"ask":m.ask.as_ref().map(level)})).collect();
                 let mut report = json!({"manifest_sha256":digest_hex(&issue.manifest_sha256),"issued_seq":issue.seq,"issued_wall_ns":issue.wall_ns,"manifest":issue.manifest,"books":books,"first_usable":entry.first_usable,"resolved":entry.resolved.iter().map(|r|r.as_ref().map(|(seq,q)|json!([seq,ratio(q)]))).collect::<Vec<_>>()});
-                if let Some(grades) = entry.scoring_grade() {
+                if issue
+                    .manifest
+                    .observation
+                    .as_ref()
+                    .is_none_or(|o| o.menu.as_ref().is_none_or(|m| m.residual_grade.is_none()))
+                {
+                    report["evidence_path"] = json!(evidence_path(entry)?);
+                }
+                if let Some(grades) = entry.scoring_grade()? {
                     let score = Score::joint(&entry.forecast, &grades, terms)?;
                     report["joint"] = score_json(score);
                     if let Some(market) = &issue.manifest.market {

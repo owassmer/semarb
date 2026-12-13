@@ -45,6 +45,11 @@ pub(crate) struct Transfer {
     pub late_or_rejected: String,
     pub displacement: String,
     pub unpaid_at_horizon: String,
+    /// Separate deterioration allowance for the observed, same-treatment
+    /// whole-action event. Its presence prospectively registers both
+    /// sparse confidence sequences; omission preserves the original bets.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paid_drift: Option<String>,
     /// Upper incremental value lost to carry and displaced opportunities
     /// in the common native unit (on hold, never recycled into spendable cash).
     pub opportunity_cost: String,
@@ -77,9 +82,63 @@ impl Transfer {
         if let Some(c) = &self.corroboration {
             c.check(self, h)?;
         }
+        if let Some(raw) = &self.paid_drift {
+            let drift = number(raw)?;
+            if drift.is_negative() || drift.sub(&Q::one()).is_positive() {
+                return Err("invalid same-treatment release drift".into());
+            }
+        }
         self.discount().map(|_| ())
     }
+    /// Supremum with perfect observations and all pin requirements met.
+    /// This is a diagnostic about the protocol, never an empirical floor.
+    pub(in crate::settlement) fn ceilings(&self) -> Result<Value, String> {
+        let discount = self.discount()?;
+        let public = Q::one().sub(&discount).max(&Q::zero());
+        let sequenced = self.discount_for(std::iter::empty())?;
+        let sequenced_ceiling = Q::one().sub(&sequenced).max(&Q::zero());
+        let paid = self
+            .paid_drift
+            .as_deref()
+            .map(number)
+            .transpose()?
+            .map(|drift| Q::one().sub(&drift));
+        let ceiling = match &paid {
+            Some(p) => sequenced_ceiling.max(p),
+            None => sequenced_ceiling.clone(),
+        };
+        let route = |cost: &Q, limit: &Q| {
+            json!({
+                "discount":ratio(cost), "ceiling":ratio(limit),
+                "can_earn_positive_completion_without_paid_history":limit.is_positive()
+            })
+        };
+        Ok(json!({
+            "with_receipt_clock":route(&discount, &public),
+            "without_receipt_clock":route(&sequenced, &sequenced_ceiling),
+            "lower_without_trials":"0",
+            "paid_ceiling":paid.as_ref().map(ratio), "completion_ceiling":ratio(&ceiling),
+            "can_earn_positive_completion":ceiling.is_positive()
+        }))
+    }
+
     pub(crate) fn discount(&self) -> Result<Q, String> {
+        self.discount_for(
+            self.receipt_clock
+                .iter()
+                .flat_map(|c| c.origins.iter().map(String::as_str)),
+        )
+    }
+    /// The ordered-delivery premise applies once to a basket referencing
+    /// any of its origins. Unrelated publisher-sequenced routes avoid it.
+    pub(crate) fn discount_for<'a>(
+        &self,
+        mut origins: impl Iterator<Item = &'a str>,
+    ) -> Result<Q, String> {
+        let clock = self
+            .receipt_clock
+            .as_ref()
+            .filter(|c| origins.any(|o| c.origins.contains(o)));
         [
             &self.drift,
             &self.late_or_rejected,
@@ -87,7 +146,7 @@ impl Transfer {
             &self.unpaid_at_horizon,
         ]
         .into_iter()
-        .chain(self.receipt_clock.iter().map(|c| &c.violation))
+        .chain(clock.map(|c| &c.violation))
         .try_fold(Q::zero(), |a, x| {
             let q = number(x)?;
             if q.is_negative() || q.compare(&Q::one()) == Cmp::Greater {
@@ -147,12 +206,13 @@ pub(super) fn joint_tag(tags: &[String]) -> Result<String, String> {
         serde_json::to_string(tags).map_err(|e| e.to_string())?
     ))
 }
-type Incidence = BTreeMap<String, (String, view::Key)>;
+type Incidence = BTreeMap<String, usize>;
 struct Commitment {
     start: u64,
     wall: u64,
     run: u64,
     horizon: u64,
+    registration_rank: u64,
     alpha: Q,
     transfer: Transfer,
     protocol: [u8; 32],
@@ -172,6 +232,8 @@ pub(crate) struct Panel {
     issues: BTreeMap<u64, Commitment>,
 }
 pub(crate) struct Transport {
+    pub(in crate::settlement) public: Experiment,
+    pub(in crate::settlement) paid: Option<Experiment>,
     pub mass: Q,
     pub horizon: u64,
     pub deadline: u64,
@@ -180,6 +242,88 @@ pub(crate) struct Transport {
     pub alpha: Q,
     pub treatment: [u8; 32],
     pub start: u64,
+}
+/// Frozen sample and allocation for one intervention and one observation
+/// channel. A projection never adds an observation to the panel.
+pub(in crate::settlement) struct Experiment {
+    pub n: u64,
+    pub hits: u64,
+    pub alpha: Q,
+    pub sparse: bool,
+    pub discount: Q,
+    pub applicable: bool,
+    pub mass: Q,
+}
+
+impl Experiment {
+    pub fn ceiling(&self) -> Q {
+        if self.applicable {
+            Q::one().sub(&self.discount).max(&Q::zero())
+        } else {
+            Q::zero()
+        }
+    }
+
+    pub fn next(&self, hit: bool) -> Result<Q, String> {
+        if self.ceiling().is_zero() {
+            return Ok(Q::zero());
+        }
+        let n = self.n.checked_add(1).ok_or("trial count overflow")?;
+        let hits = self
+            .hits
+            .checked_add(u64::from(hit))
+            .ok_or("hit count overflow")?;
+        let estimate = if self.sparse {
+            success::sparse
+        } else {
+            success::bound
+        };
+        Ok(estimate(n, hits, &self.alpha)?
+            .sub(&self.discount)
+            .max(&Q::zero()))
+    }
+}
+
+impl Transport {
+    /// Two simultaneous lower bounds for one whole-action event. Taking
+    /// their maximum neither adds probabilities nor assumes independence.
+    pub(crate) fn include_paid(
+        &mut self,
+        lower: Q,
+        drift: Q,
+        pinned: bool,
+        mut row: Value,
+    ) -> Result<(), String> {
+        let paid = if pinned {
+            lower.sub(&drift).max(&Q::zero())
+        } else {
+            Q::zero()
+        };
+        let n = row["n"].as_u64().ok_or("missing recovery trial count")?;
+        let hits = row["hits"]
+            .as_u64()
+            .ok_or("missing recovery success count")?;
+        let alpha = number(row["alpha"].as_str().ok_or("missing recovery risk")?)?;
+        if hits > n || !alpha.is_positive() || !Q::one().sub(&alpha).is_positive() {
+            return Err("inconsistent recovery evidence".into());
+        }
+        self.paid = Some(Experiment {
+            n,
+            hits,
+            alpha,
+            sparse: true,
+            discount: drift,
+            applicable: pinned,
+            mass: paid.clone(),
+        });
+        row["pinned_before_issue"] = json!(pinned);
+        row["completion_lower"] = json!(ratio(&paid));
+        self.mass = self.mass.max(&paid);
+        self.receipt["paid"] = row;
+        self.receipt["basis"] = json!("maximum of simultaneous public-transfer and full keeper recovery floors; conditional on registered drift, not certification");
+        self.receipt["completion_lower"] = json!(ratio(&self.mass));
+        Ok(())
+    }
 }
 impl Panel {
     pub(crate) fn crosses_lease(
@@ -264,9 +408,13 @@ impl Panel {
         let Some(design) = plan.responses(obs, &m.domain)? else {
             return Ok(());
         };
-        let Some(transfer) = design.transport else {
+        if design.transport.is_none() {
             return Ok(());
-        };
+        }
+        let incidence = native
+            .then(|| design.book_groups(desk.view(), &m.domain))
+            .transpose()?;
+        let transfer = design.transport.ok_or("missing transfer")?;
         transfer.check(design.horizon_ns)?;
         let until = now
             .checked_add(transfer.arrival_ns)
@@ -304,12 +452,13 @@ impl Panel {
             alpha
         };
         let mut c = Commitment {
-            native: native.then(Incidence::new),
+            native: incidence,
             sweep,
             start: now,
             wall,
             run: run.ok_or("no run for transport")?,
             horizon: design.horizon_ns,
+            registration_rank: rank,
             // The other half of a sweep plan pays for the countable
             // family of sub-maximum quantities, in sizes.rs.
             alpha: if sweep {
@@ -353,6 +502,19 @@ impl Panel {
                 )
             } else {
                 c.transfer.trial_id(id, &b.legs, &m)?
+            };
+            let deliveries = b
+                .legs
+                .iter()
+                .filter_map(|leg| leg.delivery.as_ref())
+                .collect::<Vec<_>>();
+            let id = if deliveries.is_empty() {
+                id
+            } else {
+                sha256_bytes(
+                    &serde_json::to_vec(&("delivery terms v1", id, deliveries))
+                        .map_err(|e| e.to_string())?,
+                )
             };
             // Charge each new rank/shape once before it produces a label.
             // Sum 1/[k(k+1)] over all first appearances is one, even if
@@ -429,26 +591,10 @@ impl Panel {
                 cohort.trials.push(row);
                 start
             };
-            if let (Some(incidence), Ok(rows)) = (&mut c.native, &binding) {
-                if let [(instruction, Liquidity::Marketable)] = rows.as_slice() {
-                    use exact::name::{Agreement, Scoped};
-                    let key = &instruction.listing;
-                    let view = desk.view();
-                    let id = Agreement::of(Scoped::of(&key.0, &key.1));
-                    let book = view
-                        .execution_book(
-                            &instruction.origin,
-                            &id,
-                            &view.current_utc().ok_or("missing exposure clock")?,
-                        )
-                        .ok_or("missing exposure book")?;
-                    incidence.insert(
-                        b.tag.clone(),
-                        (
-                            instruction.origin.clone(),
-                            view::scoped_key(book.authority.listing.id()),
-                        ),
-                    );
+            if let Some(incidence) = &mut c.native {
+                if !matches!(&binding, Ok(rows) if matches!(rows.as_slice(), [(_, Liquidity::Marketable)]))
+                {
+                    incidence.remove(&b.tag);
                 }
             }
             if c.arms
@@ -537,7 +683,14 @@ impl Panel {
                 ))
                 .map_err(|e| e.to_string())?,
             );
-            let id = if c.transfer.corroboration.is_some() {
+            let id = if c.transfer.corroboration.is_some()
+                || issue
+                    .manifest
+                    .observation
+                    .as_ref()
+                    .and_then(|o| o.menu.as_ref())
+                    .is_some_and(|menu| !menu.deliveries.is_empty())
+            {
                 let constituents = labels.iter().map(|l| c.arms[l].id).collect::<Vec<_>>();
                 sha256_bytes(&serde_json::to_vec(&(id, constituents)).map_err(|e| e.to_string())?)
             } else {
@@ -553,6 +706,9 @@ impl Panel {
                     id: &id,
                     weight: &weight,
                     observation_ns: &c.transfer.observation_ns(),
+                    discount: c
+                        .transfer
+                        .discount_for(action.legs.iter().map(|l| l.origin.as_str()))?,
                     rules,
                 },
             );
@@ -605,6 +761,13 @@ impl Panel {
                 id,
                 weight,
                 observation_ns,
+                discount: c.transfer.discount_for(
+                    binding
+                        .as_ref()
+                        .map_err(Clone::clone)?
+                        .iter()
+                        .map(|(o, _)| o.origin.as_str()),
+                )?,
                 rules,
             },
         )
@@ -636,10 +799,9 @@ impl Panel {
             if c.plan != current.plan
                 || c.protocol != current.protocol
                 || !labels.iter().all(|l| {
-                    c.arms.get(l).is_some_and(|a| {
-                        (!current.sweep && current.transfer.corroboration.is_none())
-                            || current.arms.get(l).is_some_and(|b| a.id == b.id)
-                    })
+                    c.arms
+                        .get(l)
+                        .is_some_and(|a| current.arms.get(l).is_some_and(|b| a.id == b.id))
                 })
             {
                 continue;
@@ -693,6 +855,7 @@ struct Sample<'a> {
     weight: &'a Q,
     observation_ns: &'a u64,
     rules: Vec<&'a Liquidity>,
+    discount: Q,
 }
 impl Commitment {
     fn price(
@@ -708,19 +871,35 @@ impl Commitment {
             weight,
             observation_ns,
             rules,
+            discount,
         } = sample;
         if rows.iter().any(|t| t.observed_at > cut) {
             return Err("unresolved exposure at forecast cut".into());
         }
         let pinned = pins.binary_search(&c.plan).is_ok();
         let alpha = c.alpha.mul(weight);
-        let average = success::lower(rows, *id, c.plan, *observation_ns, &alpha)?;
+        // The public half and observed-treatment half are simultaneous
+        // bounds on the SAME event. Feedback.evaluate has its own separate
+        // test budget from registration. The original estimator is immutable.
+        let (n, hits) = success::population(rows, *id, c.plan, *observation_ns)?;
+        let sparse = c.transfer.paid_drift.is_some();
+        let share = if sparse {
+            proposer::qmath::q_div(&alpha, &Q::from_u64(2)).map_err(|e| e.to_string())?
+        } else {
+            alpha.clone()
+        };
+        let average = if sparse {
+            success::sparse(n, hits, &share)?
+        } else {
+            success::bound(n, hits, &share)?
+        };
         // Frechet lower bound on the intersection, not an independence
         // product. Corroborated transfers need a precommitted policy pin.
-        let mass = if c.transfer.corroboration.is_some() && !pinned {
-            Q::zero()
+        let applicable = c.transfer.corroboration.is_none() || pinned;
+        let mass = if applicable {
+            average.sub(&discount).max(&Q::zero())
         } else {
-            average.sub(&c.transfer.discount()?).max(&Q::zero())
+            Q::zero()
         };
         let deadline = c
             .start
@@ -731,18 +910,34 @@ impl Commitment {
             .checked_add(c.transfer.write_ns)
             .ok_or("write wall overflow")?;
         let mut receipt = json!({"basis":"conditional on the ordered public execution event and explicit transfer; not a certified fill","liquidity":rules,"observation_ns":observation_ns,"pinned":pinned,"plan":c.plan,"protocol":c.protocol,"estimator":c.estimator,"violations":c.transfer,"alpha":ratio(&alpha),"trials":rows.len(),"covered":rows.iter().filter(|r|r.success).count(),"historical_average_lower":ratio(&average),"completion_lower":ratio(&mass),"start_ns":c.start,"horizon_ns":c.horizon});
+        receipt["registration_rank"] = json!(c.registration_rank);
+        if sparse {
+            receipt["sparse"] =
+                json!({"public_alpha":ratio(&share),"paid_alpha":ratio(&share),"n":n,"hits":hits});
+            receipt["public_completion_lower"] = json!(ratio(&mass));
+        }
         if let Some(proof) = &c.transfer.corroboration {
             receipt["witness"] = json!({
                 "event":"whole physical depth through arrival and compatible external print on every ladder",
                 "unsigned_permitted":proof.allow_unsigned,
                 "through_ns":proof.matched_by_ns,
                 "eligible_arm":id,
-                "tail_budget":ratio(&c.transfer.discount()?),
+                "tail_budget":ratio(&discount),
                 "model_status":if pinned {"pinned conditional assumptions"} else {"unapproved; no mass"},
                 "customer_release_observed":false
             });
         }
         Ok(Transport {
+            public: Experiment {
+                n,
+                hits,
+                alpha: share,
+                sparse,
+                discount,
+                applicable,
+                mass: mass.clone(),
+            },
+            paid: None,
             mass,
             horizon: c.horizon,
             deadline,
@@ -758,6 +953,31 @@ impl Commitment {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn intervention_projections_require_exposure_and_account_for_full_discount(
+    ) -> Result<(), String> {
+        let mut experiment = Experiment {
+            n: 0,
+            hits: 0,
+            alpha: number("1/64")?,
+            sparse: true,
+            discount: Q::one(),
+            applicable: true,
+            mass: Q::zero(),
+        };
+        assert!(experiment.next(true)?.is_zero());
+        experiment.discount = number("1/512")?;
+        experiment.applicable = false;
+        assert!(experiment.next(true)?.is_zero());
+        experiment.applicable = true;
+        assert!(experiment.next(false)?.is_zero());
+        assert!(experiment.next(true)? == number("1/512")?);
+        assert!(experiment.n == 0 && experiment.mass.is_zero());
+        experiment.sparse = false;
+        assert!(experiment.next(true)?.is_zero());
+        Ok(())
+    }
+
     #[test]
     fn exogenous_coverage_does_not_require_a_paid_arm() {
         let tag = "complete";
@@ -775,9 +995,30 @@ mod tests {
             late_or_rejected: "0.02".into(),
             displacement: "0.01".into(),
             unpaid_at_horizon: "0.01".into(),
+            paid_drift: None,
             opportunity_cost: "0".into(),
         };
         transfer.check(7).unwrap();
+        let mut priced = transfer.clone();
+        priced.receipt_clock = Some(ReceiptClock {
+            origins: BTreeSet::from(["ordered".into()]),
+            max_lag_ns: 1,
+            violation: "1".into(),
+        });
+        priced.check(7).unwrap();
+        let limits = priced.ceilings().unwrap();
+        assert_eq!(limits["without_receipt_clock"]["ceiling"], "19/20");
+        assert_eq!(limits["with_receipt_clock"]["ceiling"], "0");
+        let field = "can_earn_positive_completion_without_paid_history";
+        assert_eq!(limits["without_receipt_clock"][field], true);
+        assert_eq!(limits["with_receipt_clock"][field], false);
+        assert!(priced.discount_for(["other"].into_iter()).unwrap() == number("1/20").unwrap());
+        assert!(
+            priced
+                .discount_for(["other", "ordered", "ordered"].into_iter())
+                .unwrap()
+                == number("21/20").unwrap()
+        );
         assert!(transfer.check(4).is_err());
         p.issues.insert(
             302,
@@ -786,6 +1027,7 @@ mod tests {
                 wall: 600,
                 run: 13,
                 horizon: 7,
+                registration_rank: 2,
                 alpha: number("0.005").unwrap(),
                 transfer,
                 protocol: [2; 32],
@@ -815,6 +1057,7 @@ mod tests {
             })
             .collect();
         let a = p.estimate(302, tag, 300, 13, &[plan]).unwrap();
+        assert_eq!(a.receipt["registration_rank"], 2);
         assert!(a.mass.sub(&number("0.8").unwrap()).is_positive());
         assert!(a.mass.compare(&number("0.95").unwrap()) == Cmp::Less);
         assert_eq!(a.deadline, 502);
@@ -867,11 +1110,44 @@ mod tests {
         let matched = p.estimate(302, tag, 300, 13, &[plan]).unwrap();
         assert!(matched.mass == a.mass);
         assert_eq!(matched.receipt["witness"]["through_ns"], 5);
+        let transfer = &mut p.issues.get_mut(&302).unwrap().transfer;
+        transfer.paid_drift = Some("2".into());
+        assert!(transfer.check(7).is_err());
+        transfer.paid_drift = Some("1".into());
+        transfer.check(7).unwrap();
+        let mut sparse = p.estimate(302, tag, 300, 13, &[plan]).unwrap();
+        assert!(sparse.mass.is_positive()); // No past paid order required.
+        assert_eq!(sparse.receipt["sparse"]["public_alpha"], "1/400");
+        assert_eq!(sparse.receipt["sparse"]["hits"], 100);
+        let before = sparse.mass.clone();
+        let (lower, row) = crate::execution::Feedback::default()
+            .paid_bound(id, plan, (300, 302), sparse.horizon, &sparse.public.alpha)
+            .unwrap();
+        sparse.include_paid(lower, Q::one(), true, row).unwrap();
+        assert_eq!(sparse.receipt["paid"]["n"], 0);
+        assert_eq!(sparse.receipt["paid"]["alpha"], "1/800");
+        assert_eq!(sparse.receipt["paid"]["completion_lower"], "0");
+        assert!(sparse.mass == before);
         p.issues.get_mut(&302).unwrap().transfer.displacement = "1".into();
-        assert!(p
-            .estimate(302, tag, 300, 13, &[plan])
-            .unwrap()
-            .mass
-            .is_zero());
+        let mut paid = p.estimate(302, tag, 300, 13, &[plan]).unwrap();
+        assert!(paid.mass.is_zero());
+        let half = number("1/2").unwrap();
+        let sample = json!({"n":8,"hits":8,"alpha":"1/64"});
+        assert!(paid
+            .include_paid(half.clone(), Q::zero(), true, json!({}))
+            .is_err());
+        paid.include_paid(half.clone(), Q::zero(), false, sample.clone())
+            .unwrap();
+        assert!(paid.mass.is_zero());
+        paid.include_paid(half.clone(), number("1/8").unwrap(), true, sample.clone())
+            .unwrap();
+        assert_eq!(paid.receipt["completion_lower"], "3/8");
+        assert_eq!(paid.receipt["public_completion_lower"], "0");
+        let mut combined = sparse;
+        let public = combined.mass.clone();
+        combined
+            .include_paid(half, Q::zero(), true, sample)
+            .unwrap();
+        assert!(combined.mass == public);
     }
 }

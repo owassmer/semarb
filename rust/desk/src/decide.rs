@@ -17,20 +17,20 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-use exact::amount::Rounding;
 use exact::certificate::{
     check_executable_grid, check_fills_against_fee_schedules, check_partial_fill_exposure,
     check_pool_funding, CertConditioningWitness, CertFill, CertInstrumentBook, CertPoolBalance,
     CertPoolEntry, RejectReason, Verdict, WitnessKind, WitnessLoc,
 };
-use exact::fees::{fill_fee, raw_quadratic_fee, FeeSchedule};
+use exact::fees::{raw_quadratic_fee, FeeSchedule};
 use exact::funding::{binary_order_debit, linear_order_bounds, LossRoom, OrderSpec};
 use exact::instant::UtcInstant;
 use exact::name::{Agreement, Asset, Scoped};
-use exact::num::{Cmp, Int, Mag, PosMag, PosQ, Sign, Q};
+use exact::num::{Cmp, Int, PosMag, PosQ, Sign, Q};
 use exact::opt::Opt;
 use exact::payout::Paid;
 use exact::schema::{ParamValue, Side};
+pub use intake::order_wire::format_q_decimal_ceil;
 use intake::order_wire::{encode_order_submission, OutboundOrderIntent, TimeInForce};
 use latent::{Latent, LatentState, Paid as LatentPaid, Payout};
 use proposer::qmath::{reject_reason_name, witness_kind_name, witness_loc_string};
@@ -58,74 +58,6 @@ fn lt_q(a: &Q, b: &Q) -> bool {
 
 fn gt_q(a: &Q, b: &Q) -> bool {
     matches!(a.compare(b), Cmp::Greater)
-}
-
-fn format_mag_ascii(m: &Mag) -> String {
-    if m.is_zero() {
-        return "0".to_owned();
-    }
-    let ten = PosMag::from_u64(10).expect("10 != 0");
-    let mut digits = Vec::new();
-    let mut cur = m.clone();
-    while !cur.is_zero() {
-        let dr = cur.div_rem(&ten);
-        let d = match dr.rem {
-            Mag::Small { value } => u8::try_from(value).expect("digit < 10"),
-            Mag::Wide { .. } => unreachable!("mod 10 fits u64"),
-        };
-        digits.push(b'0' + d);
-        cur = dr.quot;
-    }
-    digits.reverse();
-    String::from_utf8(digits).expect("ascii digits")
-}
-
-/// Format a non-negative exact rational `q` rounded UP (`Rounding::Up`) to `decimals` fixed
-/// decimal places using pure integer arithmetic (zero floats).
-pub fn format_q_decimal_ceil(q: &Q, decimals: u32) -> Result<String, String> {
-    if q.is_negative() {
-        return Err("format_q_decimal_ceil requires non-negative Q".to_owned());
-    }
-    let mut scale_u64 = 1u64;
-    for _ in 0..decimals {
-        scale_u64 = scale_u64
-            .checked_mul(10)
-            .ok_or_else(|| "decimal scale overflow".to_owned())?;
-    }
-    let scale_pos = PosMag::from_u64(scale_u64).expect("power of ten != 0");
-    let quantum = PosQ::unit_fraction(scale_pos.clone());
-    let aligned = Rounding::Up.apply(&quantum, q);
-    let scaled_q = aligned.mul(&Q::from_u64(scale_u64));
-    let whole_mag = match scaled_q.floored().floor {
-        Int::Zero => Mag::zero(),
-        Int::Of {
-            sign: Sign::Pos,
-            mag,
-        } => mag.into_mag(),
-        Int::Of {
-            sign: Sign::Neg, ..
-        } => {
-            return Err("unexpected negative scaled value".to_owned());
-        }
-    };
-    if decimals == 0 {
-        return Ok(format_mag_ascii(&whole_mag));
-    }
-    let dr = whole_mag.div_rem(&scale_pos);
-    let int_part = format_mag_ascii(&dr.quot);
-    let frac_raw = format_mag_ascii(&dr.rem);
-    let pad = usize::try_from(decimals).expect("decimals fits usize");
-    let frac_part = if frac_raw.len() < pad {
-        let mut s = String::new();
-        for _ in 0..(pad - frac_raw.len()) {
-            s.push('0');
-        }
-        s.push_str(&frac_raw);
-        s
-    } else {
-        frac_raw
-    };
-    Ok(format!("{int_part}.{frac_part}"))
 }
 
 /// Floor `weight` toward zero onto whole multiples of `least`.
@@ -212,7 +144,7 @@ pub fn level_economic_fee_per_ct(terms: &VenueTerms, price: &Q) -> Option<Q> {
             rate, rebate_rate, ..
         } => {
             let Opt::Some { value: raw } =
-                raw_quadratic_fee(rate, &Q::one(), price, &terms.full_payout)
+                raw_quadratic_fee(rate, &Q::one(), price, terms.full_payout.as_ref()?)
             else {
                 return None;
             };
@@ -220,7 +152,7 @@ pub fn level_economic_fee_per_ct(terms: &VenueTerms, price: &Q) -> Option<Q> {
         }
         FeeSchedule::QuadraticAccumulator { rate, .. } => {
             let Opt::Some { value: raw } =
-                raw_quadratic_fee(rate, &Q::one(), price, &terms.full_payout)
+                raw_quadratic_fee(rate, &Q::one(), price, terms.full_payout.as_ref()?)
             else {
                 return None;
             };
@@ -235,12 +167,7 @@ pub fn level_economic_fee_per_ct(terms: &VenueTerms, price: &Q) -> Option<Q> {
         | FeeSchedule::MinTicketNotional { .. }
         | FeeSchedule::TieredNotional { .. }
         | FeeSchedule::CarryFinancing { .. }) => {
-            let unit_qty = if terms.is_binary {
-                Q::one()
-            } else {
-                terms.contract_size.clone()
-            };
-            match fill_fee(other, &unit_qty, price, &terms.full_payout) {
+            match terms.fill_fee(other, &Q::one(), price) {
                 Opt::Some { value } => value,
                 Opt::None => return None,
             }
@@ -260,7 +187,7 @@ pub fn level_maker_fee_per_ct(terms: &VenueTerms, price: &Q) -> Option<Q> {
         FeeSchedule::QuadraticCumulative { rate, .. }
         | FeeSchedule::QuadraticAccumulator { rate, .. } => {
             let Opt::Some { value: raw } =
-                raw_quadratic_fee(rate, &Q::one(), price, &terms.full_payout)
+                raw_quadratic_fee(rate, &Q::one(), price, terms.full_payout.as_ref()?)
             else {
                 return None;
             };
@@ -275,12 +202,7 @@ pub fn level_maker_fee_per_ct(terms: &VenueTerms, price: &Q) -> Option<Q> {
         | FeeSchedule::MinTicketNotional { .. }
         | FeeSchedule::TieredNotional { .. }
         | FeeSchedule::CarryFinancing { .. }) => {
-            let unit_qty = if terms.is_binary {
-                Q::one()
-            } else {
-                terms.contract_size.clone()
-            };
-            match fill_fee(other, &unit_qty, price, &terms.full_payout) {
+            match terms.fill_fee(other, &Q::one(), price) {
                 Opt::Some { value } => Some(value),
                 Opt::None => None,
             }
@@ -296,7 +218,7 @@ fn convert_book(book: &Book, terms: &VenueTerms) -> Option<InstrumentBook> {
         if !lvl.qty.is_positive() {
             continue;
         }
-        if terms.is_binary && (lvl.price.is_negative() || gt_q(&lvl.price, &terms.full_payout)) {
+        if terms.is_binary && (lvl.price.is_negative() || gt_q(&lvl.price, terms.full_payout.as_ref()?)) {
             return None;
         }
         let fee = level_economic_fee_per_ct(terms, &lvl.price)?;
@@ -312,7 +234,7 @@ fn convert_book(book: &Book, terms: &VenueTerms) -> Option<InstrumentBook> {
             if !lvl.qty.is_positive() {
                 continue;
             }
-            if terms.is_binary && (lvl.price.is_negative() || gt_q(&lvl.price, &terms.full_payout))
+            if terms.is_binary && (lvl.price.is_negative() || gt_q(&lvl.price, terms.full_payout.as_ref()?))
             {
                 return None;
             }
@@ -656,10 +578,11 @@ fn evaluate_scope(
     _config: &DecideConfig,
 ) -> ScopeDecision {
     let t0 = Instant::now();
-    if matches!(
+    let finite = scope.legs.iter().map(|l| l.terms.full_payout.clone()).collect::<Option<Vec<_>>>();
+    let Some(caps) = finite.filter(|_| !matches!(
         scope.kind,
         ScopeKind::CrossedBook | ScopeKind::CompiledSharedValue { .. }
-    ) {
+    )) else {
         return ScopeDecision {
             id: scope.id.clone(),
             kind: scope.kind.clone(),
@@ -676,7 +599,7 @@ fn evaluate_scope(
             },
             elapsed_us: t0.elapsed().as_micros(),
         };
-    }
+    };
     let n = scope.legs.len();
     let listings_meta: Vec<(String, String)> = scope
         .legs
@@ -684,11 +607,6 @@ fn evaluate_scope(
         .map(|l| (l.origin.clone(), l.listing_code.clone()))
         .collect();
     let books: Vec<InstrumentBook> = scope.legs.iter().map(|l| l.inst_book.clone()).collect();
-    let caps: Vec<Q> = scope
-        .legs
-        .iter()
-        .map(|l| l.terms.full_payout.clone())
-        .collect();
     let budget = Budget::new(room.clone(), caps.clone());
 
     let bracket: Tier1Bracket =
@@ -800,7 +718,7 @@ fn evaluate_scope(
                 let mut worst_px = if is_buy {
                     Q::zero()
                 } else {
-                    leg.terms.full_payout.clone()
+                    caps[k].clone()
                 };
                 for &(lvl_idx, ref take_qty) in &taken {
                     grid_fills.push(CanonicalLegFill {
@@ -829,7 +747,7 @@ fn evaluate_scope(
                 let (worst_debit, worst_loss) = if leg.terms.is_binary {
                     match binary_order_debit(
                         &order_spec,
-                        &leg.terms.full_payout,
+                        &caps[k],
                         std::slice::from_ref(&leg.terms.taker_fee),
                         &leg.terms.balance_grid,
                     ) {
@@ -844,7 +762,7 @@ fn evaluate_scope(
                     // `#![no_std]` `exact::funding::linear_order_bounds` (NEVER `cost.abs()`!).
                     let max_fill_px = if matches!(side, Side::Sell) {
                         Opt::Some {
-                            value: worst_px.max(&leg.terms.full_payout),
+                            value: worst_px.max(&caps[k]),
                         }
                     } else {
                         Opt::None
@@ -1117,7 +1035,7 @@ fn evaluate_scope(
             if let Q::Of {
                 sign: Sign::Pos,
                 size: whole_pos,
-            } = &scope.legs[0].terms.full_payout
+            } = &caps[0]
             {
                 let question = Payout {
                     listing: scope.legs[0].listing_agreement.clone(),
@@ -1135,7 +1053,7 @@ fn evaluate_scope(
                     {
                         let cost = best_ask.effective_buy_cost();
                         let pay_vec = vec![
-                            scope.legs[0].terms.full_payout.sub(&cost),
+                            caps[0].sub(&cost),
                             cost.neg(),
                             cost.neg(),
                         ];
@@ -1220,7 +1138,7 @@ pub fn evaluate_semantic_clauses(
             .ok_or_else(|| format!("missing full L2 book on {origin}"))?;
         let inst_book = convert_book(book, &terms)
             .ok_or_else(|| format!("invalid or empty book on {origin}"))?;
-        notionals.push(terms.full_payout.clone());
+        notionals.push(terms.binary_unit()?.clone());
         assembled_legs.push(AssembledLeg {
             origin: origin.clone(),
             listing_code: String::from_utf8_lossy(agreement.id().code()).into_owned(),
@@ -1384,7 +1302,7 @@ pub fn inspect_scopes(
         //    simultaneous buy-ask / sell-bid capture with zero net world risk.
         if let (Some(best_bid), Some(best_ask)) = (book.bids.first(), book.asks.first()) {
             if gt_q(&best_bid.price, &best_ask.price) {
-                if let Some(inst_book) = convert_book(book, &terms) {
+                if let (Some(inst_book), Some(full)) = (convert_book(book, &terms), &terms.full_payout) {
                     let code = String::from_utf8_lossy(book.listing.id().code()).into_owned();
                     let ask_only = InstrumentBook {
                         asks: inst_book.asks,
@@ -1398,7 +1316,7 @@ pub fn inspect_scopes(
                     };
                     let worlds = vec![
                         vec![Q::zero(), Q::zero()],
-                        vec![terms.full_payout.clone(), terms.full_payout.clone()],
+                        vec![full.clone(), full.clone()],
                     ];
                     scopes.push(AssembledScope {
                         id: format!("crossed:{origin}:{code}"),
@@ -1473,7 +1391,12 @@ pub fn inspect_scopes(
                 valid = false;
                 break;
             };
-            notionals.push(terms.full_payout.clone());
+            let Ok(unit) = terms.binary_unit() else {
+                valid = false;
+                tally_unpriced(&mut unpriced_by_reason, "mutual exclusivity requires complementary claims");
+                break;
+            };
+            notionals.push(unit.clone());
             legs.push(AssembledLeg {
                 origin: org,
                 listing_code: String::from_utf8_lossy(book.listing.id().code()).into_owned(),

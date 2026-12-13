@@ -152,6 +152,7 @@ fn live_ibkr_paper_readonly_and_whatif_verification() {
                     req_id: 9002,
                     contract,
                     min_tick,
+                    ..
                 } = &msg
                 {
                     let unexpired = contract
@@ -332,7 +333,7 @@ fn live_ibkr_paper_readonly_and_whatif_verification() {
                                 &terms.taker_fee,
                                 &parse_q("10"),
                                 &parse_q("0.50"),
-                                &terms.full_payout,
+                                terms.full_payout.as_ref().expect("declared finite settlement"),
                             ) else {
                                 panic!("fill_fee None");
                             };
