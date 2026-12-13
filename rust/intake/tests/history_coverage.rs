@@ -734,7 +734,26 @@ fn eof_filtered_requests_missing_pages_and_missing_source_cannot_establish_incep
         .load_venue_terms_bytes(include_bytes!("../../../rows/sources/polymarket-us.json"))
         .expect("declarations only");
     missing_source.take(&balance(1));
-    missing_source.take(&request(2, 1, None));
+    // The run lacks the document the cash-history declaration cites, so the walk is refused,
+    // with the declaration and the document as its witness: it is never dropped quietly.
+    let refused = missing_source
+        .take(&request(2, 1, None))
+        .decode_error
+        .expect("a walk whose governing document the run lacks is refused");
+    assert_eq!(
+        (
+            refused.origin.as_str(),
+            refused.channel.as_str(),
+            refused.detail.as_str()
+        ),
+        (
+            "capture",
+            "history/request",
+            "cash-history declaration pmus.cash_history_streams cites a governing document this \
+             run does not retain: governing-document/pmus_portfolio_overview \
+             57d60cb36c51139f35f25f49c96719003debfe10998617a3b653452ec002d138"
+        )
+    );
     missing_source.take(&page(3, "", true));
     assert!(!established(&missing_source));
     assert!(matches!(

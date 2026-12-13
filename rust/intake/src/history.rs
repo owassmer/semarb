@@ -16,6 +16,42 @@ use view::{
     View,
 };
 
+/// The witness for a walk refused because its cash-history declaration's governing document
+/// is not in the run: the declaration, and each document it cites that the run does not retain.
+fn unretained(view: &View, declaration: &view::VenueTermRecord) -> String {
+    let missing: Vec<String> = declaration
+        .provenance
+        .iter()
+        .filter(|citation| !view.has_retained_source(&citation.version))
+        .map(|citation| {
+            format!(
+                "{}/{} {}",
+                String::from_utf8_lossy(citation.version.source.id().registry()),
+                String::from_utf8_lossy(citation.version.source.id().code()),
+                String::from_utf8_lossy(&citation.version.digest.lower_hex()),
+            )
+        })
+        .collect();
+    if declaration.provenance.is_empty() {
+        return format!(
+            "cash-history declaration {} cites no governing document",
+            declaration.id
+        );
+    }
+    if missing.is_empty() {
+        return format!(
+            "cash-history declaration {} cites documents this run retains, but none of its \
+             cited passages reads in them",
+            declaration.id
+        );
+    }
+    format!(
+        "cash-history declaration {} cites a governing document this run does not retain: {}",
+        declaration.id,
+        missing.join(", ")
+    )
+}
+
 type RequestKey = (u64, String, String, String);
 type StreamKey = (String, String, String);
 
@@ -190,14 +226,21 @@ impl HistoryCompiler {
             origin,
             channel,
             account,
-            direction: Direction::Out,
+            direction,
             payload,
             ..
         } = &env.record
         else {
-            return Ok(Vec::new());
+            return Err(DecodeError::new(
+                "capture",
+                "history/request",
+                "a history request recorded as no frame",
+            ));
         };
         let error = |detail: &str| DecodeError::new(origin, channel, detail);
+        if *direction != Direction::Out {
+            return Err(error("a history request recorded as received"));
+        }
         let value: Value = serde_json::from_slice(payload)
             .map_err(|_| error("invalid recorded history request"))?;
         if value["schema"] != 1 {
@@ -231,29 +274,46 @@ impl HistoryCompiler {
             _ => return Err(error("invalid history cursor")),
         };
         let at = utc_from_wall_ns(env.stamp.wall_ns);
-        let declarations: Vec<_> = view
+        let naming: Vec<_> = view
             .venue_terms()
             .values()
             .filter(|declaration| {
                 declaration.origin == native_origin
                     && is_term_active_at(declaration, &at)
                     && matches!(&declaration.rule, VenueTermRule::CashHistoryStreams(spec)
+                    if spec.unfiltered_paths.contains_key(native_channel))
+            })
+            .collect();
+        // A walk of a stream no cash-history declaration names is an ordinary traversal: no
+        // completion can rest on it, and nothing here tracks it.
+        if naming.is_empty() {
+            return Ok(Vec::new());
+        }
+        let declarations: Vec<_> = naming
+            .into_iter()
+            .filter(|declaration| {
+                matches!(&declaration.rule, VenueTermRule::CashHistoryStreams(spec)
                     if spec.unfiltered_paths.get(native_channel).is_some_and(|p| p == path))
             })
             .collect();
-        // Retain ordinary traversal diagnostics even when no publisher has licensed inception.
         if declarations.is_empty() {
-            return Ok(Vec::new());
+            return Err(error(&format!(
+                "history request for {native_channel} walks {path}, which no cash-history \
+                 declaration of {native_origin} names as that stream's unfiltered path"
+            )));
         }
         if declarations.len() != 1 {
             return Err(error("ambiguous history coverage declaration"));
         }
         let Some(governing) = retained_governing_source(view, declarations[0]) else {
-            return Ok(Vec::new());
+            return Err(error(&unretained(view, declarations[0])));
         };
         let position_inventory = matches!(&declarations[0].rule, VenueTermRule::CashHistoryStreams(spec) if spec.position_inventory_stream.as_deref() == Some(native_channel));
         let Some(manifest) = view.feed_manifest(native_origin, &at) else {
-            return Ok(Vec::new());
+            return Err(error(&format!(
+                "{native_origin} has no feed manifest active at the request, so the walk's \
+                 endpoint cannot be held to a declared one"
+            )));
         };
         let endpoints: Vec<_> = manifest
             .rest_endpoints
@@ -307,9 +367,15 @@ impl HistoryCompiler {
                     Some((key, roster, wallet)),
                 )
             }
-            PaginationSpec::Single
-            | PaginationSpec::Offset { .. }
-            | PaginationSpec::PageToken { .. } => return Ok(Vec::new()),
+            // A single-document endpoint states its history in one reply, which `response`
+            // binds as a statement; there is no walk to follow.
+            PaginationSpec::Single => return Ok(Vec::new()),
+            PaginationSpec::Offset { .. } | PaginationSpec::PageToken { .. } => {
+                return Err(error(&format!(
+                    "{native_channel} is declared with a pagination the walk tracker does not \
+                     follow, so no traversal of it can complete"
+                )));
+            }
         };
         if declared_param != cursor_param || u64::from(declared_limit) != limit {
             return Err(error("history request changes declared unfiltered scope"));
@@ -471,11 +537,16 @@ impl HistoryCompiler {
                                 && spec.required_streams.iter().any(|s| s == channel))
                 })
                 .collect();
-            if declarations.len() != 1 {
+            // A statement of a stream no genesis declaration requires binds nothing here.
+            if declarations.is_empty() {
                 return Ok(Vec::new());
             }
+            let error = |detail: &str| DecodeError::new(origin, channel, detail);
+            if declarations.len() != 1 {
+                return Err(error("ambiguous history coverage declaration"));
+            }
             let Some(governing) = retained_governing_source(view, declarations[0]) else {
-                return Ok(Vec::new());
+                return Err(error(&unretained(view, declarations[0])));
             };
             let mut inception_accounts: BTreeSet<String> = BTreeSet::new();
             let mut non_inception_accounts: BTreeSet<String> = BTreeSet::new();
