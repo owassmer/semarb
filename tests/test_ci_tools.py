@@ -80,4 +80,10 @@ def test_orphaned_in_progress_jobs_requeue_on_start(tmp_path: Path, monkeypatch)
     assert not (ipdir / "0-1000-orphan.json").exists()
     assert (qdir / "0-1000-orphan.json").is_file()
     assert runner.verdict_mode_key({"mode": "build-bin", "bin_kind": "bin", "bin_name": "corpus"}) == "build-bin-corpus"
+    assert (
+        runner.verdict_mode_key(
+            {"mode": "build-bin", "bin_kind": "bin", "bin_name": "zstar-state", "features": "cuda"}
+        )
+        == "build-bin-zstar-state+cuda"
+    )
 

@@ -356,6 +356,7 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
             target_name = str(job.get("bin_name", ""))
             target_kind = str(job.get("bin_kind", "bin"))
             pkg = str(job.get("package", ""))
+            features = str(job.get("features", ""))
             rel_target = FAST_ROOT / "ci-release"
             env = base_env(
                 WORK_DIR,
@@ -368,28 +369,31 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
             cmd = ["cargo", "build", "--release", "--locked", "--offline"]
             if pkg:
                 cmd.extend(["-p", pkg])
+            if features:
+                cmd.extend(["--features", features])
             cmd.extend(["--example" if target_kind == "example" else "--bin", target_name])
             build_step = run_step(cmd, cwd=rust_dir, env=env, log_path=log_dir / f"build_{target_name}.log")
             artifact: dict[str, Any] = {}
             exit_code = int(build_step["exit_code"])
+            verdict_key = verdict_mode_key(job)
             if exit_code == 0:
                 built = rel_target / "release" / ("examples" if target_kind == "example" else "") / target_name
                 if built.is_file():
                     dest_dir = BINS_DIR / sha[:12]
                     dest_dir.mkdir(parents=True, exist_ok=True)
-                    dest = dest_dir / target_name
-                    tmp_bin = dest.with_name(f".{target_name}.{os.getpid()}.tmp")
+                    out_name = f"{target_name}+{features.replace(',', '+')}" if features else target_name
+                    dest = dest_dir / out_name
+                    tmp_bin = dest.with_name(f".{out_name}.{os.getpid()}.tmp")
                     shutil.copy2(built, tmp_bin)
                     os.replace(tmp_bin, dest)
                     import hashlib
 
                     digest = hashlib.sha256(dest.read_bytes()).hexdigest()
-                    (dest_dir / f"{target_name}.sha256").write_text(f"{digest}  {target_name}\n", encoding="utf-8")
-                    artifact = {"path": str(dest), "sha256": digest, "bytes": dest.stat().st_size}
+                    (dest_dir / f"{out_name}.sha256").write_text(f"{digest}  {out_name}\n", encoding="utf-8")
+                    artifact = {"path": str(dest), "sha256": digest, "bytes": dest.stat().st_size, "features": features}
                 else:
                     exit_code = 1
                     artifact = {"error": f"expected binary not found at {built}"}
-            verdict_key = f"build-{target_kind}-{target_name}"
             verdict = {
                 "sha": sha,
                 "mode": verdict_key,
@@ -705,7 +709,9 @@ def verdict_mode_key(job: dict[str, Any]) -> str:
     if mode == "build-bin":
         kind = str(job.get("bin_kind", "bin"))
         name = str(job.get("bin_name", ""))
-        return f"build-{kind}-{name}"
+        feats = str(job.get("features", "")).strip()
+        suffix = f"+{feats.replace(',', '+')}" if feats else ""
+        return f"build-{kind}-{name}{suffix}"
     return mode
 
 
@@ -793,6 +799,7 @@ def main(argv: list[str] | None = None) -> int:
     p_enqueue.add_argument("--bin-name", default="")
     p_enqueue.add_argument("--bin-kind", choices=("bin", "example"), default="bin")
     p_enqueue.add_argument("--package", default="")
+    p_enqueue.add_argument("--features", default="")
     p_enqueue.add_argument("--priority", type=int, default=1)
     p_enqueue.add_argument("--force", action="store_true")
     p_enqueue.add_argument("--ref", default="")
@@ -825,6 +832,7 @@ def main(argv: list[str] | None = None) -> int:
             "bin_name": args.bin_name,
             "bin_kind": args.bin_kind,
             "package": args.package,
+            "features": args.features,
             "priority": args.priority,
             "force": args.force,
             "ref": args.ref,

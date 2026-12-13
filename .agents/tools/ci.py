@@ -241,6 +241,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--release-gate", action="store_true", help="Run full xtask gate + shipping binaries + Lean")
     parser.add_argument("--example", action="store_true", help="With 'build': build an --example target instead of --bin")
     parser.add_argument("-p", "--package", default="", help="With 'build': Cargo package name")
+    parser.add_argument("--features", default="", help="With 'build': comma-separated Cargo features (e.g. cuda)")
     parser.add_argument("--force", action="store_true", help="Ignore cached verdict and re-run")
     parser.add_argument("--priority", type=int, default=None, help="Queue priority (0=integration, 1=branch)")
     parser.add_argument("--detach", action="store_true", help="Enqueue and return immediately without waiting")
@@ -263,7 +264,8 @@ def main(argv: list[str] | None = None) -> int:
         bin_name = args.sync_name
         bin_kind = "example" if args.example else "bin"
         mode = "build-bin"
-        status_mode = f"build-{bin_kind}-{bin_name}"
+        feat_suffix = f"+{args.features.replace(',', '+')}" if args.features else ""
+        status_mode = f"build-{bin_kind}-{bin_name}{feat_suffix}"
         ref_arg = args.build_ref
     else:
         bin_name = ""
@@ -301,6 +303,8 @@ def main(argv: list[str] | None = None) -> int:
         extra_build = f" --bin-name {bin_name} --bin-kind {bin_kind}"
         if args.package:
             extra_build += f" --package {args.package}"
+        if args.features:
+            extra_build += f" --features {args.features}"
     # Enqueue BEFORE ensuring the daemon is alive so priority-0 jobs are never raced by priority-1 jobs.
     enq = remote_run(
         f"python3 {GATE_RUNNER} enqueue {sha} --mode {mode}{extra_build} --priority {prio}{force_flag} --ref {remote_ref}"
