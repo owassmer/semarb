@@ -948,31 +948,46 @@ fn live_vs_replay_equivalence_on_real_four_venue_tapes() {
         .load_default_venue_terms()
         .expect("load venue terms for live fold");
 
-    // A follower holds a view of its own and never sees a frame: it applies the calls the live
-    // fold recorded for each receipt.
-    let mut follower = Fold::new();
-    follower
-        .load_default_venue_terms()
-        .expect("load venue terms for the follower");
-    let mut followed = 0usize;
+    // The live fold is the one publisher. A follower is another process: it holds a world state
+    // of its own, never sees a frame, and takes each step as bytes from the shared ring. Both
+    // begin from the same declared venue terms.
+    let begun = live_fold.view().clone();
+    let mut publisher = intake::bus::Publisher::new(live_fold);
+    let ring = scratch("live-vs-replay-ring");
+    publisher.ring(&ring, 64 << 20, 1, 0).expect("create the ring");
+    let mut follower =
+        intake::bus::Follower::attach(&ring, intake::bus::Replica::of(begun, None, 0)).expect("attach");
+    let mut followed = Vec::new();
 
     let mut feed_live = |rec: Record| {
         let env = writer.append(rec).expect("append");
-        let out = live_fold.take(&env);
+        let step = publisher.take(&env).expect("fold and publish");
         assert!(
-            out.decode_error.is_none(),
+            step.decode_error.is_none(),
             "live decode error seq={}: {:?}",
             env.seq.0,
-            out.decode_error
+            step.decode_error
         );
-        assert_eq!(out.transition.cut, env.seq.0);
+        assert_eq!(step.cut(), env.seq.0);
         assert!(
-            !out.transition.ops.is_empty(),
+            !step.transition.ops.is_empty(),
             "a receipt at least advances the cut"
         );
-        assert!(out.transition.events().eq(out.events.iter()));
-        followed += out.transition.ops.len();
-        follower.view_mut().apply_transition(&out.transition);
+        match follower.poll() {
+            Ok(intake::bus::Followed::Step(out)) => {
+                let out = *out;
+                assert!(
+                    out.transition == step.transition,
+                    "the transition at seq {} did not come back equal from the ring",
+                    env.seq.0
+                );
+                followed.push((out.cut, out.events));
+            }
+            Ok(intake::bus::Followed::Level) => panic!("step {} was not on the ring", env.seq.0),
+            Ok(intake::bus::Followed::Gap { from, to }) => panic!("gap {from}..{to}"),
+            Err(stopped) => panic!("follower stopped at seq {}: {stopped:?}", env.seq.0),
+        }
+        assert!(matches!(follower.poll(), Ok(intake::bus::Followed::Level)));
     };
 
     // Real Kalshi balance + fills + order
@@ -1104,8 +1119,9 @@ fn live_vs_replay_equivalence_on_real_four_venue_tapes() {
         deadline_monotonic_ns: 999_999_999,
         payload: b"{}".to_vec(),
     });
-    let live_cut = live_fold.view().cut_u64();
+    let live_cut = publisher.view().cut_u64();
     writer.close("sealed").expect("close");
+    let _ = fs::remove_file(&ring);
 
     // Fresh cold replay from the sealed zstd tape up to the exact same cut (`live_cut`), plus
     // verifying trailing `Record::Stopped` leaves every domain state coordinate unchanged!
@@ -1127,11 +1143,19 @@ fn live_vs_replay_equivalence_on_real_four_venue_tapes() {
         if is_stopped {
             saw_stopped = true;
         }
+        // What the follower was handed for this receipt is what a fold that decodes it returns.
+        if let Some((_, events)) = followed.iter().find(|(cut, _)| *cut == env.seq.0) {
+            assert!(
+                *events == out.events,
+                "the follower's events at seq {} differ from a decoding fold's",
+                env.seq.0
+            );
+        }
     }
     let _ = fs::remove_dir_all(&dir);
     assert!(saw_stopped, "tape must seal with Record::Stopped");
 
-    let lv = live_fold.view();
+    let lv = publisher.view();
     let rv = replay_fold.view();
     assert_eq!(
         live_cut + 1,
@@ -1156,7 +1180,7 @@ fn live_vs_replay_equivalence_on_real_four_venue_tapes() {
 
     // The follower equals the live fold at the same cut, coordinate for coordinate.
     let fv = follower.view();
-    assert!(followed > 0);
+    assert!(!followed.is_empty());
     assert_eq!(fv.cut_u64(), lv.cut_u64());
     assert_eq!(fv.accounts().len(), lv.accounts().len());
     for (k, la) in lv.accounts() {

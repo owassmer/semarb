@@ -5,6 +5,7 @@
 
 pub mod admission;
 pub mod book_lane;
+pub mod bus;
 pub mod clearing;
 pub mod entry;
 pub mod execution;

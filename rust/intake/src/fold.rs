@@ -224,13 +224,63 @@ fn retire_stream_books(view: &mut View, ops: &mut Vec<Op>, origin: &str, stream_
     });
 }
 
-/// The header of a governing source whose body the fold is about to read from the blob store.
-/// A transition carries this form; whoever applies it reads the same blob by the same digest.
-fn compact_source(event: &Event) -> Option<Event> {
-    let Event::SourceServed { body, body_len, .. } = event else {
-        return None;
-    };
-    (body.is_none() && body_len.is_some()).then(|| event.clone())
+/// Whether this is the header of a governing source whose body is in the blob store and not in
+/// the frame.
+fn is_source_header(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::SourceServed {
+            body: None,
+            body_len: Some(_),
+            ..
+        }
+    )
+}
+
+/// The form a transition carries for a source the fold read from the blob store: the header
+/// as it stood after that read, without the bytes. `body_stored` says whether the read
+/// succeeded, so whoever applies the transition reads the same blob by the same digest exactly
+/// when the fold did, and applies the bare header exactly when the fold had to.
+fn source_header(read: &Event) -> Event {
+    let mut header = read.clone();
+    if let Event::SourceServed { body, .. } = &mut header {
+        *body = None;
+    }
+    header
+}
+
+/// Apply one op of a transition as the fold that recorded it did, reading from `store` the
+/// body of a source the transition carries as a header.
+pub(crate) fn apply_recorded(
+    view: &mut View,
+    cut: u64,
+    stamp: Stamp,
+    op: &Op,
+    store: Option<&BlobStore>,
+) -> Result<(), String> {
+    if let Op::Apply {
+        event,
+        sequenced,
+        sending_wall_ns,
+    } = op
+    {
+        if matches!(
+            event,
+            Event::SourceServed {
+                body: None,
+                body_len: Some(_),
+                body_stored: true,
+                ..
+            }
+        ) {
+            let mut whole = event.clone();
+            hydrate_source(&mut whole, store)?;
+            view.apply_delivery(cut, stamp, &whole, *sequenced, *sending_wall_ns);
+            return Ok(());
+        }
+    }
+    view.apply_op(cut, stamp, op);
+    Ok(())
 }
 
 /// Compact headers promise a body of a particular length. Keep the observed revision even
@@ -784,8 +834,8 @@ impl Fold {
                                             | Event::SourceServed { .. }
                                     )
                                 });
-                                let compact: Vec<Option<Event>> =
-                                    decoded.iter().map(compact_source).collect();
+                                let headers: Vec<bool> =
+                                    decoded.iter().map(is_source_header).collect();
                                 for event in &mut decoded {
                                     if let Err(reason) =
                                         hydrate_source(event, self.blob_store.as_ref())
@@ -798,14 +848,11 @@ impl Fold {
                                 stats.events += u64::try_from(decoded.len()).expect("len fits u64");
                                 let mut applied_any = false;
                                 let mut numbered = Vec::new();
-                                for (ev, header) in decoded.iter().zip(compact) {
+                                for (ev, header) in decoded.iter().zip(headers) {
                                     if keep(ev) {
                                         self.view.apply_delivery(cut, stamp, ev, delivery.sequenced, delivery.sending_wall_ns);
                                         self.ops.push(Op::Apply {
-                                            event: match header {
-                                                Some(compact) => compact,
-                                                None => ev.clone(),
-                                            },
+                                            event: if header { source_header(ev) } else { ev.clone() },
                                             sequenced: delivery.sequenced,
                                             sending_wall_ns: delivery.sending_wall_ns,
                                         });
