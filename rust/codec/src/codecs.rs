@@ -406,6 +406,7 @@ impl Public {
                 let mut decoder = serde_json::Deserializer::from_slice(payload);
                 matches!(decoder.deserialize_map(rule), Ok(true)) && decoder.end().is_ok()
             }),
+            // classified(wire_fact): an SBE message header is 8 bytes, blockLength, templateId, schemaId and version (kalshi_predictions_sbe_xml)
             2 if payload.len() >= 8 => envelope.sbe.as_ref().is_some_and(|rule| {
                 let field =
                     |offset: usize| u16::from_le_bytes([payload[offset], payload[offset + 1]]);

@@ -18,5 +18,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision", "raw_value"] }
 view = { path = "../view" }
 
+[build-dependencies]
+serde_json = "1"
+
 [lints]
 workspace = true

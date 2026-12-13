@@ -1,0 +1,744 @@
+//! Writes the readers of declared messages.
+//!
+//! A source declaration (`rows/sources/<origin>.json`) states the records its venue's messages
+//! hold: for each record, which member names its subject, what each field states and how its
+//! token encodes the value, and which fields are live state that a declaration of terms leaves
+//! out (`"records"`). It states each message by where its records sit in the payload
+//! (`"messages"`). This program turns those statements into Rust: one function per record that
+//! matches each member name it declares and calls the typed read for it, and one per message
+//! that walks to each record. `src/message.rs` includes the result; nothing reads a declared
+//! record's layout while the program runs.
+//!
+//! A member of a record that the declaration neither types nor withholds is kept as its token
+//! says, under its path, so a field a venue adds is stated the day it appears.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::path::PathBuf;
+
+use serde_json::Value;
+
+/// One step of a path into a record: `.name` or `[*]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Step {
+    Member(String),
+    Each,
+}
+
+/// The paths this program reads: `$`, then member names and `[*]` (RFC 9535's name and
+/// wildcard selectors, in its shorthand). A name is letters, digits, `_` and `-`.
+fn path(text: &str) -> Result<Vec<Step>, String> {
+    let bytes = text.as_bytes();
+    let bad = || format!("{text:?} is not a path of member names and [*] from $");
+    if bytes.first() != Some(&b'$') {
+        return Err(bad());
+    }
+    let mut steps = Vec::new();
+    let mut i = 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'.' => {
+                let from = i + 1;
+                let mut to = from;
+                while let Some(b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-') =
+                    bytes.get(to)
+                {
+                    to += 1;
+                }
+                if to == from {
+                    return Err(bad());
+                }
+                steps.push(Step::Member(text[from..to].to_owned()));
+                i = to;
+            }
+            b'[' if bytes.get(i..i + 3) == Some(b"[*]".as_slice()) => {
+                steps.push(Step::Each);
+                i += 3;
+            }
+            _ => return Err(bad()),
+        }
+    }
+    Ok(steps)
+}
+
+/// How a token encodes a field's value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Encoding {
+    Decimal,
+    Flag,
+    Rfc3339,
+    UnixSeconds,
+    UnixMillis,
+    Asset,
+    /// The text of a source in this registry, named by the record's subject.
+    Text(String),
+    Agreement(String),
+    Quantity(String),
+    Source(String),
+}
+
+fn encoding(stated: &Value) -> Result<Encoding, String> {
+    if let Some(name) = stated.as_str() {
+        return match name {
+            "decimal" => Ok(Encoding::Decimal),
+            "flag" => Ok(Encoding::Flag),
+            "rfc3339" => Ok(Encoding::Rfc3339),
+            "unix_seconds" => Ok(Encoding::UnixSeconds),
+            "unix_millis" => Ok(Encoding::UnixMillis),
+            "asset" => Ok(Encoding::Asset),
+            _ => Err(format!("unknown encoding {name:?}")),
+        };
+    }
+    let named = stated
+        .as_object()
+        .filter(|map| map.len() == 1)
+        .and_then(|map| map.iter().next())
+        .and_then(|(kind, registry)| registry.as_str().map(|registry| (kind.as_str(), registry)));
+    match named {
+        Some(("text", registry)) => Ok(Encoding::Text(registry.to_owned())),
+        Some(("agreement", registry)) => Ok(Encoding::Agreement(registry.to_owned())),
+        Some(("quantity", registry)) => Ok(Encoding::Quantity(registry.to_owned())),
+        Some(("source", registry)) => Ok(Encoding::Source(registry.to_owned())),
+        Some(_) | None => Err(format!("unknown encoding {stated}")),
+    }
+}
+
+/// One declared field: the parameter it states, how its token encodes the value, and the
+/// token the venue writes where the field has no value.
+#[derive(Clone, Debug)]
+struct Field {
+    states: Option<String>,
+    encoding: Encoding,
+    absent: Option<String>,
+}
+
+fn field(stated: &Value) -> Result<(Vec<Step>, Field), String> {
+    let map = stated.as_object().ok_or("a field is not an object")?;
+    for key in map.keys() {
+        if !matches!(key.as_str(), "at" | "states" | "as" | "absent") {
+            return Err(format!("a field states an unknown member {key:?}"));
+        }
+    }
+    let at = map.get("at").and_then(Value::as_str).ok_or("a field states no path")?;
+    let states = match map.get("states") {
+        None => None,
+        Some(name) => Some(
+            name.as_str()
+                .filter(|name| !name.is_empty())
+                .ok_or(format!("{at}: states is not a name"))?
+                .to_owned(),
+        ),
+    };
+    let absent = match map.get("absent") {
+        None => None,
+        Some(Value::Number(n)) => Some(n.to_string()),
+        Some(other) => return Err(format!("{at}: absent is not a number: {other}")),
+    };
+    let encoding =
+        encoding(map.get("as").ok_or(format!("{at}: no encoding"))?).map_err(|e| format!("{at}: {e}"))?;
+    Ok((path(at)?, Field { states, encoding, absent }))
+}
+
+/// A record's declared members, by path.
+#[derive(Debug, Default)]
+struct Shape {
+    members: BTreeMap<String, Shape>,
+    each: Option<Box<Shape>>,
+    field: Option<Field>,
+    withheld: bool,
+}
+
+impl Shape {
+    fn at(&mut self, steps: &[Step]) -> &mut Shape {
+        let mut node = self;
+        for step in steps {
+            node = match step {
+                Step::Member(name) => node.members.entry(name.clone()).or_default(),
+                Step::Each => &mut **node.each.get_or_insert_with(Box::default),
+            };
+        }
+        node
+    }
+
+    /// A place is one thing: typed, withheld, an object of declared members, or an array.
+    fn check(&self, place: &str) -> Result<(), String> {
+        let ways = usize::from(self.field.is_some())
+            + usize::from(self.withheld)
+            + usize::from(!self.members.is_empty())
+            + usize::from(self.each.is_some());
+        if ways > 1 {
+            return Err(format!("{place} is declared in more than one way"));
+        }
+        for (name, member) in &self.members {
+            member.check(&format!("{place}.{name}"))?;
+        }
+        if let Some(each) = &self.each {
+            each.check(&format!("{place}[*]"))?;
+        }
+        Ok(())
+    }
+}
+
+/// What a record declares of its subject.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Declares {
+    Listing,
+    Agreement,
+}
+
+#[derive(Debug)]
+struct Record {
+    venue: String,
+    name: String,
+    function: String,
+    declares: Declares,
+    subject: String,
+    registry: String,
+    constituting: Option<(String, String)>,
+    shape: Shape,
+}
+
+/// A string as a Rust string literal.
+fn lit(text: &str) -> String {
+    format!("{text:?}")
+}
+
+/// A name as part of a Rust identifier.
+fn ident(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
+        .collect()
+}
+
+fn variant(text: &str) -> String {
+    let mut out = String::new();
+    let mut upper = true;
+    for c in text.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(if upper { c.to_ascii_uppercase() } else { c });
+            upper = false;
+        } else {
+            upper = true;
+        }
+    }
+    out
+}
+
+fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Record, String> {
+    let map = stated.as_object().ok_or("a record is not an object")?;
+    for key in map.keys() {
+        if !matches!(
+            key.as_str(),
+            "declares" | "subject" | "constituting_source" | "fields" | "withheld"
+        ) {
+            return Err(format!("unknown member {key:?}"));
+        }
+    }
+    let declares = match map.get("declares").and_then(Value::as_str) {
+        Some("listing") => Declares::Listing,
+        Some("agreement") => Declares::Agreement,
+        Some(_) | None => return Err("declares is neither \"listing\" nor \"agreement\"".into()),
+    };
+    let text = |of: &Value, key: &str| {
+        of.get(key)
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+    };
+    let subject = map.get("subject").ok_or("no subject")?;
+    let subject_at = path(&text(subject, "at").ok_or("subject states no path")?)?;
+    let [Step::Member(subject_member)] = subject_at.as_slice() else {
+        return Err("a subject is one member of its record".into());
+    };
+    let registry = text(subject, "registry").ok_or("subject states no registry")?;
+    let constituting = match (declares, map.get("constituting_source")) {
+        (Declares::Listing, Some(source)) => Some((
+            text(source, "registry").ok_or("constituting_source states no registry")?,
+            text(source, "code").ok_or("constituting_source states no code")?,
+        )),
+        (Declares::Listing, None) => return Err("a listing states no constituting_source".into()),
+        (Declares::Agreement, None) => None,
+        (Declares::Agreement, Some(_)) => {
+            return Err("only a listing states a constituting_source".into())
+        }
+    };
+    let mut shape = Shape::default();
+    // The subject names the record; it is not one of its parameters.
+    shape.at(&subject_at).withheld = true;
+    for stated in map.get("fields").and_then(Value::as_array).ok_or("no fields")? {
+        let (at, field) = field(stated)?;
+        let node = shape.at(&at);
+        if node.field.is_some() {
+            return Err(format!("a field is declared twice: {stated}"));
+        }
+        node.field = Some(field);
+    }
+    if let Some(withheld) = map.get("withheld") {
+        for stated in withheld.as_array().ok_or("withheld is not a list")? {
+            let at = path(stated.as_str().ok_or("a withheld path is not text")?)?;
+            shape.at(&at).withheld = true;
+        }
+    }
+    shape.check("$")?;
+    Ok(Record {
+        venue: venue.to_owned(),
+        name: name.to_owned(),
+        function: format!("record_{}_{}", ident(origin), ident(name)),
+        declares,
+        subject: subject_member.clone(),
+        registry,
+        constituting,
+        shape,
+    })
+}
+
+/// The name of a parameter read at a place: the declared one, or the place's own path, each
+/// with the index of every array on the way. An expression of type `&str`.
+fn name_expr(states: Option<&str>, place: &[String], indices: usize) -> String {
+    let braces = |text: &str| text.replace('{', "{{").replace('}', "}}");
+    match states {
+        Some(states) if indices == 0 => lit(states),
+        Some(states) => {
+            let mut format = braces(states);
+            for k in 0..indices {
+                let _ = write!(format, "[{{_i{k}}}]");
+            }
+            format!("&format!({})", lit(&format))
+        }
+        None => {
+            let format = place.iter().map(|part| part.as_str()).collect::<String>();
+            if indices == 0 {
+                // No placeholder was written, so the braces are the text's own.
+                lit(&format.replace("{{", "{").replace("}}", "}"))
+            } else {
+                format!("&format!({})", lit(&format))
+            }
+        }
+    }
+}
+
+/// The read of one declared field from `var`.
+fn read_field(out: &mut String, pad: &str, field: &Field, name: &str, var: &str) {
+    let call = match &field.encoding {
+        Encoding::Decimal => format!("st.decimal({name}, {var});"),
+        Encoding::Flag => format!("st.flag({name}, {var});"),
+        Encoding::Rfc3339 => format!("st.rfc3339({name}, {var});"),
+        Encoding::UnixSeconds => format!("st.unix_seconds({name}, {var});"),
+        Encoding::UnixMillis => format!("st.unix_millis({name}, {var});"),
+        Encoding::Asset => format!("st.asset({name}, {var});"),
+        Encoding::Text(registry) => format!("st.text({name}, {}, {var});", lit(registry)),
+        Encoding::Agreement(registry) => {
+            format!("st.agreement({name}, {}, {var});", lit(registry))
+        }
+        Encoding::Quantity(registry) => format!("st.quantity({name}, {}, {var});", lit(registry)),
+        Encoding::Source(registry) => format!("st.source({name}, {}, {var});", lit(registry)),
+    };
+    match &field.absent {
+        None => {
+            let _ = writeln!(out, "{pad}{call}");
+        }
+        Some(token) => {
+            let _ = writeln!(out, "{pad}if {var}.number() != Some({}) {{", lit(token));
+            let _ = writeln!(out, "{pad}    {call}");
+            let _ = writeln!(out, "{pad}}}");
+        }
+    }
+}
+
+/// The read of everything declared at one place of a record, from `var`. `place` is the
+/// place's path as the parts of a format string; `indices` counts the arrays on the way.
+fn read_shape(
+    out: &mut String,
+    depth: usize,
+    shape: &Shape,
+    var: &str,
+    place: &[String],
+    indices: usize,
+) {
+    let pad = "    ".repeat(depth);
+    if shape.withheld {
+        return;
+    }
+    if let Some(field) = &shape.field {
+        let name = name_expr(field.states.as_deref(), place, indices);
+        read_field(out, &pad, field, &name, var);
+        return;
+    }
+    let here = name_expr(None, place, indices);
+    let _ = writeln!(out, "{pad}match {var}.kind() {{");
+    if let Some(each) = &shape.each {
+        let element = format!("e{depth}");
+        let _ = writeln!(out, "{pad}    Kind::Array => {{");
+        let _ = writeln!(
+            out,
+            "{pad}        for (_i{indices}, {element}) in {var}.elements().enumerate() {{"
+        );
+        let mut inner = place.to_vec();
+        inner.push(format!("[{{_i{indices}}}]"));
+        read_shape(out, depth + 3, each, &element, &inner, indices + 1);
+        let _ = writeln!(out, "{pad}        }}");
+        let _ = writeln!(out, "{pad}    }}");
+        let _ = writeln!(out, "{pad}    Kind::Null => {{}}");
+        let _ = writeln!(
+            out,
+            "{pad}    Kind::Object | Kind::String | Kind::Number | Kind::Flag(_) => st.unlisted({here}, {var}),"
+        );
+    } else {
+        let member = format!("m{depth}");
+        let named = format!("n{depth}");
+        let _ = writeln!(out, "{pad}    Kind::Object => {{");
+        let _ = writeln!(out, "{pad}        for {member} in {var}.members() {{");
+        let _ = writeln!(out, "{pad}            let Some({named}) = {member}.name() else {{");
+        let _ = writeln!(out, "{pad}                continue;");
+        let _ = writeln!(out, "{pad}            }};");
+        let _ = writeln!(out, "{pad}            match &*{named} {{");
+        for (name, inner_shape) in &shape.members {
+            let mut inner = place.to_vec();
+            if !inner.is_empty() {
+                inner.push(".".to_owned());
+            }
+            inner.push(name.replace('{', "{{").replace('}', "}}"));
+            let _ = writeln!(out, "{pad}                {} => {{", lit(name));
+            read_shape(out, depth + 5, inner_shape, &member, &inner, indices);
+            let _ = writeln!(out, "{pad}                }}");
+        }
+        let unlisted = if place.is_empty() {
+            format!("&{named}")
+        } else {
+            let mut format = place.iter().map(|part| part.as_str()).collect::<String>();
+            let _ = write!(format, ".{{{named}}}");
+            format!("&format!({})", lit(&format))
+        };
+        let _ = writeln!(out, "{pad}                _ => st.unlisted({unlisted}, {member}),");
+        let _ = writeln!(out, "{pad}            }}");
+        let _ = writeln!(out, "{pad}        }}");
+        let _ = writeln!(out, "{pad}    }}");
+        let _ = writeln!(out, "{pad}    Kind::Null => {{}}");
+        if place.is_empty() {
+            let _ = writeln!(
+                out,
+                "{pad}    Kind::Array | Kind::String | Kind::Number | Kind::Flag(_) => {{}}"
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "{pad}    Kind::Array | Kind::String | Kind::Number | Kind::Flag(_) => st.unlisted({here}, {var}),"
+            );
+        }
+    }
+    let _ = writeln!(out, "{pad}}}");
+}
+
+fn write_record(out: &mut String, record: &Record) {
+    let _ = writeln!(
+        out,
+        "\n/// `{}`'s `{}` record: its subject and what it states of it.",
+        record.venue, record.name
+    );
+    let _ = writeln!(
+        out,
+        "fn {}<'f>(frame: Frame<'f>, r: Value<'_>) -> Result<Statement<'f>, DecodeError> {{",
+        record.function
+    );
+    let _ = writeln!(
+        out,
+        "    let mut st = Statement::about(frame, {}, {}, {}, r.member({}))?;",
+        lit(&record.venue),
+        lit(&record.name),
+        lit(&record.registry),
+        lit(&record.subject)
+    );
+    read_shape(out, 1, &record.shape, "r", &[], 0);
+    let _ = writeln!(out, "    Ok(st)");
+    let _ = writeln!(out, "}}");
+}
+
+/// The statement a record's reading ends in.
+fn finish(record: &Record) -> String {
+    match (&record.declares, &record.constituting) {
+        (Declares::Listing, Some((registry, code))) => {
+            format!("st.listing({}, {}, out);", lit(registry), lit(code))
+        }
+        (Declares::Listing, None) | (Declares::Agreement, _) => "st.agreement_terms(out);".into(),
+    }
+}
+
+/// One place a message holds records, and the records each of those holds in turn.
+struct Place {
+    each: Vec<Step>,
+    record: String,
+    inherits: Vec<(String, Field)>,
+    holds: Vec<Place>,
+}
+
+fn place(stated: &Value, nested: bool) -> Result<Place, String> {
+    let map = stated.as_object().ok_or("a place is not an object")?;
+    for key in map.keys() {
+        if !matches!(key.as_str(), "each" | "record" | "holds" | "inherits") {
+            return Err(format!("a place states an unknown member {key:?}"));
+        }
+    }
+    let each = path(map.get("each").and_then(Value::as_str).ok_or("a place states no path")?)?;
+    if each.is_empty() {
+        return Err("a place is at least one step from where it is held".into());
+    }
+    let record = map
+        .get("record")
+        .and_then(Value::as_str)
+        .ok_or("a place names no record")?
+        .to_owned();
+    let mut inherits = Vec::new();
+    if let Some(stated) = map.get("inherits") {
+        if !nested {
+            return Err("only a record held in another inherits from it".into());
+        }
+        for stated in stated.as_array().ok_or("inherits is not a list")? {
+            let (at, field) = field(stated)?;
+            let ([Step::Member(member)], Some(_)) = (at.as_slice(), &field.states) else {
+                return Err("an inherited field is one named member of the holding record".into());
+            };
+            inherits.push((member.clone(), field));
+        }
+    }
+    let mut holds = Vec::new();
+    if let Some(stated) = map.get("holds") {
+        for stated in stated.as_array().ok_or("holds is not a list")? {
+            holds.push(place(stated, true)?);
+        }
+    }
+    Ok(Place { each, record, inherits, holds })
+}
+
+/// The walk from `from` to each record of one place, and the read of each.
+fn write_place(
+    out: &mut String,
+    depth: usize,
+    counter: &mut usize,
+    records: &BTreeMap<String, Record>,
+    stated: &Place,
+    from: &str,
+    top: bool,
+) -> Result<(), String> {
+    let record = records
+        .get(&stated.record)
+        .ok_or(format!("no record {:?} is declared", stated.record))?;
+    let pad = "    ".repeat(depth);
+    *counter += 1;
+    let label = format!("'p{counter}");
+    // A block left at the first member the payload does not hold. Only a path with a member
+    // step leaves it, and a label nothing breaks to is not written.
+    let leaves = stated.each.iter().any(|step| match step {
+        Step::Member(_) => true,
+        Step::Each => false,
+    });
+    if leaves {
+        let _ = writeln!(out, "{pad}{label}: {{");
+    } else {
+        let _ = writeln!(out, "{pad}{{");
+    }
+    let mut var = from.to_owned();
+    let mut level = depth + 1;
+    let mut closers = Vec::new();
+    let mut found = !top;
+    for step in &stated.each {
+        *counter += 1;
+        let next = format!("v{counter}");
+        let pad = "    ".repeat(level);
+        match step {
+            Step::Member(name) => {
+                let _ = writeln!(out, "{pad}let Some({next}) = {var}.member({}) else {{", lit(name));
+                let _ = writeln!(out, "{pad}    break {label};");
+                let _ = writeln!(out, "{pad}}};");
+            }
+            Step::Each => {
+                // A message held as an array is found where the array is, holding records or not.
+                if !found {
+                    let _ = writeln!(out, "{pad}if {var}.kind() == Kind::Array {{");
+                    let _ = writeln!(out, "{pad}    found = true;");
+                    let _ = writeln!(out, "{pad}}}");
+                    found = true;
+                }
+                let _ = writeln!(out, "{pad}for {next} in {var}.elements() {{");
+                closers.push(level);
+                level += 1;
+            }
+        }
+        if !found {
+            let _ = writeln!(out, "{}found = true;", "    ".repeat(level));
+            found = true;
+        }
+        var = next;
+    }
+    let pad = "    ".repeat(level);
+    let binding = if stated.inherits.is_empty() { "st" } else { "mut st" };
+    let _ = writeln!(out, "{pad}let {binding} = {}(frame, {var})?;", record.function);
+    for (member, field) in &stated.inherits {
+        let states = field.states.as_deref().ok_or("an inherited field states no name")?;
+        // What the holding record states holds for each record it holds, where that record
+        // does not state it itself.
+        *counter += 1;
+        let inherit = format!("'i{counter}");
+        let _ = writeln!(out, "{pad}{inherit}: {{");
+        let _ = writeln!(out, "{pad}    if st.states({}) {{", lit(states));
+        let _ = writeln!(out, "{pad}        break {inherit};");
+        let _ = writeln!(out, "{pad}    }}");
+        let _ = writeln!(out, "{pad}    let Some(held) = {from}.member({}) else {{", lit(member));
+        let _ = writeln!(out, "{pad}        break {inherit};");
+        let _ = writeln!(out, "{pad}    }};");
+        read_field(out, &format!("{pad}    "), field, &lit(states), "held");
+        let _ = writeln!(out, "{pad}}}");
+    }
+    let _ = writeln!(out, "{pad}{}", finish(record));
+    for held in &stated.holds {
+        write_place(out, level, counter, records, held, &var, false)?;
+    }
+    for level in closers.iter().rev() {
+        let _ = writeln!(out, "{}}}", "    ".repeat(*level));
+    }
+    let _ = writeln!(out, "{}}}", "    ".repeat(depth));
+    Ok(())
+}
+
+fn generate(sources: &[(String, Value)]) -> Result<String, String> {
+    let mut out = String::from(
+        "// Written by build.rs from the records and messages rows/sources declares. Not edited.\n",
+    );
+    let mut messages: BTreeMap<String, String> = BTreeMap::new();
+    for (file, doc) in sources {
+        let within = |why: String| format!("{file}: {why}");
+        let (Some(stated_records), stated_messages) = (doc.get("records"), doc.get("messages"))
+        else {
+            if doc.get("messages").is_some() {
+                return Err(within("messages without records".into()));
+            }
+            continue;
+        };
+        let text = |key: &str| {
+            doc.get(key)
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+                .ok_or(within(format!("a declaration of records states no {key}")))
+        };
+        let (origin, venue) = (text("origin")?, text("venue")?);
+        let mut records = BTreeMap::new();
+        for (name, stated) in stated_records
+            .as_object()
+            .ok_or(within("records is not a map".into()))?
+        {
+            let record = record(venue, origin, name, stated)
+                .map_err(|why| within(format!("record {name:?}: {why}")))?;
+            write_record(&mut out, &record);
+            records.insert(name.clone(), record);
+        }
+        let stated_messages = stated_messages
+            .and_then(Value::as_object)
+            .ok_or(within("records without messages".into()))?;
+        let mut held = BTreeSet::new();
+        for (name, places) in stated_messages {
+            let within = |why: String| within(format!("message {name:?}: {why}"));
+            let function = format!("message_{}", ident(name));
+            let mut body = String::new();
+            let mut counter = 0;
+            let places = places
+                .as_array()
+                .filter(|places| !places.is_empty())
+                .ok_or(within("not a list of places".into()))?;
+            for stated in places {
+                let stated = place(stated, false).map_err(within)?;
+                write_place(&mut body, 1, &mut counter, &records, &stated, "root", true)
+                    .map_err(within)?;
+                let mut pending = vec![&stated];
+                while let Some(next) = pending.pop() {
+                    held.insert(next.record.clone());
+                    pending.extend(next.holds.iter());
+                }
+            }
+            let _ = writeln!(out, "\n/// The `{name}` message: each record it holds, where it holds it.");
+            let _ = writeln!(
+                out,
+                "fn {function}(frame: Frame<'_>, root: Value<'_>, out: &mut Stated) -> Result<(), DecodeError> {{"
+            );
+            let _ = writeln!(out, "    let mut found = false;");
+            out.push_str(&body);
+            let _ = writeln!(out, "    if found {{");
+            let _ = writeln!(out, "        Ok(())");
+            let _ = writeln!(out, "    }} else {{");
+            let _ = writeln!(
+                out,
+                "        Err(DecodeError::new(frame.origin, frame.channel, {}))",
+                lit(&format!("the payload holds none of the places a {name} message states its records at"))
+            );
+            let _ = writeln!(out, "    }}");
+            let _ = writeln!(out, "}}");
+            if messages.insert(name.clone(), function).is_some() {
+                return Err(within("declared twice".into()));
+            }
+        }
+        if let Some(unheld) = records.keys().find(|name| !held.contains(*name)) {
+            return Err(within(format!("record {unheld:?} is held by no message")));
+        }
+    }
+    let _ = writeln!(out, "\n/// A message some source declaration states the layout of, by its declared name.");
+    let _ = writeln!(out, "#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]");
+    let _ = writeln!(out, "pub enum Message {{");
+    for name in messages.keys() {
+        let _ = writeln!(out, "    /// `{name}`");
+        let _ = writeln!(out, "    {},", variant(name));
+    }
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out, "\nimpl Message {{");
+    let _ = writeln!(out, "    /// The message a declaration names, by its whole name.");
+    let _ = writeln!(out, "    pub fn named(name: &str) -> Option<Self> {{");
+    let _ = writeln!(out, "        match name {{");
+    for name in messages.keys() {
+        let _ = writeln!(out, "            {} => Some(Self::{}),", lit(name), variant(name));
+    }
+    let _ = writeln!(out, "            _ => None,");
+    let _ = writeln!(out, "        }}");
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "\n    pub fn name(self) -> &'static str {{");
+    let _ = writeln!(out, "        match self {{");
+    for name in messages.keys() {
+        let _ = writeln!(out, "            Self::{} => {},", variant(name), lit(name));
+    }
+    let _ = writeln!(out, "        }}");
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out, "\n/// Read one payload as the message it is declared to be.");
+    let _ = writeln!(
+        out,
+        "pub(super) fn read(message: Message, frame: Frame<'_>, root: Value<'_>, out: &mut Stated) -> Result<(), DecodeError> {{"
+    );
+    let _ = writeln!(out, "    match message {{");
+    for (name, function) in &messages {
+        let _ = writeln!(out, "        Message::{} => {function}(frame, root, out),", variant(name));
+    }
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "}}");
+    Ok(out)
+}
+
+fn main() -> Result<(), String> {
+    let var = |name: &str| std::env::var(name).map_err(|e| format!("{name}: {e}"));
+    let dir = PathBuf::from(var("CARGO_MANIFEST_DIR")?).join("../../rows/sources");
+    println!("cargo:rerun-if-changed={}", dir.display());
+    println!("cargo:rerun-if-changed=build.rs");
+    let mut paths = Vec::new();
+    for entry in std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        if path.extension().is_some_and(|x| x == "json") {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+    let mut sources = Vec::new();
+    for path in paths {
+        let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let doc: Value =
+            serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        sources.push((path.display().to_string(), doc));
+    }
+    let written = generate(&sources)?;
+    let out = PathBuf::from(var("OUT_DIR")?).join("messages.rs");
+    std::fs::write(&out, written).map_err(|e| format!("{}: {e}", out.display()))
+}

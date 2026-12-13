@@ -10,6 +10,12 @@ use serde_json::Value;
 
 use crate::DecodeError;
 
+/// The decimal these bytes write, plain or with an exponent, exactly. `None` where they do not
+/// write one.
+pub fn read_q(bytes: &[u8]) -> Option<Q> {
+    read_decimal(bytes, Exponents::UpTo { greatest: 64 })
+}
+
 /// Parse an exact decimal string (plain or scientific notation) into `exact::num::Q`.
 pub fn parse_q_str(origin: &str, channel: &str, field: &str, text: &str) -> Result<Q, DecodeError> {
     let trimmed = text.trim();
@@ -20,8 +26,7 @@ pub fn parse_q_str(origin: &str, channel: &str, field: &str, text: &str) -> Resu
             format!("empty decimal string in {field}"),
         ));
     }
-    let exponents = Exponents::UpTo { greatest: 64 };
-    read_decimal(trimmed.as_bytes(), exponents).ok_or_else(|| {
+    read_q(trimmed.as_bytes()).ok_or_else(|| {
         DecodeError::new(
             origin,
             channel,

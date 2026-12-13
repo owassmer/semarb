@@ -124,6 +124,91 @@
       }
     }
   },
+  "venue": "kalshi",
+  "records": {
+    "market": {
+      "declares": "listing",
+      "subject": {"at": "$.ticker", "registry": "kalshi market"},
+      "constituting_source": {"registry": "kalshi source", "code": "kalshi_rulebook"},
+      "fields": [
+        {"at": "$.event_ticker", "states": "event", "as": {"agreement": "kalshi event"}},
+        {"at": "$.exchange_index", "states": "exchange_index", "as": "decimal"},
+        {"at": "$.market_type", "states": "market type", "as": {"quantity": "kalshi market type"}},
+        {"at": "$.settlement_bounds_type", "states": "settlement bounds", "as": {"quantity": "kalshi settlement bounds"}},
+        {"at": "$.strike_type", "states": "strike type", "as": {"quantity": "kalshi strike type"}},
+        {"at": "$.floor_strike", "states": "floor strike", "as": "decimal"},
+        {"at": "$.cap_strike", "states": "cap strike", "as": "decimal"},
+        {"at": "$.notional_value_dollars", "states": "notional value", "as": "decimal"},
+        {"at": "$.price_ranges[*].start", "states": "price range start", "as": "decimal"},
+        {"at": "$.price_ranges[*].end", "states": "price range end", "as": "decimal"},
+        {"at": "$.price_ranges[*].step", "states": "price range step", "as": "decimal"},
+        {"at": "$.fractional_trading_enabled", "states": "fractional_trading_enabled", "as": "flag"},
+        {"at": "$.can_close_early", "states": "can_close_early", "as": "flag"},
+        {"at": "$.settlement_timer_seconds", "states": "settlement_timer_seconds", "as": "decimal"},
+        {"at": "$.price_level_structure", "states": "price_level_structure", "as": {"quantity": "kalshi price_level_structure"}},
+        {"at": "$.response_price_units", "states": "response_price_units", "as": {"quantity": "kalshi response_price_units"}},
+        {"at": "$.tick_size", "states": "tick_size", "as": "decimal"},
+        {"at": "$.mve_collection_ticker", "states": "mve_collection_ticker", "as": {"agreement": "kalshi mve_collection"}},
+        {"at": "$.mve_selected_legs[*].event_ticker", "states": "leg event", "as": {"agreement": "kalshi event"}},
+        {"at": "$.mve_selected_legs[*].market_ticker", "states": "leg market", "as": {"agreement": "kalshi market"}},
+        {"at": "$.mve_selected_legs[*].side", "states": "leg side", "as": {"quantity": "kalshi side"}},
+        {"at": "$.close_ts", "states": "close time", "as": "unix_seconds"},
+        {"at": "$.open_ts", "states": "open_time", "as": "unix_seconds"},
+        {"at": "$.expected_expiration_ts", "states": "expected_expiration_time", "as": "unix_seconds", "absent": 0},
+        {"at": "$.close_time", "states": "close time", "as": "rfc3339"},
+        {"at": "$.created_time", "states": "created_time", "as": "rfc3339"},
+        {"at": "$.open_time", "states": "open_time", "as": "rfc3339"},
+        {"at": "$.expiration_time", "states": "expiration_time", "as": "rfc3339"},
+        {"at": "$.expected_expiration_time", "states": "expected_expiration_time", "as": "rfc3339"},
+        {"at": "$.latest_expiration_time", "states": "latest_expiration_time", "as": "rfc3339"},
+        {"at": "$.occurrence_datetime", "states": "occurrence_datetime", "as": "rfc3339"},
+        {"at": "$.fee_waiver_expiration_time", "states": "fee_waiver_expiration_time", "as": "rfc3339"},
+        {"at": "$.rules_primary", "states": "primary rules", "as": {"text": "kalshi rules_primary"}},
+        {"at": "$.rules_secondary", "states": "secondary rules", "as": {"text": "kalshi rules_secondary"}},
+        {"at": "$.title", "states": "title", "as": {"text": "kalshi title"}},
+        {"at": "$.subtitle", "states": "subtitle", "as": {"text": "kalshi subtitle"}},
+        {"at": "$.yes_sub_title", "states": "yes_sub_title", "as": {"text": "kalshi yes_sub_title"}},
+        {"at": "$.no_sub_title", "states": "no_sub_title", "as": {"text": "kalshi no_sub_title"}},
+        {"at": "$.early_close_condition", "states": "early_close_condition", "as": {"text": "kalshi early_close_condition"}},
+        {"at": "$.functional_strike", "states": "functional_strike", "as": {"text": "kalshi functional_strike"}},
+        {"at": "$.primary_participant_key", "states": "primary_participant_key", "as": {"text": "kalshi primary_participant_key"}}
+      ],
+      "withheld": [
+        "$.status", "$.result", "$.settlement_value", "$.settlement_value_dollars",
+        "$.settlement_ts", "$.expiration_value", "$.yes_bid", "$.yes_ask",
+        "$.yes_bid_dollars", "$.yes_ask_dollars", "$.yes_bid_size", "$.yes_ask_size",
+        "$.yes_bid_size_fp", "$.yes_ask_size_fp", "$.no_bid", "$.no_ask",
+        "$.no_bid_dollars", "$.no_ask_dollars", "$.no_bid_size", "$.no_ask_size",
+        "$.no_bid_size_fp", "$.no_ask_size_fp", "$.last_price", "$.last_price_dollars",
+        "$.previous_price", "$.previous_price_dollars", "$.previous_yes_bid", "$.previous_yes_bid_dollars",
+        "$.previous_yes_ask", "$.previous_yes_ask_dollars", "$.volume", "$.volume_fp",
+        "$.volume_24h", "$.volume_24h_fp", "$.open_interest", "$.open_interest_fp",
+        "$.liquidity", "$.liquidity_dollars", "$.updated_time", "$.mve_selected_legs[*].yes_settlement_value_dollars"
+      ]
+    },
+    "event": {
+      "declares": "agreement",
+      "subject": {"at": "$.event_ticker", "registry": "kalshi event"},
+      "fields": [
+        {"at": "$.series_ticker", "states": "series", "as": {"agreement": "kalshi series"}},
+        {"at": "$.mutually_exclusive", "states": "mutually_exclusive", "as": "flag"},
+        {"at": "$.collateral_return_type", "states": "collateral_return_type", "as": {"quantity": "kalshi collateral_return"}},
+        {"at": "$.fee_type_override", "states": "fee_type", "as": {"quantity": "kalshi fee_type"}},
+        {"at": "$.fee_multiplier_override", "states": "fee_multiplier", "as": "decimal"}
+      ],
+      "withheld": [
+        "$.markets"
+      ]
+    }
+  },
+  "messages": {
+    "kalshi.catalog_page": [
+      {"each": "$.markets[*]", "record": "market"},
+      {"each": "$.events[*]", "record": "event", "holds": [{"each": "$.markets[*]", "record": "market", "inherits": [{"at": "$.event_ticker", "states": "event", "as": {"agreement": "kalshi event"}}, {"at": "$.mutually_exclusive", "states": "mutually_exclusive", "as": "flag"}]}]},
+      {"each": "$.event", "record": "event", "holds": [{"each": "$.markets[*]", "record": "market", "inherits": [{"at": "$.event_ticker", "states": "event", "as": {"agreement": "kalshi event"}}, {"at": "$.mutually_exclusive", "states": "mutually_exclusive", "as": "flag"}]}]},
+      {"each": "$.market", "record": "market"}
+    ]
+  },
   "terms": [
     {
       "id": "kalshi.taker_fee_quadratic",

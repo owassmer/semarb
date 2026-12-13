@@ -15,6 +15,7 @@ pub mod kalshi;
 pub mod kalshi_margin_sbe;
 pub mod kalshi_sbe;
 pub mod liquidity;
+pub mod message;
 #[cfg(feature = "test-fixtures")]
 mod loopback_fixture;
 pub mod num;
