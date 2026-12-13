@@ -1467,13 +1467,36 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
         thread::sleep(Duration::from_millis(25));
     }
 
+    // What the close waits on, phase by phase, so a close that takes long says where: each
+    // thread as it is joined, the disk taking what the feeds left, the tape's close, and the fold
+    // reaching the tape's end. Every time is since the stop was seen.
+    let stopping = Instant::now();
+    let mut joined = Vec::with_capacity(handles.len());
     for h in handles {
+        let name = match h.thread().name() {
+            Some(name) => name.to_owned(),
+            None => format!("{:?}", h.thread().id()),
+        };
         let _ = h.join();
+        joined.push((stopping.elapsed(), name));
     }
+    joined.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+    eprintln!(
+        "capture: closing: threads joined at {}",
+        joined
+            .iter()
+            .map(|(at, name)| format!("{name} {}ms", at.as_millis()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
     // Drop our sender handle AFTER every feed worker has exited so the dedicated `tape-writer`
     // thread drains 100% of remaining buffered frames cleanly before closing the tape.
     drop(tape_sink);
     let _ = sink_handle.join();
+    eprintln!(
+        "capture: closing: the disk took the feeds' last receipts at {}ms",
+        stopping.elapsed().as_millis()
+    );
     if let Some(payload) = latency_registry.drain_report_json() {
         let _ = writer.append_with_class(
             Record::Frame {
@@ -1496,8 +1519,16 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
     writer
         .close(&reason)
         .map_err(|err| format!("close tape: {err}"))?;
+    eprintln!(
+        "capture: closing: tape closed at {}ms",
+        stopping.elapsed().as_millis()
+    );
     // Closing the tape ends the fold's tap; it publishes what it still holds and returns.
     let _ = applier.join();
+    eprintln!(
+        "capture: closing: the fold reached the tape's end at {}ms",
+        stopping.elapsed().as_millis()
+    );
     Ok(reason)
 }
 
