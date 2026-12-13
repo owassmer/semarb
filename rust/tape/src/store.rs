@@ -3081,6 +3081,41 @@ mod tests {
     }
 
     #[test]
+    fn the_archive_lag_read_from_another_thread_never_counts_a_receipt_written_before_it_is_sequenced()->io::Result<()>{
+        // capture's report thread reads the lag while the readers' frames are sequenced and the
+        // disk's thread writes them. Every read is a consistent pair: no receipt is counted as
+        // written that is not also counted as sequenced (with overflow checks on, a read that
+        // saw otherwise would panic here, as capture's main thread did at 23:06Z).
+        let dir=fresh_dir("lag-race");
+        let writer=std::sync::Arc::new(TapeWriter::open_live(&dir,TapeConfig::unbounded())?);
+        let frames=200_000u64;
+        let done=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader={
+            let (writer,done)=(std::sync::Arc::clone(&writer),std::sync::Arc::clone(&done));
+            std::thread::spawn(move||{
+                let mut reads=0u64;
+                while !done.load(std::sync::atomic::Ordering::Acquire) {
+                    let lag=writer.archive_lag().expect("a live writer");
+                    assert!(lag.frames<=frames);
+                    reads+=1;
+                }
+                reads
+            })
+        };
+        let frame=rolling_frame("raced",8);
+        for i in 0..frames {
+            let stamp=crate::clock::Stamp{wall_ns:i,monotonic_ns:1_000+i};
+            writer.ingest(stamp,frame.clone(),StorageClass::Rolling)?;
+        }
+        assert_eq!(writer.published_cut()?,Seq(frames));
+        done.store(true,std::sync::atomic::Ordering::Release);
+        assert!(reader.join().expect("no read saw more written than sequenced")>0);
+        assert_eq!(writer.archive_lag(),Some(crate::live::ArchiveLag{frames:0,ns:0}));
+        std::sync::Arc::into_inner(writer).expect("the only holder").close("done")?;
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
     fn a_stalled_disk_delays_the_archive_and_refuses_no_receipt()->io::Result<()>{
         let dir=fresh_dir("stalled-archive");
         let writer=TapeWriter::open_live(&dir,TapeConfig::unbounded())?;

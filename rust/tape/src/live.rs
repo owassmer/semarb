@@ -166,7 +166,9 @@ impl Progress {
     }
     fn lag(&self) -> ArchiveLag {
         // Written first: a receipt written between the two reads is counted as behind, never
-        // as ahead of what was sequenced.
+        // as ahead of what was sequenced. A receipt is counted as sequenced before it is handed
+        // to the disk's thread, so what this reads as written never exceeds what it then reads
+        // as sequenced.
         let archived = self.archived.load(Ordering::Acquire);
         let archived_ns = self.archived_ns.load(Ordering::Acquire);
         let sequenced = self.sequenced.load(Ordering::Acquire);
@@ -332,6 +334,9 @@ impl Hub {
             stamp,
             record,
         });
+        // Counted as sequenced before the disk's thread can see it, so a written count can never
+        // run ahead of the sequenced count a reader of the lag compares it with.
+        f.progress.sequenced(stamp);
         // The disk's thread being gone is a failure. Its being behind is not: the receipt waits
         // in memory, in order, and the lag is there to be read.
         if f.archive
@@ -341,7 +346,6 @@ impl Hub {
             f.revoke();
             return Err(broken());
         }
-        f.progress.sequenced(stamp);
         f.fanout(Arc::clone(&env));
         Ok(env)
     }
