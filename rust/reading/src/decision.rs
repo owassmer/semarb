@@ -121,7 +121,9 @@ impl Decision {
                 let address = crate::prefill::address(g.span).map_err(|e| e.to_string())?;
                 let location = match g.span {
                     PassageText::Verbatim(_) => json!([version, address[3], address[4], g.kind]),
-                    PassageText::Pdf { .. } | PassageText::Cell { .. } => json!([version, address, g.kind]),
+                    PassageText::Pdf { .. } | PassageText::Cell { .. } => {
+                        json!([version, address, g.kind])
+                    }
                 };
                 let id: Key = Sha256::new()
                     .chain_update(b"SemArb:effect:v1\0")
@@ -164,34 +166,5 @@ impl Decision {
         ))
         .map_err(|e| e.to_string())?;
         Ok(Self { bytes, ids })
-    }
-}
-
-#[cfg(feature = "encoder")]
-impl crate::joint::Projection<'_> {
-    pub fn decision<'a>(
-        &'a self,
-        reader: Key,
-        sources: impl IntoIterator<Item = &'a SourceVersion>,
-    ) -> Result<Decision, String> {
-        Decision::assemble(
-            reader,
-            sources,
-            self.effects.iter().map(|(a, guards)| {
-                (
-                    a,
-                    guards
-                        .iter()
-                        .map(|(n, active)| Activation {
-                            span: &n.span,
-                            kind: &n.kind,
-                            active: *active,
-                        })
-                        .collect(),
-                )
-            }),
-            &self.marginals,
-            &self.conditional,
-        )
     }
 }

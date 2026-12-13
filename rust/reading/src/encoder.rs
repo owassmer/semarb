@@ -2,8 +2,8 @@
 //! (transformers 5.26.0, `models/deberta_v2/modeling_deberta_v2.py`), under the configuration
 //! GLiNER2.5's checkpoint states (`fastino/gliner2.5-base-v1`, `config.json`), in Burn.
 //!
-//! This is the one encoder System One has: the span heads, the clause head and the learned state
-//! read its token states, and it trains under Burn's autodiff on the same definition it runs on.
+//! Token states are shared by the checkpoint-native span and relation heads.
+//! The published checkpoint is an initialization, not supervision.
 //!
 //! The architecture is stated positively. The checkpoint's configuration is read and every field
 //! this computation depends on is held to the value it is written for; a checkpoint of another
@@ -326,7 +326,7 @@ impl Layer {
 
 /// The encoder's weights, as one module.
 #[derive(Module, Debug)]
-struct Deberta {
+pub(crate) struct Deberta {
     word_embeddings: Param<Tensor<2>>,
     embedding_norm: Norm,
     relative_embeddings: Param<Tensor<2>>,
@@ -336,8 +336,7 @@ struct Deberta {
 
 /// GLiNER2.5's encoder on a device, with the identity of the weights it was loaded from.
 pub struct Encoder {
-    model: Deberta,
-    device: Device,
+    pub(crate) model: Deberta,
     vocabulary: usize,
     digest: [u8; 32],
 }
@@ -577,7 +576,6 @@ impl Encoder {
         };
         Ok(Encoder {
             model,
-            device,
             vocabulary,
             digest,
         })
@@ -622,10 +620,23 @@ impl Encoder {
         sequences: &[&[u32]],
         n: usize,
     ) -> Result<Tensor<3>, EncoderError> {
+        self.model.batch_states(sequences, n)
+    }
+}
+
+impl Deberta {
+    pub(crate) fn batch_states(
+        &self,
+        sequences: &[&[u32]],
+        n: usize,
+    ) -> Result<Tensor<3>, EncoderError> {
         if n == 0 || n > MAX_LEN {
             return Err(EncoderError::Length { length: n });
         }
         let b = sequences.len();
+        let embeddings = self.word_embeddings.val();
+        let device = embeddings.device();
+        let vocabulary = embeddings.dims()[0];
         let mut ids = Vec::with_capacity(b * n);
         for (row, sequence) in sequences.iter().enumerate() {
             if sequence.len() != n {
@@ -636,40 +647,29 @@ impl Encoder {
                 });
             }
             for &id in *sequence {
-                if !matches!(usize::try_from(id), Ok(at) if at < self.vocabulary) {
-                    return Err(EncoderError::Token {
-                        id,
-                        vocabulary: self.vocabulary,
-                    });
+                if !matches!(usize::try_from(id), Ok(at) if at < vocabulary) {
+                    return Err(EncoderError::Token { id, vocabulary });
                 }
                 ids.push(i64::from(id));
             }
         }
-        let ids: Tensor<1, Int> = Tensor::from_data(TensorData::new(ids, [b * n]), &self.device);
-        let embedded = self
-            .model
-            .word_embeddings
-            .val()
-            .select(0, ids)
-            .reshape([b, n, HIDDEN]);
+        let ids: Tensor<1, Int> = Tensor::from_data(TensorData::new(ids, [b * n]), &device);
+        let embedded = embeddings.select(0, ids).reshape([b, n, HIDDEN]);
         // Every token is real, so the mask multiplies by one: it is applied, as the reference
         // applies it, and changes nothing.
-        let mut h = self.model.embedding_norm.forward(embedded);
+        let mut h = self.embedding_norm.forward(embedded);
         let (c2p, p2c) = relative_indices(n)?;
         let gather = |table: Vec<i64>| -> Tensor<4, Int> {
-            Tensor::<2, Int>::from_data(TensorData::new(table, [n, n]), &self.device)
+            Tensor::<2, Int>::from_data(TensorData::new(table, [n, n]), &device)
                 .reshape([1, 1, n, n])
                 .repeat_dim(0, b)
         };
         let context = Context {
-            relative: self
-                .model
-                .relative_norm
-                .forward(self.model.relative_embeddings.val()),
+            relative: self.relative_norm.forward(self.relative_embeddings.val()),
             c2p: gather(c2p),
             p2c: gather(p2c),
         };
-        for layer in &self.model.layers {
+        for layer in &self.layers {
             h = layer.forward(h, &context);
         }
         Ok(h)

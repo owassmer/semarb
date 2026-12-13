@@ -1,8 +1,8 @@
 //! A quoted column reference into a dated publication. Effective dates order the
 //! rows *inside* a given snapshot. They do not establish when that snapshot was
 //! observable. Keep the authority, header, row and cell addresses together.
-use super::link::{quantity, Reduction};
 use crate::calendar::Calendar;
+use crate::quantity::quantity;
 use crate::source_text::{PassageText, SourceText};
 use exact::{
     instant::{civil, Date, Offset, Time},
@@ -210,7 +210,8 @@ impl Reference<'_> {
 }
 
 impl Entry {
-    pub fn reduce(&self, table: &SourceText<'_>, op: Reduction) -> Result<Q, String> {
+    /// Return the cited bounds. Which computation uses them belongs to the governing graph.
+    pub fn endpoints(&self, table: &SourceText<'_>) -> Result<(Q, Q), String> {
         let text = table.text_at(&self.cell).map_err(|e| e.to_string())?;
         let mut parses = Vec::new();
         for (i, dash) in text
@@ -230,6 +231,6 @@ impl Entry {
         let [(a, b)] = parses.as_slice() else {
             return Err("missing or ambiguous ordered cell".into());
         };
-        Ok(op.apply(a, b))
+        Ok((a.clone(), b.clone()))
     }
 }

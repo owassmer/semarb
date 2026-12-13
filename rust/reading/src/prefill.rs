@@ -245,14 +245,33 @@ pub fn address(passage: &PassageText) -> Result<Value, ComparisonFault> {
     ]);
     Ok(match passage {
         PassageText::Verbatim(_) => original,
-        PassageText::Cell { page, address, layer, bytes, .. } => {
+        PassageText::Cell {
+            page,
+            address,
+            layer,
+            bytes,
+            ..
+        } => {
             let worksheet = &address.worksheet;
-            let shared = address.shared.as_ref().map(|(p, index)| {
-                json!([p.name, p.compressed.start, p.compressed.end, index])
-            });
-            json!([original, page, layer.bytes(), bytes.start, bytes.end,
-                address.sheet.as_ref(), address.coordinate,
-                [worksheet.name, worksheet.compressed.start, worksheet.compressed.end], shared])
+            let shared = address
+                .shared
+                .as_ref()
+                .map(|(p, index)| json!([p.name, p.compressed.start, p.compressed.end, index]));
+            json!([
+                original,
+                page,
+                layer.bytes(),
+                bytes.start,
+                bytes.end,
+                address.sheet.as_ref(),
+                address.coordinate,
+                [
+                    worksheet.name,
+                    worksheet.compressed.start,
+                    worksheet.compressed.end
+                ],
+                shared
+            ])
         }
         PassageText::Pdf {
             page, layer, bytes, ..
@@ -397,253 +416,6 @@ impl<T: Copy> ComparisonQuestion<T> {
             return Err(ComparisonFault::Probabilities);
         }
         Ok(law)
-    }
-}
-
-/// One *joint* completion of the two comparisons of an interval. Repeated uses of the
-/// interval must bind the same two flags, never independent draws from their marginals.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Membership {
-    pub lower: bool,
-    pub upper: bool,
-}
-
-/// Premises that apply throughout a particular compiled scope, supplied by corpus resolution.
-/// Operator, measured operand and literal addresses come from the induced graph itself.
-pub struct Premises<'a> {
-    pub cut: u64,
-    pub when: &'a [PassageText],
-    pub bindings: &'a [Binding],
-    pub governing: &'a [PassageText],
-}
-
-#[cfg(feature = "encoder")]
-impl crate::program::Program {
-    /// Project only the unresolved cells of a single interval edge, after typed lowering. This
-    /// asks for an interpretation of the range in the source, never a prediction of a payout.
-    /// Return both slot addresses with the question so its coupled answer can be replayed.
-    pub fn interval_questions(
-        &self,
-        deployment: &Deployment,
-        scope: &Closure<'_>,
-        premises: &Premises<'_>,
-    ) -> Result<Vec<IntervalQuestion>, ComparisonFault> {
-        use crate::program::Kind;
-        let mut grounding = Grounding::closed(scope).map_err(ComparisonFault::Grounding)?;
-        let mut output = Vec::new();
-        for (index, pair) in self.inputs().windows(2).enumerate() {
-            let Kind::Boundary {
-                operator,
-                bound: low,
-                lower: true,
-            } = &pair[0].kind
-            else {
-                continue;
-            };
-            let Kind::Boundary {
-                operator: other,
-                bound: high,
-                lower: false,
-            } = &pair[1].kind
-            else {
-                return Err(ComparisonFault::Address);
-            };
-            if other != operator {
-                return Err(ComparisonFault::Address);
-            }
-            let node = &self.nodes()[operator];
-            let comparison = &node.span;
-            let subject = &self.nodes()[&node.arguments["left"]].span;
-            let mut addresses = Vec::new();
-            let mut quote = |span: &PassageText| -> Result<String, ComparisonFault> {
-                let text = grounding.text(span).map_err(ComparisonFault::Grounding)?;
-                if text.trim().is_empty() {
-                    return Err(ComparisonFault::EmptyPassage);
-                }
-                addresses.push(address(span)?);
-                Ok(text.to_owned())
-            };
-            let clause = quote(self.clause())?;
-            let operator = quote(comparison)?;
-            let subject = quote(subject)?;
-            let first = quote(&pair[0].cite)?;
-            let last = quote(&pair[1].cite)?;
-            let mut state = format!("Governing clause:\n{clause}\n\nThe range expression ‘{operator}’ compares ‘{subject}’ with the range from ‘{first}’ to ‘{last}’ in the units of this clause.");
-            for when in premises.when {
-                state.push_str(&format!("\nApplicable condition: {}", quote(when)?));
-            }
-            for binding in premises.bindings {
-                state.push_str(&format!(
-                    "\nOccurrence: {}\nGoverning definition: {}",
-                    quote(&binding.occurrence)?,
-                    quote(&binding.definition)?
-                ));
-            }
-            for governing in premises.governing {
-                state.push_str(&format!("\nGoverning passage: {}", quote(governing)?));
-            }
-            let membership = |value: &str, holds| {
-                let location = if holds { "inside" } else { "outside" };
-                format!("When ‘{subject}’ equals ‘{value}’, it is {location} this range.")
-            };
-            // A singleton has only one observable equality cell. Three different syntactic
-            // exclusions of the singleton have the same extension and get one answer.
-            let choices = [false, true]
-                .into_iter()
-                .flat_map(|lower| [false, true].map(|upper| Membership { lower, upper }))
-                .filter(|m| low != high || m.lower == m.upper)
-                .map(|m| {
-                    let key = format!("membership_{}{}", u8::from(m.lower), u8::from(m.upper));
-                    let mut description = membership(&first, m.lower);
-                    if low != high {
-                        description.push(' ');
-                        description.push_str(&membership(&last, m.upper));
-                    }
-                    (key, description, m)
-                });
-            let question = ComparisonQuestion::new(deployment.clone(),premises.cut,addresses,state,
-                "Which statements give the meaning of this range in the quoted clause under its governing definitions?",choices);
-            output.push(IntervalQuestion {
-                clause: self.clause().clone(),
-                operands: [pair[0].cite.clone(), pair[1].cite.clone()],
-                lower_slot: index,
-                upper_slot: index + 1,
-                question,
-            });
-        }
-        Ok(output)
-    }
-}
-
-pub struct IntervalQuestion {
-    #[cfg(feature = "encoder")]
-    pub(crate) clause: PassageText,
-    #[cfg(feature = "encoder")]
-    pub(crate) operands: [PassageText; 2],
-    pub lower_slot: usize,
-    pub upper_slot: usize,
-    pub question: ComparisonQuestion<Membership>,
-}
-
-/// Canonical joint attachment alternatives conditional on a given set of cited mentions.
-/// Entries are indexed by the complete binding, not by a local edge's rank or probability.
-#[cfg(feature = "encoder")]
-pub struct AttachmentQuestion {
-    pub(crate) programs: Vec<crate::program::Program>,
-    pub(crate) question: Option<ComparisonQuestion<usize>>,
-}
-
-#[cfg(feature = "encoder")]
-impl AttachmentQuestion {
-    pub fn programs(&self) -> &[crate::program::Program] {
-        &self.programs
-    }
-    pub fn question(&self) -> Option<&ComparisonQuestion<usize>> {
-        self.question.as_ref()
-    }
-}
-
-#[cfg(feature = "encoder")]
-impl crate::program::forest::Forest<'_, '_> {
-    pub fn question(
-        &self,
-        deployment: &Deployment,
-        scope: &Closure<'_>,
-        premises: &Premises<'_>,
-    ) -> Result<AttachmentQuestion, String> {
-        use std::collections::BTreeMap;
-        let mut grounding = Grounding::closed(scope).map_err(|e| e.to_string())?;
-        let mut alternatives = BTreeMap::new();
-        self.visit(|program| {
-            let binding: Vec<_> = program
-                .nodes()
-                .iter()
-                .map(|(at, node)| (*at, node.arguments.clone()))
-                .collect();
-            alternatives.insert(binding, program);
-        })
-        .map_err(|e| format!("{e:?}"))?;
-        let programs: Vec<_> = alternatives.into_values().collect();
-        if programs.len() == 1 {
-            return Ok(AttachmentQuestion {
-                programs,
-                question: None,
-            });
-        }
-        let mut addresses = Vec::new();
-        let mut quote = |span: &PassageText| -> Result<String, String> {
-            addresses.push(address(span).map_err(|e| e.to_string())?);
-            grounding
-                .text(span)
-                .map(str::to_string)
-                .map_err(|e| e.to_string())
-        };
-        let first = programs.first().ok_or("no admissible binding")?;
-        let mut state = format!("Operative clause:\n{}\n", quote(first.clause())?);
-        for condition in premises.when {
-            state.push_str(&format!("Applicable condition: {}\n", quote(condition)?));
-        }
-        for binding in premises.bindings {
-            state.push_str(&format!(
-                "Occurrence: {}. Definition: {}\n",
-                quote(&binding.occurrence)?,
-                quote(&binding.definition)?
-            ));
-        }
-        for definition in premises.governing {
-            state.push_str(&format!("Governing text: {}\n", quote(definition)?));
-        }
-        let mut names = BTreeMap::new();
-        for (&i, node) in first.nodes() {
-            let name = format!("‘{}’ (word {})", quote(&node.span)?, i + 1);
-            state.push_str(&format!("{}: {name}\n", node.kind));
-            names.insert(i, name);
-        }
-        let describe = |p: &crate::program::Program| {
-            let mut edges = BTreeMap::new();
-            for (&i, n) in p.nodes() {
-                for (role, &child) in &n.arguments {
-                    let link = match role.as_str() {
-                        "left" if n.kind == "difference" => {
-                            "quantity from which the other is subtracted"
-                        }
-                        "right" if n.kind == "difference" => "quantity subtracted",
-                        "left" => "first operand",
-                        "right" => "second operand",
-                        "when" => "governing condition",
-                        other => other,
-                    };
-                    edges.insert(
-                        (i, role.clone()),
-                        format!("{} has {link} {}.", names[&i], names[&child]),
-                    );
-                }
-            }
-            edges
-        };
-        let edges: Vec<_> = programs.iter().map(describe).collect();
-        let mut fixed = std::collections::BTreeSet::new();
-        for (k, description) in &edges[0] {
-            if edges.iter().all(|e| e.get(k) == Some(description)) {
-                fixed.insert(k);
-                state.push_str(&format!("Common binding: {description}\n"));
-            }
-        }
-        let choices = edges.iter().enumerate().map(|(i, e)| {
-            let description = e
-                .iter()
-                .filter(|(key, _)| !fixed.contains(key))
-                .map(|(_, v)| v.as_str())
-                .collect::<Vec<_>>()
-                .join(" ");
-            (format!("binding_{i}"), description, i)
-        });
-        let question=ComparisonQuestion::new(deployment.clone(),premises.cut,addresses,state,
-            "Conditional on these cited mentions and the common bindings, which complete assignment gives their grammatical roles in the operative clause? Judge the attachments, not which outcome happened.",choices);
-        Ok(AttachmentQuestion {
-            programs,
-            question: Some(question),
-        })
     }
 }
 

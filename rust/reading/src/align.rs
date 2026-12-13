@@ -288,10 +288,6 @@ fn overlap(a: &BTreeSet<String>, b: &BTreeSet<String>) -> i64 {
 }
 
 impl<const N: usize> Head<N> {
-    #[cfg(feature = "encoder")]
-    pub fn fit(training: &[Example<'_>], numbers: bool, epochs: usize) -> Result<Self, String> {
-        Self::fit_scoped(training, numbers, false, epochs)
-    }
     pub fn fit_scoped(
         training: &[Example<'_>],
         numbers: bool,

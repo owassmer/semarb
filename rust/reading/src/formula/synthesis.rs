@@ -1,7 +1,6 @@
 //! Learn conditional payment programs from addressed sources and independent
 //! executions, without requiring a successful parse or a gold expression.
-//! Search belongs to the teacher. The student takes no outcomes and cannot
-//! change hard support. The enclosing agreement supplies the output ports
+//! The enclosing agreement supplies the output ports
 //! (obligation, asset and clocks); examples do not establish legal scope.
 use super::{
     expression::{apply, constant},
@@ -18,10 +17,8 @@ use std::{
     collections::{BTreeMap, BTreeSet},
 };
 mod completion;
-mod model;
 pub use completion::{Completion, Inquiry};
 mod search;
-pub use model::{Chart, Model, Prediction, Training};
 
 #[derive(Clone, PartialEq, Eq)]
 struct Num(Q);
@@ -40,28 +37,23 @@ impl PartialOrd for Num {
     }
 }
 
-/// All occurrences of a numerical value in one unit. The grounding retains
-/// the addresses, not just the training feature representation.
+/// Equal-valued literals share a numerical search cell only. Keep all
+/// occurrence addresses; a successful fit does not establish coreference.
 #[derive(Clone)]
 struct Field {
     value: Q,
-    unit: String,
+    unit: &'static str,
     sites: Vec<PassageText>,
-    context: BTreeSet<String>,
 }
-/// A declaration, optionally assembled from multiple applicable layers.
-/// Numeric values and publisher identities are excluded from the learner.
 #[derive(Clone)]
 pub struct Source {
     fields: Vec<Field>,
-    context: BTreeSet<String>,
     evidence: Vec<PassageText>,
     identity: Vec<Vec<u8>>,
 }
 impl Source {
     pub fn read(layers: &[&SourceText<'_>]) -> Result<Self, String> {
         let mut fields = BTreeMap::new();
-        let mut context = BTreeSet::new();
         let mut evidence = vec![];
         let mut identities = BTreeSet::new();
         let mut docs = layers.to_vec();
@@ -79,29 +71,13 @@ impl Source {
                 let mut offset = 0;
                 for line in raw.split_inclusive('\n') {
                     let ts = tokens(line);
-                    let words = ts
-                        .iter()
-                        .map(|t| {
-                            if t.numeric {
-                                "#".to_string()
-                            } else {
-                                line[t.span.clone()].to_lowercase()
-                            }
-                        })
-                        .collect::<Vec<_>>();
-                    let mut line_features = BTreeSet::new();
-                    for n in 1..=3 {
-                        for window in words.windows(n) {
-                            line_features.insert(window.join(" "));
-                        }
-                    }
-                    context.extend(line_features.iter().cloned());
+                    let word = |i: usize| ts.get(i).map(|t| &line[t.span.clone()]);
                     for (i, t) in ts.iter().enumerate().filter(|(_, t)| t.numeric) {
                         let Some(mut value) = quantity(&line[t.span.clone()]) else {
                             continue;
                         };
                         let mut range = t.span.clone();
-                        let unit = if words.get(i + 1).is_some_and(|s| s == "%") {
+                        let unit = if word(i + 1) == Some("%") {
                             value = value.over(
                                 Sign::Pos,
                                 &exact::num::PosQ::whole(
@@ -110,36 +86,22 @@ impl Source {
                             );
                             range.end = ts[i + 1].span.end;
                             "%"
-                        } else if i > 0 && words[i - 1] == "$" {
+                        } else if i > 0 && word(i - 1) == Some("$") {
                             range.start = ts[i - 1].span.start;
                             "$"
                         } else {
                             ""
                         };
-                        let f = fields
-                            .entry((unit, Num(value.clone())))
-                            .or_insert_with(|| Field {
-                                unit: unit.into(),
-                                value,
-                                sites: vec![],
-                                context: BTreeSet::new(),
-                            });
+                        let f = fields.entry((unit, Num(value.clone()))).or_insert(Field {
+                            value,
+                            unit,
+                            sites: vec![],
+                        });
                         f.sites.push(
                             source
                                 .cite(page, offset + range.start..offset + range.end)
                                 .map_err(|e| e.to_string())?,
                         );
-                        f.context.extend(line_features.iter().cloned());
-                        for (j, word) in words.iter().enumerate() {
-                            if j != i {
-                                f.context.insert(format!(
-                                    "{}:{}:{}",
-                                    if j < i { "L" } else { "R" },
-                                    i.abs_diff(j),
-                                    word
-                                ));
-                            }
-                        }
                     }
                     offset += line.len();
                 }
@@ -150,7 +112,6 @@ impl Source {
         }
         Ok(Self {
             fields: fields.into_values().collect(),
-            context,
             evidence,
             identity: identities.into_iter().collect(),
         })
@@ -192,131 +153,132 @@ impl Term {
     fn nodes(&self) -> usize {
         1 + self.1.iter().map(Self::nodes).sum::<usize>()
     }
-    fn emit(&self, ops: &mut Vec<String>, slots: &mut Vec<usize>) {
-        for c in &self.1 {
-            c.emit(ops, slots)
+    fn emit(
+        &self,
+        source: &Source,
+        code: &mut Vec<String>,
+        args: &mut Vec<Statement>,
+        evidence: &mut Vec<PassageText>,
+    ) -> Result<(), String> {
+        for child in &self.1 {
+            child.emit(source, code, args, evidence)?;
         }
         if let Some(("arg", raw)) = self.0.split_once(':') {
-            let i = raw.parse::<usize>().expect("generated operand");
-            if !slots.contains(&i) {
-                slots.push(i);
-            }
-            ops.push(format!(
-                "arg:{}",
-                slots.iter().position(|x| *x == i).expect("registered")
-            ));
-        } else {
-            ops.push(self.0.clone())
-        }
-    }
-}
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
-struct Recipe {
-    // Each class is one joint law over a specific semantic output
-    // inventory. Position or arity alone cannot transfer a payment.
-    ports: Vec<String>,
-    ops: Vec<Vec<String>>,
-    units: Vec<String>,
-}
-fn port_types(keys: &[FlowKey]) -> Vec<String> {
-    let clock = |x: &super::Clock| match x {
-        super::Clock::Scheduled(_) => serde_json::json!(["scheduled"]),
-        super::Clock::Event(name) => serde_json::json!(["event", name]),
-    };
-    keys.iter()
-        .map(|k| {
-            serde_json::json!([k.obligation, k.asset, clock(&k.observation), clock(&k.due)])
-                .to_string()
-        })
-        .collect()
-}
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct Bound {
-    recipe: Recipe,
-    slots: Vec<usize>,
-}
-impl Bound {
-    fn compile(source: &Source, terms: &[Term], keys: &[FlowKey]) -> Self {
-        let mut slots = vec![];
-        let ops = terms
-            .iter()
-            .map(|t| {
-                let mut row = vec![];
-                t.emit(&mut row, &mut slots);
-                row
-            })
-            .collect();
-        let units = slots
-            .iter()
-            .map(|&i| source.fields[i].unit.clone())
-            .collect();
-        Self {
-            recipe: Recipe {
-                ports: port_types(keys),
-                ops,
-                units,
-            },
-            slots,
-        }
-    }
-    fn lower(&self, source: &Source, keys: &[FlowKey]) -> Result<Graph, String> {
-        if keys.len() != self.recipe.ops.len() || self.slots.len() != self.recipe.units.len() {
-            return Err("misaligned output or field inventory".into());
-        }
-        let mut g = Graph {
-            requirements: vec![],
-            flows: vec![],
-        };
-        for (key, row) in keys.iter().zip(&self.recipe.ops) {
-            let mut args = vec![];
-            let mut code = vec![];
-            let mut evidence = vec![];
-            for op in row {
-                if let Some(("arg", raw)) = op.split_once(':') {
-                    let j = raw.parse::<usize>().map_err(|_| "invalid argument")?;
-                    let i = *self.slots.get(j).ok_or("unknown slot")?;
-                    let f = source.fields.get(i).ok_or("foreign field")?;
-                    if f.unit != self.recipe.units[j] {
-                        return Err("wrong field dimension".into());
-                    }
-                    code.push(format!("arg:{}", args.len()));
-                    args.push(Statement::Value(constant(f.value.clone())));
-                    for site in &f.sites {
-                        if !evidence.contains(site) {
-                            evidence.push(site.clone())
-                        }
-                    }
-                } else {
-                    code.push(op.clone())
+            let i = raw.parse::<usize>().map_err(|_| "invalid operand")?;
+            let field = source.fields.get(i).ok_or("foreign operand")?;
+            code.push(format!("arg:{}", args.len()));
+            args.push(Statement::Value(constant(field.value.clone())));
+            for site in &field.sites {
+                if !evidence.contains(site) {
+                    evidence.push(site.clone());
                 }
             }
-            let Statement::Award { when, amount } = apply(&code, &args)? else {
-                return Err("non-award result".into());
-            };
-            if evidence.is_empty() {
-                evidence.clone_from(&source.evidence)
-            }
-            g.requirements.push(Requirement {
-                obligation: key.obligation.clone(),
-                when: when.clone(),
-                evidence: source.evidence.clone(),
-            });
-            g.flows.push(Flow {
-                key: key.clone(),
-                when,
-                amount,
-                evidence,
-            });
+        } else {
+            code.push(self.0.clone());
         }
-        g.check_shape()?;
-        Ok(g)
+        Ok(())
     }
 }
+
+fn lower(source: &Source, terms: &[Term], keys: &[FlowKey]) -> Result<Graph, String> {
+    if keys.len() != terms.len() {
+        return Err("misaligned output inventory".into());
+    }
+    let mut g = Graph {
+        requirements: vec![],
+        flows: vec![],
+    };
+    for (key, term) in keys.iter().zip(terms) {
+        let mut args = vec![];
+        let mut code = vec![];
+        let mut evidence = vec![];
+        term.emit(source, &mut code, &mut args, &mut evidence)?;
+        let Statement::Award { when, amount } = apply(&code, &args)? else {
+            return Err("non-award result".into());
+        };
+        if evidence.is_empty() {
+            evidence.clone_from(&source.evidence)
+        }
+        g.requirements.push(Requirement {
+            obligation: key.obligation.clone(),
+            when: when.clone(),
+            evidence: source.evidence.clone(),
+        });
+        g.flows.push(Flow {
+            key: key.clone(),
+            when,
+            amount,
+            evidence,
+        });
+    }
+    g.check_shape()?;
+    Ok(g)
+}
+
 /// The teacher's minimum-cost version space. A unique description under a
 /// search language is not a proof of uniqueness under the contract.
 pub struct Solutions {
-    programs: Vec<Bound>,
     pub graphs: Vec<Graph>,
+}
+
+/// Observations are local to their source versions. They constrain that
+/// source's explanations, never a vocabulary for other agreements.
+#[derive(Default)]
+pub struct Training {
+    lessons: BTreeMap<Vec<Vec<u8>>, Lesson>,
+}
+struct Lesson {
+    keys: Vec<FlowKey>,
+    trials: Vec<Trial>,
+}
+impl Training {
+    pub fn induce(&mut self, source: Source, trials: &[Trial]) -> Result<Solutions, String> {
+        let keys = trials
+            .iter()
+            .flat_map(|t| t.awards.keys().cloned())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        self.add(source, &keys, trials)
+    }
+    pub fn add(
+        &mut self,
+        source: Source,
+        keys: &[FlowKey],
+        trials: &[Trial],
+    ) -> Result<Solutions, String> {
+        if self.lessons.contains_key(&source.identity) {
+            return Err("repeat source: merge or revoke its trials first".into());
+        }
+        let result = Solutions::synthesize(&source, keys, trials);
+        self.lessons.insert(
+            source.identity,
+            Lesson {
+                keys: keys.to_vec(),
+                trials: trials.to_vec(),
+            },
+        );
+        result
+    }
+    /// Contradicted lessons stay contradicted until their evidence is withdrawn.
+    pub fn refine(&mut self, source: &Source, trial: Trial) -> Result<Solutions, String> {
+        let lesson = self
+            .lessons
+            .get_mut(&source.identity)
+            .ok_or("unknown source")?;
+        if !lesson.trials.contains(&trial) {
+            for k in trial.awards.keys() {
+                if !lesson.keys.contains(k) {
+                    lesson.keys.push(k.clone());
+                }
+            }
+            lesson.trials.push(trial);
+        }
+        Solutions::synthesize(source, &lesson.keys, &lesson.trials)
+    }
+    pub fn revoke(&mut self, source: &Source) -> bool {
+        self.lessons.remove(&source.identity).is_some()
+    }
 }
 impl Solutions {
     pub fn synthesize(source: &Source, keys: &[FlowKey], trials: &[Trial]) -> Result<Self, String> {
@@ -330,17 +292,21 @@ impl Solutions {
         }
         let mut keys = keys.to_vec();
         keys.sort();
-        let keys = keys.as_slice();
-        let choices = search::solve(source, keys, trials)?;
-        let programs = choices
-            .iter()
-            .map(|v| Bound::compile(source, v, keys))
+        if keys.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err("duplicate output port".into());
+        }
+        if trials.iter().enumerate().any(|(i, t)| {
+            trials[..i]
+                .iter()
+                .any(|u| u.history == t.history && u.awards != t.awards)
+        }) {
+            return Err("conflicting execution labels".into());
+        }
+        let graphs = search::solve(source, &keys, trials)?
+            .into_iter()
             .collect::<BTreeSet<_>>()
             .into_iter()
-            .collect::<Vec<_>>();
-        let graphs = programs
-            .iter()
-            .map(|p| p.lower(source, keys))
+            .map(|v| lower(source, &v, &keys))
             .collect::<Result<Vec<_>, _>>()?;
         for g in &graphs {
             for t in trials {
@@ -349,7 +315,7 @@ impl Solutions {
                 }
             }
         }
-        Ok(Self { programs, graphs })
+        Ok(Self { graphs })
     }
     pub fn challenge(
         &self,
@@ -362,7 +328,7 @@ impl Solutions {
 }
 
 /// An inquiry, not a training target. The caller values each difference
-/// on the very same history. No cash or eligibility enters the student.
+/// on the very same history.
 pub struct Challenge {
     pub history: Bindings,
     pub effects: Vec<Awards>,

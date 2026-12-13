@@ -4,7 +4,7 @@ use exact::num::Q;
 use reading::{
     corpus::Document,
     formula::{
-        synthesis::{Model, Solutions, Source, Training, Trial},
+        synthesis::{Solutions, Source, Training, Trial},
         Bindings, Clock, FlowKey, Graph, Requirement, ValueExpr,
     },
     quantity::quantity,
@@ -66,31 +66,20 @@ fn evidence() -> Vec<Trial> {
     .collect()
 }
 #[test]
-fn synthesize_without_a_parse_then_issue_without_the_table() -> Result<(), String> {
+fn exact_solutions_must_respect_the_whole_cited_obligation() -> Result<(), String> {
     let src = src(TERMS);
     let mut training = Training::default();
     let trials = evidence();
     let solved = training.induce(src.clone(), &trials)?;
     assert!(!solved.graphs.is_empty());
     assert!(training.induce(src.clone(), &trials).is_err());
-    let trained = training.fit(6)?;
-    let bytes = trained.bytes()?;
-    let digest = Sha256::digest(&bytes).into();
-    let net = Model::install(&bytes, digest)?;
-    let mut damaged = bytes.clone();
-    damaged[0] ^= 1;
-    assert!(Model::install(&damaged, digest).is_err());
     let k = port("maturity");
-    let read = net.read(&src, std::slice::from_ref(&k))?;
-    let predicted = &read.first().ok_or("unbound student")?.graph;
-    for t in &trials {
-        assert!(predicted.evaluate(&t.history)? == t.awards);
+    let predicted = &solved.graphs[0];
+    for g in &solved.graphs {
+        for t in &trials {
+            assert!(g.evaluate(&t.history)? == t.awards);
+        }
     }
-    assert!(predicted.evaluate(&history("-0.45"))?[&k] == q("550"));
-    assert!(net.read(&src, &[port("other")])?.is_empty());
-    let mut foreign = k.clone();
-    foreign.asset.1 = b"EUR".to_vec();
-    assert!(net.read(&src, &[foreign])?.is_empty());
     let mut incomplete = Graph {
         requirements: vec![Requirement {
             obligation: k.obligation.clone(),
@@ -99,15 +88,17 @@ fn synthesize_without_a_parse_then_issue_without_the_table() -> Result<(), Strin
         }],
         flows: vec![],
     };
-    let composed = net.complete(
-        &src,
-        std::slice::from_ref(&k),
-        &incomplete,
-        &[],
-        &Bindings::new(),
-    )?;
-    assert_eq!(composed.candidates.len(), 1);
-    assert!(composed.candidates[0].inferred.is_some());
+    let complete =
+        |k: &FlowKey, g: &Graph| solved.complete(std::slice::from_ref(k), g, &[], &Bindings::new());
+    let composed = complete(&k, &incomplete)?;
+    assert_eq!(composed.candidates.len(), solved.graphs.len());
+    assert!(composed.candidates.iter().all(|c| c.inferred.is_some()));
+    let mut foreign = k.clone();
+    foreign.asset.1 = b"EUR".to_vec();
+    assert!(complete(&foreign, &incomplete).is_err());
+    foreign = k.clone();
+    foreign.due = Clock::Event("later".into());
+    assert!(complete(&foreign, &incomplete).is_err());
     // A source obligation at the equality singleton contradicts the
     // proposal. No arithmetic average of the two payments is justified.
     let mut rival = predicted.flows[0].clone();
@@ -127,33 +118,23 @@ fn synthesize_without_a_parse_then_issue_without_the_table() -> Result<(), Strin
         b: Box::new(le(c(q("-0.40")), x)),
     };
     incomplete.flows.push(rival);
-    let denied = net.complete(&src, &[k], &incomplete, &[], &Bindings::new())?;
+    let denied = complete(&k, &incomplete)?;
     assert!(
         denied.candidates.is_empty() && denied.conflicts.values().any(|h| *h == history("-0.40"))
     );
-    let mut reversed = trials.clone();
-    reversed.reverse();
-    let mut other = Training::default();
-    other.induce(src.clone(), &reversed)?;
-    assert_eq!(other.fit(6)?.bytes()?, bytes);
-    assert!(other.refine(&src, one("-0.40", "0")).is_err());
-    assert!(other.fit(6).is_err());
     assert!(training.revoke(&src) && !training.revoke(&src));
     Ok(())
 }
 #[test]
-fn conflicting_labels_withdraw_both_positive_and_negative_support() -> Result<(), String> {
+fn a_conflicting_label_requires_withdrawal() -> Result<(), String> {
     let mut training = Training::default();
-    let original = src(TERMS);
-    training.induce(original, &evidence())?;
-    let baseline = training.fit(2)?.bytes()?;
-    let changed = src(&format!("{TERMS}\nAmended terms.\n"));
-    training.induce(changed.clone(), &evidence())?;
-    assert_ne!(baseline, training.fit(2)?.bytes()?);
-    assert!(training.refine(&changed, one("1", "0")).is_err());
-    assert_eq!(baseline, training.fit(2)?.bytes()?);
-    assert!(training.revoke(&changed));
-    assert_eq!(baseline, training.fit(2)?.bytes()?);
+    let source = src(TERMS);
+    let trials = evidence();
+    training.induce(source.clone(), &trials)?;
+    assert!(training.refine(&source, one("1", "0")).is_err());
+    assert!(training.refine(&source, trials[0].clone()).is_err());
+    assert!(training.revoke(&source));
+    training.induce(source, &trials)?;
     Ok(())
 }
 
@@ -169,9 +150,6 @@ fn installed_completion_follows_the_public_cut_and_retracts_on_withdrawal() -> R
         governing::Public,
     };
     use view::{scoped_key, Event, Stamp, View};
-    let mut training = Training::default();
-    training.induce(src(TERMS), &evidence())?;
-    let model = training.fit(6)?;
     let id = Agreement::of(Scoped::of(b"test layer", b"monthly"));
     let source = Id::of(Scoped::of(b"SEC layer", b"000110465926101198"));
     let mut view = View::new();
@@ -201,6 +179,10 @@ fn installed_completion_follows_the_public_cut_and_retracts_on_withdrawal() -> R
     )
     .unwrap();
     let version = doc.version().clone();
+    let solved = Training::default().induce(
+        Source::read(&[&SourceText::read(&doc).unwrap()])?,
+        &evidence(),
+    )?;
     let mut corpus = Corpus::default();
     let mut reader = Public::default();
     let k = port("maturity");
@@ -217,7 +199,7 @@ fn installed_completion_follows_the_public_cut_and_retracts_on_withdrawal() -> R
             }],
             flows: vec![],
         };
-        model
+        solved
             .in_scope(
                 scope,
                 std::slice::from_ref(&k),
@@ -309,14 +291,13 @@ fn inventory_is_joint_zero_is_distinct_from_inactivity() -> Result<(), String> {
     let results = Solutions::synthesize(&source, &[b.clone(), a.clone()], &rows)?;
     assert!(results.graphs.iter().all(|g| g.ports().len() == 2));
     assert!(Solutions::synthesize(&source, std::slice::from_ref(&a), &rows).is_err());
-    let mut t = Training::default();
-    t.induce(source.clone(), &rows)?;
-    let model = t.fit(6)?;
-    let direct = model.read(&source, &[a.clone(), b.clone()])?;
-    let reverse = model.read(&source, &[b, a])?;
-    assert!(!direct.is_empty() && direct[0].graph == reverse[0].graph);
-    for sample in rows {
-        assert!(direct[0].graph.evaluate(&sample.history)? == sample.awards);
+    let reversed = Solutions::synthesize(&source, &[a.clone(), b], &rows)?;
+    assert!(results.graphs == reversed.graphs);
+    assert!(Solutions::synthesize(&source, &[a.clone(), a], &rows).is_err());
+    for g in results.graphs {
+        for sample in &rows {
+            assert!(g.evaluate(&sample.history)? == sample.awards);
+        }
     }
     Ok(())
 }

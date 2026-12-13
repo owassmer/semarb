@@ -150,15 +150,6 @@ impl Publications<'_> {
             }
             programs.push(result);
         }
-        let student = match training
-            .fit(1)
-            .and_then(|model| Ok((model.classes(), model.bytes()?)))
-        {
-            Ok((classes, bytes)) => {
-                json!({"classes":classes,"sha256":tape::blob::sha256_bytes(&bytes)})
-            }
-            Err(reason) => json!({"refused":reason}),
-        };
-        json!({"cut":self.view.cut_u64(),"determinations":rows,"programs":programs,"student":student})
+        json!({"cut":self.view.cut_u64(),"determinations":rows,"programs":programs})
     }
 }

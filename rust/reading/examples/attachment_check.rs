@@ -1,5 +1,5 @@
 //! Native/published checkpoint parity for directed attachments of cited operands.
-//! Usage: attachment_check CHECKPOINT REFERENCE_JSON
+//! Usage: attachment_check CHECKPOINT REFERENCE_JSON LABELS_JSON
 
 use std::num::NonZeroUsize;
 use std::ops::Range;
@@ -62,8 +62,8 @@ fn spans(
 
 fn main() -> Result<(), String> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let [checkpoint, reference] = args.as_slice() else {
-        return Err("usage: attachment_check CHECKPOINT REFERENCE_JSON".to_owned());
+    let [checkpoint, reference, labels] = args.as_slice() else {
+        return Err("usage: attachment_check CHECKPOINT REFERENCE_JSON LABELS_JSON".to_owned());
     };
     let checkpoint = Path::new(checkpoint);
     let reference: Value =
@@ -111,8 +111,7 @@ fn main() -> Result<(), String> {
     let encoder = Encoder::load(checkpoint, device.clone()).map_err(|e| e.to_string())?;
     let head = Head::load(checkpoint, device.clone()).map_err(|e| e.to_string())?;
     let span_head = boundary::Head::load(checkpoint, device).map_err(|e| e.to_string())?;
-    let labels = Labels::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("spans.json"))
-        .map_err(|e| e.to_string())?;
+    let labels = Labels::read(Path::new(labels)).map_err(|e| e.to_string())?;
     let reader = Reader {
         processor: &processor,
         encoder: &encoder,

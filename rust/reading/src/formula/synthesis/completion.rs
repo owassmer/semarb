@@ -1,4 +1,4 @@
-//! The student proposes continuations of an independently extracted
+//! Check proposed continuations against an independently extracted
 //! obligation inventory. Cited clauses retain their entire scope, not
 //! just the histories that happened to occur in a teaching table.
 use super::*;
@@ -10,17 +10,15 @@ use crate::formula::{
 
 pub struct Completion {
     pub graph: Graph,
-    /// None iff every required cell was already covered by the caller's
-    /// provisions. A score is neither a likelihood nor a guarantee.
-    pub inferred: Option<(usize, i64)>,
+    /// Index in the source proposals, absent for already complete provisions.
+    pub inferred: Option<usize>,
 }
 pub struct Inquiry {
     pub candidates: Vec<Completion>,
-    pub unresolved: BTreeMap<usize, Vec<Vec<usize>>>,
     /// An actual feasible witness against each incompatible completion.
     pub conflicts: BTreeMap<usize, Bindings>,
 }
-impl Model {
+impl Solutions {
     /// The public subscriber supplies only applicable layers at this cut.
     /// Each existing citation must resolve there too. In particular a prior
     /// version's exact amounts cannot be used after its withdrawal.
@@ -40,22 +38,23 @@ impl Model {
             .iter()
             .map(|d| SourceText::read(d).map_err(|e| e.to_string()))
             .collect::<Result<Vec<_>, _>>()?;
-        for cite in provisions
-            .requirements
-            .iter()
-            .flat_map(|r| &r.evidence)
-            .chain(provisions.flows.iter().flat_map(|f| &f.evidence))
-        {
-            let layer = layers
+        for graph in std::iter::once(provisions).chain(&self.graphs) {
+            for cite in graph
+                .requirements
                 .iter()
-                .find(|l| l.original().version() == &cite.original().version)
-                .ok_or("foreign governing layer")?;
-            if layer.text_at(cite).map_err(|e| e.to_string())?.is_empty() {
-                return Err("empty governing citation".into());
+                .flat_map(|r| &r.evidence)
+                .chain(graph.flows.iter().flat_map(|f| &f.evidence))
+            {
+                let layer = layers
+                    .iter()
+                    .find(|l| l.original().version() == &cite.original().version)
+                    .ok_or("foreign governing layer")?;
+                if layer.text_at(cite).map_err(|e| e.to_string())?.is_empty() {
+                    return Err("empty governing citation".into());
+                }
             }
         }
-        let source = Source::read(&layers.iter().collect::<Vec<_>>())?;
-        self.complete(&source, keys, provisions, support, fixed)
+        self.complete(keys, provisions, support, fixed)
     }
 
     /// Demand the *same* inventory, output keys and clocks. Learned cash
@@ -63,7 +62,6 @@ impl Model {
     /// inactive. Never infer a new entitlement from a missing payment.
     pub fn complete(
         &self,
-        source: &Source,
         keys: &[FlowKey],
         provisions: &Graph,
         support: &[ValueExpr],
@@ -87,7 +85,6 @@ impl Model {
         }
         let mut open = Inquiry {
             candidates: vec![],
-            unresolved: BTreeMap::new(),
             conflicts: BTreeMap::new(),
         };
         match provisions.audit(support, fixed)? {
@@ -103,13 +100,18 @@ impl Model {
         }
         // Audit the union *before* substituting. A completion that would
         // contradict an already-covered region is not a compatible law.
-        let chart = self.chart(source, keys)?;
-        open.unresolved = chart.unresolved;
-        for p in chart.predictions {
+        for (index, graph) in self.graphs.iter().enumerate() {
+            if graph.flows.len() != keys.len()
+                || keys
+                    .iter()
+                    .any(|k| !graph.flows.iter().any(|f| &f.key == k))
+            {
+                return Err("candidate inventory or clock differs from declaration".into());
+            }
             let mut joint = provisions.clone();
-            joint.flows.extend_from_slice(&p.graph.flows);
+            joint.flows.extend_from_slice(&graph.flows);
             if let Some(f) = joint.audit(support, fixed)? {
-                open.conflicts.insert(p.program, f.history);
+                open.conflicts.insert(index, f.history);
                 continue;
             }
             for f in &mut joint.flows[provisions.flows.len()..] {
@@ -125,7 +127,7 @@ impl Model {
             }
             open.candidates.push(Completion {
                 graph: joint,
-                inferred: Some((p.program, p.score)),
+                inferred: Some(index),
             });
         }
         Ok(open)
@@ -136,9 +138,6 @@ impl Inquiry {
     /// only if every surviving proposal has the same economic effects.
     /// A chosen candidate never enters issuer-certified support.
     pub fn consensus(&self) -> Result<Graph, String> {
-        if !self.unresolved.is_empty() {
-            return Err("unresolved program arguments".into());
-        }
         let first = self.candidates.first().ok_or("no compatible program")?;
         // Do not export a whole graph on the strength of agreement
         // under a restricted history or a selected measurement.

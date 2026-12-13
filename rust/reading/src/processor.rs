@@ -2,9 +2,8 @@
 //! gives subword ids. GLiNER's published processor supplies the word boundary rules, the entity
 //! schema, and the first-subword map. Word ranges address the caller's original UTF-8 bytes.
 //!
-//! The labels a span is scored against are data: GLiNER reads each label's text in its prompt, so
-//! the reader's label set is a file (`rust/reading/spans.json`), named by its digest in the
-//! reader's version, and any label it states is scored with the same head.
+//! The caller supplies the label vocabulary. The reference manifest records the
+//! exact schema used for a parity check.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -131,6 +130,14 @@ impl Processor {
         &self.digest
     }
 
+    /// Native tokenization without a task prefix, padding, special tokens or
+    /// truncation. A caller partitions the returned sequence, never the text.
+    pub fn raw_ids(&self, text: &str) -> Result<Vec<u32>, String> {
+        let mut ids = Vec::new();
+        self.add(&mut ids, text).map_err(|e| e.to_string())?;
+        Ok(ids)
+    }
+
     fn add(&self, ids: &mut Vec<u32>, value: &str) -> Result<(), Error> {
         let encoding = self
             .tokenizer
@@ -157,30 +164,6 @@ impl Processor {
             return Err(Error::Labels("a relation has no name".to_owned()));
         }
         self.prepare(original, relation, "[R]", ["head", "tail"])
-    }
-
-    /// Prepare a single positively stated question and its named alternatives. The ordered
-    /// prompt is a deterministic serialization of the set, never its caller's iteration order.
-    pub(crate) fn classification<'a>(
-        &self,
-        original: &str,
-        question: &str,
-        options: impl IntoIterator<Item = &'a str>,
-    ) -> Result<Prepared, Error> {
-        let mut options: Vec<_> = options.into_iter().collect();
-        options.sort_unstable();
-        if question.trim().is_empty()
-            || options.len() < 2
-            || options.iter().any(|s| s.trim().is_empty())
-        {
-            return Err(Error::Labels(
-                "a question needs text and at least two named options".to_owned(),
-            ));
-        }
-        if options.windows(2).any(|pair| pair[0] == pair[1]) {
-            return Err(Error::Labels("an option is stated twice".to_owned()));
-        }
-        self.prepare(original, question, "[L]", options)
     }
 
     fn prepare<'a>(

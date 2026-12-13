@@ -6,7 +6,7 @@ archive's chunks).
 Run with an interpreter that has the reference installed (gliner2, torch, transformers, safetensors),
 isolated (`-I`), offline. Usage:
 
-    encoder.py CHECKPOINT_DIR SOURCES_DIR OUT_FILE SEED SAMPLES
+    encoder.py CHECKPOINT_DIR SOURCES_DIR OUT_FILE SEED SAMPLES LABELS_JSON
 
 The draw, with random.Random(SEED), SAMPLES times: a file, uniformly among the files under
 SOURCES_DIR that decode as UTF-8 and hold at least 64 whitespace-separated words; then a window of
@@ -40,10 +40,6 @@ from transformers.models.deberta_v2.modeling_deberta_v2 import make_log_bucket_p
 
 from gliner2.auto import AutoExtractor
 
-# The span labels System One marks (docs/SYSTEM_ONE.md section 3, step 2), in prompt order, read
-# from the reader's label file; the manifest records them in that order.
-LABELS = tuple(json.loads((Path(__file__).resolve().parent.parent / "spans.json").read_text()))
-SCHEMA = {"entities": {label: [] for label in LABELS}}
 MAX_LEN = 4096
 SMALLEST_FILE = 64
 WINDOW = (16, 384)
@@ -71,11 +67,17 @@ def documents(sources: Path) -> list[tuple[Path, list[str]]]:
 
 
 def main() -> int:
-    if len(sys.argv) != 6:
+    if len(sys.argv) != 7:
         print(__doc__, file=sys.stderr)
         return 2
     checkpoint, sources, out = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
     seed, samples = int(sys.argv[4]), int(sys.argv[5])
+    labels = json.loads(Path(sys.argv[6]).read_bytes())
+    if (not isinstance(labels, list) or not labels
+            or not all(isinstance(label, str) and label.strip() for label in labels)
+            or len(set(labels)) != len(labels)):
+        raise ValueError("supply distinct, nonempty span labels")
+    schema = {"entities": {label: [] for label in labels}}
     torch.set_num_threads(4)
     model = AutoExtractor.from_pretrained(str(checkpoint))
     model.eval()
@@ -86,7 +88,7 @@ def main() -> int:
     redrawn = []
 
     def ids_of(words: list[str]) -> list[int]:
-        return list(model.processor.transform_record(" ".join(words), SCHEMA).input_ids)
+        return list(model.processor.transform_record(" ".join(words), schema).input_ids)
 
     with torch.no_grad():
         for k in range(samples):
@@ -127,8 +129,8 @@ def main() -> int:
     versions = {name: importlib.metadata.version(name)
                 for name in ("gliner2", "torch", "transformers", "tokenizers", "safetensors")}
     manifest = {"seed": seed, "samples": samples, "window": list(WINDOW), "max_len": MAX_LEN,
-                "labels": list(LABELS),
-                "schema": SCHEMA, "weights_sha256": sha256(checkpoint / "model.safetensors"),
+                "labels": labels,
+                "schema": schema, "weights_sha256": sha256(checkpoint / "model.safetensors"),
                 "versions": versions, "draw": drawn, "redrawn": redrawn}
     save_file(tensors, str(out), metadata={"manifest": json.dumps(manifest, sort_keys=True)})
     print(json.dumps({"out": str(out), "chunks": samples,

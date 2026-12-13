@@ -1,5 +1,6 @@
-//! Induce the frame, comparison, operand shape and measurement attachment
-//! separately. No settlement label, declared strike or ticker enters the fit.
+//! A narrow textual cross-check on an independently declared order. Each
+//! production has verbatim source witnesses, not whole clause graphs. These
+//! observations neither label absent spans nor constrain the neural reader.
 use super::{Clause, Comparison};
 use crate::{align::tokens, quantity::quantity};
 use exact::num::{Cmp, Q};
@@ -31,150 +32,89 @@ fn words(s: &str) -> Vec<String> {
         .map(|t| s[t.span.clone()].to_lowercase())
         .collect()
 }
-fn fit() -> &'static Orders {
-    static MODEL: OnceLock<Orders> = OnceLock::new();
-    MODEL.get_or_init(Orders::fit)
+fn orders() -> &'static Orders {
+    static ORDERS: OnceLock<Orders> = OnceLock::new();
+    ORDERS.get_or_init(|| {
+        Orders::read(include_str!("ordinal.jsonl")).expect("published order witnesses")
+    })
 }
 impl Orders {
-    fn fit() -> Self {
+    fn read(witnesses: &str) -> Result<Self, String> {
         let mut table = Self::default();
-        for data in [
-            include_str!("../../training/train.jsonl"),
-            include_str!("../../training/multi-train.jsonl"),
-            include_str!("../../training/attachments.jsonl"),
-        ] {
-            for row in data.lines() {
-                let r: Value = serde_json::from_str(row).expect("embedded alignment");
-                let text = r["text"].as_str().expect("text");
-                let mut offsets: Vec<_> = text.char_indices().map(|(k, _)| k).collect();
-                offsets.push(text.len());
-                let nodes: Vec<(String, usize, usize)> =
-                    serde_json::from_value(r["nodes"].clone()).expect("addressed nodes");
-                let edges: Vec<(usize, String, usize)> =
-                    serde_json::from_value(r["edges"].clone()).expect("addressed edges");
-                let span = |i: usize| offsets[nodes[i].1]..offsets[nodes[i].2];
-                let binding = |i: usize, k: &str| {
-                    edges
-                        .iter()
-                        .find(|(x, y, _)| *x == i && y == k)
-                        .map(|e| e.2)
-                };
-                let gap = |i: usize, j: usize| text[span(i).end..span(j).start].to_owned();
-                for (i, (role, _, _)) in nodes.iter().enumerate() {
-                    let name = &text[span(i)];
-                    if role == "difference" {
-                        table.differences.insert(name.to_owned());
-                    }
-                    if role == "and" {
-                        table.joints.insert(name.to_owned());
-                    }
-                    let (Some(left), Some(right)) = (binding(i, "left"), binding(i, "right"))
-                    else {
-                        continue;
+        for line in witnesses.lines() {
+            let r: Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
+            let sites: Vec<(usize, String)> =
+                serde_json::from_value(r["sites"].clone()).map_err(|e| e.to_string())?;
+            let mut end = 0;
+            for (at, quote) in &sites {
+                if *at < end {
+                    return Err("overlapping order witnesses".into());
+                }
+                end = at
+                    .checked_add(quote.len())
+                    .ok_or("overflowing witness address")?;
+            }
+            match (r["production"].as_str(), sites.as_slice()) {
+                (Some("infix" | "postfix"), [(_, operator)]) => {
+                    // Truth on the ordered domain: below / equal / above.
+                    let comparison = match r["cells"].as_str() {
+                        Some("001") => Comparison::Greater,
+                        Some("011") => Comparison::AtLeast,
+                        Some("100") => Comparison::Less,
+                        Some("110") => Comparison::AtMost,
+                        _ => return Err("not a ray".into()),
                     };
-                    if let Some((root, _, _)) = edges.iter().find(|(j, role, n)| {
-                        role == "when"
-                            && *n == i
-                            && nodes[*j].0 == "resolution"
-                            && &text[span(*j)] == "Yes"
-                            && span(*j).end < span(left).start
-                    }) {
-                        if span(*root).end <= span(left).start {
-                            table.before.insert(text[..span(left).start].into());
-                        }
-                    }
-                    let infix = words(name);
-                    if span(left).end <= span(right).start
-                        && span(right).end <= span(i).start
-                        && nodes[right].0 == "literal"
-                        && !infix.is_empty()
-                    {
-                        let op = match role.as_str() {
-                            "lt" => Comparison::Less,
-                            "le" => Comparison::AtMost,
-                            "ge" => Comparison::AtLeast,
-                            "gt" => Comparison::Greater,
-                            _ => continue,
-                        };
-                        table.postfix.insert(infix, op);
-                        continue;
-                    }
-                    if span(left).end > span(i).start || span(i).end > span(right).start {
-                        continue;
-                    }
-                    if infix.is_empty() {
-                        continue;
-                    }
-                    if role == "interval" && nodes[right].0 == "bounds" {
-                        let body = &text[span(right)];
-                        let numbers: Vec<_> =
-                            tokens(body).into_iter().filter(|t| t.numeric).collect();
-                        let [a, b] = numbers.as_slice() else { continue };
-                        table
-                            .separators
-                            .insert(body[a.span.end..b.span.start].trim().to_owned());
-                        table.intervals.insert(infix);
+                    let index = if r["production"] == "infix" {
+                        &mut table.infixes
                     } else {
-                        let cmp = match role.as_str() {
-                            "lt" => Comparison::Less,
-                            "le" => Comparison::AtMost,
-                            "ge" => Comparison::AtLeast,
-                            "gt" => Comparison::Greater,
-                            _ => continue,
-                        };
-                        if let Some(old) = table.infixes.insert(infix, cmp) {
-                            assert_eq!(old, cmp, "inconsistent operator");
-                        }
-                        if nodes[left].0 == nodes[right].0 {
-                            if let (Some(w), Some(p), Some(s), Some(d)) = (
-                                binding(left, "window"),
-                                binding(left, "source"),
-                                binding(left, "series"),
-                                binding(left, "instant"),
-                            ) {
-                                if span(left).start < span(w).start
-                                    && span(w).end < span(p).start
-                                    && span(p).end < span(s).start
-                                    && span(s).end < span(d).start
-                                    && span(d).end == span(left).end
-                                {
-                                    table.repeats.insert((
-                                        text[span(left).start..span(w).start].into(),
-                                        gap(w, p),
-                                        gap(p, s),
-                                        gap(s, d),
-                                        gap(left, i),
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                    if matches!(nodes[right].0.as_str(), "literal" | "bounds" | "parameter") {
-                        let unit = gap(i, right);
-                        if !tokens(&unit).iter().any(|t| t.numeric) {
-                            table.units.insert(unit.trim().to_owned());
-                        }
-                    }
-                    let Some((root, _, _)) = edges.iter().find(|(j, role, n)| {
-                        role == "when"
-                            && *n == i
-                            && nodes[*j].0 == "resolution"
-                            && &text[span(*j)] == "Yes"
-                    }) else {
-                        continue;
+                        &mut table.postfix
                     };
-                    let Some((before, _)) = text[..span(*root).start].rsplit_once(',') else {
-                        continue;
-                    };
-                    if before.len() < span(right).end {
-                        continue;
-                    }
-                    if let Some((first, _)) = text.split_once(char::is_whitespace) {
-                        table
-                            .frames
-                            .insert((first.into(), text[before.len()..].into()));
+                    let key = words(operator);
+                    if key.is_empty()
+                        || index
+                            .insert(key, comparison)
+                            .is_some_and(|prior| prior != comparison)
+                    {
+                        return Err("empty or conflicting comparison".into());
                     }
                 }
+                (Some("range"), [(_, op)]) => {
+                    table.intervals.insert(words(op));
+                }
+                (Some("endpoints"), [(_, range)]) => {
+                    let numbers: Vec<_> = tokens(range).into_iter().filter(|t| t.numeric).collect();
+                    let [a, b] = numbers.as_slice() else {
+                        return Err("ambiguous endpoint witness".into());
+                    };
+                    table
+                        .separators
+                        .insert(range[a.span.end..b.span.start].trim().to_owned());
+                }
+                (Some("unit"), [(_, unit)]) => {
+                    table.units.insert(unit.trim().to_owned());
+                }
+                (Some("conditional"), [(_, head), (_, tail)]) => {
+                    table.frames.insert((head.clone(), tail.clone()));
+                }
+                (Some("prefix"), [(_, prefix)]) => {
+                    table.before.insert(prefix.clone());
+                }
+                (Some("conjunction"), [(_, op)]) => {
+                    table.joints.insert(op.clone());
+                }
+                (Some("difference"), [(_, op)]) => {
+                    table.differences.insert(op.clone());
+                }
+                (Some("paired"), [(_, start), (_, a), (_, b), (_, c), (_, end)]) => {
+                    table.repeats.insert((
+                        start.clone(),
+                        a.clone(),
+                        b.clone(),
+                        c.clone(),
+                        end.clone(),
+                    ));
+                }
+                _ => return Err("malformed order witness".into()),
             }
         }
         // Align punctuation independently of the consequence. A connective
@@ -199,8 +139,10 @@ impl Orders {
                 }
             }
         }
-        assert!(!table.frames.is_empty());
-        table
+        if table.frames.is_empty() {
+            return Err("no conditional frame".into());
+        }
+        Ok(table)
     }
 }
 
@@ -228,7 +170,7 @@ pub(crate) fn slot<'a>(parent: &'a str, left: &str, right: &str) -> Option<&'a s
 }
 impl Reading<'_> {
     pub fn difference(&self) -> Option<(&str, &str)> {
-        fit()
+        orders()
             .differences
             .iter()
             .filter_map(|op| {
@@ -244,7 +186,7 @@ impl Reading<'_> {
 }
 
 pub(crate) fn read_inside(text: &str, range: Range<usize>) -> Option<Reading<'_>> {
-    let model = fit();
+    let model = orders();
     let q = &text[range.clone()];
     let ts = tokens(q);
     let forms: Vec<_> = ts
@@ -399,7 +341,7 @@ pub(crate) fn read_inside(text: &str, range: Range<usize>) -> Option<Reading<'_>
 // consequence learned from aligned issuer text. A matching prefix alone
 // does not license a free-standing assertion.
 fn frames(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
-    fit()
+    orders()
         .frames
         .iter()
         .filter_map(move |(head, tail)| {
@@ -415,7 +357,7 @@ fn frames(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
             let stop = body.len();
             (stop > start).then_some(start..stop)
         })
-        .chain(fit().before.iter().filter_map(move |prefix| {
+        .chain(orders().before.iter().filter_map(move |prefix| {
             let body = slot(text, prefix, "")?;
             (!body.trim().is_empty()).then_some(prefix.len()..text.len())
         }))
