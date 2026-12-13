@@ -1,7 +1,6 @@
 //! Exact expression tests use actual published provisions. Synthetic worlds,
 //! amendments and restrictions are counterfactuals on the cited inputs.
-#[path = "../../examples/combination_replay/evaluate.rs"]
-mod evaluate;
+use super::evaluate;
 use super::{
     authority::Day,
     circuit::{Builder, Field, Sort},
@@ -11,7 +10,6 @@ use super::{
     terms::{Clock, Parameters, Plan, Program, Temporal},
     timeline::{Cut, History, Mandate, Revision, RevisionWindow, Status},
 };
-use crate::combination;
 use crate::{
     corpus::{Corpus, Document},
     quantity::numeral,
@@ -757,6 +755,65 @@ fn amendments_and_known_at_are_not_retroactive() {
         )
         .is_err());
     assert!(h.insert(market, revision(1, 17, 8, "0.5", "0.5")).is_err());
+}
+
+#[test]
+fn parent_consumes_one_actual_side_assignment_and_preserves_exceptions() {
+    use evaluate::Resolution;
+    let d = doc(&training()[0]);
+    let p = Arc::new(program(&parse(&d), 3, Some(1)));
+    let mut corpus = Corpus::default();
+    corpus.file(d.clone(), vec![]).unwrap();
+    let scope = corpus.close(std::slice::from_ref(&d.version().source));
+    let id = |x: u8| (b"claim".to_vec(), vec![x]);
+    let legs = [(1, Outcome::Yes), (2, Outcome::No), (3, Outcome::Yes)]
+        .into_iter()
+        .map(|(x, outcome)| Leg {
+            market: id(x),
+            event: None,
+            outcome,
+            stated_yes: None,
+        })
+        .collect();
+    let parent = Instance::bind(
+        Declaration {
+            source: d.version().clone(),
+            row: 0,
+            parent: id(4),
+            legs,
+            collection: None,
+            misses: Some(1),
+        },
+        p,
+        None,
+        &scope,
+    )
+    .unwrap();
+    let grade = |a, b| Status::Settled {
+        yes: q(a),
+        no: q(b),
+    };
+    let mut world = BTreeMap::from([
+        (id(1), grade("0.7", "0.3")),
+        (id(2), grade("0.3", "0.7")),
+        (id(3), grade("0.7", "0.3")),
+    ]);
+    let Resolution::Branches(branches) = parent.resolve(&world, &normal()).unwrap() else {
+        panic!("unexpected exception")
+    };
+    assert!(
+        matches!(branches.as_slice(),[(_,Action::Pay(y,Some(n)))] if *y==q("0.49") && *n==q("0.51"))
+    );
+    world.insert(id(1), Status::Voided);
+    world.insert(id(2), Status::Review);
+    let Resolution::Exceptions(exceptions) = parent.resolve(&world, &normal()).unwrap() else {
+        panic!("exception became cash")
+    };
+    assert!(exceptions[&id(1)] == &Status::Voided && exceptions[&id(2)] == &Status::Review);
+    world.remove(&id(2));
+    assert!(parent.resolve(&world, &normal()).is_err());
+    world.insert(id(2), grade("1.01", "0"));
+    assert!(parent.resolve(&world, &normal()).is_err());
 }
 
 #[test]

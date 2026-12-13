@@ -92,6 +92,17 @@ fn public_frontier_publication_requires_open_claim_and_original_image() -> Resul
             "rest/markets",
             &serde_json::to_vec(&json!({"markets":markets})).unwrap(),
         );
+        {
+            let mut unlicensed = crate::Desk::open_view_only(&dir).map_err(|e| e.to_string())?;
+            unlicensed.catch_up().map_err(|e| e.to_string())?;
+            let view = unlicensed.view();
+            let listing = view.resolved_listings().next().ok_or("missing test listing")?;
+            assert!(view.public_spec(&listing)?.is_none());
+            assert!(crate::economic::shadow::settlement(view, &listing).is_err());
+        }
+        for f in crate::economic::shadow::settlement_frames("kalshi") {
+            put(at - NS, &f.origin, &f.channel, &f.payload);
+        }
         let report = |i: usize, t| {
             let r = &reports[i];
             let body = r["text"].as_str().unwrap().as_bytes();

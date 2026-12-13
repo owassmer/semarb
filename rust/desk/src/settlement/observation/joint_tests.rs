@@ -59,6 +59,17 @@ fn native_joint_issue_binds_every_book_and_replays_the_original_law() -> Result<
         kind: 200,
         payload,
     };
+    for source in crate::economic::shadow::settlement_frames("kalshi") {
+        append(stamp(&btc[0]), Record::Frame {
+            stream_id: 1,
+            origin: source.origin,
+            channel: source.channel,
+            account: String::new(),
+            direction: Direction::In,
+            kind: 200,
+            payload: source.payload,
+        });
+    }
     let mut ids = Vec::new();
     let mut books = Vec::new();
     for row in [&btc[0], &eth[0]] {

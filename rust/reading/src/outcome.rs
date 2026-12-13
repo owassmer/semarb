@@ -77,6 +77,8 @@ pub struct Settlement {
     pub asset: Asset,
     pub law: Law,
     pub schedule: Schedule,
+    /// Price points per lot convert using this multiplier, not the award cap.
+    pub quotation_multiplier: Option<Q>,
 }
 
 /// A publisher grade is per contract, even if the reported number already
@@ -275,6 +277,7 @@ impl Compiler {
             asset,
             law,
             schedule,
+            quotation_multiplier: spec.contract_size.clone(),
         })
     }
 }

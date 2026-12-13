@@ -58,53 +58,54 @@ impl Settlement {
 
 /// Public, source-checked support, independent of custody and forecasts.
 pub fn settlement(view: &View, listing: &Listing) -> Result<Settlement, String> {
-    let asset = quote_asset(listing).ok_or("public native settlement currency is missing")?;
-    let mut full = None;
-    let mut binary = listing.params.iter().any(|p| {
-        p.quantity.id().code() == b"market type"
-            && matches!(&p.value, ParamValue::Quantity { quantity } if quantity.id().code() == b"binary")
-    });
-    for p in &listing.params {
-        if matches!(
-            p.quantity.id().code(),
-            b"full_payout" | b"notional value" | b"payout_scale"
-        ) {
-            let ParamValue::Scalar { value } = &p.value else {
-                return Err("public payout amount is not scalar".into());
-            };
-            if !value.is_positive() || full.as_ref().is_some_and(|old| old != value) {
-                return Err("public payout amount is invalid or conflicting".into());
-            }
-            full = Some(value.clone());
+    use reading::outcome::{Compiler, Law};
+    // Cache the checked passages, never the live authority or listing. The
+    // same grade-to-award compiler is used by markout and valuation.
+    thread_local! {
+        static COMPILER: std::cell::RefCell<Compiler> = std::cell::RefCell::default();
+    }
+    let contract = COMPILER.with_borrow_mut(|c| c.compile(view, listing))?;
+    let asset = contract.asset;
+    match contract.law {
+        Law::Complement { full, measured } => Ok(Settlement {
+            asset,
+            unit: if measured.is_some() {
+                contract.quotation_multiplier.ok_or("missing quotation multiplier")?
+            } else {
+                full.clone()
+            },
+            full: Some(full),
+            measured,
+            binary: true,
+        }),
+        Law::Premium { multiplier, measured } => Ok(Settlement {
+            asset,
+            unit: multiplier,
+            full: measured.upper.clone(),
+            measured: Some(measured),
+            binary: false,
+        }),
+        Law::Exchange(_) => Err("physical delivery is not a terminal cash claim".into()),
+    }
+}
+
+/// The test tape must carry the same declarations and publisher versions
+/// that the market is measured against. Never load a later local bundle at replay.
+#[cfg(test)]
+pub(crate) fn settlement_frames(venue: &str) -> Vec<intake::provenance::SourceFrame> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/sources");
+    let bundle = intake::provenance::load_scoped_bundle(&root, |_| false).unwrap();
+    let mut sources = std::collections::BTreeSet::new();
+    for event in &bundle.declarations {
+        let view::Event::VenueTermDeclared(t) = event else { continue; };
+        if t.origin == venue && matches!(t.rule, view::VenueTermRule::ContractSpec(_)) {
+            sources.extend(t.provenance.iter().map(|c| view::scoped_key(c.version.source.id())));
         }
     }
-    if let Some((_, spec)) = public_spec(view, listing)? {
-        binary = spec.is_binary && !spec.short_unbounded;
-        if let (Some(declared), Some(unit)) = (&full, &spec.full_payout) {
-            if declared != unit {
-                return Err("conflicting native payout scales".into());
-            }
-        }
-        if full.is_none() {
-            full = spec.full_payout.clone();
-        }
-        if let Some(measured) = spec.award(listing)? {
-            view.check_contract_listing(listing)?;
-            if full.is_some() && full != measured.upper {
-                return Err("measured payout contradicts a native cap".into());
-            }
-            full.clone_from(&measured.upper);
-            let unit = spec.contract_size.clone().ok_or("missing quotation multiplier")?;
-            return Ok(Settlement { asset, unit, full, measured: Some(measured), binary });
-        }
-    }
-    if !binary {
-        return Err("missing scoped cash payoff declaration".into());
-    }
-    let full = full
-        .filter(Q::is_positive)
-        .ok_or("public payout scale is missing")?;
-    Ok(Settlement { asset, unit: full.clone(), full: Some(full), measured: None, binary })
+    assert!(!sources.is_empty());
+    bundle.frames.into_iter().filter(|frame| {
+        frame.origin == venue || sources.contains(&(frame.origin.as_bytes().to_vec(), frame.channel.as_bytes().to_vec()))
+    }).collect()
 }
 
 pub(crate) fn public_payout(view: &View, listing: &Listing) -> Result<(Asset, Q), String> {

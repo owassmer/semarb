@@ -1,7 +1,9 @@
-//! Offline adapter. No shadow evaluator: every award, eligibility flag and
+//! One projection for valuation and replay. Every award, eligibility flag and
 //! activation comes from exact::circuit::check, including the partial prefixes.
-use super::combination::{
+use super::{
     circuit::Field,
+    network::Instance,
+    timeline::{Statement, Status},
     terms::{Effect, Program, Qualification},
 };
 use exact::{certificate::Verdict, num::Q, opt::Opt};
@@ -14,6 +16,40 @@ pub enum Action {
     Void,
     Return(Q),
     Pay(Q, Option<Q>),
+}
+
+/// Outcome of the parent under one joint assignment. Keep the branch index:
+/// it identifies the applicable clause and its timing and precedence. A child
+/// exception is evidence on that child, not permission to void its parent.
+pub enum Resolution<'a> {
+    Branches(Vec<(usize, Action)>),
+    Exceptions(BTreeMap<&'a view::Key, &'a Status>),
+}
+
+impl Instance {
+    /// Look up each original selection against the same shared map. Even
+    /// opposite selections on the same claim refer to the same determination.
+    pub fn resolve<'a>(
+        &self,
+        outcomes: &'a BTreeMap<view::Key, Status>,
+        facts: &BTreeMap<&str, Q>,
+    ) -> Result<Resolution<'a>, String> {
+        let mut selected = Vec::with_capacity(self.declaration().legs.len());
+        let mut exceptions = BTreeMap::new();
+        for leg in &self.declaration().legs {
+            let (key, status) = outcomes.get_key_value(&leg.market).ok_or("missing constituent evidence")?;
+            status.validate()?;
+            match status {
+                Status::Settled { .. } => selected.push(status.selected(leg.outcome).cloned()),
+                Status::Open => selected.push(None),
+                Status::Voided | Status::Review => { exceptions.insert(key, status); }
+            }
+        }
+        if !exceptions.is_empty() {
+            return Ok(Resolution::Exceptions(exceptions));
+        }
+        evaluate(self.program(), &selected, facts).map(Resolution::Branches)
+    }
 }
 
 pub fn inputs(

@@ -1,14 +1,11 @@
 //! Only declarations, public component facts and governing layers. The parent
 //! answer file is deliberately not an input. Invoke as TRAINING PANEL RESULT.
-#[path = "combination_replay/evaluate.rs"]
-mod evaluate;
-use evaluate::{evaluate, Action};
 use exact::{
     amount::{Inputs, ScalarExpr},
     num::{Mag, Q},
     schema::Digest,
 };
-use reading::combination;
+use reading::combination::evaluate::{evaluate, Action};
 use reading::{
     combination::{
         induction::Reader,

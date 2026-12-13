@@ -7,6 +7,7 @@
 pub mod authority;
 pub mod circuit;
 mod dependency;
+pub mod evaluate;
 pub mod induction;
 pub mod network;
 mod production;
