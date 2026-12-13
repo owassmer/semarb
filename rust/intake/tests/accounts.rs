@@ -2142,8 +2142,9 @@ fn shared_book_mirror_deduplicates_only_when_licensed_by_source_rule_and_preserv
         "native BUY NO must remain available when direct SELL is prohibited"
     );
 
-    // Defect #3 regression: halting `X_NO` retires `X_NO` cleanly without missing a projected key
-    // or corrupting `X_YES`'s native observation history.
+    // Defect #3 regression: retiring `X_NO`'s book leaves no projected key behind and does not
+    // corrupt `X_YES`'s native observation history. A halt is read where it is asked and
+    // removes no book; the book leaves when its feed stops carrying it.
     licensed_fold.view_mut().apply(
         10,
         view::Stamp {
@@ -2159,13 +2160,29 @@ fn shared_book_mirror_deduplicates_only_when_licensed_by_source_rule_and_preserv
         },
     );
     assert!(
-        licensed_fold.view().book("ibkr", &no_ag).is_none(),
-        "LifecycleSignal::Halted on X_NO must immediately retire X_NO's book"
+        licensed_fold.view().book("ibkr", &no_ag).is_some(),
+        "a halt removes no book"
+    );
+    assert!(licensed_fold
+        .view()
+        .lifecycle("ibkr", &no_ag)
+        .is_some_and(|record| record.kind == view::LifecycleKind::Halted));
+    licensed_fold.view_mut().retire_subscription(
+        "ibkr",
+        9,
+        &no_ag,
+        exact::schema::BookExtent::Full,
     );
     assert!(
-        licensed_fold.view().book("ibkr", &yes_ag).is_some(),
-        "X_YES's own native observation stream remains intact"
+        licensed_fold.view().book("ibkr", &no_ag).is_none(),
+        "the feed's retirement of X_NO removes X_NO's book"
     );
+    let yes_after = licensed_fold
+        .view()
+        .book("ibkr", &yes_ag)
+        .expect("X_YES's own native observation stream remains intact");
+    assert!(yes_after.records == vec![exact::num::Mag::from_u64(4), exact::num::Mag::from_u64(5)]);
+    assert!(yes_after.asks.len() == 1 && yes_after.asks[0].qty == Q::from_u64(500));
 
     // Case 2 (Negative control + Defect #2 late-rule invariance):
     // WITHOUT SharedBookMirror rule, YES and NO map to DISTINCT independent resources;

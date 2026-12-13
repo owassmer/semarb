@@ -2202,28 +2202,6 @@ impl View {
                         stamp,
                         cut,
                     });
-                if matches!(
-                    kind,
-                    LifecycleKind::Halted | LifecycleKind::Closed | LifecycleKind::Finalized
-                ) {
-                    let book_key = (origin.clone(), key.clone());
-                    if let Some(active) = self.full_books.remove(&book_key) {
-                        self.socket_books
-                            .remove(&(origin.clone(), active.stream_id, key.clone()));
-                    }
-                    self.top_quotes.remove(&book_key);
-                    let start = (origin.clone(), key.clone(), 0u64);
-                    let end = (origin.clone(), key, u64::MAX);
-                    let socket_keys: Vec<SocketBookKey> = self
-                        .alternate_books
-                        .range(start..=end)
-                        .map(|(k, _)| k.clone())
-                        .collect();
-                    for sk in socket_keys {
-                        self.alternate_books.remove(&sk);
-                        self.socket_books.remove(&(sk.0, sk.2, sk.1));
-                    }
-                }
             }
             Event::ClockReading {
                 authority,
@@ -3570,6 +3548,20 @@ impl View {
 
     pub fn lifecycle_signals(&self) -> &BTreeMap<Key, Vec<LifecycleRecord>> {
         &self.lifecycle_signals
+    }
+
+    /// What `origin` last said of a listing's life: its newest lifecycle record there.
+    ///
+    /// Whether a listing may trade is read here when it is asked, by a decision or an
+    /// admission. No lifecycle event removes a book: a halt leaves the book standing for the
+    /// updates that follow it, and a book leaves the state when its feed stops carrying it
+    /// (`retire_subscription`, `retire_stream_books`, `retire_all_session_books`).
+    pub fn lifecycle(&self, origin: &str, listing: &Agreement) -> Option<&LifecycleRecord> {
+        self.lifecycle_signals
+            .get(&scoped_key(listing.id()))?
+            .iter()
+            .rev()
+            .find(|record| record.origin == origin)
     }
 
     pub fn clock_truths(&self) -> &BTreeMap<Key, ClockTruth> {
@@ -7697,7 +7689,7 @@ mod tests {
         assert!(rel.latest_value == Q::from_u64(37));
         assert_eq!(rel.revisions.len(), 2);
 
-        // LifecycleSignal::Halted immediately retires live resting L2 book on `m`.
+        // A halt is read where it is asked. The book stands, for the updates that follow a halt.
         view.apply(
             4,
             stamp(5),
@@ -7709,8 +7701,10 @@ mod tests {
                 effective_at: None,
             },
         );
-        assert!(view.book("kalshi", &m).is_none());
+        assert!(view.book("kalshi", &m).is_some());
         assert_eq!(view.lifecycle_signals().len(), 1);
+        assert!(view.lifecycle("kalshi", &m).is_some_and(|r| r.kind == LifecycleKind::Halted));
+        assert!(view.lifecycle("polymarket-us", &m).is_none());
 
         // ClockReading exposes explicit ±uncertainty_ns bound.
         view.apply(
@@ -7727,7 +7721,7 @@ mod tests {
     }
 
     #[test]
-    fn lifecycle_invalidation_removes_all_stream_endpoints_and_preserves_siblings() {
+    fn a_finalized_listing_keeps_its_books_until_each_feed_stops_carrying_them() {
         let mut view = View::new();
         let target = mkt("KX-TARGET");
         let sibling = mkt("KX-SIBLING");
@@ -7823,8 +7817,17 @@ mod tests {
                 effective_at: None,
             },
         );
-        // Every stream endpoint (`0`, `42`, `u64::MAX`) plus `full_books` and `top_quotes` for
-        // `("kalshi", target)` must be removed, while sibling listing and other origin stay intact!
+        // Finalization is a fact about the listing, read by whoever asks. It removes no book.
+        assert!(view.lifecycle("kalshi", &target).is_some_and(|r| r.kind == LifecycleKind::Finalized));
+        assert!(view.book("kalshi", &target).is_some());
+        assert!(view.top_quote("kalshi", &target).is_some());
+        assert_eq!(view.socket_books.len(), 5);
+        // Each feed that carried the listing stops carrying it: every stream endpoint (`0`,
+        // `42`, `u64::MAX`) and the top quote go, the sibling and the other origin stay.
+        for sid in [0u64, 42u64, u64::MAX] {
+            view.retire_subscription("kalshi", sid, &target, BookExtent::Full);
+        }
+        view.retire_subscription("kalshi", 7, &target, BookExtent::Top);
         assert!(view.book("kalshi", &target).is_none());
         assert!(view.top_quote("kalshi", &target).is_none());
         assert_eq!(view.socket_books.len(), 2);
