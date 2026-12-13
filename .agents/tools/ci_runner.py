@@ -35,7 +35,10 @@ VERDICTS_DIR = CI_ROOT / "verdicts"
 BINS_DIR = CI_ROOT / "bins"
 LOGS_ROOT = Path(os.environ.get("SEMARB_CI_LOGS", "/work/data/ci"))
 FAST_ROOT = Path(os.environ.get("SEMARB_CI_FAST", "/fast"))
+FAST_WORK_DIR = FAST_ROOT / "ci-work"
+FAST_LAKE_PACKAGES = FAST_ROOT / "ci-lake-packages"
 SHM_ROOT = Path(os.environ.get("SEMARB_CI_SHM", "/dev/shm/ci-tmp"))
+SHM_LAKE_PACKAGES = Path(os.environ.get("SEMARB_CI_SHM_LAKE", "/dev/shm/ci-lake-packages"))
 VENV_BIN = CI_ROOT / "venv" / "bin"
 RUNNER_LOCK = CI_ROOT / "runner.lock"
 RUNNER_PID = CI_ROOT / "runner.pid"
@@ -213,8 +216,37 @@ def parse_nextest_log(log_path: Path) -> dict[str, Any]:
     }
 
 
+def ensure_ssd_work_and_ram_lake() -> None:
+    """Keep the CI checkout on SSD (/fast/ci-work, symlinked at /work/ci/work so Lake trace
+    paths stay stable) and pin Mathlib/Aeneas .lake/packages in RAM tmpfs (/dev/shm/ci-lake-packages)
+    so random .olean mmap reads never stall on spinning-tier /work or get evicted by tape censuses."""
+    if FAST_ROOT.is_dir():
+        if not WORK_DIR.is_symlink() and not WORK_DIR.exists():
+            FAST_WORK_DIR.mkdir(parents=True, exist_ok=True)
+            WORK_DIR.parent.mkdir(parents=True, exist_ok=True)
+            WORK_DIR.symlink_to(FAST_WORK_DIR)
+    lake_dir = WORK_DIR / "lean" / ".lake"
+    lake_pkgs = lake_dir / "packages"
+    seed_src = FAST_LAKE_PACKAGES if FAST_LAKE_PACKAGES.is_dir() else (Path.home() / "semarb" / "lean" / ".lake" / "packages")
+    if Path("/dev/shm").is_dir() and seed_src.is_dir():
+        if not SHM_LAKE_PACKAGES.is_dir():
+            tmp_shm = SHM_LAKE_PACKAGES.with_name(f".{SHM_LAKE_PACKAGES.name}.{os.getpid()}.tmp")
+            if tmp_shm.exists():
+                shutil.rmtree(tmp_shm, ignore_errors=True)
+            shutil.copytree(seed_src, tmp_shm, symlinks=True)
+            os.replace(tmp_shm, SHM_LAKE_PACKAGES)
+        lake_dir.mkdir(parents=True, exist_ok=True)
+        if lake_pkgs.is_symlink():
+            if os.readlink(lake_pkgs) != str(SHM_LAKE_PACKAGES):
+                lake_pkgs.unlink()
+                lake_pkgs.symlink_to(SHM_LAKE_PACKAGES)
+        elif not lake_pkgs.exists():
+            lake_pkgs.symlink_to(SHM_LAKE_PACKAGES)
+
+
 def checkout_commit(sha: str, log_dir: Path) -> dict[str, Any]:
     t0 = monotonic_ms()
+    ensure_ssd_work_and_ram_lake()
     if not (WORK_DIR / ".git").exists():
         WORK_DIR.parent.mkdir(parents=True, exist_ok=True)
         res = subprocess.run(
@@ -249,12 +281,7 @@ def checkout_commit(sha: str, log_dir: Path) -> dict[str, Any]:
                 "elapsed_ms": monotonic_ms() - t0,
             }
 
-    # Ensure prebuilt Lean Mathlib/Aeneas packages remain seeded
-    lake_pkgs = WORK_DIR / "lean" / ".lake" / "packages"
-    seed_pkgs = Path.home() / "semarb" / "lean" / ".lake" / "packages"
-    if not lake_pkgs.exists() and seed_pkgs.exists():
-        lake_pkgs.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(seed_pkgs, lake_pkgs, symlinks=True)
+    ensure_ssd_work_and_ram_lake()
 
     # Ensure private evidence symlink exists if expected by any test
     captures_link = WORK_DIR / "rows" / "evidence" / "captures"
