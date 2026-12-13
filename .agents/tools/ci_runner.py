@@ -677,18 +677,11 @@ def run_python_suite(work_dir: Path, env: dict[str, str], log_path: Path) -> dic
     pytest_bin = VENV_BIN / "pytest"
     if not pytest_bin.is_file():
         return {"exit_code": 1, "elapsed_ms": 0, "error": f"missing {pytest_bin}", "log": str(log_path)}
-    targets = []
-    for name in (
-        "tests/test_lint.py",
-        "tests/test_roadmap_lock.py",
-        "tests/test_ci_tools.py",
-        "tests/test_agent_tools.py",
-        "tests/test_recorder.py",
-    ):
-        if (work_dir / name).is_file():
-            targets.append(name)
+    tests_dir = work_dir / "tests"
+    if not tests_dir.is_dir():
+        return {"exit_code": 1, "elapsed_ms": 0, "error": f"missing {tests_dir}", "log": str(log_path)}
     return run_step(
-        [str(pytest_bin), "-q", *targets],
+        [str(pytest_bin), "-q", "tests"],
         cwd=work_dir,
         env=env,
         log_path=log_path,

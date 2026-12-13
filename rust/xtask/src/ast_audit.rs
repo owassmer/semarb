@@ -92,23 +92,6 @@ const EVASION_FN_NAMES: &[&str] = &[
     "str_contains",
 ];
 
-/// Workspace crates audited by `audit-ast` (all production crates, excluding `xtask` itself).
-const AUDITED_CRATES: &[&str] = &[
-    "exact",
-    "view",
-    "tape",
-    "wire",
-    "codec",
-    "capture",
-    "intake",
-    "desk",
-    "latent",
-    "proposer",
-    "reading",
-    "judge",
-    "evidence",
-];
-
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Finding {
     pub file: String,
@@ -126,7 +109,9 @@ fn path_starts_with_segments(rel: &str, prefix: &str) -> bool {
 
 /// Deterministic owner attribution matching the current workspace split.
 pub fn owner_of(rel_path: &str) -> &'static str {
-    if path_starts_with_segments(rel_path, "rust/capture/src/governing") {
+    if path_starts_with_segments(rel_path, "rust/capture/src/governing")
+        || path_starts_with_segments(rel_path, "rust/reading/training/corpus/")
+    {
         return "montuno";
     }
     if path_starts_with_segments(rel_path, "rust/capture/src/orders")
@@ -824,11 +809,102 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     Ok(())
 }
 
+fn extract_quoted_strings(slice: &str, out: &mut Vec<String>, in_array: &mut bool) {
+    let bytes = slice.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            i += 1;
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'"' {
+                i += 1;
+            }
+            if i < bytes.len() {
+                out.push(slice[start..i].to_owned());
+                i += 1;
+            }
+        } else if bytes[i] == b']' {
+            *in_array = false;
+            return;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// Parse `[workspace]` `members = [...]` from `rust/Cargo.toml` so every workspace member
+/// (including nested crates like `reading/training/corpus` and any crate added tomorrow) is
+/// audited automatically on day zero without a closed crate list.
+fn parse_workspace_members(cargo_toml: &str) -> Result<Vec<String>, String> {
+    let mut in_workspace = false;
+    let mut in_members = false;
+    let mut found_members = false;
+    let mut members: Vec<String> = Vec::new();
+    for raw_line in cargo_toml.lines() {
+        let mut in_quote = false;
+        let mut comment_pos: Option<usize> = None;
+        for (idx, b) in raw_line.bytes().enumerate() {
+            if b == b'"' {
+                in_quote = !in_quote;
+            } else if b == b'#' && !in_quote {
+                comment_pos = Some(idx);
+                break;
+            }
+        }
+        let line = match comment_pos {
+            Some(pos) => raw_line[..pos].trim(),
+            None => raw_line.trim(),
+        };
+        if line.is_empty() {
+            continue;
+        }
+        if !in_members {
+            let lb = line.as_bytes();
+            if lb.first() == Some(&b'[') && lb.last() == Some(&b']') {
+                in_workspace = line == "[workspace]";
+                continue;
+            }
+            if !in_workspace {
+                continue;
+            }
+            let Some(eq_pos) = line.bytes().position(|b| b == b'=') else {
+                continue;
+            };
+            if line[..eq_pos].trim() != "members" {
+                continue;
+            }
+            let rhs = line[eq_pos + 1..].trim();
+            let Some(open_pos) = rhs.bytes().position(|b| b == b'[') else {
+                return Err("rust/Cargo.toml `[workspace]` `members` is not an array".to_owned());
+            };
+            found_members = true;
+            in_members = true;
+            extract_quoted_strings(&rhs[open_pos + 1..], &mut members, &mut in_members);
+        } else {
+            extract_quoted_strings(line, &mut members, &mut in_members);
+        }
+    }
+    if !found_members {
+        return Err("rust/Cargo.toml missing `[workspace]` `members` array".to_owned());
+    }
+    if in_members {
+        return Err("rust/Cargo.toml `[workspace]` `members` array was not terminated".to_owned());
+    }
+    Ok(members)
+}
+
 pub fn scan_workspace(repo_root: &Path) -> Result<(usize, Vec<Finding>), String> {
     let rust_dir = repo_root.join("rust");
+    let manifest_path = rust_dir.join("Cargo.toml");
+    let manifest = fs::read_to_string(&manifest_path)
+        .map_err(|err| format!("failed to read {}: {err}", manifest_path.display()))?;
+    let members = parse_workspace_members(&manifest)?;
     let mut files = Vec::new();
-    for crate_name in AUDITED_CRATES {
-        collect_rs_files(&rust_dir.join(crate_name).join("src"), &mut files)?;
+    for member in members {
+        if member == "xtask" {
+            continue;
+        }
+        collect_rs_files(&rust_dir.join(&member).join("src"), &mut files)?;
     }
     files.sort();
     let mut all_findings = Vec::new();
@@ -1180,6 +1256,25 @@ mod tests {
         assert_eq!(owner_of("rust/codec/src/order_wire.rs"), "avior");
         assert_eq!(owner_of("rust/latent/src/world.rs"), "homam");
         assert_eq!(owner_of("rust/reading/src/outcome.rs"), "marohu");
+        assert_eq!(owner_of("rust/reading/training/corpus/src/civil.rs"), "montuno");
         assert_eq!(owner_of("rust/capture/src/governing.rs"), "montuno");
+    }
+
+    #[test]
+    fn workspace_member_discovery_handles_nested_crates_without_closed_list() {
+        let manifest = r#"
+[workspace]
+resolver = "2"
+members = [
+    "exact",
+    "reading/training/corpus", # nested member
+    "xtask",
+]
+exclude = ["xtask/controls/std_in_noos"]
+"#;
+        let members = super::parse_workspace_members(manifest).expect("parse members");
+        assert_eq!(members, vec!["exact", "reading/training/corpus", "xtask"]);
+        assert!(super::parse_workspace_members("[workspace]\nresolver = \"2\"\n").is_err());
+        assert!(super::parse_workspace_members("[workspace]\nmembers = [\"exact\"\n").is_err());
     }
 }

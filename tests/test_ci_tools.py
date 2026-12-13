@@ -156,3 +156,25 @@ def test_orphaned_in_progress_jobs_requeue_on_start(tmp_path: Path, monkeypatch)
         == "build-bin-zstar-state+cuda"
     )
 
+
+def test_python_suite_runs_whole_tests_directory_not_closed_list(tmp_path: Path, monkeypatch) -> None:
+    runner = _load("ci_runner")
+    venv_bin = tmp_path / "venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    pytest_bin = venv_bin / "pytest"
+    pytest_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    work_dir = tmp_path / "work"
+    (work_dir / "tests").mkdir(parents=True)
+    monkeypatch.setattr(runner, "VENV_BIN", venv_bin)
+
+    seen_cmd: list[str] = []
+
+    def fake_run_step(cmd, *, cwd, env, log_path):
+        seen_cmd.extend(cmd)
+        return {"cmd": cmd, "exit_code": 0, "elapsed_ms": 1, "log": str(log_path)}
+
+    monkeypatch.setattr(runner, "run_step", fake_run_step)
+    res = runner.run_python_suite(work_dir, {}, tmp_path / "pytest.log")
+    assert res["exit_code"] == 0
+    assert seen_cmd == [str(pytest_bin), "-q", "tests"]
+
