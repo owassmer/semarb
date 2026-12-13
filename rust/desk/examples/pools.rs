@@ -1,10 +1,13 @@
-//! `pools TAPE BLOBS [--max-rolling N]`: what the order gate's checks say of every pool on a
-//! recorded tape, before any particular order.
+//! `pools TAPE BLOBS runs` lists the runs of a recorded tape's permanent records.
+//! `pools TAPE BLOBS from BEGAN_SEQ` says what the order gate's checks say of every pool at
+//! the end of the tape, in the state a capture holds that started at that run boundary.
 //!
-//! It folds the tape whole (with `--max-rolling 0`, its permanent records, which is where
-//! accounts, terms, governing sources and custody live), reading governing bodies from the
-//! blob store BLOBS: conservation and the clearing domain both rest on retained governing
-//! sources, so a fold that leaves those out answers a different question.
+//! It folds the permanent records from that boundary on (accounts, terms, governing sources
+//! and custody live there), whole, reading governing bodies from the blob store BLOBS:
+//! conservation and the clearing domain both rest on retained governing sources, so a fold
+//! that leaves those out answers a different question. A capture on a new tape holds exactly
+//! what one run delivers, which is why the question is asked of a run and not of the tape's
+//! whole history.
 //! It prints one JSON line per pool: the conservation
 //! verdict, whether venue-reported cash net of open reserves funds a zero debit and what is
 //! left, whether the venue declares an order endpoint, the account's clearing domain and
@@ -33,15 +36,44 @@ fn decimal(q: &Q) -> String {
 
 fn main() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
-    let usage = "pools TAPE BLOBS [--max-rolling N]";
+    let usage = "pools TAPE BLOBS runs | pools TAPE BLOBS from BEGAN_SEQ";
     let dir = args.next().ok_or(usage)?;
     let dir = Path::new(&dir);
     let blobs = args.next().ok_or(usage)?;
     let mut reader = match (args.next().as_deref(), args.next()) {
-        (None, _) => TapeReader::open(dir),
-        (Some("--max-rolling"), Some(n)) => TapeReader::open_with_rolling_limit(
+        (Some("runs"), None) => {
+            // Every run boundary, with what follows it up to the next: nothing is decoded.
+            let mut reader =
+                TapeReader::open_with_rolling_limit(dir, 0).map_err(|err| err.to_string())?;
+            let mut run: Option<(u64, u64, u64, u64)> = None;
+            let mut close = |run: Option<(u64, u64, u64, u64)>| {
+                if let Some((began, wall_ns, records, last_wall_ns)) = run {
+                    println!(
+                        "{}",
+                        json!({ "began": began, "wall_ns": wall_ns, "records": records,
+                                "seconds": last_wall_ns.checked_sub(wall_ns).map(|ns| ns / 1_000_000_000) })
+                    );
+                }
+            };
+            while let Some(env) = reader.read_next().map_err(|err| err.to_string())? {
+                if matches!(env.record, Record::Began { .. }) {
+                    close(run.take());
+                    run = Some((env.seq.0, env.stamp.wall_ns, 0, env.stamp.wall_ns));
+                }
+                if let Some((_, _, records, last)) = &mut run {
+                    *records += 1;
+                    if env.stamp.wall_ns > *last {
+                        *last = env.stamp.wall_ns;
+                    }
+                }
+            }
+            close(run);
+            return Ok(());
+        }
+        (Some("from"), Some(began)) => TapeReader::open_at_run_with_rolling_limit(
             dir,
-            n.parse().map_err(|_| format!("--max-rolling {n:?}"))?,
+            tape::record::Seq(began.parse().map_err(|_| format!("from {began:?}"))?),
+            0,
         ),
         _ => return Err(usage.into()),
     }
