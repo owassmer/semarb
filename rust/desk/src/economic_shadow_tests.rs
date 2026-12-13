@@ -86,7 +86,7 @@ pub(in crate::economic) fn recorded_market() -> (Fold, EconomicInput, NativeDoma
 }
 
 fn market_with_depth(book: Vec<u8>) -> (Fold, EconomicInput, NativeDomain) {
-    let mut fold = Fold::new();
+    let mut fold = Fold::declared().expect("checked-in declarations");
     let sources = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/sources");
     for source in intake::provenance::load_source_bundle(&sources)
         .expect("source declarations and archived law")

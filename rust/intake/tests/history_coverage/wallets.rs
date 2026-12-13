@@ -7,7 +7,7 @@ const ACCOUNTS: &str = "/api/v3/brokerage/accounts";
 const FILLS: &str = "/api/v3/brokerage/orders/historical/fills";
 const TX: &str = "/v2/accounts/{uuid}/transactions";
 fn feed() -> Fold {
-    let mut f = Fold::new();
+    let mut f = Fold::declared().expect("checked-in declarations");
     f.load_default_venue_terms().unwrap();
     // The archived response requested 10 per page. Restore that very
     // plan, not a purported 100-row request for the retained ten rows.

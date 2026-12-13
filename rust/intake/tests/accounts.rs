@@ -147,7 +147,7 @@ fn pmus_71_page_capture_reconciles_end_to_end_to_zero_residual() {
     writer.close("done").expect("close");
 
     let mut reader = TapeReader::open(&dir).expect("reader");
-    let mut fold = Fold::new();
+    let mut fold = Fold::declared().expect("checked-in declarations");
     fold.load_default_venue_terms().expect("load venue terms");
     while let Some(env) = reader.read_next().expect("read") {
         let out = fold.take(&env);
@@ -530,7 +530,7 @@ fn kalshi_capture_reconciles_end_to_end_with_witnessed_opening_and_canceled_orde
     writer.close("done").expect("close");
 
     let mut reader = TapeReader::open(&dir).expect("reader");
-    let mut fold = Fold::new();
+    let mut fold = Fold::declared().expect("checked-in declarations");
     fold.load_default_venue_terms().expect("load venue terms");
     while let Some(env) = reader.read_next().expect("read") {
         let out = fold.take(&env);
@@ -719,7 +719,7 @@ fn coinbase_usd_account_reconciles_end_to_end_to_zero_residual() {
     writer.close("done").expect("close");
 
     let mut reader = TapeReader::open(&dir).expect("reader");
-    let mut fold = Fold::new();
+    let mut fold = Fold::declared().expect("checked-in declarations");
     fold.load_default_venue_terms().expect("load venue terms");
     while let Some(env) = reader.read_next().expect("read") {
         let out = fold.take(&env);
@@ -830,7 +830,7 @@ fn ibkr_tws_v228_fixture_attests_orthogonal_balances_end_to_end() {
     assert!(frame_count >= 10);
 
     let mut reader = TapeReader::open(&dir).expect("reader");
-    let mut fold = Fold::new();
+    let mut fold = Fold::declared().expect("checked-in declarations");
     fold.load_default_venue_terms().expect("load venue terms");
     while let Some(env) = reader.read_next().expect("read") {
         let out = fold.take(&env);
@@ -913,7 +913,7 @@ fn typed_order_intent_and_forecast_roundtrip_preserve_reserves_across_replay() {
     writer.close("done").expect("close");
 
     let mut reader = TapeReader::open(&dir).expect("reader");
-    let mut fold = Fold::new();
+    let mut fold = Fold::declared().expect("checked-in declarations");
     fold.load_default_venue_terms().expect("load venue terms");
     while let Some(env) = reader.read_next().expect("read") {
         let out = fold.take(&env);
@@ -943,7 +943,7 @@ fn live_vs_replay_equivalence_on_real_four_venue_tapes() {
     let dir = scratch("live-vs-replay");
     let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("open");
 
-    let mut live_fold = Fold::new();
+    let mut live_fold = Fold::declared().expect("checked-in declarations");
     live_fold
         .load_default_venue_terms()
         .expect("load venue terms for live fold");
@@ -1133,7 +1133,7 @@ fn live_vs_replay_equivalence_on_real_four_venue_tapes() {
 
     // Fresh cold replay from the sealed zstd tape up to the exact same cut (`live_cut`), plus
     // verifying trailing `Record::Stopped` leaves every domain state coordinate unchanged!
-    let mut replay_fold = Fold::new();
+    let mut replay_fold = Fold::declared().expect("checked-in declarations");
     replay_fold
         .load_default_venue_terms()
         .expect("load venue terms for replay fold");
@@ -1229,7 +1229,7 @@ fn permanent_history_survives_rolling_pruning_restart_and_torn_tails_on_real_fou
         blob_dir: None,
     };
 
-    let mut live_fold = Fold::new();
+    let mut live_fold = Fold::declared().expect("checked-in declarations");
     live_fold
         .load_default_venue_terms()
         .expect("load venue terms");
@@ -1252,7 +1252,7 @@ fn permanent_history_survives_rolling_pruning_restart_and_torn_tails_on_real_fou
                 kind,
                 payload,
                 ..
-            } if frame_is_rolling_market_data(origin, channel, account, *kind, payload) => {
+            } if frame_is_rolling_market_data(&codec::declared().expect("checked-in declarations"), origin, channel, account, *kind, payload) => {
                 StorageClass::Rolling
             }
             Record::Began { .. }
@@ -1685,7 +1685,7 @@ fn permanent_history_survives_rolling_pruning_restart_and_torn_tails_on_real_fou
     }
 
     // === Cold local replay (after pruning + torn-tail crash recovery + restart) ===
-    let mut local_fold = Fold::new();
+    let mut local_fold = Fold::declared().expect("checked-in declarations");
     local_fold
         .load_default_venue_terms()
         .expect("load venue terms");
@@ -1932,7 +1932,7 @@ fn shared_book_mirror_deduplicates_only_when_licensed_by_source_rule_and_preserv
     let depth_yes_bid = make_depth_frame(501, 0, 1, 0.58, "250");
 
     let run_fold = |with_terms: bool| -> Fold {
-        let mut fold = Fold::new();
+        let mut fold = Fold::declared().expect("checked-in declarations");
         if with_terms {
             fold.load_default_venue_terms().expect("load terms");
         }
@@ -2315,7 +2315,7 @@ fn shared_book_mirror_deduplicates_only_when_licensed_by_source_rule_and_preserv
         writer.flush().expect("flush live session tape");
     }
     let mut reader = tape::store::TapeReader::open(&dir).expect("reopen tape");
-    let mut replay_fold = Fold::new();
+    let mut replay_fold = Fold::declared().expect("checked-in declarations");
     while let Some(env) = reader.read_next().expect("read env") {
         let out = replay_fold.take(&env);
         assert!(
@@ -2365,7 +2365,7 @@ fn order_intent_projects_four_way_intent_wire_digest_and_governing_term_sources_
         seed_view.apply(0, zero_stamp, ev);
     }
     let pmus_market = br#"{"markets":[{"slug":"pm-prov-1","description":"Test market","minimumTradeQty":0.01,"orderPriceMinTickSize":0.01,"bestBidQuote":{"value":"0.40","currency":"USD"}}]}"#;
-    let mkt_evs = codec::decode_frame("polymarket-us", "rest/markets", "", 1, pmus_market)
+    let mkt_evs = codec::declared_frame("polymarket-us", "rest/markets", "", 1, pmus_market)
         .expect("decode market");
     for ev in &mkt_evs {
         seed_view.apply(1, zero_stamp, ev);
@@ -2478,7 +2478,7 @@ fn order_intent_projects_four_way_intent_wire_digest_and_governing_term_sources_
     writer.close("done").expect("close");
 
     let mut reader = TapeReader::open(&dir).expect("reader");
-    let mut fold = Fold::new();
+    let mut fold = Fold::declared().expect("checked-in declarations");
     fold.load_default_venue_terms().expect("load terms");
     // The straight maker and taker citations usually share a document.
     // Bind the same Tier 1 row in the later archive to the maker alone,
@@ -2612,7 +2612,7 @@ fn order_intent_projects_four_way_intent_wire_digest_and_governing_term_sources_
 #[test]
 fn private_documentary_evidence_isolated_from_governing_lineages_and_pmus_price_range_close_distinct(
 ) {
-    let mut fold = Fold::new();
+    let mut fold = Fold::declared().expect("checked-in declarations");
     fold.load_default_venue_terms().expect("load terms");
     let governing_before: Vec<_> = fold.view().source_lineages().keys().cloned().collect();
 
@@ -2792,7 +2792,7 @@ fn session_environment_stream_book_retirement_and_flex_cash_report_controls() {
     use exact::schema::ParamValue;
     use tape::record::Envelope;
 
-    let mut fold = Fold::new();
+    let mut fold = Fold::declared().expect("checked-in declarations");
     let st = |n: u64| tape::clock::Stamp {
         // 2026-12-12 UTC (strictly after the 2026-12-04 Flex cash transactions).
         wall_ns: 1_797_050_000_000_000_000 + n * 1_000_000_000,

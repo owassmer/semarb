@@ -10,7 +10,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use codec::decode_frame;
+use codec::declared_frame;
 use exact::name::{Agreement, Scoped, Source};
 use exact::schema::{Digest, SourceVersion};
 use reading::corpus::{Corpus, Document, Reference, ReferenceKind, Rulebook};
@@ -159,7 +159,7 @@ fn kalshi_market_event_series_pdf_chain_and_governs_push_closure_hold() {
         }]
     }))
     .expect("json");
-    for ev in decode_frame("kalshi", "rest/series", "", 1, &series_json).expect("series") {
+    for ev in declared_frame("kalshi", "rest/series", "", 1, &series_json).expect("series") {
         view.apply(0, stamp(1), &ev);
     }
 
@@ -193,7 +193,7 @@ fn kalshi_market_event_series_pdf_chain_and_governs_push_closure_hold() {
         }]
     }))
     .expect("json");
-    for ev in decode_frame("kalshi", "rest/events", "", 1, &event_json).expect("events") {
+    for ev in declared_frame("kalshi", "rest/events", "", 1, &event_json).expect("events") {
         view.apply(1, stamp(2), &ev);
     }
 

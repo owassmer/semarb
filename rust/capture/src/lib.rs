@@ -260,11 +260,14 @@ pub struct AsyncTapeSink {
     writer: Arc<TapeWriter>,
     latency: Arc<latency::LatencyRegistry>,
     ledger: applier::Ledger,
+    /// The reader bindings of the source bundle this run loaded and records onto its tape: how
+    /// every frame this sink takes is read.
+    codecs: Arc<codec::Codecs>,
     stop: StopSignal,
 }
 impl AsyncTapeSink {
-    pub fn spawn(writer:Arc<TapeWriter>,latency:Arc<latency::LatencyRegistry>,ledger:applier::Ledger,stop:StopSignal)->Result<(Arc<Self>, JoinHandle<()>),String>{
-        let sink=Arc::new(Self{writer,latency,ledger,stop});
+    pub fn spawn(writer:Arc<TapeWriter>,latency:Arc<latency::LatencyRegistry>,ledger:applier::Ledger,codecs:Arc<codec::Codecs>,stop:StopSignal)->Result<(Arc<Self>, JoinHandle<()>),String>{
+        let sink=Arc::new(Self{writer,latency,ledger,codecs,stop});
         let weak=Arc::downgrade(&sink);
         // Also propagate asynchronous archive failures during a quiet market.
         let monitor=thread::Builder::new().name("archive-health".into()).spawn(move||{
@@ -277,12 +280,16 @@ impl AsyncTapeSink {
         }).map_err(|e|e.to_string())?;
         Ok((sink,monitor))
     }
+    /// This run's reader bindings, shared with every decoder of its frames.
+    pub fn codecs(&self) -> &Arc<codec::Codecs> {
+        &self.codecs
+    }
     /// Whether a page of a catalog endpoint says anything the one world state has not already
     /// been told, as of everything sequenced before this call. The state answers, so the answer
     /// is the same after a restart, and nothing here remembers pages. A page that cannot be
     /// judged (it is not all declarations, or the fold has ended) is news.
     pub(crate) fn page_is_news(&self,origin:&str,channel:&str,account:&str,stream_id:u64,body:&[u8])->bool {
-        let Some(declared)=feeds::page_declarations(origin,channel,account,stream_id,body) else {return true;};
+        let Some(declared)=feeds::page_declarations(&self.codecs,origin,channel,account,stream_id,body) else {return true;};
         let told=self.ledger.now(move |view| {
             declared.iter().all(|(entity,digest)| view.last_declared(entity)==Some(digest))
         });
@@ -435,31 +442,48 @@ fn run_with_verifier(
         return Err(format!("append Record::Began: {err}"));
     }
 
+    // The source bundle is loaded before anything can take a frame: its declarations bind the
+    // reader of every frame this run records, and the run writes them onto its tape first.
+    let bundle = match codec::terms::locate_sources_dir() {
+        Some(sources_dir) => {
+            let loaded = codec::provenance::load_scoped_bundle(&sources_dir, |origin| {
+                config.credentials.get(origin).is_some()
+            })
+            .map_err(|error| format!("capture source bundle: {error}"))
+            .and_then(|bundle| {
+                let codecs = codec::Codecs::from_bundle(&bundle)
+                    .map_err(|error| format!("capture reader bindings: {error}"))?;
+                Ok((bundle, codecs))
+            });
+            match loaded {
+                Ok((bundle, codecs)) => Some((bundle, Arc::new(codecs))),
+                Err(error) => {
+                    stop.trigger("startup_error");
+                    let _ = writer.close("startup_error");
+                    return Err(error);
+                }
+            }
+        }
+        None => None,
+    };
+    // A run with no source bundle declares nothing, so it binds no reader.
+    let codecs = match &bundle {
+        Some((_, codecs)) => Arc::clone(codecs),
+        None => Arc::new(codec::Codecs::default()),
+    };
     let mut handles: Vec<JoinHandle<()>> = Vec::new();
     let (tape_sink, sink_handle) = AsyncTapeSink::spawn(
         Arc::clone(&writer),
         Arc::clone(&latency_registry),
         ledger.clone(),
+        codecs,
         stop.clone(),
     )?;
     let stream_alloc = Arc::new(AtomicU64::new(writer.stream_id_base()));
     let rate_governor = Arc::new(governor::RateGovernor::new());
     let mut manifests: BTreeMap<String, FeedManifestSpec> = BTreeMap::new();
     let mut cycles=BTreeMap::new();
-    if let Some(sources_dir) = codec::terms::locate_sources_dir() {
-        let bundle = match codec::provenance::load_scoped_bundle(&sources_dir, |origin| config.credentials.get(origin).is_some()) {
-            Ok(bundle) => bundle,
-            Err(error) => {
-                return Err(cleanup_on_startup_error(
-                    handles,
-                    &stop,
-                    tape_sink,
-                    sink_handle,
-                    &writer,
-                    format!("capture source bundle: {error}"),
-                ))
-            }
-        };
+    if let Some((bundle, _)) = bundle {
         let _ = rate_governor.configure_from_term_events(&bundle.declarations);
         for event in &bundle.declarations {
             if let view::Event::VenueTermDeclared(term) = event {
@@ -756,6 +780,9 @@ fn run_with_verifier(
             stream_id: u64,
         },
         Ntp {
+            origin: String,
+            server: view::NtpServerSpec,
+            poll_interval_secs: u64,
             stream_id: u64,
         },
     }
@@ -935,7 +962,7 @@ fn run_with_verifier(
             declared_streams.push(serde_json::json!({
                 "stream_id": root_stream_id,
                 "origin": origin,
-                "channel": "http/governing_root",
+                "channel": codec::sources::GOVERNING_ROOT_CHANNEL,
                 "kind": "governing_root",
                 "required": true
             }));
@@ -946,22 +973,26 @@ fn run_with_verifier(
                 stream_id: root_stream_id,
             });
         }
+
+        // 5. Plan declared NTP servers: the run's clock grounding.
+        for server in &manifest.ntp_servers {
+            let ntp_stream = stream_alloc.fetch_add(1, Ordering::Relaxed);
+            declared_streams.push(serde_json::json!({
+                "stream_id": ntp_stream,
+                "origin": origin,
+                "channel": server.channel,
+                "kind": "ntp",
+                "required": true
+            }));
+            planned.push(PlannedWorker::Ntp {
+                origin: origin.clone(),
+                server: server.clone(),
+                poll_interval_secs: manifest.poll_interval_secs,
+                stream_id: ntp_stream,
+            });
+        }
     }
 
-    // Cloudflare NTPv4 clock grounding
-    if enabled("cloudflare_ntp", false) {
-        let ntp_stream = stream_alloc.fetch_add(1, Ordering::Relaxed);
-        declared_streams.push(serde_json::json!({
-            "stream_id": ntp_stream,
-            "origin": "cloudflare_ntp",
-            "channel": "ntp/v4",
-            "kind": "ntp",
-            "required": true
-        }));
-        planned.push(PlannedWorker::Ntp {
-            stream_id: ntp_stream,
-        });
-    }
 
     if !declared_streams.is_empty() {
         let payload = serde_json::json!({ "streams": declared_streams })
@@ -1280,12 +1311,19 @@ fn run_with_verifier(
                     }
                 }
             }
-            PlannedWorker::Ntp { stream_id } => {
+            PlannedWorker::Ntp {
+                origin,
+                server,
+                poll_interval_secs,
+                stream_id,
+            } => {
                 let sink = Arc::clone(&tape_sink);
                 let s = stop.clone();
                 match thread::Builder::new()
-                    .name("cloudflare-ntp".to_owned())
-                    .spawn(move || feeds::run_cloudflare_ntp(stream_id, sink, s))
+                    .name("ntp".to_owned())
+                    .spawn(move || {
+                        feeds::run_ntp(origin, server, poll_interval_secs, stream_id, sink, s)
+                    })
                 {
                     Ok(h) => handles.push(h),
                     Err(err) => {
@@ -1295,7 +1333,7 @@ fn run_with_verifier(
                             tape_sink,
                             sink_handle,
                             &writer,
-                            format!("spawn cloudflare-ntp: {err}"),
+                            format!("spawn ntp: {err}"),
                         ))
                     }
                 }

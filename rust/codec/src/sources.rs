@@ -14,25 +14,44 @@ use crate::DecodeError;
 
 const NTP_UNIX_OFFSET_SECS: u64 = 2_208_988_800;
 
-/// Decode an inbound primary-source or issuer frame.
-pub fn decode(origin: &str, channel: &str, payload: &[u8]) -> Result<Vec<Event>, DecodeError> {
-    match origin {
-        "cloudflare_ntp" => decode_ntp(origin, channel, payload),
-        "issuer_document" => Ok(vec![view::RetainedSourceDocument::from_bytes(
-            Source::of(Scoped::of(b"url", channel.as_bytes())),
-            payload.to_vec(),
-        )
-        .into_event()]),
-        "issuer" => decode_issuer(origin, channel, payload),
-        other => Err(DecodeError::new(
-            other,
-            channel,
-            format!("no decoder implemented for source origin {other:?}"),
-        )),
-    }
+/// The original bytes of a governing document fetched at the URL the channel names.
+pub(crate) fn decode_issuer_document(channel: &str, payload: &[u8]) -> Vec<Event> {
+    vec![view::RetainedSourceDocument::from_bytes(
+        Source::of(Scoped::of(b"url", channel.as_bytes())),
+        payload.to_vec(),
+    )
+    .into_event()]
 }
 
-fn decode_ntp(origin: &str, channel: &str, payload: &[u8]) -> Result<Vec<Event>, DecodeError> {
+/// A document recorded with a source bundle, named by its channel in the bundle's document
+/// namespace, whichever origin recorded it.
+pub(crate) fn decode_bundle_document(
+    origin: &str,
+    channel: &str,
+    payload: &[u8],
+) -> Result<Vec<Event>, DecodeError> {
+    if channel.is_empty() {
+        return Err(DecodeError::new(
+            origin,
+            channel,
+            "missing archived document identity",
+        ));
+    }
+    Ok(vec![view::RetainedSourceDocument::from_bytes(
+        Source::of(Scoped::of(
+            crate::provenance::DOCUMENT_ORIGIN.as_bytes(),
+            channel.as_bytes(),
+        )),
+        payload.to_vec(),
+    )
+    .into_event()])
+}
+
+pub(crate) fn decode_ntp(
+    origin: &str,
+    channel: &str,
+    payload: &[u8],
+) -> Result<Vec<Event>, DecodeError> {
     if payload.len() < 48 {
         return Err(DecodeError::new(origin, channel, "short NTPv4 packet"));
     }
@@ -110,13 +129,13 @@ fn decode_ntp(origin: &str, channel: &str, payload: &[u8]) -> Result<Vec<Event>,
     }])
 }
 
-fn decode_issuer(origin: &str, channel: &str, payload: &[u8]) -> Result<Vec<Event>, DecodeError> {
-    if channel == "http/governing" {
-        return decode_governing_envelope(origin, channel, payload);
-    }
-    if channel == "http/governing_root" {
-        return decode_governing_root_summary(origin, channel, payload);
-    }
+/// The content digest of a governing body kept in the blob store, received at the URL the
+/// channel names.
+pub(crate) fn decode_issuer_digest(
+    origin: &str,
+    channel: &str,
+    payload: &[u8],
+) -> Result<Vec<Event>, DecodeError> {
     if payload.len() != 32 {
         return Err(DecodeError::new(
             origin,
@@ -140,7 +159,8 @@ fn decode_issuer(origin: &str, channel: &str, payload: &[u8]) -> Result<Vec<Even
     }])
 }
 
-fn decode_governing_envelope(
+/// The recorder's receipt of one governing fetch: its URL, response headers and content digest.
+pub(crate) fn decode_governing_envelope(
     origin: &str,
     channel: &str,
     payload: &[u8],
@@ -332,8 +352,13 @@ fn parse_hex_32(origin: &str, channel: &str, hex: &str) -> Result<[u8; 32], Deco
     Ok(out)
 }
 
-/// Validate a permanent `http/governing_root` archive scan summary frame emitted by any declared
-/// governing-root worker (zero venue names required in `codec`).
+/// The channel a recorder writes the summary of each crawl of a declared governing root on,
+/// under the root's origin. A declaration that lists governing roots binds it to
+/// [`crate::Reader::GoverningRootSummary`].
+pub const GOVERNING_ROOT_CHANNEL: &str = "http/governing_root";
+
+/// Validate a permanent [`GOVERNING_ROOT_CHANNEL`] archive scan summary frame emitted by any
+/// declared governing-root worker (zero venue names required in `codec`).
 pub fn decode_governing_root_summary(
     origin: &str,
     channel: &str,
@@ -1284,9 +1309,11 @@ mod tests {
     }
 
     fn decode_header(header: &Value) -> Result<Vec<Event>, DecodeError> {
-        decode(
+        crate::declared_frame(
             "issuer",
             "http/governing",
+            "",
+            0,
             &serde_json::to_vec(header).expect("governing header JSON"),
         )
     }

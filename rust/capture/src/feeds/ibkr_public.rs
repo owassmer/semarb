@@ -236,18 +236,19 @@ mod tests {
                 ("product/search?prefix=New", &search),
             ] {
                 let route = format!("{CATALOG}:https://www.interactivebrokers.com{ROOT}{suffix}");
-                assert!(codec::decode_frame("ibkr-public", &route, "", 1, body)
+                assert!(codec::declared_frame("ibkr-public", &route, "", 1, body)
                     .unwrap()
                     .is_empty());
                 assert!(!codec::frame_is_rolling_market_data(
+                    &codec::declared().unwrap(),
                     "ibkr-public",
                     &route,
                     "",
                     200,
                     body
                 ));
-                assert!(codec::decode_frame("ibkr-public", &route, "private", 1, body).is_err());
-                assert!(codec::decode_frame("ibkr-public", &route, "", 1, b"{}").is_err());
+                assert!(codec::declared_frame("ibkr-public", &route, "private", 1, body).is_err());
+                assert!(codec::declared_frame("ibkr-public", &route, "", 1, b"{}").is_err());
             }
             let index: Value = serde_json::from_slice(&marketing).unwrap();
             for c in index["contracts"].as_array().unwrap() {
@@ -263,7 +264,7 @@ mod tests {
             assert!(
                 Request::declared(&channel, &target.replace("751047542", "758853987")).is_err()
             );
-            let events = codec::decode_frame("ibkr-public", &channel, "", 1, &bytes).unwrap();
+            let events = codec::declared_frame("ibkr-public", &channel, "", 1, &bytes).unwrap();
             let doc: Value = serde_json::from_slice(&bytes).unwrap();
             let expected: BTreeSet<_> = doc["complex_contracts"]
                 .as_array()
@@ -294,7 +295,7 @@ mod tests {
                 declared.len(),
                 expected.len()
             );
-            assert!(codec::decode_frame("ibkr-public", &channel, "foreign", 1, &bytes).is_err());
+            assert!(codec::declared_frame("ibkr-public", &channel, "foreign", 1, &bytes).is_err());
         }
         assert_eq!(lanes, 1);
     }

@@ -1849,7 +1849,7 @@ mod tests {
         //    blob file reports missing body; flipping 1 bit in the blob fails SHA-256 verification.
         let mut reader = TapeReader::open(&dir).expect("open reader");
         let blobs = reader.blob_store();
-        let mut fold = Fold::with_blob_store(blobs.clone());
+        let mut fold = Fold::with_blob_store(blobs.clone()).with_codecs(codec::declared().expect("checked-in declarations"));
         let mkt = Agreement::of(Scoped::of(b"kalshi market", b"KXCPI-26DEC"));
         let src_ok = Source::of(Scoped::of(b"url", url_ok.as_bytes()));
         let src_404 = Source::of(Scoped::of(b"url", url_404.as_bytes()));
@@ -2010,7 +2010,7 @@ mod tests {
             };
 
         // Adversarial control 1: neither header can supply its body without the tape archive.
-        assert_unavailable_replay(Fold::new(), &revision_cuts, 0);
+        assert_unavailable_replay(Fold::declared().expect("checked-in declarations"), &revision_cuts, 0);
 
         // Adversarial control 2: 1-bit corruption in blob file (same length) MUST fail SHA-256.
         let blob_path = blobs.path_for(&active_sha);
@@ -2022,11 +2022,11 @@ mod tests {
             .expect_err("corrupted blob must fail SHA-256 verification");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         // The healthy v1 remains available, but cannot replace the recorded v2 amendment.
-        assert_unavailable_replay(Fold::with_blob_store(blobs.clone()), &[active_cut], 1);
+        assert_unavailable_replay(Fold::with_blob_store(blobs.clone()).with_codecs(codec::declared().expect("checked-in declarations")), &[active_cut], 1);
 
         // Adversarial control 3: deleting the blob file makes Fold fail closed on body_missing.
         std::fs::remove_file(&blob_path).expect("delete blob");
-        assert_unavailable_replay(Fold::with_blob_store(blobs), &[active_cut], 1);
+        assert_unavailable_replay(Fold::with_blob_store(blobs).with_codecs(codec::declared().expect("checked-in declarations")), &[active_cut], 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2183,7 +2183,7 @@ mod tests {
 
         let mut reader = TapeReader::open(&dir).expect("open reader");
         let blobs = reader.blob_store();
-        let mut fold = Fold::with_blob_store(blobs.clone());
+        let mut fold = Fold::with_blob_store(blobs.clone()).with_codecs(codec::declared().expect("checked-in declarations"));
         let mut root_summaries = 0usize;
         let mut pdf_headers = 0usize;
         while let Some(env) = reader.read_next().expect("read") {
@@ -2357,7 +2357,7 @@ mod tests {
 
         let mut reader = TapeReader::open(&dir).expect("open reader");
         let blobs = reader.blob_store();
-        let mut fold = Fold::with_blob_store(blobs.clone());
+        let mut fold = Fold::with_blob_store(blobs.clone()).with_codecs(codec::declared().expect("checked-in declarations"));
         while let Some(env) = reader.read_next().expect("read") {
             let out = fold.take(&env);
             assert!(out.decode_error.is_none(), "decode err: {:?}", out.decode_error);
@@ -2492,7 +2492,7 @@ mod tests {
         assert_eq!(queue.pending_len(), 0);
 
         let mut reader = TapeReader::open(&dir).expect("open reader");
-        let mut fold = Fold::with_blob_store(reader.blob_store());
+        let mut fold = Fold::with_blob_store(reader.blob_store()).with_codecs(codec::declared().expect("checked-in declarations"));
         let mut saw_blocked = false;
         while let Some(env) = reader.read_next().expect("read") {
             let out = fold.take(&env);
@@ -2845,7 +2845,7 @@ mod tests {
         // Verify exact referring-page provenance, non-PDF attachment blobs, and ordered 2-revision lineage in View!
         let mut reader = TapeReader::open(&dir).expect("open reader");
         let blobs = reader.blob_store();
-        let mut fold = Fold::with_blob_store(blobs.clone());
+        let mut fold = Fold::with_blob_store(blobs.clone()).with_codecs(codec::declared().expect("checked-in declarations"));
         let d100_url = format!(
             "https://localhost:{port}/IndustryOversight/IndustryFilings/TradingOrganizationProducts/100"
         );

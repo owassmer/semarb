@@ -35,7 +35,7 @@ fn terms_view() -> View {
 }
 
 fn record(view: &mut View, cut: u64, channel: &str, payload: &Value) -> Vec<Event> {
-    let events = codec::decode_frame(
+    let events = codec::declared_frame(
         "polymarket-us",
         channel,
         "native-account",

@@ -32,7 +32,7 @@ struct Archive {
 }
 
 fn decode(origin: &str, response: Response) -> Result<Vec<Event>, String> {
-    let mut f = Fold::new();
+    let mut f = Fold::declared().map_err(|e| e.to_string())?;
     let env = Envelope {
         seq: Seq(0),
         stamp: tape::clock::Stamp {

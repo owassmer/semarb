@@ -141,7 +141,7 @@ fn ordinary_publication_retains_the_contract_fixing_and_answer() -> Result<(), S
         cursor.advance(fold.view(), &outcome)
     }
 
-    let mut fold = intake::Fold::new();
+    let mut fold = intake::Fold::declared().map_err(|e| e.to_string())?;
     fold.subscribe_publications()?;
     let mut cursor = Cursor::default();
     push(

@@ -426,9 +426,44 @@ fn integer(key: &str, v: i32) -> Param {
     )
 }
 
-pub fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>, DecodeError> {
+/// The messages an IBKR public channel carries, bound by declaration (`"ibkr-public.<name>"`,
+/// [`crate::Codecs`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Reader {
+    /// A discovery index page; the declared channel grammar binds its URL.
+    CatalogIndex,
+    /// One product's public contract list.
+    ContractList,
+}
+
+impl Reader {
+    pub fn named(name: &str) -> Option<Self> {
+        Some(match name {
+            "catalog_index" => Self::CatalogIndex,
+            "contract_list" => Self::ContractList,
+            _ => return None,
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::CatalogIndex => "catalog_index",
+            Self::ContractList => "contract_list",
+        }
+    }
+}
+
+/// Decode one public ForecastTrader payload as the message its declaration names.
+pub(crate) fn read(
+    reader: Reader,
+    parameter: Option<&str>,
+    channel: &str,
+    account: &str,
+    payload: &[u8],
+) -> Result<Vec<Event>, DecodeError> {
     let error = |why: &str| DecodeError::new(ORIGIN, channel, why);
-    if let Some((CATALOG, url)) = channel.split_once(':') {
+    if reader == Reader::CatalogIndex {
+        let url = parameter.ok_or_else(|| error("no index URL bound"))?;
         let Some(("https", locator)) = url.split_once("://") else {
             return Err(error("invalid index URL"));
         };
@@ -593,6 +628,11 @@ pub fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Read a standalone payload as the checked-in declarations bind its channel.
+    fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>, DecodeError> {
+        crate::declared_frame(ORIGIN, channel, account, 1, payload)
+    }
 
     #[test]
     fn discovery_index_is_not_a_governing_revision() {

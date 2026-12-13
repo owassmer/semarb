@@ -29,6 +29,7 @@ fn scratch(label: &str) -> PathBuf {
 fn desk_replays_kalshi_rulebook_and_runs_prospective_settlement_fit() {
     let dir = scratch("prospective");
     let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("open tape");
+    intake::fixture::declare(&writer, &["kalshi"]);
 
     // 1. Declare binary threshold market
     let market_payload = serde_json::to_vec(&json!({
@@ -83,7 +84,7 @@ fn desk_replays_kalshi_rulebook_and_runs_prospective_settlement_fit() {
     // Open desk while tape is still live, catch up pre-settlement records
     let desk = Desk::open(&dir, Latent::new(9)).expect("open desk");
     let mut prospective = Prospective::new(desk);
-    assert_eq!(prospective.catch_up().expect("catch up pre"), 2); // market + book
+    assert_eq!(prospective.catch_up().expect("catch up pre"), 3); // declaration + market + book
 
     // Verify System One compiles the binary threshold rule directly from desk.view()
     let corpus = Corpus::default();

@@ -594,7 +594,7 @@ fn recorded_request_matches_issuer_selections_and_early_resolution() {
     ))
     .unwrap();
     let frame = serde_json::to_vec(&raw["payload"]).unwrap();
-    let events = codec::decode_frame("kalshi", "ws/v2", "", 1, &frame).unwrap();
+    let events = codec::declared_frame("kalshi", "ws/v2", "", 1, &frame).unwrap();
     let mut view = view::View::new();
     for e in events {
         view.apply(

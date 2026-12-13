@@ -1,7 +1,7 @@
 //! Lower a hand-annotated clause from a recorded market. The annotation is a lowering oracle,
 //! not a claim that the reader can infer the annotation itself.
 
-use codec::decode_frame;
+use codec::declared_frame;
 use exact::decimal::{self, Exponents};
 use exact::num::Q;
 use exact::payout::{self, PayInput, ProductWritten};
@@ -54,7 +54,7 @@ fn interval(passage: &Passage, lo: Q, hi: Q, inside: Q, outside: Q) -> CashClaus
 #[test]
 fn a_cited_closed_interval_preserves_both_boundaries_and_reproduces_the_recorded_payout() {
     let mut view = View::new();
-    for (seq, event) in decode_frame("kalshi", "rest/markets", "", 0, PAGE)
+    for (seq, event) in declared_frame("kalshi", "rest/markets", "", 0, PAGE)
         .expect("recorded market")
         .iter()
         .enumerate()

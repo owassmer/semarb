@@ -39,7 +39,7 @@ fn native_question_needs_a_cited_side_and_checks_the_scalar_strike() {
             monotonic_ns: cut,
             wall_ns: 1_797_134_400_000_000_000,
         };
-        for event in codec::decode_frame(origin, channel, "", 1, data).unwrap() {
+        for event in codec::declared_frame(origin, channel, "", 1, data).unwrap() {
             v.apply(cut, stamp, &event);
         }
     };

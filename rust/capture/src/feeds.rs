@@ -297,7 +297,7 @@ fn append_or_stop(sink: &AsyncTapeSink, stop: &StopSignal, record: Record) -> bo
             kind,
             payload,
             ..
-        } if codec::frame_is_rolling_market_data(origin, channel, account, *kind, payload) => {
+        } if codec::frame_is_rolling_market_data(sink.codecs(), origin, channel, account, *kind, payload) => {
             StorageClass::Rolling
         }
         Record::Began { .. }
@@ -510,13 +510,14 @@ fn log_http_status_once(
 /// be read, is empty, or holds anything that is not a standing declaration (a balance, a fill,
 /// a book): such a page is always recorded.
 pub(crate) fn page_declarations(
+    codecs: &codec::Codecs,
     origin: &str,
     channel: &str,
     account: &str,
     stream_id: u64,
     body: &[u8],
 ) -> Option<Vec<(Vec<u8>, [u8; 32])>> {
-    let events = match codec::decode_frame(origin, channel, account, stream_id, body) {
+    let events = match codecs.decode(origin, channel, account, stream_id, body) {
         Ok(events) => events,
         Err(_) => return None,
     };
@@ -526,20 +527,19 @@ pub(crate) fn page_declarations(
     events.iter().map(view::Event::declares).collect()
 }
 
+/// Queue the governing sources the events of one frame cite, read as the run's declarations
+/// bind it.
 fn enqueue_governing_from_frame(
+    codecs: &codec::Codecs,
     governing: &GoverningQueue,
     origin: &str,
     channel: &str,
     account: &str,
     stream_id: u64,
     payload: &[u8],
-    val: Option<&Value>,
 ) {
-    if let Ok(events) = codec::decode_frame(origin, channel, account, stream_id, payload) {
+    if let Ok(events) = codecs.decode(origin, channel, account, stream_id, payload) {
         let _ = governing.enqueue_from_events(&events);
-    }
-    if let Some(v) = val {
-        let _ = governing.extract_and_enqueue_from_json(v);
     }
 }
 
@@ -757,14 +757,15 @@ pub(crate) fn run_rest_manifest_poller(
             let mut handle_page = |body: &[u8], val: &Value, _page_num: usize| {
                 if ep.extract_governing_urls {
                     enqueue_governing_from_frame(
+                        writer.codecs(),
                         &governing,
                         &origin,
                         &ep.channel,
                         &account,
                         stream_id,
                         body,
-                        Some(val),
                     );
+                    let _ = governing.extract_and_enqueue_from_json(val);
                 }
                 if let Some(ref sym_spec) = ep.extract_symbols {
                     let prev_len = ep_symbols.len();
@@ -772,7 +773,7 @@ pub(crate) fn run_rest_manifest_poller(
                     symbol_bus.publish_page(&catalogue, &ep_symbols[prev_len..]);
                 }
                 if live_query.is_some() {
-                    if let Ok(events) = codec::decode_frame(&origin, &ep.channel, &account, stream_id, body) {
+                    if let Ok(events) = writer.codecs().decode(&origin, &ep.channel, &account, stream_id, body) {
                         live_keys.delivered(&symbol_bus, &ep.channel, &events);
                     }
                 }
@@ -1930,6 +1931,7 @@ fn extract_close_ts_secs(params: &[exact::schema::Param]) -> Option<u64> {
 /// live SBE L2 orderbook snapshots and deltas) into the origin's [`SymbolBus`] so dynamic/sharded
 /// orderbook pools subscribe in sub-millisecond time and retire cleanly on close/settlement/expiry.
 fn publish_ws_lifecycle_symbols(
+    codecs: &codec::Codecs,
     origin: &str,
     channel: &str,
     account: &str,
@@ -1937,7 +1939,7 @@ fn publish_ws_lifecycle_symbols(
     payload: &[u8],
     symbol_bus: &SymbolBus,
 ) {
-    let Ok(events) = codec::decode_frame(origin, channel, account, stream_id, payload) else {
+    let Ok(events) = codecs.decode(origin, channel, account, stream_id, payload) else {
         return;
     };
     for ev in &events {
@@ -2039,6 +2041,7 @@ fn process_ws_payload(
     // deferring governing URL / lifecycle symbol scans until strictly AFTER `sink.enqueue`!
     let is_rolling = !first_frame
         && codec::frame_is_rolling_market_data(
+            sink.codecs(),
             origin,
             &spec.channel,
             account,
@@ -3375,17 +3378,25 @@ pub(crate) fn utc_yyyymmdd_from_wall_ns(wall_ns: u64) -> String {
     format!("{year:04}{m:02}{d:02}")
 }
 
-/// Cloudflare NTPv4 UDP clock grounding worker.
-pub fn run_cloudflare_ntp(stream_id: u64, writer: Arc<AsyncTapeSink>, stop: StopSignal) {
+/// NTPv4 clock grounding worker for one declared server of `origin`'s feed manifest.
+pub fn run_ntp(
+    origin: String,
+    server: view::NtpServerSpec,
+    poll_interval_secs: u64,
+    stream_id: u64,
+    writer: Arc<AsyncTapeSink>,
+    stop: StopSignal,
+) {
+    let address = format!("{}:{}", server.host, ntp::PORT);
     while !stop.is_stopped() {
-        if let Ok(reading) = ntp::query("time.cloudflare.com:123", Duration::from_secs(3)) {
+        if let Ok(reading) = ntp::query(&address, Duration::from_secs(3)) {
             if !append_or_stop(
                 &writer,
                 &stop,
                 Record::Frame {
                     stream_id,
-                    origin: "cloudflare_ntp".to_owned(),
-                    channel: "ntp/v4".to_owned(),
+                    origin: origin.clone(),
+                    channel: server.channel.clone(),
                     account: String::new(),
                     direction: Direction::In,
                     kind: 4,
@@ -3395,7 +3406,7 @@ pub fn run_cloudflare_ntp(stream_id: u64, writer: Arc<AsyncTapeSink>, stop: Stop
                 return;
             }
         }
-        stop.sleep_interruptible(Duration::from_secs(30));
+        stop.sleep_interruptible(Duration::from_secs(poll_interval_secs));
     }
 }
 
@@ -3523,7 +3534,7 @@ pub fn run_ibkr_flex_worker(
                                     let Ok((_, body2)) = gunzip_strict(resp2) else {
                                         break;
                                     };
-                                    if codec::ibkr::decode("flex/statement", "", &body2).is_ok() {
+                                    if writer.codecs().decode(&origin, "flex/statement", "", stream_id, &body2).is_ok() {
                                         let digest = sha256(&body2);
                                         if last_sha256 != Some(digest) {
                                             if !record_http_body(
@@ -3622,7 +3633,7 @@ mod tests {
             let frame: serde_json::Value = serde_json::from_str(raw).unwrap();
             let child = &frame["payload"]["msg"]["market_ticker"];
             let wire = serde_json::to_vec(&frame["payload"]).unwrap();
-            super::publish_ws_lifecycle_symbols("kalshi", "ws/v2", "", 1, &wire, &bus);
+            super::publish_ws_lifecycle_symbols(&codec::declared().expect("checked-in declarations"), "kalshi", "ws/v2", "", 1, &wire, &bus);
             let mut pending = super::LifecycleKeys::default();
             let mut pages = super::PageKeys::default();
             pending.prepare(&bus, market_idx, market, &mut pages);
@@ -3639,7 +3650,7 @@ mod tests {
             // An incomplete market reply must not satisfy the parent request.
             let receipt = |market: serde_json::Value| {
                 let body = serde_json::to_vec(&serde_json::json!({"markets":[market]})).unwrap();
-                codec::decode_frame("kalshi", "rest/markets", "", 1, &body).unwrap()
+                codec::declared_frame("kalshi", "rest/markets", "", 1, &body).unwrap()
             };
             let partial = receipt(serde_json::json!({"ticker":child}));
             pending.delivered(&bus, &market.channel, &partial);
@@ -3658,7 +3669,7 @@ mod tests {
             assert!(!pending.targets.is_empty());
             let nested = serde_json::json!({"events":[{"event_ticker":"DECLARED",
                 "markets":[{"ticker":child}]}]});
-            let response = codec::decode_frame(
+            let response = codec::declared_frame(
                 "kalshi",
                 parent_channel,
                 "",
@@ -3674,7 +3685,7 @@ mod tests {
         ))
         .unwrap();
         let wire = serde_json::to_vec(&fixture["payload"]).unwrap();
-        let publish = || super::publish_ws_lifecycle_symbols("kalshi", "ws/v2", "", 1, &wire, &bus);
+        let publish = || super::publish_ws_lifecycle_symbols(&codec::declared().expect("checked-in declarations"), "kalshi", "ws/v2", "", 1, &wire, &bus);
         let (idx, endpoint) = lookup("rest/events");
         let mut pending = super::LifecycleKeys::default();
         let mut pages = super::PageKeys::default();
@@ -3682,10 +3693,10 @@ mod tests {
         pending.prepare(&bus, idx, endpoint, &mut pages);
         let paths = pages.paths(idx, endpoint);
         assert_eq!(paths,vec!["/trade-api/v2/events?with_nested_markets=true&tickers=KXNBATEAMTOTAL-26DEC07GSWNOP"]);
-        let events = codec::decode_frame("kalshi", "ws/v2", "", 1, &wire).unwrap();
+        let events = codec::declared_frame("kalshi", "ws/v2", "", 1, &wire).unwrap();
         let mut other = fixture["payload"].clone();
         other["msg"]["additional_metadata"]["event_ticker"] = "different".into();
-        let wrong = codec::decode_frame(
+        let wrong = codec::declared_frame(
             "kalshi",
             "ws/v2",
             "",
@@ -3835,7 +3846,8 @@ mod tests {
     /// Whether a page says anything `view` has not been told; when it does it is recorded, and
     /// the fold applies what it holds.
     fn news(view: &mut view::View, origin: &str, channel: &str, account: &str, body: &[u8]) -> bool {
-        let news = match super::page_declarations(origin, channel, account, 1, body) {
+        let codecs = codec::declared().expect("checked-in declarations");
+        let news = match super::page_declarations(&codecs, origin, channel, account, 1, body) {
             Some(declared) => !declared
                 .iter()
                 .all(|(entity, digest)| view.last_declared(entity) == Some(digest)),
@@ -3847,7 +3859,7 @@ mod tests {
                 wall_ns: cut,
                 monotonic_ns: cut,
             };
-            match codec::decode_frame(origin, channel, account, 1, body) {
+            match codecs.decode(origin, channel, account, 1, body) {
                 Ok(events) => {
                     for event in &events {
                         view.apply(cut, stamp, event);
@@ -3977,7 +3989,7 @@ mod tests {
         .unwrap();
         let wire = serde_json::to_vec(&status["payload"]).unwrap();
         let publish =
-            || super::publish_ws_lifecycle_symbols("coinbase", "ws/advanced", "", 1, &wire, &bus);
+            || super::publish_ws_lifecycle_symbols(&codec::declared().expect("checked-in declarations"), "coinbase", "ws/advanced", "", 1, &wire, &bus);
         let mut pending = super::LifecycleKeys::default();
         let mut pages = super::PageKeys::default();
         publish();
@@ -4050,7 +4062,7 @@ mod tests {
 
         // 3. Live WS `market_lifecycle_v2` `created` pushes immediately into SymbolBus.
         let created_frame = br#"{"type":"market_lifecycle_v2","sid":1,"seq":1,"msg":{"market_ticker":"KXBTC15M-LIVE-NEW","event_type":"created","open_ts":1797028800,"close_ts":1797029700}}"#;
-        super::publish_ws_lifecycle_symbols("kalshi", "ws/v2", "", 1, created_frame, &bus);
+        super::publish_ws_lifecycle_symbols(&codec::declared().expect("checked-in declarations"), "kalshi", "ws/v2", "", 1, created_frame, &bus);
         let after_ws = bus.snapshot_for(super::WsSlotAssignment::RangeSlot {
             slot_idx: 0,
             capacity: 100,
@@ -4060,7 +4072,7 @@ mod tests {
         // 4. Positive control: multi-leg `multivariate_market_lifecycle` combinations carry live
         //    SBE L2 depth and MUST be admitted immediately with clean `close_ts` expiry retirement.
         let mve_frame = br#"{"type":"multivariate_market_lifecycle","sid":2,"seq":14,"msg":{"market_ticker":"KXMVECROSSCATEGORY-LIVE-1","event_type":"created","open_ts":1797016334,"close_ts":1797020000}}"#;
-        super::publish_ws_lifecycle_symbols("kalshi", "ws/v2", "", 2, mve_frame, &bus);
+        super::publish_ws_lifecycle_symbols(&codec::declared().expect("checked-in declarations"), "kalshi", "ws/v2", "", 2, mve_frame, &bus);
         let after_mve = bus.snapshot_for(super::WsSlotAssignment::RangeSlot {
             slot_idx: 0,
             capacity: 100,
@@ -4079,7 +4091,7 @@ mod tests {
 
         // 5. Settlement/finalization retires a live-only symbol cleanly.
         let settled_frame = br#"{"type":"market_lifecycle_v2","sid":1,"seq":2,"msg":{"market_ticker":"KXBTC15M-LIVE-NEW","event_type":"settled"}}"#;
-        super::publish_ws_lifecycle_symbols("kalshi", "ws/v2", "", 1, settled_frame, &bus);
+        super::publish_ws_lifecycle_symbols(&codec::declared().expect("checked-in declarations"), "kalshi", "ws/v2", "", 1, settled_frame, &bus);
         let after_settle = bus.snapshot_for(super::WsSlotAssignment::RangeSlot {
             slot_idx: 0,
             capacity: 100,

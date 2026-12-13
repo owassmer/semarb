@@ -64,7 +64,7 @@ fn price_on_review_is_separate_from_the_published_measurement() {
         }
     }
     let mut grades = std::collections::BTreeMap::new();
-    for mut event in codec::decode_frame(
+    for mut event in codec::declared_frame(
         "kalshi",
         "rest/markets",
         "",

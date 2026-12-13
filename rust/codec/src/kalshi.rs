@@ -39,37 +39,128 @@ fn source(code: &str) -> Source {
     Source::of(Scoped::of(b"kalshi source", code.as_bytes()))
 }
 
-/// Decode one Kalshi REST or WebSocket (JSON or Predictions SBE v1 binary) payload by exact
-/// channel name using the default NO-price book mode (`use_yes_price = false`).
-pub fn decode(
-    channel: &str,
-    account: &str,
-    stream_id: u64,
-    payload: &[u8],
-) -> Result<Vec<Event>, DecodeError> {
-    decode_with_price_mode(channel, account, stream_id, payload, false)
+/// The messages a Kalshi channel carries. A declaration binds each recorded channel to one of
+/// them by name (`"kalshi.<name>"`, [`crate::Codecs`]); nothing here reads a channel's spelling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Reader {
+    /// WebSocket v2 deliveries: Predictions SBE v1 binary or JSON envelopes.
+    Ws,
+    Balance,
+    Fills,
+    Settlements,
+    Deposits,
+    Withdrawals,
+    CreditHistory,
+    Orders,
+    /// Current positions: a mark on the live inventory.
+    Positions,
+    /// Archived positions of settled events: never a mark on the current inventory.
+    ArchivedPositions,
+    HistoricalCutoff,
+    Incentives,
+    IncentiveSchedules,
+    DlpPrograms,
+    MveCollections,
+    SeriesFeeChanges,
+    EventFeeChanges,
+    Milestones,
+    StructuredTargets,
+    LiveDataBatch,
+    /// Live game statistics; for one milestone where the declared channel grammar binds it.
+    GameStats,
+    Rfqs,
+    SubaccountBalances,
+    SubaccountTransfers,
+    AccountLimits,
+    OrderGroups,
+    MarketsOrEvents,
+    Series,
+    /// A weather index page; the declared channel grammar binds the city.
+    WeatherIndex,
+    /// One market's REST orderbook; the declared channel grammar binds the ticker.
+    RestOrderbook,
 }
 
-/// Decode one Kalshi REST or WebSocket payload with explicit session `use_yes_price` mode for
-/// `ws/v2` orderbook snapshots and deltas.
-pub fn decode_with_price_mode(
-    channel: &str,
-    account: &str,
-    stream_id: u64,
-    payload: &[u8],
-    use_yes_price: bool,
-) -> Result<Vec<Event>, DecodeError> {
-    decode_delivery(
-        channel,
-        account,
-        stream_id,
-        payload,
-        use_yes_price,
-        &mut None,
-    )
+impl Reader {
+    pub fn named(name: &str) -> Option<Self> {
+        Some(match name {
+            "ws" => Self::Ws,
+            "balance" => Self::Balance,
+            "fills" => Self::Fills,
+            "settlements" => Self::Settlements,
+            "deposits" => Self::Deposits,
+            "withdrawals" => Self::Withdrawals,
+            "credit_history" => Self::CreditHistory,
+            "orders" => Self::Orders,
+            "positions" => Self::Positions,
+            "archived_positions" => Self::ArchivedPositions,
+            "historical_cutoff" => Self::HistoricalCutoff,
+            "incentives" => Self::Incentives,
+            "incentive_schedules" => Self::IncentiveSchedules,
+            "dlp_programs" => Self::DlpPrograms,
+            "mve_collections" => Self::MveCollections,
+            "series_fee_changes" => Self::SeriesFeeChanges,
+            "event_fee_changes" => Self::EventFeeChanges,
+            "milestones" => Self::Milestones,
+            "structured_targets" => Self::StructuredTargets,
+            "live_data_batch" => Self::LiveDataBatch,
+            "game_stats" => Self::GameStats,
+            "rfqs" => Self::Rfqs,
+            "subaccount_balances" => Self::SubaccountBalances,
+            "subaccount_transfers" => Self::SubaccountTransfers,
+            "account_limits" => Self::AccountLimits,
+            "order_groups" => Self::OrderGroups,
+            "markets_or_events" => Self::MarketsOrEvents,
+            "series" => Self::Series,
+            "weather_index" => Self::WeatherIndex,
+            "rest_orderbook" => Self::RestOrderbook,
+            _ => return None,
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ws => "ws",
+            Self::Balance => "balance",
+            Self::Fills => "fills",
+            Self::Settlements => "settlements",
+            Self::Deposits => "deposits",
+            Self::Withdrawals => "withdrawals",
+            Self::CreditHistory => "credit_history",
+            Self::Orders => "orders",
+            Self::Positions => "positions",
+            Self::ArchivedPositions => "archived_positions",
+            Self::HistoricalCutoff => "historical_cutoff",
+            Self::Incentives => "incentives",
+            Self::IncentiveSchedules => "incentive_schedules",
+            Self::DlpPrograms => "dlp_programs",
+            Self::MveCollections => "mve_collections",
+            Self::SeriesFeeChanges => "series_fee_changes",
+            Self::EventFeeChanges => "event_fee_changes",
+            Self::Milestones => "milestones",
+            Self::StructuredTargets => "structured_targets",
+            Self::LiveDataBatch => "live_data_batch",
+            Self::GameStats => "game_stats",
+            Self::Rfqs => "rfqs",
+            Self::SubaccountBalances => "subaccount_balances",
+            Self::SubaccountTransfers => "subaccount_transfers",
+            Self::AccountLimits => "account_limits",
+            Self::OrderGroups => "order_groups",
+            Self::MarketsOrEvents => "markets_or_events",
+            Self::Series => "series",
+            Self::WeatherIndex => "weather_index",
+            Self::RestOrderbook => "rest_orderbook",
+        }
+    }
 }
 
-pub(crate) fn decode_delivery(
+/// Decode one Kalshi payload as the message its declaration names. `parameter` is what the
+/// declared channel grammar binds, for the readers that take one. `use_yes_price` and `trade`
+/// are the WebSocket reader's session state.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn read(
+    reader: Reader,
+    parameter: Option<&str>,
     channel: &str,
     account: &str,
     stream_id: u64,
@@ -77,7 +168,7 @@ pub(crate) fn decode_delivery(
     use_yes_price: bool,
     trade: &mut Option<crate::delivery::TradeDelivery>,
 ) -> Result<Vec<Event>, DecodeError> {
-    if channel == "ws/v2" && !payload.is_empty() && payload[0] != b'{' {
+    if reader == Reader::Ws && !payload.is_empty() && payload[0] != b'{' {
         return crate::kalshi_sbe::decode_delivery(
             channel,
             account,
@@ -89,95 +180,110 @@ pub(crate) fn decode_delivery(
     }
     let val: Value = serde_json::from_slice(payload)
         .map_err(|err| DecodeError::new(ORIGIN, channel, format!("json: {err}")))?;
-    match channel {
-        "rest/balance" => decode_balance(channel, account, &val),
-        "rest/fills" | "rest/historical_fills" => decode_fills(channel, account, &val),
-        "rest/settlements" => decode_settlements(channel, account, &val),
-        "rest/deposits" => decode_deposits(channel, account, &val),
-        "rest/withdrawals" => decode_withdrawals(channel, account, &val),
-        "rest/credit_history" => decode_credit_history(channel, account, &val),
-        "rest/orders" | "rest/order" | "rest/historical_orders" | "rest/orders/batched" => {
-            decode_orders(channel, account, &val, payload)
-        }
-        "rest/positions" | "rest/historical_positions" => decode_positions(channel, account, &val),
-        "rest/historical_cutoff" => decode_historical_cutoff(channel, &val),
-        "rest/incentives" => decode_incentives(channel, &val),
-        "rest/incentive_schedules" => decode_incentive_schedules(channel, &val),
-        "rest/dlp_programs" => decode_dlp_programs(channel, &val),
-        "rest/mve_collections" => decode_mve_collections(channel, &val),
-        "rest/series_fee_changes" => decode_series_fee_changes(channel, &val),
-        "rest/event_fee_changes" => decode_event_fee_changes(channel, &val),
-        "rest/milestones" => decode_milestones(channel, &val),
-        "rest/structured_targets" => decode_structured_targets(channel, &val),
-        "rest/live_data_batch" => decode_live_data_batch(channel, &val),
-        "rest/live_data_game_stats" => decode_live_data_game_stats(channel, None, &val),
-        "rest/rfqs" => decode_rfqs(channel, &val),
-        "rest/subaccount_balances" => decode_subaccount_balances(channel, account, &val),
-        "rest/subaccount_transfers" => decode_subaccount_transfers(channel, account, &val),
-        "rest/account_limits" => decode_account_limits(channel, account, &val),
-        "rest/order_groups" => decode_order_groups(channel, account, &val),
-        "rest/markets"
-        | "rest/historical_markets"
-        | "rest/events"
-        | "rest/events_open"
-        | "rest/events_unopened"
-        | "rest/events_closed"
-        | "rest/events_settled"
-        | "rest/event"
-        | "rest/multivariate_events"
-        | "rest/lifecycle_multivariate_events" => decode_markets_or_events(channel, &val),
-        "rest/series" => decode_series(channel, &val),
-        "ws/v2" => decode_ws(channel, account, stream_id, &val, use_yes_price, trade),
-        other => {
-            if let Some(city) = strip_weather_channel_city(other) {
-                return decode_weather_index(other, city, &val);
-            }
-            if let Some(mid) = strip_game_stats_milestone(other) {
-                return decode_live_data_game_stats(other, Some(mid), &val);
-            }
-            match other.split_once(':') {
-                Some(("rest/orderbook", ticker)) if !ticker.is_empty() => {
-                    decode_rest_orderbook(other, stream_id, ticker, &val)
-                }
-                Some(("rest/live_data_game_stats", mid)) if !mid.is_empty() => {
-                    decode_live_data_game_stats(other, Some(mid), &val)
-                }
-                _ => Err(DecodeError::new(
-                    ORIGIN,
-                    other,
-                    format!("unsupported Kalshi channel {other:?}"),
-                )),
-            }
+    let bound = || {
+        parameter.filter(|p| !p.is_empty()).ok_or_else(|| {
+            DecodeError::new(
+                ORIGIN,
+                channel,
+                "the declared reader takes a channel parameter and none was bound",
+            )
+        })
+    };
+    match reader {
+        Reader::Ws => decode_ws(channel, account, stream_id, &val, use_yes_price, trade),
+        Reader::Balance => decode_balance(channel, account, &val),
+        Reader::Fills => decode_fills(channel, account, &val),
+        Reader::Settlements => decode_settlements(channel, account, &val),
+        Reader::Deposits => decode_deposits(channel, account, &val),
+        Reader::Withdrawals => decode_withdrawals(channel, account, &val),
+        Reader::CreditHistory => decode_credit_history(channel, account, &val),
+        Reader::Orders => decode_orders(channel, account, &val, payload),
+        Reader::Positions => decode_positions(channel, account, &val, false),
+        Reader::ArchivedPositions => decode_positions(channel, account, &val, true),
+        Reader::HistoricalCutoff => decode_historical_cutoff(channel, &val),
+        Reader::Incentives => decode_incentives(channel, &val),
+        Reader::IncentiveSchedules => decode_incentive_schedules(channel, &val),
+        Reader::DlpPrograms => decode_dlp_programs(channel, &val),
+        Reader::MveCollections => decode_mve_collections(channel, &val),
+        Reader::SeriesFeeChanges => decode_series_fee_changes(channel, &val),
+        Reader::EventFeeChanges => decode_event_fee_changes(channel, &val),
+        Reader::Milestones => decode_milestones(channel, &val),
+        Reader::StructuredTargets => decode_structured_targets(channel, &val),
+        Reader::LiveDataBatch => decode_live_data_batch(channel, &val),
+        Reader::GameStats => decode_live_data_game_stats(channel, parameter, &val),
+        Reader::Rfqs => decode_rfqs(channel, &val),
+        Reader::SubaccountBalances => decode_subaccount_balances(channel, account, &val),
+        Reader::SubaccountTransfers => decode_subaccount_transfers(channel, account, &val),
+        Reader::AccountLimits => decode_account_limits(channel, account, &val),
+        Reader::OrderGroups => decode_order_groups(channel, account, &val),
+        Reader::MarketsOrEvents => decode_markets_or_events(channel, &val),
+        Reader::Series => decode_series(channel, &val),
+        Reader::WeatherIndex => decode_weather_index(channel, bound()?, &val),
+        Reader::RestOrderbook => decode_rest_orderbook(channel, stream_id, bound()?, &val),
+    }
+}
+
+/// The messages a Kalshi Margin channel carries, bound by declaration (`"kalshi-margin.<name>"`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MarginReader {
+    /// Native `kalshi.margin.sbe.v1` binary deliveries or JSON lifecycle and control envelopes.
+    Ws,
+    Markets,
+    RiskParameters,
+    CorporateActions,
+    ExchangeStatus,
+    FundingHistorical,
+    Trades,
+}
+
+impl MarginReader {
+    pub fn named(name: &str) -> Option<Self> {
+        Some(match name {
+            "ws" => Self::Ws,
+            "markets" => Self::Markets,
+            "risk_parameters" => Self::RiskParameters,
+            "corporate_actions" => Self::CorporateActions,
+            "exchange_status" => Self::ExchangeStatus,
+            "funding_historical" => Self::FundingHistorical,
+            "trades" => Self::Trades,
+            _ => return None,
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ws => "ws",
+            Self::Markets => "markets",
+            Self::RiskParameters => "risk_parameters",
+            Self::CorporateActions => "corporate_actions",
+            Self::ExchangeStatus => "exchange_status",
+            Self::FundingHistorical => "funding_historical",
+            Self::Trades => "trades",
         }
     }
 }
 
-/// Decode one Kalshi Margin Perpetuals (`origin = "kalshi-margin"`) REST or WebSocket
-/// (native `kalshi.margin.sbe.v1` binary or JSON lifecycle/control) payload.
-pub fn decode_margin(
+/// Decode one Kalshi Margin Perpetuals payload as the message its declaration names.
+pub(crate) fn read_margin(
+    reader: MarginReader,
     channel: &str,
     account: &str,
     stream_id: u64,
     payload: &[u8],
 ) -> Result<Vec<Event>, DecodeError> {
-    if channel == "ws/margin" && !payload.is_empty() && payload[0] != b'{' {
+    if reader == MarginReader::Ws && !payload.is_empty() && payload[0] != b'{' {
         return crate::kalshi_margin_sbe::decode_sbe(channel, account, stream_id, payload);
     }
     let val: Value = serde_json::from_slice(payload)
         .map_err(|err| DecodeError::new("kalshi-margin", channel, format!("json: {err}")))?;
-    match channel {
-        "rest/margin_markets" => decode_margin_markets(channel, stream_id, &val),
-        "rest/margin_risk_parameters" => decode_margin_risk_parameters(channel, &val),
-        "rest/margin_corporate_actions" => decode_margin_corporate_actions(channel, &val),
-        "rest/margin_exchange_status" => decode_margin_exchange_status(channel, &val),
-        "rest/margin_funding_historical" => decode_margin_funding_historical(channel, &val),
-        "rest/margin_trades" => decode_margin_trades(channel, &val),
-        "ws/margin" => decode_margin_ws_json(channel, stream_id, &val),
-        other => Err(DecodeError::new(
-            "kalshi-margin",
-            other,
-            format!("unsupported Kalshi Margin channel {other:?}"),
-        )),
+    match reader {
+        MarginReader::Markets => decode_margin_markets(channel, stream_id, &val),
+        MarginReader::RiskParameters => decode_margin_risk_parameters(channel, &val),
+        MarginReader::CorporateActions => decode_margin_corporate_actions(channel, &val),
+        MarginReader::ExchangeStatus => decode_margin_exchange_status(channel, &val),
+        MarginReader::FundingHistorical => decode_margin_funding_historical(channel, &val),
+        MarginReader::Trades => decode_margin_trades(channel, &val),
+        MarginReader::Ws => decode_margin_ws_json(channel, stream_id, &val),
     }
 }
 
@@ -2014,7 +2120,12 @@ fn parse_kalshi_levels(
     Ok(out)
 }
 
-fn decode_positions(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
+fn decode_positions(
+    channel: &str,
+    account: &str,
+    val: &Value,
+    archived: bool,
+) -> Result<Vec<Event>, DecodeError> {
     let mut events = Vec::new();
     let mut recognized = false;
     if let Some(mpos) = val.get("market_positions").and_then(Value::as_array) {
@@ -2044,7 +2155,7 @@ fn decode_positions(channel: &str, account: &str, val: &Value) -> Result<Vec<Eve
             };
             // An archive reports settled rows. They must never replace
             // a current inventory mark, including during a handoff retry.
-            if channel == "rest/historical_positions" {
+            if archived {
                 let mut params = vec![term_param(b"position", ParamValue::Scalar { value: qty })];
                 if let Some(value) = cost_basis {
                     params.push(term_param(b"exposure", ParamValue::Scalar { value }));
@@ -2103,7 +2214,7 @@ fn decode_positions(channel: &str, account: &str, val: &Value) -> Result<Vec<Eve
                     origin: ORIGIN.to_owned(),
                     account: json_subaccount(channel, account, ep)?,
                     scope: Agreement::of(Scoped::of(
-                        if channel == "rest/historical_positions" {
+                        if archived {
                             b"kalshi archived event"
                         } else {
                             b"kalshi event"
@@ -3727,32 +3838,6 @@ fn decode_ws(
     }
 }
 
-fn strip_game_stats_milestone(channel: &str) -> Option<&str> {
-    let pfx = b"rest/live_data_game_stats/";
-    let cb = channel.as_bytes();
-    if cb.len() > pfx.len() && &cb[..pfx.len()] == pfx {
-        match std::str::from_utf8(&cb[pfx.len()..]) {
-            Ok(mid) if !mid.is_empty() => Some(mid),
-            Ok(_) | Err(_) => None,
-        }
-    } else {
-        None
-    }
-}
-
-fn strip_weather_channel_city(channel: &str) -> Option<&str> {
-    let pfx = b"rest/weather/";
-    let cb = channel.as_bytes();
-    if cb.len() > pfx.len() && &cb[..pfx.len()] == pfx {
-        match std::str::from_utf8(&cb[pfx.len()..]) {
-            Ok(city) if !city.is_empty() => Some(city),
-            Ok(_) | Err(_) => None,
-        }
-    } else {
-        None
-    }
-}
-
 fn inline_param(scope: &[u8], key: &[u8], code: &[u8], text: &str) -> Param {
     Param {
         quantity: Quantity::of(Scoped::of(scope, key)),
@@ -5011,6 +5096,16 @@ fn decode_margin_ws_json(
 #[cfg(test)]
 mod live_data_and_overflow_tests {
     use super::*;
+
+    /// Read a standalone payload as the checked-in declarations bind its channel.
+    fn decode(
+        channel: &str,
+        account: &str,
+        stream_id: u64,
+        payload: &[u8],
+    ) -> Result<Vec<Event>, DecodeError> {
+        crate::declared_frame(ORIGIN, channel, account, stream_id, payload)
+    }
 
     #[test]
     fn kalshi_ws_code_25_overflow_decodes_cleanly_while_other_errors_fail_closed() {

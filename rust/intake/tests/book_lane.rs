@@ -50,8 +50,8 @@ fn update() -> Vec<u8> {
 fn sealed_receipts_preserve_global_order_socket_identity_and_retirement() {
     let mut a = BookLane::new(7);
     let mut b = BookLane::new(8);
-    let mut f = Fold::new();
-    let mut cold = Fold::new();
+    let mut f = Fold::declared().expect("checked-in declarations");
+    let mut cold = Fold::declared().expect("checked-in declarations");
     let env = frame(0, 7, Direction::In, snapshot());
     assert!(b.prepare(env.clone()).is_err());
     let receipt = a.prepare(env.clone()).unwrap();
@@ -157,7 +157,7 @@ fn scalar_fidelity_and_duplicate_fields() {
         let text = format!(
             r#"{{"channel":"l2_data","events":[{{"type":"update","product_id":"X","updates":[{{"side":"bid","price_level":{wire},"new_quantity":"{wire}"}}]}}]}}"#
         );
-        let out = codec::coinbase::decode("ws/advanced", "", 7, text.as_bytes()).unwrap();
+        let out = codec::declared_frame("coinbase", "ws/advanced", "", 7, text.as_bytes()).unwrap();
         let Event::BookUpdates { updates, .. } = &out[0] else {
             panic!()
         };
@@ -173,14 +173,14 @@ fn scalar_fidelity_and_duplicate_fields() {
         r#"{"channel":"l2_data","events":[{"type":"snapshot","product_id":"Y","updates":[{"side":"bid","price_level":"0","price_level":"1","new_quantity":2}]}]}"#,
         r#"{"channel":"l2_data","events":[{"type":"snapshot","product_id":"Y","updates":[{"side":"bid","price_level":1e65,"new_quantity":2}]}]}"#,
     ] {
-        assert!(codec::coinbase::decode("ws/market", "", 7, body.as_bytes()).is_err());
+        assert!(codec::declared_frame("coinbase", "ws/market", "", 7, body.as_bytes()).is_err());
     }
 }
 
 #[test]
 fn public_market_metadata_and_halt_cannot_narrow_to_book_only() {
-    let mut cold = Fold::new();
-    let mut hot = Fold::new();
+    let mut cold = Fold::declared().expect("checked-in declarations");
+    let mut hot = Fold::declared().expect("checked-in declarations");
     let mut lane = BookLane::new(303);
     for (i, src) in [
         include_str!("../../../rows/evidence/fixtures/polymarket-us/book_open_no_settlement.json"),
@@ -256,8 +256,8 @@ fn recorded_lane_equals_cold_at_each_receipt() {
     let path = std::env::var_os("SEMARB_BOOK_TAPE").expect("public tape");
     let mut src = TapeReader::open(Path::new(&path)).unwrap();
     let mut lanes = BTreeMap::new();
-    let mut cold = Fold::new();
-    let mut hot = Fold::new();
+    let mut cold = Fold::declared().expect("checked-in declarations");
+    let mut hot = Fold::declared().expect("checked-in declarations");
     let mut prep = vec![];
     let mut publish = vec![];
     let mut both = vec![];

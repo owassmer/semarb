@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use codec::decode_frame;
+use codec::declared_frame;
 use exact::num::Q;
 use reading::corpus::Corpus;
 use reading::rules::listing_program;
@@ -37,7 +37,7 @@ fn kind(verdict: &Verdict) -> String {
 fn verdicts(page: &Value) -> BTreeMap<String, String> {
     let bytes = serde_json::to_vec(page).expect("the page");
     let mut view = View::new();
-    for (at, event) in decode_frame("kalshi", "rest/markets", "", 0, &bytes)
+    for (at, event) in declared_frame("kalshi", "rest/markets", "", 0, &bytes)
         .expect("codec decodes the recorded page")
         .iter()
         .enumerate()

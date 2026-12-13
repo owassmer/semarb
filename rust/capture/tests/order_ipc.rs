@@ -22,6 +22,7 @@ fn boundary(test: impl FnOnce(&Submitter, &TapeWriter, &StopSignal)) {
             binary_sha256: [0; 32],
         })
         .expect("begin");
+    intake::fixture::declare(&writer, &["kalshi"]);
     let server = Submissions::bind(&dir).expect("bind");
     let stop = StopSignal::new();
     let signal = stop.clone();

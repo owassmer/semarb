@@ -32,7 +32,7 @@ fn venue_frame(origin: &str, name: &str, channel: &str) -> Record {
 }
 
 fn decode(cut: u64, record: Record) -> Vec<Event> {
-    let result = Fold::new().take(&Envelope {
+    let result = Fold::declared().expect("checked-in declarations").take(&Envelope {
         seq: Seq(cut),
         stamp: Stamp {
             wall_ns: cut,
@@ -465,6 +465,7 @@ fn replay_checks_the_issued_law_at_its_original_cut_before_grading() {
         TapeConfig::unbounded().with_blob_dir(dir.join("blobs")),
     )
     .unwrap();
+    intake::fixture::declare(&writer, &["kalshi"]);
     let append = |at, record| {
         writer
             .append_batch_stamped(vec![(
@@ -494,11 +495,11 @@ fn replay_checks_the_issued_law_at_its_original_cut_before_grading() {
     let m = archive_model(issuer.desk(), domain, None, None, None).unwrap();
     assert!(m.probabilities.iter().any(|v| v.split_once('/').is_some()));
     assert!(m
-        .at_receipt(issuer.desk().view(), Seq(1), m.close_wall_ns)
+        .at_receipt(issuer.desk().view(), Seq(2), m.close_wall_ns)
         .is_err());
     let mut future = m.clone();
     future.model_training_cut = m.cut + 1;
-    assert!(future.validate(Seq(5), first).is_err());
+    assert!(future.validate(Seq(6), first).is_err());
     let bytes = serde_json::to_vec(&m).unwrap();
     let store = writer.blob_store();
     let reference = (
@@ -515,39 +516,39 @@ fn replay_checks_the_issued_law_at_its_original_cut_before_grading() {
     append(second, settled);
     writer.close("end").unwrap();
     let mut cursor = Journal::audit(&dir, Some(dir.join("blobs"))).unwrap();
-    assert_eq!(cursor.advance_before(2).unwrap(), 0..0);
+    assert_eq!(cursor.advance_before(3).unwrap(), 0..0);
     assert!(cursor.binding(0).is_err());
-    assert_eq!(cursor.advance_before(3).unwrap(), 0..1);
-    assert_eq!(cursor.binding(0).unwrap().seq, 2);
+    assert_eq!(cursor.advance_before(4).unwrap(), 0..1);
+    assert_eq!(cursor.binding(0).unwrap().seq, 3);
     assert!(cursor.entries()[0].first_usable.is_none());
-    assert_eq!(cursor.advance_before(3).unwrap(), 1..1);
-    assert!(cursor.advance_before(2).is_err());
     assert_eq!(cursor.advance_before(4).unwrap(), 1..1);
+    assert!(cursor.advance_before(3).is_err());
+    assert_eq!(cursor.advance_before(5).unwrap(), 1..1);
     assert_eq!(cursor.duplicates(), 1);
     assert!(cursor.entries()[0].grades().is_none());
-    assert_eq!(cursor.advance_before(5).unwrap(), 1..1);
+    assert_eq!(cursor.advance_before(6).unwrap(), 1..1);
     assert!(cursor.entries()[0].grades() == Some(vec![Q::one()]));
     let mut short = Journal::audit(&dir, Some(dir.join("blobs"))).unwrap();
-    assert!(short.advance_before(7).is_err());
-    assert_eq!(short.advance_before(6).unwrap(), 0..1);
+    assert!(short.advance_before(8).is_err());
+    assert_eq!(short.advance_before(7).unwrap(), 0..1);
     let mut replay = Journal::audit(&dir, Some(dir.join("blobs"))).unwrap();
     for observer in [&mut issuer, &mut replay] {
         observer.catch_up().unwrap();
         assert_eq!(observer.duplicates(), 1);
         assert_eq!(observer.entries().len(), 1);
         let entry = &observer.entries()[0];
-        assert_eq!(entry.issue.seq, 2);
-        assert_eq!(entry.issue.manifest.cut, 1);
-        assert!(entry.resolved[0] == Some((4, Q::one())));
+        assert_eq!(entry.issue.seq, 3);
+        assert_eq!(entry.issue.manifest.cut, 2);
+        assert!(entry.resolved[0] == Some((5, Q::one())));
         let score = Score::joint(&entry.forecast, &entry.grades().unwrap(), 4).unwrap();
         assert!(score.brier.is_positive() && matches!(score.log_loss, LogLoss::Finite(_)));
-        assert!(m.at_receipt(observer.desk().view(), Seq(6), first).is_err());
+        assert!(m.at_receipt(observer.desk().view(), Seq(7), first).is_err());
     }
     assert!(
         issuer.entries()[0].forecast.probabilities == replay.entries()[0].forecast.probabilities
     );
     assert!(replay
-        .at_economic_cut(replay.tape_identity(), 1, 2, &m.domain)
+        .at_economic_cut(replay.tape_identity(), 2, 3, &m.domain)
         .is_err());
     calibration_controls(&replay.entries()[0].issue);
     let old = issuer.desk().latent().unwrap().clone();
@@ -645,6 +646,7 @@ fn check_handoff(trial: Trial) {
         tape::clock::now().monotonic_ns
     ));
     let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).unwrap();
+    intake::fixture::declare(&writer, &["kalshi"]);
     let append = |wall, rec| {
         writer
             .append_batch_stamped(vec![(
@@ -672,8 +674,9 @@ fn check_handoff(trial: Trial) {
     };
     let mut previous = None;
     let mut issues = Vec::new();
-    let second = if overlap { 5 } else { 4 };
-    for (index, seq) in [(0, 0), (2, second)] {
+    // The declaration is seq 0, so every tape coordinate below is one later.
+    let second = if overlap { 6 } else { 5 };
+    for (index, seq) in [(0, 1), (2, second)] {
         let (wall, active) = raw(index);
         append(wall, active);
         let mut journal = Journal::open(&dir, Latent::new(33), None).unwrap();
@@ -763,7 +766,7 @@ fn check_handoff(trial: Trial) {
             journal.catch_up().unwrap();
             wall = when;
             let joint = NativeDomain {
-                factors: vec![single.factors[0].clone(), factor(&journal, 1)],
+                factors: vec![single.factors[0].clone(), factor(&journal, 2)],
                 rows: vec![vec![0, 0], vec![0, 1], vec![1, 0], vec![1, 1]],
             };
             publish(&journal, wall + 2, &joint);
@@ -806,15 +809,15 @@ fn check_handoff(trial: Trial) {
             assert!(survivor.pending_stake == q("1/2"));
             assert_eq!(survivor.settled_stakes, 1);
             let mut witness = journal.assessment(2).unwrap();
-            assert!(witness.history[0].resolved == [Some((4, Q::one())), None]);
-            assert!(journal.entries()[0].resolved[1] == Some((6, Q::one())));
-            witness.history[0].resolved[1] = Some((6, Q::one()));
-            assert!(witness.invert(&query.domain, 6).is_err());
+            assert!(witness.history[0].resolved == [Some((5, Q::one())), None]);
+            assert!(journal.entries()[0].resolved[1] == Some((7, Q::one())));
+            witness.history[0].resolved[1] = Some((7, Q::one()));
+            assert!(witness.invert(&query.domain, 7).is_err());
             witness.history[0].resolved[1] = None;
-            witness.history[0].resolved[0] = Some((4, q("1/2")));
-            assert!(witness.invert(&query.domain, 6).is_err());
+            witness.history[0].resolved[0] = Some((5, q("1/2")));
+            assert!(witness.invert(&query.domain, 7).is_err());
         } else {
-            // Two wins on the SAME determination at seq 4. Multiplying 3/2 twice
+            // Two wins on the SAME determination at seq 5. Multiplying 3/2 twice
             // would falsely reject at 2. Stakes 1/2 and 1/4 actually return 7/4
             // including the uncommitted 1/4.
             assert!(survivor.wealth == q("7/4"));
@@ -839,19 +842,19 @@ fn check_handoff(trial: Trial) {
         assert!(outstanding.history[0].first_usable.is_none());
         assert!(outstanding.history[0].resolved[0].is_none());
         assert!(journal
-            .at_economic_cut(tape, 3, 3, &issues[1].domain)
+            .at_economic_cut(tape, 4, 4, &issues[1].domain)
             .is_err());
         let pending = journal
-            .at_economic_cut(tape, 8, 8, &issues[3].domain)
+            .at_economic_cut(tape, 9, 9, &issues[3].domain)
             .unwrap();
         let current = &pending.survivors[0];
-        // The late first bet pays 1 at seq 6, after the third stake (3/8)
+        // The late first bet pays 1 at seq 7, after the third stake (3/8)
         // was determined. Its return cannot retroactively double that stake.
         assert!(current.wealth == q(if late { "11/8" } else { "7/8" }));
         assert!(current.pending_stake == q(if late { "3/8" } else { "7/8" }));
         assert_eq!(current.settled_stakes, 2);
         assert!(journal.assessment(3).unwrap().history[2].resolved[0].is_none());
-        assert!(journal.entries()[2].resolved[0] == Some((9, Q::one())));
+        assert!(journal.entries()[2].resolved[0] == Some((10, Q::one())));
     } else {
         assert_eq!(survivor.settled_stakes, 1);
         assert!(survivor.pending_stake.is_zero());
@@ -862,7 +865,7 @@ fn check_handoff(trial: Trial) {
     assert!(journal.desk().view().payout_fix(&claim).is_some());
     assert_eq!(checked.desk.view().last_stamp().unwrap().wall_ns, raw(2).0);
     assert!(journal
-        .at_economic_cut(tape, 1, 2, &issues[0].domain)
+        .at_economic_cut(tape, 2, 3, &issues[0].domain)
         .is_err());
     assert!(journal
         .at_economic_cut(tape, cut + 1, seq, &query.domain)
@@ -1006,7 +1009,8 @@ fn calibration_controls(issue: &desk::settlement::calibration::IssuedLaw) {
         current: first.clone(),
         history: vec![],
     };
-    assert_eq!(no_history.invert(&domain, 1).unwrap().len(), 2);
+    let issued_at = no_history.current.manifest.cut;
+    assert_eq!(no_history.invert(&domain, issued_at).unwrap().len(), 2);
     let mut current = first.clone();
     current.manifest.cut = 5;
     current.seq = 6;
@@ -1217,6 +1221,7 @@ fn a_recorded_market_replaces_the_active_head_only_after_its_fix() {
         tape::clock::now().monotonic_ns
     ));
     let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("open scratch tape");
+    intake::fixture::declare(&writer, &["kalshi"]);
     writer
         .append_batch_stamped(vec![
             (
@@ -1242,6 +1247,7 @@ fn a_recorded_market_replaces_the_active_head_only_after_its_fix() {
     let original = *model.digest();
     let mut desk = Prospective::new(Desk::open(&dir, model).expect("desk"));
     let listing = Agreement::of(Scoped::of(b"kalshi market", b"KXBTC15M-26DEC071730-30"));
+    desk.step_one().expect("declaration");
     desk.step_one().expect("first receipt");
     desk.issue_payout(listing.clone(), PosQ::one())
         .expect("open at issue");

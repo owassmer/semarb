@@ -16,7 +16,7 @@ fn ingest(view: &mut View, origin: &str, channel: &str, bytes: &[u8]) {
         wall_ns: 1_796_592_000_000_000_000,
         monotonic_ns: cut,
     };
-    for event in codec::decode_frame(origin, channel, "fixture", 1, bytes).unwrap() {
+    for event in codec::declared_frame(origin, channel, "fixture", 1, bytes).unwrap() {
         view.apply(cut, stamp, &event);
     }
 }
@@ -539,7 +539,7 @@ fn order_size_bounds_and_modes_follow_product_updates_in_their_native_units() {
     assert!(!limited(&spot(&view)));
     for (field, bad) in [("limit_only", "false"), ("quote_min_size", "-1")] {
         update[field] = bad.into();
-        assert!(codec::decode_frame(
+        assert!(codec::declared_frame(
             "coinbase",
             "rest/product",
             "fixture",

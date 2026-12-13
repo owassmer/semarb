@@ -17,7 +17,7 @@ fn payload(filename: &str) -> Value {
 }
 
 fn decode(channel: &str, value: &Value) -> Result<Vec<Event>, codec::DecodeError> {
-    codec::decode_frame(
+    codec::declared_frame(
         "polymarket-us",
         channel,
         "",

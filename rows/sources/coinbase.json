@@ -1,6 +1,24 @@
 {
   "schema_version": 1,
   "origin": "coinbase",
+  "readers": {
+    "ws/market": "coinbase.market_ws",
+    "ws/advanced": "coinbase.market_ws",
+    "rest/accounts": "coinbase.accounts",
+    "rest/products": "coinbase.products",
+    "rest/product": "coinbase.products",
+    "rest/fills": "coinbase.fills",
+    "rest/orders": "coinbase.orders",
+    "rest/order": "coinbase.orders",
+    "rest/transactions": "coinbase.transactions",
+    "rest/transaction_summary": "coinbase.transaction_summary",
+    "rest/fcm_balance": "coinbase.fcm_balance",
+    "rest/balance_summary": "coinbase.fcm_balance",
+    "rest/cfm_positions": "coinbase.cfm_positions",
+    "rest/cfm_margin_window": "coinbase.cfm_margin_window",
+    "rest/cfm_sweeps": "coinbase.cfm_sweeps",
+    "ws/user": "coinbase.ws_user"
+  },
   "terms": [
     {
       "id": "coinbase.taker_fee_stablepair_usdt_usd",

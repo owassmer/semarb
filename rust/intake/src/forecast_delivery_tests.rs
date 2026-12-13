@@ -29,7 +29,7 @@ fn append(fold: &mut Fold, origin: String, channel: String, payload: Vec<u8>, ki
 
 fn recorded() -> (Fold, Manifest) {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows");
-    let mut fold = Fold::new();
+    let mut fold = Fold::declared().expect("checked-in declarations");
     for f in crate::provenance::load_scoped_bundle(&root.join("sources"), |name| name == "coinbase")
         .unwrap()
         .frames

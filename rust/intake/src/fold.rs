@@ -5,7 +5,7 @@ use std::path::Path;
 
 use codec::accounting::retained_governing_source;
 pub use codec::release::publication as decode_publication;
-use codec::{terms, DecodeError, SessionDecoder, FRAME_KIND_HISTORY_COMPLETE};
+use codec::{terms, Codecs, DecodeError, SessionDecoder, FRAME_KIND_HISTORY_COMPLETE};
 use exact::name::{Agreement, Asset, Quantity, Scoped};
 use exact::schema::{Param, ParamValue};
 use serde_json::Value;
@@ -238,6 +238,10 @@ pub struct Fold {
     publications:bool,
     // The calls made into `view` while taking the current receipt.
     ops: Vec<Op>,
+    // Reader bindings stated for frames that carry no recorded declaration of their own
+    // (standalone fixtures); every run starts from them. `None` for a fold of a tape, whose
+    // runs bind their readers from their own declarations.
+    standing: Option<std::sync::Arc<Codecs>>,
 }
 
 impl Default for Fold {
@@ -439,6 +443,27 @@ impl Fold {
             blob_store: None,
             publications:false,
             ops: Vec::new(),
+            standing: None,
+        }
+    }
+
+    /// A fold of standalone frames read under the build's checked-in declarations
+    /// ([`codec::declared`]). A tape's own declarations add to them as they arrive.
+    pub fn declared() -> Result<Self, DecodeError> {
+        Ok(Self::new().with_codecs(codec::declared()?))
+    }
+
+    /// Read every run under these bindings, plus what each run declares.
+    pub fn with_codecs(mut self, codecs: std::sync::Arc<Codecs>) -> Self {
+        self.decoder = SessionDecoder::with_codecs(codecs.clone());
+        self.standing = Some(codecs);
+        self
+    }
+
+    fn session_decoder(&self) -> SessionDecoder {
+        match &self.standing {
+            Some(codecs) => SessionDecoder::with_codecs(codecs.clone()),
+            None => SessionDecoder::new(),
         }
     }
 
@@ -476,8 +501,10 @@ impl Fold {
     }
 
     /// Load declarative venue term records from raw JSON bytes directly into `self.view`.
+    /// The declaration's reader bindings join this fold's own ([`Self::declare_readers`]).
     pub fn load_venue_terms_bytes(&mut self, bytes: &[u8]) -> Result<usize, DecodeError> {
         let evs = terms::decode_venue_terms(bytes)?;
+        self.declare_readers(bytes)?;
         let n = evs.len();
         let zero_stamp = Stamp {
             wall_ns: 0,
@@ -489,9 +516,31 @@ impl Fold {
         Ok(n)
     }
 
-    /// Load every `*.json` venue term file in `dir` directly into `self.view`.
+    /// Bind the readers one declaration document states for this fold's frames, as if it had
+    /// been recorded ahead of them: every later run starts from them too.
+    pub fn declare_readers(&mut self, declaration: &[u8]) -> Result<(), DecodeError> {
+        let mut stated = Codecs::default();
+        stated.declare(declaration)?;
+        self.bind_standing(&stated);
+        Ok(())
+    }
+
+    fn bind_standing(&mut self, stated: &Codecs) {
+        let mut standing = match &self.standing {
+            Some(codecs) => Codecs::clone(codecs),
+            None => Codecs::default(),
+        };
+        standing.extend(stated);
+        self.decoder.extend_codecs(stated);
+        self.standing = Some(std::sync::Arc::new(standing));
+    }
+
+    /// Load every `*.json` venue term file in `dir` directly into `self.view`, binding the
+    /// readers each states.
     pub fn load_venue_terms_dir(&mut self, dir: &Path) -> Result<usize, DecodeError> {
+        let stated = Codecs::from_dir(dir)?;
         let mut evs = terms::load_venue_terms_dir(dir)?;
+        self.bind_standing(&stated);
         let mut documents = codec::accounting::archived_documents(dir, &evs);
         evs.append(&mut documents);
         let n = evs.len();
@@ -573,7 +622,7 @@ impl Fold {
         }
 
         match &env.record {
-            Record::Began { run_id,.. } => {
+            Record::Began { run_id, binary_sha256, .. } => {
                 self.run=Some((cut,*run_id));
                 self.count.began += 1;
                 self.closed_streams.clear();
@@ -581,7 +630,11 @@ impl Fold {
                 if self.count.began > 1 {
                     let _ = self.view.retire_all_session_books();
                 self.ops.push(Op::RetireSessionBooks);
-                    self.decoder = SessionDecoder::new();
+                }
+                // Each run reads its frames by its own recorder's bindings.
+                self.decoder = self.session_decoder();
+                if let Err(error) = self.decoder.began(binary_sha256) {
+                    decode_error = Some(error);
                 }
                 advance(&mut self.view, &mut self.ops, cut, stamp);
             }
@@ -591,7 +644,7 @@ impl Fold {
                 self.history.end_session();
                 let _ = self.view.retire_all_session_books();
                 self.ops.push(Op::RetireSessionBooks);
-                self.decoder = SessionDecoder::new();
+                self.decoder = self.session_decoder();
                 advance(&mut self.view, &mut self.ops, cut, stamp);
             }
             Record::Frame {
@@ -681,7 +734,7 @@ impl Fold {
                         } else if origin == "capture" && channel == "stream/closed" {
                             match decode_capture_stream_closed(payload) {
                                 Ok((native_origin, closed_sid)) => {
-                                    self.decoder.close_stream(&native_origin, closed_sid);
+                                    self.decoder.close_stream(closed_sid);
                                     retire_stream_books(&mut self.view, &mut self.ops, &native_origin, closed_sid);
                                     self.closed_streams
                                         .entry(native_origin)
@@ -766,11 +819,7 @@ impl Fold {
                                     .map(|state| (decoded, state, print)));
                             match delivery {
                                 Ok((mut decoded, delivery, print)) => {
-                                    self.decoder.retain_subscribed(
-                                        origin,
-                                        *stream_id,
-                                        &mut decoded,
-                                    );
+                                    self.decoder.retain_subscribed(*stream_id, &mut decoded);
                                     trade = print;
                                     reportable = self.decoder.take_reportable();
                                     if let Some((listing, extent)) = self.decoder.take_retired_subscription() {
@@ -1323,8 +1372,8 @@ mod tests {
 
     #[test]
     fn take_projected_matches_take_pointwise_and_advances_cut_when_filtered() {
-        let mut full = Fold::new();
-        let mut proj = Fold::new();
+        let mut full = Fold::declared().expect("checked-in declarations");
+        let mut proj = Fold::declared().expect("checked-in declarations");
         let st = Stamp {
             wall_ns: 1_765_480_000_000_000_000,
             monotonic_ns: 1000,
@@ -1406,8 +1455,8 @@ mod tests {
 
         // Verify `take_projected` skips retaining `Event::AccountSourceServed` bodies emitted by
         // `HistoryCompiler` when filtered out by `keep`, keeping `--keeper-only` RAM flat.
-        let mut full_h = Fold::new();
-        let mut proj_h = Fold::new();
+        let mut full_h = Fold::declared().expect("checked-in declarations");
+        let mut proj_h = Fold::declared().expect("checked-in declarations");
         full_h
             .load_default_venue_terms()
             .expect("load venue terms");

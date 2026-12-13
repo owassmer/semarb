@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "origin": "capture",
+  "readers": {
+    "runtime/streams": "capture.runtime_streams",
+    "runtime/latency": "capture.runtime_latency",
+    "stream/closed": "capture.stream_closed",
+    "session/environment": "capture.session_environment",
+    "history/request": "capture.history_request",
+    "keeper/designation": "capture.keeper_designation",
+    "order/verifier": "capture.order_verifier",
+    "order/transport": "capture.order_transport",
+    "order/entry-receipt": "capture.order_entry_receipt"
+  },
+  "terms": []
+}

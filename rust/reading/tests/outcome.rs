@@ -17,7 +17,7 @@ fn append(v: &mut View, origin: &str, channel: &str, bytes: &[u8]) {
         wall_ns: 1_797_134_400_000_000_000,
     };
     let seq = v.cut_u64();
-    for ev in codec::decode_frame(origin, channel, "", 1, bytes).unwrap() {
+    for ev in codec::declared_frame(origin, channel, "", 1, bytes).unwrap() {
         v.apply(seq, stamp, &ev);
     }
 }

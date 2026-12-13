@@ -34,6 +34,7 @@ impl Discovery {
         let (origin, channel, account) =
             (origin.to_owned(), channel.to_owned(), account.to_owned());
         let lag = sink.latency.series(&origin, "stamp_to_discovery");
+        let codecs = Arc::clone(sink.codecs());
         // Bounded flow control, not an observation cutoff. Drain to EOF on
         // shutdown rather than abandoning the tail when a worker is stopped.
         let (tx, rx) = mpsc::sync_channel::<Scan>(16384);
@@ -48,11 +49,11 @@ impl Discovery {
                 {
                     if bytes.windows(4).any(|w| w == b"http") {
                         enqueue_governing_from_frame(
-                            &queue, &origin, &channel, &account, stream, &bytes, None,
+                            &codecs, &queue, &origin, &channel, &account, stream, &bytes,
                         );
                     }
                     publish_ws_lifecycle_symbols(
-                        &origin, &channel, &account, stream, &bytes, &symbols,
+                        &codecs, &origin, &channel, &account, stream, &bytes, &symbols,
                     );
                     if let Some(ns) = clock::now().monotonic_ns.checked_sub(stamp.monotonic_ns) {
                         lag.record_ns(ns);

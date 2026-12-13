@@ -34,7 +34,55 @@ fn source(code: &str) -> Source {
     Source::of(Scoped::of(b"polymarket-us source", code.as_bytes()))
 }
 
-pub fn decode(
+/// The messages a Polymarket US channel carries, bound by declaration
+/// (`"polymarket-us.<name>"`, [`crate::Codecs`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Reader {
+    Balances,
+    Activities,
+    EventsOrMarkets,
+    Book,
+    Orders,
+    Positions,
+    Incentives,
+    WsMarkets,
+    WsPrivate,
+}
+
+impl Reader {
+    pub fn named(name: &str) -> Option<Self> {
+        Some(match name {
+            "balances" => Self::Balances,
+            "activities" => Self::Activities,
+            "events_or_markets" => Self::EventsOrMarkets,
+            "book" => Self::Book,
+            "orders" => Self::Orders,
+            "positions" => Self::Positions,
+            "incentives" => Self::Incentives,
+            "ws_markets" => Self::WsMarkets,
+            "ws_private" => Self::WsPrivate,
+            _ => return None,
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Balances => "balances",
+            Self::Activities => "activities",
+            Self::EventsOrMarkets => "events_or_markets",
+            Self::Book => "book",
+            Self::Orders => "orders",
+            Self::Positions => "positions",
+            Self::Incentives => "incentives",
+            Self::WsMarkets => "ws_markets",
+            Self::WsPrivate => "ws_private",
+        }
+    }
+}
+
+/// Decode one Polymarket US payload as the message its declaration names.
+pub fn read(
+    reader: Reader,
     channel: &str,
     account: &str,
     stream_id: u64,
@@ -42,23 +90,16 @@ pub fn decode(
 ) -> Result<Vec<Event>, DecodeError> {
     let val: Value = serde_json::from_slice(payload)
         .map_err(|err| DecodeError::new(ORIGIN, channel, format!("json: {err}")))?;
-    match channel {
-        "rest/balances" => decode_balances(channel, account, &val),
-        "rest/activities" => decode_activities(channel, account, &val),
-        "rest/events" | "rest/events_open" | "rest/events_closed" | "rest/markets" => {
-            decode_events_or_markets(channel, &val)
-        }
-        "rest/book" => decode_rest_book(channel, stream_id, &val),
-        "rest/orders" | "rest/order" => decode_orders(channel, account, &val),
-        "rest/positions" => decode_positions(channel, account, &val),
-        "rest/incentives" => decode_incentives(channel, &val),
-        "ws/markets" => decode_ws_markets(channel, stream_id, &val),
-        "ws/private" => decode_ws_private(channel, account, &val),
-        other => Err(DecodeError::new(
-            ORIGIN,
-            other,
-            format!("unsupported PMUS channel {other:?}"),
-        )),
+    match reader {
+        Reader::Balances => decode_balances(channel, account, &val),
+        Reader::Activities => decode_activities(channel, account, &val),
+        Reader::EventsOrMarkets => decode_events_or_markets(channel, &val),
+        Reader::Book => decode_rest_book(channel, stream_id, &val),
+        Reader::Orders => decode_orders(channel, account, &val),
+        Reader::Positions => decode_positions(channel, account, &val),
+        Reader::Incentives => decode_incentives(channel, &val),
+        Reader::WsMarkets => decode_ws_markets(channel, stream_id, &val),
+        Reader::WsPrivate => decode_ws_private(channel, account, &val),
     }
 }
 
@@ -2165,6 +2206,11 @@ fn decode_ws_private(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
 mod tests {
     use super::*;
     use exact::num::{PosMag, Sign};
+
+    /// Read a standalone payload as the checked-in declarations bind its channel.
+    fn decode(channel: &str, account: &str, stream_id: u64, payload: &[u8]) -> Result<Vec<Event>, DecodeError> {
+        crate::declared_frame(ORIGIN, channel, account, stream_id, payload)
+    }
 
     #[test]
     fn nested_public_membership_is_not_settlement_authority() {

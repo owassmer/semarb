@@ -1,7 +1,7 @@
 //! Reconcile complete raw page manifests. The optional structure filter
 //! selects a diagnostic denominator, never a graph or boundary convention.
 //! Usage: conditional_replay pages.jsonl repeats-directory threads [strike type]
-use codec::{decode_frame, gzip::decode_gzip};
+use codec::{declared_frame, gzip::decode_gzip};
 use reading::{
     corpus::{Corpus, Rulebook},
     formula::{Awards, Bindings},
@@ -57,7 +57,7 @@ fn page(row: &Value, repeat: &Path, filter: Option<&str>) -> Counts {
     }
     let mut view = View::new();
     let corpus = Corpus::default();
-    for e in decode_frame("kalshi", "rest/markets", "", 0, &raw).unwrap() {
+    for e in declared_frame("kalshi", "rest/markets", "", 0, &raw).unwrap() {
         view.apply(
             0,
             Stamp {

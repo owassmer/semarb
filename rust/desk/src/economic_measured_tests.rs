@@ -18,7 +18,7 @@ struct Receipt {
 }
 
 fn recorded_series() -> (Fold, Vec<Listing>) {
-    let mut f = Fold::new();
+    let mut f = Fold::declared().expect("checked-in declarations");
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/sources");
     for source in intake::provenance::load_scoped_bundle(&dir, |name| name == "ibkr")
         .unwrap()

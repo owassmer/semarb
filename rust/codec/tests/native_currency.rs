@@ -11,7 +11,7 @@ fn kalshi_fixed_point_dollar_notional_retains_the_published_us_dollar_unit() {
     ))
     .expect("actual recorded response");
     let mut payload = fixture["payload"].clone();
-    let declared = codec::decode_frame(
+    let declared = codec::declared_frame(
         "kalshi",
         "rest/markets",
         "",
@@ -40,7 +40,7 @@ fn kalshi_fixed_point_dollar_notional_retains_the_published_us_dollar_unit() {
             .expect("market object")
             .remove("notional_value_dollars");
     }
-    let without_notional = codec::decode_frame(
+    let without_notional = codec::declared_frame(
         "kalshi",
         "rest/markets",
         "",

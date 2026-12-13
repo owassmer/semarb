@@ -15,7 +15,7 @@ use serde_json::Value;
 use view::{
     BrokerageSessionSpec, CapitalEnvironmentSpec, CashHistorySpec, ContractDiscoveryQuery,
     ContractSpecRule, Event, FeeFormulaSpec, FeedManifestSpec, FeedPriority, GoverningRootKind,
-    GoverningRootSpec, OrderEndpointConfig, OrderEndpointRule, OrderFeeFoldSpec, OrderTransport,
+    GoverningRootSpec, NtpServerSpec, OrderEndpointConfig, OrderEndpointRule, OrderFeeFoldSpec, OrderTransport,
     PaginationSpec, PostingFormulaSpec, RateQuotaSpec, RateSource, RebateSpec, RebateTiming,
     RestEndpointSpec, RestHostKind, SharedBookMirrorRule, SymbolExtractSpec, TermCitation,
     TermCondition, TermRole, TermScope, VenueTermRecord, VenueTermRule, WsAuthMode, WsStreamSpec,
@@ -2322,6 +2322,40 @@ fn parse_feed_manifest(
         }
     }
 
+    let mut ntp_servers = Vec::new();
+    match obj.get("ntp_servers") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(servers)) => {
+            for server in servers {
+                let text = |field: &str| {
+                    server
+                        .get(field)
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .ok_or_else(|| {
+                            DecodeError::new(
+                                origin,
+                                "venue/terms",
+                                format!("ntp_server missing {field}"),
+                            )
+                        })
+                };
+                ntp_servers.push(NtpServerSpec {
+                    channel: text("channel")?,
+                    host: text("host")?,
+                });
+            }
+        }
+        Some(_) => {
+            return Err(DecodeError::new(
+                origin,
+                "venue/terms",
+                "ntp_servers must be array",
+            ))
+        }
+    }
+
     let unauthenticated_ws_messages_per_sec=obj.get("unauthenticated_ws_messages_per_sec").map(|v| {
         let n=v.as_u64().filter(|n|*n>0).ok_or_else(||DecodeError::new(origin,"venue/terms","invalid WS message quota"))?;
         u32::try_from(n).map_err(|_|DecodeError::new(origin,"venue/terms","WS message quota overflow"))
@@ -2335,6 +2369,7 @@ fn parse_feed_manifest(
         ws_streams,
         brokerage_session,
         governing_roots,
+        ntp_servers,
     })
 }
 

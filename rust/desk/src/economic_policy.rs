@@ -104,7 +104,7 @@ pub(super) fn current_contract(view:&View,term:&view::VenueTermRecord)->Result<(
 #[cfg(test)]
 #[test]
 fn contract_uses_all_current_publication_layers()->Result<(),String>{
-    let mut fold=intake::Fold::new();
+    let mut fold=intake::Fold::declared().expect("checked-in declarations");
     fold.load_default_venue_terms().map_err(|e|format!("{e:?}"))?;
     let v=fold.view();
     let term=v.venue_terms().get(&("ibkr".to_owned(),"ibkr.forecastex_contract_spec".to_owned())).ok_or("missing specification")?;

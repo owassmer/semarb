@@ -31,7 +31,7 @@ fn fixture(raw: &str) -> Value {
 
 #[test]
 fn receipt_qualified_trade_prints_exclude_blocks_and_preserve_both_clocks() {
-    let mut f = Fold::new();
+    let mut f = Fold::declared().expect("checked-in declarations");
     let mut msg = fixture(include_str!(
         "../../../rows/evidence/fixtures/kalshi/trade_print.json"
     ));
@@ -125,7 +125,7 @@ fn withdrawn_symbols_need_a_new_subscription_and_snapshot() {
         }
         request
     };
-    let mut f = Fold::new();
+    let mut f = Fold::declared().expect("checked-in declarations");
     for (seq, symbol) in [(1, ticker.clone()), (2, json!("OTHER")), (3, json!("KEEP"))] {
         snapshot["seq"] = json!(seq);
         snapshot["msg"]["market_ticker"] = symbol;
@@ -161,7 +161,7 @@ fn subscription_sequence_is_not_a_listing_sequence() {
     other["seq"] = json!(2);
     let ack = json!({"type":"ok","id":2,"sid":1,"seq":2,"msg":{"market_tickers":[base["msg"]["market_ticker"]]}});
     for between in [Some(&other), Some(&ack), None] {
-        let mut f = Fold::new();
+        let mut f = Fold::declared().expect("checked-in declarations");
         let mut request = frame(
             0,
             7,

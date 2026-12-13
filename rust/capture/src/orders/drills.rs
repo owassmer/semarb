@@ -186,6 +186,7 @@ fn seed_drill_book(writer: &TapeWriter, ticker: &str) {
 fn constructed_loopback_statement_requires_inception_scope_and_the_real_balance_source() {
     let dir = scratch("conservation-statement-control");
     let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("writer");
+    intake::fixture::declare(&writer, &["kalshi", "loopback-test-issuer"]);
     let payload = br#"{"balance":5000,"balance_dollars":"50.0000"}"#.to_vec();
     let balance = writer
         .append(Record::Frame {
@@ -211,7 +212,7 @@ fn constructed_loopback_statement_requires_inception_scope_and_the_real_balance_
         "wrong_balance_source",
         "wrong_keeper_posting",
     ] {
-        let mut fold = intake::Fold::new();
+        let mut fold = intake::Fold::declared().expect("checked-in declarations");
         let mut errors = 0;
         for original in &records {
             let mut record = original.clone();
@@ -323,6 +324,7 @@ fn custodian_replays_prior_reserves_enforces_allowlist_and_closes_cleanly() {
     // order is funded; the recovered reserve is read back from the tape at the end.
     {
         let w = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("seed open");
+        intake::fixture::declare(&w, &["kalshi", "loopback-test-issuer"]);
         w.append_durable(Record::Word {
             said: "Prior run".to_owned(),
             at: "2026-12-09T21:00:00Z".to_owned(),
@@ -717,6 +719,7 @@ fn loopback_order_boundary_fault_injection_drill() {
     // funding admission and zero-fallback listing lookup pass cleanly.
     {
         let w = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("seed open");
+        intake::fixture::declare(&w, &["kalshi", "loopback-test-issuer"]);
         let balance_payload = br#"{"balance":5000,"balance_dollars":"50.0000"}"#.to_vec();
         let balance_cut = w
             .append(Record::Frame {
@@ -1145,7 +1148,7 @@ fn loopback_order_boundary_fault_injection_drill() {
     // Check the actual TLS peer's observations against WAL, durable outcome and
     // private timing frames. Neither deadline refusal may have a write receipt.
     let mut reader = TapeReader::open(&dir).expect("read drill");
-    let mut fold = intake::Fold::new();
+    let mut fold = intake::Fold::declared().expect("checked-in declarations");
     let mut active_run = None;
     let mut intents = BTreeMap::new();
     let mut outcomes = BTreeMap::new();
@@ -1245,6 +1248,7 @@ fn loopback_order_boundary_fault_injection_drill() {
     //    `--word` MUST reject the stale zero-fill status and preserve the filled worst-loss ($8.00)!
     {
         let w = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("append fill open");
+        intake::fixture::declare(&w, &["kalshi", "loopback-test-issuer"]);
         w.append(Record::Frame {
             stream_id: 2,
             origin: "kalshi".to_owned(),
@@ -1373,6 +1377,7 @@ fn seed(dir: &std::path::Path) -> (CaptureConfig, TcpListener, Arc<ServerConfig>
 
     {
         let writer = TapeWriter::open(dir, TapeConfig::unbounded()).expect("seed tape");
+        intake::fixture::declare(&writer, &["kalshi", "loopback-test-issuer"]);
         let sources_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../rows/sources");
         let kalshi_terms = fs::read(sources_dir.join("kalshi.json")).expect("read kalshi.json");
         let balance_payload = br#"{"balance":10000,"portfolio_value":0}"#.to_vec();
@@ -1558,7 +1563,7 @@ fn bounded_response_custody() {
         let mut reader = TapeReader::open(&dir).expect("replay");
         let mut wals = BTreeMap::new();
         let mut completed = Vec::new();
-        let mut fold = intake::Fold::new();
+        let mut fold = intake::Fold::declared().expect("checked-in declarations");
         let mut statuses = BTreeMap::new();
         while let Some(env) = reader.read_next().expect("read") {
             assert!(fold.take(&env).decode_error.is_none());

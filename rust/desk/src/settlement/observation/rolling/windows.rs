@@ -12,7 +12,7 @@ fn a_recorded_spot_declaration_binds_assets_without_a_payout_column() -> Result<
     use crate::economic::valuation::Frontier;
     use intake::forecast::PublicOrder;
     use tape::record::{Envelope, Seq};
-    let mut fold = intake::Fold::new();
+    let mut fold = intake::Fold::declared().expect("checked-in declarations");
     let mut put = |origin, channel, payload| -> Result<(), String> {
         let seq = fold.view().cut_u64();
         let outcome = fold.take(&Envelope {
@@ -131,6 +131,7 @@ fn schedule_with_plan(
     ));
     let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).unwrap();
     writer.blob_store().put(&bytes).unwrap();
+    intake::fixture::declare(&writer, &["coinbase", "issuer_document", "kalshi"]);
     Ok((program, dir, writer))
 }
 
@@ -353,7 +354,7 @@ fn empty_prefix_retries_and_only_observed_empty_windows_survive_restart() -> Res
         journal
             .empty_windows(program.identity.0)
             .collect::<Vec<_>>(),
-        vec![(0, 1, 2)]
+        vec![(0, 4, 5)]
     );
     let mut cold = Journal::audit(&dir, None)?;
     assert_eq!(program.reconcile_rolling(&mut cold)?, first + 20 * NS);
@@ -368,7 +369,7 @@ fn empty_prefix_retries_and_only_observed_empty_windows_survive_restart() -> Res
     for check in [&journal, &cold, &restarted] {
         assert_eq!(
             check.empty_windows(program.identity.0).collect::<Vec<_>>(),
-            vec![(0, 1, 2), (1, 3, 3)]
+            vec![(0, 4, 5), (1, 6, 6)]
         );
         assert!(check.entries().is_empty());
     }
@@ -588,12 +589,12 @@ fn retired_claim_reuses_one_verified_exclusion_through_adjacent_windows() -> Res
         })?;
         assert_eq!(gap, Gap::Empty);
     }
-    assert_eq!(inspected, [1]);
+    assert_eq!(inspected, [4]);
     assert_eq!(program.reconcile_rolling(&mut cold)?, first + 40 * NS);
     for check in [&live, &cold] {
         assert_eq!(
             check.empty_windows(program.identity.0).collect::<Vec<_>>(),
-            vec![(0, 1, 10), (1, 11, 20), (2, 21, 30)]
+            vec![(0, 4, 13), (1, 14, 23), (2, 24, 33)]
         );
         assert!(check.entries().is_empty());
     }

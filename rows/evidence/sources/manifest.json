@@ -2,8 +2,8 @@
   "schema_version": 2,
   "generated_utc": "2026-12-07T22:15:55+00:00",
   "note": "Every file in sources/ is the exact whole issuer document as fetched, named by its SHA-256 digest. Cited passages in rows.json are [byte_start, byte_end) spans of these exact bytes.",
-  "document_count": 391,
-  "total_bytes": 22056525,
+  "document_count": 392,
+  "total_bytes": 22163642,
   "documents": [
     {
       "doc_key": "forecastex_cfbtc",
@@ -7426,6 +7426,18 @@
       "http_or_ftp_status": 200,
       "content_type": "text/markdown; charset=utf-8",
       "bytes": 23083
+    },
+    {
+      "doc_key": "cloudflare_time_services_ntp_usage",
+      "sha256": "2c66631a15d1a8f52c2eaad8e9693a4a46aa2521e275cb9bc2c2850c1c68cd7a",
+      "file": "2c66631a15d1a8f52c2eaad8e9693a4a46aa2521e275cb9bc2c2850c1c68cd7a.html",
+      "origin": "cloudflare_ntp",
+      "issuer": "Cloudflare",
+      "url": "https://developers.cloudflare.com/time-services/ntp/usage/",
+      "fetched_utc": "2026-12-13T20:06:00+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/html",
+      "bytes": 107117
     }
   ]
 }

@@ -92,7 +92,7 @@ fn joint_evidence_through_native_binder() -> Result<(), String> {
         });
     }
     for extended in [false, true] {
-        let mut fold = intake::Fold::new();
+        let mut fold = intake::Fold::declared().expect("checked-in declarations");
         fold.load_default_venue_terms()
             .map_err(|e| format!("{e:?}"))?;
         let put = |f: &mut intake::Fold, origin: &str, channel: &str, body: Vec<u8>| {
@@ -222,6 +222,7 @@ fn measured_intervention_reaches_native_portfolio() {
         tape::clock::now().monotonic_ns
     ));
     let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).unwrap();
+    intake::fixture::declare(&writer, &["issuer_document", "kalshi"]);
     let put = |origin: &str, channel: &str, account: &str, payload: Vec<u8>| {
         writer
             .append(Record::Frame {
@@ -347,6 +348,7 @@ fn conditional_graph_at_the_desk_cut() {
         tape::clock::now().monotonic_ns
     ));
     let writer = TapeWriter::open(&tmp, TapeConfig::unbounded()).expect("tape");
+    intake::fixture::declare(&writer, &["issuer_document", "kalshi"]);
     writer
         .append(Record::Frame {
             stream_id: 1,
@@ -460,6 +462,7 @@ fn public_releases_at_original_receipts() {
         tape::clock::now().monotonic_ns
     ));
     let writer = TapeWriter::open(&tmp, TapeConfig::unbounded()).unwrap();
+    intake::fixture::declare(&writer, &["issuer_document", "kalshi"]);
     let put = |origin: &str, channel: &str, body: &[u8]| {
         writer
             .append(Record::Frame {
@@ -519,16 +522,16 @@ fn public_releases_at_original_receipts() {
     let mut cursor = open();
     let k = |id: &str| (b"kalshi market".to_vec(), id.as_bytes().to_vec());
     let rain = k("KXRAINNYC-26MAR08-T0");
-    cursor.advance_to(1).unwrap();
+    cursor.advance_to(3).unwrap();
     let before = cursor.valuation().unwrap().get(&rain).unwrap().clone();
     assert!(before.effects.is_empty() && before.basis.series.is_some());
     assert_eq!(
         cursor.valuation().unwrap().revisions()[0].added().count(),
         before.basis.inputs.len()
     );
-    cursor.advance_to(2).unwrap();
+    cursor.advance_to(4).unwrap();
     assert!(cursor.valuation().unwrap().revisions().is_empty());
-    cursor.advance_to(3).unwrap();
+    cursor.advance_to(5).unwrap();
     let v = cursor.valuation().unwrap();
     let after = v.get(&rain).unwrap();
     assert!(
@@ -547,7 +550,7 @@ fn public_releases_at_original_receipts() {
     assert_eq!(rows.len(), 1);
     let row = &rows[0];
     assert!(
-        row.literal == "T" && row.numeric.is_none() && row.seq == 2 && row.revision_seq.is_none()
+        row.literal == "T" && row.numeric.is_none() && row.seq == 4 && row.revision_seq.is_none()
     );
     let mut other = series.clone();
     other.period = "DECEMBER 11 2026".into();
@@ -565,14 +568,14 @@ fn public_releases_at_original_receipts() {
         );
     }
     let key = k("KXDOGE15M-26SEP282030-30");
-    cursor.advance_to(4).unwrap();
+    cursor.advance_to(6).unwrap();
     let doge = cursor.valuation().unwrap().get(&key).unwrap();
     assert!(
         doge.basis.inputs.len() == 2 && doge.effects.len() == 1 && doge.effects[0].is_empty(),
         "{:?}",
         doge.errors
     );
-    cursor.advance_to(5).unwrap();
+    cursor.advance_to(7).unwrap();
     let tie = k("KXLOWTSDF-26NOV10-B42.5");
     // The exchange reported a number, but the named publication has not
     // arrived. The report must not be replaced by the exchange's answer.
@@ -595,7 +598,7 @@ fn public_releases_at_original_receipts() {
     };
     assert!(d.left.is_empty() && !d.right.is_empty());
     let mut restart = open();
-    restart.advance_to(5).unwrap();
+    restart.advance_to(7).unwrap();
     for id in [&key, &tie, &rain] {
         assert!(cursor.valuation().unwrap().get(id) == restart.valuation().unwrap().get(id));
     }
@@ -652,6 +655,7 @@ fn a_public_correction_revises_the_whole_event_without_rewriting_the_original() 
         tape::clock::now().monotonic_ns
     ));
     let writer = TapeWriter::open_live(&root, TapeConfig::unbounded()).unwrap();
+    intake::fixture::declare(&writer, &["issuer_document", "kalshi"]);
     let put = |origin: &str, channel: &str, payload: &[u8]| {
         writer
             .append(Record::Frame {
@@ -689,7 +693,7 @@ fn a_public_correction_revises_the_whole_event_without_rewriting_the_original() 
         &serde_json::to_vec(&json!({"markets":withheld})).unwrap(),
     );
     let mut hot = ShadowReplay::live(&root, None, None).unwrap();
-    assert_eq!(hot.next_sequence(), 5);
+    assert_eq!(hot.next_sequence(), 7);
     let mut messages = vec![];
     let mut comparisons = vec![];
     let mut elapsed = vec![];
@@ -720,7 +724,7 @@ fn a_public_correction_revises_the_whole_event_without_rewriting_the_original() 
             .iter()
             .map(|r| r["cut"].as_u64().unwrap())
             .collect::<Vec<_>>(),
-        [8, 9]
+        [10, 11]
     );
     assert!(comparison_records
         .iter()
@@ -732,7 +736,7 @@ fn a_public_correction_revises_the_whole_event_without_rewriting_the_original() 
         .collect();
     assert_eq!(alerts.len(), 2, "{}", String::from_utf8_lossy(&messages));
     for (i, record) in alerts.iter().enumerate() {
-        assert_eq!(record["exclusive_cut"], 8 + i);
+        assert_eq!(record["exclusive_cut"], 10 + i);
         assert_eq!(record["claims"].as_array().unwrap().len(), 2);
     }
     println!("live receive + projection ns {elapsed:?}");
@@ -744,7 +748,7 @@ fn a_public_correction_revises_the_whole_event_without_rewriting_the_original() 
             .unwrap()
     };
     let mut reader = open();
-    reader.advance_to(7).unwrap();
+    reader.advance_to(9).unwrap();
     let states: Vec<_> = markets
         .iter()
         .map(|m| reader.valuation().unwrap().get(&ticker(m)).unwrap().clone())
@@ -760,12 +764,12 @@ fn a_public_correction_revises_the_whole_event_without_rewriting_the_original() 
         .collect::<Vec<_>>();
     assert_eq!(activated.len(), 1);
     let mut independent = ShadowReplay::open(&root, None, None).unwrap();
-    independent.advance_to(7).unwrap();
+    independent.advance_to(9).unwrap();
     let proof = |r: &ShadowReplay| {
         desk::economic::valuation::publication(r.evaluate().unwrap().view(), &activated).unwrap()
     };
     let projection = proof(&independent).expect("original published award");
-    assert_eq!(projection.seq, 0);
+    assert_eq!(projection.seq, 2);
     assert!(projection.ordinary == vec![vec![Q::one()]]);
     let at = independent.evaluate().unwrap();
     let cache = desk::economic::valuation::Publications::new(at.view());
@@ -777,8 +781,8 @@ fn a_public_correction_revises_the_whole_event_without_rewriting_the_original() 
     assert!(pair.ordinary == vec![vec![Q::one(), Q::one()]]);
     assert!(pair.sources == projection.sources);
     assert!(proof(&reader) == Some(projection));
-    reader.advance_to(8).unwrap();
-    independent.advance_to(8).unwrap();
+    reader.advance_to(10).unwrap();
+    independent.advance_to(10).unwrap();
     assert!(proof(&reader).is_none() && proof(&independent).is_none());
     let cursor = reader.valuation().unwrap();
     assert_eq!(
@@ -792,9 +796,9 @@ fn a_public_correction_revises_the_whole_event_without_rewriting_the_original() 
         assert_eq!(state.challenges.len(), 1);
         let c = &state.challenges[0];
         assert!(c.basis.notice_at.is_none());
-        assert_eq!(c.basis.available_at, 8);
+        assert_eq!(c.basis.available_at, 10);
     }
-    reader.advance_to(9).unwrap();
+    reader.advance_to(11).unwrap();
     let cursor = reader.valuation().unwrap();
     let mut flips = vec![];
     for (m, before) in markets.iter().zip(&states) {
@@ -804,11 +808,11 @@ fn a_public_correction_revises_the_whole_event_without_rewriting_the_original() 
         assert_eq!(state.challenges.len(), 1);
         let c = &state.challenges[0];
         assert!(
-            c.basis.notice_at == Some(9),
+            c.basis.notice_at == Some(11),
             "{:?}",
             cursor.publications().faults().collect::<Vec<_>>()
         );
-        assert_eq!(c.basis.available_at, 8);
+        assert_eq!(c.basis.available_at, 10);
         assert!(
             c.basis.original == quantity("88").unwrap()
                 && c.basis.replacement == quantity("86").unwrap()
@@ -819,16 +823,16 @@ fn a_public_correction_revises_the_whole_event_without_rewriting_the_original() 
             assert_eq!(state.effects.len(), 2);
         }
         assert_eq!(!c.revised[0].is_empty(), m["result"] == "yes");
-        assert!(state.receipts.contains(&8));
+        assert!(state.receipts.contains(&10));
     }
     assert_eq!(flips.len(), 2);
     println!("correction: {flips:?}");
-    reader.advance_to(10).unwrap();
+    reader.advance_to(12).unwrap();
     assert!(reader.valuation().unwrap().revisions().is_empty());
-    reader.advance_to(13).unwrap();
+    reader.advance_to(15).unwrap();
     assert!(reader.valuation().unwrap().revisions().is_empty());
     let mut second = open();
-    second.advance_to(13).unwrap();
+    second.advance_to(15).unwrap();
     for m in markets {
         assert!(
             reader.valuation().unwrap().get(&ticker(m))
@@ -856,7 +860,7 @@ fn a_public_correction_revises_the_whole_event_without_rewriting_the_original() 
     settle(&markets[4..5]);
     hot.receive_live().unwrap();
     let initial = hot.valuation().unwrap().feedback().panels()[0].clone();
-    assert_eq!(initial.before, 13);
+    assert_eq!(initial.before, 15);
     assert_eq!(initial.predictions().len(), 6);
     assert_eq!(initial.grade().labels.len(), 1);
     assert_eq!(initial.grade().revised, Fit::Indeterminate);
@@ -944,7 +948,7 @@ fn a_public_correction_revises_the_whole_event_without_rewriting_the_original() 
     assert_eq!(actual.disputed.len(), 2);
     assert_eq!(actual.revised, Fit::Indeterminate);
     writer.published_cut().unwrap();
-    second.advance_to(19).unwrap();
+    second.advance_to(21).unwrap();
     assert_eq!(
         second.valuation().unwrap().feedback().panels()[0].grade(),
         actual
@@ -1065,6 +1069,7 @@ fn original_station_report_and_governing_definition_meet_on_the_same_cut() {
         tape::clock::now().monotonic_ns
     ));
     let writer = TapeWriter::open(&root, TapeConfig::unbounded()).unwrap();
+    intake::fixture::declare(&writer, &["issuer_document", "kalshi"]);
     let put = |origin: &str, channel: &str, payload: &[u8]| {
         writer
             .append(Record::Frame {
@@ -1141,10 +1146,10 @@ fn original_station_report_and_governing_definition_meet_on_the_same_cut() {
         b"kalshi market".to_vec(),
         b"KXLOWTSDF-26NOV10-B42.5".to_vec(),
     );
-    cursor.advance_to(4).unwrap();
+    cursor.advance_to(6).unwrap();
     let before = cursor.valuation().unwrap().get(&key).unwrap().clone();
     assert_eq!(before.effects.len(), 2, "{:?}", before.errors);
-    cursor.advance_to(5).unwrap();
+    cursor.advance_to(7).unwrap();
     let after = cursor.valuation().unwrap().get(&key).unwrap();
     assert_eq!(after.effects.len(), 1);
     assert!(after.effects[0].values().next() == Some(&Q::one()));
@@ -1193,6 +1198,7 @@ fn station_collections_preserve_records_and_nulls() {
         tape::clock::now().monotonic_ns
     ));
     let writer = TapeWriter::open(&root, TapeConfig::unbounded()).unwrap();
+    intake::fixture::declare(&writer, &["issuer_document", "kalshi"]);
     for (wire, header) in [
         (
             include_bytes!("../../reading/tests/fixtures/climate.json").as_slice(),
@@ -1232,7 +1238,7 @@ fn station_collections_preserve_records_and_nulls() {
 // not just a balance or count that could survive loss of the source bytes.
 fn check_lanes(path: &std::path::Path) {
     let mut tape = tape::store::TapeReader::open(path).unwrap();
-    let open = || intake::Fold::with_blob_store(tape::blob::BlobStore::for_tape_dir(path));
+    let open = || intake::Fold::with_blob_store(tape::blob::BlobStore::for_tape_dir(path)).with_codecs(intake::declared_codecs().expect("checked-in declarations"));
     let mut hard = open();
     let mut subscriber = open();
     subscriber.subscribe_publications().unwrap();

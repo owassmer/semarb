@@ -272,7 +272,7 @@ fn replay_evidence_prefix(
     if let Some(path) = blob_dir {
         reader.set_blob_dir(path.to_path_buf());
     }
-    let mut fold = Fold::with_blob_store(reader.blob_store());
+    let mut fold = Fold::with_blob_store(reader.blob_store()).with_codecs(intake::declared_codecs().expect("checked-in declarations"));
     let mut errors = Vec::new();
     for expected_seq in 0..cut {
         let envelope = reader

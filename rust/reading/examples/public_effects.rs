@@ -1,7 +1,7 @@
 //! Public declaration-to-activation replay. The direct-document intervention
 //! tests version invalidation; it is NOT an assertion of reference closure or
 //! contractual completeness. No parent outcome enters the compiler.
-use codec::decode_frame;
+use codec::declared_frame;
 use exact::{num::Q, schema::ParamValue};
 use reading::{
     corpus::{Corpus, Document, Rulebook},
@@ -33,7 +33,7 @@ fn main() -> Result<()> {
     ] {
         let raw = read(dir.join(format!("{label}.json")))?;
         let cut = view.cut_u64();
-        for event in decode_frame("kalshi", api, "", 0, &raw)? {
+        for event in declared_frame("kalshi", api, "", 0, &raw)? {
             if let Event::ListingDeclared { listing, .. } = &event {
                 claims.push(listing.clone());
             }

@@ -728,7 +728,7 @@ mod tests {
         let publisher_bytes = include_bytes!(
             "../../../rows/evidence/sources/0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a.pdf"
         );
-        let mut declared = intake::Fold::new();
+        let mut declared = intake::Fold::declared().expect("checked-in declarations");
         declared
             .load_venue_terms_bytes(include_bytes!("../../../rows/sources/ibkr.json"))
             .expect("actual dated venue declarations");

@@ -1,6 +1,10 @@
 {
   "schema_version": 1,
   "origin": "ibkr-public",
+  "readers": {
+    "rest/prediction/catalog:{url..}": "ibkr-public.catalog_index",
+    "rest/prediction/contract/list:FORECASTX:{product}": "ibkr-public.contract_list"
+  },
   "terms": [
     {
       "id": "ibkr-public.rate_quota",

@@ -1,6 +1,9 @@
 {
   "schema_version": 1,
   "origin": "twc",
+  "readers": {
+    "http/governing_root": "governing.root_summary"
+  },
   "terms": [
     {
       "id": "twc.rate_quota",

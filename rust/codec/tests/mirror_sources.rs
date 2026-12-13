@@ -130,7 +130,7 @@ fn recorded_source_bundle_decodes_original_bytes_without_a_reader_filesystem_imp
             assert_eq!(frame.payload, DOCUMENT);
             expected_record = Some(seq);
         }
-        for event in codec::decode_frame(&frame.origin, &frame.channel, "", 1, &frame.payload)
+        for event in codec::declared_frame(&frame.origin, &frame.channel, "", 1, &frame.payload)
             .expect("recorded source")
         {
             view.apply(seq, stamp(), &event);

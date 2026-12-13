@@ -1,6 +1,9 @@
 {
   "schema_version": 1,
   "origin": "kraken",
+  "readers": {
+    "rest/ticker": "kraken.ticker"
+  },
   "terms": [
     {
       "id": "kraken.rate_quota",

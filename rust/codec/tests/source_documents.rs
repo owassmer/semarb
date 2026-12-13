@@ -5,7 +5,7 @@ use view::{Event, Stamp, View};
 fn raw_document_frames_restore_exact_governing_bytes() {
     let url = "https://example.test/terms.pdf";
     let bytes = b"%PDF-1.7\n\x00governing source bytes\xff";
-    let events = codec::decode_frame("issuer_document", url, "", 0, bytes).expect("document frame");
+    let events = codec::declared_frame("issuer_document", url, "", 0, bytes).expect("document frame");
     let [Event::SourceServed {
         source,
         digest,
@@ -38,7 +38,7 @@ fn raw_document_frames_restore_exact_governing_bytes() {
             .bytes(),
         bytes
     );
-    let digest_events = codec::decode_frame("issuer", url, "", 0, version.digest.bytes())
+    let digest_events = codec::declared_frame("issuer", url, "", 0, version.digest.bytes())
         .expect("legacy digest observation");
     let mut digest_only = View::new();
     for event in &digest_events {
@@ -67,8 +67,8 @@ fn governing_fetch_and_raw_source_frames_share_one_verified_revision() {
         "published_unix_ns": 1000,
         "content_type": "text/plain"
     });
-    let raw = codec::decode_frame("issuer_document", url, "", 0, b"abc").expect("raw bytes");
-    let fetched = codec::decode_frame(
+    let raw = codec::declared_frame("issuer_document", url, "", 0, b"abc").expect("raw bytes");
+    let fetched = codec::declared_frame(
         "issuer",
         "http/governing",
         "",
@@ -112,7 +112,7 @@ fn governing_fetch_and_raw_source_frames_share_one_verified_revision() {
 
     let mut changed = envelope;
     changed["body_b64"] = serde_json::json!("YWJk");
-    assert!(codec::decode_frame(
+    assert!(codec::declared_frame(
         "issuer",
         "http/governing",
         "",

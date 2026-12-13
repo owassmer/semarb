@@ -96,7 +96,7 @@ fn trade(id: &str, intent: &str) -> serde_json::Value {
 }
 
 fn fold_with_sources() -> Fold {
-    let mut fold = Fold::new();
+    let mut fold = Fold::declared().expect("checked-in declarations");
     fold.load_default_venue_terms()
         .expect("published declarations and retained source bytes");
     assert!(fold.take(&balance(1)).decode_error.is_none());
@@ -472,7 +472,7 @@ fn only_streams_witnessing_inception_require_query_free_base_paths() {
         .position(|term| term["id"] == "kalshi.cash_history_streams")
         .unwrap();
     let load = |doc: &serde_json::Value| {
-        let mut fold = Fold::new();
+        let mut fold = Fold::declared().expect("checked-in declarations");
         fold.load_venue_terms_bytes(&serde_json::to_vec(doc).unwrap())?;
         let at = codec::num::parse_rfc3339("kalshi", "2026-12-13T00:00:00Z").unwrap();
         Ok::<_, codec::DecodeError>(
@@ -518,7 +518,7 @@ fn only_streams_witnessing_inception_require_query_free_base_paths() {
 
 #[test]
 fn live_and_archive_walks_reconcile_overlapping_kalshi_fills_once() {
-    let mut fold = Fold::new();
+    let mut fold = Fold::declared().expect("checked-in declarations");
     fold.load_default_venue_terms().unwrap();
     let asset = codec::num::usd_asset();
     let mut cut = 1;
@@ -635,7 +635,7 @@ fn original_pages_and_manifest_bind_history_but_not_all_fee_causes() {
     let cap = "20261205T0700Z";
     let manifest: serde_json::Value =
         serde_json::from_slice(&evidence::read(&format!("{cap}/manifest.json"))).unwrap();
-    let mut fold = Fold::new();
+    let mut fold = Fold::declared().expect("checked-in declarations");
     fold.load_default_venue_terms().unwrap();
     let mut bal = balance(1);
     if let Record::Frame { payload, .. } = &mut bal.record {
@@ -716,7 +716,7 @@ fn eof_filtered_requests_missing_pages_and_missing_source_cannot_establish_incep
     filtered.take(&page(3, "", true));
     assert!(!established(&filtered));
 
-    let mut missing_source = Fold::new();
+    let mut missing_source = Fold::declared().expect("checked-in declarations");
     missing_source
         .load_venue_terms_bytes(include_bytes!("../../../rows/sources/polymarket-us.json"))
         .expect("declarations only");

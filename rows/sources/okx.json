@@ -1,6 +1,11 @@
 {
   "schema_version": 1,
   "origin": "okx",
+  "readers": {
+    "rest/tickers_spot": "okx.tickers",
+    "rest/tickers_swap": "okx.tickers",
+    "rest/mark_price_swap": "okx.mark_price"
+  },
   "terms": [
     {
       "id": "okx.rate_quota",

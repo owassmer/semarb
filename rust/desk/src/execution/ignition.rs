@@ -69,6 +69,7 @@ fn declarations(w: &TapeWriter, at: u64, plan: Option<[u8; 32]>) {
             binary_sha256: [1; 32],
         },
     );
+    intake::fixture::declare(w, &["loopback-test-issuer"]);
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/sources");
     for f in intake::provenance::load_source_bundle(&root)
         .unwrap()
@@ -108,7 +109,7 @@ fn declarations(w: &TapeWriter, at: u64, plan: Option<[u8; 32]>) {
         at,
         Record::Frame {
             origin: "cloudflare_ntp".into(),
-            channel: "udp/123".into(),
+            channel: "ntp/v4".into(),
             account: String::new(),
             stream_id: 3,
             kind: 1,

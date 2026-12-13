@@ -1,6 +1,6 @@
 //! A socket's footprint is an upper bound on what to invalidate, not proof
 //! that the venue accepted, priced or delivered every requested product.
-use super::{decode, listing, DecodeError, ORIGIN};
+use super::{listing, read, DecodeError, Reader, ORIGIN};
 use serde::Deserialize;
 use std::{collections::BTreeSet, sync::Arc};
 use view::{scoped_key, Event, Key};
@@ -132,7 +132,7 @@ impl BookLane {
         channel: &str,
         payload: &[u8],
     ) -> (Footprint, Result<Vec<Event>, DecodeError>) {
-        let events = match decode(channel, "", self.stream, payload) {
+        let events = match read(Reader::MarketWs, channel, "", self.stream, payload) {
             Ok(events) => events,
             Err(e) => {
                 self.barrier();

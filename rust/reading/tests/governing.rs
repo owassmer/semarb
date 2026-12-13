@@ -27,7 +27,7 @@ fn a_prefix_consequence_does_not_invent_its_unit_amount() {
     .unwrap();
     let mut v = View::new();
     let data = serde_json::to_vec(&doc["payload"]).unwrap();
-    for event in codec::decode_frame("polymarket-us", "rest/events", "", 0, &data).unwrap() {
+    for event in codec::declared_frame("polymarket-us", "rest/events", "", 0, &data).unwrap() {
         v.apply(
             0,
             Stamp {
@@ -66,7 +66,7 @@ fn a_prefix_consequence_does_not_invent_its_unit_amount() {
 }
 fn load(page: &[u8]) -> View {
     let mut view = View::new();
-    for ev in codec::decode_frame("kalshi", "rest/markets", "", 1, page).unwrap() {
+    for ev in codec::declared_frame("kalshi", "rest/markets", "", 1, page).unwrap() {
         view.apply(
             0,
             Stamp {

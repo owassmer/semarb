@@ -40,6 +40,7 @@ fn recorded_issues() -> RecordedIssues {
         tape::clock::now().monotonic_ns
     ));
     let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).unwrap();
+    intake::fixture::declare(&writer, &["kalshi"]);
     let append = |wall_ns, record| {
         writer
             .append_batch_stamped(vec![(
@@ -72,7 +73,7 @@ fn recorded_issues() -> RecordedIssues {
         )
     };
     let mut previous = None;
-    for (index, source_seq) in [(0, 0), (2, 3)] {
+    for (index, source_seq) in [(0, 1), (2, 4)] {
         let (wall, frame) = raw(index);
         append(wall, frame);
         let mut issuer = Journal::open(&dir, Latent::new(33), None).unwrap();
@@ -168,7 +169,7 @@ fn live_issue_audit_does_not_reopen_market_segments() {
     let verdict = comparisons.last().expect("even a closed forecast has an audit");
     assert_eq!(verdict["refused"], "no current forecast window");
     assert_eq!(verdict["audited_issues"], 3);
-    assert_eq!(verdict["last_audited_issue"], 5);
+    assert_eq!(verdict["last_audited_issue"], 6);
     assert_eq!(verdict["duplicate_receipts"], 1);
     let writer=TapeWriter::open_live(tape,TapeConfig::unbounded()).unwrap();
     let mut hot=desk::execution::ExecutionJournal::live(tape,None,None).unwrap();
@@ -207,8 +208,8 @@ fn assessment(fixture: &RecordedIssues) -> ShadowAssessment {
 fn recorded_assessment_keeps_exact_decision_and_paired_output_separate() {
     let fixture = recorded_issues();
     let assessment = assessment(&fixture);
-    assert_eq!(assessment.view().cut_u64(), 4);
-    assert_eq!(assessment.issue().seq, 4);
+    assert_eq!(assessment.view().cut_u64(), 5);
+    assert_eq!(assessment.issue().seq, 5);
     assert_eq!(assessment.survivors().len(), 1);
     assert!(assessment.survivors()[0].wealth == intake::forecast::number("3/2").unwrap());
     let claim = assessment.issue().manifest.domain.claims().next().unwrap();
@@ -253,8 +254,8 @@ fn recorded_assessment_keeps_exact_decision_and_paired_output_separate() {
     desk::persistence::write_assessed_payload(&assessment, &assessed, &mut bytes).unwrap();
     let paired: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(paired["exact"], exact);
-    assert_eq!(paired["assessment"]["evidence_cut"], 4);
-    assert_eq!(paired["assessment"]["issue_seq"], 4);
+    assert_eq!(paired["assessment"]["evidence_cut"], 5);
+    assert_eq!(paired["assessment"]["issue_seq"], 5);
     assert_eq!(
         paired["assessment"]["issued_law_sha256"],
         serde_json::json!(assessment.issue().manifest_sha256)
@@ -294,7 +295,7 @@ fn paired_receipt_keeps_pending_evidence_out_of_available_wealth() {
         None,
     )
     .unwrap();
-    assert_eq!(assessment.view().cut_u64(), 5);
+    assert_eq!(assessment.view().cut_u64(), 6);
     assert!(journal.entries()[1].resolved[0].is_some());
     assert!(journal.assessment(2).unwrap().history[1].resolved[0].is_none());
     let view = assessment.view();
@@ -334,23 +335,23 @@ fn shadow_reconstructs_each_physical_issue_before_its_grade_and_detects_tamperin
     };
     let mut history = ShadowReplay::open(&fixture.dir, None, None).unwrap();
     let mut writer = IssuedComparisons::default();
-    history.advance_to(5).unwrap();
+    history.advance_to(6).unwrap();
     let first = history.evaluate().unwrap();
     let missing = IssuedComparisons::default().through(&first, &dir, true);
     assert!(missing.is_err() && !dir.exists());
     let count = writer.through(&first, &dir, false).unwrap();
-    assert_eq!(writer.economic_records(), 4);
+    assert_eq!(writer.economic_records(), 5);
     assert_eq!((count.paired, count.refused, count.duplicates), (1, 1, 0));
-    let refused: serde_json::Value = serde_json::from_slice(&fs::read(file(1)).unwrap()).unwrap();
+    let refused: serde_json::Value = serde_json::from_slice(&fs::read(file(2)).unwrap()).unwrap();
     assert_eq!(refused["kind"], "assessment_refused");
     assert_eq!(refused["reason"], "no prior resolved calibration evidence");
-    assert!(!file(5).exists());
+    assert!(!file(6).exists());
     let tail = history.poll().unwrap().unwrap();
     let exact = desk::persistence::canonical_payload(tail.decision()).unwrap();
     let count = writer.through(&tail, &dir, false).unwrap();
     assert_eq!(
         writer.economic_records(),
-        5,
+        6,
         "advance by one, not a new prefix"
     );
     for i in 1..=2 {
@@ -383,12 +384,12 @@ fn shadow_reconstructs_each_physical_issue_before_its_grade_and_detects_tamperin
         String::from_utf8(verified.stdout).unwrap().trim(),
         "paired=2 refused=1 duplicates=1"
     );
-    let original = fs::read(file(5)).unwrap();
+    let original = fs::read(file(6)).unwrap();
     let pair: serde_json::Value = serde_json::from_slice(&original).unwrap();
-    assert_eq!(pair["assessment"]["evidence_cut"], 5);
+    assert_eq!(pair["assessment"]["evidence_cut"], 6);
     assert_eq!(pair["assessment"]["survivors"][0]["pending_stake"], "3/2");
-    assert_eq!(pair["exact"]["cut"], 5);
-    assert_eq!(pair["shadow"]["decision"]["cut"], 5);
+    assert_eq!(pair["exact"]["cut"], 6);
+    assert_eq!(pair["shadow"]["decision"]["cut"], 6);
     assert_ne!(exact["cut"], pair["exact"]["cut"]);
     assert_eq!(
         exact,
@@ -406,14 +407,14 @@ fn shadow_reconstructs_each_physical_issue_before_its_grade_and_detects_tamperin
     assert!(history.poll().unwrap().is_none());
     let mut corrupted = original.clone();
     corrupted.push(b' ');
-    fs::write(file(5), &corrupted).unwrap();
+    fs::write(file(6), &corrupted).unwrap();
     for verify in [false, true] {
         let mut cursor = IssuedComparisons::default();
         assert!(cursor.through(&cold_cut, &dir, verify).is_err());
         assert!(cursor.through(&cold_cut, &dir, verify).is_err());
-        assert_eq!(fs::read(file(5)).unwrap(), corrupted);
+        assert_eq!(fs::read(file(6)).unwrap(), corrupted);
     }
-    fs::write(file(5), original).unwrap();
+    fs::write(file(6), original).unwrap();
     assert!(IssuedComparisons::default()
         .through(&cold_cut, &dir, false)
         .is_ok());

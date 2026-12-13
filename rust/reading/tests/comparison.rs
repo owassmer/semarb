@@ -1,6 +1,6 @@
 //! A residual is formed from a cited local operator site, never from a payout menu.
 
-use codec::decode_frame;
+use codec::declared_frame;
 use exact::amount::ScalarExpr;
 use exact::num::Q;
 use exact::payout::{self, FormWritten, PayInput, ProductWritten};
@@ -25,7 +25,7 @@ fn code(registry: &[u8], value: &[u8]) -> Code {
 
 #[test]
 fn only_the_unresolved_ordering_cells_are_asked() {
-    let events = decode_frame("kalshi", "rest/markets", "", 0, PAGE).expect("venue records");
+    let events = declared_frame("kalshi", "rest/markets", "", 0, PAGE).expect("venue records");
     let document = events
         .iter()
         .find_map(|event| {

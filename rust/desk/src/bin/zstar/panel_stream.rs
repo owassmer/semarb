@@ -70,7 +70,7 @@ pub(super) fn evaluate(
     let mut clocks = BufReader::new(std::fs::File::open(input.clocks).map_err(io)?);
     let mut prefix = (0, 0);
     let mut lags = Vec::new();
-    let mut fold = Fold::new();
+    let mut fold = Fold::declared().map_err(|e| e.to_string())?;
     let snapshot = engine.snapshot();
     let board = engine.materialize().map_err(err)?;
     let prior = registered

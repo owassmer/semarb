@@ -376,7 +376,7 @@ fn replay_pmus_with_terms(pmus_terms_json: &[u8]) -> VenueReport {
 
     for page in &pages {
         let bytes = evidence::read(page);
-        for ev in codec::pmus::decode("rest/activities", "pmus-retail", 1, &bytes)
+        for ev in codec::declared_frame("polymarket-us", "rest/activities", "pmus-retail", 1, &bytes)
             .expect("decode pmus activities")
         {
             view.apply(cut, mk_stamp(cut), &ev);
@@ -735,7 +735,7 @@ fn replay_kalshi_with_terms(kalshi_terms_json: &[u8]) -> VenueReport {
         ("rest/markets", "catalog_markets.json"),
     ] {
         let bytes = evidence::read(&format!("{dir}/{fname}"));
-        for ev in codec::kalshi::decode(channel, "", 1, &bytes).expect("decode real kalshi catalog")
+        for ev in codec::declared_frame("kalshi", channel, "", 1, &bytes).expect("decode real kalshi catalog")
         {
             view.apply(cut, mk_stamp(cut), &ev);
             cut += 1;
@@ -746,7 +746,7 @@ fn replay_kalshi_with_terms(kalshi_terms_json: &[u8]) -> VenueReport {
             .expect("read live kalshi market fixture"),
     )
     .expect("parse live kalshi market fixture");
-    for ev in codec::kalshi::decode(
+    for ev in codec::declared_frame("kalshi", 
         "rest/markets",
         "",
         1,
@@ -1070,7 +1070,7 @@ fn replay_coinbase_with_terms(coinbase_terms_json: &[u8]) -> VenueReport {
     let mut view = View::new();
     load_venue_terms_into(&mut view, coinbase_terms_json);
     let mut cut: u64 = 1;
-    for ev in codec::coinbase::decode(
+    for ev in codec::declared_frame("coinbase", 
         "rest/transaction_summary",
         "cb-acct",
         1,
@@ -1092,7 +1092,7 @@ fn replay_coinbase_with_terms(coinbase_terms_json: &[u8]) -> VenueReport {
         let ch = ex["channel"].as_str().expect("channel");
         let body = &ex["body"];
         if ch == "api.coinbase.com/api/v3/brokerage/market/products/{product_id}" {
-            for ev in codec::coinbase::decode(
+            for ev in codec::declared_frame("coinbase", 
                 "rest/product",
                 "",
                 1,
@@ -1285,7 +1285,7 @@ fn replay_ibkr_with_terms(ibkr_terms_bytes: &[u8]) -> VenueReport {
     let mut view = View::new();
     load_venue_terms_into(&mut view, ibkr_terms_bytes);
     for (cut, ev) in (1u64..).zip(
-        codec::ibkr::decode("ibkr/tws-api", "DUR416015", &raw).expect("fold ibkr whatIf"),
+        codec::declared_frame("ibkr", "tws/v228", "DUR416015", 0, &raw).expect("fold ibkr whatIf"),
     ) {
         view.apply(cut, mk_stamp(cut), &ev);
     }
@@ -1491,11 +1491,11 @@ fn real_recorded_fills_exact_fee_equality_and_live_gate_replay() {
     .expect("json");
     let series_kx = evidence::read("20261205T0700Z/kalshi/catalog_series.json");
     let mut c = 1u64;
-    for ev in codec::kalshi::decode("rest/series", "", 1, &series_kx).expect("series") {
+    for ev in codec::declared_frame("kalshi", "rest/series", "", 1, &series_kx).expect("series") {
         check_view.apply(c, mk_stamp(c), &ev);
         c += 1;
     }
-    for ev in codec::kalshi::decode(
+    for ev in codec::declared_frame("kalshi", 
         "rest/events",
         "",
         1,
@@ -1506,7 +1506,7 @@ fn real_recorded_fills_exact_fee_equality_and_live_gate_replay() {
         check_view.apply(c, mk_stamp(c), &ev);
         c += 1;
     }
-    for ev in codec::kalshi::decode(
+    for ev in codec::declared_frame("kalshi", 
         "rest/markets",
         "",
         1,
@@ -1643,7 +1643,7 @@ fn gate_endpoint_and_contract_term_mutations_break_and_recover() {
         let mut v = View::new();
         load_venue_terms_into(&mut v, terms_bytes);
         let mut cut = 1u64;
-        for ev in codec::coinbase::decode(
+        for ev in codec::declared_frame("coinbase", 
             "rest/products",
             "",
             1,
@@ -1659,7 +1659,7 @@ fn gate_endpoint_and_contract_term_mutations_break_and_recover() {
                 .expect("cde"),
         )
         .expect("json");
-        for ev in codec::coinbase::decode(
+        for ev in codec::declared_frame("coinbase", 
             "rest/product",
             "",
             1,
@@ -1675,7 +1675,7 @@ fn gate_endpoint_and_contract_term_mutations_break_and_recover() {
                 .expect("tx"),
         )
         .expect("json");
-        for ev in codec::coinbase::decode(
+        for ev in codec::declared_frame("coinbase", 
             "rest/transaction_summary",
             "cb-acct",
             1,

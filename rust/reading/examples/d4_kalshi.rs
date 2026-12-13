@@ -16,7 +16,7 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use codec::decode_frame;
+use codec::declared_frame;
 use codec::gzip::decode_gzip;
 use exact::num::Q;
 use exact::schema::ParamValue;
@@ -134,7 +134,7 @@ fn read_page(path: &Path) -> Result<(Vec<view::Event>, u64), String> {
         .ok_or("the page holds no markets array")?
         .len();
     let events =
-        decode_frame("kalshi", "rest/markets", "", 0, &bytes).map_err(|e| e.to_string())?;
+        declared_frame("kalshi", "rest/markets", "", 0, &bytes).map_err(|e| e.to_string())?;
     Ok((events, u64::try_from(markets).map_err(|e| e.to_string())?))
 }
 

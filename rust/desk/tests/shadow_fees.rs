@@ -41,7 +41,7 @@ struct Receipt {
 
 #[test]
 fn taker_fee_prefixes_use_quantity_order_not_page_order_or_tied_time() {
-    let mut fold = Fold::new();
+    let mut fold = Fold::declared().expect("checked-in declarations");
     fold.load_default_venue_terms().expect("archived terms");
     let term = |id: &str| {
         let row = &fold.view().venue_terms()[&("polymarket-us".into(), id.into())];

@@ -1,6 +1,11 @@
 {
   "schema_version": 1,
   "origin": "ibkr",
+  "readers": {
+    "tws/v228": "ibkr.tws",
+    "ibkr/tws-api": "ibkr.tws_message",
+    "flex/statement": "ibkr.flex_statement"
+  },
   "terms": [
     {
       "id": "ibkr.ecnfp_call",

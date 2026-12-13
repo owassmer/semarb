@@ -37,7 +37,7 @@ pub use state::{
 pub use terms::{
     AssetExchange, ExchangeRule, BrokerageSessionSpec, CapitalEnvironmentSpec, CashHistorySpec, ContractDiscoveryQuery,
     ContractSpecRule, EndpointDecision, FeeFormulaSpec, FeedManifestSpec, FeedPriority,
-    GoverningRootKind, GoverningRootSpec, OrderEndpointConfig, OrderEndpointRule, OrderFeeFoldSpec,
+    GoverningRootKind, GoverningRootSpec, NtpServerSpec, OrderEndpointConfig, OrderEndpointRule, OrderFeeFoldSpec,
     OrderTransport, PaginationSpec, PostingFormulaSpec, RateQuotaSpec, RateSource, RebateSpec,
     RebateTiming, ResolvedVenueTerms, RestEndpointSpec, RestHostKind, SharedBookMirrorRule,
     SymbolExtractSpec, TermCitation, TermCondition, TermRole, TermScope, VenueTermRecord,

@@ -2868,12 +2868,54 @@ fn keeper_order_id(
     }
 }
 
-/// Decode one IBKR TWS v228 protobuf frame or Flex Web Service XML statement into canonical
-/// [`view::Event`]s.
-pub fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>, DecodeError> {
-    if channel == "flex/statement" {
-        return decode_flex_statement(channel, account, payload);
+/// The messages an IBKR channel carries, bound by declaration (`"ibkr.<name>"`,
+/// [`crate::Codecs`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Reader {
+    /// A TWS API v228 session stream: protobuf frames read with the request bindings the
+    /// stream's own outbound frames made.
+    Tws,
+    /// One TWS API v228 protobuf message read on its own, as an order session's replies are.
+    TwsMessage,
+    /// Flex Web Service XML statements.
+    FlexStatement,
+}
+
+impl Reader {
+    pub fn named(name: &str) -> Option<Self> {
+        Some(match name {
+            "tws" => Self::Tws,
+            "tws_message" => Self::TwsMessage,
+            "flex_statement" => Self::FlexStatement,
+            _ => return None,
+        })
     }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Tws => "tws",
+            Self::TwsMessage => "tws_message",
+            Self::FlexStatement => "flex_statement",
+        }
+    }
+}
+
+/// Decode one IBKR payload as the message its declaration names. A TWS frame read here is read
+/// without session state; the session decoder holds the request bindings a live stream needs.
+pub(crate) fn read(
+    reader: Reader,
+    channel: &str,
+    account: &str,
+    payload: &[u8],
+) -> Result<Vec<Event>, DecodeError> {
+    match reader {
+        Reader::Tws | Reader::TwsMessage => decode_tws(channel, account, payload),
+        Reader::FlexStatement => decode_flex_statement(channel, account, payload),
+    }
+}
+
+/// Decode one IBKR TWS v228 protobuf frame into canonical [`view::Event`]s.
+fn decode_tws(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>, DecodeError> {
     match decode_v228(payload)? {
         TwsMessage::AccountSummary {
             account: msg_acct,
@@ -3911,7 +3953,7 @@ impl IbkrSessionFold {
                 if let [only] = accounts.as_slice() {
                     if !only.is_empty() { self.managed_accounts.insert(stream_id, only.clone()); }
                 }
-                decode(channel, account, payload)
+                decode_tws(channel, account, payload)
             }
             TwsMessage::OpenOrder(ref oo) => {
                 let mut eff = account;
@@ -3928,7 +3970,7 @@ impl IbkrSessionFold {
                         eff = m.as_str();
                     }
                 }
-                decode(channel, eff, payload)
+                decode_tws(channel, eff, payload)
             }
             TwsMessage::OrderStatus { order_id, .. } => {
                 let mut eff = account;
@@ -3944,7 +3986,7 @@ impl IbkrSessionFold {
                         eff = m.as_str();
                     }
                 }
-                decode(channel, eff, payload)
+                decode_tws(channel, eff, payload)
             }
             TwsMessage::ExecutionDetails(ref exec) => {
                 let mut eff = account;
@@ -3962,7 +4004,7 @@ impl IbkrSessionFold {
                         eff = m.as_str();
                     }
                 }
-                decode(channel, eff, payload)
+                decode_tws(channel, eff, payload)
             }
             TwsMessage::CommissionReport { ref exec_id, .. } => {
                 let mut eff = account;
@@ -3978,7 +4020,7 @@ impl IbkrSessionFold {
                         eff = m.as_str();
                     }
                 }
-                decode(channel, eff, payload)
+                decode_tws(channel, eff, payload)
             }
             TwsMessage::ErrorMessage { id, error_code, .. } => {
                 // Handle documented IBKR TWS intra-run market-data & connectivity invalidations
@@ -4041,7 +4083,7 @@ impl IbkrSessionFold {
                         } else {
                             account
                         };
-                        decode(channel, eff, payload)
+                        decode_tws(channel, eff, payload)
                     }
                 }
             }
@@ -4078,7 +4120,7 @@ impl IbkrSessionFold {
                 } else {
                     account
                 };
-                decode(channel, eff, payload)
+                decode_tws(channel, eff, payload)
             }
         }
     }
@@ -5205,7 +5247,7 @@ mod tests {
             pb_put_int32(&mut wire, 1, 7);
             pb_put_bytes(&mut wire, 2, &encode_contract_proto(&contract).unwrap());
             let read = |bytes: &[u8]| {
-                let mut events = decode("tws/v228", "", bytes).unwrap();
+                let mut events = read(Reader::Tws, "tws/v228", "", bytes).unwrap();
                 let Event::ListingDeclared { params, .. } = events.remove(0) else {
                     panic!("expected contract")
                 };
@@ -5257,7 +5299,7 @@ mod tests {
             let mut wire = MSG_CONTRACT_DATA.to_be_bytes().to_vec();
             pb_put_int32(&mut wire, 1, 7);
             pb_put_bytes(&mut wire, 2, raw);
-            let event = decode("tws/v228", "", &wire).unwrap().remove(0);
+            let event = read(Reader::Tws, "tws/v228", "", &wire).unwrap().remove(0);
             let Event::ListingDeclared { listing, .. } = &event else {
                 panic!("expected contract");
             };
@@ -5288,7 +5330,7 @@ mod tests {
         let document = "ibkr_api_event_contracts";
         for f in &bundle.frames {
             if f.origin == ORIGIN || (f.origin == DOCUMENT_ORIGIN && f.channel != document) {
-                for event in crate::decode_frame(&f.origin, &f.channel, "", 1, &f.payload).unwrap()
+                for event in crate::declared_frame(&f.origin, &f.channel, "", 1, &f.payload).unwrap()
                 {
                     view.apply(view.cut_u64(), stamp, &event);
                 }
@@ -5296,7 +5338,7 @@ mod tests {
         }
         assert!(sides(&view, &yes).is_empty());
         let publish = |v: &mut View, bytes: &[u8]| {
-            for event in crate::decode_frame(DOCUMENT_ORIGIN, document, "", 1, bytes).unwrap() {
+            for event in crate::declared_frame(DOCUMENT_ORIGIN, document, "", 1, bytes).unwrap() {
                 v.apply(v.cut_u64(), stamp, &event);
             }
         };
@@ -5466,7 +5508,7 @@ mod tests {
                 )
             );
             assert!(matches!(
-                decode("tws/v228", account, &raw).unwrap().as_slice(),
+                read(Reader::Tws, "tws/v228", account, &raw).unwrap().as_slice(),
                 [Event::BalanceAttested { .. }]
             ));
             for (acct, ccy, name, value) in [
@@ -5498,13 +5540,13 @@ mod tests {
                         == Some(parse_q_str(ORIGIN, "tws/v228", name, value).unwrap())
                 );
             }
-            assert!(decode(
-                "tws/v228",
+            assert!(read(
+                Reader::Tws, "tws/v228",
                 account,
                 &encode("BuyingPower", "", account, "1")
             )
             .is_err());
-            assert!(decode("tws/v228", "", &encode("SettledCash", "EUR", "", "1")).is_err());
+            assert!(read(Reader::Tws, "tws/v228", "", &encode("SettledCash", "EUR", "", "1")).is_err());
         }
         assert_eq!(view.account_terms_len(), 4);
         assert!(view.stream_ticks().is_empty() && view.accounts().is_empty());
@@ -5609,7 +5651,7 @@ mod tests {
                     .expect("json");
             let raw = decode_b64(v["payload_b64"].as_str().expect("b64"));
             let msg = decode_v228(&raw).expect(rel);
-            let evs = decode("ibkr/tws-api", "DUR416015", &raw).expect(rel);
+            let evs = read(Reader::Tws, "ibkr/tws-api", "DUR416015", &raw).expect(rel);
             match rel {
                 "tws_v228_open_order_whatif.json" => {
                     let TwsMessage::OpenOrder(oo) = msg else {
@@ -5773,7 +5815,7 @@ mod tests {
                 }
                 "received" => {
                     let _ = decode_v228(&raw).expect("decode received frame");
-                    let _ = decode("ibkr/tws-api", "U00000000", &raw).expect("fold received");
+                    let _ = read(Reader::Tws, "ibkr/tws-api", "U00000000", &raw).expect("fold received");
                 }
                 other => panic!("unexpected frame kind {other}"),
             }
@@ -5835,7 +5877,7 @@ mod tests {
 </FlexStatement>
 </FlexStatements>
 </FlexQueryResponse>"#;
-        let evs = decode("flex/statement", "", live_shaped).expect("decode flex xml");
+        let evs = read(Reader::FlexStatement, "flex/statement", "", live_shaped).expect("decode flex xml");
         let mut sum = Q::zero();
         let mut saw_traversal_window = false;
         for ev in &evs {
@@ -5899,13 +5941,13 @@ mod tests {
         assert!(saw_traversal_window);
 
         // Adversarial controls: Fail status and non-Flex XML MUST fail closed!
-        assert!(decode(
-            "flex/statement",
+        assert!(read(
+            Reader::FlexStatement, "flex/statement",
             "",
             b"<FlexStatementResponse><Status>Fail</Status><ErrorCode>1012</ErrorCode></FlexStatementResponse>"
         )
         .is_err());
-        assert!(decode("flex/statement", "", b"<OtherXml />").is_err());
+        assert!(read(Reader::FlexStatement, "flex/statement", "", b"<OtherXml />").is_err());
 
         // Positive inception proof: keeper-signed `AccountInformation dateOpened="20261204"` with
         // `fromDate="20260101" <= dateOpened` proves full history from account inception AND empty
@@ -5926,7 +5968,7 @@ mod tests {
 </FlexStatement>
 </FlexStatements>
 </FlexQueryResponse>"#;
-        let evs_inc = decode("flex/statement", "", with_date_opened).expect("decode inception xml");
+        let evs_inc = read(Reader::FlexStatement, "flex/statement", "", with_date_opened).expect("decode inception xml");
         assert!(
             evs_inc.iter().any(|ev| matches!(
                 ev,
@@ -5959,7 +6001,7 @@ mod tests {
 </FlexStatement>
 </FlexStatements>
 </FlexQueryResponse>"#;
-        let evs_old = decode("flex/statement", "", older_account).expect("decode older acct xml");
+        let evs_old = read(Reader::FlexStatement, "flex/statement", "", older_account).expect("decode older acct xml");
         assert!(
             evs_old.iter().any(|ev| matches!(
                 ev,
@@ -5991,7 +6033,7 @@ mod tests {
 </FlexStatements>
 </FlexQueryResponse>"#;
         let evs_base =
-            decode("flex/statement", "", live_base_summary).expect("decode base summary");
+            read(Reader::FlexStatement, "flex/statement", "", live_base_summary).expect("decode base summary");
         assert!(
             evs_base.iter().any(|ev| matches!(
                 ev,
@@ -6027,7 +6069,7 @@ mod tests {
 </FlexStatement>
 </FlexStatements>
 </FlexQueryResponse>"#;
-        let evs_multi = decode("flex/statement", "", multi_ccy_base_summary).expect("decode multi");
+        let evs_multi = read(Reader::FlexStatement, "flex/statement", "", multi_ccy_base_summary).expect("decode multi");
         assert!(
             !evs_multi
                 .iter()

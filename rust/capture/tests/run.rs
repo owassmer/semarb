@@ -153,13 +153,13 @@ fn c1_wire_order_bounds_real_pmus_buy_short_coinbase_kalshi_and_declarative_venu
             &ev,
         );
     }
-    for ev in codec::pmus::decode("rest/activities", "pmus-acct", 1, &pmus_bytes)
+    for ev in codec::declared_frame("polymarket-us", "rest/activities", "pmus-acct", 1, &pmus_bytes)
         .expect("decode PMUS activities")
     {
         view.apply(cut, mk_stamp(cut), &ev);
         cut += 1;
     }
-    for ev in codec::pmus::decode(
+    for ev in codec::declared_frame("polymarket-us", 
         "rest/markets",
         "",
         1,
@@ -170,7 +170,7 @@ fn c1_wire_order_bounds_real_pmus_buy_short_coinbase_kalshi_and_declarative_venu
         view.apply(cut, mk_stamp(cut), &ev);
         cut += 1;
     }
-    for ev in codec::kalshi::decode(
+    for ev in codec::declared_frame("kalshi", 
         "rest/series",
         "",
         1,
@@ -181,7 +181,7 @@ fn c1_wire_order_bounds_real_pmus_buy_short_coinbase_kalshi_and_declarative_venu
         view.apply(cut, mk_stamp(cut), &ev);
         cut += 1;
     }
-    for ev in codec::kalshi::decode(
+    for ev in codec::declared_frame("kalshi", 
         "rest/events",
         "",
         1,
@@ -192,7 +192,7 @@ fn c1_wire_order_bounds_real_pmus_buy_short_coinbase_kalshi_and_declarative_venu
         view.apply(cut, mk_stamp(cut), &ev);
         cut += 1;
     }
-    for ev in codec::coinbase::decode(
+    for ev in codec::declared_frame("coinbase", 
         "rest/products",
         "",
         1,
@@ -211,7 +211,7 @@ fn c1_wire_order_bounds_real_pmus_buy_short_coinbase_kalshi_and_declarative_venu
         .expect("read BIP-20DEC30-CDE fixture"),
     )
     .expect("parse CDE fixture");
-    for ev in codec::coinbase::decode(
+    for ev in codec::declared_frame("coinbase", 
         "rest/product",
         "",
         1,
@@ -232,7 +232,7 @@ fn c1_wire_order_bounds_real_pmus_buy_short_coinbase_kalshi_and_declarative_venu
         .expect("parse tx summary");
     let mut publish_tier = |view: &mut view::View, summary: &serde_json::Value| {
         let receipt = cut;
-        for ev in codec::coinbase::decode(
+        for ev in codec::declared_frame("coinbase", 
             "rest/transaction_summary",
             "cb-acct",
             1,

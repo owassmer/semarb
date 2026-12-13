@@ -85,8 +85,9 @@ mod tests {
                 binary_sha256: [1; 32],
             })
             .unwrap();
+        intake::fixture::declare(&writer, &["kalshi"]);
         let mut hot = ExecutionJournal::live(&dir, None, None).unwrap();
-        assert_eq!(hot.desk().view().cut_u64(), 1);
+        assert_eq!(hot.desk().view().cut_u64(), 2);
         let rows: Value = serde_json::from_str(include_str!("../bin/zstar/eth_leg.json")).unwrap();
         for (i, wall_ns) in [1797046100000000000, 1797046099000000000]
             .into_iter()
@@ -116,7 +117,7 @@ mod tests {
             hot.receive(true).unwrap().unwrap();
         }
         let mut cold = ExecutionJournal::open(&dir, None, None).unwrap();
-        assert_eq!(cold.catch_up().unwrap(), 3);
+        assert_eq!(cold.catch_up().unwrap(), 4);
         assert_eq!(hot.receipt().unwrap(), cold.receipt().unwrap());
         assert_eq!(
             hot.desk().counts().by_channel,

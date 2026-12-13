@@ -28,6 +28,7 @@ fn public_frontier_publication_requires_open_claim_and_original_image() -> Resul
         ));
         let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).unwrap();
         writer.blob_store().put(&bytes).unwrap();
+        intake::fixture::declare(&writer, &["governing-document", "issuer_document", "kalshi"]);
         let put = |when, origin: &str, channel: &str, body: &[u8]| {
             append(
                 &writer,
@@ -120,7 +121,8 @@ fn public_frontier_publication_requires_open_claim_and_original_image() -> Resul
             assert_eq!(read["ordinary_grades"], json!([0]), "{read}");
             let (_, _, due) = plan.advance_rolling(&mut journal)?;
             let manifest = recorded_observation(journal.desk(), due.ok_or("no projected issue")?)?;
-            assert!(manifest.evidence_seqs.contains(&0));
+            // The primary climate record follows the three declarations at the head of the tape.
+            assert!(manifest.evidence_seqs.contains(&3));
             assert_eq!(manifest.domain.claims().count(), 1);
             assert!(manifest
                 .observation

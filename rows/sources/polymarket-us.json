@@ -1,6 +1,21 @@
 {
   "schema_version": 1,
   "origin": "polymarket-us",
+  "readers": {
+    "rest/balances": "polymarket-us.balances",
+    "rest/activities": "polymarket-us.activities",
+    "rest/events": "polymarket-us.events_or_markets",
+    "rest/events_open": "polymarket-us.events_or_markets",
+    "rest/events_closed": "polymarket-us.events_or_markets",
+    "rest/markets": "polymarket-us.events_or_markets",
+    "rest/book": "polymarket-us.book",
+    "rest/orders": "polymarket-us.orders",
+    "rest/order": "polymarket-us.orders",
+    "rest/positions": "polymarket-us.positions",
+    "rest/incentives": "polymarket-us.incentives",
+    "ws/markets": "polymarket-us.ws_markets",
+    "ws/private": "polymarket-us.ws_private"
+  },
   "terms": [
     {
       "id": "pmus.taker_fee_api_straight",

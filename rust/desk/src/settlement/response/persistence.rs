@@ -1064,7 +1064,7 @@ mod tests {
             }],
             rows: vec![vec![0], vec![1]],
         };
-        let mut f = Fold::new();
+        let mut f = Fold::declared().expect("checked-in declarations");
         let start = msg["msg"]["ts_ms"].as_u64().unwrap() * 1_000_000 - 20_000_000;
         let stamp = Stamp {
             wall_ns: start,

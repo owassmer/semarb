@@ -58,7 +58,10 @@ fn decode_ntp_short_ns(bytes: &[u8]) -> u128 {
     secs * 1_000_000_000u128 + ((frac * 1_000_000_000u128) >> 16)
 }
 
-/// Perform one validated NTPv4 exchange against `addr` (e.g. `"time.cloudflare.com:123"`).
+/// The UDP port NTP servers listen on (RFC 5905, section 7.2).
+pub const PORT: u16 = 123;
+
+/// Perform one validated NTPv4 exchange against `addr` (a host and [`PORT`]).
 pub fn query(addr: &str, timeout: Duration) -> io::Result<NtpReading> {
     let target: SocketAddr = addr
         .to_socket_addrs()?

@@ -778,6 +778,16 @@ pub struct FeedManifestSpec {
     pub ws_streams: Vec<WsStreamSpec>,
     pub brokerage_session: Option<BrokerageSessionSpec>,
     pub governing_roots: Vec<GoverningRootSpec>,
+    pub ntp_servers: Vec<NtpServerSpec>,
+}
+
+/// An NTP server a recorder reads its clock offset from, inside [`FeedManifestSpec`]. The port
+/// is the protocol's own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NtpServerSpec {
+    /// The channel the server's replies are recorded on.
+    pub channel: String,
+    pub host: String,
 }
 
 /// Either an authenticated remote host mapping, or the exact issuer entity

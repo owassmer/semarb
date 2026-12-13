@@ -22,7 +22,7 @@ pub(in crate::economic) fn original(depth: bool) -> View {
 }
 
 pub(in crate::economic) fn atlanta(depth: bool, two_dates: bool) -> View {
-    let mut f = Fold::new();
+    let mut f = Fold::declared().expect("checked-in declarations");
     f.load_default_venue_terms().unwrap();
     let body = include_bytes!("fixtures/atl-public.json");
     assert_eq!(

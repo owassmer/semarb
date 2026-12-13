@@ -38,6 +38,7 @@ fn tape() -> (PathBuf, TapeWriter) {
         tape::clock::now().monotonic_ns
     ));
     let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("writer");
+    intake::fixture::declare(&writer, &["ibkr", "polymarket-us"]);
     (dir, writer)
 }
 
@@ -167,6 +168,7 @@ fn retention_receipts_do_not_replace_the_market_path() {
     config.rolling_segment_bytes = Some(1);
     config.compact_rolling = false;
     let writer = TapeWriter::open(&dir, config).expect("writer");
+    intake::fixture::declare(&writer, &["ibkr", "polymarket-us"]);
     let frames = history();
     append(&writer, "ibkr", &frames[9]);
     let book: Value = serde_json::from_str(include_str!(
@@ -198,7 +200,7 @@ fn retention_receipts_do_not_replace_the_market_path() {
     let mut local = ShadowReplay::open(&dir, None, None).expect("local");
     assert_eq!(
         local.advance_to(cut).expect_err("missing market path"),
-        "expected sequence 1, received 4"
+        "expected sequence 3, received 6"
     );
     assert!(local.evaluate().is_err());
     let mut restored = ShadowReplay::open(&dir, Some(&archive), None).expect("archive");

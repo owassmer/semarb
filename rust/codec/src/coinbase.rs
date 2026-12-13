@@ -53,34 +53,88 @@ fn quote_currency_of(channel: &str, product_id: &str) -> Result<String, DecodeEr
     Ok(suffix.to_owned())
 }
 
-pub fn decode(
+/// The messages a Coinbase channel carries, bound by declaration (`"coinbase.<name>"`,
+/// [`crate::Codecs`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Reader {
+    /// Public market-data WebSocket envelopes (level2, ticker, market trades).
+    MarketWs,
+    Accounts,
+    Products,
+    Fills,
+    Orders,
+    Transactions,
+    TransactionSummary,
+    FcmBalance,
+    CfmPositions,
+    CfmMarginWindow,
+    CfmSweeps,
+    WsUser,
+}
+
+impl Reader {
+    pub fn named(name: &str) -> Option<Self> {
+        Some(match name {
+            "market_ws" => Self::MarketWs,
+            "accounts" => Self::Accounts,
+            "products" => Self::Products,
+            "fills" => Self::Fills,
+            "orders" => Self::Orders,
+            "transactions" => Self::Transactions,
+            "transaction_summary" => Self::TransactionSummary,
+            "fcm_balance" => Self::FcmBalance,
+            "cfm_positions" => Self::CfmPositions,
+            "cfm_margin_window" => Self::CfmMarginWindow,
+            "cfm_sweeps" => Self::CfmSweeps,
+            "ws_user" => Self::WsUser,
+            _ => return None,
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::MarketWs => "market_ws",
+            Self::Accounts => "accounts",
+            Self::Products => "products",
+            Self::Fills => "fills",
+            Self::Orders => "orders",
+            Self::Transactions => "transactions",
+            Self::TransactionSummary => "transaction_summary",
+            Self::FcmBalance => "fcm_balance",
+            Self::CfmPositions => "cfm_positions",
+            Self::CfmMarginWindow => "cfm_margin_window",
+            Self::CfmSweeps => "cfm_sweeps",
+            Self::WsUser => "ws_user",
+        }
+    }
+}
+
+/// Decode one Coinbase payload as the message its declaration names.
+pub(crate) fn read(
+    reader: Reader,
     channel: &str,
     account: &str,
     stream_id: u64,
     payload: &[u8],
 ) -> Result<Vec<Event>, DecodeError> {
-    if matches!(channel, "ws/market" | "ws/advanced") {
+    if reader == Reader::MarketWs {
         return market::decode(channel, stream_id, payload);
     }
     let val: Value = serde_json::from_slice(payload)
         .map_err(|err| DecodeError::new(ORIGIN, channel, format!("json: {err}")))?;
-    match channel {
-        "rest/accounts" => decode_accounts(channel, account, &val),
-        "rest/products" | "rest/product" => decode_products(channel, &val),
-        "rest/fills" => decode_fills(channel, account, &val),
-        "rest/orders" | "rest/order" => decode_orders(channel, account, &val),
-        "rest/transactions" => decode_transactions(channel, account, &val),
-        "rest/transaction_summary" => decode_transaction_summary(channel, account, &val),
-        "rest/fcm_balance" | "rest/balance_summary" => decode_fcm_balance(channel, account, &val),
-        "rest/cfm_positions" => decode_cfm_positions(channel, account, &val),
-        "rest/cfm_margin_window" => decode_cfm_margin_window(channel, account, &val),
-        "rest/cfm_sweeps" => decode_cfm_sweeps(channel, account, &val),
-        "ws/user" => decode_ws_user(channel, account, &val),
-        other => Err(DecodeError::new(
-            ORIGIN,
-            other,
-            format!("unsupported Coinbase channel {other:?}"),
-        )),
+    match reader {
+        Reader::MarketWs => market::decode(channel, stream_id, payload),
+        Reader::Accounts => decode_accounts(channel, account, &val),
+        Reader::Products => decode_products(channel, &val),
+        Reader::Fills => decode_fills(channel, account, &val),
+        Reader::Orders => decode_orders(channel, account, &val),
+        Reader::Transactions => decode_transactions(channel, account, &val),
+        Reader::TransactionSummary => decode_transaction_summary(channel, account, &val),
+        Reader::FcmBalance => decode_fcm_balance(channel, account, &val),
+        Reader::CfmPositions => decode_cfm_positions(channel, account, &val),
+        Reader::CfmMarginWindow => decode_cfm_margin_window(channel, account, &val),
+        Reader::CfmSweeps => decode_cfm_sweeps(channel, account, &val),
+        Reader::WsUser => decode_ws_user(channel, account, &val),
     }
 }
 
@@ -1340,6 +1394,11 @@ fn decode_ws_user(channel: &str, account: &str, val: &Value) -> Result<Vec<Event
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Read a standalone payload as the checked-in declarations bind its channel.
+    fn decode(channel: &str, account: &str, stream_id: u64, payload: &[u8]) -> Result<Vec<Event>, DecodeError> {
+        crate::declared_frame(ORIGIN, channel, account, stream_id, payload)
+    }
 
     #[test]
     fn product_assets_and_unified_book_are_separate_names() {

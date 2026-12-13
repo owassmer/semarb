@@ -64,7 +64,7 @@ fn run(rows: &[Record]) -> Fold {
 }
 
 fn run_after(rows: &[Record], start: usize, days: u64) -> Fold {
-    let mut fold = Fold::new();
+    let mut fold = Fold::declared().expect("checked-in declarations");
     fold.load_default_venue_terms().unwrap();
     for (i, r) in rows.iter().enumerate() {
         let n = u64::try_from(i).unwrap();

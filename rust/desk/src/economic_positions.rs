@@ -678,7 +678,7 @@ mod tests {
 
     fn source_fold() -> Fold {
         let raw = include_bytes!("../../../rows/sources/polymarket-us.json");
-        let mut fold = Fold::new();
+        let mut fold = Fold::declared().expect("checked-in declarations");
         fold.load_venue_terms_bytes(raw)
             .expect("source declarations");
         let stamp = Stamp {

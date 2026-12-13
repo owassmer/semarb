@@ -78,6 +78,7 @@ use crate::terms::FeedManifestSpec;
 use crate::terms::FeedPriority;
 use crate::terms::GoverningRootKind;
 use crate::terms::GoverningRootSpec;
+use crate::terms::NtpServerSpec;
 use crate::terms::KeyQuery;
 use crate::terms::KeyRows;
 use crate::terms::LifecycleQuery;
@@ -1079,7 +1080,7 @@ record!(OrderEndpointConfig { transport, default_host, ack_channel, idempotency_
 record!(RateQuotaSpec { permits_per_sec, burst, cancel_reserve });
 record!(SharedBookMirrorRule { canonical_suffix, mirror_suffix, full_payout });
 record!(CashHistorySpec { balance_stream, supports_genesis_from_api, required_streams, unfiltered_paths, position_inventory_stream });
-record!(FeedManifestSpec { unauthenticated_ws_messages_per_sec, rest_host, public_rest_host, poll_interval_secs, rest_endpoints, ws_streams, brokerage_session, governing_roots });
+record!(FeedManifestSpec { unauthenticated_ws_messages_per_sec, rest_host, public_rest_host, poll_interval_secs, rest_endpoints, ws_streams, brokerage_session, governing_roots, ntp_servers });
 record!(CapitalEnvironmentSpec { statement_entity, hosts, domain });
 record!(Window { run_id, began, stream, roster, request, id, end });
 choice!(RateSource {
@@ -1109,6 +1110,7 @@ record!(RestEndpointSpec { channel, path, key_query, host_kind, require_auth, au
 record!(WsStreamSpec { channel, default_hosts, server_override_key, path, subprotocol, auth_mode, shards, chunk_size, max_symbols_per_connection, max_subs_per_connection, grammar, global_channels, authed_channels, uses_discovered_symbols, wait_for_symbols });
 record!(BrokerageSessionSpec { channel, max_depth_subs, max_top_subs, market_data_type, account_summary_tags, execution_lookback_days, refresh_interval_secs, discovery_queries });
 record!(GoverningRootSpec { name, kind, every_n_cycles, min_interval_ms });
+record!(NtpServerSpec { channel, host });
 choice!(UnderlyingDomain {
     0 => NonNegative,
     1 => FullLine,

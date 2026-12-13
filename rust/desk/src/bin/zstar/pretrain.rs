@@ -116,7 +116,9 @@ impl Page {
         };
         // Isolated pages have no receipt-ordered world state. Preserve the
         // declaration and label as separate typed events.
-        let result = Fold::new().take_projected(&frame, |_| false);
+        let result = Fold::declared()
+            .map_err(|e| e.to_string())?
+            .take_projected(&frame, |_| false);
         if let Some(e) = result.decode_error {
             return Err(e.to_string());
         }

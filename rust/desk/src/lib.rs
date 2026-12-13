@@ -1020,6 +1020,7 @@ mod keeper_projection_tests {
             .as_nanos();
         let dir = std::env::temp_dir().join(format!("semarb-keeper-only-{nanos}"));
         let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("create tape");
+        intake::fixture::declare(&writer, &["issuer", "kalshi"]);
         // 1. Authenticated Kalshi balance & fills + public MVE lifecycle chatter & book snapshot.
         writer
             .append(Record::Frame {
@@ -1082,7 +1083,7 @@ mod keeper_projection_tests {
 
         let mut keeper = Desk::open_view_only_with_rolling_limit(&dir, 0).expect("open keeper");
         let (total_recs, skipped_pub) = keeper.catch_up_keeper_only().expect("keeper catch_up");
-        assert_eq!(total_recs, 4);
+        assert_eq!(total_recs, 6);
         assert_eq!(total_recs, full.counts().records);
         assert_eq!(
             skipped_pub, 2,
@@ -1115,12 +1116,12 @@ mod keeper_projection_tests {
         let writer = TapeWriter::open(&dir,TapeConfig::unbounded()).unwrap();
         let begin = |run_id| Record::Began {run_id, monotonic_clock: "test".into(), binary_sha256: [1;32]};
         let balance = || Record::Frame {stream_id:1,origin:"kalshi".into(), channel:"rest/balance".into(), account:"acct-1".into(), direction:Direction::In,kind:0,payload:br#"{"balance":1234,"portfolio_value":0}"#.to_vec()};
-        for record in [begin(1), Record::Word { said:"test".into(), at:"test".into(),given_in:"test".into(),acting:vec!["kalshi".into(),"other".into()], withdrawn_bound: None }, balance(),begin(2),balance()] {
+        for record in [begin(1), Record::Word { said:"test".into(), at:"test".into(),given_in:"test".into(),acting:vec!["kalshi".into(),"other".into()], withdrawn_bound: None }, intake::fixture::readers("kalshi"), balance(),begin(2),intake::fixture::readers("kalshi"),balance()] {
             writer.append(record).unwrap();
         }
         writer.close("done").unwrap();
         let mut desk = Desk::open_view_only(&dir).unwrap();
-        desk.catch_up_limit(3).unwrap();
+        desk.catch_up_limit(4).unwrap();
         assert_eq!(desk.missing_cash_origins(),["other"]);
         desk.catch_up_limit(1).unwrap();
         assert_eq!(desk.missing_cash_origins(),["kalshi","other"]);
@@ -1152,6 +1153,7 @@ mod keeper_projection_tests {
                 tape::clock::now().monotonic_ns
             ));
             let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).unwrap();
+            intake::fixture::declare(&writer, &["polymarket-us"]);
             for i in 0..pages.len() {
                 let index = if reverse { pages.len() - 1 - i } else { i };
                 writer

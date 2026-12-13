@@ -262,7 +262,7 @@ mod tests {
                     monotonic_ns: seq,
                     wall_ns: 1_797_134_400_000_000_000 + seq,
                 };
-                for ev in codec::decode_frame(origin, channel, "", 1, payload)
+                for ev in codec::declared_frame(origin, channel, "", 1, payload)
                     .map_err(|e| e.to_string())?
                 {
                     full.apply(seq, stamp, &ev);

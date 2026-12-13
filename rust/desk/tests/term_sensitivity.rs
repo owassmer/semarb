@@ -223,7 +223,7 @@ fn load_pmus_fixture() -> PmusFixture {
     for page in &pages {
         let bytes = evidence::read(page);
         // Decode market declarations via `intake::Fold` frame path!
-        let mut fold = intake::Fold::new();
+        let mut fold = intake::Fold::declared().expect("checked-in declarations");
         let env = tape::record::Envelope {
             seq: tape::record::Seq(1),
             stamp: tape::clock::Stamp {
@@ -374,7 +374,7 @@ fn load_kalshi_fixture() -> KalshiFixture {
     let dir = "20261205T0700Z/kalshi";
     let mut base_events = Vec::new();
     let fold_kalshi = |ch: &str, bytes: Vec<u8>, dst: &mut Vec<Event>| {
-        let mut fold = intake::Fold::new();
+        let mut fold = intake::Fold::declared().expect("checked-in declarations");
         let env = tape::record::Envelope {
             seq: tape::record::Seq(1),
             stamp: tape::clock::Stamp {
@@ -509,7 +509,7 @@ struct CoinbaseFixture {
 fn load_coinbase_fixture() -> CoinbaseFixture {
     let mut base_events = Vec::new();
     let fold_json = |ch: &str, acct: &str, bytes: Vec<u8>, dst: &mut Vec<Event>| {
-        let mut fold = intake::Fold::new();
+        let mut fold = intake::Fold::declared().expect("checked-in declarations");
         let env = tape::record::Envelope {
             seq: tape::record::Seq(1),
             stamp: tape::clock::Stamp {
@@ -1285,7 +1285,7 @@ fn eval_ibkr(
     ask_px: &str,
 ) -> EvalSnapshot {
     // Fold real binary IBKR TWS protobuf frame through production `intake::Fold -> codec::ibkr -> View`!
-    let mut fold = intake::Fold::new();
+    let mut fold = intake::Fold::declared().expect("checked-in declarations");
     for ev in intake::terms::decode_venue_terms(ibkr_terms_json).expect("ibkr terms") {
         fold.view_mut().apply(
             0,
@@ -1648,7 +1648,7 @@ fn replay_posting_formula(
     posting_kind: &str,
     source_identity: PostingSourceIdentity,
 ) -> PostingFormulaReplay {
-    let mut fold = intake::Fold::new();
+    let mut fold = intake::Fold::declared().expect("checked-in declarations");
     fold.load_venue_terms_bytes(raw_terms)
         .expect("decode posting declaration");
     let mut retained = BTreeSet::new();
@@ -1814,7 +1814,7 @@ fn pmus_resolution_identity_controls(payload: &[u8]) {
             },
         })
     };
-    let mut fold = intake::Fold::new();
+    let mut fold = intake::Fold::declared().expect("checked-in declarations");
     let decoded = take(&mut fold, 1, payload);
     assert!(decoded.decode_error.is_none(), "{:?}", decoded.decode_error);
     let original = fold
@@ -1926,7 +1926,7 @@ fn pmus_resolution_identity_controls(payload: &[u8]) {
                 resolution.remove(field);
             }
         }
-        let mut incomplete = intake::Fold::new();
+        let mut incomplete = intake::Fold::declared().expect("checked-in declarations");
         let error = take(
             &mut incomplete,
             1,
@@ -2370,7 +2370,7 @@ fn native_term_controls(kalshi: &[u8], ibkr: &[u8]) -> BTreeSet<String> {
     .unwrap();
     let payload = serde_json::to_vec(&lifecycle["payload"]).unwrap();
     let payout = |raw| {
-        let mut fold = intake::Fold::new();
+        let mut fold = intake::Fold::declared().expect("checked-in declarations");
         fold.load_venue_terms_bytes(raw).unwrap();
         replay_frames(&mut fold, "kalshi", &[("ws/v2", &payload)]);
         let v = fold.view();
@@ -2387,7 +2387,7 @@ fn native_term_controls(kalshi: &[u8], ibkr: &[u8]) -> BTreeSet<String> {
 
     let id = "ibkr.cfbtc_trading_close";
     let close = |raw: &[u8]| {
-        let mut fold = intake::Fold::new();
+        let mut fold = intake::Fold::declared().expect("checked-in declarations");
         fold.load_venue_terms_bytes(raw).unwrap();
         let term = fold.view().venue_terms()[&("ibkr".to_owned(), id.to_owned())].clone();
         let citation = &term.provenance[0];
@@ -2417,7 +2417,7 @@ fn native_term_controls(kalshi: &[u8], ibkr: &[u8]) -> BTreeSet<String> {
     let series = |raw: &[u8], event: bool| {
         let receipt = receipts.iter().find(|r| r["event"] == event).unwrap();
         let data: Vec<u8> = serde_json::from_value(receipt["data"].clone()).unwrap();
-        let mut fold = intake::Fold::new();
+        let mut fold = intake::Fold::declared().expect("checked-in declarations");
         fold.load_venue_terms_bytes(raw).unwrap();
         replay_frames(&mut fold, "ibkr", &[("tws/v228", &data)]);
         let listing = fold
@@ -4045,7 +4045,7 @@ fn all_venue_terms_verify_provenance_and_pass_term_by_term_mutation_sensitivity(
             frame("ibkr","flex/statement","",3,200,statement),
         ];
         let eval = |raw: &[u8]| {
-            let mut fold = intake::Fold::new();
+            let mut fold = intake::Fold::declared().expect("checked-in declarations");
             fold.load_venue_terms_bytes(raw).unwrap();
             let decls = intake::terms::decode_venue_terms(&ibkr_raw).unwrap();
             let mut retained = BTreeSet::new();

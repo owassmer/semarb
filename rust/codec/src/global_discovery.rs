@@ -298,7 +298,14 @@ pub fn decode_polymarket_intl(channel: &str, payload: &[u8]) -> Result<Vec<Event
 
 /// Decode OKX public REST v5 `market/tickers` and `public/mark-price` responses into exact top-of-book
 /// `BookSnapshot` (preserving real `bidSz` and `askSz`) plus `last` / `markPx` `StreamTick`s.
-pub fn decode_okx(channel: &str, stream_id: u64, payload: &[u8]) -> Result<Vec<Event>, DecodeError> {
+/// `mark_price` is the declared message: a `public/mark-price` response rather than a
+/// `market/tickers` one.
+pub fn decode_okx(
+    mark_price: bool,
+    channel: &str,
+    stream_id: u64,
+    payload: &[u8],
+) -> Result<Vec<Event>, DecodeError> {
     const ORIGIN: &str = "okx";
     let val: Value = serde_json::from_slice(payload)
         .map_err(|e| DecodeError::new(ORIGIN, channel, format!("invalid json: {e}")))?;
@@ -331,7 +338,7 @@ pub fn decode_okx(channel: &str, stream_id: u64, payload: &[u8]) -> Result<Vec<E
             .filter(|&ms| ms > 0)
             .map(|ms| unix_millis_instant(ORIGIN, ms));
 
-        if channel == "rest/mark_price_swap" {
+        if mark_price {
             let mark_unit = match inst_id.split('-').nth(1) {
                 Some(qccy) => unit_for_code(qccy),
                 None => pure_unit(),
@@ -559,7 +566,7 @@ mod tests {
         )));
 
         let okx_raw = br#"{"code":"0","data":[{"instType":"SPOT","instId":"BTC-USDT","last":"47550.6","askPx":"47550.7","askSz":"0.14065648","bidPx":"47550.6","bidSz":"0.20554293","ts":"1797060873663"}],"msg":""}"#;
-        let oevs = decode_okx("rest/tickers_spot", 1, okx_raw).expect("okx ok");
+        let oevs = decode_okx(false, "rest/tickers_spot", 1, okx_raw).expect("okx ok");
         assert!(oevs.iter().any(|ev| matches!(
             ev,
             Event::BookSnapshot { origin, extent: BookExtent::Top, bids, asks, .. }
@@ -567,7 +574,7 @@ mod tests {
                 && bids.len() == 1 && bids[0].price == q("47550.6")
                 && asks.len() == 1 && asks[0].price == q("47550.7")
         )));
-        assert!(decode_okx("rest/tickers_spot", 1, br#"{"code":"50001","data":[]}"#).is_err());
+        assert!(decode_okx(false, "rest/tickers_spot", 1, br#"{"code":"50001","data":[]}"#).is_err());
 
         let kraken_raw = br#"{"error":[],"result":{"XXBTZUSD":{"a":["47515.30000","1","1.000"],"b":["47515.20000","1","1.000"],"c":["47515.20000","0.09550988"]}}}"#;
         let kevs = decode_kraken("rest/ticker", 2, kraken_raw).expect("kraken ok");

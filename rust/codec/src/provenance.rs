@@ -89,13 +89,16 @@ pub fn load_scoped_bundle(
     for path in paths {
         let mut payload = fs::read(&path).map_err(|e| error(format!("{}: {e}", path.display())))?;
         let mut events = crate::terms::decode_venue_terms(&payload)?;
-        let Some(Event::VenueTermDeclared(first)) = events.first() else {
-            return Err(error(format!(
-                "{} has no term declarations",
-                path.display()
-            )));
-        };
-        let origin = first.origin.clone();
+        // The document states its origin. A declaration with no terms still binds its origin's
+        // codec (`crate::Codecs::declare`).
+        let origin = serde_json::from_slice::<serde_json::Value>(&payload)
+            .map_err(|e| error(format!("{}: {e}", path.display())))?
+            .get("origin")
+            .and_then(serde_json::Value::as_str)
+            .filter(|o| !o.is_empty())
+            .ok_or_else(|| error(format!("{} names no origin", path.display())))?
+            .to_owned();
+        crate::Codecs::default().declare(&payload)?;
         if events
             .iter()
             .any(|event| !matches!(event, Event::VenueTermDeclared(term) if term.origin == origin))
@@ -126,7 +129,10 @@ pub fn load_scoped_bundle(
                 if terms.len() != permitted.len() {
                     return Err(error("ambiguous public declaration".into()));
                 }
-                if terms.is_empty() {
+                // A declaration left with no public term still binds its origin's readers, so
+                // it is recorded: how a frame is read never depends on which terms are public.
+                // Only a document that then states nothing at all is left off the tape.
+                if permitted.is_empty() && doc.get("readers").is_none() {
                     continue;
                 }
                 payload = serde_json::to_vec(&doc).map_err(|e| error(e.to_string()))?;
@@ -135,7 +141,7 @@ pub fn load_scoped_bundle(
         }
         bundle.frames.push(SourceFrame {
             origin,
-            channel: "venue/terms".to_owned(),
+            channel: crate::DECLARATIONS.to_owned(),
             payload,
         });
         bundle.declarations.extend(events);

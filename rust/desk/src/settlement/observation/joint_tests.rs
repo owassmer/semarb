@@ -33,6 +33,8 @@ fn native_joint_issue_binds_every_book_and_replays_the_original_law() -> Result<
         tape::clock::now().monotonic_ns
     ));
     let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).unwrap();
+    // The venue's own declaration is among its settlement frames; the cited documents' is not.
+    intake::fixture::declare(&writer, &["governing-document"]);
     let append = |wall_ns, record| {
         let seq = writer.next_seq().0;
         assert_eq!(

@@ -263,7 +263,7 @@ fn cancellation_evidence_preserves_partial_unknown_and_late_execution_exposure()
         create["fill_count"] = json!(prior_filled);
         apply(
             &mut view,
-            codec::kalshi::decode(
+            codec::declared_frame("kalshi", 
                 "rest/order",
                 account,
                 0,
@@ -284,7 +284,7 @@ fn cancellation_evidence_preserves_partial_unknown_and_late_execution_exposure()
         let bytes = serde_json::to_vec(&cancel).expect("cancel");
         apply(
             &mut view,
-            codec::kalshi::decode("rest/order", account, 0, &bytes).expect("cancel ack"),
+            codec::declared_frame("kalshi", "rest/order", account, 0, &bytes).expect("cancel ack"),
         );
         assert_recorded_cancellation_needs_closure(&view, account, client, &cancel);
         let order = &view
@@ -303,7 +303,7 @@ fn cancellation_evidence_preserves_partial_unknown_and_late_execution_exposure()
 
         apply(
             &mut view,
-            codec::kalshi::decode("rest/order", account, 0, &bytes).expect("duplicate cancel"),
+            codec::declared_frame("kalshi", "rest/order", account, 0, &bytes).expect("duplicate cancel"),
         );
         assert_eq!(
             view.account("kalshi", account, &usd())
@@ -314,7 +314,7 @@ fn cancellation_evidence_preserves_partial_unknown_and_late_execution_exposure()
         );
         apply(
             &mut view,
-            codec::kalshi::decode(
+            codec::declared_frame("kalshi", 
                 "rest/order",
                 account,
                 0,
@@ -357,7 +357,7 @@ fn cancellation_evidence_preserves_partial_unknown_and_late_execution_exposure()
             .remove("client_order_id");
         apply(
             &mut view,
-            codec::kalshi::decode(
+            codec::declared_frame("kalshi", 
                 "rest/order",
                 account,
                 0,
@@ -379,7 +379,7 @@ fn cancellation_evidence_preserves_partial_unknown_and_late_execution_exposure()
     // The older generic terminal/None representation cannot preserve an exact zero merely
     // because an earlier snapshot said zero, especially when canceled and prior quantities differ.
     let mut view = View::new();
-    for event in codec::kalshi::decode(
+    for event in codec::declared_frame("kalshi", 
         "rest/order",
         account,
         0,
@@ -424,7 +424,7 @@ fn cancellation_evidence_preserves_partial_unknown_and_late_execution_exposure()
         .orders[order_id]
         .filled
         .is_none());
-    for event in codec::kalshi::decode(
+    for event in codec::declared_frame("kalshi", 
         "rest/order",
         account,
         0,
@@ -456,7 +456,7 @@ fn cancellation_evidence_preserves_partial_unknown_and_late_execution_exposure()
         .as_object_mut()
         .expect("object")
         .remove("ts_ms");
-    assert!(codec::kalshi::decode(
+    assert!(codec::declared_frame("kalshi", 
         "rest/order",
         account,
         0,
@@ -465,7 +465,7 @@ fn cancellation_evidence_preserves_partial_unknown_and_late_execution_exposure()
     .is_err());
     let mut rejected = original_cancel;
     rejected["error"] = json!({"code":"request_timeout"});
-    assert!(codec::kalshi::decode(
+    assert!(codec::declared_frame("kalshi", 
         "rest/order",
         account,
         0,
@@ -520,7 +520,7 @@ fn replay_reviewer_kalshi_demo_capture_through_our_stack() {
     let bal_01 = serde_json::to_vec(&exchanges[0]["response_body"]).expect("bal1");
     apply(
         &mut view,
-        codec::kalshi::decode("rest/balance", account, 1, &bal_01).expect("decode #01 balance"),
+        codec::declared_frame("kalshi", "rest/balance", account, 1, &bal_01).expect("decode #01 balance"),
     );
     assert!(
         view.account_term_scalar(
@@ -543,11 +543,11 @@ fn replay_reviewer_kalshi_demo_capture_through_our_stack() {
     let mkt_02 = serde_json::to_vec(&exchanges[1]["response_body"]).expect("mkt2");
     apply(
         &mut view,
-        codec::kalshi::decode("rest/markets", "", 1, &mkt_02).expect("decode #02 markets"),
+        codec::declared_frame("kalshi", "rest/markets", "", 1, &mkt_02).expect("decode #02 markets"),
     );
     apply(
         &mut view,
-        codec::kalshi::decode(
+        codec::declared_frame("kalshi", 
             "rest/series",
             "",
             1,
@@ -557,7 +557,7 @@ fn replay_reviewer_kalshi_demo_capture_through_our_stack() {
     );
     apply(
         &mut view,
-        codec::kalshi::decode(
+        codec::declared_frame("kalshi", 
             "rest/events",
             "",
             1,
@@ -630,7 +630,7 @@ fn replay_reviewer_kalshi_demo_capture_through_our_stack() {
     let rsp_04 = serde_json::to_vec(&exchanges[3]["response_body"]).expect("rsp4");
     apply(
         &mut view,
-        codec::kalshi::decode("rest/order", account, 0, &rsp_04).expect("decode #04 V2 create ack"),
+        codec::declared_frame("kalshi", "rest/order", account, 0, &rsp_04).expect("decode #04 V2 create ack"),
     );
     assert_eq!(
         view.exchange_order_id_for("kalshi", account, &cid_04)
@@ -643,7 +643,7 @@ fn replay_reviewer_kalshi_demo_capture_through_our_stack() {
     let rsp_05 = serde_json::to_vec(&exchanges[4]["response_body"]).expect("rsp5");
     apply(
         &mut view,
-        codec::kalshi::decode("rest/order", account, 0, &rsp_05).expect("decode #05 get order"),
+        codec::declared_frame("kalshi", "rest/order", account, 0, &rsp_05).expect("decode #05 get order"),
     );
     assert_eq!(view.open_reserves().len(), 1);
 
@@ -665,7 +665,7 @@ fn replay_reviewer_kalshi_demo_capture_through_our_stack() {
     let rsp_07 = serde_json::to_vec(&exchanges[6]["response_body"]).expect("rsp7");
     apply(
         &mut view,
-        codec::kalshi::decode("rest/order", account, 0, &rsp_07).expect("decode #07 V2 cancel ack"),
+        codec::declared_frame("kalshi", "rest/order", account, 0, &rsp_07).expect("decode #07 V2 cancel ack"),
     );
     assert_eq!(
         view.open_reserves().len(),
@@ -683,11 +683,11 @@ fn replay_reviewer_kalshi_demo_capture_through_our_stack() {
     let ser_09 = serde_json::to_vec(&exchanges[8]["response_body"]).expect("ser9");
     apply(
         &mut view,
-        codec::kalshi::decode("rest/series", "", 1, &ser_09).expect("decode #09 series"),
+        codec::declared_frame("kalshi", "rest/series", "", 1, &ser_09).expect("decode #09 series"),
     );
     apply(
         &mut view,
-        codec::kalshi::decode(
+        codec::declared_frame("kalshi", 
             "rest/events",
             "",
             1,
@@ -698,12 +698,12 @@ fn replay_reviewer_kalshi_demo_capture_through_our_stack() {
     let mkt_15 = serde_json::to_vec(&exchanges[14]["response_body"]).expect("mkt15");
     apply(
         &mut view,
-        codec::kalshi::decode("rest/markets", "", 1, &mkt_15).expect("decode #15 market"),
+        codec::declared_frame("kalshi", "rest/markets", "", 1, &mkt_15).expect("decode #15 market"),
     );
     let ob_10 = serde_json::to_vec(&exchanges[9]["response_body"]).expect("ob10");
     apply(
         &mut view,
-        codec::kalshi::decode("rest/orderbook:KXTEMPNYCHS-26DEC1002-T38.99", "", 1, &ob_10)
+        codec::declared_frame("kalshi", "rest/orderbook:KXTEMPNYCHS-26DEC1002-T38.99", "", 1, &ob_10)
             .expect("decode #10 rest orderbook"),
     );
 
@@ -722,17 +722,17 @@ fn replay_reviewer_kalshi_demo_capture_through_our_stack() {
     let rsp_11 = serde_json::to_vec(&exchanges[10]["response_body"]).expect("rsp11");
     apply(
         &mut view,
-        codec::kalshi::decode("rest/order", account, 0, &rsp_11).expect("decode #11 V2 IOC ack"),
+        codec::declared_frame("kalshi", "rest/order", account, 0, &rsp_11).expect("decode #11 V2 IOC ack"),
     );
     let fills_13 = serde_json::to_vec(&exchanges[12]["response_body"]).expect("fills13");
     apply(
         &mut view,
-        codec::kalshi::decode("rest/fills", account, 0, &fills_13).expect("decode #13 fills"),
+        codec::declared_frame("kalshi", "rest/fills", account, 0, &fills_13).expect("decode #13 fills"),
     );
     let bal_12 = serde_json::to_vec(&exchanges[11]["response_body"]).expect("bal12");
     apply(
         &mut view,
-        codec::kalshi::decode("rest/balance", account, 0, &bal_12).expect("decode #12 balance"),
+        codec::declared_frame("kalshi", "rest/balance", account, 0, &bal_12).expect("decode #12 balance"),
     );
 
     // Exact fee equality & exact balance tie-out on the real Kalshi demo fill:
@@ -798,7 +798,7 @@ fn replay_reviewer_kalshi_demo_capture_through_our_stack() {
     let mkt_18 = serde_json::to_vec(&exchanges[17]["response_body"]).expect("mkt18");
     apply(
         &mut view,
-        codec::kalshi::decode("rest/markets", "", 1, &mkt_18).expect("decode #18 market"),
+        codec::declared_frame("kalshi", "rest/markets", "", 1, &mkt_18).expect("decode #18 market"),
     );
     assert!(
         !view.check_shard_funded(
@@ -856,7 +856,7 @@ fn replay_rust_custodian_kalshi_demo_capture_through_our_stack() {
     // Balance before ($99.9679 shard 0, $0.0000 shards 1..4)
     apply(
         &mut view,
-        codec::kalshi::decode(
+        codec::declared_frame("kalshi", 
             "rest/balance",
             account,
             1,
@@ -867,7 +867,7 @@ fn replay_rust_custodian_kalshi_demo_capture_through_our_stack() {
     // Series & event for KXUSDZAR15M and KXNBAREB
     apply(
         &mut view,
-        codec::kalshi::decode(
+        codec::declared_frame("kalshi", 
             "rest/series",
             "",
             1,
@@ -877,7 +877,7 @@ fn replay_rust_custodian_kalshi_demo_capture_through_our_stack() {
     );
     apply(
         &mut view,
-        codec::kalshi::decode(
+        codec::declared_frame("kalshi", 
             "rest/event",
             "",
             1,
@@ -887,7 +887,7 @@ fn replay_rust_custodian_kalshi_demo_capture_through_our_stack() {
     );
     apply(
         &mut view,
-        codec::kalshi::decode(
+        codec::declared_frame("kalshi", 
             "rest/series",
             "",
             1,
@@ -897,7 +897,7 @@ fn replay_rust_custodian_kalshi_demo_capture_through_our_stack() {
     );
     apply(
         &mut view,
-        codec::kalshi::decode(
+        codec::declared_frame("kalshi", 
             "rest/events",
             "",
             1,
@@ -907,7 +907,7 @@ fn replay_rust_custodian_kalshi_demo_capture_through_our_stack() {
     );
     apply(
         &mut view,
-        codec::kalshi::decode(
+        codec::declared_frame("kalshi", 
             "rest/markets",
             "",
             1,
@@ -950,7 +950,7 @@ fn replay_rust_custodian_kalshi_demo_capture_through_our_stack() {
         );
         apply(
             &mut view,
-            codec::kalshi::decode(
+            codec::declared_frame("kalshi", 
                 "rest/order",
                 account,
                 0,
@@ -987,7 +987,7 @@ fn replay_rust_custodian_kalshi_demo_capture_through_our_stack() {
         );
         apply(
             &mut view,
-            codec::kalshi::decode(
+            codec::declared_frame("kalshi", 
                 "rest/order",
                 account,
                 0,
@@ -1231,7 +1231,7 @@ fn cancel_all_resting_demo_orders(
 }
 
 fn fold_tape_fresh(dir: &Path) -> (Fold, usize) {
-    let mut fold = Fold::new();
+    let mut fold = Fold::declared().expect("checked-in declarations");
     fold.load_venue_terms_dir(&repo_root().join("rows/sources"))
         .expect("load venue terms");
     let mut reader = TapeReader::open(dir).expect("open tape reader");

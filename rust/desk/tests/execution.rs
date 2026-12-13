@@ -23,6 +23,7 @@ fn tape() -> (Tape, TapeWriter) {
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     let w = TapeWriter::open(&p, TapeConfig::unbounded()).unwrap();
+    intake::fixture::declare(&w, &["kalshi"]);
     (Tape(p), w)
 }
 fn frame(channel: &str, account: &str, payload: Vec<u8>) -> Record {
@@ -332,7 +333,7 @@ fn one_reserved_order_does_not_own_the_rest_of_its_listing() {
     let listing = Agreement::of(Scoped::of(b"kalshi market", ticker.as_bytes()));
     let usd = Asset::of(Scoped::of(b"asset", b"USD"));
     let account = "keeper";
-    let mut fold = intake::Fold::new();
+    let mut fold = intake::Fold::declared().expect("checked-in declarations");
     let apply = |v: &mut View, e| {
         let cut = v.cut_u64();
         v.apply(

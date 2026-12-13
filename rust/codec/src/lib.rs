@@ -4,6 +4,7 @@
 //! floating-point parsing (`serde_json/arbitrary_precision`), and zero silent numeric defaults.
 
 pub mod accounting;
+pub mod codecs;
 pub mod coinbase;
 pub mod delivery;
 pub mod global_discovery;
@@ -25,8 +26,13 @@ pub mod sources;
 pub mod terms;
 
 use std::fmt;
+use std::sync::Arc;
 
 use view::Event;
+
+#[cfg(feature = "test-fixtures")]
+pub use codecs::LOOPBACK_DECLARATION;
+pub use codecs::{declared, declared_frame, CaptureRecord, Codecs, Reader, DECLARATIONS};
 
 /// Frame `kind` value marking the final page of a complete cursor-to-EOF history traversal
 /// starting from page 1 (`eof == true` / empty cursor). This diagnostic alone establishes no
@@ -65,71 +71,6 @@ impl fmt::Display for DecodeError {
 
 impl std::error::Error for DecodeError {}
 
-/// Decode one inbound wire frame from `(origin, channel, account, stream_id)` into canonical
-/// domain events.
-pub fn decode_frame(
-    origin: &str,
-    channel: &str,
-    account: &str,
-    stream_id: u64,
-    payload: &[u8],
-) -> Result<Vec<Event>, DecodeError> {
-    if origin == provenance::DOCUMENT_ORIGIN {
-        if channel.is_empty() {
-            return Err(DecodeError::new(
-                origin,
-                channel,
-                "missing archived document identity",
-            ));
-        }
-        return Ok(vec![view::RetainedSourceDocument::from_bytes(
-            exact::name::Source::of(exact::name::Scoped::of(
-                origin.as_bytes(),
-                channel.as_bytes(),
-            )),
-            payload.to_vec(),
-        )
-        .into_event()]);
-    }
-    if channel == "venue/terms" {
-        return terms::decode_venue_terms(payload);
-    }
-    if channel == "http/governing_root" {
-        return sources::decode_governing_root_summary(origin, channel, payload);
-    }
-    if origin == "capture" && channel == "runtime/streams" {
-        return Ok(Vec::new());
-    }
-    let events = match origin {
-        #[cfg(feature = "test-fixtures")]
-        "loopback-test-issuer" => loopback_fixture::decode(channel, payload),
-        "kalshi" => kalshi::decode(channel, account, stream_id, payload).map(|mut events| {
-            kalshi::record_fill_positions(&mut events);
-            events
-        }),
-        "kalshi-margin" => kalshi::decode_margin(channel, account, stream_id, payload),
-        "polymarket-us" => pmus::decode(channel, account, stream_id, payload),
-        "coinbase" => coinbase::decode(channel, account, stream_id, payload),
-        "ibkr" => ibkr::decode(channel, account, payload),
-        "ibkr-public" => ibkr_public::decode(channel, account, payload),
-        "deribit" => global_discovery::decode_deribit(channel, payload),
-        "polymarket-intl" => global_discovery::decode_polymarket_intl(channel, payload),
-        "okx" => global_discovery::decode_okx(channel, stream_id, payload),
-        "kraken" => global_discovery::decode_kraken(channel, stream_id, payload),
-        "cloudflare_ntp" | "nws" | "bls" | "sec_edgar" | "issuer" | "issuer_document" => {
-            sources::decode(origin, channel, payload)
-        }
-        other => Err(DecodeError::new(
-            other,
-            channel,
-            format!("unrecognized origin {other:?}"),
-        )),
-    }?;
-    Ok(with_account_sources(
-        origin, channel, account, payload, events,
-    ))
-}
-
 // Stateful and stateless protocol decoders must both bind the original keeper bytes.
 // Never retain a reconstructed event in place of its source frame.
 fn with_account_sources(
@@ -167,6 +108,9 @@ fn with_account_sources(
 /// 100% venue-agnostic and bit-identical between live capture and cold tape replay.
 #[derive(Default)]
 pub struct SessionDecoder {
+    /// Origin-to-codec bindings of the run being read ([`Codecs`]). Shared, so per-stream
+    /// decoders of one run read one map.
+    codecs: Arc<Codecs>,
     tws_v228: ibkr::IbkrSessionFold,
     /// Per-stream Kalshi `ws/v2` `use_yes_price` subscription flag captured strictly from
     /// outbound `Direction::Out` `cmd == "subscribe"` frames (defaults to `false` = NO-price mode).
@@ -185,8 +129,38 @@ impl SessionDecoder {
     ) -> Option<(exact::name::Agreement, exact::schema::BookExtent)> {
         self.tws_v228.retired_subscription.take()
     }
+    /// A decoder that learns its bindings from the tape: the declarations recorded in each run,
+    /// or, for runs from before declarations named codecs, the recorder record ([`Self::began`]).
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A decoder bound to stated codecs from the start: those of the bundle a recorder loaded,
+    /// or the checked-in declarations for standalone fixtures ([`declared`]).
+    pub fn with_codecs(codecs: Arc<Codecs>) -> Self {
+        Self {
+            codecs,
+            ..Self::default()
+        }
+    }
+
+    pub fn codecs(&self) -> &Arc<Codecs> {
+        &self.codecs
+    }
+
+    /// Take the origin bindings `stated` holds, as a declaration read ahead of this session's
+    /// frames would.
+    pub fn extend_codecs(&mut self, stated: &Codecs) {
+        Arc::make_mut(&mut self.codecs).extend(stated);
+    }
+
+    /// A run began under the recorder binary with this digest. Where a record states what that
+    /// binary wrote, those bindings govern the run; the run's own declarations add to them.
+    pub fn began(&mut self, recorder_sha256: &[u8; 32]) -> Result<(), DecodeError> {
+        if let Some(recorded) = Codecs::recorded(recorder_sha256)? {
+            self.codecs = Arc::new(recorded);
+        }
+        Ok(())
     }
 
     /// Correlate native requests to their own tape coordinates. Without
@@ -209,13 +183,14 @@ impl SessionDecoder {
         stream_id: u64,
         payload: &[u8],
     ) -> Vec<(exact::name::Agreement, exact::schema::BookExtent)> {
-        if origin == "ibkr" && channel == "tws/v228" {
+        let reader = self.codecs.reader(origin, channel).map(|(reader, _)| reader);
+        if reader == Ok(Reader::Ibkr(ibkr::Reader::Tws)) {
             return self
                 .tws_v228
                 .on_outbound(stream_id, payload)
                 .into_iter()
                 .collect();
-        } else if origin == "kalshi" && channel == "ws/v2" {
+        } else if reader == Ok(Reader::Kalshi(kalshi::Reader::Ws)) {
             if let Ok(val) = serde_json::from_slice::<serde_json::Value>(payload) {
                 let params = &val["params"];
                 let command = val["cmd"].as_str();
@@ -286,10 +261,13 @@ impl SessionDecoder {
     ) -> Result<(Vec<Event>, Option<delivery::TradeDelivery>), DecodeError> {
         self.tws_v228.reportable = None;
         self.tws_v228.retired_subscription = None;
-        if channel == "tws/v228" {
-            if origin != "ibkr" {
-                return Err(DecodeError::new(origin, channel, "TWS origin mismatch"));
-            }
+        if channel == DECLARATIONS {
+            let events = terms::decode_venue_terms(payload)?;
+            Arc::make_mut(&mut self.codecs).declare(payload)?;
+            return Ok((events, None));
+        }
+        let (reader, parameter) = self.codecs.reader(origin, channel)?;
+        if reader == Reader::Ibkr(ibkr::Reader::Tws) {
             let events = self
                 .tws_v228
                 .decode_inbound(channel, account, stream_id, payload)?;
@@ -298,10 +276,12 @@ impl SessionDecoder {
                 None,
             ));
         }
-        if origin == "kalshi" && channel == "ws/v2" {
+        if reader == Reader::Kalshi(kalshi::Reader::Ws) {
             let use_yes_price = matches!(self.kalshi_use_yes_price.get(&stream_id), Some(true));
             let mut trade = None;
-            let events = kalshi::decode_delivery(
+            let events = kalshi::read(
+                kalshi::Reader::Ws,
+                parameter,
                 channel,
                 account,
                 stream_id,
@@ -314,7 +294,9 @@ impl SessionDecoder {
                 trade,
             ));
         }
-        decode_frame(origin, channel, account, stream_id, payload).map(|events| (events, None))
+        self.codecs
+            .decode(origin, channel, account, stream_id, payload)
+            .map(|events| (events, None))
     }
 }
 
@@ -326,6 +308,7 @@ impl SessionDecoder {
 /// for every mixed, account/custody, lifecycle, determination, settlement, error, or unrecognized
 /// frame with its exact original bytes and identity intact.
 pub fn frame_is_rolling_market_data(
+    codecs: &Codecs,
     origin: &str,
     channel: &str,
     account: &str,
@@ -345,14 +328,14 @@ pub fn frame_is_rolling_market_data(
     // High-frequency non-executable global price-discovery quote polls (Deribit options/futures,
     // OKX spot/swap tickers & mark prices, Kraken spot tickers) route cleanly to rolling
     // `SACOL001` segments so permanent `ledger_*` stays focused on custody/governing/account state.
-    if matches!(origin, "deribit" | "okx" | "kraken") {
+    if matches!(codecs.reader(origin, channel), Ok((reader, _)) if reader.is_discovery_quote()) {
         return true;
     }
     if matches!(
         channel,
         "rest/rfqs" | "rest/incentives" | "rest/margin_trades"
     ) {
-        return match decode_frame(origin, channel, account, 0, payload) {
+        return match codecs.decode(origin, channel, account, 0, payload) {
             Ok(events) => events.iter().all(|ev| !ev.is_permanent()),
             Err(_) => false,
         };
@@ -364,7 +347,7 @@ pub fn frame_is_rolling_market_data(
     if let Some(fast) = fast_ws_is_rolling(channel, payload) {
         return fast;
     }
-    match decode_frame(origin, channel, account, 0, payload) {
+    match codecs.decode(origin, channel, account, 0, payload) {
         Ok(events) => events.iter().all(|ev| !ev.is_permanent()),
         Err(_) => false,
     }
@@ -584,21 +567,21 @@ mod tests {
     fn kalshi_ws_lifecycle_milestone_and_cfb_decode_without_drops() {
         // event_lifecycle links event -> series
         let ev_frame = br#"{"type":"event_lifecycle","sid":5,"seq":8,"msg":{"event_ticker":"KXQUICK-26DEC09","series_ticker":"KXQUICK","collateral_return_type":"MECNET"}}"#;
-        let evs = decode_frame("kalshi", "ws/v2", "", 1, ev_frame).expect("event_lifecycle");
+        let evs = declared_frame("kalshi", "ws/v2", "", 1, ev_frame).expect("event_lifecycle");
         assert!(matches!(evs.as_slice(), [Event::AgreementTerms { .. }]));
 
         // milestone_updated with real measured score emits StreamTick with true score (never ts!),
         // and pure status milestone emits LifecycleSignal.
         let ms_score_frame = br#"{"type":"milestone_updated","sid":5,"seq":11,"msg":{"milestone_id":"m-1","last_updated_ts_us":1796140552100001,"milestone":{"category":"Sports","details":{"home_score":24}}}}"#;
         let ms_score =
-            decode_frame("kalshi", "ws/v2", "", 1, ms_score_frame).expect("milestone score");
+            declared_frame("kalshi", "ws/v2", "", 1, ms_score_frame).expect("milestone score");
         assert!(matches!(
             ms_score.as_slice(),
             [Event::StreamTick { stream_label, value, valid_at: Some(_), .. }]
             if stream_label == "Sports" && *value == q("24")
         ));
         let ms_frame = br#"{"type":"milestone_updated","sid":5,"seq":12,"msg":{"milestone_id":"m-2","last_updated_ts_us":1796140552100001,"milestone":{"category":"Sports"}}}"#;
-        let ms = decode_frame("kalshi", "ws/v2", "", 1, ms_frame).expect("milestone_updated");
+        let ms = declared_frame("kalshi", "ws/v2", "", 1, ms_frame).expect("milestone_updated");
         assert!(matches!(
             ms.as_slice(),
             [Event::LifecycleSignal { detail, effective_at: Some(_), .. }] if detail == "Sports"
@@ -606,7 +589,7 @@ mod tests {
 
         // market_lifecycle_v2 determined -> preliminary Determination using settlement_value
         let det_frame = br#"{"type":"market_lifecycle_v2","msg":{"event_type":"determined","market_ticker":"KXBTC-1","result":"yes","settlement_value":"1.0000"}}"#;
-        let det = decode_frame("kalshi", "ws/v2", "", 1, det_frame).expect("determined");
+        let det = declared_frame("kalshi", "ws/v2", "", 1, det_frame).expect("determined");
         assert!(matches!(
             det.as_slice(),
             [Event::Determination { preliminary: true, value, .. }] if *value == q("1.0000")
@@ -614,7 +597,7 @@ mod tests {
 
         // market_lifecycle_v2 settled -> SettlementFinalized
         let set_frame = br#"{"type":"market_lifecycle_v2","msg":{"event_type":"settled","market_ticker":"KXBTC-1","settled_ts":1796155200}}"#;
-        let set = decode_frame("kalshi", "ws/v2", "", 1, set_frame).expect("settled");
+        let set = declared_frame("kalshi", "ws/v2", "", 1, set_frame).expect("settled");
         assert!(matches!(
             set.as_slice(),
             [Event::SettlementFinalized { .. }]
@@ -622,7 +605,7 @@ mod tests {
 
         // cfbenchmarks_value uses value_usd and source_ts_ms -> orthogonal StreamTick
         let cfb_frame = br#"{"type":"cfbenchmarks_value","msg":{"index_id":"BRTI","value_usd":"94123.45","source_ts_ms":1796155200500}}"#;
-        let cfb = decode_frame("kalshi", "ws/v2", "", 1, cfb_frame).expect("cfb");
+        let cfb = declared_frame("kalshi", "ws/v2", "", 1, cfb_frame).expect("cfb");
         assert!(matches!(
             cfb.as_slice(),
             [Event::StreamTick { value, valid_at: Some(_), .. }] if *value == q("94123.45")
@@ -630,7 +613,7 @@ mod tests {
 
         // WS error frame must fail explicitly rather than silently dropping
         let err_frame = br#"{"type":"error","msg":{"code":6,"msg":"Already subscribed"}}"#;
-        assert!(decode_frame("kalshi", "ws/v2", "", 1, err_frame).is_err());
+        assert!(declared_frame("kalshi", "ws/v2", "", 1, err_frame).is_err());
     }
 
     #[test]
@@ -640,7 +623,7 @@ mod tests {
             {"order_id":"o1","ticker":"KX-1","action":"buy","side":"no","yes_price_dollars":"0.60","no_price_dollars":"0.40","initial_count_fp":"5","fill_count_fp":"0","status":"resting"},
             {"order_id":"o2","ticker":"KX-1","action":"sell","side":"no","yes_price_dollars":"0.60","no_price_dollars":"0.40","initial_count_fp":"5","fill_count_fp":"2","status":"executed"}
         ]}"#;
-        let evs = decode_frame("kalshi", "rest/orders", "k", 0, k_orders).expect("kalshi orders");
+        let evs = declared_frame("kalshi", "rest/orders", "k", 0, k_orders).expect("kalshi orders");
         assert_eq!(evs.len(), 2);
         assert!(matches!(
             &evs[0],
@@ -659,7 +642,7 @@ mod tests {
             {"id":"p2","marketSlug":"slug-1","intent":"ORDER_INTENT_SELL_SHORT","price":{"value":"0.40"},"quantity":"10","cumQuantity":"10","state":"ORDER_STATE_FILLED"}
         ]}"#;
         let pevs =
-            decode_frame("polymarket-us", "rest/orders", "p", 0, pmus_orders).expect("pmus orders");
+            declared_frame("polymarket-us", "rest/orders", "p", 0, pmus_orders).expect("pmus orders");
         assert_eq!(pevs.len(), 2);
         assert!(matches!(
             &pevs[0],
@@ -677,7 +660,7 @@ mod tests {
         ));
 
         let pmus_trade = br#"{"trade":{"marketSlug":"slug-1","price":{"value":"0.52"},"quantity":"4","tradeId":"t1","side":"ORDER_SIDE_BUY"}}"#;
-        let tevs = decode_frame("polymarket-us", "ws/markets", "", 2, pmus_trade).expect("trade");
+        let tevs = declared_frame("polymarket-us", "ws/markets", "", 2, pmus_trade).expect("trade");
         assert!(matches!(
             tevs.as_slice(),
             [Event::TradePrint { side: Some(Side::Buy), price, qty, .. }]
@@ -685,7 +668,7 @@ mod tests {
         ));
 
         let pmus_err = br#"{"error":{"code":400,"message":"bad request"}}"#;
-        assert!(decode_frame("polymarket-us", "ws/markets", "", 2, pmus_err).is_err());
+        assert!(declared_frame("polymarket-us", "ws/markets", "", 2, pmus_err).is_err());
     }
 
     #[test]
@@ -694,7 +677,7 @@ mod tests {
             {"side":"bid","price_level":"94000.00","new_quantity":"1.25"},
             {"side":"offer","price_level":"94001.00","new_quantity":"0"}
         ]}]}"#;
-        let evs = decode_frame("coinbase", "ws/advanced", "", 9, l2).expect("coinbase l2");
+        let evs = declared_frame("coinbase", "ws/advanced", "", 9, l2).expect("coinbase l2");
         assert_eq!(evs.len(), 1);
         let Event::BookUpdates {
             stream_id,
@@ -717,7 +700,7 @@ mod tests {
         // size_in_quote converts quote size / price to base qty and emits -commission posting
         // alongside position posting/inputs and private documentary provenance.
         let fills = br#"{"fills":[{"trade_id":"t9","order_id":"o9","product_id":"BTC-USD","side":"BUY","price":"100000.00","size":"50.00","size_in_quote":true,"commission":"0.25","trade_time":"2026-12-09T20:00:00Z"}]}"#;
-        let fevs = decode_frame("coinbase", "rest/fills", "cb", 0, fills).expect("cb fills");
+        let fevs = declared_frame("coinbase", "rest/fills", "cb", 0, fills).expect("cb fills");
         assert!(fevs.iter().any(|e| matches!(
             e,
             Event::CashPosting { amount, .. } if *amount == q("-0.25")
@@ -737,7 +720,7 @@ mod tests {
 
         // Coinbase ticker emits Top extent with real bid/ask sizes
         let ticker = br#"{"channel":"ticker","sequence_num":43,"events":[{"type":"update","tickers":[{"product_id":"BTC-USD","best_bid":"94000","best_bid_quantity":"0.5","best_ask":"94001","best_ask_quantity":"0.75"}]}]}"#;
-        let tevs = decode_frame("coinbase", "ws/advanced", "", 9, ticker).expect("cb ticker");
+        let tevs = declared_frame("coinbase", "ws/advanced", "", 9, ticker).expect("cb ticker");
         assert!(matches!(
             tevs.as_slice(),
             [Event::BookSnapshot { extent: BookExtent::Top, bids, asks, .. }]
@@ -747,23 +730,23 @@ mod tests {
         // IBKR CancelAccountSummary encodes msg_id 263 + field 1 varint req_id
         let cancel = ibkr::encode_cancel_account_summary(7);
         assert_eq!(cancel, vec![0, 0, 1, 7, 0x08, 7]);
-        assert!(decode_frame("ibkr", "tws/v228", "U1", 0, &[0, 0, 3, 231]).is_err());
+        assert!(declared_frame("ibkr", "tws/v228", "U1", 0, &[0, 0, 3, 231]).is_err());
 
         // NTP rejects stratum 0 / invalid mode and accepts valid Mode=4 Stratum=3
         let mut bad_ntp = [0u8; 48];
-        assert!(decode_frame("cloudflare_ntp", "udp/123", "", 0, &bad_ntp).is_err());
+        assert!(declared_frame("cloudflare_ntp", "ntp/v4", "", 0, &bad_ntp).is_err());
         bad_ntp[0] = 0x24; // LI=0, VN=4, Mode=4 (Server)
         bad_ntp[1] = 3; // Stratum 3
         let secs: u32 = 2_208_988_800 + 1_796_000_000;
         bad_ntp[40..44].copy_from_slice(&secs.to_be_bytes());
         bad_ntp[44..48].copy_from_slice(&0x8000_0000u32.to_be_bytes()); // +0.5s
-        let ntp = decode_frame("cloudflare_ntp", "udp/123", "", 0, &bad_ntp).expect("valid ntp");
+        let ntp = declared_frame("cloudflare_ntp", "ntp/v4", "", 0, &bad_ntp).expect("valid ntp");
         assert!(matches!(ntp.as_slice(), [Event::ClockReading { .. }]));
 
         // Live PMUS WS trade frame carries `quantity` as a `{value, currency}` object and `taker.side`
         let pmus_tr = br#"{"requestId":"tr-sub-1","subscriptionType":"SUBSCRIPTION_TYPE_TRADE","trade":{"marketSlug":"tec-mls-winner-2026-11-07-stl","price":{"value":"0.1000","currency":"USD"},"quantity":{"value":"5.0000","currency":"USD"},"tradeTime":"2026-12-10T01:06:44.450587083Z","maker":{"side":"ORDER_SIDE_BUY"},"taker":{"side":"ORDER_SIDE_SELL"},"id":"E7S9RMRG7688","state":"TRADE_STATE_NEW"}}"#;
         let pmus_ev =
-            decode_frame("polymarket-us", "ws/markets", "", 1, pmus_tr).expect("pmus ws trade");
+            declared_frame("polymarket-us", "ws/markets", "", 1, pmus_tr).expect("pmus ws trade");
         assert!(matches!(
             pmus_ev.as_slice(),
             [Event::TradePrint { side: Some(Side::Sell), price, qty, trade_id, .. }]
@@ -776,10 +759,12 @@ mod tests {
         // Pure L2 / ticker / trade on WS channels -> rolling-eligible
         let k_delta = br#"{"type":"orderbook_delta","sid":1,"seq":2,"msg":{"market_ticker":"KX-1","price_dollars":"0.45","delta_fp":"10","side":"yes"}}"#;
         assert!(frame_is_rolling_market_data(
+            &declared().expect("checked-in declarations"),
             "kalshi", "ws/v2", "", 1, k_delta
         ));
         let cb_l2 = br#"{"channel":"l2_data","sequence_num":42,"events":[{"type":"update","product_id":"BTC-USD","updates":[{"side":"bid","price_level":"94000.00","new_quantity":"1.25"}]}]}"#;
         assert!(frame_is_rolling_market_data(
+            &declared().expect("checked-in declarations"),
             "coinbase",
             "ws/advanced",
             "",
@@ -788,6 +773,7 @@ mod tests {
         ));
         let pmus_tr = br#"{"requestId":"tr-sub-1","subscriptionType":"SUBSCRIPTION_TYPE_TRADE","trade":{"marketSlug":"tec-mls-winner-2026-11-07-stl","price":{"value":"0.1000","currency":"USD"},"quantity":{"value":"5.0000","currency":"USD"},"tradeTime":"2026-12-10T01:06:44.450587083Z","maker":{"side":"ORDER_SIDE_BUY"},"taker":{"side":"ORDER_SIDE_SELL"},"id":"E7S9RMRG7688","state":"TRADE_STATE_NEW"}}"#;
         assert!(frame_is_rolling_market_data(
+            &declared().expect("checked-in declarations"),
             "polymarket-us",
             "ws/markets",
             "",
@@ -798,6 +784,7 @@ mod tests {
         // Permanent domain events arriving on the SAME WS channel -> MUST stay permanent!
         let k_lifecycle = br#"{"type":"market_lifecycle_v2","msg":{"event_type":"determined","market_ticker":"KXBTC-1","result":"yes","settlement_value":"1.0000"}}"#;
         assert!(!frame_is_rolling_market_data(
+            &declared().expect("checked-in declarations"),
             "kalshi",
             "ws/v2",
             "",
@@ -806,19 +793,23 @@ mod tests {
         ));
         let k_cfb = br#"{"type":"cfbenchmarks_value","msg":{"index_id":"BRTI","value_usd":"94123.45","source_ts_ms":1796155200500}}"#;
         assert!(!frame_is_rolling_market_data(
+            &declared().expect("checked-in declarations"),
             "kalshi", "ws/v2", "", 1, k_cfb
         ));
         let k_ev = br#"{"type":"event_lifecycle","sid":5,"seq":8,"msg":{"event_ticker":"KXQUICK-26DEC09","series_ticker":"KXQUICK","collateral_return_type":"MECNET"}}"#;
         assert!(!frame_is_rolling_market_data(
+            &declared().expect("checked-in declarations"),
             "kalshi", "ws/v2", "", 1, k_ev
         ));
         // Error / unrecognized WS frames -> fail-closed Permanent!
         let k_err = br#"{"type":"error","msg":{"code":6,"msg":"Already subscribed"}}"#;
         assert!(!frame_is_rolling_market_data(
+            &declared().expect("checked-in declarations"),
             "kalshi", "ws/v2", "", 1, k_err
         ));
         // REST / account / series / IBKR / NTP / history-complete -> ALWAYS Permanent!
         assert!(!frame_is_rolling_market_data(
+            &declared().expect("checked-in declarations"),
             "kalshi",
             "rest/series",
             "",
@@ -826,6 +817,7 @@ mod tests {
             b"{}"
         ));
         assert!(!frame_is_rolling_market_data(
+            &declared().expect("checked-in declarations"),
             "kalshi",
             "ws/v2",
             "",
@@ -839,11 +831,11 @@ mod tests {
         // Kalshi: incentives, positions, historical_cutoff, subaccount_balances, account_limits,
         // WS fill, market_position, user_order, communications RFQ/quote, pyth_value
         let k_inc = br#"{"incentive_programs":[{"id":"p1","market_ticker":"KX-1","period_reward":900000,"target_size_fp":"1000","discount_factor_bps":5000}]}"#;
-        let evs = decode_frame("kalshi", "rest/incentives", "", 0, k_inc).expect("k incentives");
+        let evs = declared_frame("kalshi", "rest/incentives", "", 0, k_inc).expect("k incentives");
         assert_eq!(evs.len(), 1);
 
         let k_pos = br#"{"market_positions":[{"ticker":"KX-1","position_fp":"12.5","market_exposure_dollars":"5.00","realized_pnl_dollars":"1.25"}]}"#;
-        let evs = decode_frame("kalshi", "rest/positions", "k", 0, k_pos).expect("k positions");
+        let evs = declared_frame("kalshi", "rest/positions", "k", 0, k_pos).expect("k positions");
         assert!(matches!(
             evs.as_slice(),
             [Event::PositionAttested { qty, .. }] if *qty == q("12.5")
@@ -851,14 +843,14 @@ mod tests {
 
         let k_cut = br#"{"market_settled_ts":"2026-12-01T00:00:00Z","trades_created_ts":"2026-12-01T00:00:00Z"}"#;
         assert_eq!(
-            decode_frame("kalshi", "rest/historical_cutoff", "k", 0, k_cut)
+            declared_frame("kalshi", "rest/historical_cutoff", "k", 0, k_cut)
                 .expect("cutoff")
                 .len(),
             1
         );
 
         let k_sub = br#"{"subaccount_balances":[{"subaccount_number":0,"balance":"22.6911"},{"subaccount_number":1,"balance":"5.0000"}]}"#;
-        let evs = decode_frame("kalshi", "rest/subaccount_balances", "k", 0, k_sub).expect("sub");
+        let evs = declared_frame("kalshi", "rest/subaccount_balances", "k", 0, k_sub).expect("sub");
         let balances: Vec<_> = evs
             .iter()
             .filter_map(|event| {
@@ -896,7 +888,7 @@ mod tests {
 
         let k_lim = br#"{"read_limit":20,"write_limit":10}"#;
         assert_eq!(
-            decode_frame("kalshi", "rest/account_limits", "k", 0, k_lim)
+            declared_frame("kalshi", "rest/account_limits", "k", 0, k_lim)
                 .expect("limits")
                 .len(),
             1
@@ -904,20 +896,24 @@ mod tests {
 
         let k_rfq = br#"{"type":"rfq_created","msg":{"id":"rfq-1","market_ticker":"KX-1","contracts_fp":"50","target_cost_dollars":"25.00"}}"#;
         assert!(frame_is_rolling_market_data(
+            &declared().expect("checked-in declarations"),
             "kalshi", "ws/v2", "k", 1, k_rfq
         ));
         let k_qexec = br#"{"type":"quote_executed","msg":{"quote_id":"q-1","rfq_id":"rfq-1","market_ticker":"KX-1"}}"#;
         assert!(!frame_is_rolling_market_data(
+            &declared().expect("checked-in declarations"),
             "kalshi", "ws/v2", "k", 1, k_qexec
         ));
         let k_pyth = br#"{"type":"pyth_value","msg":{"underlying_ticker":"BTC","value_usd":"95000.50","source_ts_ms":1796155200500}}"#;
         assert!(!frame_is_rolling_market_data(
+            &declared().expect("checked-in declarations"),
             "kalshi", "ws/v2", "k", 1, k_pyth
         ));
 
         // PMUS: private WS (rfqCreated rolling vs orderSubscriptionUpdate & positionSubscription permanent)
         let p_rfq = br#"{"rfqEvent":{"rfqCreated":{"rfq":{"id":"r1","symbol":"slug-1","qtyDecimal":"10"}}}}"#;
         assert!(frame_is_rolling_market_data(
+            &declared().expect("checked-in declarations"),
             "polymarket-us",
             "ws/private",
             "p",
@@ -926,31 +922,33 @@ mod tests {
         ));
         let p_pos = br#"{"positionSubscription":{"marketSlug":"slug-1","afterPosition":{"netPositionDecimal":"5.50","cost":{"value":"2.75"}}}}"#;
         assert!(!frame_is_rolling_market_data(
+            &declared().expect("checked-in declarations"),
             "polymarket-us",
             "ws/private",
             "p",
             1,
             p_pos
         ));
-        let evs = decode_frame("polymarket-us", "ws/private", "p", 1, p_pos).expect("p pos");
+        let evs = declared_frame("polymarket-us", "ws/private", "p", 1, p_pos).expect("p pos");
         assert!(matches!(
             evs.as_slice(),
             [Event::PositionAttested { qty, .. }] if *qty == q("5.50")
         ));
         let p_halt = br#"{"marketData":{"marketSlug":"slug-1","bids":[],"offers":[],"state":"MARKET_STATE_HALTED"}}"#;
         assert!(!frame_is_rolling_market_data(
+            &declared().expect("checked-in declarations"),
             "polymarket-us",
             "ws/markets",
             "p",
             1,
             p_halt
         ));
-        let evs = decode_frame("polymarket-us", "ws/markets", "p", 1, p_halt).expect("p halt");
+        let evs = declared_frame("polymarket-us", "ws/markets", "p", 1, p_halt).expect("p halt");
         assert_eq!(evs.len(), 2);
 
         // Coinbase: cfm_positions, cfm_margin_window HTTP 403, ws/advanced market_trades, ws/user
         let cb_pos = br#"{"positions":[{"product_id":"BIP-20DEC30-CDE","side":"SHORT","number_of_contracts":"2","avg_entry_price":"95000","unrealized_pnl":"-12.50"}]}"#;
-        let evs = decode_frame("coinbase", "rest/cfm_positions", "cb", 0, cb_pos).expect("cb pos");
+        let evs = declared_frame("coinbase", "rest/cfm_positions", "cb", 0, cb_pos).expect("cb pos");
         assert!(matches!(
             evs.as_slice(),
             [Event::PositionAttested { account, qty, realized_pnl: None,
@@ -960,13 +958,14 @@ mod tests {
         let cb_403 =
             br#"{"error":"PERMISSION_DENIED","code":7,"message":"unspecified margin profile"}"#;
         assert_eq!(
-            decode_frame("coinbase", "rest/cfm_margin_window", "cb", 0, cb_403)
+            declared_frame("coinbase", "rest/cfm_margin_window", "cb", 0, cb_403)
                 .expect("cb 403")
                 .len(),
             1
         );
         let cb_tr = br#"{"channel":"market_trades","sequence_num":7,"events":[{"type":"update","trades":[{"trade_id":"t1","product_id":"BIP-20DEC30-CDE","price":"95000","size":"1","side":"BUY"}]}]}"#;
         assert!(frame_is_rolling_market_data(
+            &declared().expect("checked-in declarations"),
             "coinbase",
             "ws/advanced",
             "cb",
@@ -974,7 +973,7 @@ mod tests {
             cb_tr
         ));
         let cb_ufcm = br#"{"channel":"futures_balance_summary","events":[{"fcm_balance_summary":{"total_usd_balance":"100.00","cbi_usd_balance":"75.00","cfm_usd_balance":"25.00","futures_buying_power":"80.00"}}]}"#;
-        let evs = decode_frame("coinbase", "ws/user", "cb", 1, cb_ufcm).expect("cb user fcm");
+        let evs = declared_frame("coinbase", "ws/user", "cb", 1, cb_ufcm).expect("cb user fcm");
         assert!(evs.iter().any(|event| matches!(event,
             Event::BalanceAttested { account, total_cash: Some(total), available: None, .. }
                 if account == "cb:fcm" && *total == q("25.00")
@@ -1053,33 +1052,33 @@ mod tests {
     #[test]
     fn kalshi_live_cfbenchmarks_stringified_data_order_groups_and_limits() {
         let cfb_live = br#"{"type":"cfbenchmarks_value_5hz","sid":2,"msg":{"data":"{\"type\":\"value\",\"time\":1796953996000,\"id\":\"NEARUSD_RTI\",\"value\":\"2.6253\"}"}}"#;
-        let evs = decode_frame("kalshi", "ws/v2", "k", 1, cfb_live).expect("cfb live");
+        let evs = declared_frame("kalshi", "ws/v2", "k", 1, cfb_live).expect("cfb live");
         assert!(matches!(
             evs.as_slice(),
             [Event::StreamTick { stream_label, value, .. }]
                 if stream_label == "NEARUSD_RTI" && *value == q("2.6253")
         ));
         assert!(
-            !frame_is_rolling_market_data("kalshi", "ws/v2", "k", 1, cfb_live),
+            !frame_is_rolling_market_data(&declared().expect("checked-in declarations"),"kalshi", "ws/v2", "k", 1, cfb_live),
             "CF Benchmarks benchmark ticks must remain permanent payout-relevant observations"
         );
 
         let cfb_bad = br#"{"type":"cfbenchmarks_value","sid":2,"msg":{"data":"{broken"}}"#;
         assert!(
-            decode_frame("kalshi", "ws/v2", "k", 1, cfb_bad).is_err(),
+            declared_frame("kalshi", "ws/v2", "k", 1, cfb_bad).is_err(),
             "malformed stringified data JSON must fail explicitly"
         );
 
         let empty_groups = br#"{}"#;
         assert!(
-            decode_frame("kalshi", "rest/order_groups", "k", 0, empty_groups)
+            declared_frame("kalshi", "rest/order_groups", "k", 0, empty_groups)
                 .expect("empty order_groups")
                 .is_empty()
         );
 
         let limits = br#"{"grants":[],"read":{"bucket_capacity":600,"refill_rate":200},"usage_tier":"basic","write":{"bucket_capacity":100,"refill_rate":100}}"#;
         let limit_evs =
-            decode_frame("kalshi", "rest/account_limits", "k", 0, limits).expect("live limits");
+            declared_frame("kalshi", "rest/account_limits", "k", 0, limits).expect("live limits");
         assert!(matches!(
             limit_evs.as_slice(),
             [Event::AccountTerms { account, params, .. }] if account == "k" && params.len() >= 4
@@ -1167,7 +1166,7 @@ mod tests {
             serde_json::json!("2026-12-11T03:16:05Z"),
         );
 
-        let open_evs = decode_frame(
+        let open_evs = declared_frame(
             "kalshi",
             "rest/markets",
             "",
@@ -1175,7 +1174,7 @@ mod tests {
             open_market.to_string().as_bytes(),
         )
         .expect("decode open market");
-        let settled_evs = decode_frame(
+        let settled_evs = declared_frame(
             "kalshi",
             "rest/markets",
             "",
@@ -1290,7 +1289,7 @@ mod tests {
                 "expiration_value": "Duke Blue Devils"
             }]
         });
-        let sports_evs = decode_frame(
+        let sports_evs = declared_frame(
             "kalshi",
             "rest/markets",
             "",
@@ -1404,7 +1403,7 @@ mod tests {
             ]
         });
 
-        let evs = decode_frame(
+        let evs = declared_frame(
             "kalshi",
             "rest/events_settled",
             "",
@@ -1474,7 +1473,7 @@ mod tests {
         assert!(m_terms.len() >= 3);
 
         // 2. MVE collections
-        let mve_evs = decode_frame(
+        let mve_evs = declared_frame(
             "kalshi",
             "rest/mve_collections",
             "",
@@ -1486,7 +1485,7 @@ mod tests {
         assert!(matches!(mve_evs[0], Event::AgreementTerms { .. }));
 
         // 3. Series & event fee changes
-        let sfc = decode_frame(
+        let sfc = declared_frame(
             "kalshi",
             "rest/series_fee_changes",
             "",
@@ -1495,7 +1494,7 @@ mod tests {
         )
         .expect("series_fee_changes");
         assert_eq!(sfc.len(), 1);
-        let efc = decode_frame(
+        let efc = declared_frame(
             "kalshi",
             "rest/event_fee_changes",
             "",
@@ -1506,7 +1505,7 @@ mod tests {
         assert!(efc.is_empty());
 
         // 4. Milestones, structured_targets, weather index, incentive_schedules, dlp_programs
-        let ms = decode_frame(
+        let ms = declared_frame(
             "kalshi",
             "rest/milestones",
             "",
@@ -1515,7 +1514,7 @@ mod tests {
         )
         .expect("milestones");
         assert_eq!(ms.len(), 1);
-        let st = decode_frame(
+        let st = declared_frame(
             "kalshi",
             "rest/structured_targets",
             "",
@@ -1525,18 +1524,19 @@ mod tests {
         .expect("structured_targets");
         assert_eq!(st.len(), 1);
         let wx_pay = br#"{"city":"nyc","config_version":"nyc-v1","timeseries":[{"contributors":8,"status":"normal","t":1796935860000,"v":47.98}]}"#;
-        let wx = decode_frame("kalshi", "rest/weather/nyc", "", 0, wx_pay).expect("weather");
+        let wx = declared_frame("kalshi", "rest/weather/nyc", "", 0, wx_pay).expect("weather");
         assert_eq!(wx.len(), 1);
         assert!(matches!(wx[0], Event::StreamTick { .. }));
         // Settlement-relevant weather StreamTicks fail closed to Permanent storage.
         assert!(!frame_is_rolling_market_data(
+            &declared().expect("checked-in declarations"),
             "kalshi",
             "rest/weather/nyc",
             "",
             200,
             wx_pay
         ));
-        let inc = decode_frame(
+        let inc = declared_frame(
             "kalshi",
             "rest/incentive_schedules",
             "",
@@ -1545,7 +1545,7 @@ mod tests {
         )
         .expect("incentive_schedules");
         assert_eq!(inc.len(), 1);
-        let dlp = decode_frame(
+        let dlp = declared_frame(
             "kalshi",
             "rest/dlp_programs",
             "",
@@ -1556,7 +1556,7 @@ mod tests {
         assert!(dlp.is_empty());
 
         // 5. Kalshi Margin REST & JSON WS channels
-        let mm = decode_frame(
+        let mm = declared_frame(
             "kalshi-margin",
             "rest/margin_markets",
             "",
@@ -1565,7 +1565,7 @@ mod tests {
         )
         .expect("margin_markets");
         assert_eq!(mm.len(), 3); // ListingDeclared + Top snapshot + reference_mark
-        let mrp = decode_frame(
+        let mrp = declared_frame(
             "kalshi-margin",
             "rest/margin_risk_parameters",
             "",
@@ -1574,7 +1574,7 @@ mod tests {
         )
         .expect("margin_risk_parameters");
         assert_eq!(mrp.len(), 1);
-        let mfh = decode_frame(
+        let mfh = declared_frame(
             "kalshi-margin",
             "rest/margin_funding_historical",
             "",
@@ -1583,7 +1583,7 @@ mod tests {
         )
         .expect("margin_funding_historical");
         assert_eq!(mfh.len(), 2);
-        let mes = decode_frame(
+        let mes = declared_frame(
             "kalshi-margin",
             "rest/margin_exchange_status",
             "",
@@ -1595,7 +1595,7 @@ mod tests {
             &mes[0],
             Event::Maintenance { origin, active } if origin == "kalshi-margin" && *active
         ));
-        let mws = decode_frame(
+        let mws = declared_frame(
             "kalshi-margin",
             "ws/margin",
             "",
@@ -1616,8 +1616,8 @@ mod tests {
         // SHA-256 9daa0f7b7925e1e1f670c5da0113dcd54a8f06268d0a73821494cc0c9decbb1d) MUST decode
         // to ListingDeclared (permanent) AND stay on the permanent ledger (never rolling) so
         // ledger-only declaration planning is 100% complete!
-        assert!(decode_frame("kalshi", "rest/weather/nyc", "", 0, b"{}").is_err());
-        assert!(decode_frame(
+        assert!(declared_frame("kalshi", "rest/weather/nyc", "", 0, b"{}").is_err());
+        assert!(declared_frame(
             "kalshi-margin",
             "ws/margin",
             "",
@@ -1632,11 +1632,12 @@ mod tests {
         .as_bytes();
         assert_eq!(seq175_real_frame.len(), 713);
         let seq175_events =
-            decode_frame("kalshi", "ws/v2", "", 1, seq175_real_frame).expect("seq 175 decode");
+            declared_frame("kalshi", "ws/v2", "", 1, seq175_real_frame).expect("seq 175 decode");
         assert!(seq175_events
             .iter()
             .any(|ev| matches!(ev, Event::ListingDeclared { .. }) && ev.is_permanent()));
         assert!(!frame_is_rolling_market_data(
+            &declared().expect("checked-in declarations"),
             "kalshi",
             "ws/v2",
             "",
@@ -1657,7 +1658,7 @@ mod tests {
 
         // 1. With outbound subscribe setting `use_yes_price: true` on stream 7, NO levels
         //    [0.9990 .. 0.3300] are already in YES-price space => best YES bid = 0.32, best ask = 0.33!
-        let mut sess = SessionDecoder::new();
+        let mut sess = SessionDecoder::with_codecs(declared().expect("checked-in declarations"));
         sess.observe_outbound(
             "kalshi",
             "ws/v2",

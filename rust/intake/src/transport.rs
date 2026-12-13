@@ -149,7 +149,7 @@ mod tests {
             };
             let env = envelope(r.clone().into_frame().expect("frame"));
             assert_eq!(decode(&env).expect("receipt"), r);
-            let mut fold = crate::Fold::new();
+            let mut fold = crate::Fold::declared().expect("checked-in declarations");
             let out = fold.take(&env);
             assert!(
                 out.decode_error.is_none()
@@ -215,7 +215,7 @@ mod tests {
         for frame in bad {
             let env = envelope(frame);
             assert!(decode(&env).is_err());
-            assert!(crate::Fold::new()
+            assert!(crate::Fold::declared().expect("checked-in declarations")
                 .take_projected(&env, |_| false)
                 .decode_error
                 .is_some());

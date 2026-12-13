@@ -6,7 +6,7 @@ use std::ops::Range;
 use std::path::Path;
 
 use burn::prelude::Device;
-use codec::decode_frame;
+use codec::declared_frame;
 use exact::schema::ParamValue;
 use reading::attachment::{CitedPair, Error, Head, Input, Pair};
 use reading::boundary;
@@ -83,7 +83,7 @@ fn main() -> Result<(), String> {
             })
         })
         .collect::<Result<Vec<_>, &str>>()?;
-    let events = decode_frame("kalshi", "rest/markets", "", 0, PAGE).map_err(|e| e.to_string())?;
+    let events = declared_frame("kalshi", "rest/markets", "", 0, PAGE).map_err(|e| e.to_string())?;
     let doc = events
         .iter()
         .find_map(|event| {

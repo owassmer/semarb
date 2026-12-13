@@ -123,6 +123,7 @@ impl<'a> Guard<'a>{
             "issuer-status-{}-{}", std::process::id(), tape::clock::now().monotonic_ns
         ));
         let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).unwrap();
+        intake::fixture::declare(&writer, &["issuer_document"]);
         let first = 1_796_745_600_000_000_000_u64;
         let record = Record::Frame {
             origin: "issuer_document".into(),

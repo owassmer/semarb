@@ -1,7 +1,7 @@
 //! Sequence numbers belong to a delivery channel, not to the instrument
 //! named by the message. Kalshi has one orderbook subscription per socket;
 //! `ok` replies to filter changes share its sequence with the book messages.
-use crate::{DecodeError, SessionDecoder};
+use crate::{kalshi, DecodeError, Reader, SessionDecoder};
 use serde_json::Value;
 use view::Event;
 
@@ -57,23 +57,19 @@ pub struct Delivery {
 }
 
 impl SessionDecoder {
-    pub fn close_stream(&mut self, origin: &str, stream: u64) {
-        if origin == "ibkr" {
-            self.tws_v228.close_stream(stream);
-        }
-        if origin == "kalshi" {
-            self.kalshi_books.remove(&stream);
-            self.kalshi_removed.remove(&stream);
-            self.kalshi_use_yes_price.remove(&stream);
-        }
+    /// A stream id names one stream of one run, so closing it retires whatever session state any
+    /// reader holds for it.
+    pub fn close_stream(&mut self, stream: u64) {
+        self.tws_v228.close_stream(stream);
+        self.kalshi_books.remove(&stream);
+        self.kalshi_removed.remove(&stream);
+        self.kalshi_use_yes_price.remove(&stream);
     }
 
     /// Frames already in transit when a subscription is withdrawn still
     /// consume sequence numbers. They cannot recreate the withdrawn book.
-    pub fn retain_subscribed(&self, origin: &str, stream: u64, events: &mut Vec<Event>) {
-        if origin != "kalshi" {
-            return;
-        }
+    /// Only a stream whose subscription withdrew markets holds a removal set.
+    pub fn retain_subscribed(&self, stream: u64, events: &mut Vec<Event>) {
         if let Some(removed) = self.kalshi_removed.get(&stream) {
             events.retain(|event| {
                 if let Event::BookSnapshot { listing, .. } | Event::BookUpdates { listing, .. } = event {
@@ -96,7 +92,10 @@ impl SessionDecoder {
         raw: &[u8],
         events: &[Event],
     ) -> Result<Delivery, DecodeError> {
-        if origin != "kalshi" || channel != "ws/v2" {
+        if !matches!(
+            self.codecs.reader(origin, channel),
+            Ok((Reader::Kalshi(kalshi::Reader::Ws), _))
+        ) {
             return Ok(Delivery::default());
         }
         let err = |why| DecodeError::new(origin, channel, why);

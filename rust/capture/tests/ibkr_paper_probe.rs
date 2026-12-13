@@ -43,7 +43,7 @@ fn live_ibkr_paper_readonly_and_whatif_verification() {
         tws.handshake.server_version, tws.handshake.server_time
     );
 
-    let mut fold = intake::Fold::new();
+    let mut fold = intake::Fold::declared().expect("checked-in declarations");
     let sources = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/sources");
     fold.load_venue_terms_dir(&sources)
         .expect("load rows/sources including ibkr.json");
@@ -546,7 +546,7 @@ fn live_ibkr_paper_custodian_order_drill() {
     }
 
     let fold_tape_fresh = |tape_dir: &Path| -> (intake::Fold, usize) {
-        let mut f = intake::Fold::new();
+        let mut f = intake::Fold::declared().expect("checked-in declarations");
         f.load_venue_terms_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/sources"))
             .expect("load venue terms");
         let mut r = TapeReader::open(tape_dir).expect("open reader");
@@ -800,7 +800,7 @@ fn live_ibkr_paper_generic_manifest_capture_and_replay_equivalence() {
 
     let replay_once = |print_diag: bool| -> (intake::Fold, usize, usize) {
         let mut reader = TapeReader::open(&dir).expect("open recorded IBKR tape");
-        let mut fold = intake::Fold::new();
+        let mut fold = intake::Fold::declared().expect("checked-in declarations");
         let mut total = 0usize;
         let mut errs = 0usize;
         let mut tws_errors = 0usize;
