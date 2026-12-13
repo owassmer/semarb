@@ -76,11 +76,8 @@ else:
 funded=Path('mandate').exists()
 if name=='capture' and funded:
     word=json.loads(Path(args[args.index('--word')+1]).read_bytes())
-    assert sorted(word)==['acting','at','given_in','said','verifier']
-    assert word['verifier']['custody_tape']==[170]*32
-    assert word['verifier']['execution_plans']==[list(hashlib.sha256(Path('plan').read_bytes()).digest())]
-    assert word['verifier']['sha256']==list(hashlib.sha256(Path('desk').read_bytes()).digest())
-    assert word['verifier']['path']==str(Path.cwd()/'desk')
+    assert sorted(word)==['acting','at','given_in','said','tape']
+    assert word['tape']==[170]*32
 elif name!='desk' or not funded:
     assert not {'--dispatch','--word','--persist-economic'}.intersection(args)
 with open('starts','a') as f: print(name,os.getpid(),file=f)
@@ -294,8 +291,7 @@ def test_standing_mandate_binds_native_plan_and_custody_tape():
         cmd=release(root)
         path=root/'mandate'
         mandate={'tape':str(root/'tape'),'tape_sha256':'a'*64,'acting':['ibkr'],
-                 'said':'trade the full bankroll','at':'2026-12-13','given_in':'operator',
-                 'replay_timeout_ns':10000000000}
+                 'said':'trade the full bankroll','at':'2026-12-13','given_in':'operator'}
         path.write_text(json.dumps(mandate))
         cmd+=['--mandate',str(path),'--mandate-sha256',digest(path)]
         # A scoring-only plan is not a cash valuation.

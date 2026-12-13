@@ -224,8 +224,6 @@ pub struct CaptureConfig {
     pub tws: Option<TwsConfig>,
     pub stop_file: Option<PathBuf>,
     pub disk_floor_bytes: u64,
-    /// A local mirror of the archive, for a reader that needs a file the tape has pruned.
-    pub archive_dir: Option<PathBuf>,
     pub blob_dir: Option<PathBuf>,
     pub word_path: Option<PathBuf>,
     /// Where this run's one fold publishes its steps for other processes. The fold runs with
@@ -367,19 +365,6 @@ fn cleanup_on_startup_error(
 /// Run the custodian until `--stop-file`, `--floor`, a write error, or an external `StopSignal`
 /// triggers.
 pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
-    run_with_verifier(config, stop, orders::start_verifier)
-}
-
-fn run_with_verifier(
-    config: CaptureConfig,
-    stop: StopSignal,
-    start: impl FnOnce(
-        &orders::WordSpec,
-        &TapeWriter,
-        u64,
-        Option<&Path>,
-    ) -> Result<orders::authority::Pinned, String>,
-) -> Result<String, String> {
     let _ = raise_nofile_limit();
 
     fs::create_dir_all(&config.directory)
@@ -644,23 +629,7 @@ fn run_with_verifier(
                 ))
             }
         };
-        let verifier = match start(&word, &writer, run_id, config.archive_dir.as_deref()) {
-            Ok(v) => v,
-            Err(e) => {
-                return Err(cleanup_on_startup_error(
-                    handles,
-                    &stop,
-                    tape_sink,
-                    sink_handle,
-                    &writer,
-                    format!("economic verifier startup: {e}"),
-                ))
-            }
-        };
-        if let Err(err) = orders::record_word(&writer, &word)
-            .and_then(|()| verifier.identity.record())
-            .and_then(|r| writer.append_durable(r).map_err(|e| e.to_string()))
-        {
+        if let Err(err) = orders::record_word(&writer, &word) {
             return Err(cleanup_on_startup_error(
                 handles,
                 &stop,
@@ -702,9 +671,10 @@ fn run_with_verifier(
         match thread::Builder::new()
             .name("order-boundary".to_owned())
             .spawn(move || {
-                orders::serve_pinned(
+                orders::serve_order_boundary(
                     submissions,
                     w,
+                    ledger,
                     c,
                     t,
                     host_overrides,
@@ -712,7 +682,6 @@ fn run_with_verifier(
                     gov,
                     s,
                     run_id,
-                    Some(verifier),
                 );
             }) {
             Ok(h) => handles.push(h),
@@ -1383,19 +1352,10 @@ fn run_with_verifier(
         };
         if check_disk {
             last_disk_check = Some(Instant::now());
-            // A reader of this tape other than this process is the pinned verifier, which reads
-            // pruned files from the archive mirror when one is configured. With a verifier and
-            // no mirror, nothing it may still need is removed.
-            let floor = if config.word_path.is_some() && config.archive_dir.is_none() {
-                tape::record::Seq(0)
-            } else {
-                writer.next_seq()
-            };
-            if let Err(err) = writer.prune_archived(floor) {
-                eprintln!("capture: pruning archived segments: {err}");
-                stop.trigger("tape_prune_error");
-                break;
-            }
+            // No segment is pruned here yet. A restarted capture rebuilds its one fold from
+            // the tape's first record (`applier::follow`), so every local file is still read.
+            // `TapeWriter::prune_archived` removes receipted segments below a floor; the floor
+            // is the cut a restart resumes from, once a restart resumes from anything later.
             match available_bytes(&config.directory) {
                 Ok(free) => {
                     statvfs_errors = 0;

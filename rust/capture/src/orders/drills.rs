@@ -1,5 +1,6 @@
-//! Isolated authenticated boundary controls. Only this unit-test binary can
-//! construct the private loopback verifier; the production listener cannot.
+//! Order-boundary drills against a loopback venue. Each runs the whole capture process on a
+//! seeded tape, so an order is admitted by the one fold and dispatched by the real order thread.
+//! Only this unit-test binary accepts `localhost` as the drill account's order destination.
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
@@ -19,8 +20,6 @@ use tape::store::{TapeConfig, TapeReader, TapeWriter};
 use tape::submission::SOCKET_NAME;
 use wire::credentials::Credentials;
 
-use intake::execution::{DecisionKey, Leg, Link, Manifest};
-use tape::blob::sha256_bytes;
 use wire::tls::TrustStore;
 
 // The listener publishes its socket atomically after bind. Source loading
@@ -48,96 +47,42 @@ fn run(cfg: CaptureConfig, stop: StopSignal) -> Result<String, String> {
     assert!(cfg.host_overrides.values().all(|addr| addr
         .split_once(':')
         .is_some_and(|(host, port)| host == "localhost" && port.parse::<u16>().is_ok())));
-    let word = cfg.word_path.as_ref().expect("fixture word");
-    let mut json: serde_json::Value =
-        serde_json::from_slice(&fs::read(word).expect("word")).expect("json");
-    json["verifier"] = json!({"path":"/unit-test-only", "sha256":vec![7u8;32],"replay_timeout_ns":10_000_000_000u64});
-    fs::write(word, json.to_string()).expect("fixture word");
-    crate::run_with_verifier(cfg, stop, |_, _, id, _| {
-        Ok(super::authority::Pinned::fixture(id))
-    })
+    crate::run(cfg, stop)
 }
 
-struct Submitter {
-    dir: PathBuf,
+use tape::submission::Submitter;
+
+use super::audit::{Auditor, Finding, Verdict};
+
+/// Every order intent on the tape in `dir`, judged by the auditor.
+fn audited(dir: &std::path::Path) -> Vec<Finding> {
+    let mut auditor =
+        Auditor::open(dir, None, tape::blob::BlobStore::for_tape_dir(dir)).expect("auditor");
+    let mut findings = Vec::new();
+    while let Some(finding) = auditor.judge_next().expect("audit") {
+        findings.push(finding);
+    }
+    findings
 }
-impl Submitter {
-    fn new(dir: &std::path::Path) -> Self {
-        Self { dir: dir.into() }
+
+/// A copy of the tape in `dir` with `edit` applied to each record: the same sequence numbers
+/// and stamps, so a reading's cut and clocks mean in the copy what they meant in the original.
+fn rewritten(dir: &std::path::Path, label: &str, edit: impl Fn(&mut Record)) -> PathBuf {
+    let copy = scratch(label);
+    let writer = TapeWriter::open(&copy, TapeConfig::unbounded()).expect("copy");
+    let mut reader = TapeReader::open(dir).expect("original");
+    while let Some(mut env) = reader.read_next().expect("read") {
+        edit(&mut env.record);
+        writer
+            .append_batch_stamped(vec![(
+                env.stamp,
+                env.record,
+                tape::retention::StorageClass::Permanent,
+            )])
+            .expect("append");
     }
-    fn send(&self, payload: &[u8]) -> std::io::Result<String> {
-        let raw = tape::submission::Submitter::new(&self.dir);
-        let mut wire: serde_json::Value = serde_json::from_slice(payload).expect("wire");
-        if wire["method"] != "POST" || wire["deadline_monotonic_ns"].as_u64().is_none() {
-            return raw.send(payload);
-        }
-        let prefix = wire["client_order_id"]
-            .as_str()
-            .expect("client id")
-            .to_owned();
-        if wire["body"]["client_order_id"] != prefix || wire["origin"] != "kalshi" {
-            return raw.send(payload);
-        }
-        let client = format!("{prefix}-0");
-        wire["client_order_id"] = json!(client);
-        wire["body"]["client_order_id"] = json!(client);
-        let mut tape = TapeReader::open(&self.dir).expect("open");
-        let mut genesis = None;
-        let (mut run_seq, mut run_id, mut word_seq) = (0, 0, 0);
-        while let Some(env) = tape.read_next().expect("read") {
-            if env.seq.0 == 0 {
-                genesis = Some(sha256_bytes(
-                    &tape::record::encode_envelope(&env).expect("genesis"),
-                ));
-            }
-            if let Record::Began { run_id: id, .. } = env.record {
-                run_id = id;
-                run_seq = env.seq.0;
-            }
-            if matches!(env.record, Record::Word { .. }) {
-                word_seq = env.seq.0;
-            }
-        }
-        let cut = tape.next_seq().0;
-        let leg = Leg {
-            id: prefix.clone(),
-            origin: "kalshi".into(),
-            account: "drill-key".into(),
-            wire_sha256: sha256_bytes(&serde_json::to_vec(&wire).expect("wire")),
-        };
-        let execution = Manifest {
-            schema: 1,
-            prefix: prefix.clone(),
-            deadline_monotonic_ns: wire["deadline_monotonic_ns"].as_u64().expect("deadline"),
-            legs: vec![leg],
-        };
-        let certificate =
-            json!({"run_id":run_id,"run_seq":run_seq,"word_seq":word_seq,"control":true});
-        let decision = json!({"cut":cut,"admitted":true,"failure":null,"admission_reasons":[],"selected_orders":execution.legs,"selected_declarations":[],"execution":execution,"certificate":certificate});
-        let result=tape::submission::Submitter::decisions(&self.dir).send(&serde_json::to_vec(&json!({"kind":"economic_decision","cut":cut,"schema":tape::record::ECONOMIC_INLINE_SCHEMA,"decision":decision,"evidence_seqs":[cut-1]})).expect("decision"))?;
-        let seq = result
-            .split_once(':')
-            .expect("recorded")
-            .1
-            .parse()
-            .expect("seq");
-        let key = DecisionKey {
-            tape: genesis.expect("genesis"),
-            seq,
-            cut,
-            sha256: sha256_bytes(&serde_json::to_vec(&decision).expect("payload")),
-        };
-        let link = Link {
-            schema: 1,
-            basket: execution.basket_id(&key).expect("basket"),
-            decision: key,
-            prefix,
-            leg: 0,
-        };
-        wire["economic_decision"] = json!(link);
-        wire["evidence_seqs"] = json!([seq]);
-        raw.send(&serde_json::to_vec(&wire).expect("submission"))
-    }
+    writer.close("copied").expect("close");
+    copy
 }
 
 /// Constructed issuer evidence for the loopback custodian. Production codec builds do not
@@ -385,7 +330,6 @@ fn custodian_replays_prior_reserves_enforces_allowlist_and_closes_cleanly() {
         tws: None,
         stop_file: Some(stop_file.clone()),
         disk_floor_bytes: 1_024,
-        archive_dir: None,
         blob_dir: None,
         word_path: Some(word_file),
         trust: Arc::new(TrustStore::webpki_mozilla()),
@@ -668,11 +612,9 @@ fn a_word_that_states_an_amount_is_refused_at_load() {
         "said": "USE IT", "at": "2026-12-13T00:00:00Z", "given_in": "test", "acting": ["kalshi"]
     });
     fs::write(&path, serde_json::to_vec(&word).expect("json")).expect("write");
-    // Without an amount the word is read through to its verifier, which this fixture omits.
-    let Err(unpinned) = crate::orders::load_word(&path) else {
-        panic!("fixture pins no verifier");
-    };
-    assert_eq!(unpinned.split(':').next(), Some("word requires pinned verifier"));
+    let stated = crate::orders::load_word(&path).expect("a word that names its acting origins");
+    assert_eq!(stated.acting, ["kalshi"]);
+    assert!(stated.tape.is_none());
     word["bound"] = json!({ "asset": { "registry": "asset", "code": "USD" }, "loss": "50" });
     fs::write(&path, serde_json::to_vec(&word).expect("json")).expect("write");
     let Err(stated) = crate::orders::load_word(&path) else {
@@ -837,11 +779,11 @@ fn loopback_order_boundary_fault_injection_drill() {
                 }
                 ("POST", "/trade-api/v2/portfolio/events/orders") => {
                     match client_order_id.as_deref() {
-                        Some("ord-accept-0") => Some((
+                        Some("ord-accept") => Some((
                             "201 Created",
-                            br#"{"order_id":"ex-1","client_order_id":"ord-accept-0","fill_count":"5.00","remaining_count":"5.00","ts_ms":1796885233179}"#,
+                            br#"{"order_id":"ex-1","client_order_id":"ord-accept","fill_count":"5.00","remaining_count":"5.00","ts_ms":1796885233179}"#,
                         )),
-                        Some("ord-reject-0") => {
+                        Some("ord-reject") => {
                             Some(("400 Bad Request", br#"{"error":"insufficient_price"}"#))
                         }
                         Some(_) | None => None,
@@ -872,7 +814,6 @@ fn loopback_order_boundary_fault_injection_drill() {
         tws: None,
         stop_file: Some(stop_file.clone()),
         disk_floor_bytes: 1_024,
-        archive_dir: None,
         blob_dir: None,
         word_path: Some(word_file.clone()),
         trust: Arc::clone(&trust),
@@ -1087,7 +1028,7 @@ fn loopback_order_boundary_fault_injection_drill() {
     let cancel_alias = submitter.send(&serde_json::to_vec(&json!({
         "client_order_id":"cancel-mismatch","origin":"kalshi","asset":"USD","method":"DELETE",
         "target":"/trade-api/v2/portfolio/events/orders/no-such-order?market_ticker=KXDRILL",
-        "cancel_client_order_id":"ord-accept-0","worst_debit":"0.00","worst_loss":"0.00",
+        "cancel_client_order_id":"ord-accept","worst_debit":"0.00","worst_loss":"0.00",
         "deadline_monotonic_ns":now()+5_000_000_000u64
     })).expect("wire")).expect_err("a known client cannot license a different target");
     assert_eq!(
@@ -1215,7 +1156,7 @@ fn loopback_order_boundary_fault_injection_drill() {
                 receipt.write_start_monotonic_ns <= peer_ns
                     && receipt.write_end_monotonic_ns <= outcome
             );
-            if id == "ord-drop-0" {
+            if id == "ord-drop" {
                 assert_eq!(receipt.response_monotonic_ns, None);
             } else {
                 let response = receipt.response_monotonic_ns.expect("complete HTTP reply");
@@ -1236,12 +1177,74 @@ fn loopback_order_boundary_fault_injection_drill() {
     assert_eq!(
         writes,
         [
-            ("ord-accept-0".into(), DispatchStatus::Accepted),
-            ("ord-reject-0".into(), DispatchStatus::VenueRejected),
-            ("ord-drop-0".into(), DispatchStatus::WireUncertain),
+            ("ord-accept".into(), DispatchStatus::Accepted),
+            ("ord-reject".into(), DispatchStatus::VenueRejected),
+            ("ord-drop".into(), DispatchStatus::WireUncertain),
             ("ord-cancel-1".into(), DispatchStatus::Accepted),
         ]
     );
+
+    // The auditor derives each of those admissions again from the recording, with a fold of
+    // its own advanced to the cut the intent names. Every intent the order thread wrote is
+    // supported by the tape it wrote it to.
+    let judged = audited(&dir);
+    assert_eq!(
+        judged
+            .iter()
+            .map(|f| (f.client_order_id.as_str(), &f.verdict))
+            .collect::<Vec<_>>(),
+        [
+            ("ord-accept", &Verdict::Supported),
+            ("ord-reject", &Verdict::Supported),
+            ("ord-drop", &Verdict::Supported),
+            ("ord-cancel-1", &Verdict::Supported),
+        ]
+    );
+    // The same recording with one intent changed is contradicted at that intent and nowhere
+    // else: a debit the pool's recorded cash does not fund, and a reading that names a cut
+    // before the account's balance was on the tape.
+    let overdrawn = rewritten(&dir, "audit-overdrawn", |record| {
+        if let Record::OrderIntent { client_order_id, worst_debit, .. } = record {
+            if client_order_id == "ord-reject" {
+                *worst_debit = "1000000.00".to_owned();
+            }
+        }
+    });
+    assert_eq!(
+        audited(&overdrawn)
+            .into_iter()
+            .map(|f| (f.client_order_id, f.verdict))
+            .collect::<Vec<_>>(),
+        [
+            ("ord-accept".to_owned(), Verdict::Supported),
+            ("ord-reject".to_owned(), Verdict::Contradicted("insufficient_buying_power".to_owned())),
+            ("ord-drop".to_owned(), Verdict::Supported),
+            ("ord-cancel-1".to_owned(), Verdict::Supported),
+        ]
+    );
+    let early = rewritten(&dir, "audit-early", |record| {
+        if let Record::OrderIntent { client_order_id, payload, .. } = record {
+            if client_order_id == "ord-accept" {
+                let mut meta: serde_json::Value = serde_json::from_slice(payload).expect("meta");
+                meta["admitted"]["cut"] = json!(1);
+                *payload = serde_json::to_vec(&meta).expect("meta");
+            }
+        }
+    });
+    let first = audited(&early).into_iter().next().expect("first intent");
+    assert_eq!(first.client_order_id, "ord-accept");
+    assert!(matches!(first.verdict, Verdict::Contradicted(_)), "{:?}", first.verdict);
+    let unread = rewritten(&dir, "audit-unrecorded", |record| {
+        if let Record::OrderIntent { payload, .. } = record {
+            let mut meta: serde_json::Value = serde_json::from_slice(payload).expect("meta");
+            meta.as_object_mut().expect("object").remove("admitted");
+            *payload = serde_json::to_vec(&meta).expect("meta");
+        }
+    });
+    assert!(audited(&unread).iter().all(|f| f.verdict == Verdict::Unrecorded));
+    for copy in [overdrawn, early, unread] {
+        let _ = fs::remove_dir_all(copy);
+    }
 
     // 5. Append terminal partial-fill OrderState for `ord-accept` (filled=5, terminal=true) AND
     //    then a STALE out-of-order OrderState (filled=0, terminal=true) directly to the tape:
@@ -1256,7 +1259,7 @@ fn loopback_order_boundary_fault_injection_drill() {
             account: "drill-key".to_owned(),
             direction: tape::record::Direction::In,
             kind: 200,
-            payload: br#"{"order":{"order_id":"ex-1","client_order_id":"ord-accept-0","ticker":"KXDRILL","action":"buy","side":"yes","yes_price_dollars":"0.5000","initial_count_fp":"10.00","fill_count_fp":"5.00","status":"canceled"}}"#.to_vec(),
+            payload: br#"{"order":{"order_id":"ex-1","client_order_id":"ord-accept","ticker":"KXDRILL","action":"buy","side":"yes","yes_price_dollars":"0.5000","initial_count_fp":"10.00","fill_count_fp":"5.00","status":"canceled"}}"#.to_vec(),
         })
         .expect("append terminal partial fill");
         w.append(Record::Frame {
@@ -1266,7 +1269,7 @@ fn loopback_order_boundary_fault_injection_drill() {
             account: "drill-key".to_owned(),
             direction: tape::record::Direction::In,
             kind: 200,
-            payload: br#"{"order":{"order_id":"ex-1","client_order_id":"ord-accept-0","ticker":"KXDRILL","action":"buy","side":"yes","yes_price_dollars":"0.5000","initial_count_fp":"10.00","fill_count_fp":"0.00","status":"canceled"}}"#.to_vec(),
+            payload: br#"{"order":{"order_id":"ex-1","client_order_id":"ord-accept","ticker":"KXDRILL","action":"buy","side":"yes","yes_price_dollars":"0.5000","initial_count_fp":"10.00","fill_count_fp":"0.00","status":"canceled"}}"#.to_vec(),
         })
         .expect("append stale zero-fill order state");
         w.close("partial").expect("close partial");
@@ -1299,7 +1302,6 @@ fn loopback_order_boundary_fault_injection_drill() {
         tws: None,
         stop_file: Some(stop_file.clone()),
         disk_floor_bytes: 1_024,
-        archive_dir: None,
         blob_dir: None,
         word_path: Some(restated_word),
         trust,
@@ -1354,9 +1356,9 @@ fn loopback_order_boundary_fault_injection_drill() {
         let held = fold.view().open_reserves();
         assert_eq!(held.len(), 2);
         let of = |id: &str| &held[&("kalshi".to_owned(), "drill-key".to_owned(), id.to_owned())];
-        assert!(of("ord-accept-0").worst_debit == dollars("8.00"));
-        assert!(of("ord-accept-0").terminal_filled_cut.is_some());
-        assert!(of("ord-drop-0").worst_debit == dollars("10.00"));
+        assert!(of("ord-accept").worst_debit == dollars("8.00"));
+        assert!(of("ord-accept").terminal_filled_cut.is_some());
+        assert!(of("ord-drop").worst_debit == dollars("10.00"));
     }
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1467,7 +1469,6 @@ fn seed(dir: &std::path::Path) -> (CaptureConfig, TcpListener, Arc<ServerConfig>
         tws: None,
         stop_file: Some(stop_file),
         disk_floor_bytes: 1024,
-        archive_dir: None,
         blob_dir: None,
         word_path: Some(word_file),
         trust,
@@ -1596,21 +1597,21 @@ fn bounded_response_custody() {
                 id.into(),
             ))
         };
-        assert!(held("held-0"));
+        assert!(held("held"));
         assert_eq!(wals.len(), 1 + usize::from(mode == "reverse"));
         println!("{mode}: {wals:?} {statuses:?} {completed:?}");
         match mode {
             "reverse" => {
-                assert_eq!(completed, ["early-0", "held-0"]);
-                assert!(held("early-0"));
-                assert_eq!(statuses["over-0"], DispatchStatus::PreSendRefused);
+                assert_eq!(completed, ["early", "held"]);
+                assert!(held("early"));
+                assert_eq!(statuses["over"], DispatchStatus::PreSendRefused);
             }
             "crash" => {
                 assert!(completed.is_empty() && statuses.is_empty());
             }
             "stop" | "cooldown" => {
-                assert_eq!(completed, ["held-0"]);
-                assert_eq!(statuses["held-0"], DispatchStatus::WireUncertain);
+                assert_eq!(completed, ["held"]);
+                assert_eq!(statuses["held"], DispatchStatus::WireUncertain);
             }
             _ => unreachable!(),
         }
@@ -1644,7 +1645,7 @@ fn leased_drill(dir: &std::path::Path, mode: &'static str) {
             )
         };
         let (id, mut held) = accept();
-        assert_eq!(id, "held-0");
+        assert_eq!(id, "held");
         let answer = |peer: &mut StreamOwned<ServerConnection, std::net::TcpStream>| {
             peer.write_all(
                 b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -1659,7 +1660,7 @@ fn leased_drill(dir: &std::path::Path, mode: &'static str) {
         on_wire.send(()).expect("arrive");
         if mode == "reverse" {
             let (id, mut early) = accept();
-            assert_eq!(id, "early-0");
+            assert_eq!(id, "early");
             answer(&mut early);
         }
         wait.recv_timeout(Duration::from_secs(8)).expect("test end");
@@ -1673,20 +1674,8 @@ fn leased_drill(dir: &std::path::Path, mode: &'static str) {
     });
     let stop = StopSignal::new();
     let signal = stop.clone();
-    let runner = thread::spawn(move || run(cfg, signal));
-    let start = Instant::now();
-    while !dir.join(SOCKET_NAME).exists() {
-        assert!(start.elapsed() < Duration::from_secs(5));
-        thread::sleep(Duration::from_millis(1));
-    }
+    let runner = await_boundary(&dir.join(SOCKET_NAME), thread::spawn(move || run(cfg, signal)));
     let submitter = Submitter::new(dir);
-    let raw = tape::submission::Submitter::new(dir);
-    assert_eq!(
-        raw.send(&command("uncited", "3.00", 5_000_000_000))
-            .expect_err("no receipt")
-            .to_string(),
-        "submission refused: missing_economic_decision"
-    );
     thread::scope(|scope| {
         let first = scope.spawn(|| submitter.send(&command("held", "30.00", 5_000_000_000)));
         arrived.recv_timeout(Duration::from_secs(5)).expect("held");
@@ -1710,9 +1699,9 @@ fn leased_drill(dir: &std::path::Path, mode: &'static str) {
         if mode == "reverse" {
             // A refusal associated with the pending ID would remove the
             // outstanding WAL reserve before its real reply could arrive.
-            let malformed = br#"{"origin":"kalshi","client_order_id":"held-0"}"#;
+            let malformed = br#"{"origin":"kalshi","client_order_id":"held"}"#;
             assert_eq!(
-                raw.send(malformed)
+                submitter.send(malformed)
                     .expect_err("missing method on duplicate")
                     .to_string(),
                 "submission refused: duplicate_client_order_id"

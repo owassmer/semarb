@@ -4,7 +4,7 @@
 //! capture DIRECTORY [--public ORIGIN]... [--key ORIGIN=ID_VAR:KEY_VAR]...
 //!         [--host ORIGIN=HOST]... [--server CHANNEL=HOST]...
 //!         [--tws VERSIONS,MINIMUM,CLIENT_ID] [--tws-demand PATH]
-//!         [--stop-file PATH] [--floor BYTES] [--archive-dir PATH] [--blob-dir PATH] [--word PATH]
+//!         [--stop-file PATH] [--floor BYTES] [--blob-dir PATH] [--word PATH]
 //! ```
 
 use std::collections::BTreeMap;
@@ -20,7 +20,7 @@ use wire::tls::TrustStore;
 const USAGE: &str = "capture DIRECTORY [--public ORIGIN]... [--key ORIGIN=ID_VAR:KEY_VAR]... \
                      [--host ORIGIN=HOST]... [--server CHANNEL=HOST]... \
                      [--tws VERSIONS,MINIMUM,CLIENT_ID] [--tws-demand PATH] [--tws-exclude-publisher NAME] [--stop-file PATH] \
-                     [--floor BYTES] [--archive-dir PATH] [--blob-dir PATH] [--word PATH]\n                     [--bus RING_PATH=BYTES]";
+                     [--floor BYTES] [--blob-dir PATH] [--word PATH]\n                     [--bus RING_PATH=BYTES]";
 
 const DEFAULT_FLOOR: u64 = 1_000_000_000;
 
@@ -38,7 +38,6 @@ fn parse_args() -> Result<CaptureConfig, String> {
     let mut tws_params: Option<(String, u32, u32)> = None;
     let mut stop_file = None;
     let mut disk_floor_bytes = DEFAULT_FLOOR;
-    let mut archive_dir = None;
     let mut blob_dir = None;
     let mut word_path = None;
     let mut bus = None;
@@ -117,7 +116,6 @@ fn parse_args() -> Result<CaptureConfig, String> {
                     .parse()
                     .map_err(|_| format!("--floor {val:?} is not a byte count"))?;
             }
-            "--archive-dir" => archive_dir = Some(PathBuf::from(val)),
             "--blob-dir" => blob_dir = Some(PathBuf::from(val)),
             "--word" => word_path = Some(PathBuf::from(val)),
             "--bus" => {
@@ -171,7 +169,6 @@ fn parse_args() -> Result<CaptureConfig, String> {
         tws,
         stop_file,
         disk_floor_bytes,
-        archive_dir,
         blob_dir,
         word_path,
         bus,

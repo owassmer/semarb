@@ -1,0 +1,92 @@
+//! `order_audit TAPE [--archive DIR] [--blob-dir DIR] [--stop-file PATH] [--follow MILLIS]`
+//!
+//! Derive every recorded order admission again from the recording
+//! ([`capture::orders::audit`]) and print one JSON line for each intent. At the first intent
+//! the recording contradicts, create `--stop-file` (the file a running capture stops on) and
+//! exit 1. Without `--follow` it ends at the tape's present end; with it, it looks again every
+//! MILLIS milliseconds, a figure of the machine it runs on that whoever deploys it states.
+
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::thread;
+use std::time::Duration;
+
+use capture::orders::audit::{Auditor, Verdict};
+use serde_json::json;
+use tape::blob::BlobStore;
+
+const USAGE: &str =
+    "order_audit TAPE [--archive DIR] [--blob-dir DIR] [--stop-file PATH] [--follow MILLIS]";
+
+fn run() -> Result<ExitCode, String> {
+    let mut args = env::args().skip(1);
+    let tape = PathBuf::from(args.next().ok_or_else(|| USAGE.to_owned())?);
+    let (mut archive, mut blobs, mut stop_file, mut follow) = (None, None, None, None);
+    while let Some(flag) = args.next() {
+        let value = args.next().ok_or_else(|| format!("{flag} needs a value\n{USAGE}"))?;
+        match flag.as_str() {
+            "--archive" => archive = Some(PathBuf::from(value)),
+            "--blob-dir" => blobs = Some(PathBuf::from(value)),
+            "--stop-file" => stop_file = Some(PathBuf::from(value)),
+            "--follow" => {
+                let millis = value
+                    .parse::<u64>()
+                    .map_err(|_| format!("--follow {value:?} is not a count of milliseconds"))?;
+                follow = Some(Duration::from_millis(millis));
+            }
+            _ => return Err(format!("unknown flag {flag}\n{USAGE}")),
+        }
+    }
+    let blobs = match blobs {
+        Some(dir) => BlobStore::new(dir),
+        None => BlobStore::for_tape_dir(&tape),
+    };
+    let mut auditor = Auditor::open(&tape, archive.as_deref(), blobs)
+        .map_err(|err| format!("open {}: {err}", tape.display()))?;
+    loop {
+        let Some(finding) = auditor.judge_next()? else {
+            match follow {
+                Some(pause) => {
+                    thread::sleep(pause);
+                    continue;
+                }
+                None => return Ok(ExitCode::SUCCESS),
+            }
+        };
+        let (verdict, reason) = match &finding.verdict {
+            Verdict::Supported => ("supported", None),
+            Verdict::Contradicted(reason) => ("contradicted", Some(reason.as_str())),
+            Verdict::Unrecorded => ("unrecorded", None),
+        };
+        println!(
+            "{}",
+            json!({
+                "intent": finding.intent.0,
+                "origin": finding.origin,
+                "account": finding.account,
+                "client_order_id": finding.client_order_id,
+                "verdict": verdict,
+                "reason": reason,
+            })
+        );
+        if matches!(finding.verdict, Verdict::Contradicted(_)) {
+            if let Some(path) = &stop_file {
+                fs::write(path, format!("order_audit: intent {}\n", finding.intent.0))
+                    .map_err(|err| format!("write {}: {err}", path.display()))?;
+            }
+            return Ok(ExitCode::FAILURE);
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(code) => code,
+        Err(reason) => {
+            eprintln!("order_audit: {reason}");
+            ExitCode::from(2)
+        }
+    }
+}

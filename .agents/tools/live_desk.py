@@ -265,14 +265,9 @@ def mandate_word(args):
         raise ValueError('mandate requires authenticated feeds for every acting origin')
     if 'bound' in authorization:
         raise ValueError('mandate states an amount; the standing mandate has none')
-    desk = args.release / 'desk'
     word = {k: authorization[k] for k in ('said', 'at', 'given_in', 'acting')}
-    word['verifier'] = {
-        'path': str(desk), 'sha256': list(hashlib.sha256(desk.read_bytes()).digest()),
-        'execution_plans': [list(bytes.fromhex(args.plan_sha256))],
-        'replay_timeout_ns': authorization['replay_timeout_ns'],
-        'custody_tape': list(bytes.fromhex(authorization['tape_sha256'])),
-    }
+    # The word holds on one custody history: the tape whose first envelope has this digest.
+    word['tape'] = list(bytes.fromhex(authorization['tape_sha256']))
     return json.dumps(word, separators=(',', ':')).encode()
 
 
@@ -313,7 +308,7 @@ class Recovery:
     """Only verified issuer replay may clear an uncertain writer boundary."""
     def __init__(self, args, word):
         self.path=args.tape/'.live-desk-issuer.json'
-        self.custody = None if word is None else bytes(json.loads(word)['verifier']['custody_tape']).hex()
+        self.custody = None if word is None else bytes(json.loads(word)['tape']).hex()
         self.approved=False
         self.buffer=bytearray()
         self.plan=args.plan_sha256

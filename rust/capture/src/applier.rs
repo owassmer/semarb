@@ -13,7 +13,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use intake::bus::Publisher;
@@ -95,6 +95,54 @@ pub struct Ledger {
     reads: mpsc::Sender<Read>,
     nudge: Nudge,
     writer: Arc<TapeWriter>,
+    undecoded: Arc<Mutex<Undecoded>>,
+}
+
+/// The receipts of the current run that a decoder refused: for each origin, the first one.
+/// The world state lacks whatever such a receipt said, and what it lacks is about that origin,
+/// so it is that origin's orders the gap bears on and no other's. A new run starts every feed
+/// afresh, so the record starts empty at each run boundary.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Undecoded(BTreeMap<String, Refused>);
+
+/// One refused receipt: where it is on the tape, its channel, and the decoder's reason.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refused {
+    pub seq: Seq,
+    pub channel: String,
+    pub reason: String,
+}
+
+impl Undecoded {
+    /// Take one receipt and what the fold's decoder said of it.
+    pub fn note(&mut self, env: &Envelope, refused: Option<&codec::DecodeError>) {
+        if matches!(env.record, Record::Began { .. }) {
+            self.0.clear();
+        }
+        if let Some(refused) = refused {
+            // The origin is the frame's own; a record that is not a frame is this process's.
+            let origin = match &env.record {
+                Record::Frame { origin, .. } => origin,
+                Record::Began { .. }
+                | Record::Stopped { .. }
+                | Record::OrderIntent { .. }
+                | Record::OrderOutcome { .. }
+                | Record::Word { .. }
+                | Record::Forecast { .. }
+                | Record::EconomicDecision { .. } => &refused.origin,
+            };
+            self.0.entry(origin.clone()).or_insert_with(|| Refused {
+                seq: env.seq,
+                channel: refused.channel.clone(),
+                reason: refused.detail.clone(),
+            });
+        }
+    }
+
+    /// The first receipt of `origin` refused in the current run, if there has been one.
+    pub fn of(&self, origin: &str) -> Option<&Refused> {
+        self.0.get(origin)
+    }
 }
 
 /// A read that has been asked for and not yet waited on.
@@ -155,6 +203,14 @@ impl Ledger {
     ) -> Result<R, Ended> {
         self.at(self.writer.next_seq(), read)
     }
+
+    /// The first receipt of `origin` that the fold's decoder refused in the current run, if
+    /// there has been one. It is noted before any read at a later cut is run, so a caller that
+    /// asks after its read returns has the answer for that read's state.
+    pub fn undecoded(&self, origin: &str) -> Option<Refused> {
+        let noted = self.undecoded.lock().expect("undecoded poisoned");
+        noted.of(origin).cloned()
+    }
 }
 
 /// Start the fold. `tap` must have been made before this run's first record, so that the tape
@@ -174,10 +230,12 @@ pub fn spawn(
             .map_err(|err| format!("create bus ring {}: {err}", bus.ring.display()))?;
     }
     let (reads, asked) = mpsc::channel();
+    let undecoded = Arc::new(Mutex::new(Undecoded::default()));
     let ledger = Ledger {
         reads,
         nudge: tap.nudger(),
         writer: Arc::clone(&writer),
+        undecoded: Arc::clone(&undecoded),
     };
     let handle = thread::Builder::new()
         .name("applier".to_owned())
@@ -186,7 +244,7 @@ pub fn spawn(
                 registry: latency,
                 series: BTreeMap::new(),
             };
-            if let Err(reason) = follow(&mut publisher, &writer, tap, &asked, lag) {
+            if let Err(reason) = follow(&mut publisher, &writer, tap, &asked, lag, &undecoded) {
                 eprintln!("capture: applier: {reason}");
                 stop.trigger("applier_failed");
             }
@@ -216,7 +274,15 @@ fn follow(
     mut tap: Tap,
     asked: &mpsc::Receiver<Read>,
     mut lag: Lag,
+    undecoded: &Mutex<Undecoded>,
 ) -> Result<(), String> {
+    let note = |env: &Envelope, step: &intake::bus::Step| {
+        let refused = step.decode_error.as_ref();
+        if refused.is_some() || matches!(env.record, Record::Began { .. }) {
+            let mut noted = undecoded.lock().expect("undecoded poisoned");
+            noted.note(env, refused);
+        }
+    };
     let first = tap.first();
     let mut reader =
         TapeReader::open(&writer.dir()).map_err(|err| format!("open the tape: {err}"))?;
@@ -230,24 +296,75 @@ fn follow(
                 reader.next_seq()
             ));
         };
-        publisher
+        let step = publisher
             .take(&env)
             .map_err(|err| format!("fold {:?}: {err}", env.seq))?;
+        note(&env, &step.step);
     }
     drop(reader);
     let mut waiting = Vec::new();
     loop {
         match tap.take() {
             Taken::Receipt(env) => {
-                publisher
+                let step = publisher
                     .take(&env)
                     .map_err(|err| format!("publish {:?}: {err}", env.seq))?;
                 lag.record(&env);
+                note(&env, &step.step);
             }
             Taken::Nudged => waiting.extend(asked.try_iter()),
             // The sequencer ends the tap when the tape closes.
             Taken::Ended => return Ok(()),
         }
         answer(&mut waiting, publisher);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tape::clock::Stamp;
+    use tape::record::Direction;
+
+    fn frame(seq: u64, origin: &str) -> Envelope {
+        Envelope {
+            seq: Seq(seq),
+            stamp: Stamp { wall_ns: 0, monotonic_ns: 0 },
+            record: Record::Frame {
+                stream_id: 1,
+                origin: origin.to_owned(),
+                channel: "ws".to_owned(),
+                account: String::new(),
+                direction: Direction::In,
+                kind: 1,
+                payload: b"{".to_vec(),
+            },
+        }
+    }
+
+    #[test]
+    fn a_refused_receipt_is_its_own_origins_gap_until_the_next_run() {
+        let refused = |origin: &str, detail: &str| codec::DecodeError::new(origin, "ws", detail);
+        let mut noted = Undecoded::default();
+        noted.note(&frame(4, "kalshi"), None);
+        assert!(noted.of("kalshi").is_none());
+        noted.note(&frame(5, "kalshi"), Some(&refused("kalshi", "first")));
+        noted.note(&frame(6, "kalshi"), Some(&refused("kalshi", "second")));
+        // The first refused receipt is the witness, and it is kalshi's alone.
+        let gap = noted.of("kalshi").expect("kalshi's gap");
+        assert_eq!((gap.seq, gap.reason.as_str()), (Seq(5), "first"));
+        assert!(noted.of("coinbase").is_none());
+        // A run boundary starts every feed afresh.
+        let began = Envelope {
+            seq: Seq(7),
+            stamp: Stamp { wall_ns: 0, monotonic_ns: 0 },
+            record: Record::Began {
+                run_id: 1,
+                monotonic_clock: tape::clock::MONOTONIC_CLOCK.to_owned(),
+                binary_sha256: [0; 32],
+            },
+        };
+        noted.note(&began, None);
+        assert_eq!(noted, Undecoded::default());
     }
 }

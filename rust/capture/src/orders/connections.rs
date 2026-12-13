@@ -2,8 +2,8 @@
 //! request. Only the owner moves a checked-out socket into a write. A request
 //! that waited for setup must pass admission again on the new published cut.
 use super::{
-    clock, split_host_port, utc_from_wall_ns, Credentials, HandleGuard, HttpConnection,
-    OrderTransport, ShutdownHandle, StopSignal, TrustStore, View,
+    split_host_port, Credentials, HandleGuard, HttpConnection, OrderEndpointConfig,
+    OrderTransport, ShutdownHandle, StopSignal, TrustStore,
 };
 use std::{
     collections::BTreeMap,
@@ -113,8 +113,9 @@ impl Drop for Connector {
 
 pub(super) struct Pool(BTreeMap<String, Connector>);
 impl Pool {
+    /// One connector per acting origin whose venue declares an HTTP order endpoint.
     pub fn open(
-        view: &View,
+        acting: &[(String, Option<OrderEndpointConfig>)],
         overrides: &BTreeMap<String, String>,
         creds: &Credentials,
         trust: Arc<TrustStore>,
@@ -122,12 +123,11 @@ impl Pool {
         wake: WakeHandle,
     ) -> io::Result<Self> {
         let mut pool = BTreeMap::new();
-        let now = utc_from_wall_ns(clock::now().wall_ns);
-        for origin in view.word().into_iter().flat_map(|w| w.acting.iter()) {
+        for (origin, endpoint) in acting {
             if creds.get(origin).is_none() || pool.contains_key(origin) {
                 continue;
             }
-            let Some(ep) = view.order_endpoint_config(origin, &now) else {
+            let Some(ep) = endpoint else {
                 continue;
             };
             if ep.transport != OrderTransport::Http1Tls {

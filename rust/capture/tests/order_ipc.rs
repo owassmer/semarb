@@ -1,6 +1,6 @@
 //! Local submission through the real boundary without an authorization, a venue or a key.
 //! Times connect → explicit refusal; no WAL, network or execution is part of this sample.
-use capture::{governor::RateGovernor, orders::serve_order_boundary, StopSignal};
+use capture::{applier, governor::RateGovernor, orders::serve_order_boundary, StopSignal};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::thread;
@@ -14,7 +14,18 @@ use wire::tls::TrustStore;
 fn boundary(test: impl FnOnce(&Submitter, &TapeWriter, &StopSignal)) {
     let run_id = tape::clock::now().wall_ns;
     let dir = std::env::temp_dir().join(format!("order-ipc-{}-{run_id}", std::process::id()));
-    let writer = Arc::new(TapeWriter::open(&dir, TapeConfig::unbounded()).expect("writer"));
+    let writer = Arc::new(TapeWriter::open_live(&dir, TapeConfig::unbounded()).expect("writer"));
+    let stop = StopSignal::new();
+    // The one fold of this tape, as capture starts it: tapped before the run's first record.
+    let (fold, ledger) = applier::spawn(
+        Arc::clone(&writer),
+        writer.tap().expect("tap"),
+        None,
+        run_id,
+        Arc::new(capture::latency::LatencyRegistry::new()),
+        stop.clone(),
+    )
+    .expect("applier");
     writer
         .append_durable(Record::Began {
             run_id,
@@ -24,13 +35,13 @@ fn boundary(test: impl FnOnce(&Submitter, &TapeWriter, &StopSignal)) {
         .expect("begin");
     intake::fixture::declare(&writer, &["kalshi"]);
     let server = Submissions::bind(&dir).expect("bind");
-    let stop = StopSignal::new();
     let signal = stop.clone();
     let tape = Arc::clone(&writer);
     let worker = thread::spawn(move || {
         serve_order_boundary(
             server,
             tape,
+            ledger,
             Arc::new(Credentials::new()),
             Arc::new(TrustStore::webpki_mozilla()),
             BTreeMap::new(),
@@ -46,6 +57,7 @@ fn boundary(test: impl FnOnce(&Submitter, &TapeWriter, &StopSignal)) {
     stop.trigger("test_stop");
     worker.join().expect("worker");
     writer.close("test").expect("close");
+    fold.join().expect("fold");
     std::fs::remove_dir_all(dir).expect("cleanup");
 }
 
@@ -80,7 +92,7 @@ fn idle_submission_roundtrip() {
 }
 
 #[test]
-fn complete_prefix_before_admission_without_waiting_for_a_future_flush() {
+fn the_boundary_serves_across_mixed_batches_and_an_undecoded_frame() {
     use tape::record::Direction;
     use tape::retention::StorageClass;
 
@@ -128,16 +140,10 @@ fn complete_prefix_before_admission_without_waiting_for_a_future_flush() {
         writer
             .append_batch_stamped(vec![(tape::clock::now(), invalid, StorageClass::Rolling)])
             .expect("rolling tail");
-        // The prior implementation could see EOF and process the request anyway.
-        let err = client.send(b"{}").expect_err("must not process");
-        assert_ne!(
-            err.to_string(),
-            "submission refused: missing_client_order_id"
-        );
-        assert_eq!(
-            stop.reason().as_deref(),
-            Some("order_boundary_replay_failed")
-        );
+        // A frame the decoder refuses is that origin's gap in the world state. It stops
+        // neither the recording nor the boundary, which goes on answering.
+        refuse(client);
+        assert!(!stop.is_stopped());
     });
 }
 
@@ -180,30 +186,5 @@ fn incomplete_local_frames_neither_block_nor_exchange_bytes() {
         let _stalled = UnixStream::connect(&path).expect("quiet client");
         refuse(client);
         stop.trigger("test_stop");
-    });
-}
-
-#[test]
-fn idle_replay_fault_stops_without_another_submission() {
-    boundary(|_, writer, stop| {
-        writer
-            .append_durable(Record::Frame {
-                stream_id: 0,
-                origin: "capture".into(),
-                channel: intake::transport::CHANNEL.into(),
-                account: "test-account".into(),
-                direction: tape::record::Direction::In,
-                kind: 1,
-                payload: b"{}".to_vec(),
-            })
-            .expect("append malformed receipt");
-        let end = Instant::now() + Duration::from_secs(2);
-        while !stop.is_stopped() && Instant::now() < end {
-            thread::sleep(Duration::from_millis(1));
-        }
-        assert_eq!(
-            stop.reason().as_deref(),
-            Some("order_boundary_replay_failed")
-        );
     });
 }

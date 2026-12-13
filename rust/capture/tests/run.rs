@@ -1,5 +1,5 @@
-//! Unarmed capture and real-data wire controls. The linked loopback drills run
-//! in the library test binary so their test-only verifier cannot ship.
+//! Unarmed capture and real-data wire controls. The loopback order drills run in the library
+//! test binary, the only build that accepts `localhost` as an order destination.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -86,7 +86,7 @@ fn streaming_tls_http_aborts_under_one_second_on_stop() {
 }
 
 #[test]
-fn a_word_without_a_pinned_verifier_opens_no_submission_socket() {
+fn a_word_given_for_another_tape_opens_no_submission_socket() {
     let dir = scratch("word-unpinned");
     fs::create_dir_all(&dir).expect("mkdir");
     let word_file = dir.join("word.json");
@@ -96,7 +96,8 @@ fn a_word_without_a_pinned_verifier_opens_no_submission_socket() {
             "said": "Test",
             "at": "2026-12-09T22:00:00Z",
             "given_in": "test",
-            "acting": ["kalshi"]
+            "acting": ["kalshi"],
+            "tape": vec![7u8; 32]
         }))
         .expect("json"),
     )
@@ -110,15 +111,14 @@ fn a_word_without_a_pinned_verifier_opens_no_submission_socket() {
         tws: None,
         stop_file: None,
         disk_floor_bytes: 1024,
-        archive_dir: None,
         blob_dir: None,
         word_path: Some(dir.join("word.json")),
         trust: Arc::new(TrustStore::webpki_mozilla()),
         bus: None,
         enable_feeds: false,
     };
-    let err = run(cfg, StopSignal::new()).expect_err("a word alone is not a verifier");
-    assert!(err.split(':').next() == Some("word requires pinned verifier"));
+    let err = run(cfg, StopSignal::new()).expect_err("this tape's first envelope has another digest");
+    assert_eq!(err, "the word was given for another custody tape");
     assert!(!dir.join(tape::submission::SOCKET_NAME).exists());
     let _ = fs::remove_dir_all(&dir);
 }

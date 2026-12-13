@@ -1,21 +1,16 @@
-//! Money-moving `--word` authorization parser and order boundary.
+//! The order boundary: the mandate's word, the admission of an order, and its dispatch.
 //!
-//! Strictly opt-in: this module is only activated when the operator explicitly passes `--word PATH`.
-//! On startup, it replays the full existing tape through [`intake::Fold`] (restoring every prior
-//! `Word`, `OrderIntent`, `OrderOutcome`, fill, and balance across restarts) and catches up from
-//! the authoritative `TapeReader` before every submission.
+//! Active only when the operator passes `--word PATH`. The world state is the one fold this
+//! capture holds ([`crate::applier`]); an order is admitted by one reading of it, taken through
+//! the [`Ledger`] at everything sequenced before the request was handled. This module folds
+//! nothing and reads nothing back from the tape.
 //!
-//! Every candidate order arriving on the mode-0600 Unix submission socket must satisfy:
-//! 1. Exact endpoint allowlist (order creation/cancel endpoints only — zero withdrawals/transfers)
-//! 2. Unique `client_order_id` matching the JSON body field when present
-//! 3. Strictly positive `worst_debit` and `worst_loss`, verified against `exact::funding`
-//! 4. Origin acting under the standing `word`, which states no amount
-//! 5. Buying power verified (`view.check_funded` returns `Funded::Admits`)
-//! 6. Monotonic deadline checked BEFORE connect AND immediately BEFORE socket write begins
-//! 7. `Record::OrderIntent` committed durably via `F_FULLFSYNC` (`append_durable`) BEFORE any
-//!    signed HTTP bytes are written to the venue socket, followed by positive MECE
-//!    `DispatchStatus::{PreSendRefused, Accepted, VenueRejected, WireUncertain}` and explicit
-//!    socket acknowledgement.
+//! An order on the mode-0600 submission socket leaves for the venue when [`admit`] admits it,
+//! its `Record::OrderIntent` is durable (`append_durable`, `F_FULLFSYNC`) and its deadline has
+//! not passed, in that order. The next order is admitted against a state that already holds
+//! this one's reserve, because its reading is taken at a cut past this intent. The outcome is
+//! recorded as exactly one of `DispatchStatus::{PreSendRefused, Accepted, VenueRejected,
+//! WireUncertain}` and acknowledged on the socket.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
@@ -37,11 +32,10 @@ use exact::name::{Asset, Scoped};
 use exact::num::{Cmp, Sign, Q};
 use exact::opt::Opt;
 use exact::schema::Side;
-use intake::Fold;
 use serde_json::{json, Value};
 use tape::clock;
 use tape::record::{Direction, DispatchStatus, Record, Seq};
-use tape::store::{TapeReader, TapeWriter};
+use tape::store::TapeWriter;
 use tape::submission::{Incoming, PendingSubmission, Progress, Submissions};
 use view::terms::{endpoint_rule_matches, utc_from_wall_ns};
 use view::{EndpointDecision, OrderEndpointConfig, OrderTransport, View};
@@ -53,14 +47,14 @@ use wire::tls::{ShutdownHandle, TrustStore};
 use wire::tws::TwsConnection;
 use wire::write::WriteProbe;
 
-pub(crate) mod authority;
+pub mod audit;
 mod broker;
 #[cfg(test)]
 mod drills;
 mod http;
+use crate::applier::{Ended, Ledger};
 use crate::governor::{Priority, RateGovernor};
 use crate::{HandleGuard, StopSignal, TwsConfig};
-use authority::{Authority, Pinned};
 
 mod connections;
 use connections::Pool as OrderHttpPool;
@@ -72,7 +66,8 @@ pub struct WordSpec {
     pub at: String,
     pub given_in: String,
     pub acting: Vec<String>,
-    verifier: authority::Config,
+    /// SHA-256 of the first envelope of the tape this word was given for, when it names one.
+    pub tape: Option<[u8; 32]>,
 }
 
 pub fn load_word(path: &Path) -> Result<WordSpec, String> {
@@ -101,33 +96,38 @@ pub fn load_word(path: &Path) -> Result<WordSpec, String> {
     if acting.is_empty() {
         return Err("word acting array must not be empty".to_owned());
     }
-    let verifier = serde_json::from_value(val["verifier"].clone())
-        .map_err(|e| format!("word requires pinned verifier: {e}"))?;
+    let tape = match val.get("tape") {
+        None | Some(Value::Null) => None,
+        Some(named) => Some(
+            serde_json::from_value::<[u8; 32]>(named.clone())
+                .map_err(|err| format!("word tape is not a SHA-256 digest: {err}"))?,
+        ),
+    };
     Ok(WordSpec {
-        verifier,
         said,
         at,
         given_in,
         acting,
+        tape,
     })
 }
 
-pub(crate) fn start_verifier(
-    word: &WordSpec,
-    writer: &TapeWriter,
-    run_id: u64,
-    archive: Option<&Path>,
-) -> Result<Pinned, String> {
-    Pinned::launch(
-        &word.verifier,
-        &writer.dir(),
-        &writer.blob_store(),
-        archive,
-        run_id,
-    )
-}
-
+/// Write the word to the tape it was given for. A word that names a tape holds on that custody
+/// history only: the tape's first envelope must be a run boundary with that digest.
 pub fn record_word(writer: &TapeWriter, word: &WordSpec) -> Result<(), String> {
+    if let Some(expected) = word.tape {
+        let first = tape::store::TapeReader::open(&writer.dir())
+            .and_then(|mut reader| reader.read_next())
+            .map_err(|err| format!("read the tape's first record: {err}"))?
+            .ok_or("the word names a tape and this one is empty")?;
+        let bytes = tape::record::encode_envelope(&first).map_err(|err| err.to_string())?;
+        if first.seq.0 != 0
+            || !matches!(first.record, Record::Began { .. })
+            || tape::blob::sha256_bytes(&bytes) != expected
+        {
+            return Err("the word was given for another custody tape".to_owned());
+        }
+    }
     writer
         .append_durable(Record::Word {
             said: word.said.clone(),
@@ -349,61 +349,6 @@ pub fn recompute_wire_order_bounds_with_view(
         None => utc_from_wall_ns(clock::now().wall_ns),
     };
     recompute_wire_order_bounds_at(view, origin, account, method, target, body, &at)
-}
-
-/// Require the producer's healthy published prefix. EOF is not a cut;
-/// later market traffic cannot extend this check or repair a failed writer.
-fn catch_up_tape(
-    authority: &mut Authority,
-    writer: &TapeWriter,
-    reader: &mut TapeReader,
-    fold: &mut Fold,
-) -> Result<(), String> {
-    let cut = writer
-        .published_cut()
-        .map_err(|err| format!("order-boundary publication: {err}"))?;
-    while reader.next_seq() < cut {
-        let env = reader
-            .read_next()
-            .map_err(|err| format!("order-boundary tape catch-up failed: {err}"))?
-            .ok_or_else(|| {
-                format!(
-                    "order-boundary EOF at {:?} before {cut:?}",
-                    reader.next_seq()
-                )
-            })?;
-        if env.seq >= cut {
-            return Err(format!("order-boundary crossed {cut:?} at {:?}", env.seq));
-        }
-        authority.observe(&env)?;
-        if let Some(error) = fold.take(&env).decode_error {
-            return Err(format!(
-                "order-boundary source decode failed at {}: {error}",
-                env.seq.0
-            ));
-        }
-    }
-    if reader.next_seq() != cut || fold.view().cut_u64() != cut.0 {
-        return Err(format!("order-boundary reader or fold diverged at {cut:?}"));
-    }
-    Ok(())
-}
-
-/// read_next has advanced even when the decoder rejects a record. Never resume
-/// from the next sequence after a failure, even on an idle or post-dispatch pass.
-fn replay_ready(
-    authority: &mut Authority,
-    writer: &TapeWriter,
-    reader: &mut TapeReader,
-    fold: &mut Fold,
-    stop: &StopSignal,
-) -> bool {
-    if let Err(err) = catch_up_tape(authority, writer, reader, fold) {
-        eprintln!("capture: {err}");
-        stop.trigger("order_boundary_replay_failed");
-        return false;
-    }
-    true
 }
 
 /// Persistent length-prefixed TCP protobuf session for `OrderTransport::TwsProto` origins.
@@ -647,9 +592,8 @@ fn verify_cancel(
     Ok(())
 }
 
-/// Never let an incomplete local message occupy the sole custody fold. Connections
-/// that are readable together advance in acceptance order; only a complete frame
-/// becomes a request. The tape is rechecked separately before every admission.
+/// Never let an incomplete local message occupy the order thread. Connections that are
+/// readable together advance in acceptance order; only a complete frame becomes a request.
 #[derive(Default)]
 struct OrderInbox {
     broker: broker::Pool,
@@ -657,7 +601,6 @@ struct OrderInbox {
     complete: VecDeque<PendingSubmission>,
     deferred: Vec<(Instant, Priority, PendingSubmission)>,
     limit: usize,
-    verifying: Vec<(Instant, PendingSubmission)>,
     connecting: Vec<(Instant, String, PendingSubmission)>,
 }
 
@@ -690,7 +633,6 @@ impl OrderInbox {
         self.complete
             .iter()
             .chain(self.deferred.iter().map(|v| &v.2))
-            .chain(self.verifying.iter().map(|v| &v.1))
             .chain(self.connecting.iter().map(|v| &v.2))
             .chain(self.broker.waiting.iter().map(|v| &v.2))
             .map(|p| p.payload.len())
@@ -722,12 +664,7 @@ impl OrderInbox {
     fn wait(&mut self, listener: &Submissions, poll: &WakeablePoll) -> io::Result<()> {
         let now = Instant::now();
         let mut idle = Duration::from_millis(20).min(self.broker.idle(now));
-        for t in self
-            .verifying
-            .iter()
-            .map(|v| v.0)
-            .chain(self.connecting.iter().map(|v| v.0))
-        {
+        for t in self.connecting.iter().map(|v| v.0) {
             idle = match t.checked_duration_since(now) {
                 Some(rem) => idle.min(rem),
                 None => Duration::ZERO,
@@ -789,7 +726,6 @@ impl OrderInbox {
                     if self.complete.len()
                         + self.partial.len()
                         + self.deferred.len()
-                        + self.verifying.len()
                         + self.connecting.len()
                         + self.broker.submit_count()
                         >= self.limit
@@ -814,13 +750,14 @@ impl OrderInbox {
     }
 }
 
-/// Serve order submissions on a mode-0600 Unix socket, folding the authoritative tape directly
-/// (replay on startup + catch-up before every decision) and dispatching over each venue's
-/// declarative [`OrderTransport`] (`http1_tls` or `tws_proto`) with zero venue-name branching.
+/// Serve order submissions on a mode-0600 Unix socket until `stop`: admit each against the world
+/// state `ledger` reads, write its intent, and dispatch it over the venue's declared
+/// [`OrderTransport`] (`http1_tls` or `tws_proto`).
 #[allow(clippy::too_many_arguments)]
 pub fn serve_order_boundary(
     submissions: Submissions,
     writer: Arc<TapeWriter>,
+    ledger: Ledger,
     creds: Arc<Credentials>,
     trust: Arc<TrustStore>,
     host_overrides: BTreeMap<String, String>,
@@ -829,42 +766,6 @@ pub fn serve_order_boundary(
     stop: StopSignal,
     run_id: u64,
 ) {
-    serve_pinned(
-        submissions,
-        writer,
-        creds,
-        trust,
-        host_overrides,
-        tws_cfg,
-        governor,
-        stop,
-        run_id,
-        None,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn serve_pinned(
-    submissions: Submissions,
-    writer: Arc<TapeWriter>,
-    creds: Arc<Credentials>,
-    trust: Arc<TrustStore>,
-    host_overrides: BTreeMap<String, String>,
-    tws_cfg: Option<TwsConfig>,
-    governor: Arc<RateGovernor>,
-    stop: StopSignal,
-    run_id: u64,
-    verifier: Option<Pinned>,
-) {
-    let mut reader = match TapeReader::open(&writer.dir()) {
-        Ok(r) => r,
-        Err(err) => {
-            eprintln!("capture: order-boundary failed to open TapeReader: {err}");
-            stop.trigger("order_boundary_replay_failed");
-            return;
-        }
-    };
-    let mut fold = Fold::with_blob_store(writer.blob_store());
     let (poll, wake) = match WakeablePoll::new() {
         Ok(pair) => pair,
         Err(err) => {
@@ -874,26 +775,26 @@ pub(crate) fn serve_pinned(
         }
     };
     let _wake = stop.register_wake(wake.clone());
-    let has_verifier = verifier.is_some();
-    let mut authority = match Authority::new(verifier, writer.blob_store(), wake.clone()) {
-        Ok(a) => a,
-        Err(e) => {
-            eprintln!("capture: {e}");
-            stop.trigger("order_verifier_launch_failed");
-            return;
-        }
+    // The origins the standing word acts on, each with the order endpoint its venue declares
+    // now, read once the fold holds everything sequenced before this thread started.
+    let now = utc_from_wall_ns(clock::now().wall_ns);
+    let acting = ledger.now(move |view| {
+        view.word()
+            .into_iter()
+            .flat_map(|w| w.acting.iter())
+            .map(|origin| {
+                (
+                    origin.clone(),
+                    view.order_endpoint_config(origin, &now).cloned(),
+                )
+            })
+            .collect::<Vec<_>>()
+    });
+    let Ok(acting) = acting else {
+        stop.trigger("order_boundary_ledger_ended");
+        return;
     };
-    if !replay_ready(&mut authority, &writer, &mut reader, &mut fold, &stop) {
-        return;
-    }
-    if !has_verifier && fold.view().word().is_some() {
-        stop.trigger("missing_order_verifier");
-        return;
-    }
-    let slots = match http::capacity(
-        &governor,
-        fold.view().word().into_iter().flat_map(|w| w.acting.iter()),
-    ) {
+    let slots = match http::capacity(&governor, acting.iter().map(|(origin, _)| origin)) {
         Ok(n) => n,
         Err(err) => {
             eprintln!("capture: {err}");
@@ -912,7 +813,7 @@ pub(crate) fn serve_pinned(
     };
     let broker_wake = wake.clone();
     let mut http_pool = match OrderHttpPool::open(
-        fold.view(),
+        &acting,
         &host_overrides,
         &creds,
         trust.clone(),
@@ -951,9 +852,6 @@ pub(crate) fn serve_pinned(
                 result,
                 clock,
                 &writer,
-                &mut reader,
-                &mut fold,
-                &mut authority,
                 &stop,
             );
         }
@@ -966,32 +864,18 @@ pub(crate) fn serve_pinned(
                 result,
                 time,
                 &writer,
-                &mut reader,
-                &mut fold,
-                &mut authority,
                 &stop,
             );
         }
         if stop.is_stopped() {
             break;
         }
-        if !replay_ready(&mut authority, &writer, &mut reader, &mut fold, &stop) {
-            break;
-        }
-        authority.poll();
         http_pool.collect();
         for (end, origin, req) in std::mem::take(&mut inbox.connecting) {
             if http_pool.waiting(&origin) && Instant::now() < end {
                 inbox.connecting.push((end, origin, req));
             } else {
                 inbox.complete.push_back(req);
-            }
-        }
-        for (end, req) in std::mem::take(&mut inbox.verifying) {
-            if !authority.checking() || Instant::now() >= end {
-                inbox.complete.push_back(req);
-            } else {
-                inbox.verifying.push((end, req));
             }
         }
         let Some(pending) = inbox.complete.pop_front() else {
@@ -1004,8 +888,7 @@ pub(crate) fn serve_pinned(
         };
         handle_order(
             pending,
-            &mut reader,
-            &mut fold,
+            &ledger,
             &writer,
             &creds,
             &host_overrides,
@@ -1015,7 +898,6 @@ pub(crate) fn serve_pinned(
             &governor,
             &stop,
             run_id,
-            &mut authority,
             &mut lane,
             &mut inbox,
         );
@@ -1025,9 +907,6 @@ pub(crate) fn serve_pinned(
             uncertain("stopped before TWS reply"),
             None,
             &writer,
-            &mut reader,
-            &mut fold,
-            &mut authority,
             &stop,
         );
     }
@@ -1044,9 +923,6 @@ pub(crate) fn serve_pinned(
             result,
             clock,
             &writer,
-            &mut reader,
-            &mut fold,
-            &mut authority,
             &stop,
         );
     }
@@ -1055,9 +931,6 @@ pub(crate) fn serve_pinned(
             uncertain("stopped before complete HTTP reply"),
             None,
             &writer,
-            &mut reader,
-            &mut fold,
-            &mut authority,
             &stop,
         );
     }
@@ -1105,46 +978,127 @@ fn refuse_pre_send(
     let _ = pending.reply(false, reason);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn handle_order(
-    pending: PendingSubmission,
-    reader: &mut TapeReader,
-    fold: &mut Fold,
-    writer: &Arc<TapeWriter>,
-    creds: &Credentials,
-    host_overrides: &BTreeMap<String, String>,
-    tws_cfg: Option<&TwsConfig>,
-    broker_wake: &wire::poll::WakeHandle,
-    http_pool: &mut OrderHttpPool,
-    governor: &RateGovernor,
-    stop: &StopSignal,
-    run_id: u64,
-    authority: &mut Authority,
-    lane: &mut http::Lane,
-    inbox: &mut OrderInbox,
-) {
-    let Ok(req) = serde_json::from_slice::<Value>(&pending.payload) else {
-        let _ = pending.reply(false, "invalid_json");
-        return;
-    };
-    let Some(client_order_id) = req["client_order_id"].as_str() else {
-        let _ = pending.reply(false, "missing_client_order_id");
-        return;
-    };
-    if client_order_id.is_empty() {
-        let _ = pending.reply(false, "empty_client_order_id");
-        return;
+/// What the order thread holds that the world state does not: its clocks at the moment it asks,
+/// the host its deployment pins for the origin, the account its credential is for, and the
+/// broker sessions it has open.
+#[derive(Clone, Debug, Default)]
+pub struct Local {
+    pub wall_ns: u64,
+    pub monotonic_ns: u64,
+    /// The operator's pinned host for this origin, when the deployment names one.
+    pub host: Option<String>,
+    /// The account this process holds a credential for at this origin; empty when it holds none.
+    pub credential_account: String,
+    /// Whether this process holds a credential for this origin.
+    pub credentialed: bool,
+    /// Open broker sessions by host: the managed account and client id each one authenticated as.
+    pub sessions: BTreeMap<String, (String, u32)>,
+}
+
+/// An order the world state admits, with what the dispatch needs from that reading.
+pub struct Admitted {
+    /// The cut of the world state this admission was read at.
+    pub cut: u64,
+    /// Nanoseconds from `Local::monotonic_ns` to the order's deadline.
+    pub remaining_ns: u64,
+    pub method: String,
+    pub target: String,
+    pub worst_debit: String,
+    pub worst_loss: String,
+    pub asset: String,
+    pub deadline_monotonic_ns: u64,
+    pub account: String,
+    pub endpoint: OrderEndpointConfig,
+    pub host: String,
+    pub cancel: bool,
+    pub liquidity: Option<intake::liquidity::CheckedLiquidity>,
+    /// For a broker cancel on an open session: the broker's own id for the order, when the
+    /// world state holds one. `None` while no session to the host is open.
+    pub broker_cancel: Option<Option<String>>,
+}
+
+/// Why an order is not admitted. With `account`, the refusal is written to the tape as the
+/// order's outcome; without, the request never named an order this account could own.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Refusal {
+    pub account: Option<String>,
+    pub reason: String,
+}
+
+impl Refusal {
+    fn reply(reason: impl Into<String>) -> Self {
+        Self {
+            account: None,
+            reason: reason.into(),
+        }
     }
-    let Some(origin) = req["origin"].as_str().filter(|s| !s.is_empty()) else {
-        let _ = pending.reply(false, "missing_origin");
-        return;
+    fn recorded(account: &str, reason: impl Into<String>) -> Self {
+        Self {
+            account: Some(account.to_owned()),
+            reason: reason.into(),
+        }
+    }
+}
+
+/// Whether `host:port` is where this account's orders go: the host its session authenticated
+/// against, which the venue's capital-environment term names as production for the clearing
+/// identity the account's terms state.
+fn production_destination(view: &View, origin: &str, account: &str, host: &str, port: u16) -> bool {
+    #[cfg(test)]
+    if account == "drill-key" && host == "localhost" {
+        return true;
+    }
+    let scope = exact::name::Agreement::of(Scoped::of(b"capital_environment", account.as_bytes()));
+    let Some(params) = view.account_term_params(origin, account, &scope) else {
+        return false;
     };
-    let now_utc = utc_from_wall_ns(clock::now().wall_ns);
-    let ep_cfg_opt = fold.view().order_endpoint_config(origin, &now_utc).cloned();
+    let field = |name: &[u8]| {
+        params.iter().find_map(|p| {
+            if p.quantity.id().code() != name {
+                return None;
+            }
+            if let exact::schema::ParamValue::Quantity { quantity } = &p.value {
+                Some(quantity.id().code())
+            } else {
+                None
+            }
+        })
+    };
+    let Some((_, law)) = view
+        .current_utc()
+        .and_then(|at| view.capital_environment_term(origin, &at))
+    else {
+        return false;
+    };
+    port == 443
+        && law.hosts.get(host).is_some_and(|v| v == "production")
+        && field(b"authenticated_host") == Some(host.as_bytes())
+        && field(b"capital_environment") == Some(b"production".as_slice())
+        && field(b"clearing_identity") == Some(law.domain.as_bytes())
+}
+
+/// Admit one order request against the world state.
+///
+/// This is the whole of what an order is held to before its intent is written: the endpoint is
+/// one the venue's terms declare for orders, the origin acts under the word, the declared worst
+/// debit covers what the wire body can cost under the venue's fee and tick terms, the pool's
+/// venue-reported cash net of its open reserves funds it, the displayed depth it would consume
+/// is not already reserved, the deadline has not passed, and the destination is the account's
+/// authenticated production host. It reads `view` and `local` and nothing else, so the same
+/// request at the same cut is admitted or refused the same way wherever it is run.
+pub fn admit(view: &View, req: &Value, local: &Local) -> Result<Admitted, Refusal> {
+    let Some(client_order_id) = req["client_order_id"].as_str().filter(|s| !s.is_empty()) else {
+        return Err(Refusal::reply("missing_client_order_id"));
+    };
+    let Some(origin) = req["origin"].as_str().filter(|s| !s.is_empty()) else {
+        return Err(Refusal::reply("missing_origin"));
+    };
+    let now_utc = utc_from_wall_ns(local.wall_ns);
+    let ep_cfg_opt = view.order_endpoint_config(origin, &now_utc).cloned();
 
     // The client cannot nominate a destination. Only the declared endpoint
     // and the operator's pinned deployment configuration can supply a host.
-    let resolved_host = match host_overrides.get(origin) {
+    let resolved_host = match &local.host {
         Some(h) => h.clone(),
         None => match &ep_cfg_opt {
             Some(c) => c.default_host.clone(),
@@ -1158,19 +1112,18 @@ fn handle_order(
     // - `TwsProto`: from existing `TwsOrderSession` -> `req["body"]["account"]` -> existing `View` account.
     let account_owned: String = match ep_cfg_opt.as_ref().map(|c| c.transport) {
         Some(OrderTransport::TwsProto) => {
-            if let Some(sess) = inbox.broker.live.get(&resolved_host) {
+            if let Some((session_account, _)) = local.sessions.get(&resolved_host) {
                 if let Some(body_acct) = req
                     .get("body")
                     .and_then(|b| b.get("account"))
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                 {
-                    if body_acct != sess.account {
-                        let _ = pending.reply(false, "account_mismatch");
-                        return;
+                    if body_acct != session_account {
+                        return Err(Refusal::reply("account_mismatch"));
                     }
                 }
-                sess.account.clone()
+                session_account.clone()
             } else if let Some(body_acct) = req
                 .get("body")
                 .and_then(|b| b.get("account"))
@@ -1179,15 +1132,13 @@ fn handle_order(
             {
                 body_acct.to_owned()
             } else {
-                let accounts: std::collections::BTreeSet<_> = fold
-                    .view()
+                let accounts: std::collections::BTreeSet<_> = view
                     .accounts()
                     .keys()
                     .filter_map(|(o, a, _)| (o == origin && !a.is_empty()).then_some(a))
                     .collect();
                 if accounts.len() != 1 {
-                    let _ = pending.reply(false, "ambiguous_or_missing_broker_account");
-                    return;
+                    return Err(Refusal::reply("ambiguous_or_missing_broker_account"));
                 }
                 accounts
                     .into_iter()
@@ -1196,7 +1147,7 @@ fn handle_order(
                     .clone()
             }
         }
-        Some(OrderTransport::Http1Tls) | None => creds.account_id(origin).to_owned(),
+        Some(OrderTransport::Http1Tls) | None => local.credential_account.clone(),
     };
     let account = account_owned.as_str();
     // A malformed duplicate must not append PreSendRefused against another
@@ -1206,113 +1157,38 @@ fn handle_order(
         account.to_owned(),
         client_order_id.to_owned(),
     );
-    if fold
-        .view()
+    if view
         .has_client_order_id(origin, account, client_order_id)
-        || fold.view().submission_cut(&identity).is_some()
-        || fold.view().liquidity_dispatches().contains_key(&identity)
+        || view.submission_cut(&identity).is_some()
+        || view.liquidity_dispatches().contains_key(&identity)
     {
-        let _ = pending.reply(false, "duplicate_client_order_id");
-        return;
+        return Err(Refusal::reply("duplicate_client_order_id"));
     }
     let Some(method) = req["method"].as_str() else {
-        refuse_pre_send(
-            pending,
-            writer,
-            stop,
-            client_order_id,
-            origin,
-            account,
-            "missing_method",
-        );
-        return;
+        return Err(Refusal::recorded(account, "missing_method"));
     };
     let Some(target) = req["target"].as_str() else {
-        refuse_pre_send(
-            pending,
-            writer,
-            stop,
-            client_order_id,
-            origin,
-            account,
-            "missing_target",
-        );
-        return;
+        return Err(Refusal::recorded(account, "missing_target"));
     };
-    let ep_decision = fold
-        .view()
+    let ep_decision = view
         .check_order_endpoint(origin, method, target, &now_utc);
     if matches!(ep_decision, EndpointDecision::Denied) {
-        refuse_pre_send(
-            pending,
-            writer,
-            stop,
-            client_order_id,
-            origin,
-            account,
-            "endpoint_not_allowlisted",
-        );
-        return;
+        return Err(Refusal::recorded(account, "endpoint_not_allowlisted"));
     }
     let Some(ep_cfg) = ep_cfg_opt else {
-        refuse_pre_send(
-            pending,
-            writer,
-            stop,
-            client_order_id,
-            origin,
-            account,
-            "missing_venue_terms",
-        );
-        return;
+        return Err(Refusal::recorded(account, "missing_venue_terms"));
     };
     let Some(debit_str) = req["worst_debit"].as_str() else {
-        refuse_pre_send(
-            pending,
-            writer,
-            stop,
-            client_order_id,
-            origin,
-            account,
-            "missing_worst_debit",
-        );
-        return;
+        return Err(Refusal::recorded(account, "missing_worst_debit"));
     };
     let Some(loss_str) = req["worst_loss"].as_str() else {
-        refuse_pre_send(
-            pending,
-            writer,
-            stop,
-            client_order_id,
-            origin,
-            account,
-            "missing_worst_loss",
-        );
-        return;
+        return Err(Refusal::recorded(account, "missing_worst_loss"));
     };
     let Some(deadline_mono) = req["deadline_monotonic_ns"].as_u64() else {
-        refuse_pre_send(
-            pending,
-            writer,
-            stop,
-            client_order_id,
-            origin,
-            account,
-            "missing_deadline",
-        );
-        return;
+        return Err(Refusal::recorded(account, "missing_deadline"));
     };
     let Some(asset_code) = req["asset"].as_str() else {
-        refuse_pre_send(
-            pending,
-            writer,
-            stop,
-            client_order_id,
-            origin,
-            account,
-            "missing_asset",
-        );
-        return;
+        return Err(Refusal::recorded(account, "missing_asset"));
     };
 
     // Verify declared body idempotency key(s) match outer `client_order_id` when present.
@@ -1320,107 +1196,39 @@ fn handle_order(
         for key in &ep_cfg.idempotency_body_keys {
             if let Some(body_cid) = body.get(key.as_str()).and_then(Value::as_str) {
                 if body_cid != client_order_id {
-                    refuse_pre_send(
-                        pending,
-                        writer,
-                        stop,
-                        client_order_id,
-                        origin,
-                        account,
-                        "client_order_id_body_mismatch",
-                    );
-                    return;
+                    return Err(Refusal::recorded(account, "client_order_id_body_mismatch"));
                 }
             }
         }
     }
 
-    let now_mono = clock::now().monotonic_ns;
-    let Some(rem_ns) = deadline_mono.checked_sub(now_mono) else {
-        refuse_pre_send(
-            pending,
-            writer,
-            stop,
-            client_order_id,
-            origin,
-            account,
-            "deadline_expired",
-        );
-        return;
+    let Some(rem_ns) = deadline_mono.checked_sub(local.monotonic_ns) else {
+        return Err(Refusal::recorded(account, "deadline_expired"));
     };
     if rem_ns == 0 {
-        refuse_pre_send(
-            pending,
-            writer,
-            stop,
-            client_order_id,
-            origin,
-            account,
-            "deadline_expired",
-        );
-        return;
+        return Err(Refusal::recorded(account, "deadline_expired"));
     }
-    let Some(deadline_instant) = Instant::now().checked_add(Duration::from_nanos(rem_ns)) else {
-        let _ = pending.reply(false, "invalid_deadline");
-        return;
-    };
 
     let Some(worst_debit) = read_decimal(debit_str.as_bytes(), Exponents::None) else {
-        refuse_pre_send(
-            pending,
-            writer,
-            stop,
-            client_order_id,
-            origin,
-            account,
-            "invalid_worst_debit",
-        );
-        return;
+        return Err(Refusal::recorded(account, "invalid_worst_debit"));
     };
     let Some(worst_loss) = read_decimal(loss_str.as_bytes(), Exponents::None) else {
-        refuse_pre_send(
-            pending,
-            writer,
-            stop,
-            client_order_id,
-            origin,
-            account,
-            "invalid_worst_loss",
-        );
-        return;
+        return Err(Refusal::recorded(account, "invalid_worst_loss"));
     };
     let is_cancel = matches!(ep_decision, EndpointDecision::AllowedCancel);
     if is_cancel {
         if worst_debit.is_negative() || worst_loss.is_negative() {
-            refuse_pre_send(
-                pending,
-                writer,
-                stop,
-                client_order_id,
-                origin,
-                account,
-                "negative_cancel_debit_or_loss",
-            );
-            return;
+            return Err(Refusal::recorded(account, "negative_cancel_debit_or_loss"));
         }
     } else if !worst_debit.is_positive() || !worst_loss.is_positive() {
-        refuse_pre_send(
-            pending,
-            writer,
-            stop,
-            client_order_id,
-            origin,
-            account,
-            "non_positive_debit_or_loss",
-        );
-        return;
+        return Err(Refusal::recorded(account, "non_positive_debit_or_loss"));
     }
 
     // Independently recompute exact worst-case debit & loss from the wire order payload directly
     // through `#![no_std]` `exact::funding` / `exact::fees` — refuse any caller whose declared
     // bound understates the actual wire payload!
     let (body_debit, body_loss) = match recompute_wire_order_bounds_at(
-        Some(fold.view()),
+        Some(view),
         origin,
         account,
         method,
@@ -1430,31 +1238,13 @@ fn handle_order(
     ) {
         Ok(pair) => pair,
         Err(reason) => {
-            refuse_pre_send(
-                pending,
-                writer,
-                stop,
-                client_order_id,
-                origin,
-                account,
-                reason,
-            );
-            return;
+            return Err(Refusal::recorded(account, reason));
         }
     };
     if matches!(worst_debit.compare(&body_debit), Cmp::Less)
         || matches!(worst_loss.compare(&body_loss), Cmp::Less)
     {
-        refuse_pre_send(
-            pending,
-            writer,
-            stop,
-            client_order_id,
-            origin,
-            account,
-            "declared_bound_below_wire_body",
-        );
-        return;
+        return Err(Refusal::recorded(account, "declared_bound_below_wire_body"));
     }
     let effective_debit = worst_debit.max(&body_debit);
     let effective_loss = worst_loss.max(&body_loss);
@@ -1462,174 +1252,81 @@ fn handle_order(
     let asset = Asset::of(Scoped::of(b"asset", asset_code.as_bytes()));
 
     if is_cancel && (!effective_debit.is_zero() || !effective_loss.is_zero()) {
-        refuse_pre_send(
-            pending,
-            writer,
-            stop,
-            client_order_id,
-            origin,
-            account,
-            "charged_cancel_requires_admitted_program",
-        );
-        return;
+        return Err(Refusal::recorded(account, "charged_cancel_requires_admitted_program"));
     }
     if is_cancel {
         // Risk-reducing cancel: admit whenever the origin acts under the word AND `#![no_std]`
         // `exact::certificate::check_cancel_relief` establishes non-increasing encumbrance (from
         // derived active-order relief and/or explicit `post_cancel_encumbrance`), even when the
         // pool has no free cash.
-        let word_ok = fold
-            .view()
+        let word_ok = view
             .word()
             .is_some_and(|w| w.acting.iter().any(|o| o == origin));
         if !word_ok {
-            refuse_pre_send(
-                pending,
-                writer,
-                stop,
-                client_order_id,
-                origin,
-                account,
-                "origin_not_permitted_by_word",
-            );
-            return;
+            return Err(Refusal::recorded(account, "origin_not_permitted_by_word"));
         }
         let declared_post_enc = match req.get("post_cancel_encumbrance") {
             None | Some(Value::Null) => None,
             Some(v) => match read_json_q(v) {
                 Some(q) if !q.is_negative() => Some(q),
                 _ => {
-                    refuse_pre_send(
-                        pending,
-                        writer,
-                        stop,
-                        client_order_id,
-                        origin,
-                        account,
-                        "invalid_post_cancel_encumbrance",
-                    );
-                    return;
+                    return Err(Refusal::recorded(account, "invalid_post_cancel_encumbrance"));
                 }
             },
         };
         if let Err(reason) = verify_cancel(
-            fold.view(),
+            view,
             &ep_cfg,
             origin,
             account,
             &asset,
             method,
             target,
-            &req,
+            req,
             declared_post_enc.as_ref(),
         ) {
-            refuse_pre_send(
-                pending,
-                writer,
-                stop,
-                client_order_id,
-                origin,
-                account,
-                reason,
-            );
-            return;
+            return Err(Refusal::recorded(account, reason));
         }
     } else {
-        if !fold
-            .view()
+        if !view
             .word()
             .is_some_and(|w| w.acting.iter().any(|o| o == origin))
         {
-            refuse_pre_send(
-                pending,
-                writer,
-                stop,
-                client_order_id,
-                origin,
-                account,
-                "origin_not_permitted_by_word",
-            );
-            return;
+            return Err(Refusal::recorded(account, "origin_not_permitted_by_word"));
         }
-        if fold.view().check_own_fills().is_err() {
-            refuse_pre_send(
-                pending,
-                writer,
-                stop,
-                client_order_id,
-                origin,
-                account,
-                "fill_contradicts_own_order",
-            );
-            return;
+        if view.check_own_fills().is_err() {
+            return Err(Refusal::recorded(account, "fill_contradicts_own_order"));
         }
         if !matches!(
-            fold.view().check_pool_conservation(origin, account, &asset),
+            view.check_pool_conservation(origin, account, &asset),
             Verdict::Established { .. }
         ) {
-            refuse_pre_send(
-                pending,
-                writer,
-                stop,
-                client_order_id,
-                origin,
-                account,
-                "account_conservation_refused",
-            );
-            return;
+            return Err(Refusal::recorded(account, "account_conservation_refused"));
         }
 
-        match fold
-            .view()
+        match view
             .check_funded(origin, account, &asset, &effective_debit)
         {
             Funded::Admits { .. } => {}
             Funded::Short { .. } => {
-                refuse_pre_send(
-                    pending,
-                    writer,
-                    stop,
-                    client_order_id,
-                    origin,
-                    account,
-                    "insufficient_buying_power",
-                );
-                return;
+                return Err(Refusal::recorded(account, "insufficient_buying_power"));
             }
             Funded::Invalid { .. } => {
-                refuse_pre_send(
-                    pending,
-                    writer,
-                    stop,
-                    client_order_id,
-                    origin,
-                    account,
-                    "balance_unproven",
-                );
-                return;
+                return Err(Refusal::recorded(account, "balance_unproven"));
             }
         }
     }
 
     if let Some(raw_body) = req.get("body") {
         if !is_cancel {
-            if let Ok(wire) = decode_order_wire(origin, raw_body, fold.view()) {
-                if !fold.view().check_shard_funded(
+            if let Ok(wire) = decode_order_wire(origin, raw_body, view) {
+                if !view.check_shard_funded(
                     origin,
                     account,
                     &wire.listing_code,
                     &effective_debit,
                 ) {
-                    refuse_pre_send(
-                        pending,
-                        writer,
-                        stop,
-                        client_order_id,
-                        origin,
-                        account,
-                        "insufficient_shard_balance",
-                    );
-                    return;
+                    return Err(Refusal::recorded(account, "insufficient_shard_balance"));
                 }
             }
         }
@@ -1641,6 +1338,175 @@ fn handle_order(
         None
     } else {
         let Some(body) = req.get("body") else {
+            return Err(Refusal::recorded(account, "missing_order_body"));
+        };
+        match crate::liquidity::admit_wire_liquidity(view, origin, body, &now_utc) {
+            Ok(admission) => Some(admission),
+            Err(reason) => {
+                return Err(Refusal::recorded(account, &reason));
+            }
+        }
+    };
+
+    if resolved_host.is_empty() {
+        return Err(Refusal::recorded(account, "missing_order_host"));
+    }
+    if matches!(ep_cfg.transport, OrderTransport::Http1Tls) && !local.credentialed {
+        return Err(Refusal::recorded(account, "no_credentials_for_origin"));
+    }
+    // An HTTP order goes only to the host this account's session authenticated against, in the
+    // capital environment the venue's own term declares for that host.
+    if matches!(ep_cfg.transport, OrderTransport::Http1Tls) {
+        let (host, port) = split_host_port(&resolved_host, 443);
+        if !production_destination(view, origin, account, host, port) {
+            return Err(Refusal::reply("unverified_order_destination"));
+        }
+    }
+    // A broker cancel addresses the order by the id the broker session gave it.
+    let broker_cancel = if matches!(ep_cfg.transport, OrderTransport::TwsProto) && is_cancel {
+        local.sessions.get(&resolved_host).map(|(_, client)| {
+            req.get("cancel_client_order_id")
+                .and_then(Value::as_str)
+                .or_else(|| extract_endpoint_id_param(&ep_cfg, method, target))
+                .and_then(|id| {
+                    view.cancellation_address(origin, account, &client.to_string(), id)
+                })
+                .map(str::to_owned)
+        })
+    } else {
+        None
+    };
+    Ok(Admitted {
+        cut: view.cut_u64(),
+        remaining_ns: rem_ns,
+        method: method.to_owned(),
+        target: target.to_owned(),
+        worst_debit: debit_str.to_owned(),
+        worst_loss: loss_str.to_owned(),
+        asset: asset_code.to_owned(),
+        deadline_monotonic_ns: deadline_mono,
+        account: account_owned,
+        endpoint: ep_cfg,
+        host: resolved_host,
+        cancel: is_cancel,
+        liquidity,
+        broker_cancel,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_order(
+    pending: PendingSubmission,
+    ledger: &Ledger,
+    writer: &Arc<TapeWriter>,
+    creds: &Credentials,
+    host_overrides: &BTreeMap<String, String>,
+    tws_cfg: Option<&TwsConfig>,
+    broker_wake: &wire::poll::WakeHandle,
+    http_pool: &mut OrderHttpPool,
+    governor: &RateGovernor,
+    stop: &StopSignal,
+    run_id: u64,
+    lane: &mut http::Lane,
+    inbox: &mut OrderInbox,
+) {
+    let Ok(request) = serde_json::from_slice::<Value>(&pending.payload).map(Arc::new) else {
+        let _ = pending.reply(false, "invalid_json");
+        return;
+    };
+    let req: &Value = &request;
+    let Some(client_order_id) = req["client_order_id"].as_str() else {
+        let _ = pending.reply(false, "missing_client_order_id");
+        return;
+    };
+    if client_order_id.is_empty() {
+        let _ = pending.reply(false, "empty_client_order_id");
+        return;
+    }
+    let Some(origin) = req["origin"].as_str().filter(|s| !s.is_empty()) else {
+        let _ = pending.reply(false, "missing_origin");
+        return;
+    };
+    // One reading of the world state, at everything sequenced before this moment, decides the
+    // order. It runs on the fold's thread between two receipts; nothing here re-reads the tape.
+    let asked_at = (clock::now(), Instant::now());
+    let local = Local {
+        wall_ns: asked_at.0.wall_ns,
+        monotonic_ns: asked_at.0.monotonic_ns,
+        host: host_overrides.get(origin).cloned(),
+        credential_account: creds.account_id(origin).to_owned(),
+        credentialed: creds.get(origin).is_some(),
+        sessions: inbox
+            .broker
+            .live
+            .iter()
+            .map(|(host, sess)| (host.clone(), (sess.account.clone(), sess.client_id)))
+            .collect(),
+    };
+    let admission = {
+        let (request, local) = (Arc::clone(&request), local.clone());
+        ledger.now(move |view| admit(view, &request, &local))
+    };
+    let admitted = match admission {
+        Ok(Ok(admitted)) => admitted,
+        Ok(Err(Refusal {
+            account: Some(account),
+            reason,
+        })) => {
+            refuse_pre_send(
+                pending,
+                writer,
+                stop,
+                client_order_id,
+                origin,
+                &account,
+                &reason,
+            );
+            return;
+        }
+        Ok(Err(Refusal {
+            account: None,
+            reason,
+        })) => {
+            let _ = pending.reply(false, &reason);
+            return;
+        }
+        Err(Ended) => {
+            stop.trigger("order_boundary_ledger_ended");
+            let _ = pending.reply(false, "ledger_ended");
+            return;
+        }
+    };
+    let Some(deadline_instant) = asked_at
+        .1
+        .checked_add(Duration::from_nanos(admitted.remaining_ns))
+    else {
+        let _ = pending.reply(false, "invalid_deadline");
+        return;
+    };
+    let Admitted {
+        cut: admitted_cut,
+        remaining_ns: _,
+        method,
+        target,
+        worst_debit: debit_str,
+        worst_loss: loss_str,
+        asset: asset_code,
+        deadline_monotonic_ns: deadline_mono,
+        account,
+        endpoint: ep_cfg,
+        host: resolved_host,
+        cancel: is_cancel,
+        liquidity,
+        broker_cancel,
+    } = admitted;
+    let (method, target, account) = (method.as_str(), target.as_str(), account.as_str());
+    // The reading holds every receipt before its cut. If a decoder refused one of this origin's
+    // in this run, the state lacks what that receipt said about this origin, and no new order
+    // goes to it; a cancel only lowers what is at risk there and still goes. Other origins'
+    // orders are read on state the gap does not touch.
+    if !is_cancel {
+        if let Some(refused) = ledger.undecoded(origin) {
             refuse_pre_send(
                 pending,
                 writer,
@@ -1648,50 +1514,13 @@ fn handle_order(
                 client_order_id,
                 origin,
                 account,
-                "missing_order_body",
+                &format!(
+                    "undecoded_receipt {} on {}: {}",
+                    refused.seq.0, refused.channel, refused.reason
+                ),
             );
             return;
-        };
-        match crate::liquidity::admit_wire_liquidity(fold.view(), origin, body, &now_utc) {
-            Ok(admission) => Some(admission),
-            Err(reason) => {
-                refuse_pre_send(
-                    pending,
-                    writer,
-                    stop,
-                    client_order_id,
-                    origin,
-                    account,
-                    &reason,
-                );
-                return;
-            }
         }
-    };
-
-    if resolved_host.is_empty() {
-        refuse_pre_send(
-            pending,
-            writer,
-            stop,
-            client_order_id,
-            origin,
-            account,
-            "missing_order_host",
-        );
-        return;
-    }
-    if matches!(ep_cfg.transport, OrderTransport::Http1Tls) && creds.get(origin).is_none() {
-        refuse_pre_send(
-            pending,
-            writer,
-            stop,
-            client_order_id,
-            origin,
-            account,
-            "no_credentials_for_origin",
-        );
-        return;
     }
 
     let priority = if is_cancel {
@@ -1699,16 +1528,6 @@ fn handle_order(
     } else {
         Priority::OrderSubmit
     };
-    if !is_cancel || req.get("economic_decision").is_some() {
-        if let Err(reason) = authority.verify(fold.view(), &req, account, None) {
-            if reason == "verification_in_progress" {
-                inbox.verifying.push((deadline_instant, pending));
-            } else {
-                let _ = pending.reply(false, &reason);
-            }
-            return;
-        }
-    }
     match governor.order_wait(origin, priority) {
         Ok(None) => {}
         Ok(Some(wait)) => {
@@ -1735,10 +1554,6 @@ fn handle_order(
     }
     let http_connection = if matches!(ep_cfg.transport, OrderTransport::Http1Tls) {
         let (host, port) = split_host_port(&resolved_host, 443);
-        if !authority.endpoint(fold.view(), origin, account, host, port) {
-            let _ = pending.reply(false, "unverified_order_destination");
-            return;
-        }
         if lane.full() {
             let _ = pending.reply(false, "http_capacity_exhausted");
             return;
@@ -1813,16 +1628,11 @@ fn handle_order(
     // cancel IDs fail cleanly as `PreSendRefused` without writing an intent!
     let resolved_tws_cancel_id: Option<i32> =
         if matches!(ep_cfg.transport, OrderTransport::TwsProto) && is_cancel {
-            let raw_id = req
-                .get("cancel_client_order_id")
-                .and_then(Value::as_str)
-                .or_else(|| extract_endpoint_id_param(&ep_cfg, method, target));
-            let address = raw_id.and_then(|target| {
-                let client = inbox.broker.live.get(&resolved_host)?.client_id;
-                fold.view()
-                    .cancellation_address(origin, account, &client.to_string(), target)
-            });
-            let Some(Ok(oid)) = address.map(str::parse::<i32>) else {
+            let Some(Ok(oid)) = broker_cancel
+                .flatten()
+                .as_deref()
+                .map(str::parse::<i32>)
+            else {
                 refuse_pre_send(
                     pending,
                     writer,
@@ -1885,12 +1695,6 @@ fn handle_order(
         }
     }
 
-    if !is_cancel || req.get("economic_decision").is_some() {
-        if let Err(reason) = authority.verify(fold.view(), &req, account, None) {
-            let _ = pending.reply(false, &reason);
-            return;
-        }
-    }
     // 1. Write-ahead F_FULLFSYNC durable typed intent (plus evidence pins) BEFORE touching wire!
     let mut intent_meta = json!({
         "method": method,
@@ -1938,6 +1742,19 @@ fn handle_order(
     if let Some(decision) = req.get("economic_decision") {
         intent_meta["economic_decision"] = decision.clone();
     }
+    if let Some(declared) = req.get("post_cancel_encumbrance").filter(|v| !v.is_null()) {
+        intent_meta["post_cancel_encumbrance"] = declared.clone();
+    }
+    // The reading this order was admitted on: the world state's cut, and what this thread held
+    // when it asked. Whoever replays the tape to that cut runs `admit` on the same inputs
+    // (`audit`).
+    intent_meta["admitted"] = json!(audit::Reading {
+        cut: admitted_cut,
+        wall_ns: local.wall_ns,
+        monotonic_ns: local.monotonic_ns,
+        host: resolved_host.clone(),
+        broker_client: local.sessions.get(&resolved_host).map(|(_, client)| *client),
+    });
     let intent_meta = intent_meta.to_string().into_bytes();
     let intent = Record::OrderIntent {
         client_order_id: client_order_id.to_owned(),
@@ -1974,19 +1791,6 @@ fn handle_order(
             return;
         }
     };
-    // Fold the newly committed intent directly from the tape reader (zero double-fold).
-    if !replay_ready(authority, writer, reader, fold, stop) {
-        refuse_pre_send(
-            pending,
-            writer,
-            stop,
-            client_order_id,
-            origin,
-            account,
-            "tape_catchup_failed",
-        );
-        return;
-    }
 
     // The socket was obtained before the WAL. Never sign an expired intent.
     if Instant::now() >= deadline_instant {
@@ -2041,74 +1845,7 @@ fn handle_order(
             } else {
                 Some(body_bytes.as_slice())
             };
-            if !replay_ready(authority, writer, reader, fold, stop) {
-                refuse_pre_send(
-                    pending,
-                    writer,
-                    stop,
-                    client_order_id,
-                    origin,
-                    account,
-                    "tape_catchup_failed",
-                );
-                return;
-            }
-            if !is_cancel || req.get("economic_decision").is_some() {
-                if let Err(reason) = authority.verify(fold.view(), &req, account, Some(intent_seq))
-                {
-                    refuse_pre_send(
-                        pending,
-                        writer,
-                        stop,
-                        client_order_id,
-                        origin,
-                        account,
-                        &reason,
-                    );
-                    return;
-                }
-            }
-            if !authority.endpoint(fold.view(), origin, account, connect_host, connect_port) {
-                refuse_pre_send(
-                    pending,
-                    writer,
-                    stop,
-                    client_order_id,
-                    origin,
-                    account,
-                    "order_destination_changed",
-                );
-                return;
-            }
-            if is_cancel {
-                let post = req.get("post_cancel_encumbrance").and_then(read_json_q);
-                if let Err(reason) = verify_cancel(
-                    fold.view(),
-                    &ep_cfg,
-                    origin,
-                    account,
-                    &asset,
-                    method,
-                    target,
-                    &req,
-                    post.as_ref(),
-                ) {
-                    refuse_pre_send(
-                        pending,
-                        writer,
-                        stop,
-                        client_order_id,
-                        origin,
-                        account,
-                        reason,
-                    );
-                    return;
-                }
-            }
             let send = governor.write_order(origin, priority, deadline_instant, stop, || {
-                if !is_cancel && !authority.can_write(fold.view()) {
-                    return Err(io::Error::other("order verifier or lease expired at write"));
-                }
                 conn.start_order(method, target, &headers, body_opt, stop.flag(), &mut probe)
             });
             match send {
@@ -2218,24 +1955,7 @@ fn handle_order(
                 }
             };
             // Re-check monotonic deadline IMMEDIATELY before writing the first byte to the socket.
-            if !is_cancel || req.get("economic_decision").is_some() {
-                if let Err(reason) = authority.verify(fold.view(), &req, account, Some(intent_seq))
-                {
-                    refuse_pre_send(
-                        pending,
-                        writer,
-                        stop,
-                        client_order_id,
-                        origin,
-                        account,
-                        &reason,
-                    );
-                    return;
-                }
-            }
-            if Instant::now() >= deadline_instant
-                || (!is_cancel && !authority.can_write(fold.view()))
-            {
+            if Instant::now() >= deadline_instant {
                 refuse_pre_send(
                     pending,
                     writer,
@@ -2246,23 +1966,6 @@ fn handle_order(
                     "deadline_expired_before_write",
                 );
                 return;
-            }
-            if is_cancel {
-                let post = req.get("post_cancel_encumbrance").and_then(read_json_q);
-                if let Err(why) = verify_cancel(
-                    fold.view(),
-                    &ep_cfg,
-                    origin,
-                    account,
-                    &asset,
-                    method,
-                    target,
-                    &req,
-                    post.as_ref(),
-                ) {
-                    refuse_pre_send(pending, writer, stop, client_order_id, origin, account, why);
-                    return;
-                }
             }
             if sess.pending.contains_key(&(tws_order_id, is_cancel)) {
                 refuse_pre_send(
@@ -2277,9 +1980,6 @@ fn handle_order(
                 return;
             }
             match governor.write_order(origin, priority, deadline_instant, stop, || {
-                if !is_cancel && !authority.can_write(fold.view()) {
-                    return Err(io::Error::other("verifier expired at broker write"));
-                }
                 sess.conn
                     .send_frame_tracked(&wire_payload, stop.flag(), &mut probe)
             }) {
@@ -2333,9 +2033,6 @@ fn handle_order(
         (status, accepted, detail, ack_frames),
         None,
         writer,
-        reader,
-        fold,
-        authority,
         stop,
     );
 }
@@ -2410,15 +2107,11 @@ struct Dispatch {
     probe: WriteProbe,
 }
 impl Dispatch {
-    #[allow(clippy::too_many_arguments)]
     fn finish(
         self,
         result: DispatchResult,
         response_ns: Option<u64>,
         writer: &TapeWriter,
-        reader: &mut TapeReader,
-        fold: &mut Fold,
-        authority: &mut Authority,
         stop: &StopSignal,
     ) {
         let (status, accepted, detail, ack_frames) = result;
@@ -2503,11 +2196,6 @@ impl Dispatch {
                 eprintln!("capture: order transport receipt: {err}");
                 stop.trigger("order_boundary_record_failed");
             }
-        }
-        // A post-write failure stops all subsequent admissions; it must never turn an
-        // already dispatched order into a pre-send refusal or free its reserve.
-        if !stop.is_stopped() {
-            replay_ready(authority, writer, reader, fold, stop);
         }
         let _ = pending.reply(accepted, &detail);
     }
