@@ -55,7 +55,7 @@ fn update_mag(h: &mut Sha256, m: &Mag) {
 /// identically because `PosQ` is always reduced to lowest terms).
 pub fn quantity_hash(q: &Q) -> u64 {
     let mut h = Sha256::new();
-    h.update([b'Q']);
+    h.update(*b"Q");
     match q {
         Q::Zero => {
             h.update([0u8]);

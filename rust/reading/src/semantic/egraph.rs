@@ -693,12 +693,12 @@ mod tests {
     fn simple_graph(amount_str: &str) -> Graph {
         let doc = Document::field(b"layer", b"terms", Arc::from(b"payoff".as_slice())).unwrap();
         let ev = vec![doc.passage(0..6).unwrap().into()];
-        let key = FlowKey::scheduled(
-            "maturity".into(),
-            (b"asset".to_vec(), b"USD".to_vec()),
-            Clock::Event("determination".into()),
-            Clock::Event("settlement".into()),
-        );
+        let key = FlowKey {
+            obligation: "maturity".into(),
+            asset: (b"asset".to_vec(), b"USD".to_vec()),
+            observation: Clock::Event("determination".into()),
+            due: Clock::Event("settlement".into()),
+        };
         Graph {
             requirements: vec![Requirement {
                 obligation: "maturity".into(),

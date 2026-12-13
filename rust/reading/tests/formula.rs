@@ -38,12 +38,12 @@ fn le(a: ValueExpr, b: ValueExpr) -> ValueExpr {
 }
 
 fn key(obligation: &str, due: Clock) -> FlowKey {
-    FlowKey::scheduled(
-        obligation.into(),
-        (b"asset".to_vec(), b"USD".to_vec()),
-        Clock::Event("valuation".into()),
+    FlowKey {
+        obligation: obligation.into(),
+        asset: (b"asset".to_vec(), b"USD".to_vec()),
+        observation: Clock::Event("valuation".into()),
         due,
-    )
+    }
 }
 
 fn evidence(text: &str) -> Vec<PassageText> {

@@ -22,12 +22,12 @@ fn src(text: &str) -> Source {
     Source::read(&[&SourceText::read(&d).unwrap()]).unwrap()
 }
 fn port(name: &str) -> FlowKey {
-    FlowKey::scheduled(
-        name.into(),
-        (b"asset".to_vec(), b"USD".to_vec()),
-        Clock::Event("determination".into()),
-        Clock::Event("payment".into()),
-    )
+    FlowKey {
+        obligation: name.into(),
+        asset: (b"asset".to_vec(), b"USD".to_vec()),
+        observation: Clock::Event("determination".into()),
+        due: Clock::Event("payment".into()),
+    }
 }
 fn history(value: &str) -> Bindings {
     Bindings::from([("return".into(), q(value))])
