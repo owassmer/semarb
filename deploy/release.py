@@ -15,12 +15,13 @@ runner build each binary once, lays the release out on the gate from the runner'
 is pinned by, and unpacks it on the desk under its commit, checking every file against the
 manifest there.
 
-start begins a new tape beside whatever is recording: a fresh tape directory, the mandate
-as it was given (with no tape digest, which capture accepts only on a tape that very run
-begins), the launcher's own --check, then the unit. It reads the digest of the tape's first
-envelope from capture's start line and pins the mandate to it for every later start. The
-new unit's memory ceiling is what the running capture leaves, so the recording of record
-cannot be starved by it; retire lifts that ceiling.
+start begins a new tape beside whatever is recording: a fresh tape directory, the launcher's
+own --check, then the unit, recording without a word. It reads the digest of the tape's first
+envelope from capture's start line, writes the mandate as it was given and pinned to that
+digest, and restarts capture with it while the other capture still records, so the union of
+the two recordings has no hole. A word capture refuses is reported with capture's reason, and
+capture goes on recording without it. While another capture runs, the new one's memory
+ceiling is what that one leaves and it yields the processor to it; retire lifts both.
 
 retire stops the old capture by its own stop file, once someone has read what the new tape
 holds (status) and says so with --confirm.
@@ -166,7 +167,7 @@ print(json.dumps({'release': str(final), 'files': len(named)}))
 '''
 
 # Runs on the desk as root: a new tape, its configuration, the launcher's check, the units.
-START = r'''
+START = r"""
 import hashlib, json, os, re, subprocess, sys, time
 from pathlib import Path
 host, sha, digest, mandate, genesis = json.loads(sys.argv[1]), sys.argv[2], sys.argv[3], json.loads(sys.argv[4]), sys.argv[5]
@@ -174,8 +175,11 @@ os.umask(0o077)
 desk = host['desk']
 root, config = Path(desk['root']), Path(desk['root']) / 'config'
 release = Path(desk['releases']) / sha
+units = Path(desk['units'])
 def sh(*argv, check=True):
     return subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=check).stdout.decode()
+def active(unit):
+    return sh('systemctl', 'is-active', unit, check=False).strip()
 def sha256(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 def meminfo(field):
@@ -183,31 +187,29 @@ def meminfo(field):
         if line.startswith(field + ':'):
             return int(line.split()[1]) * 1024
     raise SystemExit(f'no {field}')
+def anon(unit):
+    for line in Path(f'/sys/fs/cgroup/system.slice/{unit}/memory.stat').read_text().splitlines():
+        if line.startswith('anon '):
+            return int(line.split()[1])
+    raise SystemExit(f'no anon memory for {unit}')
 if sha256(release / 'binaries.sha256') != digest:
     raise SystemExit('the staged release is not the one named')
-if sh('systemctl', 'is-active', 'semarb-capture', check=False).strip() == 'active':
+if active('semarb-capture') == 'active':
     raise SystemExit('semarb-capture is already running; retire it or stop it first')
 tape = root / f'tape-{genesis}'
 tape.mkdir()
-# The ring is what the box spares for a reader that falls behind: the largest power of two
-# within a sixteenth of its memory.
-ring_bytes = 1 << ((meminfo('MemTotal') // 16).bit_length() - 1)
-bus = f'/dev/shm/semarb-{tape.name}.ring={ring_bytes}'
-mandate = dict(mandate, tape=str(tape))
+bus = f"/dev/shm/semarb-{tape.name}.ring={host['bus']['bytes']}"
 mandate_path = config / 'mandate.json'
-if mandate_path.exists():
-    os.replace(mandate_path, config / f'mandate.json.before-{genesis}')
-mandate_path.write_text(json.dumps(mandate, sort_keys=True))
-def environment(mandate_digest):
+def environment(mandate_args):
     return ''.join(f'{k}={v}\n' for k, v in {
         'SEMARB_TAPE': tape,
         'SEMARB_RELEASE_SHA256': digest,
         'SEMARB_SOURCES_SHA256': sha256(config / 'sources.json'),
         'SEMARB_DISK_FLOOR_BYTES': host['disk_floor']['bytes'],
         'SEMARB_BUS': bus,
-        'SEMARB_MANDATE_ARGS': f'--mandate {mandate_path} --mandate-sha256 {mandate_digest}',
+        'SEMARB_MANDATE_ARGS': mandate_args,
     }.items())
-(config / 'capture.env').write_text(environment(sha256(mandate_path)))
+(config / 'capture.env').write_text(environment(''))
 (config / 'recorder.env').write_text(
     f"SEMARB_TAPE_ARCHIVE={host['bucket']['tapes']}/{tape.name}\nSEMARB_BLOB_ARCHIVE={host['bucket']['blobs']}\n")
 current = Path(desk['current'])
@@ -216,28 +218,25 @@ if staged.is_symlink():
     staged.unlink()
 staged.symlink_to(release)
 os.replace(staged, current)
-checked = subprocess.run(
-    ['/usr/bin/python3', '-IS', str(current / 'start_capture.py'), str(current), str(tape),
-     str(config / 'demand.json'), '--release-sha256', digest, '--sources', str(config / 'sources.json'),
-     '--sources-sha256', sha256(config / 'sources.json'), '--bindings', '/run/semarb/secrets.json',
-     '--bindings', str(config / 'broker.json'), '--stop-file', str(tape / 'stop'),
-     '--floor', str(host['disk_floor']['bytes']), '--bus', bus,
-     '--mandate', str(mandate_path), '--mandate-sha256', sha256(mandate_path), '--check'],
-    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+launch = ['/usr/bin/python3', '-IS', str(current / 'start_capture.py'), str(current), str(tape),
+          str(config / 'demand.json'), '--release-sha256', digest, '--sources', str(config / 'sources.json'),
+          '--sources-sha256', sha256(config / 'sources.json'), '--bindings', '/run/semarb/secrets.json',
+          '--bindings', str(config / 'broker.json'), '--stop-file', str(tape / 'stop'),
+          '--floor', str(host['disk_floor']['bytes']), '--bus', bus, '--check']
+checked = subprocess.run(launch, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 if checked.returncode != 0:
     raise SystemExit(f'the launcher refuses this configuration: {checked.stderr.decode().strip()[-600:]}')
-# While another capture records on this box, the new one may use what that one leaves, with
-# room for the running one to double.
-units = Path(desk['units'])
-others = 0
-for line in sh('systemctl', 'list-units', '--type=service', '--state=active', '--no-legend', 'semarb-capture*').splitlines():
-    name = line.split()[0]
-    if name != 'semarb-capture.service':
-        others += int(Path(f'/sys/fs/cgroup/system.slice/{name}/memory.current').read_text())
+# While another capture records on this box the new one may use what that one leaves, with room
+# for the running one to double, and yields the processor to it.
+others = sum(anon(line.split()[0]) for line in sh(
+    'systemctl', 'list-units', '--type=service', '--state=active', '--no-legend', '--plain', 'semarb-capture*').splitlines()
+    if line.split()[0] != 'semarb-capture.service')
+ceiling = meminfo('MemTotal') - 2 * others
+if ceiling <= 0:
+    raise SystemExit(f'the running capture leaves no memory: {others} bytes in use')
 dropin = units / 'semarb-capture.service.d'
 dropin.mkdir(exist_ok=True)
-ceiling = meminfo('MemTotal') - 2 * others
-(dropin / 'beside.conf').write_text(f'[Service]\nMemoryMax={ceiling}\n' if others else '')
+(dropin / 'beside.conf').write_text(f'[Service]\nMemoryMax={ceiling}\nCPUWeight=20\n' if others else '')
 for unit in sorted((release / 'systemd').glob('*.service')):
     target = units / unit.name
     if target.is_symlink():
@@ -246,31 +245,50 @@ for unit in sorted((release / 'systemd').glob('*.service')):
     target.chmod(0o644)
 sh('systemctl', 'daemon-reload')
 log = root / 'capture.log'
-before = log.stat().st_size if log.exists() else 0
+def started(since, waited=120):
+    # The digest capture states for this tape on a start after `since` bytes of its log.
+    deadline = time.monotonic() + waited
+    while time.monotonic() < deadline:
+        time.sleep(1)
+        if log.exists():
+            with log.open('rb') as f:
+                f.seek(since)
+                found = re.search(rb'capture: tape (\S+) first envelope sha256 ([0-9a-f]{64})', f.read())
+            if found and found.group(1).decode() == str(tape):
+                return found.group(2).decode()
+        if active('semarb-capture') in ('failed', 'activating') and time.monotonic() > deadline - waited + 15:
+            break
+    return None
+def why():
+    return sh('tail', '-n', '15', str(root / 'capture.err'), check=False)[-1200:]
+mark = log.stat().st_size if log.exists() else 0
 sh('systemctl', 'start', 'semarb-capture')
-first = None
-deadline = time.monotonic() + 120
-while first is None and time.monotonic() < deadline:
-    time.sleep(1)
-    if log.exists():
-        with log.open('rb') as f:
-            f.seek(before)
-            found = re.search(rb'capture: tape (\S+) first envelope sha256 ([0-9a-f]{64})', f.read())
-        if found and found.group(1).decode() == str(tape):
-            first = found.group(2).decode()
-    if sh('systemctl', 'is-active', 'semarb-capture', check=False).strip() == 'failed':
-        break
+first = started(mark)
 if first is None:
-    raise SystemExit('capture did not state its tape: ' + sh('tail', '-n', '20', str(root / 'capture.err'), check=False)[-900:])
-mandate_path.write_text(json.dumps(dict(mandate, tape_sha256=first), sort_keys=True))
-(config / 'capture.env').write_text(environment(sha256(mandate_path)))
+    raise SystemExit('capture did not state its tape: ' + why())
 sh('systemctl', 'enable', 'semarb-capture', 'semarb-recorder', 'semarb-order-audit')
 sh('systemctl', 'start', 'semarb-recorder', 'semarb-order-audit')
-print(json.dumps({'tape': str(tape), 'first_envelope': first, 'bus': bus, 'memory_ceiling': ceiling if others else None,
-                  'capture': sh('systemctl', 'is-active', 'semarb-capture', check=False).strip(),
-                  'recorder': sh('systemctl', 'is-active', 'semarb-recorder', check=False).strip(),
-                  'order_audit': sh('systemctl', 'is-active', 'semarb-order-audit', check=False).strip()}))
-'''
+# The tape exists, so the mandate names it by its first envelope, and capture takes it on a restart.
+if mandate_path.exists():
+    os.replace(mandate_path, config / f'mandate.json.before-{genesis}')
+mandate_path.write_text(json.dumps(dict(mandate, tape=str(tape), tape_sha256=first), sort_keys=True))
+(config / 'capture.env').write_text(environment(f'--mandate {mandate_path} --mandate-sha256 {sha256(mandate_path)}'))
+mark = log.stat().st_size
+sh('systemctl', 'restart', 'semarb-capture')
+word = 'taken' if started(mark) == first and active('semarb-capture') == 'active' else None
+refusal = None
+if word is None:
+    refusal = why()
+    (config / 'capture.env').write_text(environment(''))
+    mark = log.stat().st_size
+    sh('systemctl', 'restart', 'semarb-capture')
+    if started(mark) != first:
+        raise SystemExit('capture refused the word and did not start again without it: ' + why())
+print(json.dumps({'tape': str(tape), 'first_envelope': first, 'bus': bus, 'word': word, 'refusal': refusal,
+                  'memory_ceiling': ceiling if others else None,
+                  'capture': active('semarb-capture'), 'recorder': active('semarb-recorder'),
+                  'order_audit': active('semarb-order-audit')}))
+"""
 
 # Runs on the desk as root: what each capture is doing and what the new tape holds.
 STATUS = r'''
@@ -315,7 +333,7 @@ sh('systemctl', 'disable', unit)
 ceiling = Path(host['desk']['units']) / 'semarb-capture.service.d' / 'beside.conf'
 ceiling.write_text('')
 sh('systemctl', 'daemon-reload')
-sh('systemctl', 'set-property', '--runtime', 'semarb-capture', 'MemoryMax=90%')
+sh('systemctl', 'set-property', '--runtime', 'semarb-capture', 'MemoryMax=90%', 'CPUWeight=100')
 print(json.dumps({'retired': unit, 'state': state, 'capture': sh('systemctl', 'is-active', 'semarb-capture')}))
 '''
 

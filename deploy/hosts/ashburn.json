@@ -35,6 +35,10 @@
     "rows/evidence": "rows/evidence",
     "systemd": "deploy/systemd"
   },
+  "bus": {
+    "bytes": 1073741824,
+    "states": "how many bytes of the fold's steps the ring holds before a follower that has not read them must start again from a snapshot; chosen, not yet set against a measured step byte rate (intake example bus_cost)"
+  },
   "disk_floor": {
     "bytes": 10737418240,
     "states": "the free space on the tape's volume below which capture stops itself; the value this box has run with since 2026-12-12, not derived from a measured write rate"
