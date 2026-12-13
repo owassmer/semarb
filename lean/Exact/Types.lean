@@ -1150,26 +1150,8 @@ inductive funding.Funded where
 | Short : num.Q → funding.Funded
 | Invalid : funding.FundingInvalid → funding.Funded
 
-/-- [exact::funding::LossInvalid]
-    Source: 'exact/src/funding.rs', lines 207:0-211:1
-    Visibility: public -/
-@[discriminant isize]
-inductive funding.LossInvalid where
-| BoundNegative : funding.LossInvalid
-| CommittedNegative : funding.LossInvalid
-| CandidateNegative : funding.LossInvalid
-
-/-- [exact::funding::LossRoom]
-    Source: 'exact/src/funding.rs', lines 215:0-222:1
-    Visibility: public -/
-@[discriminant isize]
-inductive funding.LossRoom where
-| Within : num.Q → funding.LossRoom
-| Exceeded : num.Q → funding.LossRoom
-| Invalid : funding.LossInvalid → funding.LossRoom
-
 /-- [exact::funding::Summed]
-    Source: 'exact/src/funding.rs', lines 1102:0-1105:1 -/
+    Source: 'exact/src/funding.rs', lines 1083:0-1086:1 -/
 structure funding.Summed where
   total : num.Q
   invalid : opt.Opt funding.FundingInvalid
