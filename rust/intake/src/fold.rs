@@ -5,7 +5,9 @@ use std::path::Path;
 
 use codec::accounting::retained_governing_source;
 pub use codec::release::publication as decode_publication;
-use codec::{terms, Codecs, DecodeError, SessionDecoder, FRAME_KIND_HISTORY_COMPLETE};
+use codec::{
+    terms, CaptureRecord, Codecs, DecodeError, SessionDecoder, FRAME_KIND_HISTORY_COMPLETE,
+};
 use exact::name::{Agreement, Asset, Quantity, Scoped};
 use exact::schema::{Param, ParamValue};
 use serde_json::Value;
@@ -691,7 +693,20 @@ impl Fold {
         self.decoder.receipt_context(self.run,cut,stamp);
         let mut events = Vec::new();
         let mut decode_error = None;
-        match self.history.request(env, &self.view) {
+        // Which of the recorder's own records this is, as the run's declarations bind it.
+        let own = match &env.record {
+            Record::Frame { origin, channel, .. } => {
+                self.decoder.codecs().capture_record(origin, channel)
+            }
+            Record::Began { .. }
+            | Record::OrderIntent { .. }
+            | Record::OrderOutcome { .. }
+            | Record::Forecast { .. }
+            | Record::EconomicDecision { .. }
+            | Record::Word { .. }
+            | Record::Stopped { .. } => None,
+        };
+        match self.history.request(env, own, &self.view) {
             Ok(recorded) => {
                 for event in recorded {
                     if keep(&event) {
@@ -763,18 +778,17 @@ impl Fold {
                         ));
                     }
                     Direction::In | Direction::Out
-                        if origin == "capture"
-                            && matches!(
-                                channel.as_str(),
-                                crate::transport::CHANNEL | crate::execution::VERIFIER_CHANNEL
-                            ) =>
+                        if matches!(
+                            own,
+                            Some(CaptureRecord::OrderTransport | CaptureRecord::OrderVerifier)
+                        ) =>
                     {
                         match direction {
                             Direction::In => stats.frames_in += 1,
                             Direction::Out => stats.frames_out += 1,
                         }
                         advance(&mut self.view, &mut self.ops, cut, stamp);
-                        let valid = if channel == crate::transport::CHANNEL {
+                        let valid = if own == Some(CaptureRecord::OrderTransport) {
                             crate::transport::decode(env).map(|_| ())
                         } else {
                             crate::execution::Verifier::decode(env).map(|_| ())
@@ -796,7 +810,7 @@ impl Fold {
                     }
                     Direction::In => {
                         stats.frames_in += 1;
-                        if origin == "capture" && channel == crate::entry::CHANNEL {
+                        if own == Some(CaptureRecord::OrderEntryReceipt) {
                             match crate::entry::accept(&mut self.view, &mut self.ops, env, self.run) {
                                 Ok(event) => {
                                     stats.events += 1;
@@ -813,7 +827,7 @@ impl Fold {
                                     decode_error = Some(DecodeError::new(origin, channel, reason));
                                 }
                             }
-                        } else if origin == "capture" && channel == "stream/closed" {
+                        } else if own == Some(CaptureRecord::StreamClosed) {
                             match decode_capture_stream_closed(payload) {
                                 Ok((native_origin, closed_sid)) => {
                                     self.decoder.close_stream(closed_sid);
@@ -830,7 +844,7 @@ impl Fold {
                                     decode_error = Some(err);
                                 }
                             }
-                        } else if origin == "capture" && channel == "runtime/latency" {
+                        } else if own == Some(CaptureRecord::RuntimeLatency) {
                             advance(&mut self.view, &mut self.ops, cut, stamp);
                             match decode_capture_latency(payload) {
                                 Ok((rows, observed)) => {
@@ -842,7 +856,7 @@ impl Fold {
                                     decode_error = Some(error);
                                 }
                             }
-                        } else if origin=="capture" && channel==crate::clearing::DESIGNATION {
+                        } else if own == Some(CaptureRecord::KeeperDesignation) {
                             match std::str::from_utf8(payload){
                                 Ok(o) if !o.is_empty() && !account.is_empty() && *kind==1 && self.run.is_some()=>{
                                     self.view.designate_account(o,account,cut);
@@ -851,7 +865,7 @@ impl Fold {
                                 _=>{stats.errors+=1;decode_error=Some(DecodeError::new(origin,channel,"unbound production account selection"));}
                             }
                             advance(&mut self.view, &mut self.ops, cut, stamp);
-                        } else if origin == "capture" && channel == "session/environment" {
+                        } else if own == Some(CaptureRecord::SessionEnvironment) {
                             match decode_capture_session_environment(
                                 &self.view, stamp, account, payload,
                             ) {

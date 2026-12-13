@@ -377,6 +377,15 @@ impl Codecs {
             .map_err(|why| DecodeError::new(origin, channel, why))
     }
 
+    /// Which of a recorder's own records a frame is, where its declaration binds the channel to
+    /// one. `None` for every other frame, and for a recorder's record no declaration binds.
+    pub fn capture_record(&self, origin: &str, channel: &str) -> Option<CaptureRecord> {
+        match self.reader(origin, channel) {
+            Ok((Reader::Capture(record), _)) => Some(record),
+            Ok(_) | Err(_) => None,
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.origins.is_empty()
     }

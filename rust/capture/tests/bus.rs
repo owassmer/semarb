@@ -213,15 +213,19 @@ fn a_read_of_the_one_state_runs_when_the_fold_has_reached_its_cut_and_not_before
             binary_sha256: [0; 32],
         })
         .expect("began");
+    // The run declares how its own records are read before it writes one, as capture does.
+    writer
+        .append_durable(intake::fixture::readers("capture"))
+        .expect("declaration");
 
-    // Everything sequenced so far is one record: a read of now sees exactly it.
-    assert_eq!(ledger.now(|view| view.cut_u64()), Ok(1));
+    // Everything sequenced so far is two records: a read of now sees exactly them.
+    assert_eq!(ledger.now(|view| view.cut_u64()), Ok(2));
 
     // A read at a cut the fold has not reached is held. The read of now asked after it is
-    // answered at cut 1 while it waits, which it could not be had the first been run on asking.
-    let later = ledger.ask(Seq(3), |view| view.cut_u64()).expect("ask");
+    // answered at cut 2 while it waits, which it could not be had the first been run on asking.
+    let later = ledger.ask(Seq(4), |view| view.cut_u64()).expect("ask");
     let beyond = ledger.ask(Seq(1_000), |view| view.cut_u64()).expect("ask");
-    assert_eq!(ledger.now(|view| view.cut_u64()), Ok(1));
+    assert_eq!(ledger.now(|view| view.cut_u64()), Ok(2));
     // Two of capture's own latency reports, the second with one series of one sample, in the
     // bytes capture's registry writes.
     let reported = Arc::new(LatencyRegistry::new());
@@ -265,13 +269,13 @@ fn a_read_of_the_one_state_runs_when_the_fold_has_reached_its_cut_and_not_before
     drop(watch);
     assert!(reported.drain_report_json().is_none());
     // It runs once the receipts before its cut are folded, and it saw them.
-    assert_eq!(later.wait(), Ok(3));
-    assert_eq!(ledger.at(Seq(3), |view| view.cut_u64()), Ok(3));
+    assert_eq!(later.wait(), Ok(4));
+    assert_eq!(ledger.at(Seq(4), |view| view.cut_u64()), Ok(4));
 
-    // The tape closes at its fourth record. A read at a cut the tape never reached is told the
+    // The tape closes at its fifth record. A read at a cut the tape never reached is told the
     // fold ended, whether it was asked before the close or after; it is not run on a state
     // short of what it asked for.
-    assert_eq!(writer.close("sealed").expect("close"), Seq(3));
+    assert_eq!(writer.close("sealed").expect("close"), Seq(4));
     fold.join().expect("the fold's thread");
     assert_eq!(beyond.wait(), Err(Ended));
     assert_eq!(ledger.at(Seq(1_000), |view| view.cut_u64()), Err(Ended));
@@ -299,6 +303,14 @@ fn a_read_of_the_one_state_runs_when_the_fold_has_reached_its_cut_and_not_before
                 monotonic_clock: clock::MONOTONIC_CLOCK.to_owned(),
                 binary_sha256: [0; 32],
             },
+            &Receipt::Frame {
+                stream_id: 0,
+                origin: "capture".to_owned(),
+                channel: codec::DECLARATIONS.to_owned(),
+                account: String::new(),
+                direction: Direction::In,
+                kind: 200,
+            },
             &frame,
             &frame,
             &Receipt::Stopped {
@@ -319,7 +331,10 @@ fn a_read_of_the_one_state_runs_when_the_fold_has_reached_its_cut_and_not_before
         p999_ns: 1_234,
         max_ns: 1_234,
     };
-    assert_eq!(rows, [&[][..], &[][..], std::slice::from_ref(&one), &[][..]]);
+    assert_eq!(
+        rows,
+        [&[][..], &[][..], &[][..], std::slice::from_ref(&one), &[][..]]
+    );
     // The watched connection's round trip reached the follower as a value, with the names it
     // was watched under. (On a host whose kernel states none, the report has no route row.)
     let routes: Vec<&Route> = steps.iter().flat_map(|step| &step.outcome.routes).collect();
@@ -342,13 +357,13 @@ fn a_read_of_the_one_state_runs_when_the_fold_has_reached_its_cut_and_not_before
         assert!(routes.is_empty());
     }
 
-    // The fold measured, on each of the four live receipts, how long after its stamp the state
+    // The fold measured, on each of the five live receipts, how long after its stamp the state
     // held it: that series is in the registry capture reports from.
     let lag = measured
         .series("capture", STAMP_TO_VIEW)
         .take_summary()
         .expect("the fold measured its receipts");
-    assert_eq!(lag.count, 4);
+    assert_eq!(lag.count, 5);
     assert!(lag.max_ns > 0 && lag.p50_ns <= lag.p999_ns && lag.p999_ns <= lag.max_ns);
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_file(&ring);

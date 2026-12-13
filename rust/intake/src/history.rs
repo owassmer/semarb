@@ -176,7 +176,15 @@ impl HistoryCompiler {
 
     /// Requests name their actual unfiltered path and cursor. The source declaration and the
     /// feed grammar both have to agree; a terminal response by itself cannot start a walk.
-    pub fn request(&mut self, env: &Envelope, view: &View) -> Result<Vec<Event>, DecodeError> {
+    pub fn request(
+        &mut self,
+        env: &Envelope,
+        own: Option<codec::CaptureRecord>,
+        view: &View,
+    ) -> Result<Vec<Event>, DecodeError> {
+        if own != Some(codec::CaptureRecord::HistoryRequest) {
+            return Ok(Vec::new());
+        }
         let Record::Frame {
             stream_id,
             origin,
@@ -189,9 +197,6 @@ impl HistoryCompiler {
         else {
             return Ok(Vec::new());
         };
-        if origin != "capture" || channel != "history/request" {
-            return Ok(Vec::new());
-        }
         let error = |detail: &str| DecodeError::new(origin, channel, detail);
         let value: Value = serde_json::from_slice(payload)
             .map_err(|_| error("invalid recorded history request"))?;

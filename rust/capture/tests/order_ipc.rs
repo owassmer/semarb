@@ -33,7 +33,7 @@ fn boundary(test: impl FnOnce(&Submitter, &TapeWriter, &StopSignal)) {
             binary_sha256: [0; 32],
         })
         .expect("begin");
-    intake::fixture::declare(&writer, &["kalshi"]);
+    intake::fixture::declare(&writer, &["capture", "kalshi"]);
     let server = Submissions::bind(&dir).expect("bind");
     let signal = stop.clone();
     let tape = Arc::clone(&writer);

@@ -75,20 +75,18 @@ impl Receipt {
 pub fn decode(env: &Envelope) -> Result<Receipt, String> {
     let Record::Frame {
         stream_id: 0,
-        origin,
-        channel,
         account,
         direction: Direction::In,
         kind: SCHEMA,
         payload,
+        ..
     } = &env.record
     else {
         return Err("invalid order transport frame".into());
     };
-    if origin != "capture"
-        || channel != CHANNEL
-        || payload.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{')
-    {
+    // Which frame is a transport receipt is the caller's to establish: the fold does, from the
+    // reader the run's declaration binds the frame's channel to.
+    if payload.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
         return Err("expected capture order transport object".into());
     }
     let r: Receipt = serde_json::from_slice(payload).map_err(|e| e.to_string())?;
