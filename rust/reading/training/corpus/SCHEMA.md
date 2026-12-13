@@ -1,0 +1,122 @@
+# System One corpus shard, schema 3
+
+A tape is decoded once into a spool (`corpus spool TAPE_DIR TAPE_ID SPOOL_DIR`): every item of
+public evidence in tape order, read only from frames recorded under no account (an account's
+frames never enter the corpus), in `events.jsonl` with its digest in the spool's manifest, and the
+decoder's identity. A declaration version, a determination, a finalization, a served source
+version and a measurement are each an item; an item repeated unchanged is one item. A shard is
+built from a spool (`corpus build SPOOL_DIR OUT_DIR`), which it reads twice, and holds the spool's
+digest. A shard is one directory: eight JSONL files, this `SCHEMA.md`, and `manifest.json`, which
+holds each file's SHA-256, line count and byte count (computed as the bytes were written), the
+generator's identity (the SHA-256 of its binary), the tape, the spool and its decoder, and the
+counts of each channel. Every line is one JSON object tagged by `record`. An id is
+the SHA-256 of the parts that identify the thing, so it names a claim, not a line: the same claim
+in two shards has one id. `corpus check DIR` reads a shard back whole and holds it to all of this.
+
+| file | record | what it is |
+|---|---|---|
+| bodies.jsonl | body | exact UTF-8 bytes of one page's text layer, once per sha256 |
+| texts.jsonl | text | one edition of one source under one subject: every declared text |
+| occurrences.jsonl | occurrence | a span of one text, addressed whole |
+| propositions.jsonl | proposition | an observed fact about an occurrence |
+| templates.jsonl | template | a typed skeleton seen in two or more distinct observations |
+| choices.jsonl | choice | a question the evidence narrows, version by version |
+| cases.jsonl | case | a worked example: the declaration in force and what its issuer determined it pays |
+| revisions.jsonl | revision | an amendment: what changed between two versions of a declaration |
+
+## Address
+
+An occurrence's address is whole on the record: `version` (the source's registry and code, and
+the SHA-256 of the version's bytes), `extraction`, `page` (from 1), `layer` (the SHA-256 of that
+page's text layer, the key of its body), and `start`/`end`, a half-open range of UTF-8 bytes on
+the page, with `quote` = body[start..end]. `cell` gives a workbook cell's address where the layer
+is a workbook's. A venue's own field text is extraction `inline-utf8`: the version's bytes are
+the layer, one page, so `version.sha256` = `layer`. An occurrence's id derives from its text and
+its address, so subjects that share a body share bytes and no occurrence.
+
+## Time
+
+`received` is a tape receipt (`tape`, `seq`, `wall_ns`). `usable_from` is the receipt from which a
+record may train: at a cut C (exclusive), use the records with `usable_from.seq < C`. It is the
+receipt of the latest evidence the record uses and of the observation that selected it:
+
+- `rendered_value_equals`: the declaration's own receipt.
+- `fills_slot`: the later of its own receipt and its template's second distinct observation.
+- a choice version: the receipt of the observation whose evidence produced it.
+- a text: the first declaration that carried it (a text is written once per edition: subject,
+  parameter, source and bytes, so every version that repeats it references the same record).
+- an occurrence: the earliest `usable_from` of the records about it.
+- a case: the determination's receipt (or the finalization's).
+- a revision: the new version's receipt.
+- a template: its second distinct observation. Its counts (observations, texts, parents, written
+  patterns) are as of `counted_through` and are not training inputs.
+
+## Propositions
+
+- `rendered_value_equals {occurrence, field, value, rendering {form, written, relation}}`: the
+  occurrence's written value equals the field's declared value under `relation`. `equals`: exact
+  rationals. `date_in:Z`: the instant's civil date in zone Z is the written date, to the precision
+  written (a date is read in each zone the text names, and in UTC). `time_in:Z`: its time of day
+  in Z is the written time exactly (in the zone written beside it, or else those). This is an
+  equality and never an attachment: a fee and a strike that both print 0.50 give two propositions
+  about one occurrence. Evidence: `structured_field {subject, field, value, received}`.
+- `fills_slot {occurrence, template, slot}`. Evidence: `typed_skeleton {template}`.
+
+`status` is always `affirmed`; nothing is negated, and what no record covers is unobserved, never
+false. Propositions with one `observation` key are one piece of evidence (one body, one value),
+whatever number of subjects reference the body.
+
+## Choices
+
+A choice asks which declared field's value a template's slot writes. `id` is the shared choice
+(template and slot) and is the same in every version; `version` counts from 1. At a cut, use the
+latest version with `usable_from.seq < C` and score the choice once: the observed joint event is
+that the slot writes one of `compatible`. `candidates` are every field of a comparable kind
+(numbers for a number slot, instants for a date or time) declared on the template's
+observations, and `none`. `compatible` is a strict subset; a version is written only when the
+evidence leaves fewer compatible than candidates, so every version carries gradient. A field is
+compatible while one relation held in every observation (`consistent_relations`) or written and
+declared values determine each other (`one_to_one`); either is evidence, neither is proof, and
+`none` is never ruled out. Each field candidate's `support`: observations (distinct body and
+value pairs), renders by relation, distinct values, deviations (observations where no relation
+held: first ten and count) and refuting pairs (occurrences whose written-to-declared or
+declared-to-written mapping conflicts: first ten and count). `precision_changes`: values written
+more than one way across the observations.
+
+## Families
+
+`families.sources`: the constituting sources (the issuer's rulebook); `parents`: the agreements
+the subject is declared under; `construction`: the template. Keep evaluation partitions apart by
+source and by construction.
+
+## Values
+
+A number is a numeral with `,` groups and one `.` fraction, signed by a `-` directly before it
+that does not follow a digit; its key is the exact rational `n` or `n/d`. A date is `Dec 9, 2026`,
+`December 9th 2026`, `Dec. 9`, `December 2026`, `9 December 2026`, `2026-12-09` or `12/09/2026`;
+its key is ISO 8601 (`--MM-DD` with no year). A time is `5 PM`, `5:00 p.m.`, `17:00` or
+`11:59:59 PM`, with a zone beside it bare or in parentheses; its key is `HH:MM:SS` and the zone.
+Zones: `UTC`, `GMT`; fixed `EST EDT CST CDT MST MDT PST PDT`; US daylight time `ET CT MT PT` (an
+hour ahead from the second Sunday of March, 02:00 local standard time, to the first Sunday of
+November, 02:00 local daylight time). A pattern writes each digit as `9` and a month as `Month` or
+`Mon`.
+
+## Cases
+
+A case is a worked example the world published. `listing`, `constituting_source` and `parents`
+(the issuer's own construction: the event, the series) name the subject; `declared` is the receipt
+of the declaration version in force when the issuer determined it, `texts` that version's texts by
+id and `fields` its fields. `outcome` is what the issuer determined: `label`, `payout` per contract
+(exact) in `unit` (`numerator`, `denominator`, `scale`), `basis` (nominal, fallback or review,
+where stated), `preliminary`, `stated_underlying` (the value the issuer states the determination
+rests on: its text and, where it is a decimal, its exact value), and the receipt and frame it came
+in. A correction, or a preliminary determination made final, is a new case whose `supersedes`
+names the case it revises: at a cut, use the latest case of a listing usable before it. A
+determination of a listing no public declaration on the tape preceded has no case; the manifest
+counts them as `undeclared`.
+
+## Revisions
+
+A revision is an amendment of a declaration: `subject`, the receipts `before` and `after`, and
+every text (`parameter`, text ids `before` and `after`) and field (`name`, values `before` and
+`after`) that changed; an absent side is a text or field added or withdrawn.

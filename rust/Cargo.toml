@@ -9,7 +9,8 @@
 # the kernel, which both processes read their tape through. `desk` is the process that decides,
 # which follows the tape through that door and holds no key and no socket. `evidence` is a test's
 # reader of the private account captures kept outside git, each held to the hash the repository
-# pins; only tests link it.
+# pins; only tests link it. `corpus` harvests the supervision System One trains on from tapes into
+# content-addressed shards outside git; it reads tapes through `intake` and writes no tape.
 [workspace]
 resolver = "2"
 members = [
@@ -24,6 +25,7 @@ members = [
     "latent",
     "proposer",
     "reading",
+    "reading/training/corpus",
     "judge",
     "evidence",
     "xtask",

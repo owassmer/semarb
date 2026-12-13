@@ -1,0 +1,21 @@
+# The System One corpus: what the world publishes about the meaning of governing text, harvested
+# from tapes as addressed occurrences and typed propositions, each stating what it establishes,
+# from when, and on what evidence. It reads tapes through `intake`, appends to none, holds no
+# socket, and writes content-addressed shards outside git.
+[package]
+name = "corpus"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+exact = { path = "../../../exact" }
+intake = { path = "../../../intake" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tape = { path = "../../../tape" }
+view = { path = "../../../view" }
+
+[lints]
+workspace = true
