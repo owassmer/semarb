@@ -7,6 +7,7 @@
 pub mod decide;
 pub mod economic;
 pub mod execution;
+pub mod markout;
 pub mod persistence;
 mod publication;
 mod receipts;
@@ -186,7 +187,7 @@ impl Desk {
     }
 
     /// Let an audit cursor commit exactly the envelope about to enter the canonical fold.
-    pub(crate) fn step_observed(
+    pub fn step_observed(
         &mut self,
         observe: impl FnOnce(&tape::record::Envelope) -> Result<(), DeskError>,
     ) -> Result<Option<intake::FoldOutcome>, DeskError> {

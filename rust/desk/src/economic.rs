@@ -2234,7 +2234,7 @@ fn evaluate_order_fees(terms: &ResolvedVenueTerms, fills: &[FillTerm]) -> Result
 
 /// A change of liquidity role selects a new rate, never a new order.
 /// Keep one ticket, cumulative cap and rounding account in execution order.
-fn role_fees(
+pub(crate) fn role_fees(
     terms: &ResolvedVenueTerms,
     fills: &[FillTerm],
     roles: impl ExactSizeIterator<Item = view::TermRole>,
