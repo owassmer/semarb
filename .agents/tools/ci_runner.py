@@ -21,8 +21,10 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
+import threading
 import time
 from typing import Any
 
@@ -33,7 +35,12 @@ WORK_DIR = CI_ROOT / "work"
 QUEUE_DIR = CI_ROOT / "queue"
 IN_PROGRESS_DIR = CI_ROOT / "in_progress"
 VERDICTS_DIR = CI_ROOT / "verdicts"
+DROPPED_DIR = CI_ROOT / "dropped"
 BINS_DIR = CI_ROOT / "bins"
+INTEGRATION_REF = "refs/heads/integration/one-state"
+# Per-commit verdict modes. A branch job in one of these modes whose content is already in
+# integration is dropped; release-gate and build-bin jobs name an exact commit's artifacts and stay.
+PER_COMMIT_MODES = ("fast", "release")
 LOGS_ROOT = Path(os.environ.get("SEMARB_CI_LOGS", "/work/data/ci"))
 FAST_ROOT = Path(os.environ.get("SEMARB_CI_FAST", "/fast"))
 FAST_WORK_DIR = FAST_ROOT / "ci-work"
@@ -137,30 +144,133 @@ def base_env(
     return env
 
 
+def _signal_group(proc: subprocess.Popen[bytes], sig: int) -> None:
+    try:
+        os.killpg(proc.pid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+class LaneStop:
+    """Ends a job's remaining lanes once one lane has made its verdict red.
+
+    A red lane means the commit is not ready whatever the other lanes say, so the other lanes'
+    processes (each step runs in its own process group: cargo, rustc, xtask, charon, aeneas,
+    lake, pytest) are terminated, steps not yet started are not started, and both are recorded
+    as stopped with the red step named. A job submitted with `all_lanes` keeps every lane running.
+    """
+
+    GRACE_S = 10.0
+
+    def __init__(self, enabled: bool) -> None:
+        self.enabled = enabled
+        self.reason: str | None = None
+        self._lock = threading.Lock()
+        self._procs: set[subprocess.Popen[bytes]] = set()
+
+    def admit(self, proc: subprocess.Popen[bytes]) -> bool:
+        with self._lock:
+            if self.reason is not None:
+                return False
+            self._procs.add(proc)
+            return True
+
+    def release(self, proc: subprocess.Popen[bytes]) -> None:
+        with self._lock:
+            self._procs.discard(proc)
+
+    def red(self, label: str, exit_code: int) -> bool:
+        """Record a red step; returns True when this step is the one that stops the job."""
+        if not self.enabled:
+            return False
+        with self._lock:
+            if self.reason is not None:
+                return False
+            self.reason = f"{label} exited {exit_code}"
+            procs = list(self._procs)
+        for proc in procs:
+            _signal_group(proc, signal.SIGTERM)
+        if procs:
+            threading.Thread(target=self._reap, args=(procs,), daemon=True).start()
+        return True
+
+    def _reap(self, procs: list[subprocess.Popen[bytes]]) -> None:
+        deadline = time.monotonic() + self.GRACE_S
+        for proc in procs:
+            while proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.1)
+            if proc.poll() is None:
+                _signal_group(proc, signal.SIGKILL)
+
+
 def run_step(
     cmd: list[str],
     *,
     cwd: Path,
     env: dict[str, str],
     log_path: Path,
+    stop: LaneStop | None = None,
 ) -> dict[str, Any]:
     log_path.parent.mkdir(parents=True, exist_ok=True)
+    if stop is not None and stop.reason is not None:
+        return {"cmd": cmd, "exit_code": None, "elapsed_ms": 0, "log": str(log_path), "stopped": stop.reason}
     t0 = monotonic_ms()
     with log_path.open("wb") as log_file:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             cmd,
             cwd=cwd,
             env=env,
             stdout=log_file,
             stderr=subprocess.STDOUT,
-            check=False,
+            start_new_session=True,
         )
-    elapsed_ms = monotonic_ms() - t0
-    return {
+        if stop is not None and not stop.admit(proc):
+            _signal_group(proc, signal.SIGTERM)
+        try:
+            returncode = proc.wait()
+        finally:
+            if stop is not None:
+                stop.release(proc)
+    step: dict[str, Any] = {
         "cmd": cmd,
-        "exit_code": proc.returncode,
-        "elapsed_ms": elapsed_ms,
+        "exit_code": returncode,
+        "elapsed_ms": monotonic_ms() - t0,
         "log": str(log_path),
+    }
+    if stop is not None and returncode != 0:
+        caused = stop.red(log_path.stem, returncode)
+        if not caused and stop.reason is not None and returncode < 0:
+            step["stopped"] = stop.reason
+    return step
+
+
+def _lane_steps(lane: dict[str, Any]) -> list[dict[str, Any]]:
+    steps = lane.get("steps")
+    if isinstance(steps, dict) and steps:
+        return [s for s in steps.values() if isinstance(s, dict)]
+    return [lane]
+
+
+def lane_is_red(lane: dict[str, Any]) -> bool:
+    """Red on its own account: some step ran and failed without being stopped."""
+    return any(s.get("exit_code") != 0 and not s.get("stopped") for s in _lane_steps(lane))
+
+
+def lane_was_stopped(lane: dict[str, Any]) -> bool:
+    return not lane_is_red(lane) and any(s.get("stopped") for s in _lane_steps(lane))
+
+
+def lane_outcome(lanes: dict[str, dict[str, Any]], stop: LaneStop) -> dict[str, Any]:
+    """The verdict's exit code, which lanes are red on their own account, and which were stopped."""
+    red = sorted(name for name, lane in lanes.items() if lane_is_red(lane))
+    stopped = sorted(name for name, lane in lanes.items() if lane_was_stopped(lane))
+    ok = all(lane.get("exit_code") == 0 for lane in lanes.values())
+    return {
+        "exit_code": 0 if ok else 1,
+        "red_lanes": red,
+        "stopped_lanes": stopped,
+        "stopped_by": stop.reason,
+        "all_lanes": not stop.enabled,
     }
 
 
@@ -434,6 +544,7 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
     tmp_dir.mkdir(parents=True, exist_ok=True)
     rust_dir = WORK_DIR / "rust"
     load_start = Path("/proc/loadavg").read_text(encoding="utf-8").strip() if Path("/proc/loadavg").is_file() else ""
+    stop = LaneStop(enabled=not bool(job.get("all_lanes", False)))
 
     try:
         if mode == "release-gate":
@@ -448,11 +559,14 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
                     cwd=rust_dir,
                     env=env,
                     log_path=log_dir / "xtask_gate.log",
+                    stop=stop,
                 )
-                f_py = pool.submit(run_python_suite, WORK_DIR, env, log_dir / "pytest.log")
+                f_py = pool.submit(run_python_suite, WORK_DIR, env, log_dir / "pytest.log", stop)
                 gate_step = f_gate.result()
                 py_step = f_py.result()
-            exit_code = 0 if (gate_step["exit_code"] == 0 and py_step["exit_code"] == 0) else 1
+            gate_lanes = {"xtask_gate": gate_step, "python": py_step}
+            outcome = lane_outcome(gate_lanes, stop)
+            exit_code = outcome["exit_code"]
             published_bins = (
                 publish_release_gate_binaries(
                     sha,
@@ -478,10 +592,8 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
                 "load_end": Path("/proc/loadavg").read_text(encoding="utf-8").strip() if Path("/proc/loadavg").is_file() else "",
                 "checkout_ms": checkout["elapsed_ms"],
                 "published_bins": published_bins,
-                "lanes": {
-                    "xtask_gate": gate_step,
-                    "python": py_step,
-                },
+                "lanes": gate_lanes,
+                **{k: v for k, v in outcome.items() if k != "exit_code"},
                 "log_dir": str(log_dir),
             }
             atomic_write_json(VERDICTS_DIR / mode / f"{sha}.json", verdict)
@@ -606,6 +718,7 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
                 cwd=rust_dir,
                 env=env_clippy,
                 log_path=log_dir / "clippy.log",
+                stop=stop,
             )
 
         def lane_tests() -> dict[str, Any]:
@@ -632,6 +745,7 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
                 cwd=rust_dir,
                 env=env_test,
                 log_path=nextest_log,
+                stop=stop,
             )
             nextest["details"] = parse_nextest_log(nextest_log)
             steps["nextest"] = nextest
@@ -651,6 +765,7 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
                 cwd=rust_dir,
                 env=env_test,
                 log_path=log_dir / "doctests.log",
+                stop=stop,
             )
             steps["doctests"] = doctests
 
@@ -672,6 +787,7 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
                     cwd=rust_dir,
                     env=env_formal,
                     log_path=ci_log,
+                    stop=stop,
                 )
                 if ci_step["exit_code"] == 0 and ci_log.is_file():
                     raw = ci_log.read_text(encoding="utf-8", errors="replace")
@@ -692,6 +808,7 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
                     cwd=rust_dir,
                     env=env_formal,
                     log_path=log_dir / "check_graph_noos.log",
+                    stop=stop,
                 )
             # Run fast xtask unit tests in /fast/ci-formal (where xtask was just compiled), keeping
             # them completely off the `tests` critical path and avoiding a second xtask build.
@@ -717,6 +834,7 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
                 cwd=rust_dir,
                 env=env_formal,
                 log_path=log_dir / "xtask_unit.log",
+                stop=stop,
             )
             ok = all(s["exit_code"] == 0 for s in steps.values())
             return {
@@ -726,7 +844,7 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
             }
 
         def lane_python() -> dict[str, Any]:
-            return run_python_suite(WORK_DIR, env_formal, log_dir / "pytest.log")
+            return run_python_suite(WORK_DIR, env_formal, log_dir / "pytest.log", stop)
 
         with ThreadPoolExecutor(max_workers=4) as pool:
             f_clippy = pool.submit(lane_clippy)
@@ -738,12 +856,14 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
             res_formal = f_formal.result()
             res_python = f_python.result()
 
-        exit_code = 0 if (
-            res_clippy["exit_code"] == 0
-            and res_tests["exit_code"] == 0
-            and res_formal["exit_code"] == 0
-            and res_python["exit_code"] == 0
-        ) else 1
+        lanes = {
+            "clippy": res_clippy,
+            "tests": res_tests,
+            "formal": res_formal,
+            "python": res_python,
+        }
+        outcome = lane_outcome(lanes, stop)
+        exit_code = outcome["exit_code"]
         verdict = {
             "sha": sha,
             "mode": mode,
@@ -756,12 +876,8 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
             "load_start": load_start,
             "load_end": Path("/proc/loadavg").read_text(encoding="utf-8").strip() if Path("/proc/loadavg").is_file() else "",
             "checkout_ms": checkout["elapsed_ms"],
-            "lanes": {
-                "clippy": res_clippy,
-                "tests": res_tests,
-                "formal": res_formal,
-                "python": res_python,
-            },
+            "lanes": lanes,
+            **{k: v for k, v in outcome.items() if k != "exit_code"},
             "log_dir": str(log_dir),
         }
         atomic_write_json(VERDICTS_DIR / mode / f"{sha}.json", verdict)
@@ -770,7 +886,12 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
-def run_python_suite(work_dir: Path, env: dict[str, str], log_path: Path) -> dict[str, Any]:
+def run_python_suite(
+    work_dir: Path,
+    env: dict[str, str],
+    log_path: Path,
+    stop: LaneStop | None = None,
+) -> dict[str, Any]:
     pytest_bin = VENV_BIN / "pytest"
     if not pytest_bin.is_file():
         return {"exit_code": 1, "elapsed_ms": 0, "error": f"missing {pytest_bin}", "log": str(log_path)}
@@ -782,49 +903,189 @@ def run_python_suite(work_dir: Path, env: dict[str, str], log_path: Path) -> dic
         cwd=work_dir,
         env=env,
         log_path=log_path,
+        stop=stop,
     )
 
 
-def supersede_queued_jobs(submitted_by: str, mode_key: str, priority: int) -> int:
-    """For non-integration queue tiers (`priority >= 1`), replace any older unstarted queued job
-    from the exact same `(submitted_by, mode_key)` so stale branch/WIP pushes never clog gate-1."""
-    owner = submitted_by.strip()
-    if priority < 1 or not owner or not QUEUE_DIR.is_dir():
-        return 0
-    removed = 0
+def _git_bare(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "--git-dir", str(REPO_BARE), *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def integration_tip() -> str:
+    """The commit integration/one-state names in the mirror (every ci.py submission pushes it)."""
+    if not REPO_BARE.is_dir():
+        return ""
+    res = _git_bare("rev-parse", "--verify", "-q", f"{INTEGRATION_REF}^{{commit}}")
+    return res.stdout.strip() if res.returncode == 0 else ""
+
+
+def adds_nothing_to(tip: str, sha: str) -> bool:
+    """True when merging `sha` into `tip` leaves tip's tree as it is: every change the commit
+    makes is already in integration, whether it arrived by fast-forward, merge or cherry-pick.
+    The tip itself is not 'already in' itself; its own verdict is the one being asked for."""
+    if not tip or not sha or sha == tip:
+        return False
+    if _git_bare("merge-base", "--is-ancestor", sha, tip).returncode == 0:
+        return True
+    tip_tree = _git_bare("rev-parse", f"{tip}^{{tree}}")
+    merged = _git_bare("merge-tree", "--write-tree", tip, sha)
+    if tip_tree.returncode != 0 or merged.returncode != 0:
+        return False
+    return merged.stdout.split("\n", 1)[0].strip() == tip_tree.stdout.strip()
+
+
+def branch_of(job: dict[str, Any]) -> str:
+    """The branch a job was submitted from (`submitted_by` is `<branch>@<worktree>`)."""
+    by = str(job.get("submitted_by", "")).strip()
+    branch = by.rsplit("@", 1)[0] if "@" in by else by
+    return "" if branch in ("", "detached", "HEAD") else branch
+
+
+def dropped_record_path(mode_key: str, sha: str) -> Path:
+    return DROPPED_DIR / mode_key / f"{sha}.json"
+
+
+def integration_verdicts(tip: str) -> dict[str, str]:
+    found: dict[str, str] = {}
+    for mode in (*PER_COMMIT_MODES, "release-gate"):
+        path = VERDICTS_DIR / mode / f"{tip}.json"
+        if path.is_file():
+            try:
+                found[mode] = str(json.loads(path.read_text(encoding="utf-8")).get("status", ""))
+            except (OSError, json.JSONDecodeError):
+                continue
+    return found
+
+
+def drop_job(path: Path | None, job: dict[str, Any], reason: str, detail: dict[str, Any]) -> dict[str, Any]:
+    """Remove a queued job and leave a record its submitter's `status` reads instead of a verdict."""
+    sha = str(job.get("sha", ""))
+    mode_key = verdict_mode_key(job)
+    record = {
+        "sha": sha,
+        "mode": mode_key,
+        "state": "dropped",
+        "reason": reason,
+        **detail,
+        "branch": branch_of(job),
+        "submitted_by": job.get("submitted_by", ""),
+        "submitted_utc": job.get("submitted_utc", ""),
+        "dropped_utc": utc_now(),
+    }
+    atomic_write_json(dropped_record_path(mode_key, sha), record)
+    if path is not None:
+        path.unlink(missing_ok=True)
+    return record
+
+
+def in_integration_detail(tip: str) -> dict[str, Any]:
+    return {"integration_tip": tip, "integration_verdicts": integration_verdicts(tip)}
+
+
+def already_in_integration_candidate(job: dict[str, Any]) -> bool:
+    """A branch job asking for a per-commit verdict, without --force."""
+    return (
+        int(job.get("priority", 1)) >= 1
+        and str(job.get("mode", "fast")) in PER_COMMIT_MODES
+        and not bool(job.get("force", False))
+    )
+
+
+def already_in_integration(job: dict[str, Any], tip: str) -> bool:
+    return already_in_integration_candidate(job) and adds_nothing_to(tip, str(job.get("sha", "")))
+
+
+def _read_queue() -> list[tuple[Path, dict[str, Any]]]:
+    entries: list[tuple[Path, dict[str, Any]]] = []
     for path in sorted(QUEUE_DIR.glob("*.json")):
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            entries.append((path, json.loads(path.read_text(encoding="utf-8"))))
         except (OSError, json.JSONDecodeError):
             continue
-        if (
-            int(data.get("priority", 1)) >= 1
-            and str(data.get("submitted_by", "")).strip() == owner
-            and verdict_mode_key(data) == mode_key
-        ):
-            path.unlink(missing_ok=True)
+    return entries
+
+
+def supersede_queued_jobs(job: dict[str, Any]) -> int:
+    """Below integration (`priority >= 1`), a newer job from a branch replaces every queued job of
+    the same branch and mode: the branch has moved on and only its newest commit can be merged."""
+    branch = branch_of(job)
+    mode_key = verdict_mode_key(job)
+    if int(job.get("priority", 1)) < 1 or not branch or not QUEUE_DIR.is_dir():
+        return 0
+    removed = 0
+    for path, data in _read_queue():
+        if int(data.get("priority", 1)) >= 1 and branch_of(data) == branch and verdict_mode_key(data) == mode_key:
+            if str(data.get("sha", "")) == str(job.get("sha", "")):
+                path.unlink(missing_ok=True)
+            else:
+                drop_job(path, data, "superseded", {"superseded_by": str(job.get("sha", ""))})
             removed += 1
     return removed
+
+
+def prune_queue() -> list[dict[str, Any]]:
+    """Drop the queued branch jobs whose verdict can no longer change what anyone merges.
+
+    Two cases, checked when the runner picks its next job (jobs queued before integration moved
+    or by an older client are covered too): an older job of a branch and mode that has a newer one
+    queued, and a per-commit job whose every change is already in integration/one-state.
+    Integration jobs (priority 0) are never dropped.
+    """
+    entries = _read_queue()
+    dropped: list[dict[str, Any]] = []
+    newest: dict[tuple[str, str], tuple[Path, dict[str, Any]]] = {}
+    for path, data in sorted(entries, key=lambda e: (str(e[1].get("submitted_utc", "")), e[0].name)):
+        branch = branch_of(data)
+        if int(data.get("priority", 1)) < 1 or not branch:
+            continue
+        key = (branch, verdict_mode_key(data))
+        prior = newest.get(key)
+        if prior is not None:
+            if str(prior[1].get("sha", "")) == str(data.get("sha", "")):
+                prior[0].unlink(missing_ok=True)
+            else:
+                dropped.append(drop_job(prior[0], prior[1], "superseded", {"superseded_by": str(data.get("sha", ""))}))
+        newest[key] = (path, data)
+    remaining = [(p, d) for p, d in entries if p.exists()]
+    if any(already_in_integration_candidate(d) for _, d in remaining):
+        tip = integration_tip()
+        if tip:
+            for path, data in remaining:
+                if already_in_integration(data, tip):
+                    dropped.append(drop_job(path, data, "in-integration", in_integration_detail(tip)))
+    return dropped
 
 
 def enqueue_job(job_payload: dict[str, Any]) -> dict[str, Any]:
     sha = str(job_payload["sha"])
     force = bool(job_payload.get("force", False))
     priority = int(job_payload.get("priority", 2))
-    submitted_by = str(job_payload.get("submitted_by", ""))
     mode_key = verdict_mode_key(job_payload)
     verdict_path = VERDICTS_DIR / mode_key / f"{sha}.json"
     if verdict_path.is_file() and not force:
         verdict = json.loads(verdict_path.read_text(encoding="utf-8"))
-        return {"state": "cached", "verdict": verdict}
-    if force and verdict_path.is_file():
+        # A verdict that stopped lanes early does not answer a request for every lane.
+        if not (job_payload.get("all_lanes") and verdict.get("stopped_lanes")):
+            return {"state": "cached", "verdict": verdict}
+    if verdict_path.is_file() and (force or job_payload.get("all_lanes")):
         verdict_path.unlink(missing_ok=True)
-    QUEUE_DIR.mkdir(parents=True, exist_ok=True)
-    superseded = supersede_queued_jobs(submitted_by, mode_key, priority)
-    job_id = f"{priority}-{int(time.time() * 1000)}-{sha[:12]}-{mode_key}"
+    dropped_record_path(mode_key, sha).unlink(missing_ok=True)
     payload = dict(job_payload)
-    payload["job_id"] = job_id
     payload.setdefault("submitted_utc", utc_now())
+    QUEUE_DIR.mkdir(parents=True, exist_ok=True)
+    superseded = supersede_queued_jobs(payload)
+    if already_in_integration_candidate(payload):
+        tip = integration_tip()
+        if already_in_integration(payload, tip):
+            record = drop_job(None, payload, "in-integration", in_integration_detail(tip))
+            return {"state": "dropped", "record": record, "superseded": superseded}
+    job_id = f"{priority}-{int(time.time() * 1000)}-{sha[:12]}-{mode_key}"
+    payload["job_id"] = job_id
     atomic_write_json(QUEUE_DIR / f"{job_id}.json", payload)
     return {
         "state": "queued",
@@ -837,12 +1098,11 @@ def enqueue_job(job_payload: dict[str, Any]) -> dict[str, Any]:
 
 def pick_next_job() -> tuple[Path, dict[str, Any]] | None:
     QUEUE_DIR.mkdir(parents=True, exist_ok=True)
+    if any(QUEUE_DIR.glob("*.json")):
+        for record in prune_queue():
+            print(json.dumps({"dropped": record}, sort_keys=True), flush=True)
     candidates: list[tuple[int, int, str, Path, dict[str, Any]]] = []
-    for path in sorted(QUEUE_DIR.glob("*.json")):
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
+    for path, data in _read_queue():
         prio = int(data.get("priority", 1))
         mode_rank = 0 if data.get("mode") == "build-bin" else 1
         submitted = str(data.get("submitted_utc", ""))
@@ -992,6 +1252,11 @@ def main(argv: list[str] | None = None) -> int:
     p_enqueue.add_argument("--features", default="")
     p_enqueue.add_argument("--priority", type=int, default=1)
     p_enqueue.add_argument("--force", action="store_true")
+    p_enqueue.add_argument(
+        "--all-lanes",
+        action="store_true",
+        help="Run every lane to its end even after one lane has made the verdict red",
+    )
     p_enqueue.add_argument("--ref", default="")
     p_enqueue.add_argument("--by", default="")
 
@@ -1025,6 +1290,7 @@ def main(argv: list[str] | None = None) -> int:
             "features": args.features,
             "priority": args.priority,
             "force": args.force,
+            "all_lanes": args.all_lanes,
             "ref": args.ref,
             "submitted_by": args.by,
             "submitted_utc": utc_now(),
@@ -1050,10 +1316,16 @@ def main(argv: list[str] | None = None) -> int:
                 queued += 1
                 try:
                     d = json.loads(p.read_text(encoding="utf-8"))
-                    if d.get("sha") == args.sha and d.get("mode") == args.mode:
+                    if d.get("sha") == args.sha and verdict_mode_key(d) == args.mode:
                         found = True
                 except (OSError, json.JSONDecodeError):
                     pass
+        if not found:
+            record_path = dropped_record_path(args.mode, args.sha)
+            if record_path.is_file():
+                record = json.loads(record_path.read_text(encoding="utf-8"))
+                print(json.dumps({"state": "dropped", "record": record}))
+                return 0
         print(json.dumps({"state": "queued" if found else "unknown", "queue_depth": queued}))
         return 0
 

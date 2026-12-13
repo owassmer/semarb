@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import json
+import os
 from pathlib import Path
+import subprocess
+import time
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -98,6 +102,8 @@ def test_enqueue_supersedes_same_owner_and_mode_but_never_integration(tmp_path: 
     vdir.mkdir()
     monkeypatch.setattr(runner, "QUEUE_DIR", qdir)
     monkeypatch.setattr(runner, "VERDICTS_DIR", vdir)
+    monkeypatch.setattr(runner, "DROPPED_DIR", tmp_path / "dropped")
+    monkeypatch.setattr(runner, "REPO_BARE", tmp_path / "no-mirror")
 
     # Integration (priority 0) must never be superseded.
     r_int1 = runner.enqueue_job(
@@ -131,6 +137,14 @@ def test_enqueue_supersedes_same_owner_and_mode_but_never_integration(tmp_path: 
         json.loads(p.read_text(encoding="utf-8"))["sha"] for p in qdir.glob("*.json")
     )
     assert queued_shas == ["1" * 40, "2" * 40, "4" * 40, "5" * 40, "6" * 40]
+    record = json.loads((tmp_path / "dropped" / "fast" / f"{'3' * 40}.json").read_text(encoding="utf-8"))
+    assert record["reason"] == "superseded" and record["superseded_by"] == "6" * 40
+
+    # The branch, not the worktree, is the key: the same branch from a second worktree supersedes too.
+    r_b3 = runner.enqueue_job(
+        {"sha": "7" * 40, "mode": "fast", "priority": 2, "submitted_by": "work/marohu@semarb-marohu-2"}
+    )
+    assert r_b3["superseded"] == 1
 
 
 def test_orphaned_in_progress_jobs_requeue_on_start(tmp_path: Path, monkeypatch) -> None:
@@ -169,7 +183,7 @@ def test_python_suite_runs_whole_tests_directory_not_closed_list(tmp_path: Path,
 
     seen_cmd: list[str] = []
 
-    def fake_run_step(cmd, *, cwd, env, log_path):
+    def fake_run_step(cmd, *, cwd, env, log_path, stop=None):
         seen_cmd.extend(cmd)
         return {"cmd": cmd, "exit_code": 0, "elapsed_ms": 1, "log": str(log_path)}
 
@@ -247,3 +261,186 @@ def test_publish_release_gate_binaries_discovers_executables_and_seeds_verdicts(
     assert v_cap["source"] == "release-gate"
     assert v_cap["artifact"]["path"] == str(bins_dir / sha[:12] / "capture")
 
+
+
+def _git(repo: Path, *args: str) -> str:
+    env = {
+        "GIT_AUTHOR_NAME": "ci",
+        "GIT_AUTHOR_EMAIL": "ci@example.invalid",
+        "GIT_COMMITTER_NAME": "ci",
+        "GIT_COMMITTER_EMAIL": "ci@example.invalid",
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": str(repo),
+    }
+    out = subprocess.run(["git", *args], cwd=repo, env=env, capture_output=True, text=True, check=True)
+    return out.stdout.strip()
+
+
+def _integration_repo(tmp_path: Path) -> dict[str, str]:
+    """base -> integration tip that cherry-picked the branch's first change; the branch has
+    that change (already in), then a second change (not in)."""
+    repo = tmp_path / "mirror"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "integration/one-state")
+    (repo / "a.txt").write_text("base\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "base")
+    base = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "switch", "-q", "-c", "work/x", base)
+    (repo / "b.txt").write_text("change one\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "change one")
+    in_already = _git(repo, "rev-parse", "HEAD")
+    (repo / "c.txt").write_text("change two\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "change two")
+    not_in = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "switch", "-q", "integration/one-state")
+    (repo / "d.txt").write_text("someone else's change\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "other")
+    _git(repo, "cherry-pick", in_already)
+    tip = _git(repo, "rev-parse", "HEAD")
+    return {"git_dir": str(repo / ".git"), "base": base, "in": in_already, "not_in": not_in, "tip": tip}
+
+
+def test_adds_nothing_to_sees_cherry_picks_and_never_the_tip_itself(tmp_path: Path, monkeypatch) -> None:
+    runner = _load("ci_runner")
+    r = _integration_repo(tmp_path)
+    monkeypatch.setattr(runner, "REPO_BARE", Path(r["git_dir"]))
+    assert runner.integration_tip() == r["tip"]
+    # Cherry-picked: not an ancestor, but merging it changes nothing.
+    assert subprocess.run(
+        ["git", "--git-dir", r["git_dir"], "merge-base", "--is-ancestor", r["in"], r["tip"]]
+    ).returncode == 1
+    assert runner.adds_nothing_to(r["tip"], r["in"]) is True
+    assert runner.adds_nothing_to(r["tip"], r["base"]) is True
+    assert runner.adds_nothing_to(r["tip"], r["not_in"]) is False
+    assert runner.adds_nothing_to(r["tip"], r["tip"]) is False
+    assert runner.adds_nothing_to("", r["in"]) is False
+
+
+def test_queue_drops_jobs_already_in_integration_and_superseded_branch_jobs(tmp_path: Path, monkeypatch) -> None:
+    runner = _load("ci_runner")
+    r = _integration_repo(tmp_path)
+    for name, sub in (("QUEUE_DIR", "queue"), ("VERDICTS_DIR", "verdicts"), ("DROPPED_DIR", "dropped")):
+        (tmp_path / sub).mkdir()
+        monkeypatch.setattr(runner, name, tmp_path / sub)
+    monkeypatch.setattr(runner, "REPO_BARE", Path(r["git_dir"]))
+    qdir = tmp_path / "queue"
+
+    def put(name: str, **job) -> None:
+        runner.atomic_write_json(qdir / f"{name}.json", job)
+
+    # Branch job whose change integration already cherry-picked: dropped.
+    put("2-1-in", sha=r["in"], mode="release", priority=2, submitted_by="work/x@wt-x", submitted_utc="2026-12-13T23:00:00Z")
+    # Same commit asked with --force, from another branch: kept.
+    put("2-2-forced", sha=r["in"], mode="fast", priority=2, force=True, submitted_by="work/y@wt-y", submitted_utc="2026-12-13T23:00:01Z")
+    # The integration tip itself at priority 0, and an ancestor at priority 0: never dropped.
+    put("0-3-tip", sha=r["tip"], mode="release-gate", priority=0, submitted_by="integration/one-state@wt", submitted_utc="2026-12-13T23:00:02Z")
+    # Two jobs of one branch and mode: the older is superseded by the newer.
+    put("2-4-old", sha="e" * 40, mode="release", priority=2, submitted_by="work/z@wt-z", submitted_utc="2026-12-13T23:00:03Z")
+    put("2-5-new", sha=r["not_in"], mode="release", priority=2, submitted_by="work/z@wt-z2", submitted_utc="2026-12-13T23:00:04Z")
+    # A build of an integration commit's binary stays: release staging needs that exact artifact.
+    put("1-6-build", sha=r["base"], mode="build-bin", bin_kind="bin", bin_name="desk", priority=1, submitted_by="work/x@wt-x", submitted_utc="2026-12-13T23:00:05Z")
+
+    dropped = runner.prune_queue()
+    reasons = sorted((d["sha"], d["mode"], d["reason"]) for d in dropped)
+    assert reasons == sorted([(r["in"], "release", "in-integration"), ("e" * 40, "release", "superseded")])
+    remaining = sorted(p.stem for p in qdir.glob("*.json"))
+    assert remaining == ["0-3-tip", "1-6-build", "2-2-forced", "2-5-new"]
+
+    in_record = json.loads((tmp_path / "dropped" / "release" / f"{r['in']}.json").read_text(encoding="utf-8"))
+    assert in_record["integration_tip"] == r["tip"]
+    old_record = json.loads((tmp_path / "dropped" / "release" / f"{'e' * 40}.json").read_text(encoding="utf-8"))
+    assert old_record["superseded_by"] == r["not_in"]
+    assert old_record["branch"] == "work/z"
+
+    # Enqueue of a commit already in integration answers at once and queues nothing.
+    res = runner.enqueue_job({"sha": r["in"], "mode": "fast", "priority": 2, "submitted_by": "work/x@wt-x"})
+    assert res["state"] == "dropped"
+    assert res["record"]["reason"] == "in-integration"
+    assert not any(json.loads(p.read_text(encoding="utf-8"))["sha"] == r["in"] and p.stem != "2-2-forced" for p in qdir.glob("*.json"))
+    # Re-enqueueing with --force clears the record and queues it.
+    res = runner.enqueue_job({"sha": r["in"], "mode": "release", "priority": 2, "force": True, "submitted_by": "work/x@wt-x"})
+    assert res["state"] == "queued"
+    assert not (tmp_path / "dropped" / "release" / f"{r['in']}.json").exists()
+
+
+def _sh(script: str) -> list[str]:
+    return ["/bin/sh", "-c", script]
+
+
+def test_a_red_lane_stops_the_other_lanes_processes(tmp_path: Path) -> None:
+    runner = _load("ci_runner")
+    stop = runner.LaneStop(enabled=True)
+    marker = tmp_path / "grandchild-survived"
+    env = dict(os.environ)
+    t0 = time.monotonic()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        # The long lane forks a grandchild, as cargo forks rustc and xtask forks aeneas.
+        f_long = pool.submit(
+            runner.run_step,
+            _sh(f"(sleep 20; touch {marker}) & sleep 20"),
+            cwd=tmp_path,
+            env=env,
+            log_path=tmp_path / "formal.log",
+            stop=stop,
+        )
+        time.sleep(0.3)
+        f_red = pool.submit(
+            runner.run_step, _sh("exit 3"), cwd=tmp_path, env=env, log_path=tmp_path / "clippy.log", stop=stop
+        )
+        long_step = f_long.result()
+        red_step = f_red.result()
+    assert time.monotonic() - t0 < 8
+    assert red_step["exit_code"] == 3 and "stopped" not in red_step
+    assert long_step["stopped"] == "clippy exited 3"
+    # A step that had not started is not started.
+    late = runner.run_step(_sh("exit 0"), cwd=tmp_path, env=env, log_path=tmp_path / "doctests.log", stop=stop)
+    assert late["exit_code"] is None and late["stopped"] == "clippy exited 3"
+
+    lanes = {
+        "clippy": red_step,
+        "formal": long_step,
+        "tests": {"exit_code": 1, "steps": {"nextest": {"exit_code": 0}, "doctests": late}},
+        "python": {"exit_code": 0},
+    }
+    outcome = runner.lane_outcome(lanes, stop)
+    assert outcome["exit_code"] == 1
+    assert outcome["red_lanes"] == ["clippy"]
+    assert outcome["stopped_lanes"] == ["formal", "tests"]
+    assert outcome["stopped_by"] == "clippy exited 3"
+    # The whole process group went, grandchild included.
+    time.sleep(0.5)
+    assert not marker.exists()
+
+
+def test_all_lanes_keeps_every_lane_running_after_a_red_one(tmp_path: Path) -> None:
+    runner = _load("ci_runner")
+    stop = runner.LaneStop(enabled=False)
+    env = dict(os.environ)
+    red = runner.run_step(_sh("exit 3"), cwd=tmp_path, env=env, log_path=tmp_path / "clippy.log", stop=stop)
+    after = runner.run_step(_sh("sleep 0.2; exit 0"), cwd=tmp_path, env=env, log_path=tmp_path / "formal.log", stop=stop)
+    assert red["exit_code"] == 3
+    assert after["exit_code"] == 0 and "stopped" not in after
+    outcome = runner.lane_outcome({"clippy": red, "formal": after}, stop)
+    assert outcome["red_lanes"] == ["clippy"] and outcome["stopped_lanes"] == [] and outcome["all_lanes"] is True
+
+
+def test_a_lane_that_fails_on_its_own_after_the_stop_is_red_not_stopped(tmp_path: Path) -> None:
+    runner = _load("ci_runner")
+    stop = runner.LaneStop(enabled=True)
+    env = dict(os.environ)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        # Lane a ignores SIGTERM and then fails by itself: its failure is its own.
+        fa = pool.submit(
+            runner.run_step, _sh("trap '' TERM; sleep 0.6; exit 2"), cwd=tmp_path, env=env, log_path=tmp_path / "a.log", stop=stop
+        )
+        time.sleep(0.2)
+        fb = pool.submit(runner.run_step, _sh("exit 5"), cwd=tmp_path, env=env, log_path=tmp_path / "b.log", stop=stop)
+        a, b = fa.result(), fb.result()
+    assert stop.reason == "b exited 5"
+    assert a["exit_code"] == 2 and "stopped" not in a
+    outcome = runner.lane_outcome({"a": a, "b": b}, stop)
+    assert outcome["red_lanes"] == ["a", "b"] and outcome["stopped_lanes"] == []

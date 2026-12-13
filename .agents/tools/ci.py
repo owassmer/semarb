@@ -7,9 +7,14 @@ Replaces tar+scp+rm-rf syncs and 8 private full builds with one git-backed seria
   python3 .agents/tools/ci.py --release                # test current HEAD with --release incremental
   python3 .agents/tools/ci.py --release-gate           # full xtask gate (Charon/Aeneas/Lean/bins/controls)
   python3 .agents/tools/ci.py --detach                 # push + enqueue and return immediately
+  python3 .agents/tools/ci.py --all-lanes              # run every lane to its end (default: a red lane stops the others)
   python3 .agents/tools/ci.py --status [ref]           # read cached verdict or queue status
   python3 .agents/tools/ci.py build <name> [--example] [-p pkg] [ref]
                                                        # build a cached release binary into gate-1:/work/ci/bins/<sha>/<name>
+
+Every submission also pushes this repository's integration/one-state (fast-forward only). The
+runner drops a queued branch job whose changes are already in it, keeps only the newest queued job
+per branch and mode, and reports a dropped job with exit status 3 and the reason.
   python3 .agents/tools/ci.py sync <name>              # git-sync commit to gate-1:/work/src/<name> (zero mtime wipe)
 """
 
@@ -123,20 +128,52 @@ def check_clean_unless_wip(repo: Path, ref: str | None, wip: bool) -> None:
         )
 
 
+INTEGRATION_REF = "refs/heads/integration/one-state"
+
+
 def push_commit(repo: Path, sha: str, remote_ref: str) -> float:
+    """Push the commit under its CI ref, and with it this repository's integration/one-state.
+
+    The runner updates itself from the mirror's integration/one-state and drops branch jobs whose
+    changes are already in it, so every submission carries the integration tip along. That ref
+    moves fast-forward only: a clone whose integration is behind the mirror's cannot rewind it.
+    """
     t0 = time.monotonic()
     env = dict(os.environ, GIT_SSH_COMMAND=ssh_cmd_str())
     url = f"ssh://{GATE_HOST}{GATE_REPO}"
+    refspecs = [f"+{sha}:{remote_ref}"]
+    has_integration = (
+        remote_ref != INTEGRATION_REF
+        and subprocess.run(
+            ["git", "rev-parse", "--verify", "-q", INTEGRATION_REF],
+            cwd=repo,
+            capture_output=True,
+            check=False,
+        ).returncode
+        == 0
+    )
+    if has_integration:
+        refspecs.append(f"{INTEGRATION_REF}:{INTEGRATION_REF}")
     proc = subprocess.run(
-        ["git", "push", "--quiet", "--force", url, f"{sha}:{remote_ref}"],
+        ["git", "push", "--porcelain", url, *refspecs],
         cwd=repo,
         env=env,
         capture_output=True,
         text=True,
         check=False,
     )
-    if proc.returncode != 0:
-        raise RuntimeError(f"git push to {url} failed: {proc.stderr.strip()}")
+    rejected = {
+        line.split("\t")[1].split(":", 1)[-1]
+        for line in proc.stdout.splitlines()
+        if line.startswith("!\t") and line.count("\t") >= 2
+    }
+    if remote_ref in rejected or (proc.returncode != 0 and not rejected):
+        raise RuntimeError(f"git push to {url} failed: {proc.stderr.strip() or proc.stdout.strip()}")
+    if INTEGRATION_REF in rejected:
+        print(
+            f"note: gate-1's {INTEGRATION_REF} is not an ancestor of this repository's; left as it is",
+            file=sys.stderr,
+        )
     return time.monotonic() - t0
 
 
@@ -177,18 +214,24 @@ def print_verdict(verdict: dict[str, Any], *, cached: bool = False) -> None:
     artifact = verdict.get("artifact")
     if isinstance(artifact, dict) and artifact.get("path"):
         print(f"  artifact: gate-1:{artifact['path']}  sha256={artifact.get('sha256', '')}  bytes={artifact.get('bytes', 0)}")
+    if verdict.get("stopped_by"):
+        red = ", ".join(verdict.get("red_lanes") or [])
+        stopped = ", ".join(verdict.get("stopped_lanes") or []) or "none"
+        print(f"  red: {red} ({verdict['stopped_by']}); stopped early: {stopped} (--all-lanes runs every lane)")
     lanes = verdict.get("lanes", {})
     for lane_name, lane in lanes.items():
         if not isinstance(lane, dict):
             continue
         ms = float(lane.get("elapsed_ms", 0)) / 1000.0
         rc = lane.get("exit_code", "?")
+        if lane.get("stopped"):
+            rc = "stopped"
         print(f"  lane {lane_name:12s}: rc={rc}  {ms:.2f}s")
         steps = lane.get("steps", {})
         if isinstance(steps, dict):
             for step_name, step in steps.items():
                 sms = float(step.get("elapsed_ms", 0)) / 1000.0
-                src = step.get("exit_code", "?")
+                src = "stopped" if step.get("stopped") else step.get("exit_code", "?")
                 extra = ""
                 details = step.get("details")
                 if isinstance(details, dict) and details.get("summary"):
@@ -209,6 +252,27 @@ def print_verdict(verdict: dict[str, Any], *, cached: bool = False) -> None:
                     by_owner = ast_audit.get("by_owner") or {}
                     owners_str = ", ".join(f"{k}={v}" for k, v in sorted(by_owner.items()))
                     print(f"        ast_audit: remaining={total} shrinkable={shrink} ({owners_str})")
+
+
+def print_dropped(record: dict[str, Any]) -> int:
+    """A dropped job has no verdict; say why and what answers instead. Exit status 3."""
+    sha = str(record.get("sha", ""))[:12]
+    mode = record.get("mode", "")
+    if record.get("reason") == "in-integration":
+        tip = str(record.get("integration_tip", ""))
+        verdicts = record.get("integration_verdicts") or {}
+        shown = ", ".join(f"{m}={s}" for m, s in sorted(verdicts.items())) or "none yet"
+        print(
+            f"CI DROPPED  sha={sha}  mode={mode}: every change it makes is already in "
+            f"integration/one-state {tip[:12]} (its verdicts: {shown}); --force runs it anyway"
+        )
+    else:
+        newer = str(record.get("superseded_by", ""))[:12]
+        print(
+            f"CI DROPPED  sha={sha}  mode={mode}: superseded by {newer}, a newer job from "
+            f"{record.get('branch', '?')} in the same mode"
+        )
+    return 3
 
 
 def cmd_sync(repo: Path, name: str, ref: str | None, wip: bool) -> int:
@@ -258,6 +322,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--features", default="", help="With 'build': comma-separated Cargo features (e.g. cuda)")
     parser.add_argument("--force", action="store_true", help="Ignore cached verdict and re-run")
     parser.add_argument(
+        "--all-lanes",
+        action="store_true",
+        help="Run every lane to its end; by default a red lane stops the others",
+    )
+    parser.add_argument(
         "--priority",
         type=int,
         default=None,
@@ -305,6 +374,8 @@ def main(argv: list[str] | None = None) -> int:
         elif data.get("state") == "done":
             print_verdict(data["verdict"], cached=True)
             return int(data["verdict"]["exit_code"])
+        elif data.get("state") == "dropped":
+            return print_dropped(data["record"])
         else:
             print(json.dumps(data))
         return 0
@@ -322,7 +393,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             prio = 2
     submitter = detect_submitter(repo)
-    force_flag = " --force" if args.force else ""
+    force_flag = (" --force" if args.force else "") + (" --all-lanes" if args.all_lanes else "")
     extra_build = ""
     if is_build:
         extra_build = f" --bin-name {shlex.quote(bin_name)} --bin-kind {shlex.quote(bin_kind)}"
@@ -346,6 +417,11 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print_verdict(verdict, cached=True)
         return int(verdict["exit_code"])
+    if info.get("state") == "dropped":
+        if args.json:
+            print(json.dumps(info["record"], indent=2, sort_keys=True))
+            return 3
+        return print_dropped(info["record"])
 
     ensure_runner_alive()
 
@@ -378,6 +454,11 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print_verdict(verdict, cached=False)
             return int(verdict["exit_code"])
+        if state == "dropped":
+            if args.json:
+                print(json.dumps(data["record"], indent=2, sort_keys=True))
+                return 3
+            return print_dropped(data["record"])
         if state != last_state:
             print(f"  [{time.monotonic() - t_wait:5.1f}s] state={state}", flush=True)
             last_state = state
