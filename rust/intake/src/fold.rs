@@ -227,14 +227,10 @@ fn retire_stream_books(view: &mut View, ops: &mut Vec<Op>, origin: &str, stream_
 /// The header of a governing source whose body the fold is about to read from the blob store.
 /// A transition carries this form; whoever applies it reads the same blob by the same digest.
 fn compact_source(event: &Event) -> Option<Event> {
-    match event {
-        Event::SourceServed {
-            body: None,
-            body_len: Some(_),
-            ..
-        } => Some(event.clone()),
-        _ => None,
-    }
+    let Event::SourceServed { body, body_len, .. } = event else {
+        return None;
+    };
+    (body.is_none() && body_len.is_some()).then(|| event.clone())
 }
 
 /// Compact headers promise a body of a particular length. Keep the observed revision even
@@ -806,7 +802,10 @@ impl Fold {
                                     if keep(ev) {
                                         self.view.apply_delivery(cut, stamp, ev, delivery.sequenced, delivery.sending_wall_ns);
                                         self.ops.push(Op::Apply {
-                                            event: header.unwrap_or_else(|| ev.clone()),
+                                            event: match header {
+                                                Some(compact) => compact,
+                                                None => ev.clone(),
+                                            },
                                             sequenced: delivery.sequenced,
                                             sending_wall_ns: delivery.sending_wall_ns,
                                         });

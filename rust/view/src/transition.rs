@@ -21,6 +21,9 @@ use crate::state::keeper::Delivery;
 use crate::{Event, ReserveKey, Stamp, View};
 
 /// One call the fold made into [`View`] while taking a receipt.
+// `Apply` is both the largest variant and by far the most frequent (every book change is one),
+// so it stays inline: boxing it would add an allocation to each of them.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, PartialEq, Eq)]
 pub enum Op {
     /// `View::advance`: the receipt moved the cut and clock and nothing else.
