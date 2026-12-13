@@ -28,6 +28,7 @@ mod joint;
 mod model;
 mod number;
 pub mod projection;
+pub mod world;
 mod read;
 mod state;
 mod step;

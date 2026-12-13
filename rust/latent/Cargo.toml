@@ -4,7 +4,7 @@
 # reaches. There is no second runtime and no export between two.
 #
 # The crate graph (kernel spec, section 5): it reads what a record gave through the kernel's
-# view and nothing else, so it depends on `exact` alone among the workspace's crates. It holds
+# view and the governing reader. It holds
 # no socket, reads no tape and makes no fact.
 [package]
 name = "latent"
@@ -12,7 +12,11 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[features]
+cuda = ["burn/cuda"]
+
 [dependencies]
+reading = { path = "../reading" }
 burn = { version = "=0.22.1", default-features = false, features = ["std", "autodiff", "optim", "flex", "simd", "rayon"] }
 exact = { path = "../exact" }
 libm = "0.2"

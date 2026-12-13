@@ -428,10 +428,15 @@ impl Builder {
         p: &Param,
         subject: &Subject,
         wall: Option<&Mag>,
+        bytes: bool,
     ) -> Result<(), EncodingOverflow> {
         self.member(Set::Params, &term(p, subject, wall)?);
         match &p.value {
-            ParamValue::Inline { text, .. } => self.content(text.bytes()),
+            ParamValue::Inline { text, .. } => {
+                if bytes {
+                    self.content(text.bytes());
+                }
+            }
             ParamValue::Legs { items } => {
                 for leg in items {
                     self.member(Set::Legs, &leg_row(leg));
@@ -470,11 +475,32 @@ pub(crate) fn declaration(
     since_ns: Option<&Int>,
     wall: Option<&Mag>,
 ) -> Result<Encoded, EncodingOverflow> {
+    declaration_fields(params, legs, subject, since_ns, wall, true)
+}
+
+pub(crate) fn numeric_declaration(
+    params: &[Param],
+    legs: &[Leg],
+    subject: &Subject,
+    since_ns: Option<&Int>,
+    wall: Option<&Mag>,
+) -> Result<Encoded, EncodingOverflow> {
+    declaration_fields(params, legs, subject, since_ns, wall, false)
+}
+
+fn declaration_fields(
+    params: &[Param],
+    legs: &[Leg],
+    subject: &Subject,
+    since_ns: Option<&Int>,
+    wall: Option<&Mag>,
+    bytes: bool,
+) -> Result<Encoded, EncodingOverflow> {
     let mut b = Builder::new(Kind::ListingDeclared, subject, since_ns);
     b.push(count_of(params.len()));
     b.push(count_of(legs.len()));
     for p in params {
-        b.parameter(p, subject, wall)?;
+        b.parameter(p, subject, wall, bytes)?;
     }
     for leg in legs {
         b.member(Set::Legs, &leg_row(leg));
@@ -490,16 +516,37 @@ pub(crate) fn event(
     since_ns: Option<&Int>,
     view: &view::View,
 ) -> Result<Option<Encoded>, EncodingOverflow> {
+    event_fields(ev, subject, stamp, since_ns, view, true)
+}
+
+pub(crate) fn numeric(
+    ev: &Event,
+    subject: &Subject,
+    stamp: Stamp,
+    since_ns: Option<&Int>,
+    view: &view::View,
+) -> Result<Option<Encoded>, EncodingOverflow> {
+    event_fields(ev, subject, stamp, since_ns, view, false)
+}
+
+fn event_fields(
+    ev: &Event,
+    subject: &Subject,
+    stamp: Stamp,
+    since_ns: Option<&Int>,
+    view: &view::View,
+    bytes: bool,
+) -> Result<Option<Encoded>, EncodingOverflow> {
     let wall = Mag::from_u64(stamp.wall_ns);
     match ev {
         Event::ListingDeclared { params, legs, .. } => {
-            declaration(params, legs, subject, since_ns, Some(&wall))
+            declaration_fields(params, legs, subject, since_ns, Some(&wall), bytes)
         }
         Event::AgreementTerms { params, .. } => {
             let mut b = Builder::new(Kind::AgreementTerms, subject, since_ns);
             b.push(count_of(params.len()));
             for p in params {
-                b.parameter(p, subject, Some(&wall))?;
+                b.parameter(p, subject, Some(&wall), bytes)?;
             }
             b.finish()
         }
@@ -782,8 +829,10 @@ pub(crate) fn event(
             b.opt_instant(effective_at.as_ref(), &wall);
             b.flag(supersedes.is_some());
             b.flag(body.is_some());
-            if let Some(bytes) = body {
-                b.content(bytes);
+            if bytes {
+                if let Some(body) = body {
+                    b.content(body);
+                }
             }
             b.finish()
         }

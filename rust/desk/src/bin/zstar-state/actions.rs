@@ -1,0 +1,236 @@
+//! One observed path supplies all nested quantity thresholds. Private venue
+//! evidence is never manufactured by an order-book experiment.
+use super::*;
+use exact::name::Scoped;
+
+pub(super) struct Experiment {
+    action: Arc<Action>,
+    observation: Arc<Observation>,
+    fraction: Option<f32>,
+    reference: BTreeMap<u64, f32>,
+    // Only evaluation retains predictions; no autodiff graphs across cuts.
+    predictions: BTreeMap<u64, Vec<Estimate>>,
+}
+impl Experiment {
+    fn query(&self, horizon_ns: u64, measure: Measure) -> Query {
+        let a = &self.action;
+        let basis = match a.source {
+            super::super::observed::Source::Own { .. } => Basis::Venue,
+            super::super::observed::Source::Counterfactual if a.mode.immediate() => {
+                Basis::Displayed
+            }
+            super::super::observed::Source::Counterfactual => Basis::TradedThrough,
+        };
+        Query {
+            observation: self.observation.clone(),
+            horizon_ns,
+            measure,
+            action: Some(Intervention {
+                side: a.side,
+                price: a.limit.clone(),
+                quantity: a.quantity.clone(),
+                arrival_ns: a.arrival_ns,
+                immediate: a.mode.immediate(),
+                post_only: a.mode.post_only,
+                basis,
+            }),
+        }
+    }
+    fn pending(&self, h: u64, measure: Measure, slot: usize) -> Pending {
+        Pending {
+            query: self.query(h, measure),
+            estimate: self.predictions.get(&h).map(|v| v[slot]),
+            table: if measure == Measure::Fill {
+                self.reference.get(&h).copied()
+            } else {
+                None
+            },
+        }
+    }
+}
+impl Run {
+    pub(super) fn actions(&mut self, view: &View, t: &Transition) -> Result<(), String> {
+        let mut observations = BTreeMap::new();
+        for row in self.panel.step(view, t)? {
+            self.table.observe(&row);
+            if let Emitted::Action(action, baseline) = row {
+                let key = (
+                    action.origin.clone(),
+                    action.listing.clone(),
+                    action.book_seq,
+                );
+                if let std::collections::btree_map::Entry::Vacant(entry) =
+                    observations.entry(key.clone())
+                {
+                    let a = Agreement::of(Scoped::of(&action.listing.0, &action.listing.1));
+                    let o = self.observation(view, t, &action.origin, &a, Some(action.book_seq))?;
+                    if baseline.bid.as_ref().map(value).transpose()? != o.bid
+                        || baseline.ask.as_ref().map(value).transpose()? != o.ask
+                    {
+                        return Err("action baseline changed".into());
+                    }
+                    entry.insert(o);
+                }
+                let id = action.id();
+                let mut case = Experiment {
+                    action,
+                    observation: observations[&key].clone(),
+                    fraction: None,
+                    reference: BTreeMap::new(),
+                    predictions: BTreeMap::new(),
+                };
+                if self.report.trained_through.is_some_and(|c| t.cut > c) {
+                    let mut qs = Vec::new();
+                    for h in case.action.horizons.iter() {
+                        if let Some(cell) = self.table.for_action(&case.action, &baseline, *h) {
+                            if cell.quantity.is_positive() {
+                                let ratio =
+                                    proposer::qmath::q_div(&cell.filled_quantity, &cell.quantity)
+                                        .map_err(|e| e.to_string())?;
+                                case.reference.insert(*h, value(&ratio)?);
+                            }
+                        }
+                        for m in [
+                            Measure::Fill,
+                            Measure::Bid,
+                            Measure::Ask,
+                            Measure::ConditionalMid { fraction: 0. },
+                            Measure::ConditionalMid { fraction: 1. },
+                            Measure::Entry,
+                            Measure::Exit,
+                        ] {
+                            qs.push(case.query(*h, m));
+                        }
+                    }
+                    let predictions = self.model.predict(&qs)?;
+                    for (q, p) in qs.iter().zip(predictions) {
+                        let reference = if q.measure == Measure::Fill {
+                            case.reference.get(&q.horizon_ns).copied()
+                        } else {
+                            None
+                        };
+                        self.spool(q, p, reference, Some(id))?;
+                        case.predictions.entry(q.horizon_ns).or_default().push(p);
+                    }
+                }
+                if self.active.insert(id, case).is_some() {
+                    return Err("duplicate action identity".into());
+                }
+                self.report.actions += 1;
+            } else {
+                self.apply_label(row)?;
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn apply_label(&mut self, item: Emitted) -> Result<(), String> {
+        let Emitted::Label(row) = item else {
+            return Err("expected label".into());
+        };
+        let h = row.horizon_ns;
+        let seq = row.usable;
+        if row.observed_through > seq {
+            return Err("label observed after use".into());
+        }
+        match row.kind {
+            Kind::Settled { .. } => {
+                self.report.public_grade_labels += 1; /* The fixing is scored once at its scope, outside the order loop. */
+            }
+            Kind::Retracted { .. } => {
+                self.report.retracted += 1;
+            }
+            Kind::Fill { filled, cash, .. } => {
+                let case = self
+                    .active
+                    .get_mut(&row.action)
+                    .ok_or("unregistered fill observation")?;
+                if row.censored {
+                    case.fraction = None;
+                    self.report.censored_paths += 1;
+                    return Ok(());
+                }
+                if case.action.horizons.binary_search(&h).is_err() {
+                    // Event-selected stopping times are actual deterioration
+                    // observations, not trials at a prospectively chosen h.
+                    self.report.changes += 1;
+                    return Ok(());
+                }
+                let debit = case.pending(h, Measure::Entry, 5);
+                let p = case.pending(h, Measure::Fill, 0);
+                let fraction = if filled.is_zero() {
+                    0.
+                } else if filled == case.action.quantity {
+                    1.
+                } else {
+                    value(&filled)? / value(&case.action.quantity)?
+                };
+                case.fraction = Some(fraction);
+                self.reveal(debit, seq, cash.as_ref().map(value).transpose()?)?;
+                if self.previous.is_some_and(|c| seq <= c) {
+                    return Ok(());
+                }
+                *self.report.targets.entry(label(&p.query)).or_default() += 1;
+                if self.options.through.is_some_and(|c| seq <= c) {
+                    self.queue.push(Example {
+                        usable: seq,
+                        target: Target::Fill {
+                            query: p.query,
+                            filled,
+                        },
+                    });
+                    if self.queue.len() >= self.options.batch {
+                        self.flush(seq)?;
+                    }
+                } else if let Some(prediction) = p.estimate {
+                    self.report.score(&p.query, prediction, fraction, p.table)?;
+                } else {
+                    self.report.overlap_with_training += 1;
+                }
+            }
+            Kind::Markout { bid, ask, exit, .. } => {
+                let case = self.active.get(&row.action).ok_or("unregistered markout")?;
+                let b = case.pending(h, Measure::Bid, 1);
+                let a = case.pending(h, Measure::Ask, 2);
+                let conditional = case.fraction.map(|fraction| {
+                    let mut p = case.pending(
+                        h,
+                        Measure::ConditionalMid { fraction },
+                        if fraction == 0. { 3 } else { 4 },
+                    );
+                    // The response at an intermediate realized fraction was not separately
+                    // published. It can supervise training but is not a prospective score.
+                    if fraction > 0. && fraction < 1. {
+                        p.estimate = None;
+                    }
+                    p
+                });
+                let closure = case.pending(h, Measure::Exit, 6);
+                if case.action.horizons.last() == Some(&h) {
+                    self.active.remove(&row.action);
+                }
+                if row.censored {
+                    self.report.censored_paths += 1;
+                    return Ok(());
+                }
+                self.reveal(closure, seq, exit.as_ref().map(value).transpose()?)?;
+                let bid = bid.as_ref().map(value).transpose()?;
+                let ask = ask.as_ref().map(value).transpose()?;
+                self.reveal(b, seq, bid)?;
+                self.reveal(a, seq, ask)?;
+                if let Some(p) = conditional {
+                    if p.estimate.is_none()
+                        && self
+                            .report
+                            .trained_through
+                            .is_some_and(|c| p.query.observation.cut > c)
+                    {
+                        self.report.conditional_partial += 1;
+                    } else {
+                        self.reveal(p, seq, bid.zip(ask).map(|(b, a)| b * 0.5 + a * 0.5))?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
