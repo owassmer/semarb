@@ -188,7 +188,8 @@ fn the_declared_kalshi_market_states_what_the_hand_reader_states() {
 fn stated_params(event: &Event) -> Option<&Vec<Param>> {
     if let Event::ListingDeclared { params, .. }
     | Event::AgreementTerms { params, .. }
-    | Event::AccountTerms { params, .. } = event
+    | Event::AccountTerms { params, .. }
+    | Event::BalanceAttested { params, .. } = event
     {
         Some(params)
     } else {
@@ -447,4 +448,83 @@ fn the_declared_terms_are_the_checkouts_declarations() {
     let declared = codec::terms::declared_terms().expect("declared");
     assert!(!declared.is_empty());
     assert!(declared == from_disk.as_slice());
+}
+
+fn recorded_payload(fixture: &str) -> Vec<u8> {
+    let fixture: Value =
+        serde_json::from_slice(&std::fs::read(fixtures().join(fixture)).expect("fixture")).expect("json");
+    serde_json::to_vec(&fixture["payload"]).expect("payload")
+}
+
+/// The recorded PMUS balances page (a live read-only capture) is read by the declared message its
+/// channel is bound to. The page's own figures fill the slots: currentBalance the cash,
+/// buyingPower what may be used, openOrders what is held. The venue wrote lastUpdated null, so
+/// the balance has no instant. Every other figure the page states is a parameter, and nothing
+/// is computed.
+#[test]
+fn pmus_balances_state_the_figures_the_page_states_and_compute_none() {
+    let payload = recorded_payload("polymarket-us/account/rest_account_balances.json");
+    let frame = Frame { origin: "polymarket-us", channel: "rest/balances", account: "acct" };
+    let codecs = codec::declared().expect("declarations");
+    let (reader, _) = codecs.reader(frame.origin, frame.channel).expect("bound");
+    assert_eq!(reader.name(), "polymarket-us.balances");
+    let message = Message::named("polymarket-us.balances").expect("declared");
+    let stated = message::read(message, frame, &payload).expect("read");
+    let [Event::BalanceAttested {
+        origin,
+        account,
+        asset,
+        total_cash,
+        available,
+        hold,
+        net_liquidation,
+        as_of,
+        includes,
+        params,
+    }] = stated.events.as_slice()
+    else {
+        panic!("one balance");
+    };
+    assert_eq!((origin.as_str(), account.as_str()), ("polymarket-us", "acct"));
+    assert!(*asset == codec::num::asset("USD"));
+    let q = |written: &str| codec::num::read_q(written.as_bytes());
+    assert!(*total_cash == q("155.4499"));
+    assert!(*available == q("155.4499"));
+    assert!(*hold == q("0"));
+    assert!(net_liquidation.is_none() && as_of.is_none() && includes.is_none());
+    let names: Vec<String> = params.iter().map(name).collect();
+    for figure in ["availableToWithdraw", "marginRequirement", "unsettledFunds", "displayedCash"] {
+        assert!(names.iter().any(|n| n == figure), "{figure}");
+    }
+    for slot in ["currentBalance", "buyingPower", "openOrders", "currency", "lastUpdated"] {
+        assert!(names.iter().all(|n| n != slot), "{slot} fills a slot, not a parameter");
+    }
+    let [cited] = stated.cited.as_slice() else {
+        panic!("one statement");
+    };
+    let mut slots: Vec<&str> = cited.slots.iter().map(|(slot, _)| *slot).collect();
+    slots.sort_unstable();
+    assert_eq!(slots, ["asset", "available", "hold", "total_cash"]);
+    for (slot, (start, stop)) in &cited.slots {
+        assert!(start < stop, "{slot}");
+    }
+    assert_eq!(each_parameter_cites_its_own_token(&payload, &stated, frame), params.len());
+}
+
+/// The WS balance snapshot is the same declared message, reached through the private stream's
+/// reader; its record states no openOrders and no lastUpdated, so the balance states no hold and
+/// no instant. The payload is the documented example (pmus_ws_private 4ddf75e5), not a recording.
+#[test]
+fn a_pmus_balance_snapshot_is_read_by_the_same_declaration() {
+    let payload = recorded_payload("polymarket-us/account/ws_account_balances_snapshot.json");
+    let events = codec::declared_frame("polymarket-us", "ws/private", "acct", 1, &payload).expect("read");
+    let balances: Vec<&Event> =
+        events.iter().filter(|event| matches!(event, Event::BalanceAttested { .. })).collect();
+    let [Event::BalanceAttested { total_cash, available, hold, as_of, .. }] = balances.as_slice() else {
+        panic!("one balance");
+    };
+    let q = |written: &str| codec::num::read_q(written.as_bytes());
+    assert!(*total_cash == q("1000.0"));
+    assert!(*available == q("850.0"));
+    assert!(hold.is_none() && as_of.is_none());
 }

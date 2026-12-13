@@ -71,6 +71,8 @@ enum Encoding {
     UnixSeconds,
     UnixMillis,
     Asset,
+    /// A name as the token writes it: a string's text, or a number as written.
+    Name,
     /// The text of a source in this registry, named by the record's subject.
     Text(String),
     Agreement(String),
@@ -87,6 +89,7 @@ fn encoding(stated: &Value) -> Result<Encoding, String> {
             "unix_seconds" => Ok(Encoding::UnixSeconds),
             "unix_millis" => Ok(Encoding::UnixMillis),
             "asset" => Ok(Encoding::Asset),
+            "name" => Ok(Encoding::Name),
             _ => Err(format!("unknown encoding {name:?}")),
         };
     }
@@ -137,6 +140,9 @@ fn field(stated: &Value) -> Result<(Vec<Step>, Field), String> {
     };
     let encoding =
         encoding(map.get("as").ok_or(format!("{at}: no encoding"))?).map_err(|e| format!("{at}: {e}"))?;
+    if encoding == Encoding::Name {
+        return Err(format!("{at}: a name fills a slot; a field states a typed value"));
+    }
     Ok((path(at)?, Field { states, encoding, absent }))
 }
 
@@ -146,8 +152,59 @@ struct Shape {
     members: BTreeMap<String, Shape>,
     each: Option<Box<Shape>>,
     field: Option<Field>,
+    /// The slot of the declared event this place fills, and how its token encodes the value.
+    slot: Option<(String, Encoding)>,
     withheld: bool,
 }
+
+/// The kind of value a slot of a typed event holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotType {
+    Decimal,
+    Instant,
+    Asset,
+    Name,
+}
+
+impl SlotType {
+    fn reads(self, encoding: &Encoding) -> bool {
+        match (self, encoding) {
+            (SlotType::Decimal, Encoding::Decimal)
+            | (SlotType::Instant, Encoding::Rfc3339 | Encoding::UnixSeconds | Encoding::UnixMillis)
+            | (SlotType::Asset, Encoding::Asset)
+            | (SlotType::Name, Encoding::Name) => true,
+            (
+                SlotType::Decimal | SlotType::Instant | SlotType::Asset | SlotType::Name,
+                Encoding::Decimal
+                | Encoding::Flag
+                | Encoding::Rfc3339
+                | Encoding::UnixSeconds
+                | Encoding::UnixMillis
+                | Encoding::Asset
+                | Encoding::Name
+                | Encoding::Text(_)
+                | Encoding::Agreement(_)
+                | Encoding::Quantity(_)
+                | Encoding::Source(_),
+            ) => false,
+        }
+    }
+}
+
+/// The typed events a record can declare, each with its slots. A record that declares one
+/// states every slot: from a field, as a cited constant, or as one the venue states none of.
+const EVENTS: &[(&str, &[(&str, SlotType)])] = &[(
+    "balance",
+    &[
+        ("asset", SlotType::Asset),
+        ("total_cash", SlotType::Decimal),
+        ("available", SlotType::Decimal),
+        ("hold", SlotType::Decimal),
+        ("net_liquidation", SlotType::Decimal),
+        ("as_of", SlotType::Instant),
+        ("includes", SlotType::Name),
+    ],
+)];
 
 impl Shape {
     fn at(&mut self, steps: &[Step]) -> &mut Shape {
@@ -161,9 +218,10 @@ impl Shape {
         node
     }
 
-    /// A place is one thing: typed, withheld, an object of declared members, or an array.
+    /// A place is one thing: typed, a slot, withheld, an object of declared members, or an array.
     fn check(&self, place: &str) -> Result<(), String> {
         let ways = usize::from(self.field.is_some())
+            + usize::from(self.slot.is_some())
             + usize::from(self.withheld)
             + usize::from(!self.members.is_empty())
             + usize::from(self.each.is_some());
@@ -191,6 +249,8 @@ enum Declares {
     /// the venue's whole statement of its scope, so that a quantity it stops stating is
     /// withdrawn.
     AccountTerms { whole: bool },
+    /// A typed event of [`EVENTS`], with the slots stated as constants (by their code).
+    Event { kind: String, constants: Vec<(String, String)> },
 }
 
 #[derive(Debug)]
@@ -199,8 +259,9 @@ struct Record {
     name: String,
     function: String,
     declares: Declares,
-    subject: String,
-    registry: String,
+    /// The member that names the record's subject and the registry it names it in; a typed
+    /// event has none.
+    subject: Option<(String, String)>,
     shape: Shape,
 }
 
@@ -262,6 +323,7 @@ fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Recor
                 | "subject"
                 | "constituting_source"
                 | "whole"
+                | "slots"
                 | "provenance"
                 | "fields"
                 | "withheld"
@@ -276,44 +338,108 @@ fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Recor
             .filter(|text| !text.is_empty())
             .map(str::to_owned)
     };
-    let subject = map.get("subject").ok_or("no subject")?;
-    let subject_at = path(&text(subject, "at").ok_or("subject states no path")?)?;
-    let [Step::Member(subject_member)] = subject_at.as_slice() else {
-        return Err("a subject is one member of its record".into());
+    let mut shape = Shape::default();
+    let kind = map.get("declares").and_then(Value::as_str);
+    let event = EVENTS.iter().find(|(event, _)| Some(*event) == kind);
+    let subject = match (event, map.get("subject")) {
+        (None, Some(subject)) => {
+            let at = path(&text(subject, "at").ok_or("subject states no path")?)?;
+            let [Step::Member(member)] = at.as_slice() else {
+                return Err("a subject is one member of its record".into());
+            };
+            let registry = text(subject, "registry").ok_or("subject states no registry")?;
+            // The subject names the record; it is not one of its parameters.
+            shape.at(&at).withheld = true;
+            Some((member.clone(), registry))
+        }
+        (None, None) => return Err("a record of terms states its subject".into()),
+        (Some(_), Some(_)) => return Err("a typed event has slots, not a subject".into()),
+        (Some(_), None) => None,
     };
-    let registry = text(subject, "registry").ok_or("subject states no registry")?;
     let stated = (
-        map.get("declares").and_then(Value::as_str),
+        kind,
         map.get("constituting_source"),
         map.get("whole"),
+        map.get("slots"),
     );
-    let declares = match stated {
-        (Some("listing"), Some(source), None) => Declares::Listing {
+    let declares = match (stated, event) {
+        ((Some("listing"), Some(source), None, None), None) => Declares::Listing {
             registry: text(source, "registry").ok_or("constituting_source states no registry")?,
             code: text(source, "code").ok_or("constituting_source states no code")?,
         },
-        (Some("listing"), None, _) => return Err("a listing states no constituting_source".into()),
-        (Some("agreement"), None, None) => Declares::Agreement,
-        (Some("account_terms"), None, Some(Value::Bool(whole))) => {
+        ((Some("listing"), None, _, _), None) => {
+            return Err("a listing states no constituting_source".into())
+        }
+        ((Some("agreement"), None, None, None), None) => Declares::Agreement,
+        ((Some("account_terms"), None, Some(Value::Bool(whole)), None), None) => {
             Declares::AccountTerms { whole: *whole }
         }
-        (Some("account_terms"), None, _) => {
+        ((Some("account_terms"), None, _, None), None) => {
             return Err("account terms state whether each record is the whole statement of its \
                         scope (\"whole\": true or false)"
                 .into())
         }
-        (Some("listing" | "agreement" | "account_terms"), _, _) => {
-            return Err("only a listing states a constituting_source, and only account terms \
-                        state \"whole\""
+        ((Some(kind), None, None, Some(Value::Object(slots))), Some((_, table))) => {
+            let mut constants = Vec::new();
+            for (slot, slot_type) in *table {
+                let within = |why: &str| format!("slot {slot:?}: {why}");
+                match slots.get(*slot) {
+                    None => return Err(within("not stated: from a field, a constant, or \"none\"")),
+                    Some(Value::String(none)) if none == "none" => {}
+                    Some(Value::Object(declared)) => {
+                        for key in declared.keys() {
+                            if !matches!(key.as_str(), "at" | "value" | "as") {
+                                return Err(within(&format!("unknown member {key:?}")));
+                            }
+                        }
+                        let encoding = encoding(declared.get("as").ok_or(within("no encoding"))?)
+                            .map_err(|why| within(&why))?;
+                        if !slot_type.reads(&encoding) {
+                            return Err(within("its encoding does not give the slot's kind of value"));
+                        }
+                        match (declared.get("at"), declared.get("value")) {
+                            (Some(at), None) => {
+                                let at = path(at.as_str().ok_or(within("a path is text"))?)?;
+                                let node = shape.at(&at);
+                                if node.slot.is_some() {
+                                    return Err(within("its place fills another slot too"));
+                                }
+                                node.slot = Some(((*slot).to_owned(), encoding));
+                            }
+                            (None, Some(Value::String(code))) if *slot_type == SlotType::Asset => {
+                                constants.push(((*slot).to_owned(), code.clone()));
+                            }
+                            (None, Some(_)) => {
+                                return Err(within("only an asset slot is stated as a constant code"))
+                            }
+                            (Some(_), Some(_)) | (None, None) => {
+                                return Err(within("states a path or a value, one of them"))
+                            }
+                        }
+                    }
+                    Some(other) => return Err(within(&format!("not a slot statement: {other}"))),
+                }
+            }
+            if let Some(unknown) = slots.keys().find(|slot| !table.iter().any(|(name, _)| name == slot)) {
+                return Err(format!("a {kind} has no slot {unknown:?}"));
+            }
+            Declares::Event { kind: kind.to_owned(), constants }
+        }
+        (_, Some(_)) => {
+            return Err("a typed event states its slots, and no constituting_source or whole".into())
+        }
+        ((Some("listing" | "agreement" | "account_terms"), _, _, _), None) => {
+            return Err("only a listing states a constituting_source, only account terms state \
+                        \"whole\", and only a typed event states slots"
                 .into())
         }
-        (Some(_) | None, _, _) => {
-            return Err("declares is not \"listing\", \"agreement\" or \"account_terms\"".into())
+        ((Some(_) | None, _, _, _), None) => {
+            return Err(format!(
+                "declares is not \"listing\", \"agreement\", \"account_terms\" or a typed event ({})",
+                EVENTS.iter().map(|(kind, _)| *kind).collect::<Vec<_>>().join(", ")
+            ))
         }
     };
-    let mut shape = Shape::default();
-    // The subject names the record; it is not one of its parameters.
-    shape.at(&subject_at).withheld = true;
     for stated in map.get("fields").and_then(Value::as_array).ok_or("no fields")? {
         let (at, field) = field(stated)?;
         let node = shape.at(&at);
@@ -334,8 +460,7 @@ fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Recor
         name: name.to_owned(),
         function: format!("record_{}_{}", ident(origin), ident(name)),
         declares,
-        subject: subject_member.clone(),
-        registry,
+        subject,
         shape,
     })
 }
@@ -374,6 +499,8 @@ fn read_field(out: &mut String, pad: &str, field: &Field, name: &str, var: &str)
         Encoding::UnixSeconds => format!("st.unix_seconds({name}, {var});"),
         Encoding::UnixMillis => format!("st.unix_millis({name}, {var});"),
         Encoding::Asset => format!("st.asset({name}, {var});"),
+        // field() refuses a field encoded as a name; were one to reach here, the build stops.
+        Encoding::Name => "compile_error!(\"a field is not encoded as a name\");".to_owned(),
         Encoding::Text(registry) => format!("st.text({name}, {}, {var});", lit(registry)),
         Encoding::Agreement(registry) => {
             format!("st.agreement({name}, {}, {var});", lit(registry))
@@ -410,6 +537,28 @@ fn read_shape(
     if let Some(field) = &shape.field {
         let name = name_expr(field.states.as_deref(), place, indices);
         read_field(out, &pad, field, &name, var);
+        return;
+    }
+    if let Some((slot, encoding)) = &shape.slot {
+        let read = match encoding {
+            Encoding::Decimal => "slot_decimal",
+            Encoding::Rfc3339 => "slot_rfc3339",
+            Encoding::UnixSeconds => "slot_unix_seconds",
+            Encoding::UnixMillis => "slot_unix_millis",
+            Encoding::Asset => "slot_asset",
+            Encoding::Name => "slot_name",
+            // record() admits only the encodings a slot's kind reads; were another to reach
+            // here, the build stops.
+            Encoding::Flag
+            | Encoding::Text(_)
+            | Encoding::Agreement(_)
+            | Encoding::Quantity(_)
+            | Encoding::Source(_) => {
+                let _ = writeln!(out, "{pad}compile_error!(\"a slot is not read from this encoding\");");
+                return;
+            }
+        };
+        let _ = writeln!(out, "{pad}st.{read}({}, {var})?;", lit(slot));
         return;
     }
     let here = name_expr(None, place, indices);
@@ -488,14 +637,31 @@ fn write_record(out: &mut String, record: &Record) {
         "fn {}<'f>(frame: Frame<'f>, r: Value<'_>) -> Result<Statement<'f>, DecodeError> {{",
         record.function
     );
-    let _ = writeln!(
-        out,
-        "    let mut st = Statement::about(frame, {}, {}, {}, r.member({}))?;",
-        lit(&record.venue),
-        lit(&record.name),
-        lit(&record.registry),
-        lit(&record.subject)
-    );
+    match &record.subject {
+        Some((member, registry)) => {
+            let _ = writeln!(
+                out,
+                "    let mut st = Statement::about(frame, {}, {}, {}, r.member({}))?;",
+                lit(&record.venue),
+                lit(&record.name),
+                lit(registry),
+                lit(member)
+            );
+        }
+        None => {
+            let _ = writeln!(
+                out,
+                "    let mut st = Statement::of(frame, {}, {});",
+                lit(&record.venue),
+                lit(&record.name)
+            );
+        }
+    }
+    if let Declares::Event { constants, .. } = &record.declares {
+        for (slot, code) in constants {
+            let _ = writeln!(out, "    st.slot_asset_code({}, {});", lit(slot), lit(code));
+        }
+    }
     read_shape(out, 1, &record.shape, "r", &[], 0);
     let _ = writeln!(out, "    Ok(st)");
     let _ = writeln!(out, "}}");
@@ -505,10 +671,11 @@ fn write_record(out: &mut String, record: &Record) {
 fn finish(record: &Record) -> String {
     match &record.declares {
         Declares::Listing { registry, code } => {
-            format!("st.listing({}, {}, out);", lit(registry), lit(code))
+            format!("st.listing({}, {}, out)?;", lit(registry), lit(code))
         }
-        Declares::Agreement => "st.agreement_terms(out);".into(),
-        Declares::AccountTerms { whole } => format!("st.account_terms({whole}, out);"),
+        Declares::Agreement => "st.agreement_terms(out)?;".into(),
+        Declares::AccountTerms { whole } => format!("st.account_terms({whole}, out)?;"),
+        Declares::Event { kind, .. } => format!("st.{}(out)?;", ident(kind)),
     }
 }
 
@@ -528,8 +695,10 @@ fn place(stated: &Value, nested: bool) -> Result<Place, String> {
         }
     }
     let each = path(map.get("each").and_then(Value::as_str).ok_or("a place states no path")?)?;
-    if each.is_empty() {
-        return Err("a place is at least one step from where it is held".into());
+    // A message whose whole payload is one record holds it at "$"; a record held inside another
+    // is at least one step from it.
+    if each.is_empty() && nested {
+        return Err("a held record is at least one step from the record holding it".into());
     }
     let record = map
         .get("record")
@@ -617,6 +786,10 @@ fn write_place(
             found = true;
         }
         var = next;
+    }
+    if !found {
+        // The payload is the record.
+        let _ = writeln!(out, "{}found = true;", "    ".repeat(level));
     }
     let pad = "    ".repeat(level);
     let binding = if stated.inherits.is_empty() { "st" } else { "mut st" };

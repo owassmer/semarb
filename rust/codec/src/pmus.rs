@@ -38,7 +38,6 @@ fn source(code: &str) -> Source {
 /// (`"polymarket-us.<name>"`, [`crate::Codecs`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Reader {
-    Balances,
     Activities,
     EventsOrMarkets,
     Book,
@@ -52,7 +51,6 @@ pub enum Reader {
 impl Reader {
     pub fn named(name: &str) -> Option<Self> {
         Some(match name {
-            "balances" => Self::Balances,
             "activities" => Self::Activities,
             "events_or_markets" => Self::EventsOrMarkets,
             "book" => Self::Book,
@@ -67,7 +65,6 @@ impl Reader {
 
     pub fn name(self) -> &'static str {
         match self {
-            Self::Balances => "balances",
             Self::Activities => "activities",
             Self::EventsOrMarkets => "events_or_markets",
             Self::Book => "book",
@@ -91,7 +88,6 @@ pub fn read(
     let val: Value = serde_json::from_slice(payload)
         .map_err(|err| DecodeError::new(ORIGIN, channel, format!("json: {err}")))?;
     match reader {
-        Reader::Balances => decode_balances(channel, account, &val),
         Reader::Activities => decode_activities(channel, account, &val),
         Reader::EventsOrMarkets => decode_events_or_markets(channel, &val),
         Reader::Book => decode_rest_book(channel, stream_id, &val),
@@ -99,64 +95,8 @@ pub fn read(
         Reader::Positions => decode_positions(channel, account, &val),
         Reader::Incentives => decode_incentives(channel, &val),
         Reader::WsMarkets => decode_ws_markets(channel, stream_id, &val),
-        Reader::WsPrivate => decode_ws_private(channel, account, &val),
+        Reader::WsPrivate => decode_ws_private(channel, account, payload, &val),
     }
-}
-
-fn decode_balances(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
-    let Some(balances) = val.get("balances").and_then(Value::as_array) else {
-        return Err(DecodeError::new(ORIGIN, channel, "missing balances array"));
-    };
-    let mut events = Vec::new();
-    for b in balances {
-        let cur = b
-            .get("currency")
-            .and_then(Value::as_str)
-            .ok_or_else(|| DecodeError::new(ORIGIN, channel, "balance missing currency"))?;
-        let current = parse_q_value(
-            ORIGIN,
-            channel,
-            "currentBalance",
-            b.get("currentBalance")
-                .ok_or_else(|| DecodeError::new(ORIGIN, channel, "missing currentBalance"))?,
-        )?;
-        // Balance.lastUpdated (pmus_portfolio_overview 57d60cb3), RFC 3339; the venue writes null
-        // where it states no instant.
-        let as_of = match b.get("lastUpdated") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(t)) => Some(parse_rfc3339(ORIGIN, t).ok_or_else(|| {
-                DecodeError::new(ORIGIN, channel, format!("invalid lastUpdated {t:?}"))
-            })?),
-            Some(other) => {
-                return Err(DecodeError::new(
-                    ORIGIN,
-                    channel,
-                    format!("lastUpdated is not a time: {other}"),
-                ))
-            }
-        };
-        let (available, hold) = match b.get("buyingPower") {
-            Some(v) if !v.is_null() => {
-                let bp = parse_q_value(ORIGIN, channel, "buyingPower", v)?;
-                let h = current.sub(&bp);
-                (Some(bp), Some(h))
-            }
-            _ => (None, None),
-        };
-        events.push(Event::BalanceAttested {
-            origin: ORIGIN.to_owned(),
-            account: account.to_owned(),
-            asset: crate::num::asset(cur),
-            total_cash: Some(current),
-            available,
-            hold,
-            net_liquidation: None,
-            as_of,
-            includes: None,
-            params: Vec::new(),
-        });
-    }
-    Ok(events)
 }
 
 fn decode_activities(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
@@ -1895,7 +1835,12 @@ fn decode_ws_markets(
     ))
 }
 
-fn decode_ws_private(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
+fn decode_ws_private(
+    channel: &str,
+    account: &str,
+    payload: &[u8],
+    val: &Value,
+) -> Result<Vec<Event>, DecodeError> {
     if let Some(err) = val.get("error") {
         return Err(DecodeError::new(
             ORIGIN,
@@ -2012,17 +1957,14 @@ fn decode_ws_private(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
         }
         return Ok(Vec::new());
     }
-    if let Some(snap) = val.get("accountBalancesSnapshot") {
-        return decode_balances(channel, account, snap);
-    }
-    if let Some(upd) = val.get("accountBalanceUpdate") {
-        if upd.get("balances").is_some() {
-            return decode_balances(channel, account, upd);
-        }
-        if let Some(b) = upd.get("balance").filter(|v| v.is_object()) {
-            return decode_balances(channel, account, &serde_json::json!({ "balances": [b] }));
-        }
-        return Ok(Vec::new());
+    // A balance snapshot is read by its declaration, the same message the REST balances page is
+    // (rows/sources/polymarket-us.json, "polymarket-us.balances").
+    if val.get("accountBalancesSnapshot").is_some() {
+        let message = crate::message::Message::named("polymarket-us.balances").ok_or_else(|| {
+            DecodeError::new(ORIGIN, channel, "polymarket-us.balances is not declared")
+        })?;
+        let frame = crate::message::Frame { origin: ORIGIN, channel, account };
+        return crate::message::read(message, frame, payload).map(|stated| stated.events);
     }
     if let Some(rfq_ev) = val.get("rfqEvent") {
         if let Some(rt) = rfq_ev.get("rfqTrade").and_then(|x| x.get("trade")) {

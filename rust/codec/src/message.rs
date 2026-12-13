@@ -17,7 +17,9 @@
 
 pub mod scan;
 
-use exact::name::{Agreement, Quantity, Scoped, Source};
+use exact::instant::UtcInstant;
+use exact::name::{Agreement, Asset, Quantity, Scoped, Source};
+use exact::num::Q;
 use exact::schema::{Param, ParamValue};
 use exact::text::Text;
 use view::Event;
@@ -47,14 +49,25 @@ pub struct Frame<'a> {
 /// A run of a payload's bytes: its first, and one past its last.
 pub type Span = (usize, usize);
 
-/// Where one statement was read: the frame, the venue whose record it is, and for each of its
-/// parameters, in order, the tokens the parameter was read from.
+/// Where one statement was read: the frame, the venue whose record it is, for each of its
+/// parameters, in order, the tokens the parameter was read from, and for each slot of a typed
+/// event filled from the record, the token that filled it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cited {
     pub origin: String,
     pub channel: String,
     pub venue: &'static str,
     pub spans: Vec<Vec<Span>>,
+    pub slots: Vec<(&'static str, Span)>,
+}
+
+/// The value one slot of a typed event holds.
+#[derive(Clone, PartialEq, Eq)]
+enum SlotValue {
+    Decimal(Q),
+    Instant(UtcInstant),
+    Asset(Asset),
+    Name(String),
 }
 
 /// What one payload states: its events, and beside each where it was read.
@@ -91,15 +104,16 @@ fn stated_text(value: Value<'_>) -> Option<std::borrow::Cow<'_, str>> {
     value.text().filter(|text| !text.is_empty())
 }
 
-/// What one record states of its subject, as it is read.
+/// What one record states, as it is read: of its subject, or as the slots of a typed event.
 pub struct Statement<'f> {
     frame: Frame<'f>,
     venue: &'static str,
     record: &'static str,
-    registry: &'static str,
-    subject: String,
+    /// The registry the record names its subject in, and the subject; none for a typed event.
+    subject: Option<(&'static str, String)>,
     params: Vec<Param>,
     spans: Vec<Vec<Span>>,
+    slots: Vec<(&'static str, SlotValue, Option<Span>)>,
 }
 
 impl<'f> Statement<'f> {
@@ -123,11 +137,144 @@ impl<'f> Statement<'f> {
             frame,
             venue,
             record,
-            registry,
-            subject: subject.into_owned(),
+            subject: Some((registry, subject.into_owned())),
             params: Vec::new(),
             spans: Vec::new(),
+            slots: Vec::new(),
         })
+    }
+
+    /// Begin the statement of one record of `venue` that declares a typed event, whose slots
+    /// the record fills.
+    pub fn of(frame: Frame<'f>, venue: &'static str, record: &'static str) -> Self {
+        Self {
+            frame,
+            venue,
+            record,
+            subject: None,
+            params: Vec::new(),
+            spans: Vec::new(),
+            slots: Vec::new(),
+        }
+    }
+
+    fn refused(&self, why: String) -> DecodeError {
+        DecodeError::new(
+            self.frame.origin,
+            self.frame.channel,
+            format!("a {} {} record {why}", self.venue, self.record),
+        )
+    }
+
+    fn fill(&mut self, slot: &'static str, value: SlotValue, at: Option<Span>) {
+        self.slots.push((slot, value, at));
+    }
+
+    /// A slot's token, read as a decimal. A null fills nothing; any other token that is not a
+    /// decimal is refused, because a slot holds its kind of value or nothing.
+    pub fn slot_decimal(&mut self, slot: &'static str, value: Value<'_>) -> Result<(), DecodeError> {
+        if value.is_null() {
+            return Ok(());
+        }
+        let q = decimal(value)
+            .ok_or_else(|| self.refused(format!("states {slot} as {}", value.written())))?;
+        self.fill(slot, SlotValue::Decimal(q), Some(value.span()));
+        Ok(())
+    }
+
+    fn slot_instant(
+        &mut self,
+        slot: &'static str,
+        value: Value<'_>,
+        read: Option<UtcInstant>,
+    ) -> Result<(), DecodeError> {
+        if value.is_null() {
+            return Ok(());
+        }
+        let instant =
+            read.ok_or_else(|| self.refused(format!("states {slot} as {}", value.written())))?;
+        self.fill(slot, SlotValue::Instant(instant), Some(value.span()));
+        Ok(())
+    }
+
+    /// A slot's token, read as an RFC 3339 instant on the venue's clock.
+    pub fn slot_rfc3339(&mut self, slot: &'static str, value: Value<'_>) -> Result<(), DecodeError> {
+        let read = stated_text(value).and_then(|text| num::parse_rfc3339(self.venue, &text));
+        self.slot_instant(slot, value, read)
+    }
+
+    /// A slot's token, read as whole seconds since the Unix epoch on the venue's clock.
+    pub fn slot_unix_seconds(
+        &mut self,
+        slot: &'static str,
+        value: Value<'_>,
+    ) -> Result<(), DecodeError> {
+        let read = match value.number().map(str::parse::<i64>) {
+            Some(Ok(seconds)) => Some(num::unix_secs_instant(self.venue, seconds)),
+            Some(Err(_)) | None => None,
+        };
+        self.slot_instant(slot, value, read)
+    }
+
+    /// A slot's token, read as whole milliseconds since the Unix epoch on the venue's clock.
+    pub fn slot_unix_millis(
+        &mut self,
+        slot: &'static str,
+        value: Value<'_>,
+    ) -> Result<(), DecodeError> {
+        let read = match value.number().map(str::parse::<i64>) {
+            Some(Ok(millis)) => Some(num::unix_millis_instant(self.venue, millis)),
+            Some(Err(_)) | None => None,
+        };
+        self.slot_instant(slot, value, read)
+    }
+
+    /// A slot's token, read as an asset by its code.
+    pub fn slot_asset(&mut self, slot: &'static str, value: Value<'_>) -> Result<(), DecodeError> {
+        if value.is_null() {
+            return Ok(());
+        }
+        let code = stated_text(value)
+            .ok_or_else(|| self.refused(format!("states {slot} as {}", value.written())))?;
+        self.fill(slot, SlotValue::Asset(num::asset(&code)), Some(value.span()));
+        Ok(())
+    }
+
+    /// An asset slot the declaration states as a constant code, cited by the record.
+    pub fn slot_asset_code(&mut self, slot: &'static str, code: &str) {
+        self.fill(slot, SlotValue::Asset(num::asset(code)), None);
+    }
+
+    /// A slot's token, read as a name: a string's text, or a number as written.
+    pub fn slot_name(&mut self, slot: &'static str, value: Value<'_>) -> Result<(), DecodeError> {
+        let name = match value.kind() {
+            Kind::Null => return Ok(()),
+            Kind::Number => value.written().to_owned(),
+            Kind::String => match stated_text(value) {
+                Some(text) => text.into_owned(),
+                None => return Ok(()),
+            },
+            Kind::Object | Kind::Array | Kind::Flag(_) => {
+                return Err(self.refused(format!("states {slot} as {}", value.written())))
+            }
+        };
+        self.fill(slot, SlotValue::Name(name), Some(value.span()));
+        Ok(())
+    }
+
+    fn take(&mut self, slot: &str) -> Option<SlotValue> {
+        let at = self.slots.iter().position(|(name, _, _)| *name == slot)?;
+        Some(self.slots.remove(at).1)
+    }
+
+    fn take_decimal(&mut self, slot: &str) -> Result<Option<Q>, DecodeError> {
+        match self.take(slot) {
+            None => Ok(None),
+            Some(SlotValue::Decimal(q)) => Ok(Some(q)),
+            Some(SlotValue::Instant(_) | SlotValue::Asset(_) | SlotValue::Name(_)) => {
+                Err(self.refused(format!("fills {slot} with another kind of value")))
+            }
+        }
     }
 
     /// Whether the record has stated the parameter `name`.
@@ -142,9 +289,13 @@ impl<'f> Statement<'f> {
     }
 
     /// A text the venue states in the message itself: a source named by the field it is in
-    /// and by this record's subject.
+    /// and by this record's subject, or by the record where it names none.
     fn inline(&mut self, name: &str, registry: &str, text: &str, at: Value<'_>) {
-        let source = Source::of(Scoped::of(registry.as_bytes(), self.subject.as_bytes()));
+        let named = match &self.subject {
+            Some((_, subject)) => subject.as_str(),
+            None => self.record,
+        };
+        let source = Source::of(Scoped::of(registry.as_bytes(), named.as_bytes()));
         let text = Text::from_bytes(text.as_bytes());
         self.push(name, ParamValue::Inline { source, text }, at);
     }
@@ -293,42 +444,101 @@ impl<'f> Statement<'f> {
             channel: self.frame.channel.to_owned(),
             venue: self.venue,
             spans: std::mem::take(&mut self.spans),
+            slots: self
+                .slots
+                .iter()
+                .filter_map(|(slot, _, at)| at.map(|at| (*slot, at)))
+                .collect(),
         }
     }
 
-    fn subject(&self) -> Agreement {
-        Agreement::of(Scoped::of(self.registry.as_bytes(), self.subject.as_bytes()))
+    fn subject(&self) -> Result<Agreement, DecodeError> {
+        let (registry, subject) = self
+            .subject
+            .as_ref()
+            .ok_or_else(|| self.refused("declares terms of no subject".into()))?;
+        Ok(Agreement::of(Scoped::of(registry.as_bytes(), subject.as_bytes())))
     }
 
     /// End the statement as the declaration of a listing constituted by the source `code` of
     /// `registry`.
-    pub fn listing(mut self, registry: &str, code: &str, out: &mut Stated) {
+    pub fn listing(mut self, registry: &str, code: &str, out: &mut Stated) -> Result<(), DecodeError> {
+        let listing = self.subject()?;
         out.cited.push(self.cited());
         out.events.push(Event::ListingDeclared {
-            listing: self.subject(),
+            listing,
             constituting_source: Source::of(Scoped::of(registry.as_bytes(), code.as_bytes())),
             params: self.params,
             legs: Vec::new(),
         });
+        Ok(())
     }
 
     /// End the statement as terms of an agreement that listings are under.
-    pub fn agreement_terms(mut self, out: &mut Stated) {
+    pub fn agreement_terms(mut self, out: &mut Stated) -> Result<(), DecodeError> {
+        let agreement = self.subject()?;
         out.cited.push(self.cited());
-        out.events.push(Event::AgreementTerms { agreement: self.subject(), params: self.params });
+        out.events.push(Event::AgreementTerms { agreement, params: self.params });
+        Ok(())
     }
 
     /// End the statement as terms of the frame's account at the venue, scoped by the subject.
     /// `whole` where the record is the venue's whole statement of that scope, so that a
     /// quantity it no longer states is withdrawn.
-    pub fn account_terms(mut self, whole: bool, out: &mut Stated) {
+    pub fn account_terms(mut self, whole: bool, out: &mut Stated) -> Result<(), DecodeError> {
+        let scope = self.subject()?;
         out.cited.push(self.cited());
         out.events.push(Event::AccountTerms {
             replace_scope: whole,
             origin: self.venue.to_owned(),
             account: self.frame.account.to_owned(),
-            scope: self.subject(),
+            scope,
             params: self.params,
         });
+        Ok(())
+    }
+
+    /// End the statement as an attestation of the frame's account's balance in one asset, from
+    /// the slots the record filled. A balance names its asset.
+    pub fn balance(mut self, out: &mut Stated) -> Result<(), DecodeError> {
+        let cited = self.cited();
+        let asset = match self.take("asset") {
+            Some(SlotValue::Asset(asset)) => asset,
+            Some(SlotValue::Decimal(_) | SlotValue::Instant(_) | SlotValue::Name(_)) | None => {
+                return Err(self.refused("names no asset".into()))
+            }
+        };
+        let total_cash = self.take_decimal("total_cash")?;
+        let available = self.take_decimal("available")?;
+        let hold = self.take_decimal("hold")?;
+        let net_liquidation = self.take_decimal("net_liquidation")?;
+        let as_of = match self.take("as_of") {
+            None => None,
+            Some(SlotValue::Instant(instant)) => Some(instant),
+            Some(SlotValue::Decimal(_) | SlotValue::Asset(_) | SlotValue::Name(_)) => {
+                return Err(self.refused("fills as_of with another kind of value".into()))
+            }
+        };
+        let includes = match self.take("includes") {
+            None => None,
+            Some(SlotValue::Name(name)) => Some(name),
+            Some(SlotValue::Decimal(_) | SlotValue::Asset(_) | SlotValue::Instant(_)) => {
+                return Err(self.refused("fills includes with another kind of value".into()))
+            }
+        };
+        out.cited.push(cited);
+        out.events.push(Event::BalanceAttested {
+            origin: self.venue.to_owned(),
+            account: self.frame.account.to_owned(),
+            asset,
+            total_cash,
+            available,
+            hold,
+            net_liquidation,
+            as_of,
+            includes,
+            params: self.params,
+        });
+        Ok(())
     }
 }
