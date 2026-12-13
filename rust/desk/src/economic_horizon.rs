@@ -4,7 +4,7 @@
 //! payment lies above the gross draw with no credit, independently of K.
 use super::*;
 use exact::conservation::sum_postings;
-use proposer::growth::outer::{frontier::Query, Support};
+use proposer::growth::outer::{frontier::Query, Restriction, Support};
 
 pub(crate) struct Envelope {
     pub model: PolicyModel,
@@ -187,9 +187,9 @@ pub(crate) fn build(
     p: &Valuation,
     domain: &NativeDomain,
     index: usize,
-    seconds: Q,
-    opportunity: &Q,
+    (seconds, opportunity): (Q, &Q),
     marginals: Vec<Vec<Q>>,
+    recovered: &[(Vec<Q>, Q)],
 ) -> Result<Envelope, String> {
     let basis = &p.policy.model;
     let hold = &basis.actions[p.hold];
@@ -239,7 +239,7 @@ pub(crate) fn build(
             .position(|a| scoped_key(a.id()) == i.listing)
             .ok_or("missing grade")?;
         gross[k] = sum_postings(&[gross[k].clone(), i.maximum_debit.clone()]);
-        bindings.push((i, k, column, &native.terms.full_payout));
+        bindings.push((i, k, column, &native.terms));
     }
     if bindings.is_empty() {
         return Err("holding is not a paid alternative".into());
@@ -252,6 +252,50 @@ pub(crate) fn build(
     let mut baseline = Vec::new();
     let mut action = Vec::new();
     let empty = vec![Q::zero(); n];
+    // A recovered vector is a disjoint event *in addition* to the full
+    // completion event, never a replacement for the unfunded tail. It says
+    // nothing about the payout grade: couple it adversarially across grades.
+    let mut recoveries = Vec::new();
+    for (amounts, lower) in recovered {
+        if amounts.len() != bindings.len()
+            || lower.is_negative()
+            || lower.sub(&Q::one()).is_positive()
+            || amounts
+                .iter()
+                .zip(&bindings)
+                .all(|(q, (leg, ..))| *q == leg.quantity)
+            || recoveries.iter().any(|(v, _, _)| v == &amounts)
+        {
+            return Err("invalid recovered quantity event".into());
+        }
+        let mut unspent = empty.clone();
+        for (qty, &(leg, k, _, terms)) in amounts.iter().zip(&bindings) {
+            if qty.is_negative() || qty.sub(&leg.quantity).is_positive() {
+                return Err("overfilled recovery path".into());
+            }
+            let draw = if qty.is_zero() {
+                Q::zero()
+            } else {
+                let spec = OrderSpec {
+                    side: if leg.buy { Side::Buy } else { Side::Sell },
+                    quantity: qty.clone(),
+                    limit: leg.limit.clone(),
+                    least_fill: terms.least_fill.clone(),
+                    price_tick: terms.price_tick.clone(),
+                };
+                let mut charges = vec![terms.taker_fee.clone()];
+                charges.extend(terms.maker_fee.iter().cloned());
+                opt(
+                    binary_order_debit(&spec, &terms.full_payout, &charges, &terms.balance_grid),
+                    "invalid partial order debit",
+                )?
+                .min(&leg.maximum_debit)
+            };
+            unspent[k] = unspent[k].add(&checked(remaining_commitment(&leg.maximum_debit, &draw))?);
+        }
+        recoveries.push((amounts, lower, unspent));
+    }
+    let width = 2 + recoveries.len();
     let payouts = domain.payouts()?;
     for (grade, payout) in payouts.iter().enumerate() {
         let mut upper = empty.clone();
@@ -278,8 +322,10 @@ pub(crate) fn build(
         // A failure may lock every debit indefinitely. The comparison values
         // nothing still due, and never reserves a principal a second time.
         action.push(endpoint(&mut states, &mut book, &seconds, &gross, &empty)?);
-        let mut paid = empty.clone();
-        for &(leg, k, column, full) in &bindings {
+        let mut credits = vec![empty.clone()];
+        credits.extend(recoveries.iter().map(|(_, _, unspent)| unspent.clone()));
+        for (j, &(leg, k, column, terms)) in bindings.iter().enumerate() {
+            let full = &terms.full_payout;
             let value = payout.get(column).ok_or("missing payout")?;
             let complement = checked(remaining_commitment(full, value))?;
             // A disposal's debit was conservatively priced as the complementary
@@ -291,12 +337,37 @@ pub(crate) fn build(
             } else {
                 &complement
             };
-            paid[k] = paid[k].add(&leg.quantity.mul(unit));
+            credits[0][k] = credits[0][k].add(&leg.quantity.mul(unit));
+            for (paid, (amounts, _, _)) in credits[1..].iter_mut().zip(&recoveries) {
+                paid[k] = paid[k].add(&amounts[j].mul(unit));
+            }
         }
-        action.push(endpoint(&mut states, &mut book, &seconds, &gross, &paid)?);
+        for paid in credits {
+            action.push(endpoint(&mut states, &mut book, &seconds, &gross, &paid)?);
+        }
     }
     let grades: Vec<_> = (0..payouts.len()).collect();
-    let expanded = grades.iter().flat_map(|g| [*g, *g]).collect();
+    let expanded = grades
+        .iter()
+        .flat_map(|g| std::iter::repeat_n(*g, width))
+        .collect();
+    let mut restrictions = Vec::new();
+    for (j, (_, lower, _)) in recoveries.iter().enumerate() {
+        if lower.is_zero() {
+            continue;
+        }
+        for law in 0..marginals.len() {
+            restrictions.push(Restriction {
+                law,
+                lower: (*lower).clone(),
+                upper: Q::one(),
+                terms: grades
+                    .iter()
+                    .map(|g| (1, g * width + 2 + j, Q::one()))
+                    .collect(),
+            });
+        }
+    }
     let laws = marginals
         .iter()
         .enumerate()
@@ -305,21 +376,26 @@ pub(crate) fn build(
                 law_id: ordinal(j)?,
                 probabilities: vec![
                     row.clone(),
-                    row.iter().flat_map(|w| [w.clone(), Q::zero()]).collect(),
+                    row.iter()
+                        .flat_map(|w| {
+                            std::iter::once(w.clone())
+                                .chain(std::iter::repeat_n(Q::zero(), width - 1))
+                        })
+                        .collect(),
                 ],
             })
         })
         .collect::<Result<_, String>>()?;
     let event = vec![
         vec![false; baseline.len()],
-        (0..action.len()).map(|i| i % 2 == 1).collect(),
+        (0..action.len()).map(|i| i % width == 1).collect(),
     ];
     let flags = vec![vec![false; baseline.len()], vec![false; action.len()]];
     Ok(Envelope {
         law: Support {
             grades: vec![grades, expanded],
             marginals,
-            restrictions: vec![],
+            restrictions,
         },
         model: PolicyModel {
             coordinates: PolicyCoordinates::NativeBalances,

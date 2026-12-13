@@ -325,6 +325,12 @@ impl RateGovernor {
         let mut configured = 0usize;
         for ev in events {
             if let view::Event::VenueTermDeclared(rec) = ev {
+                if let view::VenueTermRule::FeedManifest(spec)=&rec.rule {
+                    if let Some(rate)=spec.unauthenticated_ws_messages_per_sec {
+                        let mut buckets=self.state.lock().expect("governor mutex");
+                        Self::upsert_bucket(&mut buckets,&format!("{}:ws_messages",rec.origin), OriginQuota{permits_per_sec:rate,burst:1,cancel_reserve:0},Instant::now());
+                    }
+                }
                 if let view::VenueTermRule::RateQuota(spec) = &rec.rule {
                     self.configure_origin(
                         &rec.origin,
@@ -339,6 +345,12 @@ impl RateGovernor {
             }
         }
         configured
+    }
+
+    pub fn ws_message_bucket(&self,origin:&str,authenticated:bool)->Option<String>{
+        if authenticated {return None;}
+        let key=format!("{origin}:ws_messages");
+        self.origin_quota(&key).map(|_|key)
     }
 
     /// Dynamically adjust an origin's sustained refill rate from a live venue limit endpoint
@@ -762,6 +774,29 @@ mod tests {
         stop.trigger("test_stop");
         gov.wake_all();
         assert_eq!(h.join().expect("join"), Err(AcquireError::Stopped));
+    }
+
+    #[test]
+    fn websocket_message_cost_is_shared_across_sockets_not_the_rest_or_upgrade_bucket(){
+        let dir=codec::terms::locate_sources_dir().expect("sources");
+        let events=codec::terms::load_venue_terms_dir(&dir).expect("venue declarations");
+        let governor=RateGovernor::new();
+        governor.configure_from_term_events(&events);
+        let a=governor.ws_message_bucket("coinbase",false).expect("public stream");
+        let b=governor.ws_message_bucket("coinbase",false).expect("second stream");
+        assert_eq!(a,b);
+        assert!(governor.ws_message_bucket("coinbase",true).is_none());
+        assert_ne!(a,RateGovernor::ws_dial_bucket_key("coinbase"));
+        let quota=governor.origin_quota(&a).expect("control rate");
+        assert_eq!((quota.permits_per_sec,quota.burst),(8,1));
+        let mut map=governor.state.lock().unwrap();
+        let start=Instant::now();
+        let p=Priority::HistoryBackfill;
+        assert_eq!(map.get_mut(&a).unwrap().take(p,start),Ok(()));
+        assert!(map.get_mut(&b).unwrap().take(p,start).is_err());
+        assert!(map.get_mut(&b).unwrap().take(p,start+Duration::from_millis(124)).is_err());
+        assert_eq!(map.get_mut(&b).unwrap().take(p,start+Duration::from_millis(125)),Ok(()));
+        assert_eq!(map.get_mut("coinbase").unwrap().take(p,start),Ok(()));
     }
 
     #[test]

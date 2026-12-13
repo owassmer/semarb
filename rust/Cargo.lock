@@ -1348,6 +1348,7 @@ name = "codec"
 version = "0.0.0"
 dependencies = [
  "exact",
+ "serde",
  "serde_json",
  "view",
 ]
@@ -6193,6 +6194,7 @@ version = "0.0.0"
 dependencies = [
  "libc",
  "rustix 1.1.6",
+ "sha2 0.10.9",
  "zstd 0.14.5",
 ]
 

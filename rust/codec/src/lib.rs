@@ -9,6 +9,7 @@ pub mod delivery;
 pub mod global_discovery;
 pub mod gzip;
 pub mod ibkr;
+pub mod ibkr_public;
 pub mod kalshi;
 pub mod kalshi_margin_sbe;
 pub mod kalshi_sbe;
@@ -110,6 +111,7 @@ pub fn decode_frame(
         "polymarket-us" => pmus::decode(channel, account, stream_id, payload),
         "coinbase" => coinbase::decode(channel, account, stream_id, payload),
         "ibkr" => ibkr::decode(channel, account, payload),
+        "ibkr-public" => ibkr_public::decode(channel, account, payload),
         "deribit" => global_discovery::decode_deribit(channel, payload),
         "polymarket-intl" => global_discovery::decode_polymarket_intl(channel, payload),
         "okx" => global_discovery::decode_okx(channel, stream_id, payload),
@@ -185,9 +187,9 @@ impl SessionDecoder {
         channel: &str,
         stream_id: u64,
         payload: &[u8],
-    ) {
-        if channel == "tws/v228" {
-            self.tws_v228.on_outbound(stream_id, payload);
+    ) -> Option<(exact::name::Agreement, exact::schema::BookExtent)> {
+        if origin == "ibkr" && channel == "tws/v228" {
+            return self.tws_v228.on_outbound(stream_id, payload);
         } else if origin == "kalshi" && channel == "ws/v2" {
             if let Ok(val) = serde_json::from_slice::<serde_json::Value>(payload) {
                 if val.get("cmd").and_then(serde_json::Value::as_str) == Some("subscribe") {
@@ -201,6 +203,7 @@ impl SessionDecoder {
                 }
             }
         }
+        None
     }
 
     /// Decode one inbound (`Direction::In`) wire frame using session-level protocol state where

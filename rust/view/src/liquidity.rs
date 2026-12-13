@@ -326,8 +326,113 @@ pub fn retired(view: &View, origin: &str, listing: &Listing, at: &UtcInstant) ->
     })
 }
 
+/// A native price and an execution resource have distinct identities. For
+/// an inverse market the conId, payout and wire stay native; both the price
+/// and its receipt come from the publisher-designated opposite side.
+pub struct ExecutionBook<'a> {
+    pub authority: &'a Book,
+    pub mirror: Option<SharedBookMirrorBinding>,
+}
+
+impl ExecutionBook<'_> {
+    pub fn canonical(&self, side: Side, price: &Q) -> (Side, Q) {
+        match &self.mirror {
+            Some(binding) => {
+                let VenueTermRule::SharedBookMirror(rule) = &binding.term.rule else {
+                    unreachable!()
+                };
+                (flip(side), rule.full_payout.sub(price))
+            }
+            None => (side, price.clone()),
+        }
+    }
+
+    /// Native bid or ask, with the quantity of its one physical level.
+    pub fn touch(&self, side: Side) -> Option<(Q, Q)> {
+        let physical = if self.mirror.is_some() {
+            flip(side)
+        } else {
+            side
+        };
+        let level = match physical {
+            Side::Buy => self.authority.bids.first()?,
+            Side::Sell => self.authority.asks.first()?,
+        };
+        let (_, price) = self.canonical(physical, &level.price);
+        Some((price, level.qty.clone()))
+    }
+}
+
+impl View {
+    pub fn execution_book(
+        &self,
+        origin: &str,
+        listing: &Agreement,
+        at: &UtcInstant,
+    ) -> Option<ExecutionBook<'_>> {
+        let Ok(mirror) = self.shared_book_mirror_binding(origin, listing, at) else {
+            return None;
+        };
+        let canonical = match &mirror {
+            Some(m) => &m.canonical_listing,
+            None => listing,
+        };
+        let authority = self.book(origin, canonical)?;
+        if retired(self, origin, &self.listing(listing)?, at)
+            || (mirror.is_some() && retired(self, origin, &self.listing(canonical)?, at))
+        {
+            return None;
+        }
+        Some(ExecutionBook { authority, mirror })
+    }
+}
+
+type Scope = BTreeMap<String, BTreeMap<Key, Agreement>>;
+
 impl LiquidityInventory {
     pub fn at(view: &View, at: &UtcInstant) -> Self {
+        Self::build(view, at, None)
+    }
+
+    /// Project the same inventory onto a roster, never onto a price or
+    /// level count. Include every outstanding and already consumed use,
+    /// including uses of an alias absent from the proposed roster. Indices
+    /// are local: compare native identities, not ordinals, between scopes.
+    pub fn for_orders(
+        view: &View,
+        at: &UtcInstant,
+        orders: impl IntoIterator<Item = (String, Agreement)>,
+    ) -> Self {
+        Self::for_quotes(
+            view,
+            at,
+            orders
+                .into_iter()
+                .chain(view.liquidity_reservations().values().flat_map(|r| {
+                    r.uses
+                        .iter()
+                        .map(|u| (u.native.origin.clone(), u.native.listing.clone()))
+                })),
+        )
+    }
+
+    /// Public discovery has no account, reservation, word or funding inputs.
+    pub fn for_quotes(
+        view: &View,
+        at: &UtcInstant,
+        quotes: impl IntoIterator<Item = (String, Agreement)>,
+    ) -> Self {
+        let mut scope = Scope::new();
+        for (origin, listing) in quotes {
+            scope
+                .entry(origin)
+                .or_default()
+                .insert(scoped_key(listing.id()), listing);
+        }
+        Self::build(view, at, Some(&scope))
+    }
+
+    fn build(view: &View, at: &UtcInstant, scope: Option<&Scope>) -> Self {
         let mut inventory = Self::default();
         // A mirror can create a route even when no native book was received. Without a
         // declared mirror rule every possible route must have its own full book.
@@ -337,12 +442,15 @@ impl LiquidityInventory {
             .filter(|term| matches!(term.rule, VenueTermRule::SharedBookMirror(_)))
             .map(|term| term.origin.as_str())
             .collect();
-        let mut origins: BTreeSet<String> = view
-            .books()
-            .keys()
-            .map(|(origin, _)| origin.clone())
-            .collect();
-        origins.extend(view.venue_terms().keys().map(|(origin, _)| origin.clone()));
+        let origins: BTreeSet<String> = match scope {
+            Some(orders) => orders.keys().cloned().collect(),
+            None => view
+                .books()
+                .keys()
+                .map(|(o, _)| o.clone())
+                .chain(view.venue_terms().keys().map(|(o, _)| o.clone()))
+                .collect(),
+        };
         let mut resources: BTreeMap<NativeRouteKey, PendingResource> = BTreeMap::new();
         let mut routes: BTreeMap<NativeRouteKey, PendingRoute> = BTreeMap::new();
         // A raw snapshot/delta ancestry belongs to its source observation, not to every
@@ -350,14 +458,16 @@ impl LiquidityInventory {
         let mut canonical_records: BTreeMap<BookObservation, Arc<[Mag]>> = BTreeMap::new();
         let mut conflicting_resources = BTreeSet::new();
         let mut conflicting_routes = BTreeSet::new();
-        for ((origin, key), book) in view.books() {
-            if !view.has_listing_key(key) {
-                inventory.obligations.push(LiquidityObligation {
-                    origin: origin.clone(),
-                    listing: book.listing.clone(),
-                    kind: LiquidityObligationKind::ListingMissing,
-                    records: book.records.clone(),
-                });
+        if scope.is_none() {
+            for ((origin, key), book) in view.books() {
+                if !view.has_listing_key(key) {
+                    inventory.obligations.push(LiquidityObligation {
+                        origin: origin.clone(),
+                        listing: book.listing.clone(),
+                        kind: LiquidityObligationKind::ListingMissing,
+                        records: book.records.clone(),
+                    });
+                }
             }
         }
         for origin in origins {
@@ -365,7 +475,9 @@ impl LiquidityInventory {
                 continue;
             }
             let has_mirrors = mirror_origins.contains(origin.as_str());
-            let candidates: Box<dyn Iterator<Item = Listing> + '_> = if has_mirrors {
+            let candidates: Box<dyn Iterator<Item = Listing> + '_> = if let Some(selected) = scope {
+                Box::new(selected[&origin].values().filter_map(|id| view.listing(id)))
+            } else if has_mirrors {
                 Box::new(view.resolved_listings())
             } else {
                 Box::new(

@@ -14,6 +14,9 @@ view = { path = "../view" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
+[features]
+test-fixtures = ["codec/test-fixtures"]
+
 [dev-dependencies]
 evidence = { path = "../evidence" }
 

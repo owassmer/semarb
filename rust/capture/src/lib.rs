@@ -23,7 +23,7 @@ pub mod feeds;
 pub mod governing;
 pub mod governor;
 pub mod latency;
-pub mod liquidity;
+pub use intake::liquidity;
 pub mod orders;
 
 use std::collections::BTreeMap;
@@ -202,6 +202,7 @@ impl Default for StopSignal {
 /// IBKR TWS API session parameters.
 #[derive(Debug, Clone)]
 pub struct TwsConfig {
+    pub demand: Option<std::path::PathBuf>,
     pub addr: String,
     pub versions: String,
     pub minimum: u32,
@@ -409,7 +410,7 @@ fn run_with_verifier(
     let rate_governor = Arc::new(governor::RateGovernor::new());
     let mut manifests: BTreeMap<String, FeedManifestSpec> = BTreeMap::new();
     if let Some(sources_dir) = codec::terms::locate_sources_dir() {
-        let bundle = match codec::provenance::load_source_bundle(&sources_dir) {
+        let bundle = match codec::provenance::load_scoped_bundle(&sources_dir, |origin| config.credentials.get(origin).is_some()) {
             Ok(bundle) => bundle,
             Err(error) => {
                 return Err(cleanup_on_startup_error(

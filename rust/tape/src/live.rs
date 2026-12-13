@@ -8,14 +8,14 @@ use crate::{
 };
 use std::{
     fs,
-    io::{self, Read, Write},
+    io::{self, Read, Write as _},
     os::unix::{
         fs::PermissionsExt,
         net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, Receiver, SyncSender},
         Arc, Mutex, MutexGuard, Weak,
     },
@@ -120,9 +120,50 @@ enum Job {
     Data(Receipt, StorageClass),
     Fence(SyncSender<Seq>),
 }
+enum Write {
+    Complete(Receipt),
+    Tail(Arc<Vec<u8>>, usize),
+}
 struct Subscriber {
-    tx: SyncSender<Receipt>,
+    tx: SyncSender<Write>,
     cancel: UnixStream,
+    // Includes the bootstrap handshake. Only this sequencer increments;
+    // only the single socket writer releases a slot after its full write.
+    outstanding: Arc<AtomicUsize>,
+}
+impl Subscriber {
+    fn publish(&self, env: &Receipt, bytes: &mut Option<Arc<Vec<u8>>>) -> bool {
+        use rustix::net::{send, SendFlags};
+        // Avoid a second thread wakeup on the common small, empty-queue path.
+        // Never block a reactor on a subscriber; the first partial write
+        // transfers ownership until *all* queued messages are complete.
+        let work = if self.outstanding.load(Ordering::Acquire) == 0
+            && matches!(&env.record,Record::Frame{payload,..} if payload.len()<=4096)
+        {
+            if bytes.is_none() {
+                let Ok(wire) = encode_envelope(env) else {
+                    return false;
+                };
+                *bytes = Some(Arc::new(wire));
+            }
+            let wire = bytes.as_ref().expect("encoded receipt");
+            let flags = SendFlags::DONTWAIT;
+            #[cfg(target_os = "linux")]
+            let flags = flags | SendFlags::NOSIGNAL;
+            match send(&self.cancel, wire, flags) {
+                Ok(n) if n == wire.len() => return true,
+                Ok(n) => Write::Tail(Arc::clone(wire), n),
+                Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => {
+                    Write::Tail(Arc::clone(wire), 0)
+                }
+                Err(_) => return false,
+            }
+        } else {
+            Write::Complete(Arc::clone(env))
+        };
+        self.outstanding.fetch_add(1, Ordering::AcqRel);
+        self.tx.try_send(work).is_ok()
+    }
 }
 pub(crate) struct Front {
     next: Seq,
@@ -140,8 +181,9 @@ impl Front {
         }
     }
     fn fanout(&mut self, env: Receipt) {
+        let mut encoded = None;
         self.subscribers.retain(|s| {
-            if s.tx.try_send(Arc::clone(&env)).is_ok() {
+            if s.publish(&env, &mut encoded) {
                 true
             } else {
                 // Never wait on an individual desk and never let it resume past a hole.
@@ -317,6 +359,38 @@ fn archive_loop(disk: &TapeWriter, rx: Receiver<Job>) -> io::Result<()> {
     Ok(())
 }
 
+// All descriptors for a connection share O_NONBLOCK. Only the writer
+// thread can await readiness; never switch the underlying socket back to
+// blocking, even temporarily (MSG_DONTWAIT alone can block on Darwin).
+fn finish_bytes(stream: &mut UnixStream, mut bytes: &[u8]) -> io::Result<()> {
+    use rustix::event::{poll, PollFd, PollFlags, Timespec};
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while !bytes.is_empty() {
+        match stream.write(bytes) {
+            Ok(0) => return Err(broken()),
+            Ok(n) => bytes = &bytes[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let rem = until
+                    .checked_duration_since(std::time::Instant::now())
+                    .ok_or_else(broken)?;
+                let timeout = Timespec {
+                    tv_sec: i64::try_from(rem.as_secs()).expect("5 seconds"),
+                    tv_nsec: i64::from(rem.subsec_nanos()),
+                };
+                let mut fds = [PollFd::new(stream, PollFlags::OUT)];
+                match poll(&mut fds, Some(&timeout)) {
+                    Ok(0) => return Err(broken()),
+                    Ok(_) | Err(rustix::io::Errno::INTR) => (),
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 fn accept(listener: UnixListener, state: Weak<Mutex<Front>>) {
     while let Some(front) = state.upgrade() {
         match listener.accept() {
@@ -325,10 +399,15 @@ fn accept(listener: UnixListener, state: Weak<Mutex<Front>>) {
                     continue;
                 };
                 let (tx, rx) = mpsc::sync_channel(131072);
+                let outstanding = Arc::new(AtomicUsize::new(1));
                 let (cut, reply) = {
                     let mut f = front.lock().expect("sequencer");
                     let Ok(reply) = f.barrier() else { return };
-                    f.subscribers.push(Subscriber { tx, cancel });
+                    f.subscribers.push(Subscriber {
+                        tx,
+                        cancel,
+                        outstanding: Arc::clone(&outstanding),
+                    });
                     (f.next, reply)
                 };
                 if let Err(e) =
@@ -336,15 +415,23 @@ fn accept(listener: UnixListener, state: Weak<Mutex<Front>>) {
                         .name("live-publish".into())
                         .spawn(move || {
                             let publish = move || -> io::Result<()> {
-                                stream.set_nonblocking(false)?;
-                                stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+                                stream.set_nonblocking(true)?;
                                 if reply.recv().map_err(|_| broken())? != cut {
                                     return Err(broken());
                                 }
-                                stream.write_all(MAGIC)?;
-                                stream.write_all(&cut.0.to_le_bytes())?;
-                                for env in rx {
-                                    stream.write_all(&encode_envelope(&env)?)?;
+                                finish_bytes(&mut stream, MAGIC)?;
+                                finish_bytes(&mut stream, &cut.0.to_le_bytes())?;
+                                outstanding.fetch_sub(1, Ordering::Release);
+                                for job in rx {
+                                    match job {
+                                        Write::Complete(env) => {
+                                            finish_bytes(&mut stream, &encode_envelope(&env)?)?
+                                        }
+                                        Write::Tail(bytes, n) => {
+                                            finish_bytes(&mut stream, &bytes[n..])?
+                                        }
+                                    }
+                                    outstanding.fetch_sub(1, Ordering::Release);
                                 }
                                 Ok(())
                             };

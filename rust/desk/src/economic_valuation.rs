@@ -1,14 +1,22 @@
 //! Public conditional effects carried beside a native problem. Never serialized
 //! into the authenticated exact decision, used to suppress a funding world,
 //! multiplied by an assumed probability, or mistaken for spendable funds.
+#[path = "economic_valuation/portfolio.rs"]
+mod portfolio;
+#[path = "economic_valuation/publication.rs"]
+mod published;
 use exact::name::Agreement;
 use exact::{num::Q, schema::SourceVersion};
+pub use published::{publication, Publication};
 use reading::{
-    corpus::{Closure, Corpus, Rulebook},
+    corpus::Corpus,
     formula::{Awards, Bindings, Graph},
     governing::{
         disagreement::Effects,
-        revision::{Change, Index},
+        revision::{
+            grade::{Feedback, Panel},
+            Change, Index,
+        },
         Basis, Delta, Public,
     },
 };
@@ -39,12 +47,6 @@ pub struct Valuation {
     bases: BTreeMap<Key, Basis>,
 }
 impl Valuation {
-    pub(super) fn new(cut: u64) -> Self {
-        Self {
-            cut,
-            ..Self::default()
-        }
-    }
     pub fn cut(&self) -> u64 {
         self.cut
     }
@@ -90,16 +92,6 @@ impl Valuation {
                     .insert(k.clone());
             }
             self.candidates.insert(k, g);
-        }
-    }
-    pub(super) fn observe(&mut self, b: &Rulebook<'_>, s: &Closure<'_>) {
-        match self.public.observe(b, s) {
-            Ok(delta) => self.apply(delta),
-            Err(reason) => {
-                let key = scoped_key(b.listing.agreement.id());
-                self.remove(&key);
-                self.faults.insert(key, reason);
-            }
         }
     }
     /// Advance a uniquely held working projection from the changed public
@@ -223,6 +215,10 @@ pub struct Cursor {
     states: BTreeMap<Key, Arc<State>>,
     revisions: Vec<Revision>,
     publications: Index,
+    feedback: Feedback,
+    active_sources: BTreeMap<Key, SourceVersion>,
+    challenged: BTreeSet<Key>,
+    repriced: bool,
 }
 impl Cursor {
     pub fn cut(&self) -> u64 {
@@ -245,7 +241,7 @@ impl Cursor {
             let changes=state.into_iter().flat_map(|s|s.challenges.iter()).filter(|c|c.material()).map(|c|{
                 let b=&c.basis;let s=&b.series;
                 let evidence=b.evidence.iter().map(|p|json!({"seq":p.seq,"digest":p.site.version.digest.bytes(),"source":scoped_key(p.site.version.source.id())})).collect::<Vec<_>>();
-                json!({"measurement":[s.party,s.subject,s.quantity,s.period,s.unit],"original":proposer::q_to_ratio_string(&b.original),"replacement":proposer::q_to_ratio_string(&b.replacement),"reported_effects":amounts(&c.original),"revised_effects":amounts(&c.revised),"notice_cut":b.notice_at,"available_at":b.available_at,"evidence":evidence})
+                json!({"measurement":[s.party,s.subject,s.quantity,s.period,s.unit],"editions":b.editions,"original":proposer::q_to_ratio_string(&b.original),"replacement":proposer::q_to_ratio_string(&b.replacement),"reported_effects":amounts(&c.original),"revised_effects":amounts(&c.revised),"notice_cut":b.notice_at,"available_at":b.available_at,"evidence":evidence})
             }).collect::<Vec<_>>();
             if prior || !changes.is_empty() {
                 rows.push(json!({"claim":key,"alternatives":changes}));
@@ -267,11 +263,48 @@ impl Cursor {
                 );
             }
         }
-        if bootstrap || !rows.is_empty() {
-            let record = json!({"kind":"public_corrections","bootstrap":bootstrap,"exclusive_cut":self.cut(),"claims":rows});
+        let score = |panel: &Panel| {
+            let s = &panel.series;
+            let g = panel.grade();
+            let joint = panel
+                .predictions()
+                .iter()
+                .map(|(k, c)| {
+                    let b = &c.basis;
+                    let s = &b.series;
+                    json!([
+                        k,
+                        [s.party, s.subject, s.quantity, s.period, s.unit],
+                        proposer::q_to_ratio_string(&b.original),
+                        proposer::q_to_ratio_string(&b.replacement)
+                    ])
+                })
+                .collect::<Vec<_>>();
+            json!({"editions":panel.editions,"joint":joint,"measurement":[s.party,s.subject,s.quantity,s.period,s.unit],"before":panel.before,
+              "original":proposer::q_to_ratio_string(&panel.original),"replacement":proposer::q_to_ratio_string(&panel.replacement),
+              "claims":panel.predictions().len(),"determinations":g.labels.len(),"separating":g.affected,"disputed":g.disputed,
+              "reported_fit":format!("{:?}",g.original),"revised_fit":format!("{:?}",g.revised)})
+        };
+        let grades: Vec<_> = if bootstrap {
+            self.feedback.panels().iter().map(score).collect()
+        } else {
+            self.feedback.updates().map(score).collect()
+        };
+        if bootstrap || !rows.is_empty() || !grades.is_empty() {
+            let record = json!({"kind":"public_corrections","bootstrap":bootstrap,"exclusive_cut":self.cut(),"claims":rows,"feedback":grades});
             writeln!(writer, "{record}").map_err(|e| e.to_string())?;
         }
         Ok(())
+    }
+    pub(crate) fn repriced(&self, bootstrap: bool) -> bool {
+        if bootstrap {
+            !self.challenged.is_empty()
+        } else {
+            self.repriced
+        }
+    }
+    pub fn feedback(&self) -> &Feedback {
+        &self.feedback
     }
     pub fn publications(&self) -> &Index {
         &self.publications
@@ -290,18 +323,23 @@ impl Cursor {
             return Err("stale public valuation".into());
         }
         let at = view.current_utc().ok_or("missing evaluation clock")?;
-        Ok(super::compile_with_public(
-            view,
-            &self.corpus,
-            &at,
-            Some(self.valuation.clone()),
-        ))
+        let mut input = super::compile_view(view, &self.corpus, &at);
+        input.public_valuation = Some(self.valuation.clone());
+        Ok(input)
     }
-    pub(crate) fn mark(&self, input: &super::EconomicInput) -> Result<Marks, String> {
-        if input.cut != self.cut() || !Arc::ptr_eq(&self.valuation, &input.public_valuation) {
+    pub(crate) fn mark(&self, view: &View, input: &super::EconomicInput) -> Result<Marks, String> {
+        if input.cut != self.cut()
+            || !input
+                .public_valuation
+                .as_ref()
+                .is_some_and(|v| Arc::ptr_eq(&self.valuation, v))
+        {
             return Err("unrelated evidence cut".into());
         }
-        let mut result = Marks::default();
+        let mut result = Marks {
+            portfolios: self.compare(view, input),
+            ..Marks::default()
+        };
         for order in &input.orders {
             let key = scoped_key(order.listing.id());
             let Some(state) = self.states.get(&key) else {
@@ -464,6 +502,7 @@ impl Cursor {
             return Err("discontinuous valuation prefix".into());
         }
         self.revisions.clear();
+        self.repriced = false;
         let mut roots = vec![];
         let mut sources = BTreeSet::new();
         let mut fixes = BTreeSet::new();
@@ -474,9 +513,24 @@ impl Cursor {
                     agreement: listing, ..
                 } => roots.push(listing.clone()),
                 Event::SourceServed { source, .. } | Event::SourceUnavailable { source, .. } => {
-                    sources.insert(scoped_key(source.id()));
-                    if let Some(rev) = view.source_lineage(source).and_then(|l| l.active()) {
+                    let k = scoped_key(source.id());
+                    sources.insert(k.clone());
+                    let current = view.source_lineage(source).and_then(|l| l.active());
+                    // Revoke the old file *and* invalidate its reverse push
+                    // edges even if the replacement is disputed or unavailable.
+                    if let Some(old) = self.active_sources.remove(&k) {
+                        if current.is_none_or(|r| r.version != old || r.body.is_none()) {
+                            sources.extend(
+                                self.corpus
+                                    .withdraw(&old)
+                                    .into_iter()
+                                    .map(|s| scoped_key(s.id())),
+                            );
+                        }
+                    }
+                    if let Some(rev) = current {
                         if let Some(d) = &rev.body {
+                            self.active_sources.insert(k, rev.version.clone());
                             let doc = reading::corpus::Document::of(
                                 rev.version.clone(),
                                 Arc::from(d.bytes()),
@@ -492,13 +546,15 @@ impl Cursor {
                     }
                 }
                 Event::Determination { listing, .. } | Event::SettlementFinalized { listing } => {
+                    self.repriced |= self.challenged.contains(&scoped_key(listing.id()));
                     fixes.insert(scoped_key(listing.id()));
+                }
+                Event::BookSnapshot { listing, .. } | Event::BookUpdates { listing, .. } => {
+                    self.repriced |= self.challenged.contains(&scoped_key(listing.id()));
                 }
                 Event::AccountTerms { .. }
                 | Event::AccountLifecycle { .. }
                 | Event::VenueTermDeclared(_)
-                | Event::BookSnapshot { .. }
-                | Event::BookUpdates { .. }
                 | Event::TradePrint { .. }
                 | Event::RfqSignal { .. }
                 | Event::StreamTick { .. }
@@ -518,9 +574,18 @@ impl Cursor {
                 | Event::WordStated { .. }
                 | Event::OrderSubmitted { .. }
                 | Event::OrderDispatched { .. }
-                | Event::ForecastIssued { .. } => (),
+                | Event::ForecastIssued { .. } => {
+                    self.repriced |= !self.challenged.is_empty() && event.is_permanent();
+                }
             }
         }
+        // Freeze the full previous panel before installing *any* graph,
+        // observation or changed term from the determining receipt.
+        self.feedback
+            .advance(view, step.cut, &fixes, &step.events, &self.by_series, |k| {
+                let s = self.states.get(k)?;
+                Some((s.basis.series.as_ref()?, s.challenges.as_slice()))
+            });
         let mut changed = BTreeSet::new();
         let valuation = Arc::make_mut(&mut self.valuation);
         if !roots.is_empty() || !sources.is_empty() {
@@ -561,7 +626,13 @@ impl Cursor {
         }
         for bulletin in &step.bulletins {
             for series in self.publications.observe(bulletin) {
-                touched.extend(self.by_series.get(&series).into_iter().flatten().cloned());
+                // Resolve the reverse relation too: the primary row may
+                // have arrived before a notice using its other identifier.
+                for row in view.observations(&series) {
+                    for name in row.series_keys() {
+                        touched.extend(self.by_series.get(name).into_iter().flatten().cloned());
+                    }
+                }
             }
         }
         for o in &step.observations {
@@ -613,6 +684,25 @@ impl Cursor {
             if before == after.as_ref() {
                 continue;
             }
+            self.repriced |= self.challenged.remove(&k);
+            if after
+                .as_ref()
+                .is_some_and(|s| s.challenges.iter().any(Change::material))
+            {
+                self.challenged.insert(k.clone());
+                self.repriced = true;
+            }
+            self.feedback.replace(
+                &k,
+                match before {
+                    Some(s) => &s.challenges,
+                    None => &[],
+                },
+                match &after {
+                    Some(s) => &s.challenges,
+                    None => &[],
+                },
+            );
             let before = match &after {
                 Some(s) => self.states.insert(k.clone(), s.clone()),
                 None => self.states.remove(&k),
@@ -632,6 +722,7 @@ impl Cursor {
 /// additive across shared depth nor a certificate of execution or release.
 #[derive(Default)]
 pub struct Marks {
+    pub portfolios: Vec<serde_json::Value>,
     pub no_graph: usize,
     pub no_observation: usize,
     pub excluded: BTreeMap<String, usize>,

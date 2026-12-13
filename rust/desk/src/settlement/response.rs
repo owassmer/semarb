@@ -14,6 +14,8 @@ use std::collections::BTreeSet;
 use view::{scoped_key, Key, TermRole, View};
 
 mod completion;
+mod portfolio;
+pub(super) use portfolio::Portfolio;
 pub mod outer;
 pub mod persistence;
 pub(crate) mod transport;
@@ -59,7 +61,7 @@ pub struct Leg {
     pub condition: String,
     /// A disposal of owned units is not an acquisition of the complement.
     pub reduce_only: bool,
-    /// Native book.cut at the exclusive evidence cut, not the issue number.
+    /// Physical authority's book.cut, including for an inverse native wire.
     pub book_seq: Option<u64>,
 }
 pub struct Path {
@@ -90,6 +92,7 @@ pub struct Law {
 pub struct Responses<'a> {
     assessment: &'a ShadowAssessment,
     pub(crate) transfer: Option<transport::Transfer>,
+    pub(crate) recovery_drift: Option<Q>,
     pub(crate) horizon_ns: u64,
     actions: Vec<Basket>,
     laws: Vec<Law>,
@@ -112,6 +115,7 @@ pub(super) struct Design {
     /// Historical estimation provenance; not itself a license to act.
     estimator_sha256: [u8; 32],
     transport: Option<transport::Transfer>,
+    recovery_drift: Option<String>,
     horizon_ns: u64,
     baskets: Vec<Offer>,
 }
@@ -122,7 +126,7 @@ struct Offer {
     legs: Vec<Order>,
     outcomes: Vec<Scenario>,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Order {
     origin: String,
@@ -135,7 +139,7 @@ struct Order {
     #[serde(default)]
     reduce_only: bool,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Scenario {
     trajectory: Option<Vec<Step>>,
@@ -147,7 +151,7 @@ struct Scenario {
     /// Nonnegative measure, normalized *within* each (basket, settlement row).
     weight: String,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Execution {
     quantity: String,
@@ -186,28 +190,27 @@ impl Order {
         {
             return Err("invalid response action".into());
         }
-        let b = view
-            .book(&self.origin, &listing)
-            .ok_or("no response book")?;
-        let bid = b.bids.first().ok_or("no bid")?;
-        let ask = b.asks.first().ok_or("no ask")?;
-        if !bid.qty.is_positive()
-            || !ask.qty.is_positive()
-            || !ask.price.sub(&bid.price).is_positive()
+        let at = view.current_utc().ok_or("no pricing time")?;
+        let quote = view.execution_book(&self.origin, &listing, &at).ok_or("no authoritative response book")?;
+        let b = quote.authority;
+        let bid = quote.touch(Side::Buy);
+        let ask = quote.touch(Side::Sell);
+        if bid.iter().chain(&ask).any(|(_,qty)| !qty.is_positive())
+            || bid.as_ref().zip(ask.as_ref()).is_some_and(|((p,_),(q,_))| !q.sub(p).is_positive())
             || b.cut >= view.cut_u64()
         {
             return Err("unusable response book".into());
         }
         let limit = match self.limit.as_str() {
-            "bid" => bid.price.clone(),
-            "ask" => ask.price.clone(),
+            "bid" => bid.as_ref().ok_or("no bid")?.0.clone(),
+            "ask" => ask.as_ref().ok_or("no ask")?.0.clone(),
             fixed => number(fixed)?,
         };
         let tif = time_in_force(&self.condition)?;
         let crosses = if self.buy {
-            !limit.sub(&ask.price).is_negative()
+            ask.is_some_and(|(p,_)| !limit.sub(&p).is_negative())
         } else {
-            !bid.price.sub(&limit).is_negative()
+            bid.is_some_and(|(p,_)| !p.sub(&limit).is_negative())
         };
         let liquidity = if crosses {
             if self.rest_until_ns.is_some() {
@@ -312,6 +315,10 @@ impl Design {
         if let Some(t) = &self.transport {
             t.check(self.horizon_ns)?;
         }
+        if let Some(s)=&self.recovery_drift {
+            let x=number(s)?;
+            if self.transport.is_none() || x.is_negative() || x.sub(&Q::one()).is_positive(){return Err("invalid keeper transfer bound".into());}
+        }
         let mut tags = BTreeSet::new();
         if self.estimator_sha256 == [0; 32]
             || self.horizon_ns == 0
@@ -393,8 +400,33 @@ impl Design {
             .collect()
     }
 
-    pub(super) fn check(&self, view: &View, domain: &NativeDomain) -> Result<(), String> {
-        self.compile(view, domain).map(|_| ())
+    /// Every leg uses its native book lineage, including snapshots and
+    /// intervening deltas. No evidence can be supplied by a different leg.
+    pub(super) fn book_evidence(
+        &self,
+        view: &View,
+        domain: &NativeDomain,
+    ) -> Result<Vec<u64>, String> {
+        let mut receipts = BTreeSet::new();
+        for kernel in self.compile(view, domain)? {
+            for leg in kernel.action.legs {
+                let native = exact::name::Agreement::of(exact::name::Scoped::of(&leg.listing.0,&leg.listing.1));
+                let at = view.current_utc().ok_or("no pricing time")?;
+                let source = view.execution_book(&leg.origin,&native,&at).ok_or("missing response book")?;
+                if let Some(m) = source.mirror {
+                    for record in &m.records { receipts.insert(super::journal::ordinal(record)?); }
+                }
+                let book = source.authority;
+                if Some(book.cut) != leg.book_seq || book.records.is_empty() {
+                    return Err("missing original book evidence".into());
+                }
+                receipts.insert(book.cut);
+                for r in &book.records {
+                    receipts.insert(super::journal::ordinal(r)?);
+                }
+            }
+        }
+        Ok(receipts.into_iter().collect())
     }
 }
 
@@ -421,7 +453,7 @@ pub fn committed(assessment: &ShadowAssessment) -> Result<Option<Responses<'_>>,
         .blob_store()
         .get_verified(&obs.plan_sha256)
         .map_err(|e| e.to_string())?;
-    let Some(design) = Program::parse(&bytes)?.responses else {
+    let Some(design) = Program::parse(&bytes)?.responses(&obs.role)? else {
         return Ok(None);
     };
     let kernels = design.compile(assessment.view(), &m.domain)?;
@@ -461,6 +493,7 @@ pub fn committed(assessment: &ShadowAssessment) -> Result<Option<Responses<'_>>,
     Ok(Some(Responses {
         assessment,
         transfer: design.transport,
+        recovery_drift: design.recovery_drift.as_deref().map(number).transpose()?,
         horizon_ns: design.horizon_ns,
         actions: kernels.into_iter().map(|k| k.action).collect(),
         laws,

@@ -94,6 +94,16 @@ fn public_binding(view: &View, name: &Agreement, a: &SourceVersion) -> bool {
     })
 }
 
+/// Recomputed on replay, never supplied by a forecaster. A registered
+/// order policy does not change which predictor generated the law.
+struct Prepared {
+    program: Option<super::observation::Program>,
+    manifest: Manifest,
+    forecast: JointLaw,
+    bytes: Vec<u8>,
+    native_prediction: bool,
+}
+
 fn prepare(
     desk: &Desk,
     domain: NativeDomain,
@@ -101,7 +111,7 @@ fn prepare(
     reading: Option<intake::forecast::Reading>,
     prior: Option<intake::forecast::MarketPrior>,
     observation: Option<intake::forecast::Observation>,
-) -> Result<(Manifest, JointLaw, Vec<u8>), String> {
+) -> Result<Prepared, String> {
     if desk.counts().decode_errors != 0 {
         return Err("broken issuer prefix".into());
     }
@@ -122,6 +132,8 @@ fn prepare(
     let mut forecast = model
         .conditioned(desk.state().ok_or("no state")?, view, query, profile)
         .map_err(|e| e.to_string())?;
+    let mut native_prediction = true;
+    let mut verified_program = None;
     if let Some(o) = &observation {
         let program = desk
             .blob_store()
@@ -133,7 +145,8 @@ fn prepare(
             return Err("observation program mismatch".into());
         }
         let claim = domain.claims().next().ok_or("empty observation domain")?;
-        let expected = super::observation::Program::parse(&program)?.derive(
+        let parsed = super::observation::Program::parse(&program)?;
+        let expected = parsed.derive(
             desk,
             (o.plan_sha256, o.plan_bytes),
             &o.role,
@@ -146,8 +159,15 @@ fn prepare(
         {
             return Err("forecast differs from registered program".into());
         }
+        verified_program = Some(parsed);
         book_seqs.extend(expected.evidence);
-        forecast.probabilities = expected.probabilities;
+        match expected.prediction {
+            super::observation::Prediction::Measured(point) => {
+                native_prediction = false;
+                forecast.probabilities = point;
+            }
+            super::observation::Prediction::NativeJoint => {}
+        }
     }
     let mut seqs = forecast
         .term_records
@@ -217,7 +237,26 @@ fn prepare(
         Seq(view.cut_u64()),
         view.last_stamp().ok_or("no wall clock")?.wall_ns,
     )?;
-    Ok((m, forecast, bytes))
+    Ok(Prepared { manifest: m, forecast, bytes, native_prediction, program: verified_program })
+}
+
+#[cfg(test)]
+pub(crate) fn recorded_observation(
+    desk: &Desk,
+    f: super::observation::Forecast,
+) -> Result<Manifest, String> {
+    let Prepared { manifest, bytes, .. } = prepare(
+        desk,
+        f.domain,
+        Some(f.calibration),
+        None,
+        None,
+        Some(f.observation),
+    )?;
+    if desk.blob_store().put(&bytes).map_err(|e| e.to_string())? != manifest.model_sha256 {
+        return Err("changed model hash".into());
+    }
+    Ok(manifest)
 }
 
 pub fn archive_model(
@@ -227,7 +266,7 @@ pub fn archive_model(
     reading: Option<intake::forecast::Reading>,
     prior: Option<intake::forecast::MarketPrior>,
 ) -> Result<Manifest, String> {
-    let (manifest, _, bytes) = prepare(desk, domain, calibration, reading, prior, None)?;
+    let Prepared { manifest, bytes, .. } = prepare(desk, domain, calibration, reading, prior, None)?;
     if desk.blob_store().put(&bytes).map_err(|e| e.to_string())? != manifest.model_sha256 {
         return Err("model digest".into());
     }
@@ -243,12 +282,16 @@ pub struct Market {
 }
 
 pub struct Entry {
+    // Retain the exact program whose derivation matched this physical issue.
+    // Publication changes recheck its evidence, not the filesystem.
+    pub(crate) program: Option<super::observation::Program>,
     pub issue: IssuedLaw,
     pub forecast: JointLaw,
     pub markets: Vec<Market>,
     pub first_usable: Option<u64>,
     pub resolved: Vec<Option<(u64, Q)>>,
     consumed: bool,
+    native_prediction: bool,
     // Commitment of the independent model replay at manifest.cut, not issue.seq.
     evidence_prefix: Option<Prefix>,
 }
@@ -306,24 +349,24 @@ impl Issuer {
         &self,
         f: super::observation::Forecast,
     ) -> Result<(u64, Manifest), String> {
-        let (manifest, _, bytes) = prepare(
-            &self.desk,
+        Self::publish(&self.desk,&self.dir,f)
+    }
+    fn publish(desk:&Desk,dir:&Path,f:super::observation::Forecast)->Result<(u64,Manifest),String>{
+        let Prepared { manifest, bytes, .. } = prepare(
+            desk,
             f.domain,
             Some(f.calibration),
             None,
             None,
             Some(f.observation),
         )?;
-        if self
-            .desk
-            .blob_store()
-            .put(&bytes)
+        if desk.blob_store().put(&bytes)
             .map_err(|e| e.to_string())?
             != manifest.model_sha256
         {
             return Err("model digest".into());
         }
-        let seq = self.persist(&manifest)?;
+        let seq = Self::persist(desk,dir,&manifest)?;
         Ok((seq, manifest))
     }
     /// No live trade or custody capability. The acknowledgement is a locator,
@@ -336,12 +379,11 @@ impl Issuer {
         prior: Option<intake::forecast::MarketPrior>,
     ) -> Result<u64, String> {
         let m = archive_model(&self.desk, domain, calibration, reading, prior)?;
-        self.persist(&m)
+        Self::persist(&self.desk,&self.dir,&m)
     }
-    fn persist(&self, m: &Manifest) -> Result<u64, String> {
+    fn persist(desk:&Desk,dir:&Path, m: &Manifest) -> Result<u64, String> {
         let bytes = serde_json::to_vec(m).map_err(|e| e.to_string())?;
-        let digest = self
-            .desk
+        let digest = desk
             .blob_store()
             .put(&bytes)
             .map_err(|e| e.to_string())?;
@@ -352,7 +394,7 @@ impl Issuer {
             bytes: u64::try_from(bytes.len()).map_err(|_| "manifest length")?,
         };
         let request = serde_json::to_vec(&locator).map_err(|e| e.to_string())?;
-        let ack = Submitter::decisions(&self.dir)
+        let ack = Submitter::decisions(dir)
             .send(&request)
             .map_err(|e| e.to_string())?;
         let Some(("recorded", seq)) = ack.split_once(':') else {
@@ -397,6 +439,12 @@ pub struct Journal {
 }
 
 impl Journal {
+    /// Publish directly from the advancing, graded model. Audit the original
+    /// receipt on the next step; never send order instructions from this lane.
+    pub fn publish(&self, f:super::observation::Forecast)->Result<(u64,Manifest),String>{
+        if self.failed || !self.ready.is_empty(){return Err("incomplete issuer journal".into());}
+        Issuer::publish(&self.desk,&self.dir,f)
+    }
     pub fn open(dir: &Path, initial: Latent, blobs: Option<PathBuf>) -> Result<Self, String> {
         Self::from_desk(
             dir,
@@ -505,7 +553,7 @@ impl Journal {
                 .map_err(|e| e.to_string())?
                 .ok_or("truncated prefix")?;
         }
-        let (expected, forecast, _) = prepare(
+        let Prepared { manifest: expected, forecast, native_prediction, program, .. } = prepare(
             replay,
             m.domain.clone(),
             m.calibration.clone(),
@@ -539,12 +587,14 @@ impl Journal {
             })
             .collect();
         Ok(Entry {
+            program,
             issue,
             forecast,
             markets,
             first_usable: None,
             resolved: vec![None; claims.len()],
             consumed: false,
+            native_prediction,
             evidence_prefix: self.verifier_prefix,
         })
     }
@@ -634,7 +684,7 @@ impl Journal {
                 if test.previous != prev.map(|x| x.issue.manifest_sha256)
                     || prev.is_some_and(|x| {
                         x.issue.seq >= issue.manifest.cut
-                            || x.issue.manifest.close_wall_ns >= issue.manifest.close_wall_ns
+                            || x.issue.manifest.observation.as_ref().zip(issue.manifest.observation.as_ref()).is_none_or(|(last,next)| last.before_ns >= next.before_ns || last.before_ns > issue.wall_ns)
                     })
                 {
                     return Err("repeated window or disconnected observation protocol".into());
@@ -705,7 +755,7 @@ impl Journal {
                         }
                         entry.resolved[j] = Some((seq, fix.unit.quantity(&fix.value)));
                         // Do not optimize an unrelated neural score for a source model.
-                        if entry.issue.manifest.observation.is_none()
+                        if entry.native_prediction
                             && entry.resolved.iter().all(Option::is_some)
                         {
                             self.ready.insert(i);
@@ -835,13 +885,9 @@ impl Journal {
             return Err("uncalibrated issue".into());
         }
         let witness = audit.assessment(i)?;
-        if let Some(o) = &witness.current.manifest.observation {
-            let bytes = self
-                .desk
-                .blob_store()
-                .get_verified(&o.plan_sha256)
-                .map_err(|e| e.to_string())?;
-            super::observation::Program::parse(&bytes)?.check_population(&witness)?;
+        if witness.current.manifest.observation.is_some() {
+            audit.entries[i].program.as_ref().ok_or("missing verified observation program")?
+                .check_population(&witness)?;
         }
         if witness
             .history

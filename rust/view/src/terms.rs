@@ -483,6 +483,8 @@ pub struct GoverningRootSpec {
 /// Complete declarative venue feed & discovery manifest loaded from `rows/sources/<origin>.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FeedManifestSpec {
+    /// Shared across all unauthenticated control messages, separately from connection upgrades.
+    pub unauthenticated_ws_messages_per_sec: Option<u32>,
     pub rest_host: Option<String>,
     pub public_rest_host: Option<String>,
     pub poll_interval_secs: u64,

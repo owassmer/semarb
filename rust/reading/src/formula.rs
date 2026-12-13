@@ -20,6 +20,7 @@ mod graph;
 pub mod history;
 mod layout;
 mod ordinal;
+mod structure;
 mod terms;
 pub use layout::{Layout, Review};
 pub use terms::{Site, Terms};
@@ -46,6 +47,7 @@ struct Production {
 struct Position {
     next: BTreeMap<Symbol, usize>,
     complete: Vec<usize>,
+    resume: Vec<usize>,
 }
 pub struct Grammar {
     productions: Vec<Production>,
@@ -230,18 +232,7 @@ impl Grammar {
             }
         }
         let productions: Vec<_> = rules.into_iter().collect();
-        let mut trie = vec![Position::default()];
-        for (id, r) in productions.iter().enumerate() {
-            let mut at = 0;
-            for s in &r.parts {
-                let end = trie.len();
-                at = *trie[at].next.entry(s.clone()).or_insert(end);
-                if at == end {
-                    trie.push(Position::default());
-                }
-            }
-            trie[at].complete.push(id);
-        }
+        let trie = structure::induce(&productions);
         let mut hash = Sha256::new().chain_update(b"SemArb:constituents:v1");
         for h in hashes {
             hash.update(h);
@@ -255,6 +246,7 @@ impl Grammar {
             include_str!("formula/graph.rs"),
             include_str!("formula/separate.rs"),
             include_str!("formula/terms.rs"),
+            include_str!("formula/structure.rs"),
             include_str!("formula/layout.rs"),
             include_str!("formula/ordinal.rs"),
             include_str!("formula/history.rs"),
@@ -324,6 +316,13 @@ impl Grammar {
             }
             while let Some(p) = q.pop_front() {
                 let here = &self.trie[p.state];
+                for &state in &here.resume {
+                    q.push_back(Prefix {
+                        state,
+                        at: p.at,
+                        args: p.args.clone(),
+                    });
+                }
                 for &id in &here.complete {
                     let name = &self.productions[id].output;
                     // A local declaration supplies the referent of a learned

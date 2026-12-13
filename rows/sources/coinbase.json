@@ -291,6 +291,13 @@
       "effective_until": null,
       "provenance": [
         {
+          "doc_key": "coinbase_ws_quota",
+          "sha256": "540c311e545b0b2bd143ceeac48522c438e536e9c82ff8c7528e00a3ce7e3bbd",
+          "file": "sources/540c311e545b0b2bd143ceeac48522c438e536e9c82ff8c7528e00a3ce7e3bbd.md",
+          "from": "WebSocket connections and unauthenticated messages",
+          "through": "8 per second per IP"
+        },
+        {
           "doc_key": "coinbase_ws_overview",
           "sha256": "6afbd2e6a912f69a2186539ed7cbc2cc1649bd1e88abf72145243d4bf2472dea",
           "file": "sources/6afbd2e6a912f69a2186539ed7cbc2cc1649bd1e88abf72145243d4bf2472dea.md",
@@ -305,6 +312,7 @@
       },
       "rule": {
         "kind": "feed_manifest",
+        "unauthenticated_ws_messages_per_sec": 8,
         "rest_host": "api.coinbase.com",
         "public_rest_host": "api.coinbase.com",
         "poll_interval_secs": 30,

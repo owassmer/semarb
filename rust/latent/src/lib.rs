@@ -19,6 +19,7 @@
 //!   counterfactual `Branch` moves without mutating state, and trains on native joint
 //!   payout vectors through `fit_native`.
 
+pub mod discovery;
 mod encode;
 pub mod factor;
 mod fit;

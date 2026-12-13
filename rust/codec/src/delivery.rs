@@ -48,6 +48,9 @@ pub struct Delivery {
 
 impl SessionDecoder {
     pub fn close_stream(&mut self, origin: &str, stream: u64) {
+        if origin == "ibkr" {
+            self.tws_v228.close_stream(stream);
+        }
         if origin == "kalshi" {
             self.kalshi_books.remove(&stream);
             self.kalshi_use_yes_price.remove(&stream);

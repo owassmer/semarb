@@ -1,5 +1,10 @@
-//! Public arithmetic-average observation program. Forecast hypotheses, not
+//! Registered public forecast programs. Both the arithmetic-average measurement
+//! and the native joint model use one issuance and replay path. Forecasts are not
 //! a rule for computing a contractual payment or authority to trade.
+#[cfg(test)]
+mod joint_tests;
+mod rolling;
+
 use crate::Desk;
 use exact::name::{Agreement, Scoped};
 use exact::num::{Mag, PosMag, Sign, Q};
@@ -29,7 +34,7 @@ struct Role {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Program {
+struct AverageProgram {
     schema: u64,
     start_s: u64,
     period_s: u64,
@@ -55,7 +60,7 @@ pub struct Forecast {
     pub observation: Observation,
     pub calibration: TestFamily,
     pub evidence: Vec<u64>,
-    pub probabilities: Vec<Q>,
+    pub(super) prediction: Prediction,
 }
 
 fn ns(s: u64) -> Result<u64, String> {
@@ -89,9 +94,257 @@ pub fn protocol(plan: &[u8; 32], role: &str) -> [u8; 32] {
     sha256_bytes(&pre)
 }
 
+pub(super) enum Prediction {
+    Measured(Vec<Q>),
+    /// Keep the law derived by Latent::conditioned at the same cut.
+    NativeJoint,
+}
+
+pub struct Program {
+    identity: ([u8; 32], u64),
+    source: Source,
+}
+
+enum Source {
+    Average(Box<AverageProgram>),
+    Joint(JointProgram),
+    Rolling(Box<rolling::Schedule>),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JointProgram {
+    schema: u64,
+    risk: String,
+    roles: Vec<JointRole>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JointRole {
+    id: String,
+    windows: Vec<Window>,
+    responses: super::response::Design,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Window {
+    from_ns: u64,
+    before_ns: u64,
+    domain: NativeDomain,
+    hypotheses: Vec<Hypothesis>,
+}
+
 impl Program {
-    pub(super) fn role_count(&self)->usize {self.roles.len()}
     pub fn parse(bytes: &[u8]) -> Result<Self, String> {
+        #[derive(Deserialize)]
+        struct Header {
+            schema: u64,
+        }
+        let h: Header = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        let source = match h.schema {
+            1 => Source::Average(Box::new(AverageProgram::parse(bytes)?)),
+            2 => Source::Joint(JointProgram::parse(bytes)?),
+            3 => Source::Rolling(Box::new(rolling::Schedule::parse(bytes)?)),
+            _ => return Err("unknown forecast schedule schema".into()),
+        };
+        Ok(Self {
+            source,
+            identity: (
+                sha256_bytes(bytes),
+                u64::try_from(bytes.len()).map_err(|e| e.to_string())?,
+            ),
+        })
+    }
+    pub(super) fn role_count(&self) -> usize {
+        match &self.source {
+            Source::Average(p) => p.roles.len(),
+            Source::Joint(p) => p.roles.len(),
+            Source::Rolling(_) => 1,
+        }
+    }
+    pub(super) fn responses(self, role: &str) -> Result<Option<super::response::Design>, String> {
+        match self.source {
+            Source::Average(p) if p.roles.iter().any(|r| r.id == role) => Ok(p.responses),
+            Source::Average(_) => Err("unregistered measurement role".into()),
+            Source::Rolling(p) => p.menu(role).map(Some),
+            Source::Joint(p) => p
+                .roles
+                .into_iter()
+                .find(|r| r.id == role)
+                .map(|r| Some(r.responses))
+                .ok_or_else(|| "unregistered joint role".into()),
+        }
+    }
+    pub fn derive(
+        &self,
+        desk: &Desk,
+        reference: ([u8; 32], u64),
+        role_id: &str,
+        code: &[u8],
+        previous: Option<[u8; 32]>,
+    ) -> Result<Forecast, String> {
+        if self.identity != reference {
+            return Err("foreign observation program".into());
+        }
+        match &self.source {
+            Source::Average(p) => p.derive(desk, reference, role_id, code, previous),
+            Source::Joint(p) => p.derive(desk, reference, role_id, code, previous),
+            Source::Rolling(p) => p.derive(desk, reference, role_id, Some(code), previous),
+        }
+    }
+    pub(super) fn check_population(
+        &self,
+        w: &super::calibration::ShadowAssessment,
+    ) -> Result<(), String> {
+        match &self.source {
+            Source::Average(p) => p.check_population(w),
+            Source::Rolling(p) => p.check_population(w, self.identity),
+            Source::Joint(p) => {
+                let obs = w
+                    .current
+                    .manifest
+                    .observation
+                    .as_ref()
+                    .ok_or("no observation")?;
+                let role = p.role(&obs.role)?;
+                for (i, issue) in w
+                    .history
+                    .iter()
+                    .map(|s| &s.issue)
+                    .chain(std::iter::once(&w.current))
+                    .enumerate()
+                {
+                    let m = &issue.manifest;
+                    let registered = role.windows.get(i).ok_or("extra joint issue")?;
+                    let o = m.observation.as_ref().ok_or("missing joint registration")?;
+                    if (o.plan_sha256, o.plan_bytes) != self.identity
+                        || o.role != role.id
+                        || m.domain != registered.domain
+                        || o.before_ns != registered.before_ns
+                        || issue.wall_ns < registered.from_ns
+                        || issue.wall_ns >= registered.before_ns
+                    {
+                        return Err("missing, substituted or mistimed joint issue".into());
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl JointProgram {
+    fn parse(bytes: &[u8]) -> Result<Self, String> {
+        let p: Self = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        let risk = number(&p.risk)?;
+        if p.schema != 2
+            || p.roles.is_empty()
+            || !risk.is_positive()
+            || !Q::one().sub(&risk).is_positive()
+        {
+            return Err("invalid joint risk or population".into());
+        }
+        let mut ids = BTreeSet::new();
+        for role in &p.roles {
+            if role.id.is_empty()
+                || !ids.insert(&role.id)
+                || role.windows.is_empty()
+                || role
+                    .windows
+                    .windows(2)
+                    .any(|w| w[0].before_ns > w[1].from_ns)
+            {
+                return Err("ambiguous joint schedule".into());
+            }
+            let family = &role.windows[0].hypotheses;
+            if family.is_empty() || family.windows(2).any(|h| h[0].id >= h[1].id) {
+                return Err("unordered joint hypotheses".into());
+            }
+            for w in &role.windows {
+                w.domain.payouts()?;
+                if w.from_ns >= w.before_ns
+                    || !w
+                        .hypotheses
+                        .iter()
+                        .map(|h| h.id)
+                        .eq(family.iter().map(|h| h.id))
+                    || w.hypotheses.iter().any(|h| {
+                        h.vertices.is_empty()
+                            || h.e.len() != w.domain.rows.len()
+                            || h.vertices.iter().any(|v| v.len() != w.domain.rows.len())
+                    })
+                {
+                    return Err("invalid joint window or calibration coordinates".into());
+                }
+            }
+        }
+        Ok(p)
+    }
+    fn role(&self, id: &str) -> Result<&JointRole, String> {
+        self.roles
+            .iter()
+            .find(|r| r.id == id)
+            .ok_or_else(|| "foreign joint role".into())
+    }
+    fn derive(
+        &self,
+        desk: &Desk,
+        reference: ([u8; 32], u64),
+        id: &str,
+        code: &[u8],
+        previous: Option<[u8; 32]>,
+    ) -> Result<Forecast, String> {
+        let role = self.role(id)?;
+        let view = desk.view();
+        let now = view.last_stamp().ok_or("missing issue clock")?.wall_ns;
+        let (i, w) = role
+            .windows
+            .iter()
+            .enumerate()
+            .find(|(_, w)| w.from_ns <= now && now < w.before_ns)
+            .ok_or("no current joint window")?;
+        if (i == 0) != previous.is_none() {
+            return Err("disconnected joint population".into());
+        }
+        let blobs = desk.blob_store();
+        let corpus = Corpus::from_view_with_loader(view, |digest| blobs.get_verified(digest))?;
+        let domain = crate::economic::shadow::native_domain(view, &corpus, &w.domain)?;
+        if domain != w.domain
+            || domain
+                .claims()
+                .next()
+                .is_none_or(|claim| claim.id().code() != code)
+        {
+            return Err("changed joint domain or foreign anchor".into());
+        }
+        for claim in domain.claims() {
+            if w.before_ns > close(view, &claim)? || view.payout_fix(&claim).is_some() {
+                return Err("joint window outlives an open claim".into());
+            }
+        }
+        let evidence = role.responses.book_evidence(view, &domain)?;
+        Ok(Forecast {
+            domain,
+            observation: Observation {
+                plan_sha256: reference.0,
+                plan_bytes: reference.1,
+                role: id.to_owned(),
+                before_ns: w.before_ns,
+            },
+            calibration: TestFamily {
+                protocol: protocol(&reference.0, id),
+                risk: self.risk.clone(),
+                previous,
+                hypotheses: w.hypotheses.clone(),
+            },
+            prediction: Prediction::NativeJoint,
+            evidence,
+        })
+    }
+}
+
+impl AverageProgram {
+    fn parse(bytes: &[u8]) -> Result<Self, String> {
         let p: Self = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         let mut ids = BTreeSet::new();
         if p.schema != 1
@@ -320,7 +573,9 @@ impl Program {
         let domain =
             crate::economic::shadow::native_domain(view, &Corpus::from_view(view), &proposal)?;
         if let Some(design) = &self.responses {
-            design.check(view, &domain)?;
+            evidence.extend(design.book_evidence(view, &domain)?);
+            evidence.sort_unstable();
+            evidence.dedup();
         }
         let observation = Observation {
             plan_sha256: reference.0,
@@ -333,7 +588,7 @@ impl Program {
             observation,
             calibration,
             evidence,
-            probabilities: law(&mixture).to_vec(),
+            prediction: Prediction::Measured(law(&mixture).to_vec()),
         })
     }
 }

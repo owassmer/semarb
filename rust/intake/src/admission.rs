@@ -6,9 +6,8 @@ use crate::execution::{DecisionKey, Manifest};
 use crate::forecast::number;
 use codec::order_wire::{decode_order_wire, OrderQtyWire};
 use exact::certificate::Verdict;
-use exact::conservation::{remaining_commitment, sum_postings};
+use exact::conservation::sum_postings;
 use exact::funding::{binary_order_debit, Funded, LossRoom, OrderSpec};
-use exact::liquidity::RouteUse;
 use exact::name::{Agreement, Scoped};
 use exact::num::{Cmp, Mag, Q};
 use exact::opt::Opt;
@@ -20,6 +19,9 @@ use tape::blob::sha256_bytes;
 use view::{scoped_key, EndpointDecision, View};
 
 pub const PROTOCOL: &str = "semarb-admission-v1";
+
+mod keeper;
+pub use keeper::keeper_receipt;
 
 /// Only from immutable evidence. Run, tape, executable digest, word and the
 /// actual WAL envelope are additionally checked by the serial owner.
@@ -124,7 +126,7 @@ fn current(
     leg: usize,
     wal: Option<u64>,
 ) -> Result<(), String> {
-    let (cut, mut previous) = match receipt {
+    let (cut, previous) = match receipt {
         Some(k) if k.cut <= k.seq && k.seq < view.cut_u64() => (k.cut, k.seq),
         Some(_) => return Err("decision outside current prefix".into()),
         None => (view.cut_u64(), view.cut_u64()),
@@ -153,6 +155,74 @@ fn current(
     {
         return Err("unbound policy cut, arm, roster or improvement".into());
     }
+    if m.legs.iter().any(|leg| !word.acting.contains(&leg.origin)) {
+        return Err("unauthorized roster origin".into());
+    }
+    let asset = &word.bound_asset;
+    let (principal, losses) = native(
+        view,
+        m,
+        Market {
+            asset,
+            evidence_cut: c.evidence_cut,
+            books: &c.books,
+            wires: &c.wires,
+            term_ids: &c.term_ids,
+            valid_before_wall_ns: c.valid_before_wall_ns,
+        },
+        receipt,
+        leg,
+        wal,
+        previous,
+    )?;
+    view.check_shared_allocation(&m.legs[leg].origin, asset, &principal, &losses)?;
+    if !matches!(
+        view.check_loss_room(&m.legs[leg].origin, asset, &losses),
+        Some(LossRoom::Within { .. })
+    ) {
+        return Err("remaining basket loss shortfall".into());
+    }
+    Ok(())
+}
+
+/// Read-only economics have no word, run certificate or spend capability.
+/// All market, keeper, native-wire and depth checks are shared with custody.
+pub struct Market<'a> {
+    pub asset: &'a exact::name::Asset,
+    pub evidence_cut: u64,
+    pub valid_before_wall_ns: u64,
+    pub wires: &'a [Value],
+    pub books: &'a [u64],
+    pub term_ids: &'a [Vec<String>],
+}
+
+/// Gross principal and loss required for a fresh roster, before operator limits.
+pub fn requirements(view: &View, m: &Manifest, c: Market<'_>) -> Result<(Q, Q), String> {
+    m.validate()?;
+    let n = m.legs.len();
+    if c.evidence_cut > view.cut_u64()
+        || c.books.len() != n
+        || c.wires.len() != n
+        || c.term_ids.len() != n
+    {
+        return Err("invalid native roster".into());
+    }
+    native(view, m, c, None, 0, None, view.cut_u64())
+}
+
+fn native(
+    view: &View,
+    m: &Manifest,
+    c: Market<'_>,
+    receipt: Option<&DecisionKey>,
+    leg: usize,
+    wal: Option<u64>,
+    mut previous: u64,
+) -> Result<(Q, Q), String> {
+    let cut = match receipt {
+        Some(r) => r.cut,
+        None => view.cut_u64(),
+    };
     let now = view.last_stamp().ok_or("no tape stamp")?;
     let margin = view.clock_uncertainty_ns().ok_or("no clock bound")?;
     if now
@@ -178,7 +248,7 @@ fn current(
     }) {
         return Err("governing evidence changed".into());
     }
-    let asset = &word.bound_asset;
+    let asset = c.asset;
     // The release objective has one explicit native numeraire. Every pool in
     // that denominator is rechecked. Foreign segregated wallets are not added
     // to it, and a foreign liability or shared margin is not free collateral.
@@ -206,12 +276,8 @@ fn current(
             }
             continue;
         }
-        let coverage = view.keeper_coverage(&ledger.origin, &ledger.account, asset);
-        if coverage.total.is_none_or(|t| t >= cut)
-            || coverage.available.is_none_or(|t| t >= cut)
-            || coverage.inventory.is_none_or(|t| t >= cut)
-            || (ledger.attested_hold.is_some() && coverage.hold.is_none_or(|t| t >= cut))
-            || view.account_terms_changed_since(&ledger.origin, &ledger.account, c.evidence_cut)
+        keeper::check(view, ledger, cut)?;
+        if view.account_terms_changed_since(&ledger.origin, &ledger.account, c.evidence_cut)
             || ledger.evidence_cut >= cut
             || ledger.postings.values().any(|p| p.cut >= cut)
             || ledger.fills.values().any(|p| p.cut >= cut)
@@ -231,14 +297,7 @@ fn current(
                         })
             })
         {
-            return Err("changed or uncovered native pool".into());
-        }
-        production(view, &ledger.origin, &ledger.account)?;
-        if !matches!(
-            view.check_pool_conservation(&ledger.origin, &ledger.account, asset),
-            Verdict::Established { .. }
-        ) {
-            return Err("unconserved native pool".into());
+            return Err("native pool changed since valuation".into());
         }
     }
     for ((o, a), positions) in view.all_account_positions() {
@@ -253,7 +312,15 @@ fn current(
             return Err("changed or unconverted position exposure".into());
         }
     }
-    let inventory = view.liquidity_inventory(&at);
+    let mut roster = Vec::new();
+    for (entry, v) in m.legs.iter().zip(c.wires) {
+        let wire = decode_order_wire(&entry.origin, &v["body"], view)?;
+        let listing = view
+            .resolved_listing_by_code(&entry.origin, &wire.listing_code)
+            .ok_or("missing listing")?;
+        roster.push((entry.origin.clone(), listing.agreement));
+    }
+    let inventory = view::liquidity::LiquidityInventory::for_orders(view, &at, roster);
     let existing = view::liquidity::reserved_uses(view, &inventory).map_err(|e| e.to_string())?;
     let mut proposed = Vec::new();
     let mut pending = BTreeMap::<(&str, &str), Vec<Q>>::new();
@@ -262,12 +329,11 @@ fn current(
     let mut targets = BTreeMap::new();
     let spent = leg + usize::from(wal.is_some());
     let mut principal = Vec::new();
-    for (i, (entry, v)) in m.legs.iter().zip(&c.wires).enumerate() {
+    for (i, (entry, v)) in m.legs.iter().zip(c.wires).enumerate() {
         let o = entry.origin.as_str();
         let a = entry.account.as_str();
         let id = format!("{}-{i}", m.prefix);
         if !seen.insert(&entry.id)
-            || !word.acting.iter().any(|s| s == o)
             || view.is_in_maintenance(o)
             || view.account(o, a, asset).is_none()
             || sha256_bytes(&serde_json::to_vec(v).map_err(|e| e.to_string())?) != entry.wire_sha256
@@ -287,11 +353,19 @@ fn current(
         let listing = view
             .resolved_listing_by_code(o, &wire.listing_code)
             .ok_or("missing listing")?;
-        let book = view
-            .book(o, &listing.agreement)
+        let source = view
+            .execution_book(o, &listing.agreement, &at)
             .ok_or("missing active book")?;
         if c.books[i] >= c.evidence_cut
-            || book.cut != c.books[i]
+            || source.authority.cut != c.books[i]
+            || source.mirror.as_ref().is_some_and(|m| {
+                m.records.is_empty()
+                    || !m.records.iter().all(|r| prior(r, c.evidence_cut))
+                    || view.listing(&m.canonical_listing).is_none_or(|l| {
+                        !l.obligations.is_empty()
+                            || !l.records.iter().all(|r| prior(r, c.evidence_cut))
+                    })
+            })
             || view.payout_fix(&listing.agreement).is_some()
             || !listing.obligations.is_empty()
             || !listing.records.iter().all(|r| prior(r, c.evidence_cut))
@@ -303,17 +377,34 @@ fn current(
             || t.short_unbounded
             || t.term_ids_used != c.term_ids[i]
             || t.term_ids_used.is_empty()
-            || t.term_ids_used.iter().any(|id| {
-                let records = view.venue_term_records(o, id);
-                records.is_empty()
-                    || !records.iter().all(|r| prior(r, c.evidence_cut))
-                    || view
-                        .venue_terms()
-                        .get(&(o.to_owned(), id.clone()))
-                        .is_none_or(|term| view.retained_governing_source(term).is_none())
-            })
         {
-            return Err("unsupported or changed funding law".into());
+            return Err(format!(
+                "changed funding law at leg {i}: {:?} vs {:?}",
+                t.term_ids_used, c.term_ids[i]
+            ));
+        }
+        for id in &t.term_ids_used {
+            let records = view.venue_term_records(o, id);
+            if records.is_empty() || !records.iter().all(|r| prior(r, c.evidence_cut)) {
+                return Err(format!("missing or changed funding term {o}/{id}"));
+            }
+            let term = view
+                .venue_terms()
+                .get(&(o.to_owned(), id.clone()))
+                .ok_or_else(|| format!("missing funding law {o}/{id}"))?;
+            // The pinned worker recompiled and reproduced every addressed
+            // passage. Custody compares physical versions and their cuts, not
+            // text offsets interpreted against an arbitrary binary encoding.
+            if term.provenance.is_empty()
+                || term.provenance.iter().any(|citation| {
+                    view.term_publication(citation)
+                        .is_none_or(|r| r.observed_cut >= c.evidence_cut)
+                })
+            {
+                return Err(format!(
+                    "unbound or superseded funding publication {o}/{id}"
+                ));
+            }
         }
         let OrderQtyWire::ContractsAtLimit {
             qty, limit_price, ..
@@ -328,16 +419,17 @@ fn current(
         {
             return Err("off-grid execution".into());
         }
-        let buy = wire.side == Side::Buy;
-        let side_key = (o, scoped_key(listing.agreement.id()), buy);
+        let (physical_side, physical_limit) = source.canonical(wire.side, &limit_price);
+        let buy = physical_side == Side::Buy;
+        let side_key = (o, scoped_key(source.authority.listing.id()), buy);
         if targets
-            .insert(side_key.clone(), limit_price.clone())
+            .insert(side_key.clone(), physical_limit.clone())
             .is_some()
             || targets.get(&(o, side_key.1, !buy)).is_some_and(|opp| {
                 if buy {
-                    limit_price.compare(opp) != Cmp::Less
+                    physical_limit.compare(opp) != Cmp::Less
                 } else {
-                    limit_price.compare(opp) != Cmp::Greater
+                    physical_limit.compare(opp) != Cmp::Greater
                 }
             })
         {
@@ -368,6 +460,10 @@ fn current(
         {
             return Err("underfunded wire".into());
         }
+        let (uses, claim) = crate::liquidity::project(view, &inventory, o, &v["body"])?;
+        if claim.evidence_seqs.iter().any(|s| s.0 >= cut) {
+            return Err("changed mirrored resource".into());
+        }
         let rk = (o.to_owned(), a.to_owned(), id.clone());
         pending.entry((o, a)).or_default();
         if i < spent {
@@ -380,6 +476,12 @@ fn current(
                 .liquidity_reservations()
                 .get(&rk)
                 .ok_or("spent leg lacks depth binding")?;
+            if reservation.cut <= previous
+                || reservation.cut > seq
+                || reservation.uses != claim.reservation.uses
+            {
+                return Err("spent reserve no longer matches the economic wire".into());
+            }
             let k = receipt.ok_or("spent leg needs receipt")?;
             let link = crate::execution::Link {
                 schema: 1,
@@ -390,6 +492,14 @@ fn current(
             };
             let meta = serde_json::json!({"method":method,"target":target,"body":v["body"],"liquidity":codec::liquidity::encode_reservation(reservation)?,"economic_decision":link});
             let raw = serde_json::to_vec(&meta).map_err(|e| e.to_string())?;
+            let pinned = view.governing_sources_for_terms(o, &c.term_ids[i]);
+            if pinned.is_empty()
+                || pinned
+                    .iter()
+                    .any(|source| !r.governing_term_sources.contains(source))
+            {
+                return Err("spent leg lacks original funding publication".into());
+            }
             if r.body_sha256.as_ref() != Some(&view::source::sha256_digest(&raw))
                 || r.body_bytes != u64::try_from(raw.len()).map_err(|e| e.to_string())?
                 || matches!(
@@ -440,59 +550,7 @@ fn current(
         principal.push(debit.clone());
         pending.entry((o, a)).or_default().push(debit);
         losses.push(loss);
-        let mut routes = inventory
-            .routes_for(o, &listing.agreement)
-            .filter(|r| r.key.side == wire.side)
-            .collect::<Vec<_>>();
-        routes.sort_by(|x, y| {
-            let order = match x.key.price.compare(&y.key.price) {
-                Cmp::Equal => std::cmp::Ordering::Equal,
-                Cmp::Less => std::cmp::Ordering::Less,
-                Cmp::Greater => std::cmp::Ordering::Greater,
-            };
-            if buy {
-                order
-            } else {
-                order.reverse()
-            }
-        });
-        if !inventory.has_native_book(o, &listing.agreement)
-            || inventory
-                .obligations
-                .iter()
-                .any(|r| r.origin == o && r.listing == listing.agreement)
-        {
-            return Err("uncovered resource".into());
-        }
-        let mut left = qty;
-        for r in routes {
-            if left.is_zero()
-                || (if buy {
-                    r.key.price.compare(&limit_price) == Cmp::Greater
-                } else {
-                    r.key.price.compare(&limit_price) == Cmp::Less
-                })
-            {
-                break;
-            }
-            if r.authoritative.cut >= cut || !r.records.iter().all(|s| prior(s, cut)) {
-                return Err("changed mirrored resource".into());
-            }
-            let take = left.min(
-                &inventory
-                    .route_capacity(r.id)
-                    .ok_or("missing route capacity")?
-                    .capacity,
-            );
-            let Verdict::Established { checked } = remaining_commitment(&left, &take) else {
-                return Err("route debit invalid".into());
-            };
-            left = checked;
-            proposed.push(RouteUse {
-                route_id: r.id,
-                quantity: take,
-            });
-        }
+        proposed.extend(uses);
     }
     if !matches!(
         view::liquidity::check_inventory_uses(
@@ -513,17 +571,5 @@ fn current(
             return Err("remaining basket cash shortfall".into());
         }
     }
-    view.check_shared_allocation(
-        &m.legs[leg].origin,
-        asset,
-        &sum_postings(&principal),
-        &sum_postings(&losses),
-    )?;
-    if !matches!(
-        view.check_loss_room(&m.legs[leg].origin, asset, &sum_postings(&losses)),
-        Some(LossRoom::Within { .. })
-    ) {
-        return Err("remaining basket loss shortfall".into());
-    }
-    Ok(())
+    Ok((sum_postings(&principal), sum_postings(&losses)))
 }

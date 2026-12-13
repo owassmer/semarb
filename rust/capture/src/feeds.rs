@@ -16,6 +16,8 @@
 //!    multi-leg `BAG`), and permanent `Direction::Out` subscription recording for exact replay
 //!    equivalence.
 
+pub mod ibkr_public;
+mod lines;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io;
@@ -939,6 +941,9 @@ pub fn run_rest_manifest_poller(
     governing: Arc<GoverningQueue>,
     stop: StopSignal,
 ) {
+    if manifest.rest_endpoints.iter().any(|ep| ep.channel == ibkr_public::CATALOG) {
+        return ibkr_public::run(origin, stream_id, manifest, writer, trust, governor, stop);
+    }
     let account = creds.account_id(&origin).to_owned();
     let authed = creds.get(&origin).is_some();
     let primary_host = match host_override {
@@ -1710,6 +1715,8 @@ fn send_ws_init(
     stop: &StopSignal,
     creds: &Credentials,
     authed: bool,
+    governor: &RateGovernor,
+    budget: &Messages,
     cmd_id: &mut u64,
 ) -> Result<(), String> {
     let mut channels: Vec<&str> = spec.global_channels.iter().map(String::as_str).collect();
@@ -1721,6 +1728,19 @@ fn send_ws_init(
     if channels.is_empty() {
         return Ok(());
     }
+    let permit = || -> Result<(), String> {
+        if let Some(key) = &budget.key {
+            governor
+                .acquire(
+                    key,
+                    Priority::LiveDiscovery,
+                    stop,
+                    Some(Instant::now() + CONNECT_TIMEOUT),
+                )
+                .map_err(|e| format!("ws init quota: {e:?}"))?;
+        }
+        Ok(())
+    };
     match &spec.grammar {
         WsSubscribeGrammar::JsonCmdParams {
             extra_params,
@@ -1747,6 +1767,7 @@ fn send_ws_init(
             });
             *cmd_id += 1;
             let text = msg.to_string();
+            permit()?;
             ws.send_text_nonblocking_safe(&text)
                 .map_err(|e| format!("ws send init: {e}"))?;
             record_ws_out(
@@ -1776,6 +1797,7 @@ fn send_ws_init(
                 let sub = json!({ "subscribe": Value::Object(inner) });
                 *cmd_id += 1;
                 let text = sub.to_string();
+                permit()?;
                 ws.send_text_nonblocking_safe(&text)
                     .map_err(|e| format!("ws send init: {e}"))?;
                 record_ws_out(
@@ -1803,6 +1825,7 @@ fn send_ws_init(
                         sub["jwt"] = json!(tok);
                     }
                 }
+                permit()?;
                 ws.send_text_nonblocking_safe(&sub.to_string())
                     .map_err(|e| format!("ws send init: {e}"))?;
                 record_ws_out(
@@ -1905,12 +1928,31 @@ fn subscription_reply(
     }
 }
 
+#[derive(Default)]
+struct Messages {
+    key: Option<String>,
+    sent: usize,
+    chunk: Vec<String>,
+    retry: Option<Instant>,
+}
+impl Messages {
+    fn delay(&self, governor: &RateGovernor) -> Option<Duration> {
+        self.key
+            .as_ref()
+            .and_then(|key| governor.try_acquire(key, Priority::HistoryBackfill))
+    }
+}
+enum SyncStep {
+    Current,
+    Sent,
+    Wait(Duration),
+}
+
 /// Send at most ONE chunk of subscription additions or removals so the caller returns immediately
 /// to the `poll(2)` reactor to drain server acks and initial snapshots (eliminating Kalshi
 /// `code: 25` subscription buffer overflows without multiplying TCP sockets).
 ///
-/// Returns `Ok(true)` if a chunk was transmitted (caller sets `in_flight_sub_since` and keeps
-/// `sync_pending = true`), or `Ok(false)` when `subscribed` matches `live_set`.
+/// A delayed grant is not an acknowledgement. Preserve partial multi-channel sends.
 #[allow(clippy::too_many_arguments)]
 fn sync_ws_symbol_diff(
     ws: &mut WsConnection,
@@ -1928,9 +1970,11 @@ fn sync_ws_symbol_diff(
     ob_sid: Option<u64>,
     cmd_id: &mut u64,
     subs_sent: &mut usize,
-) -> Result<bool, String> {
+    governor: &RateGovernor,
+    budget: &mut Messages,
+) -> Result<SyncStep, String> {
     if !spec.uses_discovered_symbols {
-        return Ok(false);
+        return Ok(SyncStep::Current);
     }
     // Never exceed the active subscription quota while recycling a slot.
     // An endpoint lacking incremental delete must retire its old connection.
@@ -1944,6 +1988,9 @@ fn sync_ws_symbol_diff(
             },
         ) = (ob_sid, &spec.grammar)
         {
+            if let Some(wait) = budget.delay(governor) {
+                return Ok(SyncStep::Wait(wait));
+            }
             let remove: Vec<_> = subscribed
                 .difference(live_set)
                 .take(spec.chunk_size.max(1))
@@ -1966,12 +2013,15 @@ fn sync_ws_symbol_diff(
             for s in remove {
                 subscribed.remove(&s);
             }
-            return Ok(true);
+            return Ok(SyncStep::Sent);
         }
         return Err("subscription removal requires reconnect".to_owned());
     }
     let to_add: Vec<String> = live_set.difference(subscribed).cloned().collect();
     let chunk_size = spec.chunk_size.max(1);
+    if budget.sent > 0 && to_add.chunks(chunk_size).next() != Some(budget.chunk.as_slice()) {
+        return Err("subscription changed during partial send".to_owned());
+    }
     if !to_add.is_empty() {
         let channels_per_chunk = match &spec.grammar {
             WsSubscribeGrammar::JsonCmdParams { .. } => 1usize,
@@ -1982,7 +2032,9 @@ fn sync_ws_symbol_diff(
                 symbol_channels, ..
             } => symbol_channels.len(),
         };
-        let msgs_needed = to_add.len().div_ceil(chunk_size) * channels_per_chunk;
+        let msgs_needed = (to_add.len().div_ceil(chunk_size) * channels_per_chunk)
+            .checked_sub(budget.sent)
+            .ok_or("invalid channel progress")?;
         if let Some(max_subs) = spec.max_subs_per_connection {
             if *subs_sent + msgs_needed > max_subs {
                 return Err("ws subscription budget requires consolidated reconnect".to_owned());
@@ -1998,9 +2050,12 @@ fn sync_ws_symbol_diff(
             ..
         } => {
             if (*symbol_requires_auth && !authed) || symbol_channels.is_empty() {
-                return Ok(false);
+                return Ok(SyncStep::Current);
             }
             if let Some(chunk) = to_add.chunks(chunk_size).next() {
+                if let Some(wait) = budget.delay(governor) {
+                    return Ok(SyncStep::Wait(wait));
+                }
                 let mut params = serde_json::Map::new();
                 params.insert("channels".to_owned(), json!(symbol_channels));
                 params.insert(symbol_field.clone(), json!(chunk));
@@ -2023,12 +2078,14 @@ fn sync_ws_symbol_diff(
                     account,
                     text.into_bytes(),
                 );
+                budget.sent = 0;
+                budget.chunk.clear();
                 for s in chunk {
                     subscribed.insert(s.clone());
                 }
-                return Ok(true);
+                return Ok(SyncStep::Sent);
             }
-            Ok(false)
+            Ok(SyncStep::Current)
         }
         WsSubscribeGrammar::NestedSubscribeObject {
             type_field,
@@ -2037,10 +2094,13 @@ fn sync_ws_symbol_diff(
             ..
         } => {
             if symbol_channels.is_empty() {
-                return Ok(false);
+                return Ok(SyncStep::Current);
             }
             if let Some(chunk) = to_add.chunks(chunk_size).next() {
-                for ch in symbol_channels {
+                for ch in symbol_channels.iter().skip(budget.sent) {
+                    if let Some(wait) = budget.delay(governor) {
+                        return Ok(SyncStep::Wait(wait));
+                    }
                     let mut inner = serde_json::Map::new();
                     inner.insert(
                         "requestId".to_owned(),
@@ -2052,6 +2112,10 @@ fn sync_ws_symbol_diff(
                     *cmd_id += 1;
                     *subs_sent += 1;
                     let text = msg.to_string();
+                    if budget.sent == 0 {
+                        budget.chunk = chunk.to_vec();
+                    }
+                    budget.sent += 1;
                     ws.send_text_nonblocking_safe(&text)
                         .map_err(|e| format!("ws send add: {e}"))?;
                     record_ws_out(
@@ -2064,26 +2128,31 @@ fn sync_ws_symbol_diff(
                         text.into_bytes(),
                     );
                 }
+                budget.sent = 0;
+                budget.chunk.clear();
                 for s in chunk {
                     subscribed.insert(s.clone());
                 }
-                return Ok(true);
+                return Ok(SyncStep::Sent);
             }
-            Ok(false)
+            Ok(SyncStep::Current)
         }
         WsSubscribeGrammar::TypedChannelEnvelope {
             symbol_field,
             symbol_channels,
         } => {
             if symbol_channels.is_empty() {
-                return Ok(false);
+                return Ok(SyncStep::Current);
             }
             let need_jwt = matches!(
                 spec.auth_mode,
                 WsAuthMode::PerMessageJwt | WsAuthMode::RequiredPerMessageJwt
             );
             if let Some(chunk) = to_add.chunks(chunk_size).next() {
-                for ch in symbol_channels {
+                for ch in symbol_channels.iter().skip(budget.sent) {
+                    if let Some(wait) = budget.delay(governor) {
+                        return Ok(SyncStep::Wait(wait));
+                    }
                     let mut redacted = serde_json::Map::new();
                     redacted.insert("type".to_owned(), json!("subscribe"));
                     redacted.insert(symbol_field.clone(), json!(chunk));
@@ -2095,6 +2164,10 @@ fn sync_ws_symbol_diff(
                         }
                     }
                     *subs_sent += 1;
+                    if budget.sent == 0 {
+                        budget.chunk = chunk.to_vec();
+                    }
+                    budget.sent += 1;
                     ws.send_text_nonblocking_safe(&Value::Object(sub).to_string())
                         .map_err(|e| format!("ws send add: {e}"))?;
                     record_ws_out(
@@ -2107,17 +2180,20 @@ fn sync_ws_symbol_diff(
                         Value::Object(redacted).to_string().into_bytes(),
                     );
                 }
+                budget.sent = 0;
+                budget.chunk.clear();
                 for s in chunk {
                     subscribed.insert(s.clone());
                 }
-                return Ok(true);
+                return Ok(SyncStep::Sent);
             }
-            Ok(false)
+            Ok(SyncStep::Current)
         }
     }
 }
 
 struct LiveWsConn {
+    messages: Messages,
     ws: WsConnection,
     _guard: Option<HandleGuard>,
     stream_id: u64,
@@ -2212,6 +2288,13 @@ fn dial_nonblocking_ws(
         None => stream_alloc.fetch_add(1, Ordering::Relaxed),
     };
     let mut cmd_id: u64 = 1;
+    let messages = Messages {
+        key: governor.ws_message_bucket(
+            origin,
+            authed && !matches!(spec.auth_mode, WsAuthMode::None),
+        ),
+        ..Messages::default()
+    };
     send_ws_init(
         &mut ws,
         spec,
@@ -2223,10 +2306,13 @@ fn dial_nonblocking_ws(
         stop,
         creds,
         authed,
+        governor,
+        &messages,
         &mut cmd_id,
     )?;
     let now = Instant::now();
     Ok(LiveWsConn {
+        messages,
         ws,
         _guard: handle_guard,
         stream_id,
@@ -2624,6 +2710,7 @@ pub fn run_dynamic_ws_pool(
         // Only slots whose actual membership changed need to snapshot and diff.
         let sync_now = Instant::now();
         let mut any_in_flight_sub = false;
+        let mut next_permit = Duration::MAX;
         for slot in &mut slots {
             let assignment = WsSlotAssignment::RangeSlot {
                 slot_idx: slot.slot_idx,
@@ -2644,6 +2731,15 @@ pub fn run_dynamic_ws_pool(
                     && (c.sync_pending
                         || c.last_synced_version != slot.revision.load(Ordering::Acquire))
                 {
+                    if let Some(wait) = c
+                        .messages
+                        .retry
+                        .and_then(|at| at.checked_duration_since(sync_now))
+                    {
+                        next_permit = next_permit.min(wait);
+                        continue;
+                    }
+                    c.messages.retry = None;
                     if c.in_flight_sub_since.is_some() {
                         any_in_flight_sub = true;
                     } else {
@@ -2664,13 +2760,20 @@ pub fn run_dynamic_ws_pool(
                             c.ob_sid,
                             &mut c.cmd_id,
                             &mut c.subs_sent,
+                            &governor,
+                            &mut c.messages,
                         ) {
-                            Ok(true) => {
+                            Ok(SyncStep::Wait(wait)) => {
+                                c.messages.retry = Some(Instant::now() + wait);
+                                c.sync_pending = true;
+                                next_permit = next_permit.min(wait);
+                            }
+                            Ok(SyncStep::Sent) => {
                                 c.in_flight_sub_since = Some(Instant::now());
                                 c.sync_pending = true;
                                 any_in_flight_sub = true;
                             }
-                            Ok(false) => {
+                            Ok(SyncStep::Current) => {
                                 c.sync_pending = false;
                                 c.last_synced_version = s_ver;
                             }
@@ -2723,7 +2826,7 @@ pub fn run_dynamic_ws_pool(
             } else {
                 Duration::from_millis(500)
             };
-            match poll.wait_many(&fds, wait_dur) {
+            match poll.wait_many(&fds, wait_dur.min(next_permit)) {
                 Ok((ready_pos, _)) => {
                     let mut ready = vec![false; active_indices.len()];
                     for p in ready_pos {
@@ -2936,7 +3039,9 @@ pub fn run_sharded_ws_worker(
                 }
                 if (conn.sync_pending || conn.last_synced_version != symbol_bus.version())
                     && conn.in_flight_sub_since.is_none()
+                    && conn.messages.retry.is_none_or(|at| Instant::now() >= at)
                 {
+                    conn.messages.retry = None;
                     let (live_set, s_ver) = symbol_bus.global_snapshot(assignment);
                     match sync_ws_symbol_diff(
                         &mut conn.ws,
@@ -2954,12 +3059,18 @@ pub fn run_sharded_ws_worker(
                         conn.ob_sid,
                         &mut conn.cmd_id,
                         &mut conn.subs_sent,
+                        &governor,
+                        &mut conn.messages,
                     ) {
-                        Ok(true) => {
+                        Ok(SyncStep::Wait(wait)) => {
+                            conn.messages.retry = Some(Instant::now() + wait);
+                            conn.sync_pending = true;
+                        }
+                        Ok(SyncStep::Sent) => {
                             conn.in_flight_sub_since = Some(Instant::now());
                             conn.sync_pending = true;
                         }
-                        Ok(false) => {
+                        Ok(SyncStep::Current) => {
                             conn.sync_pending = false;
                             conn.last_synced_version = s_ver;
                         }
@@ -2976,6 +3087,10 @@ pub fn run_sharded_ws_worker(
                 Duration::from_millis(50)
             } else {
                 Duration::from_secs(1)
+            };
+            let poll_wait = match conn.messages.retry {
+                Some(t) => poll_wait.min(t.duration_since(Instant::now())),
+                None => poll_wait,
             };
             let ready = match poll.wait_many(&[fd], poll_wait) {
                 Ok((r, _)) => r,
@@ -3109,7 +3224,14 @@ pub fn run_brokerage_session_worker(
     let mut backoff = Duration::from_secs(3);
     let mdt = match codec::ibkr::MarketDataType::from_i32(i32::from(spec.market_data_type)) {
         Ok(m) => m,
-        Err(_) => codec::ibkr::MarketDataType::Delayed,
+        Err(e) => {eprintln!("capture: {e}"); stop.trigger("invalid market data type");return;}
+    };
+    let demand=match cfg.demand.clone(){
+        None=>None,
+        Some(path)=>match lines::Allocation::watch(path,&spec,stop.clone()){
+            Ok(a)=>Some(a),
+            Err(e)=>{eprintln!("capture: {e}");stop.trigger("invalid broker demand");return;}
+        },
     };
     let refresh_every = Duration::from_secs(spec.refresh_interval_secs.max(10));
 
@@ -3121,7 +3243,7 @@ pub fn run_brokerage_session_worker(
             cfg.minimum,
             cfg.client_id,
             CONNECT_TIMEOUT,
-            Some(HTTP_READ_TIMEOUT),
+            Some(if demand.is_some(){Duration::from_millis(50)}else{HTTP_READ_TIMEOUT}),
             stop.flag(),
             |sock| {
                 handle_guard = Some(stop.register(ShutdownHandle::of(sock)?));
@@ -3142,8 +3264,13 @@ pub fn run_brokerage_session_worker(
         let mut next_req_id: i32 = 100;
         let mut next_whatif_oid: i32 = 1;
         let mut last_poll = Instant::now();
-        let mut depth_subs_active: usize = 0;
-        let mut top_subs_active: usize = 0;
+        let mut lines=lines::Lines::default();
+        let send_lines=|tws:&mut TwsConnection, changes:Result<Vec<codec::ibkr::Request>,String>|{
+            match changes {
+                Ok(requests)=>requests.iter().all(|req|brokerage_send_recorded(tws,&writer,&governor,&stop,&origin,&spec.channel,stream_id,Priority::LiveDiscovery,req)),
+                Err(e)=>{eprintln!("capture: broker subscriptions: {e}"); false}
+            }
+        };
         let mut depth_keys: BTreeSet<(String, String)> = BTreeSet::new();
         let mut subscribed_con_ids: BTreeSet<i32> = BTreeSet::new();
         let mut whatif_done_groups: BTreeSet<(String, String)> = BTreeSet::new();
@@ -3155,6 +3282,11 @@ pub fn run_brokerage_session_worker(
         let mut bag_sent: BTreeSet<String> = BTreeSet::new();
 
         while !stop.is_stopped() {
+            if ready {
+                if let Some(demand)=&demand {
+                    if !send_lines(&mut tws,lines.update(demand,&mut next_req_id)){break;}
+                }
+            }
             if ready && last_poll.elapsed() >= refresh_every {
                 let cancel_req = codec::ibkr::Request::CancelAccountSummary {
                     req_id: summary_req_id,
@@ -3172,10 +3304,9 @@ pub fn run_brokerage_session_worker(
                 ) {
                     break;
                 }
-                let Some(next_sum) = summary_req_id.checked_add(1) else {
-                    break;
-                };
-                summary_req_id = next_sum;
+                summary_req_id = next_req_id;
+                let Some(next) = next_req_id.checked_add(1) else {break;};
+                next_req_id = next;
                 let exec_rid = next_req_id;
                 next_req_id = match next_req_id.checked_add(1) {
                     Some(n) => n,
@@ -3356,6 +3487,11 @@ pub fn run_brokerage_session_worker(
                         req_id, contract, ..
                     }) = codec::ibkr::decode_v228(&frame)
                     {
+                        match lines.resolved(req_id,&contract,&mut next_req_id){
+                            Ok(None)=>{},
+                            Ok(Some(changes))=>{if !send_lines(&mut tws,Ok(changes)){break;} continue;},
+                            Err(e)=>{eprintln!("capture: {e}");break;}
+                        }
                         let Some(query) = req_to_query.get(&req_id).cloned() else {
                             continue;
                         };
@@ -3432,72 +3568,11 @@ pub fn run_brokerage_session_worker(
                             None => true,
                         };
 
-                        if query.subscribe_depth
-                            && suffix_ok
-                            && depth_subs_active < spec.max_depth_subs
-                            && depth_keys.insert((exch.clone(), sym.clone()))
-                        {
-                            let d_rid = next_req_id;
-                            next_req_id += 1;
-                            let depth_contract = codec::ibkr::ContractSpec {
-                                con_id: Some(con_id),
-                                exchange: Some(exch.clone()),
-                                local_symbol: contract.local_symbol.clone(),
-                                symbol: contract.symbol.clone(),
-                                sec_type: contract.sec_type.clone(),
-                                currency: contract.currency.clone(),
-                                ..codec::ibkr::ContractSpec::default()
-                            };
-                            if brokerage_send_recorded(
-                                &mut tws,
-                                &writer,
-                                &governor,
-                                &stop,
-                                &origin,
-                                &spec.channel,
-                                stream_id,
-                                Priority::LiveDiscovery,
-                                &codec::ibkr::Request::ReqMktDepth {
-                                    req_id: d_rid,
-                                    contract: depth_contract,
-                                    num_rows: 10,
-                                    is_smart_depth: false,
-                                },
-                            ) {
-                                depth_subs_active += 1;
-                            }
-                        }
-
-                        if query.subscribe_top && suffix_ok && top_subs_active < spec.max_top_subs {
-                            let m_rid = next_req_id;
-                            next_req_id += 1;
-                            let md_contract = codec::ibkr::ContractSpec {
-                                con_id: Some(con_id),
-                                exchange: Some(exch.clone()),
-                                local_symbol: contract.local_symbol.clone(),
-                                symbol: contract.symbol.clone(),
-                                sec_type: contract.sec_type.clone(),
-                                currency: contract.currency.clone(),
-                                ..codec::ibkr::ContractSpec::default()
-                            };
-                            if brokerage_send_recorded(
-                                &mut tws,
-                                &writer,
-                                &governor,
-                                &stop,
-                                &origin,
-                                &spec.channel,
-                                stream_id,
-                                Priority::LiveDiscovery,
-                                &codec::ibkr::Request::ReqMktData {
-                                    req_id: m_rid,
-                                    contract: md_contract,
-                                    generic_tick_list: "233".to_owned(),
-                                    snapshot: false,
-                                },
-                            ) {
-                                top_subs_active += 1;
-                            }
+                        if demand.is_none() && suffix_ok {
+                            let mut md_contract = contract.clone();
+                            md_contract.exchange = Some(exch.clone());
+                            let depth = query.subscribe_depth && depth_keys.insert((exch.clone(),sym.clone()));
+                            if !send_lines(&mut tws,lines.discovered(md_contract,query.subscribe_top,depth,&spec,&mut next_req_id)){break;}
                         }
 
                         if query.whatif_preview
@@ -3654,6 +3729,9 @@ pub fn run_brokerage_session_worker(
                     } else if let Ok(msg) = codec::ibkr::decode_v228(&frame) {
                         // Auto-subscribe active contracts exposed via live `Position` or
                         // `OpenOrder` messages (beyond static seed queries).
+                        if let codec::ibkr::TwsMessage::ContractDataEnd{req_id}= &msg {
+                            if lines.unresolved(*req_id){ eprintln!("capture: unresolved broker contract request {req_id}"); }
+                        }
                         let active_contract = match msg {
                             codec::ibkr::TwsMessage::Position { contract, .. } => Some(contract),
                             codec::ibkr::TwsMessage::OpenOrder(oo) if !oo.order.what_if => {
@@ -3712,40 +3790,8 @@ pub fn run_brokerage_session_worker(
                                         }
                                         None => true,
                                     };
-                                if not_expired
-                                    && top_subs_active < spec.max_top_subs
-                                    && subscribed_con_ids.insert(cid)
-                                {
-                                    let m_rid = next_req_id;
-                                    next_req_id += 1;
-                                    let md_contract = codec::ibkr::ContractSpec {
-                                        con_id: Some(cid),
-                                        exchange: c.exchange.or_else(|| Some("SMART".to_owned())),
-                                        local_symbol: c.local_symbol,
-                                        symbol: c.symbol,
-                                        sec_type: c.sec_type,
-                                        currency: c.currency,
-                                        ..codec::ibkr::ContractSpec::default()
-                                    };
-                                    if brokerage_send_recorded(
-                                        &mut tws,
-                                        &writer,
-                                        &governor,
-                                        &stop,
-                                        &origin,
-                                        &spec.channel,
-                                        stream_id,
-                                        Priority::LiveDiscovery,
-                                        &codec::ibkr::Request::ReqMktData {
-                                            req_id: m_rid,
-                                            contract: md_contract,
-                                            generic_tick_list: "233".to_owned(),
-                                            snapshot: false,
-                                        },
-                                    ) {
-                                        top_subs_active += 1;
-                                    }
-                                }
+                                if demand.is_none() && not_expired && subscribed_con_ids.insert(cid)
+                                    && !send_lines(&mut tws,lines.discovered(c,true,false,&spec,&mut next_req_id)) {break;}
                             }
                         }
                     }
@@ -3761,6 +3807,7 @@ pub fn run_brokerage_session_worker(
                 Err(_) => break,
             }
         }
+        record_stream_closed(&writer,&stop,stream_id,&origin,"broker_disconnect");
         drop(handle_guard);
         if !stop.is_stopped() {
             stop.sleep_interruptible(backoff);

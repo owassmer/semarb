@@ -12,7 +12,8 @@ test-fixtures = []
 
 [dependencies]
 exact = { path = "../exact" }
-serde_json = { version = "1", features = ["arbitrary_precision"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision", "raw_value"] }
 view = { path = "../view" }
 
 [lints]

@@ -233,7 +233,7 @@ fn compact(at: &Mag) -> Result<u64, ComparisonFault> {
     }
 }
 
-pub(crate) fn address(passage: &PassageText) -> Result<Value, ComparisonFault> {
+pub fn address(passage: &PassageText) -> Result<Value, ComparisonFault> {
     let original = passage.original();
     let id = original.version.source.id();
     let original = json!([

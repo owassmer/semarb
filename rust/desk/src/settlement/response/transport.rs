@@ -14,6 +14,17 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use tape::blob::sha256_bytes;
 
+/// For feeds without a publisher sequence or sending timestamp, a separate
+/// bound on the probability of delayed, reordered or omitted updates for the
+/// entire intervention. Never substitute this for a broken sequence.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ReceiptClock {
+    pub origins: BTreeSet<String>,
+    pub max_lag_ns: u64,
+    pub violation: String,
+}
+
 /// Upper probabilities of violations, for the WHOLE basket, conditional on
 /// the deciding information. No assumption of independence between events.
 #[derive(Clone, Serialize, Deserialize)]
@@ -23,6 +34,8 @@ pub(crate) struct Transfer {
     pub arrival_ns: u64,
     pub issuer_clock_error_ns: u64,
     pub max_age_ns: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) receipt_clock: Option<ReceiptClock>,
     pub drift: String,
     pub late_or_rejected: String,
     pub displacement: String,
@@ -42,6 +55,20 @@ impl Transfer {
         {
             return Err("invalid transfer horizon or displacement cost".into());
         }
+        if let Some(clock) = &self.receipt_clock {
+            if clock.origins.is_empty()
+                || clock.origins.iter().any(String::is_empty)
+                || clock.max_lag_ns == 0
+                || clock.max_lag_ns > self.max_age_ns
+                || !number(&clock.violation)?.is_positive()
+                || self
+                    .arrival_ns
+                    .checked_add(clock.max_lag_ns)
+                    .is_none_or(|end| end >= h)
+            {
+                return Err("invalid ordered delivery bound".into());
+            }
+        }
         self.discount().map(|_| ())
     }
     pub(crate) fn discount(&self) -> Result<Q, String> {
@@ -52,6 +79,7 @@ impl Transfer {
             &self.unpaid_at_horizon,
         ]
         .into_iter()
+        .chain(self.receipt_clock.iter().map(|c| &c.violation))
         .try_fold(Q::zero(), |a, x| {
             let q = number(x)?;
             if q.is_negative() || q.compare(&Q::one()) == Cmp::Greater {
@@ -114,6 +142,29 @@ pub(crate) struct Transport {
     pub start: u64,
 }
 impl Panel {
+    pub(crate) fn crosses_lease(
+        &self,
+        seq: u64,
+        now: tape::clock::Stamp,
+        through: tape::clock::Stamp,
+        uncertainty: u64,
+    ) -> bool {
+        self.issues.get(&seq).is_some_and(|c| {
+            let crosses = |a: u64, b: u64, end: Option<u64>| {
+                end.is_none_or(|deadline| a < deadline && deadline <= b)
+            };
+            crosses(
+                now.monotonic_ns,
+                through.monotonic_ns,
+                c.start.checked_add(c.transfer.write_ns),
+            ) || through
+                .wall_ns
+                .checked_add(uncertainty)
+                .is_none_or(|latest| {
+                    crosses(now.wall_ns, latest, c.wall.checked_add(c.transfer.write_ns))
+                })
+        })
+    }
     pub fn interrupt(&mut self, cut: u64) -> Result<(), String> {
         for id in std::mem::take(&mut self.active) {
             let cohort = self
@@ -162,7 +213,7 @@ impl Panel {
             .map_err(|e| e.to_string())?;
         let plan = Program::parse(&bytes)?;
         let roles = plan.role_count();
-        let Some(design) = plan.responses else {
+        let Some(design) = plan.responses(&obs.role)? else {
             return Ok(());
         };
         let Some(transfer) = design.transport else {
@@ -242,7 +293,14 @@ impl Panel {
                         {
                             return Err("book changed before publication or issue expired".into());
                         }
-                        let exposure = Exposure::start(desk.view(), &legs, now, until)?.with_clock(
+                        let exposure = Exposure::start_bound(
+                            desk.view(),
+                            &legs,
+                            now,
+                            until,
+                            c.transfer.receipt_clock.as_ref(),
+                        )?
+                        .with_clock(
                             wall,
                             c.run,
                             Exposure::clock_error(desk.view(), c.run),
@@ -388,6 +446,7 @@ mod tests {
             arrival_ns: 4,
             issuer_clock_error_ns: 100,
             max_age_ns: 20_000_000,
+            receipt_clock: None,
             drift: "0.01".into(),
             late_or_rejected: "0.02".into(),
             displacement: "0.01".into(),

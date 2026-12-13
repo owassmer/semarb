@@ -169,10 +169,9 @@ impl<'v> Reservations<'v> {
         view: &'v View,
         basket: &Basket<'_>,
         recorded: &crate::execution::Recorded<'_>,
+        input: &EconomicInput,
     ) -> Result<Self, String> {
-        let at = view.current_utc().ok_or("missing economic clock")?;
-        let input = compile_view(view, &Corpus::from_view(view), &at);
-        Self::bind(view, &input, std::slice::from_ref(basket), Some(recorded))
+        Self::bind(view, input, std::slice::from_ref(basket), Some(recorded))
     }
 
     #[cfg(test)]

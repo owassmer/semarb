@@ -3,7 +3,7 @@
 //! ```text
 //! capture DIRECTORY [--public ORIGIN]... [--key ORIGIN=ID_VAR:KEY_VAR]...
 //!         [--host ORIGIN=HOST]... [--server CHANNEL=HOST]...
-//!         [--tws VERSIONS,MINIMUM,CLIENT_ID]
+//!         [--tws VERSIONS,MINIMUM,CLIENT_ID] [--tws-demand PATH]
 //!         [--stop-file PATH] [--floor BYTES] [--retain-segments N] [--word PATH]
 //! ```
 
@@ -19,7 +19,7 @@ use wire::tls::TrustStore;
 
 const USAGE: &str = "capture DIRECTORY [--public ORIGIN]... [--key ORIGIN=ID_VAR:KEY_VAR]... \
                      [--host ORIGIN=HOST]... [--server CHANNEL=HOST]... \
-                     [--tws VERSIONS,MINIMUM,CLIENT_ID] [--stop-file PATH] \
+                     [--tws VERSIONS,MINIMUM,CLIENT_ID] [--tws-demand PATH] [--stop-file PATH] \
                      [--floor BYTES] [--retain-segments N] [--archive-dir PATH] [--blob-dir PATH] [--word PATH]";
 
 const DEFAULT_FLOOR: u64 = 1_000_000_000;
@@ -33,6 +33,7 @@ fn parse_args() -> Result<CaptureConfig, String> {
     let mut host_overrides: BTreeMap<String, String> = BTreeMap::new();
     let mut server_overrides: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut tws_addr: Option<String> = None;
+    let mut demand = None;
     let mut tws_params: Option<(String, u32, u32)> = None;
     let mut stop_file = None;
     let mut disk_floor_bytes = DEFAULT_FLOOR;
@@ -76,7 +77,9 @@ fn parse_args() -> Result<CaptureConfig, String> {
                     return Err(format!("--server {val} is not CHANNEL=HOST"));
                 };
                 if channel.is_empty() || host.is_empty() {
-                    return Err(format!("--server {val} requires non-empty CHANNEL and HOST"));
+                    return Err(format!(
+                        "--server {val} requires non-empty CHANNEL and HOST"
+                    ));
                 }
                 server_overrides
                     .entry(channel.to_owned())
@@ -88,6 +91,7 @@ fn parse_args() -> Result<CaptureConfig, String> {
                     tws_addr = Some(host.to_owned());
                 }
             }
+            "--tws-demand" => demand = Some(PathBuf::from(val)),
             "--tws" => {
                 let parts: Vec<&str> = val.split(',').collect();
                 let [versions, minimum, client_id] = parts.as_slice() else {
@@ -120,15 +124,20 @@ fn parse_args() -> Result<CaptureConfig, String> {
         }
     }
 
+    if demand.is_some() && tws_addr.is_none() {
+        return Err("--tws-demand requires a TWS server".into());
+    }
     let tws = match (tws_addr, tws_params) {
         (Some(addr), Some((versions, minimum, client_id))) => Some(TwsConfig {
             addr,
+            demand,
             versions,
             minimum,
             client_id,
         }),
         (Some(addr), None) => Some(TwsConfig {
             addr,
+            demand,
             versions: "v228..228 +PACEAPI".to_owned(),
             minimum: 228,
             client_id: 11,

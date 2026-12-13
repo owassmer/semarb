@@ -11,6 +11,7 @@
 //! desk decide TAPE --live [--persist-economic [--dispatch]]
 //! desk decide TAPE [--economic-output PATH] [--persist-economic [--dispatch]] [--policy-output PATH]
 //! desk decide TAPE --shadow-issue SEQ [--shadow-output PATH]
+//! desk shadow TAPE --live [--economic-output NEW_PRIVATE_COMPARISONS]
 //! desk shadow TAPE [--persist-economic] [--shadow-output DIRECTORY]
 //! desk verify-shadow TAPE --shadow-output DIRECTORY
 //! desk verify-economic TAPE [--archive PATH]
@@ -279,7 +280,7 @@ fn run() -> Result<(), String> {
             || min_wall_ns.is_some()
             || keeper_only
             || from_last_began
-            || economic_output.is_some()
+            || (cmd != "shadow" && economic_output.is_some())
             || policy_output.is_some()
             || shadow_output.is_some()
             || out_dir.is_some()
@@ -297,10 +298,20 @@ fn run() -> Result<(), String> {
                 blob_dir.as_deref(),
             )?;
             let mut stdout = std::io::stdout().lock();
-            replay.valuation()?.write_corrections(&mut stdout, true)?;
+            // The alert stream contains only public evidence. Comparing
+            // portfolios consumes keeper data: never send it to stdout.
+            let mut comparisons = economic_output.as_ref().map(|path| {
+                use std::os::unix::fs::OpenOptionsExt;
+                std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)
+            }).transpose().map_err(|e| format!("create private portfolio stream: {e}"))?;
+            let mut bootstrap = true;
             loop {
+                replay.valuation()?.write_corrections(&mut stdout, bootstrap)?;
+                if let Some(sink) = &mut comparisons {
+                    replay.write_portfolios(sink, bootstrap)?;
+                }
+                bootstrap = false;
                 replay.receive_live()?;
-                replay.valuation()?.write_corrections(&mut stdout, false)?;
             }
         }
         return desk::execution::live::serve(
@@ -710,7 +721,7 @@ fn run() -> Result<(), String> {
                     }
                 };
                 println!(
-                    "origin={} account={} asset={} total_cash={} available={} hold={} net_liq={} streams={}/{} fills={} orders={} conflicts={} {status}",
+                    "origin={} account={} asset={} total_cash={} available={} hold={} net_liq={} streams={}/{} fills={} orders={} conflicts={} {status} keeper={}",
                     ledger.origin,
                     ledger.account,
                     asset,
@@ -722,7 +733,8 @@ fn run() -> Result<(), String> {
                     ledger.required_streams.len(),
                     ledger.fills.len(),
                     ledger.orders.len(),
-                    ledger.conflicts.len()
+                    ledger.conflicts.len(),
+                    intake::admission::keeper_receipt(desk.view(), ledger),
                 );
                 if !ledger.conflicts.is_empty()
                     && matches!(ledger.reconcile(), CashCheck::Reconciled { .. })

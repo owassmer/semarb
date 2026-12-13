@@ -167,6 +167,7 @@ pub(crate) fn frontier(
     r: &Responses<'_>,
     p: &Valuation,
     index: usize,
+    recovered: &[(Vec<Q>,Q)],
 ) -> Result<Frontier, String> {
     let action = p.program(index)?.action;
     let env = response::outer::analyze(r, action, p.action_indices[p.hold])?;
@@ -182,8 +183,8 @@ pub(crate) fn frontier(
         p,
         &r.assessment().issue().manifest.domain,
         index,
-        seconds,
-        &opportunity,
+        (seconds,&opportunity),
         env.marginals().map(<[Q]>::to_vec).collect(),
+        recovered,
     )?)
 }

@@ -115,13 +115,10 @@ pub(super) fn checked(
         return Err("different public arm".into());
     }
     let current = cursor.verified_view(key.cut)?;
-    let input = crate::economic::compile_view(
-        current,
-        &reading::corpus::Corpus::from_view(current),
-        &current.current_utc().ok_or("missing clock")?,
-    );
+    // The pinned worker independently reconstructed this complete input
+    // when it replayed the decision. Never substitute another ordinal map.
     let wires = crate::economic::release::Valuation::encode(
-        &input,
+        &active.input,
         current,
         choice,
         &m.prefix,

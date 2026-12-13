@@ -2812,6 +2812,10 @@ fn session_environment_stream_book_retirement_and_flex_cash_report_controls() {
             .is_some(),
         "single-currency BaseCurrency Flex statement MUST establish empty position inventory coverage"
     );
+    let coverage = intake::admission::keeper_receipt(fold.view(), base_ledger);
+    assert_eq!(coverage["history"]["bound_total"], 14);
+    assert_eq!(coverage["covered"]["total"], 14);
+    assert!(coverage["covered"]["available"].is_null());
 
     // 6. Session-stop book retirement control (`delta` #423): live session books active before
     //    `Record::Stopped` MUST retire immediately on `Record::Stopped` while accounts persist.
@@ -2851,6 +2855,38 @@ fn session_environment_stream_book_retirement_and_flex_cash_report_controls() {
             .is_some(),
         "Record::Stopped MUST preserve permanent account ledgers"
     );
+
+    // Two distinct TWS AccountSummary callbacks from the same request.
+    // Even matching values cannot prove a later statement's completeness.
+    for (seq, tag) in [(17, "AvailableFunds"), (18, "TotalCashValue")] {
+        let mut payload = 263u32.to_be_bytes().to_vec();
+        payload.extend([8, 1]);
+        for (key, value) in [(18, "U-BASE"), (26, tag), (34, "59"), (42, "USD")] {
+            payload.extend([key, u8::try_from(value.len()).unwrap()]);
+            payload.extend(value.as_bytes());
+        }
+        let record = Record::Frame {
+            stream_id: 500,
+            origin: "ibkr".to_owned(),
+            channel: "tws/v228".to_owned(),
+            account: "U-BASE".to_owned(),
+            direction: Direction::In,
+            kind: 1,
+            payload,
+        };
+        assert!(fold.take(&Envelope { seq: Seq(seq), stamp: st(seq), record }).decode_error.is_none());
+        let ledger = fold.view().account("ibkr", "U-BASE", &codec::num::usd_asset()).unwrap();
+        let receipt = intake::admission::keeper_receipt(fold.view(), ledger);
+        assert_eq!(receipt["history"]["bound_total"], 14);
+        assert_eq!(receipt["observed"]["available"], 17);
+        assert!(receipt["covered"]["available"].is_null());
+        if seq == 18 {
+            assert_eq!(receipt["observed"]["total"], 18);
+            assert!(receipt["covered"]["total"].is_null());
+            assert_eq!(receipt["conserved"], false);
+            assert_eq!(receipt["required_for_funding"][0], "cash postings and revisions through newer total cash");
+        }
+    }
 }
 
 fn decode_hex(hex: &str) -> Vec<u8> {

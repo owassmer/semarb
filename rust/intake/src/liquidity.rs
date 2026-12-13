@@ -35,9 +35,40 @@ pub fn admit_wire_liquidity(
     let listing = view
         .resolved_listing_by_code(origin, &wire.listing_code)
         .ok_or("liquidity_listing_unestablished")?;
-    let inventory = view.liquidity_inventory(at);
+    let inventory = view::liquidity::LiquidityInventory::for_orders(
+        view,
+        at,
+        [(origin.to_owned(), listing.agreement)],
+    );
     let held = reserved_uses(view, &inventory)
         .map_err(|e| format!("liquidity_reservation_binding:{e:?}"))?;
+    let (proposed, result) = project(view, &inventory, origin, body)?;
+    match check_inventory_uses(&inventory.resources, &inventory.routes, &held, &proposed) {
+        Verdict::Established { .. } => {}
+        Verdict::Refuted { .. } => return Err("liquidity_capacity_exceeded".to_owned()),
+        Verdict::Rejected { .. } => return Err("liquidity_inventory_rejected".to_owned()),
+    }
+    Ok(result)
+}
+
+impl CheckedLiquidity {
+    pub fn encoded(&self) -> Result<Value, String> {
+        codec::liquidity::encode_reservation(&self.reservation)
+    }
+}
+
+/// Bind the native wire to the exact depth that would be consumed. The
+/// callers independently verify it as proposed or already reserved, never both.
+pub(crate) fn project(
+    view: &View,
+    inventory: &view::liquidity::LiquidityInventory,
+    origin: &str,
+    body: &Value,
+) -> Result<(Vec<RouteUse>, CheckedLiquidity), String> {
+    let wire = decode_order_wire(origin, body, view).map_err(str::to_owned)?;
+    let listing = view
+        .resolved_listing_by_code(origin, &wire.listing_code)
+        .ok_or("liquidity_listing_unestablished")?;
     let mut routes: Vec<_> = inventory
         .routes_for(origin, &listing.agreement)
         .filter(|r| r.key.side == wire.side)
@@ -72,13 +103,16 @@ pub fn admit_wire_liquidity(
         OrderQtyWire::RfqQuote { .. } => {
             // Bilateral RFQ quotes respond to an open RFQ rather than consuming displayed CLOB
             // book depth; custody liquidity consumption is verified separately against RFQ capacity.
-            return Ok(CheckedLiquidity {
-                reservation: RecordedLiquidityReservation {
-                    cut: view.cut_u64(),
-                    uses: Vec::new(),
+            return Ok((
+                Vec::new(),
+                CheckedLiquidity {
+                    reservation: RecordedLiquidityReservation {
+                        cut: view.cut_u64(),
+                        uses: Vec::new(),
+                    },
+                    evidence_seqs: Vec::new(),
                 },
-                evidence_seqs: Vec::new(),
-            });
+            ));
         }
     };
     let mut proposed = Vec::new();
@@ -151,18 +185,16 @@ pub fn admit_wire_liquidity(
             }
         }
     }
-    match check_inventory_uses(&inventory.resources, &inventory.routes, &held, &proposed) {
-        Verdict::Established { .. } => {}
-        Verdict::Refuted { .. } => return Err("liquidity_capacity_exceeded".to_owned()),
-        Verdict::Rejected { .. } => return Err("liquidity_inventory_rejected".to_owned()),
-    }
     evidence.sort_unstable();
     evidence.dedup();
-    Ok(CheckedLiquidity {
-        reservation: RecordedLiquidityReservation {
-            cut: view.cut_u64(),
-            uses: recorded,
+    Ok((
+        proposed,
+        CheckedLiquidity {
+            reservation: RecordedLiquidityReservation {
+                cut: view.cut_u64(),
+                uses: recorded,
+            },
+            evidence_seqs: evidence,
         },
-        evidence_seqs: evidence,
-    })
+    ))
 }

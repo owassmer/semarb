@@ -6,7 +6,9 @@ use super::{Leg, Liquidity};
 use exact::instant::UtcInstant;
 use exact::name::{Agreement, Scoped};
 use exact::num::{Cmp, Mag, Q};
-use exact::schema::{BookLevel, Side};
+#[cfg(test)]
+use exact::schema::BookLevel;
+use exact::schema::Side;
 use std::collections::BTreeSet;
 use view::{liquidity::retired, Book, ScheduledTradingClose, VenueTermRule, View};
 
@@ -61,21 +63,24 @@ struct Demand {
     through: Q,
 }
 
-fn covers(levels: &[BookLevel], demands: &[Demand], buy: bool) -> bool {
-    let mut cursor = 0;
+fn covers(levels: &view::DepthSide, demands: &[Demand], buy: bool) -> bool {
+    let mut cursor = levels.iter();
+    let mut marginal = None;
     let mut available = Q::zero();
     for d in demands {
         while available.compare(&d.through) == Cmp::Less {
-            let Some(level) = levels.get(cursor) else {
+            let Some(level) = cursor.next() else {
                 return false;
             };
             if !level.qty.is_positive() {
                 return false;
             }
             available = available.add(&level.qty);
-            cursor += 1;
+            marginal = Some(&level.price);
         }
-        let price = &levels[cursor - 1].price;
+        let Some(price) = marginal else {
+            return false;
+        };
         if price.compare(&d.limit) == if buy { Cmp::Greater } else { Cmp::Less } {
             return false;
         }
@@ -91,6 +96,10 @@ struct Resting {
     until: u64,
 }
 
+enum Delivery {
+    Published { run: u64, sequence: u64 },
+    Ordered { snapshot: Mag, max_lag: u64 },
+}
 struct Ladder {
     resting: Vec<Resting>,
     trade_channel: Option<((u64, u64), Option<u64>)>,
@@ -99,8 +108,8 @@ struct Ladder {
     listing: Agreement,
     stream: u64,
     epoch: u64,
-    run: u64,
-    sequence: u64,
+    delivery: Delivery,
+    received: u64,
     cut: u64,
     buy: Vec<Demand>,
     sell: Vec<Demand>,
@@ -109,7 +118,24 @@ struct Ladder {
 }
 
 impl Ladder {
-    fn new(book: &Book, start: u64) -> Option<Self> {
+    fn new(
+        book: &Book,
+        start: u64,
+        clock: Option<&super::transport::ReceiptClock>,
+    ) -> Option<Self> {
+        let delivery = match (book.sequence_run(), book.last_sequence) {
+            (Some(run), Some(sequence)) => Delivery::Published { run, sequence },
+            (None, None) if book.sending_wall_ns().is_none() => {
+                let lag = clock
+                    .filter(|c| c.origins.contains(&book.origin))?
+                    .max_lag_ns;
+                Delivery::Ordered {
+                    snapshot: book.records.first()?.clone(),
+                    max_lag: lag,
+                }
+            }
+            _ => return None,
+        };
         Some(Self {
             resting: Vec::new(),
             trade_channel: None,
@@ -118,8 +144,8 @@ impl Ladder {
             listing: book.listing.clone(),
             stream: book.stream_id,
             epoch: book.epoch,
-            run: book.sequence_run()?,
-            sequence: book.last_sequence?,
+            delivery,
+            received: book.updated_at.monotonic_ns,
             cut: book.cut,
             buy: Vec::new(),
             sell: Vec::new(),
@@ -128,6 +154,27 @@ impl Ladder {
         })
     }
 
+    fn fresh(&self, g: &Gateway, latest: u64, now: u64) -> bool {
+        match self.delivery {
+            Delivery::Published { .. } => g.fresh(self.sent, latest),
+            Delivery::Ordered { max_lag, .. } => now
+                .checked_sub(self.received)
+                .and_then(|age| age.checked_add(max_lag))
+                .is_some_and(|age| age <= g.age),
+        }
+    }
+    fn beyond(&self, g: &Gateway, until: u64) -> bool {
+        match self.delivery {
+            Delivery::Published { .. } => {
+                self.covered_until >= until
+                    && g.lower(self.sent).is_some_and(|sent| sent >= g.through)
+            }
+            Delivery::Ordered { max_lag, .. } => self
+                .received
+                .checked_sub(max_lag)
+                .is_some_and(|lower| lower >= until),
+        }
+    }
     fn enough(&self, book: &Book) -> bool {
         if let (Some(bid), Some(ask)) = (book.bids.first(), book.asks.first()) {
             if bid.price.compare(&ask.price) != Cmp::Less {
@@ -148,28 +195,47 @@ impl Ladder {
         let Some(b) = view.book(&self.origin, &self.listing) else {
             return false;
         };
-        if b.stream_id != self.stream
-            || b.epoch != self.epoch
-            || b.sequence_run() != Some(self.run)
-            || b.updated_at.monotonic_ns > now
-        {
+        if b.stream_id != self.stream || b.epoch != self.epoch || b.updated_at.monotonic_ns > now {
             return false;
         }
-        if self.cut == b.cut {
-            return b.last_sequence == Some(self.sequence);
+        match &mut self.delivery {
+            Delivery::Published { run, sequence } => {
+                let Some(seq) = b.last_sequence else {
+                    return false;
+                };
+                if b.sequence_run() != Some(*run) {
+                    return false;
+                }
+                if self.cut == b.cut {
+                    return seq == *sequence;
+                }
+                if seq <= *sequence {
+                    return false;
+                }
+                *sequence = seq;
+            }
+            Delivery::Ordered { snapshot, .. } => {
+                if b.last_sequence.is_some()
+                    || b.sequence_run().is_some()
+                    || b.sending_wall_ns().is_some()
+                    || b.records.first() != Some(snapshot)
+                    || b.updated_at.monotonic_ns < self.received
+                {
+                    return false;
+                }
+                if self.cut == b.cut {
+                    return true;
+                }
+                if b.records.iter().rev().nth(1) != Some(&Mag::from_u64(self.cut)) {
+                    return false;
+                }
+            }
         }
-        let Some(seq) = b.last_sequence else {
-            return false;
-        };
-        if b.cut <= self.cut
-            || b.cut.checked_add(1) != Some(view.cut_u64())
-            || seq <= self.sequence
-            || !self.enough(b)
-        {
+        if b.cut <= self.cut || b.cut.checked_add(1) != Some(view.cut_u64()) || !self.enough(b) {
             return false;
         }
         self.cut = b.cut;
-        self.sequence = seq;
+        self.received = b.updated_at.monotonic_ns;
         self.sent = b.sending_wall_ns();
         // A delayed callback with an older raw clock cannot by itself
         // certify fresh liquidity at the prefix maximum of another feed.
@@ -282,18 +348,21 @@ impl Menu {
         Ok(true)
     }
 
-    fn compile(view: &View, legs: &[Leg], start: u64) -> Option<Self> {
+    fn compile(
+        view: &View,
+        legs: &[Leg],
+        start: u64,
+        clock: Option<&super::transport::ReceiptClock>,
+    ) -> Option<Self> {
         let at = view.current_utc()?;
         let mut menu = Self::default();
         for leg in legs {
             let native = Agreement::of(Scoped::of(&leg.listing.0, &leg.listing.1));
             let binding = route(view, &at, &leg.origin, &native)?;
-            if let Some(seq) = leg.book_seq {
-                if view.book(&leg.origin, &native)?.cut != seq {
-                    return None;
-                }
-            }
             let b = view.book(&leg.origin, &binding.canonical)?;
+            if leg.book_seq.is_some_and(|seq| b.cut != seq) {
+                return None;
+            }
             if b.cut >= view.cut_u64() || b.updated_at.monotonic_ns > start {
                 return None;
             }
@@ -304,7 +373,7 @@ impl Menu {
             let i = match slot {
                 Some(i) => i,
                 None => {
-                    menu.books.push(Ladder::new(b, start)?);
+                    menu.books.push(Ladder::new(b, start, clock)?);
                     menu.books.len() - 1
                 }
             };
@@ -419,6 +488,15 @@ impl Exposure {
             })?
     }
     pub fn start(view: &View, legs: &[Leg], start_ns: u64, until_ns: u64) -> Result<Self, String> {
+        Self::start_bound(view, legs, start_ns, until_ns, None)
+    }
+    pub(super) fn start_bound(
+        view: &View,
+        legs: &[Leg],
+        start_ns: u64,
+        until_ns: u64,
+        clock: Option<&super::transport::ReceiptClock>,
+    ) -> Result<Self, String> {
         if until_ns <= start_ns
             || legs.is_empty()
             || legs.iter().any(|l| {
@@ -430,7 +508,7 @@ impl Exposure {
         {
             return Err("invalid opportunity query".into());
         }
-        let menu = Menu::compile(view, legs, start_ns);
+        let menu = Menu::compile(view, legs, start_ns, clock);
         let initial = menu.is_some();
         Ok(Self {
             next: view.cut_u64(),
@@ -468,7 +546,7 @@ impl Exposure {
         if !gate.as_ref().is_some_and(|g| {
             self.menu
                 .as_ref()
-                .is_some_and(|m| m.books.iter().all(|b| g.fresh(b.sent, g.first)))
+                .is_some_and(|m| m.books.iter().all(|b| b.fresh(g, g.first, self.stamp)))
         }) {
             self.initial = false;
             self.end = Some(false);
@@ -530,7 +608,7 @@ impl Exposure {
                 if b.complete() {
                     continue;
                 }
-                if !b.arrived && !g.fresh(b.sent, latest)
+                if !b.arrived && !b.fresh(g, latest, now_ns)
                     || b.resting
                         .iter()
                         .any(|r| !r.left.is_zero() && now_ns > r.until)
@@ -540,10 +618,7 @@ impl Exposure {
                 }
                 // For resting flow the execution's own timestamp is the
                 // affirmative post-arrival observation, not a book debit.
-                if b.buy.is_empty() && b.sell.is_empty()
-                    || b.covered_until >= self.until
-                        && g.lower(b.sent).is_some_and(|sent| sent >= g.through)
-                {
+                if b.buy.is_empty() && b.sell.is_empty() || b.beyond(g, self.until) {
                     b.arrived = true;
                 }
             }
@@ -862,6 +937,71 @@ mod tests {
             Some(stamp(16_000_303).wall_ns),
         );
         assert_eq!(e.observe(&v, 17_000_000).unwrap(), Some(true));
+    }
+    #[test]
+    fn receipt_bound_needs_fresh_same_stream_confirmation_and_cannot_repair_gaps() {
+        let clock = super::super::transport::ReceiptClock {
+            origins: BTreeSet::from(["kalshi".into()]),
+            max_lag_ns: 3,
+            violation: "1/20".into(),
+        };
+        let (mut v, mut leg, mut change) = fixture(false);
+        // An interrupted published sequence cannot be reinterpreted as an
+        // ordered-only transport. Re-use the retained quote on a new stream.
+        let start = |v: &View, l: &Leg| {
+            Exposure::start_bound(v, std::slice::from_ref(l), 4, 8, Some(&clock))
+                .unwrap()
+                .with_clock(stamp(4).wall_ns, 0, Some(0), 0, 100)
+        };
+        assert!(!start(&v, &leg).start_covered());
+        let listing = Agreement::of(Scoped::of(&leg.listing.0, &leg.listing.1));
+        let b = v.book("kalshi", &listing).unwrap();
+        let snapshot = Event::BookSnapshot {
+            origin: "kalshi".into(),
+            stream_id: 7,
+            listing,
+            bids: b.bids.iter().cloned().collect(),
+            asks: b.asks.iter().cloned().collect(),
+            extent: BookExtent::Full,
+            sequence: None,
+        };
+        v.apply(2, stamp(3), &snapshot);
+        v.apply(
+            3,
+            stamp(4),
+            &Event::ClockReading {
+                authority: exact::name::Party::of(Scoped::of(b"clock", b"control")),
+                server_utc: view::terms::utc_from_wall_ns(stamp(4).wall_ns),
+                offset_ns: Some(0),
+                uncertainty_ns: Some(0),
+            },
+        );
+        leg.book_seq = Some(2);
+        if let Event::BookUpdates {
+            stream_id,
+            sequence,
+            ..
+        } = &mut change
+        {
+            *stream_id = 7;
+            *sequence = None;
+        }
+        assert!(!Exposure::start(&v, std::slice::from_ref(&leg), 4, 8)
+            .unwrap()
+            .start_covered());
+        let mut tracker = start(&v, &leg);
+        let mut reset = start(&v, &leg);
+        assert!(tracker.start_covered());
+        v.advance(4, stamp(8));
+        assert_eq!(tracker.observe(&v, 8).unwrap(), None);
+        assert_eq!(reset.observe(&v, 8).unwrap(), None);
+        v.apply(5, stamp(10), &change);
+        assert_eq!(tracker.observe(&v, 10).unwrap(), None);
+        assert_eq!(reset.observe(&v, 10).unwrap(), None);
+        v.apply(6, stamp(11), &change);
+        assert_eq!(tracker.observe(&v, 11).unwrap(), Some(true));
+        v.apply(7, stamp(12), &snapshot);
+        assert!(reset.observe(&v, 12).is_err());
     }
     #[test]
     fn silence_is_not_evidence() {

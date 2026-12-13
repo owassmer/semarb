@@ -71,9 +71,7 @@ pub(super) fn public_payout(view: &View, listing: &Listing) -> Result<(Asset, Q)
             return Err("public contract specification is ambiguous".into());
         }
         let (_, term, spec) = specifications[0];
-        if view.retained_governing_source(term).is_none() {
-            return Err("public contract specification lacks its retained source".into());
-        }
+        super::policy::current_contract(view,term)?;
         binary = spec.is_binary && !spec.short_unbounded;
         if full.is_none() {
             full = spec.full_payout.clone();

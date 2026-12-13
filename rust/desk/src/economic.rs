@@ -37,6 +37,8 @@ use reading::corpus::{Corpus, Rulebook};
 use serde_json::{json, Value};
 use view::{scoped_key, Listing, OrderFeeFoldSpec, ResolvedVenueTerms, View};
 
+#[path = "economic_interval.rs"]
+pub mod interval;
 #[path = "economic_information.rs"]
 pub mod information;
 #[path = "economic_identity.rs"]
@@ -467,8 +469,9 @@ pub struct DeclaredPolicy {
 #[derive(Clone)]
 pub struct EconomicInput {
     pub cut: u64,
-    /// Public hypotheses, never inputs to exact admission or its identity.
-    pub public_valuation: Arc<valuation::Valuation>,
+    /// Only an independent evidence subscriber supplies this snapshot.
+    /// Never an input to exact admission or its identity.
+    pub public_valuation: Option<Arc<valuation::Valuation>>,
     pub identity: Value,
     pub pools: Vec<NativePool>,
     pub orders: Vec<NativeOrder>,
@@ -507,7 +510,7 @@ pub struct SelectedOrder {
 pub struct EconomicDecision {
     pub cut: u64,
     /// Same snapshot as the input, outside the authenticated payload.
-    pub public_valuation: Arc<valuation::Valuation>,
+    pub public_valuation: Option<Arc<valuation::Valuation>>,
     pub input_identity: Value,
     pub selected: Vec<SelectedOrder>,
     pub selected_declarations: Vec<String>,
@@ -574,24 +577,18 @@ pub(crate) fn quote_asset(listing: &Listing) -> Option<Asset> {
 /// evidence, but only a complete-basis cash relation can narrow joint hard support.
 /// Absence of a law means the full probability simplex, not an estimated probability.
 pub fn compile_view(view: &View, corpus: &Corpus, at: &UtcInstant) -> EconomicInput {
-    compile_with_public(view, corpus, at, None)
+    compile_routes(view, corpus, at, None)
 }
 
-pub(crate) fn compile_with_public(
-    view: &View,
-    corpus: &Corpus,
-    at: &UtcInstant,
-    snapshot: Option<Arc<valuation::Valuation>>,
-) -> EconomicInput {
-    let fresh = snapshot.is_none();
+/// A registered program can only price the claims it named. The closure
+/// still includes every pool, holding, reserve and inverse route. Other
+/// programs compete at the same cut, not as independent spenders.
+pub(crate) fn compile_routes(view:&View, corpus:&Corpus, at:&UtcInstant, scope:Option<&BTreeMap<NameKey,Agreement>>) -> EconomicInput {
     let profile = EconomicProfile::new();
     profile.mark("compile_view_begin");
     let mut input = EconomicInput {
         cut: view.cut_u64(),
-        public_valuation: match snapshot {
-            Some(v) => v,
-            None => Arc::new(valuation::Valuation::new(view.cut_u64())),
-        },
+        public_valuation: None,
         identity: Value::Null,
         pools: Vec::new(),
         orders: Vec::new(),
@@ -750,13 +747,33 @@ pub(crate) fn compile_with_public(
                 "position_inventory_cut":conservation.position_inventory_cut,"position_evidence_cut":conservation.position_evidence_cut,
                 "evidence_sources":conservation.sources.iter().map(|(s,cut)|json!({"source":name(s.source.id()),"digest":s.digest.bytes(),"cut":cut})).collect::<Vec<_>>()}) });
     }
-    let mut public = fresh
-        .then(|| Arc::get_mut(&mut input.public_valuation).expect("new valuation has one owner"));
-    for book in Rulebook::listings(view) {
-        let closure = book.close(corpus);
-        if let Some(index) = &mut public {
-            index.observe(&book, &closure);
+    let positions = positions::compile(view);
+    let mut dependencies = scope.cloned();
+    if let Some(claims) = &mut dependencies {
+        for position in &positions {
+            claims.insert(scoped_key(position.listing.id()), position.listing.clone());
         }
+        for usage in view.liquidity_reservations().values().flat_map(|r|&r.uses) {
+            for listing in [&usage.native.listing,&usage.resource.canonical_listing] {
+                claims.insert(scoped_key(listing.id()),listing.clone());
+            }
+        }
+        let mut authorities = Vec::new();
+        for pool in &input.pools {
+            for id in claims.values() {
+                if let Ok(Some(binding))=view.shared_book_mirror_binding(&pool.origin,id,at) {
+                    authorities.push(binding.canonical_listing);
+                }
+            }
+        }
+        for id in authorities {claims.insert(scoped_key(id.id()),id);}
+    }
+    let books:Box<dyn Iterator<Item=Rulebook<'_>>+'_>=match &dependencies {
+        None=>Box::new(Rulebook::listings(view)),
+        Some(ids)=>Box::new(ids.values().filter_map(|a|Rulebook::listing(view,a))),
+    };
+    for book in books {
+        let closure = book.close(corpus);
         if !closure.owed.is_empty() || !closure.disputed.is_empty() || !closure.unread.is_empty() {
             // Source closure is needed here; constructing the legacy ordinary-case cash-cell
             // Cartesian output would add neither support evidence nor a production constraint.
@@ -774,6 +791,9 @@ pub(crate) fn compile_with_public(
         }
     }
     profile.mark("source_closure");
+    // The full catalog audit belongs to compile_view. Here closure is
+    // checked on the exact portfolio above; all keepers were checked too.
+    if scope.is_none() {
     for pending in view.acquisition_obligations() {
         let acquisition = match pending.kind {
             view::ObligationKind::ParentAgreementMissing { agreement } => {
@@ -811,7 +831,11 @@ pub(crate) fn compile_with_public(
             json!({"origin":origin,"rfq_id":id,"listing":name(rfq.listing.id()),"cut":rfq.cut,"quantity":rfq.qty.as_ref().map(qs),"price":rfq.price.as_ref().map(qs)}),
         );
     }
-    let mut inventory = view.liquidity_inventory(at);
+    }
+    let mut inventory = match &dependencies {
+        None=>view.liquidity_inventory(at),
+        Some(ids)=>view::liquidity::LiquidityInventory::for_orders(view,at,input.pools.iter().flat_map(|pool| ids.values().map(move |id| (pool.origin.clone(),id.clone())))),
+    };
     profile.mark(&format!(
         "liquidity_inventory_resources_{}_routes_{}",
         inventory.resources.len(),
@@ -835,7 +859,6 @@ pub(crate) fn compile_with_public(
             );
         }
     }
-    let positions = positions::compile(view);
     let mut holdings_by_listing: BTreeMap<(String, NameKey), ClaimPosition> = BTreeMap::new();
     let mut holding_sources: BTreeMap<(String, NameKey), Vec<Value>> = BTreeMap::new();
     let mut unresolved_holding_bases: BTreeMap<(String, NameKey), Vec<Value>> = BTreeMap::new();
@@ -2129,7 +2152,7 @@ fn decide_input_conditioned(
         reserved.extend(proposed.iter().cloned());
         let native = EconomicInput {
             cut: input.cut,
-            public_valuation: Arc::clone(&input.public_valuation),
+            public_valuation: input.public_valuation.clone(),
             identity: json!({"native_currency":name(asset.id()),"pool_ids":pool_ids,
                 "orders":orders.iter().map(|o|&o.id).collect::<Vec<_>>(),
                 "factor_ids":factor_map.keys().map(|i|&input.factors[*i].id).collect::<Vec<_>>(),
@@ -2283,7 +2306,7 @@ fn scoped_decision(input:&EconomicInput,retain_source_identity:bool,native:Optio
         });
     let mut decision = EconomicDecision {
         cut: input.cut,
-        public_valuation: Arc::clone(&input.public_valuation),
+        public_valuation: input.public_valuation.clone(),
         input_identity: if retain_source_identity {
             input.identity.clone()
         } else {
@@ -2800,7 +2823,7 @@ impl EconomicDecision {
         if let Some(a)=&self.activation {
             fields["policy"]=a.receipt();
             fields["objective"]=json!("risk-budgeted native log-growth and paired holding contrast");
-            fields["execution_condition"]=json!("common-horizon whole-action envelope; no credit on incomplete or unreleased paths; independent custody admission per wire");
+            fields["execution_condition"]=json!("common-horizon whole-action envelope; only reconciled quantity events receive a recovery floor; independent custody admission per wire");
             fields["execution"]=json!(a.manifest);
             fields["certificate"]=json!(a.certificate);
         }
@@ -3066,7 +3089,7 @@ mod tests {
         let asset = Asset::of(exact::name::Scoped::of(b"unit", b"cash"));
         EconomicInput {
             cut: 1,
-            public_valuation: Arc::new(valuation::Valuation::new(1)),
+            public_valuation: None,
             identity: json!({"source":"constant-constraint algebra control"}),
             pools: vec![NativePool {
                 id: 1,

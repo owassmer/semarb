@@ -27,6 +27,31 @@ pub struct SourceBundle {
 /// bytes. Missing archived versions remain acquisition obligations in the resulting View.
 /// Directory, declaration, or source-identity errors refuse startup rather than dropping rows.
 pub fn load_source_bundle(dir: &Path) -> Result<SourceBundle, DecodeError> {
+    load_scoped_bundle(dir, |_| true)
+}
+
+// Only content-addressed issuer archives belong on the public side. Classify
+// a compound declaration as a whole, before opening any referenced bodies:
+// its anchors can themselves quote a private ledger.
+fn issuer_citation(c: &view::TermCitation) -> bool {
+    let mut path = Path::new(&c.file).components();
+    let (Some(std::path::Component::Normal(root)), Some(std::path::Component::Normal(file)), None) =
+        (path.next(), path.next(), path.next())
+    else {
+        return false;
+    };
+    root == "sources"
+        && Path::new(file)
+            .file_stem()
+            .and_then(|f| f.to_str())
+            .is_some_and(|s| s.as_bytes() == c.sha256.lower_hex())
+}
+
+/// Select keeper evidence only for the corresponding private account feeds.
+pub fn load_scoped_bundle(
+    dir: &Path,
+    private: impl Fn(&str) -> bool,
+) -> Result<SourceBundle, DecodeError> {
     let error = |detail: String| DecodeError::new("source-bundle", "venue/terms", detail);
     let mut paths = Vec::new();
     for entry in fs::read_dir(dir).map_err(|e| error(format!("{}: {e}", dir.display())))? {
@@ -44,8 +69,8 @@ pub fn load_source_bundle(dir: &Path) -> Result<SourceBundle, DecodeError> {
         frames: Vec::new(),
     };
     for path in paths {
-        let payload = fs::read(&path).map_err(|e| error(format!("{}: {e}", path.display())))?;
-        let events = crate::terms::decode_venue_terms(&payload)?;
+        let mut payload = fs::read(&path).map_err(|e| error(format!("{}: {e}", path.display())))?;
+        let mut events = crate::terms::decode_venue_terms(&payload)?;
         let Some(Event::VenueTermDeclared(first)) = events.first() else {
             return Err(error(format!(
                 "{} has no term declarations",
@@ -61,6 +86,34 @@ pub fn load_source_bundle(dir: &Path) -> Result<SourceBundle, DecodeError> {
                 "{} mixes declaration origins",
                 path.display()
             )));
+        }
+        if !private(&origin) {
+            let permitted = events
+                .iter()
+                .filter_map(|e| {
+                    let Event::VenueTermDeclared(t) = e else {
+                        unreachable!("validated declarations")
+                    };
+                    (!t.provenance.is_empty() && t.provenance.iter().all(issuer_citation))
+                        .then_some(t.id.as_str())
+                })
+                .collect::<std::collections::BTreeSet<_>>();
+            if permitted.len() != events.len() {
+                let mut doc: serde_json::Value =
+                    serde_json::from_slice(&payload).map_err(|e| error(e.to_string()))?;
+                let terms = doc["terms"]
+                    .as_array_mut()
+                    .ok_or_else(|| error("missing terms".into()))?;
+                terms.retain(|t| t["id"].as_str().is_some_and(|id| permitted.contains(id)));
+                if terms.len() != permitted.len() {
+                    return Err(error("ambiguous public declaration".into()));
+                }
+                if terms.is_empty() {
+                    continue;
+                }
+                payload = serde_json::to_vec(&doc).map_err(|e| error(e.to_string()))?;
+                events = crate::terms::decode_venue_terms(&payload)?;
+            }
         }
         bundle.frames.push(SourceFrame {
             origin,
@@ -112,4 +165,81 @@ pub fn load_source_bundle(dir: &Path) -> Result<SourceBundle, DecodeError> {
         }
     }
     Ok(bundle)
+}
+
+/// Never infer publication from the channel name, empty account, or the
+/// presence of a hash on the tape being exported. Require a positive match
+/// against the independent local publisher bundle, including the exact role.
+pub fn is_public_source(origin: &str, channel: &str, bytes: &[u8]) -> bool {
+    type Digests =
+        std::collections::BTreeMap<(String, String), std::collections::BTreeSet<Vec<u8>>>;
+    static APPROVED: std::sync::OnceLock<Digests> = std::sync::OnceLock::new();
+    let approved = APPROVED.get_or_init(|| {
+        let mut digests = Digests::new();
+        let Some(dir) = crate::terms::locate_sources_dir() else {
+            return digests;
+        };
+        let Ok(bundle) = load_scoped_bundle(&dir, |_| false) else {
+            return digests;
+        };
+        for f in bundle.frames {
+            digests
+                .entry((f.origin, f.channel))
+                .or_default()
+                .insert(view::source::sha256_digest(&f.payload).bytes().to_vec());
+        }
+        digests
+    });
+    approved
+        .get(&(origin.to_owned(), channel.to_owned()))
+        .is_some_and(|hashes| hashes.contains(view::source::sha256_digest(bytes).bytes()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn account_citations_never_enter_public_bundles_or_exports() {
+        let dir = crate::terms::locate_sources_dir().unwrap();
+        let public = load_scoped_bundle(&dir, |_| false).unwrap();
+        let private = load_source_bundle(&dir).unwrap();
+        let fixture = include_bytes!(
+            "../../../rows/evidence/fixtures/coinbase/account/usd_order_settlement.json"
+        );
+        let key = "coinbase_usd_order_settlement";
+        assert!(private
+            .frames
+            .iter()
+            .any(|f| f.channel == key && f.payload == fixture));
+        assert!(!is_public_source(DOCUMENT_ORIGIN, key, fixture));
+        assert!(!is_public_source(
+            DOCUMENT_ORIGIN,
+            "forecastex_rulebook_pdf",
+            fixture
+        ));
+        assert!(!is_public_source(
+            "coinbase",
+            "venue/terms",
+            include_bytes!("../../../rows/sources/coinbase.json")
+        ));
+        assert!(public
+            .frames
+            .iter()
+            .any(|f| f.channel == "forecastex_rulebook_pdf"));
+        assert!(public
+            .frames
+            .iter()
+            .any(|f| f.origin == "coinbase" && f.channel == "venue/terms"));
+        for frame in public.frames {
+            assert!(is_public_source(
+                &frame.origin,
+                &frame.channel,
+                &frame.payload
+            ));
+            assert!(!frame
+                .payload
+                .windows(key.len())
+                .any(|w| w == key.as_bytes()));
+        }
+    }
 }

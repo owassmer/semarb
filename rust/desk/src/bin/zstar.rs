@@ -89,7 +89,7 @@ mod source;
 use quote_projection::{Ancestry, Projection};
 
 const USAGE: &str =
-    "usage: zstar scenarios STUDY.json NEW.jsonl [--profile | --public-segment FILE.zst PREFIX_CLOCKS REGISTRY START_NS END_NS STUDY_SHA256]\n       zstar intervention PANEL.json\n       zstar source TAPE PLAN.json CLOSE_EPOCH_S\n       zstar basis TAPE PLAN.json CLOSE_EPOCH_S PAIRS SEED\n       zstar paired TAPE PLAN.json EXCLUSIVE_TAIL NEW_DIRECTORY\n       zstar observe TAPE PLAN.json\n       zstar executions ORDER_ARCHIVE.json\n       zstar factors TAPE PLAN.json NEW_OUTPUT_DIR\n       zstar condition TAPE MODEL DOMAIN.json PROFILE.json PANEL.json\n       zstar initialize SEED NEW_MODEL\n       zstar forecast TAPE MODEL DOMAIN.json [FAMILY.json]\n       zstar learn TAPE INITIAL_MODEL RATE\n       zstar score TAPE LOG_SERIES_TERMS\n       zstar openings TAPE OUT.csv DURATION_SECONDS [--start-cut BEGAN_SEQ] [--only ORIGIN:CHANNEL ...]\n       zstar rfq TAPE OUT.csv DURATION_SECONDS [--selections OUT.jsonl]\n       zstar lag TAPE OUT.csv --under \"REGISTRY=CODE\" [--under ...] [--max-rss-mb N] \
+    "usage: zstar scenarios STUDY.json NEW.jsonl [--profile | --public-segment FILE.zst PREFIX_CLOCKS REGISTRY START_NS END_NS STUDY_SHA256]\n       zstar intervention PANEL.json\n       zstar source TAPE PLAN.json CLOSE_EPOCH_S\n       zstar basis TAPE PLAN.json CLOSE_EPOCH_S PAIRS SEED\n       zstar paired TAPE PLAN.json EXCLUSIVE_TAIL NEW_DIRECTORY\n       zstar observe TAPE PLAN.json\n       zstar roll TAPE PLAN.json [--blob-dir DIR] [--follow | --inspect]\n       zstar executions ORDER_ARCHIVE.json\n       zstar factors TAPE PLAN.json NEW_OUTPUT_DIR\n       zstar condition TAPE MODEL DOMAIN.json PROFILE.json PANEL.json\n       zstar initialize SEED NEW_MODEL\n       zstar forecast TAPE MODEL DOMAIN.json [FAMILY.json]\n       zstar learn TAPE INITIAL_MODEL RATE\n       zstar score TAPE LOG_SERIES_TERMS\n       zstar openings TAPE OUT.csv DURATION_SECONDS [--start-cut BEGAN_SEQ] [--only ORIGIN:CHANNEL ...]\n       zstar rfq TAPE OUT.csv DURATION_SECONDS [--selections OUT.jsonl]\n       zstar lag TAPE OUT.csv --under \"REGISTRY=CODE\" [--under ...] [--max-rss-mb N] \
        [--only ORIGIN:CHANNEL ...] [--duration-s N] [--reference-fold]";
 
 /// The process's resident memory in MiB, where the host states it in `/proc/self/statm` (pages of
@@ -186,8 +186,8 @@ fn field(value: &str) -> String {
 }
 
 /// The best level of one side, as `(price, size)`, or two empty fields where the side is empty.
-fn best(levels: &[BookLevel]) -> (String, String) {
-    match levels.first() {
+fn best(level: Option<&BookLevel>) -> (String, String) {
+    match level {
         Some(level) => (
             q_to_ratio_string(&level.price),
             q_to_ratio_string(&level.qty),
@@ -373,8 +373,8 @@ impl Lag {
         cut: u64,
         origin: &str,
         listing: &Agreement,
-        bids: &[BookLevel],
-        asks: &[BookLevel],
+        bids: Option<&BookLevel>,
+        asks: Option<&BookLevel>,
     ) -> std::io::Result<()> {
         let (bid, bid_qty) = best(bids);
         let (ask, ask_qty) = best(asks);
@@ -720,8 +720,8 @@ fn lag(
                         BookExtent::Full => {
                             if let Some(book) = view.book(origin, listing) {
                                 lag.write_top(
-                                    &mut out, "l2", stamp, cut, origin, listing, &book.bids,
-                                    &book.asks,
+                                    &mut out, "l2", stamp, cut, origin, listing, book.bids.first(),
+                                    book.asks.first(),
                                 )
                                 .map_err(io)?;
                             }
@@ -729,8 +729,8 @@ fn lag(
                         BookExtent::Top => {
                             if let Some(top) = view.top_quote(origin, listing) {
                                 lag.write_top(
-                                    &mut out, "top", stamp, cut, origin, listing, &top.bids,
-                                    &top.asks,
+                                    &mut out, "top", stamp, cut, origin, listing, top.bids.first(),
+                                    top.asks.first(),
                                 )
                                 .map_err(io)?;
                             }
@@ -744,8 +744,8 @@ fn lag(
                         continue;
                     }
                     let (bids, asks) = match view.book(origin, listing) {
-                        Some(book) => (book.bids.as_slice(), book.asks.as_slice()),
-                        None => (&[][..], &[][..]),
+                        Some(book) => (book.bids.first(), book.asks.first()),
+                        None => (None, None),
                     };
                     lag.write_top(&mut out, "l2", stamp, cut, origin, listing, bids, asks)
                         .map_err(io)?;
@@ -928,6 +928,7 @@ fn run() -> Result<(), String> {
         "basis" => basis::run(&args.collect::<Vec<_>>()),
         "paired" => paired::run(&args.collect::<Vec<_>>()),
         "observe" => observe::run(&args.collect::<Vec<_>>()),
+        "roll" => observe::roll(&args.collect::<Vec<_>>()),
         "factors" => factors::run(&args.collect::<Vec<_>>()),
         "executions" => executions::run(&args.collect::<Vec<_>>()),
         "forecast" | "score" | "learn" | "initialize" | "condition" => {

@@ -2008,7 +2008,12 @@ fn parse_feed_manifest(
         }
     }
 
+    let unauthenticated_ws_messages_per_sec=obj.get("unauthenticated_ws_messages_per_sec").map(|v| {
+        let n=v.as_u64().filter(|n|*n>0).ok_or_else(||DecodeError::new(origin,"venue/terms","invalid WS message quota"))?;
+        u32::try_from(n).map_err(|_|DecodeError::new(origin,"venue/terms","WS message quota overflow"))
+    }).transpose()?;
     Ok(FeedManifestSpec {
+        unauthenticated_ws_messages_per_sec,
         rest_host,
         public_rest_host,
         poll_interval_secs,

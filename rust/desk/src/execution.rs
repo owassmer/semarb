@@ -19,7 +19,10 @@ use tape::record::{
 };
 use view::{ReserveKey, View};
 
+#[cfg(test)]
+mod ignition;
 mod journal;
+mod scheduler;
 pub mod live;
 pub(crate) use journal::Feedback;
 pub mod worker;
@@ -332,6 +335,7 @@ pub(crate) fn check_basket_identity(view: &View, orders: Vec<SelectedOrder>) {
 pub(crate) struct DecisionAudit {
     cursor: DecisionCursor,
     current: Option<u64>,
+    reservation_input: Option<std::sync::Arc<crate::economic::EconomicInput>>,
     pub(crate) report: ReplayReport,
     next: u64,
     tape: Option<[u8; 32]>,
@@ -350,6 +354,7 @@ impl DecisionAudit {
         Self {
             cursor: DecisionCursor::new(tape, archive, blobs),
             current: None,
+            reservation_input: None,
             report: ReplayReport::default(),
             next: 0,
             tape: None,
@@ -417,6 +422,7 @@ impl DecisionAudit {
                         approval,
                     },
                 );
+                self.reservation_input = d.activation.as_ref().map(|a| std::sync::Arc::clone(&a.input));
                 self.current = Some(seq);
                 self.report.decisions += 1;
                 self.report.matched += 1;
@@ -480,7 +486,34 @@ impl DecisionAudit {
                 // dispatch but does not make a genuine refused intent a forgery.
                 // A torn tail gives no proof of refusal: leave the reserve open.
                 let at = self.cursor.at(seq)?;
-                if check_lease(env, *deadline_monotonic_ns).is_err()
+                let depth = at
+                    .current_utc()
+                    .ok_or("missing order receipt clock")
+                    .and_then(|clock| {
+                        let mut claim = intake::liquidity::admit_wire_liquidity(
+                            at,
+                            origin,
+                            &meta["body"],
+                            &clock,
+                        )
+                        .map_err(|_| "unavailable wire depth")?;
+                        let original = meta["liquidity"]["cut"]
+                            .as_u64()
+                            .filter(|s| *s > id && *s <= seq)
+                            .ok_or("unbound liquidity cut")?;
+                        if claim.evidence_seqs.iter().any(|s| s.0 >= original) {
+                            return Err("liquidity evidence follows claim");
+                        }
+                        claim.reservation.cut = original;
+                        if claim.encoded().map_err(|_| "invalid depth binding")?
+                            != meta["liquidity"]
+                        {
+                            return Err("wire and depth differ");
+                        }
+                        Ok(())
+                    });
+                if depth.is_err()
+                    || check_lease(env, *deadline_monotonic_ns).is_err()
                     || (Recorded { selection })
                         .check_current(at, link.leg)
                         .is_err()
@@ -554,7 +587,8 @@ impl DecisionAudit {
         };
         let recorded = Recorded { selection };
         recorded.check_current(current, 0)?;
-        let plans = Reservations::recorded(self.cursor.at(selection.key.cut)?, &b, &recorded)?;
+        let input = self.reservation_input.as_deref().ok_or("missing verified reservation inventory")?;
+        let plans = Reservations::recorded(self.cursor.at(selection.key.cut)?, &b, &recorded, input)?;
         self.prepared.insert(seq);
         Ok(plans)
     }

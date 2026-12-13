@@ -192,7 +192,7 @@ impl Desk {
             return Ok(None);
         };
         observe(&env)?;
-        self.apply_envelope(&env).map(Some)
+        self.apply_envelope(&env, None).map(Some)
     }
 
     /// Apply exactly the sequencer's next receipt. Never go back to a disk
@@ -216,12 +216,33 @@ impl Desk {
             )));
         }
         observe(env)?;
-        self.apply_envelope(env)
+        self.apply_envelope(env, None)
+    }
+
+    fn step_scheduled(
+        &mut self,
+        env: std::sync::Arc<tape::record::Envelope>,
+        prepared: Option<intake::book_lane::Prepared>,
+        observe: impl FnOnce(&tape::record::Envelope) -> Result<(), DeskError>,
+    ) -> Result<intake::FoldOutcome, DeskError> {
+        if let Some(p) = prepared {
+            if !std::ptr::eq(p.envelope(), env.as_ref())
+                || self.counts.records != env.seq.0
+                || self.fold.view().cut_u64() != env.seq.0
+            {
+                return Err(DeskError::Evidence("misbound prepared receipt".into()));
+            }
+            observe(&env)?;
+            self.apply_envelope(&env, Some(p))
+        } else {
+            self.step_live_observed(&env, observe)
+        }
     }
 
     fn apply_envelope(
         &mut self,
         env: &tape::record::Envelope,
+        prepared: Option<intake::book_lane::Prepared>,
     ) -> Result<intake::FoldOutcome, DeskError> {
         let stamp = Stamp {
             wall_ns: env.stamp.wall_ns,
@@ -298,7 +319,10 @@ impl Desk {
             | Record::Word { .. } => None,
         };
 
-        let out = self.fold.take(env);
+        let out = match prepared {
+            Some(p) => self.fold.take_prepared(p).map_err(DeskError::Evidence)?,
+            None => self.fold.take(env),
+        };
         self.counts.records += 1;
         self.counts.events += u64::try_from(out.events.len()).expect("len fits u64");
 
@@ -545,8 +569,8 @@ pub fn is_strictly_public_frame(record: &Record) -> bool {
     if *direction != Direction::In {
         return false;
     }
-    if (*kind == 200 && channel == "venue/terms") || origin == "governing-document" {
-        return true;
+    if channel == "venue/terms" || origin == intake::provenance::DOCUMENT_ORIGIN {
+        return *kind == 200 && intake::provenance::is_public_source(origin, channel, payload);
     }
     publication::broadcast(origin, channel, *kind, payload)
 }

@@ -64,7 +64,9 @@ impl Observer {
         }
         let tape = digest_hex(&self.journal.tape_identity());
         match cmd {
-            Command::Sync => Ok(json!({"tape":tape,"cut":cut,"plan":digest_hex(&self.plan.0),"issues":self.journal.entries().len()})),
+            Command::Sync => Ok(
+                json!({"tape":tape,"cut":cut,"plan":digest_hex(&self.plan.0),"issues":self.journal.entries().len()}),
+            ),
             Command::Advance => {
                 let mut results = Vec::new();
                 for entry in self.journal.entries() {
@@ -80,20 +82,30 @@ impl Observer {
                             .as_ref()
                             .ok_or("no registered protocol")?;
                         for h in &family.hypotheses {
-                            let [vertex] = h.vertices.as_slice() else {
-                                return Err("point score requires one vertex".into());
-                            };
-                            let p = vertex
-                                .iter()
-                                .map(|q| intake::forecast::number(q))
-                                .collect::<Result<Vec<_>, _>>()?;
-                            let score =
-                                Score::distribution(&entry.forecast.domain.outcomes, &p, &y, 8)?;
-                            let log = match score.log_loss {
-                                LogLoss::Infinite => json!("infinite"),
-                                LogLoss::Finite(s) => json!([ratio(&s.lower), ratio(&s.upper)]),
-                            };
-                            metrics.push(json!({"id":digest_hex(&h.id),"brier":ratio(&score.brier),"log_loss":log}));
+                            if h.vertices.is_empty() {
+                                return Err("empty forecast family".into());
+                            }
+                            for (j, vertex) in h.vertices.iter().enumerate() {
+                                let p = vertex
+                                    .iter()
+                                    .map(|q| intake::forecast::number(q))
+                                    .collect::<Result<Vec<_>, _>>()?;
+                                let score = Score::distribution(
+                                    &entry.forecast.domain.outcomes,
+                                    &p,
+                                    &y,
+                                    8,
+                                )?;
+                                let log = match score.log_loss {
+                                    LogLoss::Infinite => json!("infinite"),
+                                    LogLoss::Finite(s) => json!([ratio(&s.lower), ratio(&s.upper)]),
+                                };
+                                let mut metric = json!({"id":digest_hex(&h.id),"brier":ratio(&score.brier),"log_loss":log});
+                                if h.vertices.len() > 1 {
+                                    metric["vertex"] = json!(j);
+                                }
+                                metrics.push(metric);
+                            }
                         }
                         results.push(json!({"seq":entry.issue.seq,"digest":digest_hex(&entry.issue.manifest_sha256),"first":entry.first_usable,"finals":entry.resolved.iter().flatten().map(|(s,q)|(*s,ratio(q))).collect::<Vec<_>>(),"scores":metrics}));
                     }
@@ -133,11 +145,10 @@ impl Observer {
                 if now >= deadline {
                     return Err("observation issue deadline elapsed".into());
                 }
-                if intake::forecast::close(
-                    self.issuer.desk().view(),
-                    &forecast.domain.claims().next().ok_or("claim")?,
-                )? != close_ns
-                {
+                let earliest = forecast.domain.claims().try_fold(u64::MAX, |time, claim| {
+                    intake::forecast::close(self.issuer.desk().view(), &claim).map(|t| time.min(t))
+                })?;
+                if earliest != close_ns {
                     return Err("requested close mismatch".into());
                 }
                 let (s, m) = self.issuer.submit_observation(forecast)?;
@@ -156,6 +167,80 @@ impl Observer {
                 )
             }
         }
+    }
+}
+
+/// The recorder is the sole writer. Receipt, not an attempted publication,
+/// advances the schedule. A missed slot cannot be backfilled after the fact.
+pub(super) fn roll(args: &[String]) -> Result<(), String> {
+    let [path, plan, options @ ..] = args else {
+        return Err(super::USAGE.into());
+    };
+    let (follow, inspect, options) = match options {
+        [rest @ .., flag] if flag == "--follow" => (true, false, rest),
+        [rest @ .., flag] if flag == "--inspect" => (false, true, rest),
+        _ => (false, false, options),
+    };
+    let blobs = match options {
+        [] => None,
+        [key, path] if key == "--blob-dir" => Some(std::path::PathBuf::from(path)),
+        _ => return Err(super::USAGE.into()),
+    };
+    let bytes = std::fs::read(plan).map_err(|e| e.to_string())?;
+    let program = Program::parse(&bytes)?;
+    if inspect {
+        let mut journal = Journal::audit(Path::new(path), blobs)?;
+        journal.catch_up()?;
+        println!("{}", program.inspect_rolling(journal.desk().view())?);
+        return Ok(());
+    }
+    let mut journal = Journal::open(Path::new(path), Latent::new(43), blobs)?;
+    let plan = journal
+        .desk()
+        .blob_store()
+        .put(&bytes)
+        .map_err(|e| e.to_string())?;
+    let mut pending = None;
+    let mut last = None;
+    let mut output = std::io::stdout().lock();
+    loop {
+        let (cut, trained, due) = program.advance_rolling(&mut journal)?;
+        let mut row = json!({"plan":digest_hex(&plan),"cut":cut,"issues":journal.entries().len(),"trained":trained});
+        if let Some((seq, expected)) = pending.take() {
+            let receipt = journal
+                .entries()
+                .iter()
+                .find(|i| i.issue.seq == seq)
+                .ok_or("unobserved forecast acknowledgement")?;
+            if receipt.issue.manifest != expected {
+                return Err("recorded portfolio differs from publication".into());
+            }
+            row["verified_issue"] = json!(seq);
+        }
+        if let Some(f) = due {
+            if tape::clock::now().wall_ns >= f.observation.before_ns {
+                return Err("portfolio expired before publication".into());
+            }
+            let (seq, m) = journal.publish(f)?;
+            row["submitted"] = json!(seq);
+            pending = Some((seq, m));
+        }
+        if last.is_none()
+            || trained != 0
+            || pending.is_some()
+            || row.get("verified_issue").is_some()
+        {
+            writeln!(output, "{row}")
+                .and_then(|()| output.flush())
+                .map_err(|e| e.to_string())?;
+        }
+        if pending.is_none() && !follow {
+            return Ok(());
+        }
+        if last == Some(cut) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        last = Some(cut);
     }
 }
 

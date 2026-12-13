@@ -16,6 +16,8 @@ use view::{scoped_key, AccountFact, AccountKey, DispatchOutcome, Event, Key, Res
 
 use super::{DecisionAudit, Reservations};
 mod recovery;
+mod recovery_panel;
+use recovery_panel::Recovered;
 use crate::{Desk, DeskError};
 pub use recovery::{Boundary, FillReceipt, Recovery};
 
@@ -135,24 +137,19 @@ struct Index {
 
 #[derive(Default)]
 pub(crate) struct Feedback {
+    committed: BTreeMap<u64,u64>,
     trials: BTreeMap<u64, ReleaseTrial>,
     floors: BTreeMap<u64, (u64, Q)>,
     corrections: BTreeMap<u64, u64>,
     posted_net: BTreeMap<u64, String>,
+    recovered: BTreeMap<u64, Recovered>,
 }
 impl Feedback {
     /// For success Y with conditional probability at least p, (2-Y)/(2-p)
     /// has conditional expectation <= 1. Test nonoverlapping trials only,
     /// ordered by their deciding prefix. Empty history is the identity, not
     /// evidence against a new action. A crossing cannot be undone by a win.
-    pub(crate) fn test(
-        &self,
-        a: &crate::economic::policy::Activation,
-        cut: u64,
-    ) -> Result<Value, String> {
-        self.evaluate(a.arm.id(), cut, &a.identified.transport.alpha)
-    }
-    fn evaluate(&self, arm: [u8; 32], cut: u64, alpha: &Q) -> Result<Value, String> {
+    pub(crate) fn evaluate(&self, arm: [u8; 32], cut: u64, alpha: &Q) -> Result<Value, String> {
         let mut available = 0;
         let mut e = Q::one();
         let mut n = 0;
@@ -189,6 +186,9 @@ impl Feedback {
             }
         }
         Ok(json!({"completed":n,"hits":hits,"e_value":ratio(&e),"alpha":ratio(alpha)}))
+    }
+    pub(crate) fn used(&self, issue:u64,cut:u64)->bool{
+        self.committed.get(&issue).is_some_and(|seq|*seq<cut)
     }
     fn interrupt(&mut self, pending: &mut BTreeSet<(u64, u64)>, cut: u64) -> Result<(), String> {
         for (_, id) in std::mem::take(pending) {
@@ -514,15 +514,15 @@ impl DecisionAudit {
                 .iter()
                 .enumerate()
                 .map(|(leg, o)| {
-                    let b = view.book(&o.origin, &o.listing);
-                    let level = |x: &exact::schema::BookLevel| (ratio(&x.price), ratio(&x.qty));
+                    let b=view.current_utc().and_then(|at|view.execution_book(&o.origin,&o.listing,&at));
+                    let level=|side|b.as_ref().and_then(|v|v.touch(side)).map(|(price,qty)|(ratio(&price),ratio(&qty)));
                     Depth {
                         leg,
-                        book_seq: b.map(|v| v.cut),
+                        book_seq: b.as_ref().map(|v|v.authority.cut),
                         trading_halted: view.is_in_maintenance(&o.origin),
                         determined: view.payout_fix(&o.listing).is_some(),
-                        bid: b.and_then(|v| v.bids.first()).map(level),
-                        ask: b.and_then(|v| v.asks.first()).map(level),
+                        bid:level(Side::Buy),
+                        ask:level(Side::Sell),
                     }
                 })
                 .collect();
@@ -534,7 +534,7 @@ impl DecisionAudit {
 /// The caller may append more receipts and ask again. A corrupt prefix cannot
 /// continue, and a fresh instance fully checks every previous economic receipt.
 pub struct ExecutionJournal {
-    feed: Option<tape::live::Client>,
+    feed: Option<super::scheduler::Feed>,
     production: Option<Box<crate::persistence::PolicyContext>>,
     latest_issue: Option<u64>,
     archive: Option<std::path::PathBuf>,
@@ -592,6 +592,9 @@ impl ExecutionJournal {
             return Err("invalid execution cursor".into());
         }
         if let Some(context) = &mut self.production {
+            if !context.publications_ready(self.desk.view())? {
+                return Err("live decision preceded source compilation".into());
+            }
             context.select(
                 &self.desk,
                 &self.tape_dir,
@@ -656,15 +659,24 @@ impl ExecutionJournal {
         let mut journal = Self::open(tape, archive, blobs)?;
         journal.production = Some(Box::default());
         journal.catch_up()?;
+        // Finish the bootstrap snapshot before taking a live subscriber slot.
+        journal
+            .production
+            .as_mut()
+            .ok_or("missing compiler")?
+            .publications
+            .advance(journal.desk.view(), true)?;
         let feed = tape::live::Client::connect(tape).map_err(|e| e.to_string())?;
-        if journal.audit.next>feed.cut(){return Err("live sequencer regressed during attachment".into());}
+        if journal.audit.next > feed.cut() {
+            return Err("live sequencer regressed during attachment".into());
+        }
         while journal.audit.next < feed.cut() {
             journal
                 .step()?
                 .ok_or("published prefix ended before live barrier")?;
         }
-        journal.feed = Some(feed);
-        journal.latest_issue = None;
+        journal.feed = Some(super::scheduler::Feed::new(feed));
+        journal.latest_issue = journal.production.as_ref().and_then(|c|c.issue());
         Ok(journal)
     }
     pub fn next_issue(&mut self) -> Result<u64, String> {
@@ -672,10 +684,31 @@ impl ExecutionJournal {
             return Err("not a current live cursor".into());
         }
         loop {
-            if let Some(seq) = self.latest_issue.take() {
-                return Ok(seq);
+            if self.latest_issue.is_some() {
+                let feed=self.feed.as_mut().ok_or("missing live feed")?;
+                if let Err(e)=feed.refresh(){self.failed=true;return Err(e);}
+                let ctx=self.production.as_mut().ok_or("missing live context")?;
+                // The only permissible read-ahead is a proven disjoint book
+                // mutation. Compare the original committed prefix; never fold
+                // queued clocks into its identity. The writer rechecks time.
+                let blocked=feed.pending() && (feed.barrier() || feed.through().is_none_or(|through|{
+                    self.index.pending_trials.first().is_some_and(|(end,_)|through.monotonic_ns>*end)
+                    || ctx.pending_blocks(self.desk.view(),through,|id|feed.blocks(id))
+                }));
+                if !blocked && ctx.publications_ready(self.desk.view())? {
+                    return self
+                        .latest_issue
+                        .take()
+                        .ok_or_else(|| "missing issue".into());
+                }
+                // Maintain the full receipt window while the immutable input
+                // is compiling. Never emit a lesser decision due to CPU timing.
+                if self.receive(false)?.is_none() {
+                    std::thread::yield_now();
+                }
+            } else {
+                self.receive(true)?.ok_or("live feed ended")?;
             }
-            self.receive(true)?.ok_or("live feed ended")?;
         }
     }
     pub fn step(&mut self) -> Result<Option<u64>, String> {
@@ -696,8 +729,13 @@ impl ExecutionJournal {
         let observe = |e: &tape::record::Envelope| -> Result<(), DeskError> {
             if let Some(context) = &mut self.production {
                 ended = context.before(e)?;
+                if matches!(e.record, Record::EconomicDecision { .. }) {
+                    self.audit.cursor.reuse_publications(context);
+                }
             }
-            self.audit.observe(e, &self.index.feedback).map_err(DeskError::Evidence)?;
+            self.audit
+                .observe(e, &self.index.feedback)
+                .map_err(DeskError::Evidence)?;
             if let Record::Began { run_id, .. } = &e.record {
                 self.index.run = Some(e.seq.0);
                 self.index.run_id = Some(*run_id);
@@ -733,6 +771,8 @@ impl ExecutionJournal {
                     .ok_or_else(|| {
                         DeskError::Tape(std::io::Error::other("trial horizon overflow"))
                     })?;
+                let issue=approval.certificate["issue_seq"].as_u64().ok_or_else(||DeskError::Evidence("missing verified issue".into()))?;
+                if self.index.feedback.committed.insert(issue,e.seq.0).is_some(){return Err(DeskError::Evidence("repeated physical decision for one issue".into()));}
                 self.index.pending_trials.insert((end, e.seq.0));
                 self.index.feedback.floors.insert(
                     e.seq.0,
@@ -817,16 +857,9 @@ impl ExecutionJournal {
             Ok(())
         };
         let out = if let Some(feed) = &mut self.feed {
-            let env = if wait {
-                feed.recv().map_err(|e| e.to_string())?
-            } else {
-                let Some(e) = feed.try_recv().map_err(|e| e.to_string())? else {
-                    return Ok(None);
-                };
-                e
-            };
+            let Some(row)=feed.receive(wait)? else {return Ok(None)};
             self.desk
-                .step_live_observed(&env, observe)
+                .step_scheduled(row.env,row.prepared,observe)
                 .map_err(|e| e.to_string())?
         } else {
             let Some(out) = self
@@ -843,12 +876,13 @@ impl ExecutionJournal {
             if ended {
                 self.latest_issue = None;
             }
-            if out.forecast_receipt.is_some() {
-                self.latest_issue = Some(out.cut);
-            }
+            if let Some(issue)=context.trigger(){self.latest_issue=Some(issue);}
         }
         if let Some(error) = &out.decode_error {
-            return Err(format!("invalid execution evidence at {}: {}", out.cut, error.detail));
+            return Err(format!(
+                "invalid execution evidence at {}: {}",
+                out.cut, error.detail
+            ));
         }
         let t = self
             .index
@@ -896,10 +930,12 @@ impl ExecutionJournal {
                 break;
             }
             self.index.pending_trials.remove(&(end, id));
-            let mut net = Q::zero();
-            let success = self.realized(id, end, &mut net)?;
-            if success {
-                self.index.feedback.posted_net.insert(id, ratio(&net));
+            if let Some(issue)=self.production.as_ref().and_then(|c|c.issue()){self.latest_issue=Some(issue);}
+            let result=self.realized(id,end)?;
+            let success=result.as_ref().is_some_and(|p|p.full);
+            if let Some(p)=result {
+                self.index.feedback.posted_net.insert(id, ratio(&p.net));
+                self.index.feedback.recovered.insert(id,p);
             }
             let trial = self
                 .index
@@ -913,48 +949,51 @@ impl ExecutionJournal {
         Ok(Some(out.cut))
     }
 
-    fn realized(&self, id: u64, end: u64, net: &mut Q) -> Result<bool, String> {
+    fn realized(&self, id: u64, end: u64, ) -> Result<Option<Recovered>, String> {
         let Some(batch) = self.audit.batches.get(&id) else {
-            return Ok(false);
+            return Ok(None);
         };
         let selected = self.audit.decisions.get(&id).ok_or("missing approval")?;
         if batch.sent.len() != batch.wires.len() {
-            return Ok(false);
+            return Ok(None);
         }
         let members: BTreeSet<_> = batch.sent.values().cloned().collect();
         let mut cash = BTreeMap::new();
+        let mut quantities=Vec::new();
+        let mut full=true;
+        let mut usable=0;
         let start = self.index.stamps.get(&id).ok_or("missing issuance time")?;
         let view = self.desk.view();
         for (&leg, key) in &batch.sent {
             let Some(ins) = self.index.clients.get(key) else {
-                return Ok(false);
+                return Ok(None);
             };
             let Some((written, receipt)) = &ins.transport else {
-                return Ok(false);
+                return Ok(None);
             };
             if written.run != start.run
                 || written.prefix_monotonic_ns > end
                 || receipt.write_outcome != intake::transport::WriteOutcome::Flushed
             {
-                return Ok(false);
+                return Ok(None);
             }
             let Some((acct, order)) = &ins.order else {
-                return Ok(false);
+                return Ok(None);
             };
             let Some(ledger) = view.accounts().get(acct) else {
-                return Ok(false);
+                return Ok(None);
             };
-            if !ledger.conflicts.is_empty()
+            let Some(Cumulative::Agrees{filled,..})=ledger.check_order_cumulative(order) else {return Ok(None);};
+            if leg!=quantities.len() || filled.is_negative() || filled.sub(&selected.orders[leg].quantity).is_positive() || !ledger.conflicts.is_empty()
                 || !ledger.orders.get(order).is_some_and(|o| o.terminal)
-                || !matches!(ledger.check_order_cumulative(order),Some(Cumulative::Agrees{filled,..}) if filled==selected.orders[leg].quantity)
             {
-                return Ok(false);
+                return Ok(None);
             }
             let Some(release) = view.capital_release(key) else {
-                return Ok(false);
+                return Ok(None);
             };
             let Some(stamp) = self.index.stamps.get(&release.at) else {
-                return Ok(false);
+                return Ok(None);
             };
             if release.retracted_at.is_some()
                 || !release.clients.is_subset(&members)
@@ -963,10 +1002,13 @@ impl ExecutionJournal {
                 || stamp.seq <= start.seq
                 || !release.cash.without_principal.is_empty()
                 || !release.cash.without_matching_commission.is_empty()
-                || release.cash.trades.is_empty()
+                || (!filled.is_zero() && release.cash.trades.is_empty())
             {
-                return Ok(false);
+                return Ok(None);
             }
+            full &= filled==selected.orders[leg].quantity;
+            quantities.push(filled);
+            usable=usable.max(stamp.prefix_monotonic_ns);
             for (posting, amount) in &release.cash.postings {
                 let k = (&key.0, &key.1, posting);
                 if cash
@@ -977,11 +1019,12 @@ impl ExecutionJournal {
                 }
             }
         }
-        if cash.is_empty() {
-            return Ok(false);
+        if quantities.is_empty() || (cash.is_empty() && quantities.iter().any(|q|!q.is_zero())) {
+            return Ok(None);
         }
-        *net = exact::conservation::sum_postings(&cash.into_values().collect::<Vec<_>>());
-        Ok(true)
+        let net=exact::conservation::sum_postings(&cash.into_values().collect::<Vec<_>>());
+        let origin=selected.approval.as_ref().ok_or("missing approval clock")?.start_ns;
+        Ok(Some(Recovered{net,full,quantities,elapsed_ns:usable.checked_sub(origin).ok_or("noncausal capital clock")?}))
     }
 
     pub fn release_trials(&self) -> Result<Vec<ReleaseTrial>, String> {
@@ -1314,7 +1357,7 @@ impl ExecutionJournal {
         let decisions:Vec<_>=self.audit.decisions.iter().map(|(seq,s)|json!({"receipt":s.key,"eligible":s.admitted,"legs":s.orders.len(),"basket":self.audit.batches.get(seq).map(|b|json!({"id":b.id,"sent":b.sent}))})).collect();
         let capital=self.desk.view().capital_releases().iter().map(|r|json!({"clients":r.clients,"at":r.at,"retracted_at":r.retracted_at,"inventory":r.inventory,"available":r.available,"net":ratio(&r.cash.net()),"shortfall":ratio(&r.cash.shortfall()),"postings":r.cash.postings.keys().collect::<Vec<_>>() })).collect::<Vec<_>>();
         Ok(
-            json!({"schema":1,"tape":self.audit.tape,"cut":self.audit.next,"decisions":decisions,"clients":clients,"accounts":ledgers,"observed":self.observations()?,"release_trials":self.release_trials()?,"completed_posted_net":self.index.feedback.posted_net,"treatment_retractions":self.index.feedback.corrections,"capital_releases":capital}),
+            json!({"schema":1,"tape":self.audit.tape,"cut":self.audit.next,"decisions":decisions,"clients":clients,"accounts":ledgers,"observed":self.observations()?,"release_trials":self.release_trials()?,"completed_posted_net":self.index.feedback.posted_net,"realized_paths":self.index.feedback.paths(),"treatment_retractions":self.index.feedback.corrections,"capital_releases":capital}),
         )
     }
 }

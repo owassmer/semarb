@@ -17,6 +17,93 @@ use tape::{
 };
 
 #[test]
+fn measured_intervention_reaches_native_portfolio() {
+    use serde_json::Value;
+    use std::path::Path;
+    let dir = std::env::temp_dir().join(format!(
+        "reading-native-{}-{}",
+        std::process::id(),
+        tape::clock::now().monotonic_ns
+    ));
+    let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).unwrap();
+    let put = |origin: &str, channel: &str, account: &str, payload: Vec<u8>| {
+        writer
+            .append(Record::Frame {
+                origin: origin.into(),
+                channel: channel.into(),
+                account: account.into(),
+                payload,
+                direction: Direction::In,
+                stream_id: 1,
+                kind: 200,
+            })
+            .unwrap();
+    };
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows");
+    for frame in intake::provenance::load_source_bundle(&root.join("sources"))
+        .unwrap()
+        .frames
+    {
+        put(&frame.origin, &frame.channel, "", frame.payload);
+    }
+    for (channel, name) in [
+        ("rest/events", "rest_events_price_range"),
+        ("rest/book", "rest_market_book"),
+    ] {
+        let raw = std::fs::read(root.join(format!(
+            "evidence/fixtures/polymarket-us/catalog/{name}.json"
+        )))
+        .unwrap();
+        let json: Value = serde_json::from_slice(&raw).unwrap();
+        put(
+            "polymarket-us",
+            channel,
+            "",
+            serde_json::to_vec(&json["payload"]).unwrap(),
+        );
+    }
+    put(
+        "polymarket-us",
+        "rest/balances",
+        "recorded-account",
+        evidence::read("20261205T0700Z/pmus/account_balances.json"),
+    );
+    drop(writer);
+    let mut replay = desk::shadow::ShadowReplay::open(&dir, None, None)
+        .unwrap()
+        .with_valuation()
+        .unwrap();
+    while replay.step().unwrap().is_some() {}
+    let cursor = replay.valuation().unwrap();
+    let cut = replay.evaluate().unwrap();
+    let key = cut
+        .view()
+        .listings()
+        .into_iter()
+        .find(|l| l.agreement.id().code() == b"cpc-btc-pricerange-yr-12-31-2026-47500")
+        .map(|l| view::scoped_key(l.agreement.id()))
+        .unwrap();
+    let s = cursor.get(&key).expect("published interval missing");
+    let port = s.basis.reported.as_ref().unwrap();
+    let world = |value: &str| Bindings::from([(port.clone(), quantity(value).unwrap())]);
+    let active = replay.sensitivity(&world("47500")).unwrap();
+    let inactive = replay.sensitivity(&world("51000")).unwrap();
+    let result = &active["after"]["conditional"];
+    println!("funded conditional comparison: {result}");
+    assert!(active["baseline"]["orders"].as_array().unwrap().is_empty());
+    assert!(!result["orders"].as_array().unwrap().is_empty());
+    assert!(result["failure"].is_null());
+    assert_eq!(inactive["after"]["unchanged_support"], true);
+    assert!(replay.sensitivity(&world("45000")).is_err());
+    assert_eq!(active, replay.sensitivity(&world("47500")).unwrap());
+    assert_eq!(
+        cut.decision().to_json(),
+        desk::persistence::recompute(cut.view()).unwrap().to_json()
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn conditional_graph_at_the_desk_cut() {
     let tmp = std::env::temp_dir().join(format!(
         "governing-{}-{}",
@@ -79,17 +166,20 @@ fn conditional_graph_at_the_desk_cut() {
     assert!(*amount == Q::one());
     assert_eq!(key.asset.1, b"USD");
     assert!(graph.evaluate(&Bindings::new()).is_err());
-    // The actual economic compiler carries the graph through the owned
-    // solve without using it as a restriction on the native problem.
+    // Run independent hard and inferred paths against the same receipt.
     let view = desk.view();
-    let input =
-        desk::economic::compile_view(view, &corpus, &view.current_utc().expect("timestamp"));
-    let snapshot = std::sync::Arc::clone(&input.public_valuation);
-    let decision = desk::economic::decide_input_owned(input);
-    assert!(std::sync::Arc::ptr_eq(
-        &snapshot,
-        &decision.public_valuation
-    ));
+    let control = desk::persistence::recompute(view).unwrap();
+    assert!(control.public_valuation.is_none());
+    let mut subscriber = desk::shadow::ShadowReplay::open(&tmp, None, None)
+        .unwrap()
+        .with_valuation()
+        .unwrap();
+    subscriber.advance_to(view.cut_u64()).unwrap();
+    let address = std::ptr::from_ref(subscriber.valuation().unwrap().valuation());
+    let issued = subscriber.evaluate().unwrap();
+    let decision = issued.decision();
+    let snapshot = decision.public_valuation.as_ref().unwrap();
+    assert_eq!(address, std::sync::Arc::as_ptr(snapshot));
     let k = view::scoped_key(id.id());
     assert!(snapshot.inquiry(&k).is_some());
     assert!(snapshot.filed().get(&k).is_none());
@@ -97,6 +187,8 @@ fn conditional_graph_at_the_desk_cut() {
     let reprice = |x: &str| {
         decision
             .public_valuation
+            .as_ref()
+            .unwrap()
             .reprice(decision.cut, [name.as_str()], &bind(x))
             .expect("projection")
     };
@@ -112,12 +204,12 @@ fn conditional_graph_at_the_desk_cut() {
     assert!(snapshot
         .reprice(decision.cut, [name.as_str()], &Bindings::new())
         .is_err());
-    // Alter only the derived valuation; neither canonical input nor output
-    // bytes, cash support, or admission can depend on it.
-    let mut control = decision.clone();
-    control.public_valuation = std::sync::Arc::default();
+    // Neither canonical input nor output, cash support, or admission
+    // depends on whether the optional subscriber is even running.
     assert_eq!(control.to_json(), decision.to_json());
     assert_eq!(control.admitted, decision.admitted);
+    drop(issued);
+    drop(subscriber);
     drop(desk);
     drop(writer);
     std::fs::remove_dir_all(tmp).expect("remove test tape");
@@ -363,6 +455,7 @@ fn a_public_correction_revises_the_whole_event_without_rewriting_the_original() 
     let mut hot = ShadowReplay::live(&root, None, None).unwrap();
     assert_eq!(hot.next_sequence(), 5);
     let mut messages = vec![];
+    let mut comparisons = vec![];
     let mut elapsed = vec![];
     for i in [0, 1, 2, 3, 3, 4, 5, 6] {
         let item = &rows[i];
@@ -375,11 +468,27 @@ fn a_public_correction_revises_the_whole_event_without_rewriting_the_original() 
         let start = std::time::Instant::now();
         hot.receive_live().unwrap();
         elapsed.push(start.elapsed().as_nanos());
+        hot.write_portfolios(&mut comparisons, false).unwrap();
         hot.valuation()
             .unwrap()
             .write_corrections(&mut messages, false)
             .unwrap();
     }
+    let comparison_records = std::str::from_utf8(&comparisons)
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str::<Value>(s).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        comparison_records
+            .iter()
+            .map(|r| r["cut"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [8, 9]
+    );
+    assert!(comparison_records
+        .iter()
+        .all(|r| r["challenged"].as_array().unwrap().len() == 2));
     let alerts: Vec<Value> = std::str::from_utf8(&messages)
         .unwrap()
         .lines()
@@ -407,7 +516,25 @@ fn a_public_correction_revises_the_whole_event_without_rewriting_the_original() 
     assert!(states
         .iter()
         .all(|s| s.challenges.is_empty() && s.effects.len() == 1));
+    let activated = markets
+        .iter()
+        .zip(&states)
+        .filter(|(_, s)| !s.effects[0].is_empty())
+        .map(|(m, _)| ticker(m))
+        .collect::<Vec<_>>();
+    assert_eq!(activated.len(), 1);
+    let mut independent = ShadowReplay::open(&root, None, None).unwrap();
+    independent.advance_to(7).unwrap();
+    let proof = |r: &ShadowReplay| {
+        desk::economic::valuation::publication(r.evaluate().unwrap().view(), &activated).unwrap()
+    };
+    let projection = proof(&independent).expect("original published award");
+    assert_eq!(projection.seq, 0);
+    assert!(projection.ordinary == vec![vec![Q::one()]]);
+    assert!(proof(&reader) == Some(projection));
     reader.advance_to(8).unwrap();
+    independent.advance_to(8).unwrap();
+    assert!(proof(&reader).is_none() && proof(&independent).is_none());
     let cursor = reader.valuation().unwrap();
     assert_eq!(
         cursor.revisions().len(),
@@ -470,6 +597,113 @@ fn a_public_correction_revises_the_whole_event_without_rewriting_the_original() 
         hot.evaluate().unwrap().decision().to_json(),
         second.evaluate().unwrap().decision().to_json()
     );
+    use reading::governing::revision::grade::Fit;
+    assert!(hot.valuation().unwrap().feedback().panels().is_empty());
+    let settle = |rows: &[Value]| {
+        put(
+            "kalshi",
+            "rest/markets",
+            &serde_json::to_vec(&json!({"markets":rows})).unwrap(),
+        )
+    };
+    // A partial release is not a joint outcome, even if it happens to be
+    // the winning member. The panel cannot grow after seeing a label.
+    settle(&markets[4..5]);
+    hot.receive_live().unwrap();
+    let initial = hot.valuation().unwrap().feedback().panels()[0].clone();
+    assert_eq!(initial.before, 13);
+    assert_eq!(initial.predictions().len(), 6);
+    assert_eq!(initial.grade().labels.len(), 1);
+    assert_eq!(initial.grade().revised, Fit::Indeterminate);
+    settle(markets);
+    hot.receive_live().unwrap();
+    let panels = hot.valuation().unwrap().feedback().panels();
+    assert_eq!(panels.len(), 1);
+    let grade = panels[0].grade();
+    assert_eq!(grade.original, Fit::Contradicts);
+    assert_eq!(grade.revised, Fit::Supports);
+    assert_eq!(grade.affected.len(), 2);
+    assert_eq!(grade.labels.len(), 6);
+    assert!(grade.disputed.is_empty());
+    assert_eq!(initial.grade().labels.len(), 1);
+    // Partition the same event by the two *published* station identifiers.
+    // The common observation predates every label, so they must coalesce.
+    {
+        use reading::governing::revision::grade::Feedback;
+        use std::collections::{BTreeMap, BTreeSet};
+        let cut = hot.evaluate().unwrap();
+        let mut alias = initial.series.clone();
+        alias.subject = "KHOU".into();
+        let keys: BTreeSet<_> = markets.iter().map(&ticker).collect();
+        let early: BTreeSet<_> = keys.iter().take(3).cloned().collect();
+        let groups = BTreeMap::from([
+            (initial.series.clone(), early.clone()),
+            (alias.clone(), keys.difference(&early).cloned().collect()),
+        ]);
+        let prior = |k: &view::Key| {
+            let name = if early.contains(k) {
+                &initial.series
+            } else {
+                &alias
+            };
+            Some((name, std::slice::from_ref(initial.predictions().get(k)?)))
+        };
+        let mut joined = Feedback::default();
+        joined.advance(cut.view(), initial.before, &keys, &[], &groups, prior);
+        assert_eq!(joined.panels().len(), 1);
+        assert_eq!(joined.panels()[0].grade(), grade);
+        // A previously seen result, even without a matching declaration
+        // at that cut, cannot earn retrospective prediction credit.
+        let mut late = Feedback::default();
+        late.advance(
+            cut.view(),
+            initial.before,
+            &early,
+            &[],
+            &BTreeMap::new(),
+            |_| None,
+        );
+        late.advance(cut.view(), initial.before + 1, &keys, &[], &groups, prior);
+        assert!(late.panels().is_empty());
+    }
+    let mut receipt = vec![];
+    hot.valuation()
+        .unwrap()
+        .write_corrections(&mut receipt, false)
+        .unwrap();
+    let recorded: Value = serde_json::from_slice(&receipt).unwrap();
+    assert_eq!(recorded["feedback"][0]["revised_fit"], "Supports");
+    settle(markets);
+    hot.receive_live().unwrap();
+    assert_eq!(hot.valuation().unwrap().feedback().updates().count(), 0);
+    // Same paid cash, different stated measurement, on a strike which
+    // both readings leave inactive. The entire group must lose credit.
+    let mut other_basis = markets[0].clone();
+    other_basis["expiration_value"] = json!("88");
+    settle(&[other_basis]);
+    hot.receive_live().unwrap();
+    let conflict = hot.valuation().unwrap().feedback().panels()[0].grade();
+    assert!(conflict.disputed.contains(&ticker(&markets[0])));
+    assert_eq!(conflict.revised, Fit::Indeterminate);
+    settle(markets);
+    hot.receive_live().unwrap();
+    assert_eq!(
+        hot.valuation().unwrap().feedback().panels()[0].grade(),
+        conflict
+    );
+    let mut conflicting = markets[4].clone();
+    conflicting["settlement_value_dollars"] = json!("0.0000");
+    settle(&[conflicting]);
+    hot.receive_live().unwrap();
+    let actual = hot.valuation().unwrap().feedback().panels()[0].grade();
+    assert_eq!(actual.disputed.len(), 2);
+    assert_eq!(actual.revised, Fit::Indeterminate);
+    writer.published_cut().unwrap();
+    second.advance_to(19).unwrap();
+    assert_eq!(
+        second.valuation().unwrap().feedback().panels()[0].grade(),
+        actual
+    );
     writer.close("done").unwrap();
     while hot.receive_live().is_ok() {}
     assert!(hot.valuation().is_err());
@@ -480,6 +714,7 @@ fn a_public_correction_revises_the_whole_event_without_rewriting_the_original() 
     std::fs::remove_dir_all(&root).unwrap();
     for env in ["SEM_ARB_BULLETINS", "SEM_ARB_ARCHIVE_BULLETINS"] {
         if let Some(path) = std::env::var_os(env) {
+            check_lanes(std::path::Path::new(&path));
             let mut r = ShadowReplay::open(std::path::Path::new(&path), None, None)
                 .unwrap()
                 .with_valuation()
@@ -515,6 +750,7 @@ fn a_public_correction_revises_the_whole_event_without_rewriting_the_original() 
 /// Cross-check each actual payload and product identifier independently
 /// from the native decoder. The @graph is an index, never a publication.
 fn verify_release_tape(path: &std::path::Path) {
+    check_lanes(path);
     use std::collections::BTreeSet;
     let mut replay = desk::shadow::ShadowReplay::open(path, None, None)
         .unwrap()
@@ -746,7 +982,72 @@ fn station_collections_preserve_records_and_nulls() {
         verify_station_collection(std::path::Path::new(&tape));
     }
 }
+// Same physical envelope, alternate the first consumer. Exclude disk read
+// and the downstream reader from both timings. Compare immutable versions,
+// not just a balance or count that could survive loss of the source bytes.
+fn check_lanes(path: &std::path::Path) {
+    let mut tape = tape::store::TapeReader::open(path).unwrap();
+    let open = || intake::Fold::with_blob_store(tape::blob::BlobStore::for_tape_dir(path));
+    let mut hard = open();
+    let mut subscriber = open();
+    subscriber.subscribe_publications().unwrap();
+    let mut timings = vec![];
+    while let Some(e) = tape.read_next().unwrap() {
+        let step = |f: &mut intake::Fold| {
+            let t = std::time::Instant::now();
+            let r = f.take(&e);
+            (r, t.elapsed().as_nanos())
+        };
+        let ((h, a), (v, b)) = if hard.count().records % 2 == 0 {
+            (step(&mut hard), step(&mut subscriber))
+        } else {
+            let s = step(&mut subscriber);
+            (step(&mut hard), s)
+        };
+        assert_eq!(h.cut, v.cut);
+        assert!(h.decode_error.is_none() && v.decode_error.is_none());
+        assert!(h.observations.is_empty() && h.bulletins.is_empty());
+        if !v.observations.is_empty() || !v.bulletins.is_empty() {
+            timings.push((a, b));
+        }
+        assert!(hard.subscribe_publications().is_err());
+    }
+    assert!(!timings.is_empty());
+    assert_eq!(hard.view().observed_series().count(), 0);
+    let lhs = hard.view().source_lineages();
+    let rhs = subscriber.view().source_lineages();
+    assert!(!lhs.is_empty() && lhs.len() == rhs.len());
+    for (k, l) in lhs {
+        let r = &rhs[k];
+        assert!(
+            l.revisions == r.revisions
+                && l.active_index == r.active_index
+                && l.conflicts == r.conflicts
+                && l.unavailable == r.unavailable
+        );
+    }
+    let decision = |f: &intake::Fold| {
+        let mut bytes = vec![];
+        desk::persistence::recompute(f.view())
+            .unwrap()
+            .write_json(&mut bytes)
+            .unwrap();
+        bytes
+    };
+    assert_eq!(decision(&hard), decision(&subscriber));
+    let stats = |mut a: Vec<u128>| {
+        a.sort_unstable();
+        [a[a.len() / 2], a[a.len() * 99 / 100], a.iter().sum()]
+    };
+    println!(
+        "{path:?} paired {} release folds ns [median,p99,total] hard {:?} derived {:?}",
+        timings.len(),
+        stats(timings.iter().map(|t| t.0).collect()),
+        stats(timings.iter().map(|t| t.1).collect())
+    );
+}
 fn verify_station_collection(path: &std::path::Path) {
+    check_lanes(path);
     use std::collections::BTreeMap;
     let mut cursor = desk::shadow::ShadowReplay::open(path, None, None)
         .unwrap()

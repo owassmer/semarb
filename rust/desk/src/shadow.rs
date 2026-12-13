@@ -185,6 +185,7 @@ impl ShadowReplay {
         if self.failed || self.next_sequence() != 0 {
             return Err("valuation requires the original prefix".into());
         }
+        self.desk.fold.subscribe_publications()?;
         self.valuation = Some(crate::economic::valuation::Cursor::default());
         Ok(self)
     }
@@ -298,12 +299,29 @@ impl ShadowReplay {
         let view = self.checked_view()?;
         if let Some(cursor) = &self.valuation {
             let input = cursor.compile(view)?;
-            let marks = cursor.mark(&input)?;
+            let marks = cursor.mark(view,&input)?;
             return Ok((crate::economic::decide_input_owned(input), Some(marks)));
         }
         Ok((persistence::recompute(view)?, None))
     }
 
+    /// Independent output, never mixed into the public alert stream. Revoke
+    /// even the last comparison when its basis disappears. A sink failure
+    /// stops this reader rather than skipping the intervention.
+    pub fn write_portfolios(&self,writer:&mut impl std::io::Write,bootstrap:bool)->Result<(),String>{
+        let cursor=self.valuation()?;
+        if cursor.repriced(bootstrap){
+            let view=self.checked_view()?;
+            let input=cursor.compile(view)?;
+            let record=cursor.portfolio_record(view,&input);
+            writeln!(writer,"{record}").map_err(|e|e.to_string())?;
+        }
+        Ok(())
+    }
+    /// Counterfactual only; no mutable desk, dispatch or persisted decision.
+    pub fn sensitivity(&self,bindings:&reading::formula::Bindings)->Result<serde_json::Value,String>{
+        self.valuation()?.stress(self.checked_view()?,bindings)
+    }
     pub fn evaluate(&self) -> Result<ShadowCut<'_>, String> {
         let (decision, marks) = self.recompute()?;
         Ok(ShadowCut {

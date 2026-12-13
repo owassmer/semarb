@@ -167,13 +167,13 @@ fn contract_law<'a>(
             .full_payout
             .as_ref()
             .is_none_or(|p| p.is_zero() || p.is_negative())
-        || view.retained_governing_source(term).is_none()
     {
         return Err(
             "retained binary unit-payoff and fully paid principal correspondence is missing"
                 .to_owned(),
         );
     }
+    super::policy::current_contract(view,term)?;
     Ok(term)
 }
 

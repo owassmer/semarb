@@ -1607,6 +1607,12 @@ fn decode_incentives(channel: &str, val: &Value) -> Result<Vec<Event>, DecodeErr
     Ok(events)
 }
 
+/// Public-only market socket. Even a marketData envelope can carry a
+/// currency declaration and a halt. Never classify by body prefix alone.
+pub fn public_market(origin:&str,channel:&str,account:&str,kind:u16)->bool {
+    origin==ORIGIN && channel=="ws/markets" && account.is_empty() && kind==1
+}
+
 fn decode_ws_markets(
     channel: &str,
     stream_id: u64,

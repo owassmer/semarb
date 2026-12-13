@@ -39,6 +39,7 @@ pub mod bracket;
 pub mod credal;
 pub mod execution;
 pub mod growth;
+pub mod interval_cover;
 pub mod portfolio;
 pub mod qmath;
 pub mod replication;

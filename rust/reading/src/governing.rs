@@ -18,6 +18,7 @@ mod observation;
 mod public;
 pub(crate) use boundaries::BoundaryRule;
 pub mod disagreement;
+pub mod question;
 pub mod revision;
 pub use compile::{compile, conditional, declaration, Basis, Input, Meaning};
 pub use public::{Delta, Ladder, Public};

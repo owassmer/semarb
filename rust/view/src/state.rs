@@ -5,6 +5,8 @@
 //! funding}`.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+mod depth;
+pub use depth::DepthSide;
 mod recovery;
 pub use recovery::{CapitalRelease, ClaimCash};
 
@@ -212,8 +214,8 @@ pub struct Book {
     pub stream_id: u64,
     pub listing: Agreement,
     pub extent: BookExtent,
-    pub bids: Vec<BookLevel>,
-    pub asks: Vec<BookLevel>,
+    pub bids: DepthSide,
+    pub asks: DepthSide,
     pub last_sequence: Option<u64>,
     /// Physical cut of the full snapshot on a verified delivery sequence.
     sequence_run: Option<u64>,
@@ -230,6 +232,7 @@ pub struct Book {
 /// never overwrites an L2 depth ladder or clears its sequence.
 #[derive(Clone)]
 pub struct TopQuote {
+    pub stream_id: u64,
     pub origin: String,
     pub listing: Agreement,
     pub bids: Vec<BookLevel>,
@@ -269,6 +272,39 @@ fn level_order(a: &Q, b: &Q, descending: bool) -> std::cmp::Ordering {
     }
 }
 
+/// A complete decoded public frame. Normalization is independent of the
+/// current epoch, socket priority and listing lifecycle. Publication isn't.
+/// The original event vectors stay in wire order for FoldOutcome.
+pub struct PreparedBooks {
+    events: Vec<Event>,
+    snapshots: VecDeque<(DepthSide, DepthSide)>,
+}
+
+impl PreparedBooks {
+    pub fn new(events: Vec<Event>) -> Self {
+        let mut snapshots = VecDeque::new();
+        for event in &events {
+            if let Event::BookSnapshot { bids, asks, extent: BookExtent::Full, .. } = event {
+                snapshots.push_back((DepthSide::from_wire(bids, true), DepthSide::from_wire(asks, false)));
+            }
+        }
+        Self { events, snapshots }
+    }
+
+    /// Publish one indivisible, unsequenced public receipt at its original
+    /// cut. The worker never clones the book, history, View or session.
+    pub fn publish(mut self, view: &mut View, cut: u64, stamp: Stamp) -> Vec<Event> {
+        for event in &self.events {
+            let levels = if matches!(event, Event::BookSnapshot { extent: BookExtent::Full, .. }) {
+                Some(self.snapshots.pop_front().expect("one ladder per snapshot"))
+            } else { None };
+            view.apply_event(cut, stamp, event, false, None, levels);
+        }
+        if self.events.is_empty() { view.advance(cut, stamp); }
+        self.events
+    }
+}
+
 fn clean_and_sort_levels(raw: &[BookLevel], descending: bool) -> Vec<BookLevel> {
     // Stable price order, last positive observation per price wins.
     let mut levels: Vec<_> = raw
@@ -298,28 +334,7 @@ impl Book {
                 Side::Buy => (&mut self.bids, true),
                 Side::Sell => (&mut self.asks, false),
             };
-            let slot = levels.binary_search_by(|l| level_order(&l.price, &u.price, descending));
-            let qty = match (slot, u.op) {
-                (Ok(i), LevelOp::AddDelta) => levels[i].qty.add(&u.qty),
-                (Err(_), LevelOp::AddDelta) | (_, LevelOp::SetLevel) => u.qty.clone(),
-            };
-            if qty.is_negative() {
-                return false;
-            }
-            match slot {
-                Ok(i) if qty.is_zero() => {
-                    levels.remove(i);
-                }
-                Ok(i) => levels[i].qty = qty,
-                Err(i) if qty.is_positive() => levels.insert(
-                    i,
-                    BookLevel {
-                        price: u.price.clone(),
-                        qty,
-                    },
-                ),
-                Err(_) => (),
-            }
+            if !levels.update(u, descending) { return false; }
         }
         true
     }
@@ -1526,6 +1541,10 @@ impl View {
 
     /// Apply an event after resolving its transport sequence at session scope.
     pub fn apply_delivery(&mut self, cut: u64, stamp: Stamp, event: &Event, sequenced: bool, sending_wall_ns: Option<u64>) {
+        self.apply_event(cut, stamp, event, sequenced, sending_wall_ns, None);
+    }
+
+    fn apply_event(&mut self, cut:u64, stamp:Stamp, event:&Event, sequenced:bool, sending_wall_ns:Option<u64>, prepared:Option<(DepthSide,DepthSide)>) {
         // The exclusive high watermark proves this receipt is new on the
         // ordered path. Preserve exact deduplication for replayed cuts too.
         let fresh_cut = cut >= self.cut && cut != u64::MAX;
@@ -1658,8 +1677,6 @@ impl View {
                 let listing_key = scoped_key(listing.id());
                 let key = (origin.clone(), listing_key.clone());
                 let epoch = self.epoch_of(origin);
-                let clean_bids = clean_and_sort_levels(bids, true);
-                let clean_asks = clean_and_sort_levels(asks, false);
                 match extent {
                     BookExtent::Full => {
                         let skey = (origin.clone(), listing_key, *stream_id);
@@ -1678,6 +1695,10 @@ impl View {
                             Some(_) | None => true,
                         };
                         if accept {
+                            let (clean_bids, clean_asks) = match prepared {
+                                Some(levels) => levels,
+                                None => (DepthSide::from_wire(bids, true), DepthSide::from_wire(asks, false)),
+                            };
                             let book = Book {
                                 origin: origin.clone(),
                                 stream_id: *stream_id,
@@ -1711,10 +1732,11 @@ impl View {
                             self.top_quotes.insert(
                                 key,
                                 TopQuote {
+                                    stream_id: *stream_id,
                                     origin: origin.clone(),
                                     listing: listing.clone(),
-                                    bids: clean_bids,
-                                    asks: clean_asks,
+                                    bids: clean_and_sort_levels(bids, true),
+                                    asks: clean_and_sort_levels(asks, false),
                                     sequence: *sequence,
                                     epoch,
                                     updated_at: stamp,
@@ -4936,6 +4958,14 @@ impl View {
         None
     }
 
+    /// Public declarations, including parents whose native listing has not
+    /// yet been observed. Private account terms live in a separate store.
+    pub fn public_agreements(&self) -> impl Iterator<Item = (&Key, &[Param])> {
+        self.agreements
+            .iter()
+            .map(|(key, entry)| (key, entry.params.as_slice()))
+    }
+
     /// Look up a scalar parameter on a public agreement (e.g. Kalshi series/event).
     pub fn agreement_param_scalar(
         &self,
@@ -5012,24 +5042,38 @@ impl View {
         None
     }
 
-    /// Collect the immutable retained governing [`SourceVersion`]s backing `term_ids` on `origin`
-    /// (deduplicated in deterministic order) so submitted order reserves retain full provenance.
+    /// Only the current original bytes and publication identity. The reading
+    /// compiler, not the keeper fold, addresses passages inside a document.
+    pub fn term_publication(&self, citation: &crate::TermCitation) -> Option<&SourceRevision> {
+        let source = Source::of(Scoped::of(b"governing-document", citation.doc_key.as_bytes()));
+        let lineage = self.source_lineage(&source)?;
+        if lineage.has_conflict() {
+            return None;
+        }
+        lineage.active().filter(|r| r.version.digest == citation.sha256 && r.has_body())
+    }
+
+    /// Record all current original versions used by the WAL, including every
+    /// member of a compound term. A partial set cannot describe that order.
     pub fn governing_sources_for_terms(
         &self,
         origin: &str,
         term_ids: &[String],
     ) -> Vec<SourceVersion> {
         let mut out = Vec::new();
-        for term_id in term_ids {
-            let Some(rec) = self.venue_terms.get(&(origin.to_owned(), term_id.clone())) else {
-                continue;
+        for id in term_ids {
+            let Some(term) = self.venue_terms.get(&(origin.to_owned(), id.clone())) else {
+                return Vec::new();
             };
-            let Some(versions) = self.retained_governing_sources(rec) else {
-                continue;
-            };
-            for version in versions {
-                if !out.contains(&version) {
-                    out.push(version);
+            if term.provenance.is_empty() {
+                return Vec::new();
+            }
+            for citation in &term.provenance {
+                let Some(revision) = self.term_publication(citation) else {
+                    return Vec::new();
+                };
+                if !out.contains(&revision.version) {
+                    out.push(revision.version.clone());
                 }
             }
         }
@@ -5100,10 +5144,24 @@ impl View {
         }
     }
 
+    /// Cancelling a request on a multiplexed socket retires only that subscription.
+    pub fn retire_subscription(&mut self, origin: &str, stream_id: u64, listing: &Agreement, extent: BookExtent) {
+        let key = (origin.to_owned(), scoped_key(listing.id()));
+        match extent {
+            BookExtent::Full => self.drop_socket_book(key, stream_id, false),
+            BookExtent::Top => {
+                if self.top_quotes.get(&key).is_some_and(|q| q.stream_id == stream_id) {
+                    self.top_quotes.remove(&key);
+                }
+            }
+        }
+    }
+
     /// Invalidate all full L2 books belonging to a disconnected or overflowed `(origin, stream_id)`
     /// connection, promoting the freshest surviving alternate socket book if one exists or retiring
     /// the listing's full book until a fresh snapshot arrives.
     pub fn retire_stream_books(&mut self, origin: &str, stream_id: u64) -> usize {
+        self.top_quotes.retain(|(o,_),q| o != origin || q.stream_id != stream_id);
         let start = (origin.to_owned(), stream_id, (vec![], vec![]));
         let affected: Vec<_> = self
             .socket_books

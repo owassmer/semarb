@@ -154,6 +154,71 @@ impl<'a> SourceText<'a> {
         }
     }
 
+    /// Compile the two published endpoints of a term citation. A source
+    /// version, page and byte interval are established by the ordinary
+    /// compiler; no offset into a text layer is an offset into its container.
+    pub fn quoted_passages(
+        &self,
+        citation: &view::TermCitation,
+    ) -> Result<[PassageText; 2], Fault> {
+        let version = self.original.version();
+        if version.digest != citation.sha256
+            || version.source.id().registry() != b"governing-document"
+            || version.source.id().code() != citation.doc_key.as_bytes()
+        {
+            return Err(Fault::Span(DocumentError::Version));
+        }
+        let locate = |quote: &str, first: usize, start: usize| -> Result<PassageText, Fault> {
+            if quote.trim().is_empty() {
+                return Err(Fault::Span(DocumentError::Span));
+            }
+            for page in first..=self.page_count() {
+                let text = self.page(page).ok_or(Fault::Span(DocumentError::Span))?;
+                let offset = if page == first { start } else { 0 };
+                let tail = text.get(offset..).ok_or(Fault::Span(DocumentError::Span))?;
+                let range = match &self.layers {
+                    Layers::Verbatim(_) => tail
+                        .as_bytes()
+                        .windows(quote.len())
+                        .position(|b| b == quote.as_bytes())
+                        .map(|i| i..i + quote.len()),
+                    Layers::Pdf(_) => {
+                        // Keep the compiler's token spans, including the exact
+                        // numerals, case and punctuation. Only layout whitespace
+                        // between the same words may differ on rendered pages.
+                        let words = crate::align::tokens(tail);
+                        let len = crate::align::tokens(quote).len();
+                        if len == 0 {
+                            return Err(Fault::Span(DocumentError::Span));
+                        }
+                        words
+                            .windows(len)
+                            .map(|window| window[0].span.start..window[len - 1].span.end)
+                            .find(|range| {
+                                tail[range.clone()]
+                                    .split_whitespace()
+                                    .eq(quote.split_whitespace())
+                            })
+                    }
+                };
+                if let Some(r) = range {
+                    let passage = self
+                        .cite(page, offset + r.start..offset + r.end)
+                        .map_err(Fault::Span)?;
+                    if self.text_at(&passage)? != &tail[r] {
+                        return Err(Fault::Span(DocumentError::Version));
+                    }
+                    return Ok(passage);
+                }
+            }
+            Err(Fault::Span(DocumentError::Span))
+        };
+        let from = locate(&citation.from, 1, 0)?;
+        let (page, range) = checked_address(&from)?;
+        let through = locate(&citation.through, page, range.start)?;
+        Ok([from, through])
+    }
+
     /// Address a byte range relative to an already addressed passage, without losing its
     /// artifact version or (for rendered pages) the identity of its text layer.
     pub fn subpassage(
@@ -376,6 +441,58 @@ fn clauses(body: &str) -> Vec<(Range<usize>, Range<usize>)> {
         }
     }
     out
+}
+
+#[cfg(test)]
+#[test]
+fn publication_endpoints_are_compiler_passages() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows");
+    let mut count = 0;
+    for venue in ["kalshi", "ibkr"] {
+        let declarations = std::fs::read(root.join(format!("sources/{venue}.json"))).unwrap();
+        let records = codec::terms::decode_venue_terms(&declarations).unwrap();
+        for record in records {
+            let view::Event::VenueTermDeclared(term) = record else {
+                unreachable!()
+            };
+            for c in term.provenance {
+                let bytes = std::fs::read(root.join("evidence").join(&c.file)).unwrap();
+                if bytes.get(..5) != Some(b"%PDF-") {
+                    continue;
+                }
+                let doc =
+                    Document::field(b"governing-document", c.doc_key.as_bytes(), bytes.into())
+                        .unwrap();
+                let source = SourceText::read(&doc).unwrap();
+                let [first, last] = source.quoted_passages(&c).expect("declared endpoints");
+                assert!(source
+                    .text_at(&first)
+                    .unwrap()
+                    .split_whitespace()
+                    .eq(c.from.split_whitespace()));
+                assert!(source
+                    .text_at(&last)
+                    .unwrap()
+                    .split_whitespace()
+                    .eq(c.through.split_whitespace()));
+                let mut stale = first.clone();
+                let PassageText::Pdf { layer, .. } = &mut stale else {
+                    panic!("binary artifact addressed as text")
+                };
+                *layer = text_digest("changed page");
+                assert!(source.text_at(&stale).is_err());
+                let mut foreign = c.clone();
+                foreign.sha256 = text_digest("another version");
+                assert!(source.quoted_passages(&foreign).is_err());
+                let mut changed = c;
+                changed.from.push_str(" + 1");
+                assert!(source.quoted_passages(&changed).is_err());
+                count += 1;
+            }
+        }
+    }
+    assert!(count >= 9);
+    eprintln!("verified {count} declared original PDF citations");
 }
 
 fn text_digest(text: &str) -> Digest {

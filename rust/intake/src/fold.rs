@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use codec::accounting::retained_governing_source;
+pub use codec::release::publication as decode_publication;
 use codec::{terms, DecodeError, SessionDecoder, FRAME_KIND_HISTORY_COMPLETE};
 use exact::name::{Agreement, Asset, Quantity, Scoped};
 use exact::schema::{Param, ParamValue};
@@ -52,7 +53,7 @@ pub struct FoldOutcome {
     pub forecast_receipt: Option<([u8; 32], u64)>,
 }
 
-fn decode_capture_stream_closed(payload: &[u8]) -> Result<(String, u64), DecodeError> {
+pub(crate) fn decode_capture_stream_closed(payload: &[u8]) -> Result<(String, u64), DecodeError> {
     let err = |detail: &str| DecodeError::new("capture", "stream/closed", detail);
     let val: Value =
         serde_json::from_slice(payload).map_err(|_| err("invalid stream/closed JSON"))?;
@@ -149,6 +150,9 @@ pub struct Fold {
     decoder: SessionDecoder,
     history: crate::history::HistoryCompiler,
     blob_store: Option<BlobStore>,
+    // Public reading is a derived projection on its own full-prefix lane.
+    // Never make the source fold wait for text extraction or indexing.
+    publications:bool,
 }
 
 impl Default for Fold {
@@ -248,7 +252,16 @@ impl Fold {
             decoder: SessionDecoder::new(),
             history: crate::history::HistoryCompiler::default(),
             blob_store: None,
+            publications:false,
         }
+    }
+
+    /// Only an independent reader that starts at the original prefix may
+    /// request derived observations. Both lanes retain identical raw evidence.
+    pub fn subscribe_publications(&mut self)->Result<(),String>{
+        if self.count.records!=0||self.view.cut_u64()!=0{return Err("publications require the original prefix".into());}
+        self.publications=true;
+        Ok(())
     }
 
     /// Construct a fold that verifies and retains each named governing body at its recorded cut.
@@ -324,7 +337,24 @@ impl Fold {
     /// Fold one envelope through the exact same canonical session decoder, cut/stamp advancement,
     /// decode-error accounting, and returned `events` vector as [`Self::take`], applying only the
     /// events accepted by `keep` into [`View`] (advancing the cut even when no event is kept).
-    pub fn take_projected<F>(&mut self, env: &Envelope, mut keep: F) -> FoldOutcome
+    pub fn take_projected<F>(&mut self, env: &Envelope, keep: F) -> FoldOutcome
+    where
+        F: FnMut(&Event) -> bool,
+    {
+        self.transition(env, keep, None)
+    }
+
+    /// Consume the worker's immutable receipt, never an independently supplied
+    /// envelope. The publication boundary is still the global physical fold.
+    pub fn take_prepared(&mut self, prepared: crate::book_lane::Prepared) -> Result<FoldOutcome, String> {
+        let (env, decoded) = prepared.into_parts();
+        if env.seq.0 != self.view.cut_u64() {
+            return Err(format!("prepared cut {}, expected {}", env.seq.0, self.view.cut_u64()));
+        }
+        Ok(self.transition(&env, |_| true, decoded))
+    }
+
+    fn transition<F>(&mut self, env: &Envelope, mut keep: F, prepared: Option<Result<view::PreparedBooks, DecodeError>>) -> FoldOutcome
     where
         F: FnMut(&Event) -> bool,
     {
@@ -409,8 +439,10 @@ impl Fold {
                     }
                     Direction::Out => {
                         stats.frames_out += 1;
-                        self.decoder
-                            .observe_outbound(origin, channel, *stream_id, payload);
+                        if let Some((listing,extent)) = self.decoder
+                            .observe_outbound(origin, channel, *stream_id, payload) {
+                            self.view.retire_subscription(origin,*stream_id,&listing,extent);
+                        }
                         self.view.advance(cut, stamp);
                     }
                     Direction::In => {
@@ -464,6 +496,20 @@ impl Fold {
                                     events.extend(env_events);
                                 }
                                 Err(err) => {
+                                    stats.errors += 1;
+                                    self.view.advance(cut, stamp);
+                                    decode_error = Some(err);
+                                }
+                            }
+                        } else if let Some(frame) = prepared {
+                            match frame {
+                                Ok(books) => {
+                                    let decoded = books.publish(&mut self.view, cut, stamp);
+                                    stats.events += u64::try_from(decoded.len()).expect("len fits u64");
+                                    if events.is_empty() { events = decoded; } else { events.extend(decoded); }
+                                }
+                                Err(err) => {
+                                    self.view.retire_stream_books(origin, *stream_id);
                                     stats.errors += 1;
                                     self.view.advance(cut, stamp);
                                     decode_error = Some(err);
@@ -611,8 +657,8 @@ impl Fold {
                                     if keep(ev) {
                                         self.view.apply_delivery(cut, stamp, ev, delivery.sequenced, delivery.sending_wall_ns);
                                         applied_any = true;
-                                        if account.is_empty() && matches!(ev, Event::SourceServed { .. }) && decode_error.is_none() {
-                                            let result=codec::release::publication(ev,cut,stamp).and_then(|release| {
+                                        if self.publications && account.is_empty() && matches!(ev, Event::SourceServed { .. }) && decode_error.is_none() {
+                                            let result=decode_publication(ev,cut,stamp).and_then(|release| {
                                                 for row in release.observations {
                                                     let row=std::sync::Arc::new(row);
                                                     self.view.record_observation(row.clone())?;

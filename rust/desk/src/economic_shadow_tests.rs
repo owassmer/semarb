@@ -448,7 +448,7 @@ fn retained_pmus_release_values_joint_toxicity_and_separates_censoring() {
     // No paid-arm data. Compare the actual limit, fee and native cash with
     // controlled public completion floors under adversarial coupling. Even
     // though this menu has no full fill we must fund (and price) its risk.
-    let horizon=|cost:&Q| crate::economic::release::horizon::build(&input,&open,&domain,1,Q::from_u64(60),cost,vec![vec![half.clone(),half.clone()]]).unwrap();
+    let horizon=|cost:&Q| crate::economic::release::horizon::build(&input,&open,&domain,1,(Q::from_u64(60),cost),vec![vec![half.clone(),half.clone()]],&[]).unwrap();
     let stress=|cost:&Q,mass:&Q|{
         let h=horizon(cost);let q=h.query();
         let sol=proposer::growth::outer::solve(q.model,q.censored,q.open,q.hold,q.terms,q.support).unwrap();
@@ -463,6 +463,22 @@ fn retained_pmus_release_values_joint_toxicity_and_separates_censoring() {
     };
     let inverse=|cost:&Q|crate::settlement::support::Frontier::solve(horizon(cost)).unwrap().receipt().unwrap();
     let boundary=inverse(&Q::zero());
+    // Same PMUS route, both limit units reserved in every branch. A keeper-
+    // reconciled singleton means exactly one unit is charged and paid; the
+    // rest becomes usable again. Unknown final counts still lose the cap.
+    let with_events=|events:&[(Vec<Q>,Q)]| crate::economic::release::horizon::build(&input,&open,&domain,1,(Q::from_u64(60),&Q::zero()),vec![vec![half.clone(),half.clone()]],events);
+    let partial_event=(vec![Q::one()],Q::one());
+    let mut ev=with_events(std::slice::from_ref(&partial_event)).unwrap();
+    let cmp=|h:&crate::economic::release::horizon::Envelope|{
+        let q=h.query(); let sol=proposer::growth::outer::solve(q.model,q.censored,q.open,q.hold,q.terms,q.support).unwrap();
+        let at=q.paired_at(&sol,&Q::zero()).unwrap();q.verify_at(&sol,&Q::zero(),&at).unwrap();at.relative_lower
+    };
+    assert!(cmp(&ev).is_positive());
+    assert!(ev.economics().unwrap().prefix.cash_draw==open.program(1).unwrap().instructions[0].maximum_debit);
+    ev.law.restrictions.clear();assert!(cmp(&ev).is_negative());
+    let none=with_events(&[(vec![Q::zero()],Q::one())]).unwrap();assert!(cmp(&none).is_zero());
+    assert!(with_events(&[partial_event.clone(),partial_event]).is_err());
+    assert!(with_events(&[(vec![Q::from_u64(3)],Q::one())]).is_err());
     assert_eq!(boundary["possible"],true);
     // At capacity the two grades pay 0 and 2. At the break-even gross
     // debit D, (W-D)(W-D+2)=W², with no logs or LP in this cross-check.

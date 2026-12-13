@@ -1932,7 +1932,7 @@ fn handle_order(
         "body": req.get("body"),
     });
     if let Some(admission) = &liquidity {
-        match codec::liquidity::encode_reservation(&admission.reservation) {
+        match admission.encoded() {
             Ok(reservation) => intent_meta["liquidity"] = reservation,
             Err(reason) => {
                 refuse_pre_send(

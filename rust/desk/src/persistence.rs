@@ -21,6 +21,8 @@ use view::View;
 
 use crate::economic::{compile_view, decide_input_owned, EconomicDecision};
 use crate::Desk;
+#[path="policy_interests.rs"]
+mod interests;
 
 pub const ECONOMIC_SCHEMA: u16 = ECONOMIC_INLINE_SCHEMA;
 
@@ -563,8 +565,10 @@ pub(crate) fn open_desk(
 /// original issuance, the host run, a word, or an independent verifier.
 #[derive(Default)]
 pub(crate) struct PolicyContext {
+    interests: interests::Interests,
     receipts: crate::receipts::Receipts,
     panel: crate::settlement::response::transport::Panel,
+    pub(crate) publications: crate::economic::policy::Publications,
     cursor: crate::settlement::journal::EconomicCursor,
     prefix: crate::settlement::journal::Prefix,
     run: Option<(u64, u64)>,
@@ -582,9 +586,11 @@ impl PolicyContext {
         env: &tape::record::Envelope,
     ) -> Result<bool, crate::DeskError> {
         let mut ended = false;
-        let bytes=tape::record::encode_envelope(env).map_err(crate::DeskError::Tape)?;
+        let bytes = tape::record::encode_envelope(env).map_err(crate::DeskError::Tape)?;
         self.prefix.commit(&bytes);
-        self.receipts.push(env.seq.0,bytes).map_err(crate::DeskError::Tape)?;
+        self.receipts
+            .push(env.seq.0, bytes)
+            .map_err(crate::DeskError::Tape)?;
         match &env.record {
             Record::Began { run_id, .. } => {
                 ended = true;
@@ -638,11 +644,13 @@ impl PolicyContext {
             return Err(format!("incomplete physical evidence at {}", self.next));
         }
         self.next = self.next.checked_add(1).ok_or("policy sequence overflow")?;
+        self.publications.observe(desk.view(), &out.events)?;
         self.issued |= out.forecast_receipt.is_some();
         if ended {
             self.panel.interrupt(self.next)?;
         }
         let clock = self.clock.ok_or("no physical clock")?;
+        self.interests.observe(desk,out,clock,ended)?;
         self.panel.step(
             desk,
             self.run.map(|x| x.0),
@@ -667,10 +675,19 @@ impl PolicyContext {
         Ok(Some(out.cut))
     }
 
+    pub(crate) fn pending_blocks(&self,view:&View,through:tape::clock::Stamp,blocks:impl Fn(&view::Key)->bool)->bool {
+        let (Some(now),Some(uncertainty))=(self.clock,view.clock_uncertainty_ns()) else{return true};
+        self.interests.pending_blocks(view,through,blocks) || self.interests.active_issues().any(|seq| self.panel.crosses_lease(seq,now,through,uncertainty))
+    }
+    pub(crate) fn trigger(&self)->Option<u64>{self.interests.trigger}
+    pub(crate) fn issue(&self)->Option<u64>{self.interests.latest()}
+    pub(crate) fn publications_ready(&mut self, view:&View)->Result<bool,String>{
+        Ok(self.publications.advance(view,false)? || self.interests.ready(view,&self.publications)?)
+    }
     fn epoch(&self) -> Option<crate::economic::policy::Epoch> {
         let (run_seq, run_id) = self.run?;
         let word_seq = self.word?;
-        let clock = self.clock?;
+        self.clock?;
         (self
             .verifier
             .as_ref()
@@ -680,8 +697,6 @@ impl PolicyContext {
                 run_seq,
                 run_id,
                 word_seq,
-                wall_ns: clock.wall_ns,
-                monotonic_ns: clock.monotonic_ns,
             })
     }
 
@@ -698,10 +713,18 @@ impl PolicyContext {
         if !self.issued {
             return Ok((None, vec![]));
         }
+        if !self.publications_ready(desk.view())? {
+            self.publications.advance(desk.view(), true)?;
+        }
         let epoch = self.epoch();
         if self.journal.is_none() {
             self.journal = Some(Box::new(
-                crate::settlement::journal::Journal::receipt_audit(tape,desk.blob_store(),archive,self.receipts.clone())?,
+                crate::settlement::journal::Journal::receipt_audit(
+                    tape,
+                    desk.blob_store(),
+                    archive,
+                    self.receipts.clone(),
+                )?,
             ));
         }
         let journal = self.journal.as_mut().ok_or("missing physical audit")?;
@@ -717,9 +740,11 @@ impl PolicyContext {
         let evidence = crate::economic::policy::Evidence {
             run: self.run.map(|x| x.0),
             epoch,
+            clock:self.clock,
             pins,
             pinned_at: self.verifier.as_ref().map(|x| x.0),
             panel: &self.panel,
+            publications: &self.publications,
             feedback,
         };
         crate::economic::policy::select(desk.view(), journal, &mut self.cursor, evidence)
@@ -752,13 +777,20 @@ impl DecisionCursor {
     pub(crate) fn warm(&mut self, cut: u64) -> Result<(), String> {
         self.at(cut)?;
         let ctx = &mut self.context;
+        ctx.publications
+            .advance(self.desk.as_ref().ok_or("no verified desk")?.view(), true)?;
         if !ctx.issued {
             return Ok(());
         }
         if ctx.journal.is_none() {
             let desk = self.desk.as_ref().ok_or("no verifier prefix")?;
             ctx.journal = Some(Box::new(
-                crate::settlement::journal::Journal::receipt_audit(&self.tape,desk.blob_store(),self.archive.as_deref(),ctx.receipts.clone())?,
+                crate::settlement::journal::Journal::receipt_audit(
+                    &self.tape,
+                    desk.blob_store(),
+                    self.archive.as_deref(),
+                    ctx.receipts.clone(),
+                )?,
             ));
         }
         let journal = ctx.journal.as_mut().ok_or("no forecast replay")?;
@@ -768,6 +800,9 @@ impl DecisionCursor {
             }
         }
         Ok(())
+    }
+    pub(crate) fn reuse_publications(&mut self, source: &PolicyContext) {
+        self.context.publications.reuse(&source.publications);
     }
     pub(crate) fn verified_view(&self, cut: u64) -> Result<&View, String> {
         self.desk
@@ -790,7 +825,8 @@ impl DecisionCursor {
 
     pub(crate) fn at(&mut self, cut: u64) -> Result<&View, String> {
         if self.desk.as_ref().is_none_or(|d| d.counts().records > cut) {
-            self.context = PolicyContext::default();
+            let previous = std::mem::take(&mut self.context);
+            self.context.publications.reuse(&previous.publications);
             self.desk = Some(open_desk(
                 &self.tape,
                 self.archive.as_deref(),

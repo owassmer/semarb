@@ -12,7 +12,9 @@ use view::{
     release::{Bulletin, Observation, Series},
     scoped_key, Key,
 };
+pub mod authority;
 mod extract;
+pub mod grade;
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum Role {
@@ -34,10 +36,11 @@ pub struct Entry {
 }
 /// Same source version delivered twice is one piece of evidence. Separate
 /// publishers of the same figure retain separate citations and add no votes.
-type Identity = (Key, Vec<u8>);
+pub type Identity = (Key, Vec<u8>);
 #[derive(Default)]
 pub struct Index {
     seen: BTreeSet<Identity>,
+    lineage: authority::Lineage,
     rows: BTreeMap<Series, BTreeMap<Identity, Arc<Entry>>>,
     faults: BTreeMap<Identity, String>,
     receipts: u64,
@@ -50,6 +53,8 @@ pub struct Challenge {
     /// intervention across all its dependent claims.
     pub series: Series,
     pub evidence: Vec<Arc<Entry>>,
+    /// Each edition is one simultaneous assignment of *all* its fields.
+    pub editions: BTreeSet<Identity>,
     /// First exclusive cut identifying the published pair, and independently
     /// the first one supporting it with an explicit retraction.
     pub notice_at: Option<u64>,
@@ -68,6 +73,9 @@ impl Change {
     }
 }
 impl Index {
+    pub fn lineage(&self) -> &authority::Lineage {
+        &self.lineage
+    }
     pub fn receipts(&self) -> u64 {
         self.receipts
     }
@@ -100,97 +108,146 @@ impl Index {
             }
         };
         for row in rows {
-            if entries.insert(row.series.clone(), row).is_some() {
+            if entries.insert(row.series.clone(), Arc::new(row)).is_some() {
                 self.faults
                     .insert(id, "ambiguous bulletin coordinate".into());
                 return BTreeSet::new();
             }
         }
-        let mut keys = BTreeSet::new();
+        if entries.is_empty() {
+            return BTreeSet::new();
+        }
+        let edition = authority::Edition {
+            issuer: b.office.clone(),
+            stream: b.product.clone(),
+            version: b.version.clone(),
+            seq: b.seq,
+            issued: b.issued.clone(),
+            links: vec![],
+            fields: entries.clone(),
+        };
+        let keys = match self.lineage.record(edition) {
+            Ok(k) => k,
+            Err(reason) => {
+                self.faults.insert(id, reason);
+                return BTreeSet::new();
+            }
+        };
         for (series, row) in entries {
-            keys.insert(series.clone());
-            self.rows
-                .entry(series)
-                .or_default()
-                .insert(id.clone(), Arc::new(row));
+            self.rows.entry(series).or_default().insert(id.clone(), row);
         }
         keys
     }
-    /// A replacement needs either an explicit retraction or a changed
-    /// same-field pair in publication order. No cross-station diff, no
-    /// subtraction of late-arriving frames and no arbitrary choice on a tie.
+    /// Evidence for a whole alternative, including the first cut that
+    /// supported it. A later reversal retires the challenge, not the record.
     pub fn challenges(&self, o: &Observation, expires: Option<&UtcInstant>) -> Vec<Challenge> {
         let Some(value) = &o.numeric else {
             return vec![];
         };
         let mut out: Vec<Challenge> = vec![];
         for series in o.series_keys() {
+            let frontier = self
+                .lineage
+                .resolve(series, u64::MAX, expires, authority::Vintage::AsOf)
+                .expect("standalone publication stamps have no explicit predecessor");
+            if frontier
+                .iter()
+                .all(|a| a.value.value.as_ref().is_none_or(|v| v == value))
+            {
+                continue;
+            }
             let rows = self
                 .reports(series)
                 .filter(|e| expires.is_none_or(|t| e.issued.possibly_before_or_at(t)))
                 .collect::<Vec<_>>();
-            for &later in &rows {
-                let Some(new) = &later.value else { continue };
+            for a in frontier {
+                let head = a.value;
+                let Some(new) = &head.value else { continue };
                 if new == value {
                     continue;
                 }
-                let explicit = matches!(&later.role,Role::Correction{before} if before==value);
-                let mut earlier = rows.iter().copied().filter(|p| {
-                    p.office == later.office
-                        && p.value.as_ref() == Some(value)
-                        && p.issued.strictly_before(&later.issued)
-                        && matches!(
-                            (&p.role, &later.role),
-                            (Role::Table, Role::Table) | (Role::Daily, Role::Daily)
-                        )
-                });
-                let first = earlier.next();
-                if !explicit && first.is_none() {
-                    continue;
-                }
-                let available = if explicit {
-                    later.seq
-                } else {
-                    let earliest = first
-                        .into_iter()
-                        .chain(earlier)
-                        .map(|r| r.seq)
-                        .min()
-                        .expect("prior report");
-                    earliest.max(later.seq)
-                }
-                .max(o.seq)
-                    + 1;
-                if let Some(x) = out
-                    .iter_mut()
-                    .find(|x| x.series == *series && x.replacement == *new)
-                {
-                    if explicit {
-                        x.notice_at = Some(match x.notice_at {
-                            Some(cut) => cut.min(available),
-                            None => available,
-                        });
-                    }
-                    x.available_at = x.available_at.min(available);
-                    continue;
-                }
-                let evidence = rows
+                let mut history = rows
                     .iter()
                     .copied()
-                    .filter(|p| {
-                        p.office == later.office
-                            && p.value.as_ref().is_some_and(|q| q == value || q == new)
+                    .filter(|e| {
+                        let id = authority::identity(&e.site.version);
+                        self.lineage.edition(&id).is_some_and(|d| {
+                            d.issuer == a.edition.issuer && d.stream == a.edition.stream
+                        })
                     })
-                    .cloned()
-                    .collect();
-                out.push(Challenge {
-                    series: series.clone(),
-                    original: value.clone(),
-                    replacement: new.clone(),
-                    evidence,
-                    notice_at: explicit.then_some(available),
-                    available_at: available,
-                });
+                    .collect::<Vec<_>>();
+                history.sort_by(|x, y| authority::compare(&x.issued, &y.issued));
+                let explicit = matches!(head.role, Role::Correction { .. });
+                // Follow explicit replacement chains even when no intermediate
+                // value occurred in the designated source. Edges must be
+                // strictly earlier in issue time and have the same publisher.
+                let mut reachable: Vec<(&Arc<Entry>, u64)> = vec![];
+                for &e in &history {
+                    let ready = match &e.role {
+                        Role::Daily | Role::Table if e.value.as_ref() == Some(value) => Some(e.seq),
+                        Role::Correction { before } if before == value => Some(e.seq),
+                        other @ (Role::Daily | Role::Table | Role::Correction { .. }) => reachable
+                            .iter()
+                            .filter(|(p, _)| {
+                                let prev = if let Role::Correction { before } = other {
+                                    before
+                                } else {
+                                    value
+                                };
+                                p.value.as_ref() == Some(prev)
+                                    && p.issued.strictly_before(&e.issued)
+                            })
+                            .map(|(_, seq)| e.seq.max(*seq))
+                            .min(),
+                    };
+                    if let Some(t) = ready {
+                        reachable.push((e, t));
+                    }
+                }
+                if !reachable.iter().any(|(e, _)| Arc::ptr_eq(e, head)) {
+                    continue;
+                }
+                let first = reachable
+                    .iter()
+                    .filter(|(e, _)| e.value.as_ref() == Some(new))
+                    .map(|(_, t)| *t)
+                    .min()
+                    .expect("reachable head");
+                let available_at = first.max(o.seq) + 1;
+                let idx = match out
+                    .iter()
+                    .position(|x| x.series == *series && x.replacement == *new)
+                {
+                    Some(i) => i,
+                    None => {
+                        out.push(Challenge {
+                            series: series.clone(),
+                            original: value.clone(),
+                            replacement: new.clone(),
+                            evidence: vec![],
+                            editions: BTreeSet::new(),
+                            notice_at: None,
+                            available_at,
+                        });
+                        out.len() - 1
+                    }
+                };
+                let challenge = &mut out[idx];
+                challenge.available_at = challenge.available_at.min(available_at);
+                if explicit {
+                    challenge.notice_at = Some(match challenge.notice_at {
+                        Some(n) => n.min(available_at),
+                        None => available_at,
+                    });
+                }
+                challenge
+                    .editions
+                    .insert(authority::identity(&a.edition.version));
+                for (r, _) in reachable {
+                    if !challenge.evidence.iter().any(|p| Arc::ptr_eq(p, r)) {
+                        challenge.evidence.push(r.clone());
+                    }
+                }
             }
         }
         out

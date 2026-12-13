@@ -22,7 +22,8 @@ fn log_lower(x: &Q) -> Result<Q, String> {
     }
 }
 
-fn bound(n: u64, hits: u64, alpha: &Q) -> Result<Q, String> {
+pub(crate) fn bound(n: u64, hits: u64, alpha: &Q) -> Result<Q, String> {
+    if hits>n || !alpha.is_positive() || !Q::one().sub(alpha).is_positive(){return Err("invalid trial count or risk".into());}
     if hits == 0 {
         return Ok(Q::zero());
     }

@@ -221,7 +221,7 @@ impl Reading<'_> {
     }
 }
 
-fn read_inside(text: &str, range: Range<usize>) -> Option<Reading<'_>> {
+pub(crate) fn read_inside(text: &str, range: Range<usize>) -> Option<Reading<'_>> {
     let model = fit();
     let q = &text[range.clone()];
     let ts = tokens(q);
