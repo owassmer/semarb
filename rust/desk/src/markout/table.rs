@@ -73,7 +73,7 @@ impl Cell {
     /// A lower bound on the share of observed orders filled whole, valid at
     /// every count, at the caller's risk.
     pub fn whole_lower(&self, alpha: &Q) -> Result<Q, String> {
-        crate::settlement::success::bound(self.labels, self.whole, alpha)
+        super::bound::bound(self.labels, self.whole, alpha)
     }
 }
 

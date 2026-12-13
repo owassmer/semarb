@@ -8,6 +8,7 @@
 //! An observed trade through a resting price is not our fill. A gap is not a
 //! negative observation. Time is the local monotonic receipt clock; the delay
 //! to a venue is the measured route, never a publisher timestamp.
+pub mod bound;
 pub mod cash;
 pub mod latency;
 mod table;

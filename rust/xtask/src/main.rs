@@ -1596,13 +1596,12 @@ fn build_release_binaries(paths: &Paths, accel: &CiAccel) -> Result<Value, Strin
         .env("CARGO_INCREMENTAL", "0")
         .args(["build", "--workspace", "--bins", "--locked", "--offline", "--release"]);
     accel.apply(&mut cmd, true);
-    run_checked(&mut cmd, "release build capture, desk and zstar")?;
+    run_checked(&mut cmd, "release build capture and desk")?;
     let target_dir = resolve_target_dir(&paths.rust_dir, env::var_os("CARGO_TARGET_DIR").as_deref());
     let release_dir = target_dir.join("release");
     Ok(json!({
         "capture_sha256": sha256_file(&release_dir.join("capture"))?,
         "desk_sha256": sha256_file(&release_dir.join("desk"))?,
-        "zstar_sha256": sha256_file(&release_dir.join("zstar"))?,
         "supervisor_sha256": sha256_file(&paths.repo_root.join(".agents/tools/live_desk.py"))?,
     }))
 }
@@ -1736,7 +1735,7 @@ fn required_acceptance_tests(item_id: &str) -> &'static [(&'static str, &'static
         "B2" => &[("intake", "acceptance_b2")],
         "B3" => &[("capture", "acceptance_b3")],
         "C1" => &[("exact", "acceptance_c1"), ("proposer", "acceptance_c1")],
-        "C2" => &[("proposer", "acceptance_c2_soplex"), ("desk", "acceptance_c2")],
+        "C2" => &[("proposer", "acceptance_c2_soplex")],
         "C3" => &[("capture", "acceptance_c3_drill")],
         "D1" => &[("reading", "acceptance_d1")],
         "D2" => &[("reading", "acceptance_d2")],
@@ -1744,8 +1743,6 @@ fn required_acceptance_tests(item_id: &str) -> &'static [(&'static str, &'static
         "D4" => &[("reading", "acceptance_d4")],
         "E1" => &[("latent", "acceptance_e1")],
         "E2" => &[("latent", "acceptance_e2")],
-        "E3" => &[("desk", "acceptance_e3")],
-        "F2" => &[("desk", "acceptance_f2")],
         _ => &[],
     }
 }

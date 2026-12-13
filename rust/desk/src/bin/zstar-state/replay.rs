@@ -221,11 +221,25 @@ impl Run {
             .history
             .observe(view, &self.model.processor, t.stamp, origin, a, seq)?;
         if let Some(listing) = view.listing(a) {
-            match desk::economic::shadow::settlement(view, &listing) {
-                Ok(terms) if terms.binary => {
-                    o.payout_limit = Some(value(terms.binary_unit()?)?);
-                }
-                Ok(_) => (),
+            // The listing's cited settlement terms, compiled once per term.
+            thread_local! {
+                static COMPILER: std::cell::RefCell<reading::outcome::Compiler> =
+                    std::cell::RefCell::default();
+            }
+            match COMPILER.with_borrow_mut(|c| c.compile(view, &listing)) {
+                Ok(terms) => match &terms.law {
+                    reading::outcome::Law::Complement {
+                        full,
+                        measured: None,
+                    } => {
+                        o.payout_limit = Some(value(full)?);
+                    }
+                    reading::outcome::Law::Complement {
+                        measured: Some(_), ..
+                    }
+                    | reading::outcome::Law::Premium { .. }
+                    | reading::outcome::Law::Exchange(_) => (),
+                },
                 Err(reason) => {
                     *self.report.support_errors.entry(reason).or_default() += 1;
                 }
@@ -402,7 +416,7 @@ pub(super) fn run(options: Options) -> Result<(), String> {
     };
     let previous = model.lineage().through;
     let mut reader = TapeReader::open(&options.tape).map_err(|e| e.to_string())?;
-    let mut desk = Desk::open_view_only(&options.tape).map_err(|e| e.to_string())?;
+    let mut desk = Desk::open(&options.tape).map_err(|e| e.to_string())?;
     // Venue terms are themselves recorded publications. Never inject the
     // checkout's current source bundle into the past (it also advances cut 0).
     let writer = options

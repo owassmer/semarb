@@ -11,7 +11,6 @@
 //! the past average conditional probability of the trials counted, and the
 //! caller uses it whole: how well those trials stand for the next act is
 //! decided by which trials are counted, never by subtracting a typed share.
-use crate::execution::ReleaseTrial;
 use exact::logarithm::log_interval;
 use exact::num::{PosMag, PosQ, Sign, Q};
 use exact::opt::Opt;
@@ -23,7 +22,7 @@ fn log_lower(x: &Q) -> Result<Q, String> {
     }
 }
 
-pub(crate) fn bound(n: u64, hits: u64, alpha: &Q) -> Result<Q, String> {
+pub fn bound(n: u64, hits: u64, alpha: &Q) -> Result<Q, String> {
     if hits>n || !alpha.is_positive() || !Q::one().sub(alpha).is_positive(){return Err("invalid trial count or risk".into());}
     if hits == 0 {
         return Ok(Q::zero());
@@ -137,7 +136,7 @@ fn partial(n: u64, hits: u64, r: &Q) -> Result<Q, String> {
 /// mean p >= r_h/3 * ((3+r_h)^(h/n) - 1). Use rational minorants
 /// at both endpoints. A missed deadline stays in the denominator even
 /// after a long run of successes. No iid premise or suffix selection.
-pub(crate) fn sparse(n: u64, hits: u64, alpha: &Q) -> Result<Q, String> {
+pub fn sparse(n: u64, hits: u64, alpha: &Q) -> Result<Q, String> {
     let half = divide(alpha, &Q::from_u64(2))?;
     let ordinary = bound(n, hits, &half)?;
     if !Q::one().sub(alpha).is_positive() {
@@ -157,77 +156,9 @@ pub(crate) fn sparse(n: u64, hits: u64, alpha: &Q) -> Result<Q, String> {
     Ok(ordinary.max(&other))
 }
 
-/// Supply the complete decision-ordered prefix from ONE authenticated tape.
-/// The caller allocates alpha to this arm, treatment and horizon before the
-/// trials, charging all cohorts tested. observed_at is the exclusive prefix
-/// at horizon determination; u64::MAX denotes a still outstanding horizon.
-/// False includes unsent and unsuccessful trials; never filter by execution.
-pub fn lower(
-    trials: &[ReleaseTrial],
-    arm: [u8; 32],
-    treatment: [u8; 32],
-    horizon_ns: u64,
-    alpha: &Q,
-) -> Result<Q, String> {
-    let (n, hits) = population(trials, arm, treatment, horizon_ns)?;
-    bound(n, hits, alpha)
-}
-
-pub(crate) fn population(
-    trials: &[ReleaseTrial],
-    arm: [u8; 32],
-    treatment: [u8; 32],
-    horizon_ns: u64,
-) -> Result<(u64, u64), String> {
-    if horizon_ns == 0 {
-        return Err("invalid success horizon or risk allocation".into());
-    }
-    let mut last = None;
-    let mut available = 0;
-    let mut n = 0;
-    let mut hits = 0;
-    for r in trials {
-        if last.is_some_and(|s| s >= r.decision_seq)
-            || r.observed_at <= r.decision_seq
-            || (r.success && r.observed_at == u64::MAX)
-        {
-            return Err("invalid release chronology".into());
-        }
-        last = Some(r.decision_seq);
-        if r.arm != arm || r.treatment != treatment || r.horizon_ns != horizon_ns {
-            continue;
-        }
-        if r.decision_seq < available {
-            continue;
-        }
-        available = r.observed_at;
-        if available != u64::MAX {
-            n += 1;
-            hits += u64::from(r.success);
-        }
-    }
-    Ok((n, hits))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn trial(seq: u64, end: u64, success: bool) -> ReleaseTrial {
-        ReleaseTrial {
-            decision_seq: seq,
-            observed_at: end,
-            success,
-            arm: [1; 32],
-            treatment: [2; 32],
-            horizon_ns: 3,
-        }
-    }
-
-    fn estimate(rows: &[ReleaseTrial]) -> Result<Q, String> {
-        let risk = PosQ::unit_fraction(PosMag::from_u64(20).unwrap()).to_q();
-        lower(rows, [1; 32], [2; 32], 3, &risk)
-    }
 
     #[test]
     fn sparse_bets_distinguish_no_success_from_low_power() -> Result<(), String> {
@@ -298,38 +229,17 @@ mod tests {
     }
 
     #[test]
-    fn whole_arm_horizon_not_order_count() {
-        assert!(estimate(&[]).unwrap().is_zero());
-        let mut rows = (0..100)
-            .map(|i| trial(i * 2, i * 2 + 2, true))
-            .collect::<Vec<_>>();
-        let all = estimate(&rows).unwrap();
-        assert!(all.sub(&Q::from_u64_ratio(Sign::Pos, 9, PosMag::from_u64(10).unwrap())).is_positive());
+    fn a_long_run_of_hits_earns_a_bound_near_but_below_one() -> Result<(), String> {
+        let risk = intake::forecast::number("1/20")?;
+        assert!(bound(0, 0, &risk)?.is_zero());
+        let all = bound(100, 100, &risk)?;
+        assert!(all.sub(&intake::forecast::number("9/10")?).is_positive());
         assert!(Q::one().sub(&all).is_positive());
-        rows.insert(1, trial(1, 3, false));
-        rows.push(trial(200, u64::MAX, false));
-        rows.push(trial(201, 202, true));
-        assert!(estimate(&rows).unwrap() == all);
-        rows[0].observed_at = u64::MAX;
-        assert!(estimate(&rows).is_err());
-        rows[0].success = false;
-        assert!(estimate(&rows).unwrap().is_zero());
-        rows.swap(1, 2);
-        assert!(estimate(&rows).is_err());
-    }
-
-    #[test]
-    fn no_borrowing_from_other_treatments() {
-        let mut rows = (0..90).map(|i| trial(i, i + 1, true)).collect::<Vec<_>>();
-        for (i, r) in rows.iter_mut().enumerate() {
-            match i % 3 {
-                0 => r.arm[0] = 0,
-                1 => r.treatment[0] = 0,
-                _ => r.horizon_ns += 1,
-            }
-        }
-        assert!(estimate(&rows).unwrap().is_zero());
-        assert!(lower(&rows, [1; 32], [2; 32], 3, &Q::one()).is_err());
-        assert!(estimate(&[trial(4, 5, true), trial(4, 5, true)]).is_err());
+        // A miss in the same count lowers it, and it never credits more
+        // hits than trials or a risk outside the open unit interval.
+        assert!(all.sub(&bound(100, 99, &risk)?).is_positive());
+        assert!(bound(1, 2, &risk).is_err());
+        assert!(bound(1, 1, &Q::one()).is_err());
+        Ok(())
     }
 }

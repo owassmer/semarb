@@ -1,6 +1,7 @@
 # The desk: the key-less decision and analysis process. Reads tapes written by `capture` through
-# `intake::Fold` into canonical `view::View`, steps `latent::LatentState`, compiles rulebooks via
-# `reading`, and prepares exact plans via `proposer`. Holds zero venue keys and zero sockets.
+# `intake::Fold` into canonical `view::View`, labels and values orders by the venue's order rule and
+# the listing's cited settlement terms, and compares them through `proposer`. Holds zero venue keys
+# and zero sockets.
 [package]
 name = "desk"
 version.workspace = true

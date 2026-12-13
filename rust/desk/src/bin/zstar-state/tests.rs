@@ -17,7 +17,7 @@ use tape::{
 fn recording(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let w = TapeWriter::open(path, TapeConfig::unbounded())?;
     intake::fixture::declare(&w, &["kalshi"]);
-    let rows: Vec<Value> = serde_json::from_str(include_str!("../zstar/btc_pair.json"))?;
+    let rows: Vec<Value> = serde_json::from_str(include_str!("btc_pair.json"))?;
     for row in rows {
         let receipt = &row["receipt"];
         let wall_ns = receipt["recorded"].as_u64().unwrap();

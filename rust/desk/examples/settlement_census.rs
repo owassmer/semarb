@@ -15,7 +15,7 @@ fn add(counts: &mut Counts, name: &str) {
 fn main() -> Result<(), String> {
     let path = std::env::args_os().nth(1).ok_or("expected tape path")?;
     let mut desk =
-        Desk::open_view_only_with_rolling_limit(Path::new(&path), 0).map_err(|e| e.to_string())?;
+        Desk::open_with_rolling_limit(Path::new(&path), 0).map_err(|e| e.to_string())?;
     desk.catch_up().map_err(|e| e.to_string())?;
     let view = desk.view();
     let count = desk.counts();

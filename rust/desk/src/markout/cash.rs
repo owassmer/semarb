@@ -4,13 +4,13 @@
 //! orders, so a label and a funded decision cannot price one fill two ways.
 use exact::{
     amount::Rounding,
-    fees::FillTerm,
+    fees::{accumulator_step, cumulative_step, raw_quadratic_fee, FeeSchedule, FillTerm},
     funding::{fill_debit, spot_exchange, AwardFunding},
     num::Q,
     opt::Opt,
     schema::{BookLevel, Side},
 };
-use view::{AssetExchange, ResolvedVenueTerms, TermRole};
+use view::{AssetExchange, OrderFeeFoldSpec, ResolvedVenueTerms, TermRole};
 
 fn some<T>(value: Opt<T>, why: &str) -> Result<T, String> {
     match value {
@@ -18,6 +18,84 @@ fn some<T>(value: Opt<T>, why: &str) -> Result<T, String> {
         Opt::None => Err(why.into()),
     }
 }
+
+/// A change of liquidity role selects a new rate, never a new order.
+/// Keep one ticket, cumulative cap and rounding account in execution order.
+fn role_fees(
+    terms: &ResolvedVenueTerms,
+    fills: &[FillTerm],
+    roles: impl ExactSizeIterator<Item = TermRole>,
+) -> Result<Vec<Q>, String> {
+    if roles.len() != fills.len() {
+        return Err("fee fold did not cover execution path".into());
+    }
+    let mut ticket = false;
+    let mut carry = Q::zero();
+    let mut charged = Q::zero();
+    let mut fees = Vec::with_capacity(fills.len());
+    for (fill, role) in fills.iter().zip(roles) {
+        let (schedule, trade) = match role {
+            TermRole::Taker => (&terms.taker_fee, &terms.taker_trade_rounding),
+            TermRole::Maker => (
+                terms.maker_fee.as_ref().ok_or("missing maker fee schedule")?,
+                &terms.maker_trade_rounding,
+            ),
+        };
+        let raw = |rate: &Q| {
+            some(
+                raw_quadratic_fee(rate, &fill.qty, &fill.yes_price, terms.binary_unit()?),
+                "invalid quadratic order fee",
+            )
+        };
+        let fee = match &terms.order_fold {
+            OrderFeeFoldSpec::CumulativeCap { rounding, quantum, .. } => {
+                let amount = if let FeeSchedule::QuadraticCumulative { rate, .. } = schedule {
+                    raw(rate)?
+                } else if matches!(schedule, FeeSchedule::Zero) {
+                    Q::zero()
+                } else {
+                    return Err("incompatible cumulative fee law".into());
+                };
+                let (next, collected, fee) =
+                    cumulative_step(&carry, &charged, &amount, *rounding, quantum);
+                carry = next;
+                charged = collected;
+                fee
+            }
+            OrderFeeFoldSpec::FeeAccumulator => {
+                if fill.outlay_price.is_negative() {
+                    return Err("negative accumulator principal".into());
+                }
+                let amount = if let FeeSchedule::QuadraticAccumulator { rate, .. } = schedule {
+                    let (rounding, quantum) = trade.as_ref().ok_or("missing trade rounding")?;
+                    rounding.apply(quantum, &raw(rate)?)
+                } else if matches!(schedule, FeeSchedule::Zero) {
+                    Q::zero()
+                } else {
+                    return Err("incompatible accumulator fee law".into());
+                };
+                let (next, fee) = accumulator_step(&carry, fill, &amount, &terms.balance_grid);
+                carry = next;
+                fee
+            }
+            OrderFeeFoldSpec::PerFill => {
+                if let FeeSchedule::FlatTicket { fee } = schedule {
+                    if ticket {
+                        Q::zero()
+                    } else {
+                        ticket = true;
+                        fee.clone()
+                    }
+                } else {
+                    some(terms.fill_fee(schedule, &fill.qty, &fill.yes_price), "source fill fee failed")?
+                }
+            }
+        };
+        fees.push(fee);
+    }
+    Ok(fees)
+}
+
 
 pub fn opposite(side: Side) -> Side {
     match side {
@@ -90,7 +168,7 @@ impl Venue {
                 }
             }
         }
-        let fees = crate::economic::role_fees(terms, &fills, std::iter::repeat_n(role, fills.len()))?;
+        let fees = role_fees(terms, &fills, std::iter::repeat_n(role, fills.len()))?;
         let grid = &terms.balance_grid;
         let mut cash = Q::zero();
         for (fill, fee) in fills.iter().zip(&fees) {

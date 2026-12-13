@@ -1,18 +1,9 @@
 //! Key-less desk consuming the sequencer's local stream or replaying a recorded prefix.
 //! It never links wire or capture or holds a venue connection. Both sources use the identical
-//! `intake::Fold` (+ optional `latent::Latent::step`) transition record by record. Inspection
-//! commands (`count`, `streams`, `books`, `reconcile`, `rulebooks`) open in view-only mode via
-//! [`Desk::open_view_only`] so zero neural steps are wasted when no latent read is requested.
+//! `intake::Fold` transition record by record.
 
-pub mod decide;
-pub mod economic;
-pub mod execution;
 pub mod markout;
-pub mod persistence;
 mod publication;
-mod receipts;
-pub mod settlement;
-pub mod shadow;
 
 pub use proposer;
 
@@ -23,7 +14,6 @@ use std::path::{Path, PathBuf};
 
 use exact::num::Mag;
 use intake::Fold;
-use latent::{Latent, LatentError, LatentState};
 use serde_json::Value;
 use tape::blob::BlobStore;
 use tape::record::{Direction, Record};
@@ -34,7 +24,6 @@ use view::{Stamp, View};
 pub enum DeskError {
     Tape(io::Error),
     Evidence(String),
-    Latent(LatentError),
 }
 
 impl fmt::Display for DeskError {
@@ -42,7 +31,6 @@ impl fmt::Display for DeskError {
         match self {
             DeskError::Tape(err) => write!(f, "tape read error: {err}"),
             DeskError::Evidence(reason) => f.write_str(reason),
-            DeskError::Latent(err) => write!(f, "latent step error: {err}"),
         }
     }
 }
@@ -67,7 +55,6 @@ pub struct DeskCounts {
     pub economic_decisions: u64,
     pub events: u64,
     pub decode_errors: u64,
-    pub stepped: u64,
     pub by_origin: BTreeMap<String, u64>,
     pub by_channel: BTreeMap<(String, String), u64>,
     pub decode_error_counts: BTreeMap<(String, String, String), u64>,
@@ -104,55 +91,45 @@ impl DeskCounts {
     }
 }
 
-/// The desk following a tape through `intake::Fold` and optional `latent::Latent`.
+/// The desk following a tape through `intake::Fold`.
 pub struct Desk {
-    reader: receipts::Reader,
+    reader: TapeReader,
     fold: Fold,
-    latent: Option<(Latent, LatentState)>,
     counts: DeskCounts,
     stopped_reason: Option<String>,
 }
 
 impl Desk {
-    fn from_reader(reader: receipts::Reader, latent: Option<Latent>) -> Self {
+    fn from_reader(reader: TapeReader) -> Self {
         Self {
             fold: Fold::with_blob_store(reader.blob_store()),
             reader,
-            latent: latent.map(|model| (model, LatentState::new())),
             counts: DeskCounts::default(),
             stopped_reason: None,
         }
     }
 
-    pub fn open(tape_dir: &Path, latent: Latent) -> Result<Self, DeskError> {
+    pub fn open(tape_dir: &Path) -> Result<Self, DeskError> {
         let reader = TapeReader::open(tape_dir).map_err(DeskError::Tape)?;
-        Ok(Self::from_reader(
-            receipts::Reader::Tape(reader),
-            Some(latent),
-        ))
+        Ok(Self::from_reader(reader))
     }
 
-    pub fn open_view_only(tape_dir: &Path) -> Result<Self, DeskError> {
-        let reader = TapeReader::open(tape_dir).map_err(DeskError::Tape)?;
-        Ok(Self::from_reader(receipts::Reader::Tape(reader), None))
-    }
-
-    pub fn open_view_only_with_archive(
+    pub fn open_with_archive(
         tape_dir: &Path,
         archive_dir: &Path,
     ) -> Result<Self, DeskError> {
         let reader =
             TapeReader::open_with_archive(tape_dir, archive_dir).map_err(DeskError::Tape)?;
-        Ok(Self::from_reader(receipts::Reader::Tape(reader), None))
+        Ok(Self::from_reader(reader))
     }
 
-    pub fn open_view_only_with_rolling_limit(
+    pub fn open_with_rolling_limit(
         tape_dir: &Path,
         max_rolling: u64,
     ) -> Result<Self, DeskError> {
         let reader =
             TapeReader::open_with_rolling_limit(tape_dir, max_rolling).map_err(DeskError::Tape)?;
-        Ok(Self::from_reader(receipts::Reader::Tape(reader), None))
+        Ok(Self::from_reader(reader))
     }
 
     /// Override the content-addressed blob directory checked during folding and lazy document loads.
@@ -174,16 +151,10 @@ impl Desk {
             .map_err(|err| err.to_string())
     }
 
-    /// Fold (and optionally step `Latent` on) one tape record, returning `Ok(Some(seq))` or
+    /// Fold one tape record, returning `Ok(Some(seq))` or
     /// `Ok(None)` at current EOF.
     pub fn step_one(&mut self) -> Result<Option<u64>, DeskError> {
-        Ok(self.step_with_events()?.map(|out| out.cut))
-    }
-
-    /// Same canonical transition, moving out the decoded events and raw receipt
-    /// rather than recovering a timestamp from the view's running maximum.
-    pub(crate) fn step_with_events(&mut self) -> Result<Option<intake::FoldOutcome>, DeskError> {
-        self.step_observed(|_| Ok(()))
+        Ok(self.step_observed(|_| Ok(()))?.map(|out| out.cut))
     }
 
     /// Let an audit cursor commit exactly the envelope about to enter the canonical fold.
@@ -195,7 +166,7 @@ impl Desk {
             return Ok(None);
         };
         observe(&env)?;
-        self.apply_envelope(&env, None).map(Some)
+        self.apply_envelope(&env).map(Some)
     }
 
     /// Apply exactly the sequencer's next receipt. Never go back to a disk
@@ -219,39 +190,14 @@ impl Desk {
             )));
         }
         observe(env)?;
-        self.apply_envelope(env, None)
-    }
-
-    fn step_scheduled(
-        &mut self,
-        env: std::sync::Arc<tape::record::Envelope>,
-        prepared: Option<intake::book_lane::Prepared>,
-        observe: impl FnOnce(&tape::record::Envelope) -> Result<(), DeskError>,
-    ) -> Result<intake::FoldOutcome, DeskError> {
-        if let Some(p) = prepared {
-            if !std::ptr::eq(p.envelope(), env.as_ref())
-                || self.counts.records != env.seq.0
-                || self.fold.view().cut_u64() != env.seq.0
-            {
-                return Err(DeskError::Evidence("misbound prepared receipt".into()));
-            }
-            observe(&env)?;
-            self.apply_envelope(&env, Some(p))
-        } else {
-            self.step_live_observed(&env, observe)
-        }
+        self.apply_envelope(env)
     }
 
     fn apply_envelope(
         &mut self,
         env: &tape::record::Envelope,
-        prepared: Option<intake::book_lane::Prepared>,
     ) -> Result<intake::FoldOutcome, DeskError> {
-        let stamp = Stamp {
-            wall_ns: env.stamp.wall_ns,
-            monotonic_ns: env.stamp.monotonic_ns,
-        };
-        let flow = match &env.record {
+        match &env.record {
             Record::Frame {
                 stream_id,
                 origin,
@@ -302,31 +248,24 @@ impl Desk {
                         .entry((origin.clone(), channel.clone()))
                         .or_insert(0) += 1;
                 }
-                Some(format!("{origin}:{channel}"))
             }
             Record::Stopped { reason } => {
                 self.stopped_reason = Some(reason.clone());
-                None
             }
             Record::EconomicDecision { .. } => {
                 self.counts.economic_decisions += 1;
-                None
             }
             Record::Began { .. } => {
                 self.counts.last_begin = Some(env.seq.0);
                 self.stopped_reason = None;
-                None
             }
             Record::OrderIntent { .. }
             | Record::OrderOutcome { .. }
             | Record::Forecast { .. }
-            | Record::Word { .. } => None,
-        };
+            | Record::Word { .. } => {}
+        }
 
-        let out = match prepared {
-            Some(p) => self.fold.take_prepared(p).map_err(DeskError::Evidence)?,
-            None => self.fold.take(env),
-        };
+        let out = self.fold.take(env);
         self.counts.records += 1;
         self.counts.events += u64::try_from(out.events.len()).expect("len fits u64");
 
@@ -369,24 +308,6 @@ impl Desk {
                     vac.insert(String::from_utf8_lossy(slice).into_owned());
                 }
             }
-            if let Some((latent, state)) = &mut self.latent {
-                if let Some(ref f) = flow {
-                    latent
-                        .step_owed(state, self.fold.view(), f)
-                        .map_err(DeskError::Latent)?;
-                } else {
-                    state.pass(self.fold.view());
-                }
-            }
-        } else if !out.events.is_empty() {
-            if let Some((latent, state)) = &mut self.latent {
-                latent
-                    .step(state, self.fold.view(), stamp, flow.as_deref(), &out.events)
-                    .map_err(DeskError::Latent)?;
-                self.counts.stepped += 1;
-            }
-        } else if let Some((_, state)) = &mut self.latent {
-            state.pass(self.fold.view());
         }
         Ok(out)
     }
@@ -517,14 +438,6 @@ impl Desk {
 
     pub fn fold_mut(&mut self) -> &mut Fold {
         &mut self.fold
-    }
-
-    pub fn state(&self) -> Option<&LatentState> {
-        self.latent.as_ref().map(|(_, s)| s)
-    }
-
-    pub fn latent(&self) -> Option<&Latent> {
-        self.latent.as_ref().map(|(l, _)| l)
     }
 
     pub fn counts(&self) -> &DeskCounts {
@@ -1078,10 +991,10 @@ mod keeper_projection_tests {
         writer.flush().expect("flush");
         drop(writer);
 
-        let mut full = Desk::open_view_only(&dir).expect("open full");
+        let mut full = Desk::open(&dir).expect("open full");
         full.catch_up().expect("full catch_up");
 
-        let mut keeper = Desk::open_view_only_with_rolling_limit(&dir, 0).expect("open keeper");
+        let mut keeper = Desk::open_with_rolling_limit(&dir, 0).expect("open keeper");
         let (total_recs, skipped_pub) = keeper.catch_up_keeper_only().expect("keeper catch_up");
         assert_eq!(total_recs, 6);
         assert_eq!(total_recs, full.counts().records);
@@ -1120,14 +1033,14 @@ mod keeper_projection_tests {
             writer.append(record).unwrap();
         }
         writer.close("done").unwrap();
-        let mut desk = Desk::open_view_only(&dir).unwrap();
+        let mut desk = Desk::open(&dir).unwrap();
         desk.catch_up_limit(4).unwrap();
         assert_eq!(desk.missing_cash_origins(),["other"]);
         desk.catch_up_limit(1).unwrap();
         assert_eq!(desk.missing_cash_origins(),["kalshi","other"]);
         desk.catch_up().unwrap();
         assert_eq!(desk.missing_cash_origins(),["other"]);
-        let mut keeper = Desk::open_view_only_with_rolling_limit(&dir,0).unwrap();
+        let mut keeper = Desk::open_with_rolling_limit(&dir,0).unwrap();
         keeper.catch_up_keeper_only().unwrap();
         assert_eq!(keeper.missing_cash_origins(),desk.missing_cash_origins());
         std::fs::remove_dir_all(dir).unwrap();
@@ -1169,8 +1082,8 @@ mod keeper_projection_tests {
                     .unwrap();
             }
             writer.close("end").unwrap();
-            let mut full = Desk::open_view_only(&dir).unwrap();
-            let mut compact = Desk::open_view_only_with_rolling_limit(&dir, 0).unwrap();
+            let mut full = Desk::open(&dir).unwrap();
+            let mut compact = Desk::open_with_rolling_limit(&dir, 0).unwrap();
             full.catch_up().unwrap();
             compact.catch_up_keeper_only().unwrap();
             assert_eq!(
@@ -1494,7 +1407,7 @@ mod keeper_projection_tests {
             }
         }
 
-        let mut check = Desk::open_view_only(&dst).expect("open exported");
+        let mut check = Desk::open(&dst).expect("open exported");
         check.catch_up().expect("replay exported");
         assert_eq!(check.counts().decode_errors, 0);
         assert!(!check.view().venue_terms().is_empty());
@@ -1717,7 +1630,7 @@ mod keeper_projection_tests {
         writer.flush().expect("flush");
         drop(writer);
 
-        let mut desk = Desk::open_view_only(&dir).expect("open");
+        let mut desk = Desk::open(&dir).expect("open");
         assert!(desk.step_one().expect("step0").is_some());
         assert_eq!(desk.stopped_reason(), None);
         assert!(desk.step_one().expect("step1").is_some());
