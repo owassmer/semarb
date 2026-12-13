@@ -14,7 +14,7 @@ use std::{
 };
 use tape::{
     clock::Stamp,
-    live::{Client, Taken},
+    live::{Tap, Taken},
     record::{Direction, Envelope, Record, Seq},
     retention::StorageClass,
     store::{TapeConfig, TapeReader, TapeWriter},
@@ -119,8 +119,16 @@ fn a_tap_holds_every_receipt_from_its_first_in_order_however_far_behind() -> io:
     Ok(())
 }
 
+fn receipt(tap: &mut Tap) -> Envelope {
+    match tap.take() {
+        Taken::Receipt(receipt) => (*receipt).clone(),
+        Taken::Nudged => panic!("nobody nudged"),
+        Taken::Ended => panic!("the sequencer is still open"),
+    }
+}
+
 #[test]
-fn live_attachment_joins_the_visible_prefix_exactly_once() -> io::Result<()> {
+fn a_tap_joins_the_sequenced_prefix_exactly_once() -> io::Result<()> {
     let dir = Directory::new("prefix")?;
     let writer = TapeWriter::open_live(&dir.0, TapeConfig::unbounded())?;
     let body = include_bytes!("../../../rows/evidence/fixtures/kalshi/sbe_orderbook_delta.json");
@@ -130,8 +138,9 @@ fn live_attachment_joins_the_visible_prefix_exactly_once() -> io::Result<()> {
         monotonic_ns: 10,
     };
     writer.ingest(stamp, frame(1, body), StorageClass::Rolling)?;
-    let mut a = Client::connect(&dir.0)?;
-    assert_eq!(a.cut(), 1);
+    let mut a = writer.tap()?;
+    assert_eq!(a.first(), Seq(1));
+    assert_eq!(writer.published_cut()?, Seq(1));
     let mut reader = TapeReader::open(&dir.0)?;
     let original = reader.read_next()?.expect("visible prefix");
     assert_eq!(
@@ -142,15 +151,15 @@ fn live_attachment_joins_the_visible_prefix_exactly_once() -> io::Result<()> {
             record: frame(1, body)
         }
     );
-    assert!(a.try_recv()?.is_none());
+    assert!(a.try_take().is_none());
     writer.ingest(stamp, frame(2, body), StorageClass::Permanent)?;
-    let mut b = Client::connect(&dir.0)?;
-    assert_eq!(b.cut(), 2);
+    let mut b = writer.tap()?;
+    assert_eq!(b.first(), Seq(2));
     writer.ingest(stamp, frame(3, body), StorageClass::Rolling)?;
     assert_eq!(writer.published_cut()?, Seq(3));
     let mut cold = TapeReader::open(&dir.0)?;
     assert_eq!(cold.read_next()?, Some(original));
-    let first = a.recv()?;
+    let first = receipt(&mut a);
     assert_eq!(
         first,
         Envelope {
@@ -160,7 +169,7 @@ fn live_attachment_joins_the_visible_prefix_exactly_once() -> io::Result<()> {
         }
     );
     assert_eq!(cold.read_next()?, Some(first));
-    let second = a.recv()?;
+    let second = receipt(&mut a);
     assert_eq!(
         second,
         Envelope {
@@ -169,23 +178,23 @@ fn live_attachment_joins_the_visible_prefix_exactly_once() -> io::Result<()> {
             record: frame(3, body)
         }
     );
-    assert_eq!(b.recv()?, second);
+    assert_eq!(receipt(&mut b), second);
     assert_eq!(cold.read_next()?, Some(second));
-    assert!(a.try_recv()?.is_none() && b.try_recv()?.is_none());
+    assert!(a.try_take().is_none() && b.try_take().is_none());
     drop((a, b));
     writer.close("verified")?;
     Ok(())
 }
 
 #[test]
-fn overrun_revokes_only_the_slow_consumer_and_requires_a_new_cut() -> io::Result<()> {
-    let dir = Directory::new("overrun")?;
+fn a_stalled_tap_loses_nothing_and_costs_the_tap_beside_it_nothing() -> io::Result<()> {
+    let dir = Directory::new("stalled")?;
     let writer = TapeWriter::open_live(&dir.0, TapeConfig::unbounded())?;
-    let mut stalled = Client::connect(&dir.0)?;
-    let mut current = Client::connect(&dir.0)?;
+    let mut stalled = writer.tap()?;
+    let mut current = writer.tap()?;
     let body = include_bytes!("../../../rows/evidence/fixtures/kalshi/sbe_orderbook_delta.json");
-    // Exceed the subscriber buffer, not the archive. No sleeps, retries or
-    // skipped frames. The other subscriber must retain the exact prefix.
+    // More than the bounded per-consumer queue this replaced ever held (131,072): one holder
+    // takes nothing until the end, the other keeps pace, and neither sees a hole.
     let n = 163_840u64;
     let stamp = |i| Stamp {
         wall_ns: n - i,
@@ -196,23 +205,21 @@ fn overrun_revokes_only_the_slow_consumer_and_requires_a_new_cut() -> io::Result
             writer.ingest(stamp(i), frame(9, body), StorageClass::Rolling)?;
         }
         for i in base..base + 4096 {
-            let got = current.recv()?;
+            let got = receipt(&mut current);
             assert!(got.seq == Seq(i) && got.stamp == stamp(i) && got.record == frame(9, body));
         }
     }
-    assert_eq!(current.cut(), n);
+    assert!(current.try_take().is_none());
     assert_eq!(writer.published_cut()?, Seq(n));
-    while let Ok(e) = stalled.recv() {
-        assert!(e.seq.0 < n && e.stamp == stamp(e.seq.0));
+    assert_eq!(stalled.behind(), usize::try_from(n).expect("a count"));
+    for i in 0..n {
+        let got = receipt(&mut stalled);
+        assert!(got.seq == Seq(i) && got.stamp == stamp(i) && got.record == frame(9, body));
     }
-    assert!(stalled.cut() < n && stalled.try_recv().is_err());
-    let mut resumed = Client::connect(&dir.0)?;
-    assert_eq!(resumed.cut(), n);
     writer.ingest(stamp(n), frame(10, body), StorageClass::Permanent)?;
-    assert_eq!(resumed.recv()?, current.recv()?);
-    assert_eq!(resumed.cut(), n + 1);
-    drop((stalled, resumed, current));
-    writer.close("tested disconnect")?;
+    assert_eq!(receipt(&mut stalled), receipt(&mut current));
+    drop((stalled, current));
+    writer.close("tested")?;
     Ok(())
 }
 
@@ -292,8 +299,7 @@ fn live_recorded_throughput() -> io::Result<()> {
         &env::var_os("SEMARB_L2_PACKED").expect("public projection"),
     ))?;
     let n = input.offsets.len() - 1;
-    // Explicit burst size, not an inferred sustainable feed rate. An
-    // unconstrained replay can legitimately trigger overload revocation.
+    // Explicit burst size, not an inferred sustainable feed rate.
     let window = env::var("SEMARB_TEST_WINDOW")
         .expect("frames per burst")
         .parse::<usize>()
@@ -301,8 +307,8 @@ fn live_recorded_throughput() -> io::Result<()> {
     assert!(window > 0);
     let dir = Directory::new("throughput")?;
     let writer = TapeWriter::open_live(&dir.0, TapeConfig::unbounded())?;
-    let mut client = Client::connect(&dir.0)?;
-    assert_eq!(client.cut(), 0);
+    let mut tap = writer.tap()?;
+    assert_eq!(tap.first(), Seq(0));
     let received = AtomicU64::new(0);
     let (tx, rx) = mpsc::channel();
     let start = Instant::now();
@@ -311,9 +317,7 @@ fn live_recorded_throughput() -> io::Result<()> {
         let count = &received;
         let reader = scope.spawn(move || -> io::Result<Duration> {
             for i in 0..n {
-                let env = client
-                    .recv()
-                    .inspect_err(|e| eprintln!("live receive {i}/{n}: {e}"))?;
+                let env = receipt(&mut tap);
                 source.check(i, &env);
                 count.store(env.seq.next().0, Ordering::Release);
                 if (i + 1) % window == 0 {

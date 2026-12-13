@@ -2031,7 +2031,7 @@ impl TapeWriter {
         }
         guard.closed = true;
         guard.subscribers.clear();
-        if let Some(f)=&mut front { f.committed(&env)?; f.finish(&guard.dir); }
+        if let Some(f)=&mut front { f.committed(&env)?; f.finish(); }
         guard.lock = None;
         Ok(env.seq)
     }
@@ -3196,17 +3196,16 @@ mod tests {
     fn live_delivery_while_archive_mutex_is_held() -> io::Result<()> {
         let dir=fresh_dir("no-hol");
         let writer=TapeWriter::open_live(&dir,TapeConfig::unbounded())?;
-        let mut live=crate::live::Client::connect(&dir)?;
+        let mut tap=writer.tap()?;
         let held=writer.inner.lock().expect("archive");
         let stamp=now();
         let frame=rolling_frame("blocked",32);
         writer.ingest(stamp,frame.clone(),StorageClass::Rolling)?;
-        let start=std::time::Instant::now();
-        let env=loop {
-            if let Some(env)=live.try_recv()? {break env;}
-            assert!(start.elapsed()<std::time::Duration::from_secs(2));
-            std::thread::yield_now();
+        // The tap holds the receipt as soon as it is sequenced, while the disk's lock is held.
+        let Some(crate::live::Taken::Receipt(env))=tap.try_take() else {
+            panic!("the tap holds the sequenced receipt");
         };
+        let env=(*env).clone();
         assert_eq!(env,Envelope{seq:Seq(0),stamp,record:frame});
         assert_eq!(held.next_seq,Seq(0));
         drop(held);
