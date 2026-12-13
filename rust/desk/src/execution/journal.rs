@@ -710,29 +710,40 @@ impl ExecutionJournal {
         Ok(())
     }
 
-    /// Take a visibility fence, release that subscription during the cold
-    /// walk, then bridge to the persistent subscriber's exact starting cut.
-    /// Continuous arrivals cannot extend either archive walk.
+    /// Each attachment covers a fixed, published archive prefix. During
+    /// bootstrap only, an overrun can be bridged from that exact position
+    /// to a fresh subscription. No queued or unverified bytes are reused.
     pub fn live(tape: &Path, archive: Option<&Path>, blobs: Option<&Path>) -> Result<Self, String> {
         let mut journal = Self::open(tape, archive, blobs)?;
         journal.production = Some(Box::default());
         let cold = tape::live::Client::connect(tape).map_err(|e| e.to_string())?.cut();
         journal.replay_published(cold)?;
-        // Finish the bootstrap snapshot before taking a live subscriber slot.
-        journal
-            .production
-            .as_mut()
-            .ok_or("missing compiler")?
-            .publications
-            .advance(journal.desk.view(), true)?;
-        let feed = tape::live::Client::connect(tape).map_err(|e| e.to_string())?;
-        let attached = feed.cut();
-        let feed = tape::live::Intake::start(feed).map_err(|e|e.to_string())?;
-        journal.replay_published(attached)?;
-        journal.feed = Some(super::scheduler::Feed::new(feed));
+        journal.warm_live()?;
+        loop {
+            let start = journal.audit.next;
+            let client = tape::live::Client::connect(tape).map_err(|e| e.to_string())?;
+            let attached = client.cut();
+            let feed = tape::live::Intake::start(client).map_err(|e| e.to_string())?;
+            journal.replay_published(attached)?;
+            journal.warm_live()?;
+            match feed.received_cut() {
+                Ok(_) => {
+                    journal.feed = Some(super::scheduler::Feed::new(feed));
+                    break;
+                }
+                Err(_) if attached > start => {
+                    eprintln!("selector replayed [{start},{attached}), renewing lost bootstrap subscription");
+                }
+                Err(error) => return Err(error.to_string()),
+            }
+        }
         journal.latest_issue = journal.production.as_ref().and_then(|c|c.issue());
         journal.funding_trigger = journal.production.as_ref().and_then(|c| c.last_funding());
         Ok(journal)
+    }
+    fn warm_live(&mut self) -> Result<(), String> {
+        self.production.as_mut().ok_or("missing live context")?
+            .warm(&self.desk, &self.tape_dir, self.archive.as_deref())
     }
     /// Coalesce notifications, not their physical evidence. An empty menu is
     /// a real hold at a new funding cut, never an expired issue's authority.

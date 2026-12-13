@@ -675,7 +675,7 @@ impl PolicyContext {
         Ok(Some(out.cut))
     }
 
-    pub(crate) fn pending_blocks(&self,view:&View,through:tape::clock::Stamp,blocks:impl Fn(&view::Key)->bool)->bool {
+    pub(crate) fn pending_blocks(&mut self,view:&View,through:tape::clock::Stamp,blocks:impl Fn(&view::Key)->bool)->bool {
         let (Some(now),Some(uncertainty))=(self.clock,view.clock_uncertainty_ns()) else{return true};
         self.interests.pending_blocks(view,through,blocks) || self.interests.active_issues().any(|seq| self.panel.crosses_lease(seq,now,through,uncertainty))
     }
@@ -685,7 +685,42 @@ impl PolicyContext {
         self.interests.last_funding
     }
     pub(crate) fn publications_ready(&mut self, view:&View)->Result<bool,String>{
+        if self.issue().is_some() {
+            self.interests.refresh(view, &view.current_utc().ok_or("missing dependency time")?);
+        }
         Ok(self.publications.advance(view,false)? || self.interests.ready(view,&self.publications)?)
+    }
+
+    /// Advance the independent forecast audit before attaching a live
+    /// subscription. The first comparison must not replay the entire archive
+    /// while the bounded live queue fills behind it.
+    pub(crate) fn warm(&mut self, desk: &Desk, tape: &Path, archive: Option<&Path>) -> Result<(), String> {
+        self.publications.advance(desk.view(), true)?;
+        if self.issued {
+            let indices = self.advance_audit(desk, tape, archive)?;
+            let journal = self.journal.as_ref().ok_or("missing physical audit")?;
+            for index in indices {
+                if journal.binding(index)?.manifest.observation.is_some() {
+                    self.cursor.with_issue(journal, index, |_| ())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn advance_audit(&mut self, desk: &Desk, tape: &Path, archive: Option<&Path>) -> Result<Vec<usize>, String> {
+        if self.journal.is_none() {
+            self.journal = Some(Box::new(
+                crate::settlement::journal::Journal::receipt_audit(
+                    tape,
+                    desk.blob_store(),
+                    archive,
+                    self.receipts.clone(),
+                )?,
+            ));
+        }
+        self.journal.as_mut().ok_or("missing physical audit")?
+            .advance_comparisons(self.next, self.prefix)
     }
     fn epoch(&self) -> Option<crate::economic::policy::Epoch> {
         let (run_seq, run_id) = self.run?;
@@ -727,18 +762,8 @@ impl PolicyContext {
             self.publications.advance(desk.view(), true)?;
         }
         let epoch = self.epoch();
-        if self.journal.is_none() {
-            self.journal = Some(Box::new(
-                crate::settlement::journal::Journal::receipt_audit(
-                    tape,
-                    desk.blob_store(),
-                    archive,
-                    self.receipts.clone(),
-                )?,
-            ));
-        }
+        self.advance_audit(desk, tape, archive)?;
         let journal = self.journal.as_mut().ok_or("missing physical audit")?;
-        journal.advance_comparisons(self.next, self.prefix)?;
         // An expired action is no longer available, but its issue and the
         // evidence it used still belong to this prefix. Never skip that audit
         // just because no new order or balance change woke the reader.
@@ -809,30 +834,11 @@ impl DecisionCursor {
     /// select, reserve or construct an approval on a progress message.
     pub(crate) fn warm(&mut self, cut: u64) -> Result<(), String> {
         self.at(cut)?;
-        let ctx = &mut self.context;
-        ctx.publications
-            .advance(self.desk.as_ref().ok_or("no verified desk")?.view(), true)?;
-        if !ctx.issued {
-            return Ok(());
-        }
-        if ctx.journal.is_none() {
-            let desk = self.desk.as_ref().ok_or("no verifier prefix")?;
-            ctx.journal = Some(Box::new(
-                crate::settlement::journal::Journal::receipt_audit(
-                    &self.tape,
-                    desk.blob_store(),
-                    self.archive.as_deref(),
-                    ctx.receipts.clone(),
-                )?,
-            ));
-        }
-        let journal = ctx.journal.as_mut().ok_or("no forecast replay")?;
-        for index in journal.advance_comparisons(cut, ctx.prefix)? {
-            if journal.binding(index)?.manifest.observation.is_some() {
-                ctx.cursor.with_issue(journal, index, |_| ())?;
-            }
-        }
-        Ok(())
+        self.context.warm(
+            self.desk.as_ref().ok_or("no verified desk")?,
+            &self.tape,
+            self.archive.as_deref(),
+        )
     }
     pub(crate) fn reuse_publications(&mut self, source: &PolicyContext) {
         self.context.publications.reuse(&source.publications);

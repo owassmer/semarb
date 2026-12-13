@@ -36,6 +36,7 @@ pub(super) struct Interests {
     observed: BTreeSet<[u8; 32]>,
     claims: BTreeMap<Key, Agreement>,
     books: BTreeSet<Key>,
+    invalidated: bool,
     pub(super) trigger: Option<u64>,
     // A forecast expires; a reserve, posting or correction does not. This
     // watermark is private and never selects a public forecast population.
@@ -46,14 +47,11 @@ impl Interests {
         self.windows.keys().map(|k| k.1).max()
     }
     pub(super) fn pending_blocks(
-        &self,
+        &mut self,
         view: &View,
         stamp: tape::clock::Stamp,
         blocks: impl Fn(&Key) -> bool,
     ) -> bool {
-        if self.books.iter().any(blocks) {
-            return true;
-        }
         let Some(last) = view.last_stamp() else {
             return true;
         };
@@ -73,6 +71,10 @@ impl Interests {
         let Some(at) = view.current_utc() else {
             return true;
         };
+        self.refresh(view, &at);
+        if self.books.iter().any(blocks) {
+            return true;
+        }
         let until = view::terms::utc_from_wall_ns(latest);
         let reached =
             |t: &exact::instant::UtcInstant| at.strictly_before(t) && !until.strictly_before(t);
@@ -94,11 +96,17 @@ impl Interests {
     pub(super) fn active_issues(&self) -> impl Iterator<Item = u64> + '_ {
         self.windows.keys().map(|key| key.1)
     }
-    fn rebuild(&mut self, view: &View) -> Result<(), String> {
+    /// A run of physical receipts can precede a single comparison. Resolve
+    /// the complete support once against the view at that comparison's cut.
+    pub(super) fn refresh(&mut self, view: &View, at: &exact::instant::UtcInstant) {
+        if !self.invalidated {
+            return;
+        }
+        self.invalidated = false;
         self.claims.clear();
         self.books.clear();
         if self.windows.is_empty() {
-            return Ok(());
+            return;
         }
         for id in self
             .windows
@@ -122,20 +130,19 @@ impl Interests {
                 .insert(scoped_key(p.listing.id()), p.listing.clone());
         }
         self.books.extend(self.claims.keys().cloned());
-        let at = view.current_utc().ok_or("missing dependency time")?;
         let origins = view
             .venue_terms()
-            .keys()
-            .map(|k| k.0.as_str())
+            .iter()
+            .filter(|(_, term)| matches!(term.rule, view::VenueTermRule::SharedBookMirror(_)))
+            .map(|(k, _)| k.0.as_str())
             .collect::<BTreeSet<_>>();
         for id in self.claims.values() {
             for o in &origins {
-                if let Ok(Some(m)) = view.shared_book_mirror_binding(o, id, &at) {
+                if let Ok(Some(m)) = view.shared_book_mirror_binding(o, id, at) {
                     self.books.insert(scoped_key(m.canonical_listing.id()));
                 }
             }
         }
-        Ok(())
     }
     pub(super) fn observe(
         &mut self,
@@ -149,6 +156,7 @@ impl Interests {
             self.windows.clear();
             self.claims.clear();
             self.books.clear();
+            self.invalidated = false;
         }
         let old = self.latest();
         let mut changed = false;
@@ -183,7 +191,7 @@ impl Interests {
                 Event::BookSnapshot { listing, .. }
                 | Event::BookUpdates { listing, .. }
                 | Event::TradePrint { listing, .. } => {
-                    if active && self.books.contains(&scoped_key(listing.id())) {
+                    if active && (self.invalidated || self.books.contains(&scoped_key(listing.id()))) {
                         self.trigger = self.trigger.or(old);
                     }
                 }
@@ -222,7 +230,7 @@ impl Interests {
             changed |= active;
         }
         if changed {
-            self.rebuild(view)?;
+            self.invalidated = true;
             self.trigger = self.trigger.or_else(|| self.latest()).or(old);
         }
         Ok(())
