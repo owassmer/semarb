@@ -49,6 +49,36 @@
       }
     }
   },
+  "venue": "coinbase",
+  "records": {
+    "account": {
+      "declares": "balance",
+      "provenance": [
+        {"doc_key": "coinbase_advanced_openapi", "sha256": "e1edecbc619a505853dfa5b7457f5660f0053c596af39d949899bd7993bba4b2", "file": "sources/e1edecbc619a505853dfa5b7457f5660f0053c596af39d949899bd7993bba4b2.yaml", "from": "    coinbase.public_api.authed.retail_brokerage_api.Account:", "through": "- $ref: '#/components/schemas/coinbase.public_api.authed.retail_brokerage_api.AccountPlatform'"}
+      ],
+      "slots": {
+        "asset": {"at": "$.currency", "as": "asset"},
+        "total_cash": {"sum": ["$.available_balance.value", "$.hold.value"], "as": "decimal"},
+        "available": {"at": "$.available_balance.value", "as": "decimal"},
+        "hold": {"at": "$.hold.value", "as": "decimal"},
+        "net_liquidation": "none",
+        "as_of": {"at": "$.updated_at", "as": "rfc3339"},
+        "includes": "none"
+      },
+      "fields": []
+    }
+  },
+  "messages": {
+    "coinbase.accounts": {
+      "provenance": [
+        {"doc_key": "coinbase_advanced_openapi", "sha256": "e1edecbc619a505853dfa5b7457f5660f0053c596af39d949899bd7993bba4b2", "file": "sources/e1edecbc619a505853dfa5b7457f5660f0053c596af39d949899bd7993bba4b2.yaml", "from": "  /api/v3/brokerage/accounts:", "through": "- Accounts"},
+        {"doc_key": "coinbase_advanced_openapi", "sha256": "e1edecbc619a505853dfa5b7457f5660f0053c596af39d949899bd7993bba4b2", "file": "sources/e1edecbc619a505853dfa5b7457f5660f0053c596af39d949899bd7993bba4b2.yaml", "from": "    coinbase.public_api.authed.retail_brokerage_api.GetAccountsResponse:", "through": "required:\n      - has_next"}
+      ],
+      "places": [
+        {"each": "$.accounts[*]", "record": "account"}
+      ]
+    }
+  },
   "terms": [
     {
       "id": "coinbase.taker_fee_stablepair_usdt_usd",

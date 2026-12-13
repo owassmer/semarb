@@ -1957,9 +1957,11 @@ fn decode_ws_private(
         }
         return Ok(Vec::new());
     }
-    // A balance snapshot is read by its declaration, the same message the REST balances page is
-    // (rows/sources/polymarket-us.json, "polymarket-us.balances").
-    if val.get("accountBalancesSnapshot").is_some() {
+    // A balance snapshot or change is read by its declaration, the same message the REST balances
+    // page is (rows/sources/polymarket-us.json, "polymarket-us.balances").
+    // A balance change is an attestation of the balance after it; the posting it describes reaches
+    // the account from /v1/portfolio/activities, the one posting stream.
+    if val.get("accountBalancesSnapshot").is_some() || val.get("accountBalancesUpdate").is_some() {
         let message = crate::message::Message::named("polymarket-us.balances").ok_or_else(|| {
             DecodeError::new(ORIGIN, channel, "polymarket-us.balances is not declared")
         })?;

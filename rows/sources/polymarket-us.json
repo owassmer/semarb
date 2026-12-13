@@ -59,17 +59,35 @@
         "includes": "none"
       },
       "fields": []
+    },
+    "balance_change": {
+      "declares": "balance",
+      "provenance": [
+        {"doc_key": "pmus_ws_private", "sha256": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46", "file": "sources/4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46.md", "from": "### Balance Update Response", "through": "The `description` field is reserved and currently always empty."}
+      ],
+      "slots": {
+        "asset": {"at": "$.afterBalance.currency", "as": "asset"},
+        "total_cash": {"at": "$.afterBalance.currentBalance", "as": "decimal"},
+        "available": {"at": "$.afterBalance.buyingPower", "as": "decimal"},
+        "hold": {"at": "$.afterBalance.openOrders", "as": "decimal"},
+        "net_liquidation": "none",
+        "as_of": {"at": "$.updateTime", "as": "rfc3339"},
+        "includes": "none"
+      },
+      "fields": []
     }
   },
   "messages": {
     "polymarket-us.balances": {
       "provenance": [
         {"doc_key": "pmus_portfolio_overview", "sha256": "57d60cb36c51139f35f25f49c96719003debfe10998617a3b653452ec002d138", "file": "sources/57d60cb36c51139f35f25f49c96719003debfe10998617a3b653452ec002d138.md", "from": "## Account Balances", "through": "            - marginRequirement"},
-        {"doc_key": "pmus_ws_private", "sha256": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46", "file": "sources/4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46.md", "from": "### Balance Snapshot Response", "through": "### Balance Update Response"}
+        {"doc_key": "pmus_ws_private", "sha256": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46", "file": "sources/4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46.md", "from": "### Balance Snapshot Response", "through": "### Balance Update Response"},
+        {"doc_key": "pmus_ws_private", "sha256": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46", "file": "sources/4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46.md", "from": "### Balance Update Response", "through": "The `description` field is reserved and currently always empty."}
       ],
       "places": [
         {"each": "$.balances[*]", "record": "balance"},
-        {"each": "$.accountBalancesSnapshot.balances[*]", "record": "balance"}
+        {"each": "$.accountBalancesSnapshot.balances[*]", "record": "balance"},
+        {"each": "$.accountBalancesUpdate.balanceChange", "record": "balance_change"}
       ]
     }
   },

@@ -59,7 +59,6 @@ fn quote_currency_of(channel: &str, product_id: &str) -> Result<String, DecodeEr
 pub enum Reader {
     /// Public market-data WebSocket envelopes (level2, ticker, market trades).
     MarketWs,
-    Accounts,
     Products,
     Fills,
     Orders,
@@ -76,7 +75,6 @@ impl Reader {
     pub fn named(name: &str) -> Option<Self> {
         Some(match name {
             "market_ws" => Self::MarketWs,
-            "accounts" => Self::Accounts,
             "products" => Self::Products,
             "fills" => Self::Fills,
             "orders" => Self::Orders,
@@ -94,7 +92,6 @@ impl Reader {
     pub fn name(self) -> &'static str {
         match self {
             Self::MarketWs => "market_ws",
-            Self::Accounts => "accounts",
             Self::Products => "products",
             Self::Fills => "fills",
             Self::Orders => "orders",
@@ -124,7 +121,6 @@ pub(crate) fn read(
         .map_err(|err| DecodeError::new(ORIGIN, channel, format!("json: {err}")))?;
     match reader {
         Reader::MarketWs => market::decode(channel, stream_id, payload),
-        Reader::Accounts => decode_accounts(channel, account, &val),
         Reader::Products => decode_products(channel, &val),
         Reader::Fills => decode_fills(channel, account, &val),
         Reader::Orders => decode_orders(channel, account, &val),
@@ -136,62 +132,6 @@ pub(crate) fn read(
         Reader::CfmSweeps => decode_cfm_sweeps(channel, account, &val),
         Reader::WsUser => decode_ws_user(channel, account, &val),
     }
-}
-
-fn decode_accounts(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
-    let Some(accounts) = val.get("accounts").and_then(Value::as_array) else {
-        return Err(DecodeError::new(ORIGIN, channel, "missing accounts array"));
-    };
-    let mut events = Vec::new();
-    for acc in accounts {
-        let cur = acc
-            .get("currency")
-            .and_then(Value::as_str)
-            .ok_or_else(|| DecodeError::new(ORIGIN, channel, "account missing currency"))?;
-        let avail = parse_q_value(
-            ORIGIN,
-            channel,
-            "available_balance.value",
-            acc.get("available_balance")
-                .and_then(|v| v.get("value"))
-                .ok_or_else(|| {
-                    DecodeError::new(ORIGIN, channel, "account missing available_balance.value")
-                })?,
-        )?;
-        let hold = match acc.get("hold").and_then(|v| v.get("value")) {
-            Some(v) if !v.is_null() => Some(parse_q_value(ORIGIN, channel, "hold.value", v)?),
-            _ => None,
-        };
-        let total_cash = hold.as_ref().map(|h| avail.add(h));
-        // Account.updated_at, "Time at which this account was updated" (coinbase_advanced_openapi
-        // e1edecbc): the last change, RFC 3339.
-        let as_of = match acc.get("updated_at") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(t)) => Some(parse_rfc3339(ORIGIN, t).ok_or_else(|| {
-                DecodeError::new(ORIGIN, channel, format!("invalid updated_at {t:?}"))
-            })?),
-            Some(other) => {
-                return Err(DecodeError::new(
-                    ORIGIN,
-                    channel,
-                    format!("updated_at is not a time: {other}"),
-                ))
-            }
-        };
-        events.push(Event::BalanceAttested {
-            origin: ORIGIN.to_owned(),
-            account: account.to_owned(),
-            asset: asset(cur),
-            total_cash,
-            available: Some(avail),
-            hold,
-            net_liquidation: None,
-            as_of,
-            includes: None,
-            params: Vec::new(),
-        });
-    }
-    Ok(events)
 }
 
 fn is_cde_product(product_id: &str) -> bool {

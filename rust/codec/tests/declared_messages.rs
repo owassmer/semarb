@@ -528,3 +528,57 @@ fn a_pmus_balance_snapshot_is_read_by_the_same_declaration() {
     assert!(*available == q("850.0"));
     assert!(hold.is_none() && as_of.is_none());
 }
+
+/// The recorded Coinbase accounts page (a live read-only capture) is read by the declared
+/// message its channel is bound to. Each account's cash is available plus hold, the identity its
+/// schema states ("hold: amount being held for pending transfers against the available
+/// balance"), summed exactly; its instant is updated_at, the last change, on Coinbase's clock.
+#[test]
+fn coinbase_accounts_state_available_hold_and_their_sum() {
+    let payload = recorded_payload("coinbase/account/rest_accounts.json");
+    let frame = Frame { origin: "coinbase", channel: "rest/accounts", account: "acct" };
+    let codecs = codec::declared().expect("declarations");
+    assert_eq!(codecs.reader(frame.origin, frame.channel).expect("bound").0.name(), "coinbase.accounts");
+    let stated = message::read(Message::named("coinbase.accounts").expect("declared"), frame, &payload)
+        .expect("read");
+    let doc: Value = serde_json::from_slice(&payload).expect("json");
+    let accounts = doc["accounts"].as_array().expect("accounts");
+    assert_eq!(stated.events.len(), accounts.len());
+    for (event, account) in stated.events.iter().zip(accounts) {
+        let Event::BalanceAttested { asset, total_cash, available, hold, as_of, includes, .. } = event else {
+            panic!("an account is a balance");
+        };
+        let q = |value: &Value| codec::num::read_q(value.as_str().expect("decimal text").as_bytes());
+        let (stated_available, stated_hold) =
+            (q(&account["available_balance"]["value"]), q(&account["hold"]["value"]));
+        assert!(*asset == codec::num::asset(account["currency"].as_str().expect("currency")));
+        assert!(*available == stated_available && *hold == stated_hold);
+        let sum = stated_available.expect("available").add(&stated_hold.expect("hold"));
+        assert!(*total_cash == Some(sum));
+        let updated = account["updated_at"].as_str().expect("updated_at");
+        assert!(*as_of == codec::num::parse_rfc3339("coinbase", updated));
+        assert!(as_of.is_some() && includes.is_none());
+    }
+}
+
+/// A PMUS balance change on the private stream is an attestation of the balance after it, at
+/// the change's instant; the posting it describes is the activities page's, so no posting comes
+/// of it. The payload is the documented example (pmus_ws_private 4ddf75e5), not a recording.
+#[test]
+fn a_pmus_balance_change_attests_the_balance_after_it_and_posts_nothing() {
+    let payload = recorded_payload("polymarket-us/account/ws_account_balances_update.json");
+    let events = codec::declared_frame("polymarket-us", "ws/private", "acct", 1, &payload).expect("read");
+    assert!(events.iter().all(|event| !matches!(event, Event::CashPosting { .. })));
+    let balances: Vec<&Event> =
+        events.iter().filter(|event| matches!(event, Event::BalanceAttested { .. })).collect();
+    let [Event::BalanceAttested { total_cash, available, hold, as_of, params, .. }] = balances.as_slice() else {
+        panic!("one balance");
+    };
+    let q = |written: &str| codec::num::read_q(written.as_bytes());
+    assert!(*total_cash == q("999.445") && *available == q("849.445") && hold.is_none());
+    assert!(*as_of == codec::num::parse_rfc3339("polymarket-us", "2024-01-15T10:30:00Z"));
+    let names: Vec<String> = params.iter().map(name).collect();
+    for stated in ["beforeBalance.currentBalance", "beforeBalance.buyingPower", "entryType"] {
+        assert!(names.iter().any(|n| n == stated), "{stated}");
+    }
+}

@@ -114,6 +114,8 @@ pub struct Statement<'f> {
     params: Vec<Param>,
     spans: Vec<Vec<Span>>,
     slots: Vec<(&'static str, SlotValue, Option<Span>)>,
+    /// The decimal slots the record states as a sum of fields: each addend as it is read.
+    sums: Vec<(&'static str, Vec<Option<(Q, Span)>>)>,
 }
 
 impl<'f> Statement<'f> {
@@ -141,6 +143,7 @@ impl<'f> Statement<'f> {
             params: Vec::new(),
             spans: Vec::new(),
             slots: Vec::new(),
+            sums: Vec::new(),
         })
     }
 
@@ -155,6 +158,38 @@ impl<'f> Statement<'f> {
             params: Vec::new(),
             spans: Vec::new(),
             slots: Vec::new(),
+            sums: Vec::new(),
+        }
+    }
+
+    /// A decimal slot the declaration states as the sum of `addends` fields of the record.
+    pub fn sum_of(&mut self, slot: &'static str, addends: usize) {
+        self.sums.push((slot, vec![None; addends]));
+    }
+
+    /// One addend of a slot stated as a sum, read as a decimal. A null is no addend.
+    pub fn addend_decimal(
+        &mut self,
+        slot: &'static str,
+        index: usize,
+        value: Value<'_>,
+    ) -> Result<(), DecodeError> {
+        if value.is_null() {
+            return Ok(());
+        }
+        let q = decimal(value)
+            .ok_or_else(|| self.refused(format!("states an addend of {slot} as {}", value.written())))?;
+        let place = self
+            .sums
+            .iter_mut()
+            .find(|(name, _)| *name == slot)
+            .and_then(|(_, addends)| addends.get_mut(index));
+        match place {
+            Some(place) => {
+                *place = Some((q, value.span()));
+                Ok(())
+            }
+            None => Err(self.refused(format!("has no addend {index} of {slot}"))),
         }
     }
 
@@ -268,6 +303,23 @@ impl<'f> Statement<'f> {
     }
 
     fn take_decimal(&mut self, slot: &str) -> Result<Option<Q>, DecodeError> {
+        if let Some(at) = self.sums.iter().position(|(name, _)| *name == slot) {
+            // A sum is stated where the record states every addend, and not where it states
+            // none; a record that states some of them states no sum and is refused.
+            let (_, addends) = self.sums.remove(at);
+            let stated: Vec<(Q, Span)> = addends.iter().flatten().cloned().collect();
+            if stated.is_empty() {
+                return Ok(None);
+            }
+            if stated.len() != addends.len() {
+                return Err(self.refused(format!("states some of the addends of {slot}")));
+            }
+            let mut total = Q::zero();
+            for (q, _) in &stated {
+                total = total.add(q);
+            }
+            return Ok(Some(total));
+        }
         match self.take(slot) {
             None => Ok(None),
             Some(SlotValue::Decimal(q)) => Ok(Some(q)),
@@ -448,6 +500,9 @@ impl<'f> Statement<'f> {
                 .slots
                 .iter()
                 .filter_map(|(slot, _, at)| at.map(|at| (*slot, at)))
+                .chain(self.sums.iter().flat_map(|(slot, addends)| {
+                    addends.iter().flatten().map(move |(_, at)| (*slot, *at))
+                }))
                 .collect(),
         }
     }

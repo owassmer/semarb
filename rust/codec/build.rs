@@ -154,6 +154,8 @@ struct Shape {
     field: Option<Field>,
     /// The slot of the declared event this place fills, and how its token encodes the value.
     slot: Option<(String, Encoding)>,
+    /// The decimal slots this place's token is an addend of, each with its place in the sum.
+    addends: Vec<(String, usize)>,
     withheld: bool,
 }
 
@@ -220,8 +222,9 @@ impl Shape {
 
     /// A place is one thing: typed, a slot, withheld, an object of declared members, or an array.
     fn check(&self, place: &str) -> Result<(), String> {
+        // An addend of a sum may also fill a slot of its own; it is never also a field.
         let ways = usize::from(self.field.is_some())
-            + usize::from(self.slot.is_some())
+            + usize::from(self.slot.is_some() || !self.addends.is_empty())
             + usize::from(self.withheld)
             + usize::from(!self.members.is_empty())
             + usize::from(self.each.is_some());
@@ -249,8 +252,9 @@ enum Declares {
     /// the venue's whole statement of its scope, so that a quantity it stops stating is
     /// withdrawn.
     AccountTerms { whole: bool },
-    /// A typed event of [`EVENTS`], with the slots stated as constants (by their code).
-    Event { kind: String, constants: Vec<(String, String)> },
+    /// A typed event of [`EVENTS`], with the slots stated as constants (by their code) and the
+    /// slots stated as the sum of several fields (by how many).
+    Event { kind: String, constants: Vec<(String, String)>, sums: Vec<(String, usize)> },
 }
 
 #[derive(Debug)]
@@ -381,6 +385,7 @@ fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Recor
         }
         ((Some(kind), None, None, Some(Value::Object(slots))), Some((_, table))) => {
             let mut constants = Vec::new();
+            let mut sums = Vec::new();
             for (slot, slot_type) in *table {
                 let within = |why: &str| format!("slot {slot:?}: {why}");
                 match slots.get(*slot) {
@@ -388,7 +393,7 @@ fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Recor
                     Some(Value::String(none)) if none == "none" => {}
                     Some(Value::Object(declared)) => {
                         for key in declared.keys() {
-                            if !matches!(key.as_str(), "at" | "value" | "as") {
+                            if !matches!(key.as_str(), "at" | "value" | "sum" | "as") {
                                 return Err(within(&format!("unknown member {key:?}")));
                             }
                         }
@@ -396,6 +401,25 @@ fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Recor
                             .map_err(|why| within(&why))?;
                         if !slot_type.reads(&encoding) {
                             return Err(within("its encoding does not give the slot's kind of value"));
+                        }
+                        if let Some(addends) = declared.get("sum") {
+                            // A decimal the venue states as the sum of figures it states.
+                            let addends = addends
+                                .as_array()
+                                .filter(|addends| addends.len() > 1)
+                                .ok_or(within("a sum is a list of two or more paths"))?;
+                            if *slot_type != SlotType::Decimal
+                                || declared.get("at").is_some()
+                                || declared.get("value").is_some()
+                            {
+                                return Err(within("only a decimal slot is a sum, and of paths alone"));
+                            }
+                            for (index, addend) in addends.iter().enumerate() {
+                                let at = path(addend.as_str().ok_or(within("a path is text"))?)?;
+                                shape.at(&at).addends.push(((*slot).to_owned(), index));
+                            }
+                            sums.push(((*slot).to_owned(), addends.len()));
+                            continue;
                         }
                         match (declared.get("at"), declared.get("value")) {
                             (Some(at), None) => {
@@ -423,7 +447,7 @@ fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Recor
             if let Some(unknown) = slots.keys().find(|slot| !table.iter().any(|(name, _)| name == slot)) {
                 return Err(format!("a {kind} has no slot {unknown:?}"));
             }
-            Declares::Event { kind: kind.to_owned(), constants }
+            Declares::Event { kind: kind.to_owned(), constants, sums }
         }
         (_, Some(_)) => {
             return Err("a typed event states its slots, and no constituting_source or whole".into())
@@ -537,6 +561,12 @@ fn read_shape(
     if let Some(field) = &shape.field {
         let name = name_expr(field.states.as_deref(), place, indices);
         read_field(out, &pad, field, &name, var);
+        return;
+    }
+    for (slot, index) in &shape.addends {
+        let _ = writeln!(out, "{pad}st.addend_decimal({}, {index}, {var})?;", lit(slot));
+    }
+    if !shape.addends.is_empty() && shape.slot.is_none() {
         return;
     }
     if let Some((slot, encoding)) = &shape.slot {
@@ -657,9 +687,12 @@ fn write_record(out: &mut String, record: &Record) {
             );
         }
     }
-    if let Declares::Event { constants, .. } = &record.declares {
+    if let Declares::Event { constants, sums, .. } = &record.declares {
         for (slot, code) in constants {
             let _ = writeln!(out, "    st.slot_asset_code({}, {});", lit(slot), lit(code));
+        }
+        for (slot, addends) in sums {
+            let _ = writeln!(out, "    st.sum_of({}, {addends});", lit(slot));
         }
     }
     read_shape(out, 1, &record.shape, "r", &[], 0);
