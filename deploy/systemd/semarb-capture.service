@@ -18,7 +18,11 @@ MemoryMax=90%
 RuntimeDirectory=semarb
 RuntimeDirectoryPreserve=yes
 ExecStartPre=/bin/rm -f /run/semarb/capture.stop
-ExecStart=/usr/bin/python3 -IS /data/operating/capture_only.py
+EnvironmentFile=/data/operating/config/capture.env
+# The launcher checks the release against its manifest and the sources and mandate against
+# their digests, then becomes capture. With SEMARB_MANDATE_ARGS empty capture records and
+# cannot send an order; with "--mandate PATH --mandate-sha256 HEX" it acts under that word.
+ExecStart=/usr/bin/python3 -IS /opt/semarb/current/live_desk.py /opt/semarb/current /data/operating/tape /data/operating/config/demand.json --release-sha256 ${SEMARB_RELEASE_SHA256} --sources /data/operating/config/sources.json --sources-sha256 ${SEMARB_SOURCES_SHA256} --stop-file /run/semarb/capture.stop --floor ${SEMARB_DISK_FLOOR_BYTES} --bus ${SEMARB_BUS} $SEMARB_MANDATE_ARGS
 ExecStop=/bin/sh -c 'touch /run/semarb/capture.stop && exec tail --pid="$$1" -f /dev/null' stop $MAINPID
 TimeoutStopSec=1min
 Restart=on-failure
