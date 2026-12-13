@@ -16,6 +16,14 @@ def run_tool(name: str, *args: object) -> subprocess.CompletedProcess:
     )
 
 
+def test_live_desk_does_not_forward_order_authority() -> None:
+    for flag in ("--dispatch", "--word", "--persist-economic"):
+        result = run_tool("live_desk.py", "release", "tape", "demand", "--gateway", "127.0.0.1:4001",
+                          "--client", 8719, flag)
+        assert result.returncode == 2
+        assert f"unrecognized arguments: {flag}" in result.stderr
+
+
 def test_disk_free_without_arguments_prints_usage() -> None:
     done = run_tool("disk_free.py")
     assert done.returncode == 1

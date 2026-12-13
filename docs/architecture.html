@@ -437,12 +437,11 @@
   <div class="card">
     <h2>Processes and storage</h2>
     <ul>
-      <li><b>supervisor</b>: launchd agent <code>com.semarb.recorder</code> running <code>keep_recording.py</code> on <code>data/recording.json</code>. It starts and keeps alive:</li>
+      <li><b>Local IBKR live desk</b>: launchd runs <code>com.semarb.live-desk</code> with one pinned release, one private tape and one subscription allocation.</li>
       <li><b>the custodian</b> (<code>capture</code>): the only process with keys and sockets. It runs the recording set, carries the keeper's reads and every admitted act, and writes the tape.</li>
-      <li><b>desk record</b> (<code>desk</code>): follows the tape through intake and keeps the run carrying its recording set.</li>
-      <li><b>the deciding desk</b> (<code>desk</code>): folds the recording tape and the word's tape, decides, and instructs acts through the custodian's submissions socket. No key, no socket.</li>
+      <li><b>Policy consumer</b>: <code>desk decide TAPE --live</code> reconstructs the committed prefix, then follows direct sequenced receipts. It can restart independently without reallocating subscriptions. This service has no trading word or dispatch flag.</li>
       <li><b>judge</b>: System One's model calls. It reads the tape read-only, holds only the model endpoint's key, and writes readings and a call memo under <code>data/reading/</code> (derived state and a cache, never evidence).</li>
-      <li><b>storage</b>: <code>/Volumes/SemArbTape</code> (a recording tape per run; one word's tape continued across restarts); <code>rows/evidence</code> (documents by digest); <code>rows/compiled</code> (the catalog); <code>data/bin</code> (pinned builds); snapshots beside a tape (caches of a function of it).</li>
+      <li><b>Storage</b>: <code>/Volumes/SemArbTape</code> (private persistent tape), <code>data/live-desk</code> (release binaries, source bundle, demand and service logs)</li>
     </ul>
   </div>
 
@@ -559,11 +558,11 @@ const NODES = {
     lives: "rows/evidence (documents); served versions as entries on the tape",
     owner: "alfa (documents by URL); romeo and lima" },
   B4: { band: "Custody", title: "supervisor (launchd)",
-    what: "A launchd user agent that keeps the custodian and desk record alive across session deaths, crashes, logins and reboots. It runs binaries and a catalog pinned together and moves the record to new programs make-before-break.",
-    laws: ["No agent session is the recorder's parent.",
-           "A new run starts before the old one stops, so a move leaves no gap.",
-           "It holds the machine awake on mains power for its whole life."],
-    lives: ".agents/tools/keep_recording.py, data/recording.json, data/bin",
+    what: "A launchd user agent owns one IBKR acquisition process and its read-only policy consumer. Both use the same release and tape.",
+    laws: ["Only the custodian holds broker credentials and the writer lock.",
+           "The policy process reconnects from recorded evidence, never across a gap.",
+           "Stop the old writer cleanly before replacing it; never compete for native depth lines."],
+    lives: ".agents/tools/live_desk.py, data/live-desk, ~/Library/LaunchAgents/com.semarb.live-desk.plist",
     owner: "charlie" },
   C1: { band: "Records", title: "catalog (rows/)",
     what: "What every message on every channel is, compiled from each venue's own published documents: every operation and message of its interface, compiled whole, with its terms (fees, admission, order protocols) cited.",
