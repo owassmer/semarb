@@ -1,0 +1,345 @@
+#!/usr/bin/env python3
+"""Single worker command for SemArb CI on gate-1.
+
+Replaces tar+scp+rm-rf syncs and 8 private full builds with one git-backed serialized runner:
+  python3 .agents/tools/ci.py                  # test current HEAD (fast per-commit CI, <60s target)
+  python3 .agents/tools/ci.py --wip            # test dirty working tree via immutable git stash tree
+  python3 .agents/tools/ci.py --release        # test current HEAD with --release incremental
+  python3 .agents/tools/ci.py --release-gate   # full xtask gate (Charon/Aeneas/Lean/bins/controls)
+  python3 .agents/tools/ci.py --detach         # push + enqueue and return immediately
+  python3 .agents/tools/ci.py --status [ref]   # read cached verdict or queue status
+  python3 .agents/tools/ci.py sync <name>      # git-sync commit to gate-1:/work/src/<name> (zero mtime wipe)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+from typing import Any
+
+
+GATE_HOST = os.environ.get("SEMARB_GATE_HOST", "owenwassmer@35.196.244.215")
+GATE_KEY = os.environ.get("SEMARB_GATE_KEY", str(Path.home() / ".ssh" / "google_compute_engine"))
+GATE_REPO = os.environ.get("SEMARB_GATE_REPO", "/work/ci/repo.git")
+GATE_RUNNER = os.environ.get("SEMARB_GATE_RUNNER", "/work/ci/ci_runner.py")
+
+
+def ssh_base() -> list[str]:
+    return [
+        "ssh",
+        "-i",
+        GATE_KEY,
+        "-o",
+        "ConnectTimeout=8",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "StrictHostKeyChecking=no",
+        "-o",
+        "UserKnownHostsFile=/dev/null",
+        "-o",
+        "LogLevel=ERROR",
+    ]
+
+
+def ssh_cmd_str() -> str:
+    return " ".join(ssh_base())
+
+
+def git_out(args: list[str], cwd: Path) -> str:
+    proc = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)} failed: {proc.stderr.strip()}")
+    return proc.stdout.strip()
+
+
+def resolve_commit(repo: Path, ref: str | None, wip: bool) -> tuple[str, str]:
+    if wip:
+        if ref:
+            raise RuntimeError("--wip cannot be combined with an explicit ref")
+        head = git_out(["rev-parse", "HEAD"], repo)
+        dirty = git_out(["status", "--porcelain"], repo)
+        if not dirty:
+            return head, f"refs/ci/commit-{head[:12]}"
+        # Build an immutable commit object of the exact working tree (including untracked files)
+        # using a temporary index so the real index and working tree are never touched.
+        import tempfile
+
+        git_dir = Path(git_out(["rev-parse", "--git-dir"], repo))
+        if not git_dir.is_absolute():
+            git_dir = repo / git_dir
+        real_index = git_dir / "index"
+        with tempfile.TemporaryDirectory(prefix="semarb-ci-idx-") as tmp:
+            tmp_idx = Path(tmp) / "index"
+            if real_index.is_file():
+                tmp_idx.write_bytes(real_index.read_bytes())
+            env = dict(os.environ, GIT_INDEX_FILE=str(tmp_idx))
+            add = subprocess.run(["git", "add", "-A"], cwd=repo, env=env, capture_output=True, text=True, check=False)
+            if add.returncode != 0:
+                raise RuntimeError(f"git add -A (temp index) failed: {add.stderr.strip()}")
+            tree_p = subprocess.run(["git", "write-tree"], cwd=repo, env=env, capture_output=True, text=True, check=False)
+            if tree_p.returncode != 0:
+                raise RuntimeError(f"git write-tree failed: {tree_p.stderr.strip()}")
+            tree = tree_p.stdout.strip()
+            commit_p = subprocess.run(
+                ["git", "commit-tree", tree, "-p", head, "-m", f"ci-wip snapshot of {head[:12]}"],
+                cwd=repo,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if commit_p.returncode != 0:
+                raise RuntimeError(f"git commit-tree failed: {commit_p.stderr.strip()}")
+            wip_sha = commit_p.stdout.strip()
+            return wip_sha, f"refs/ci/wip-{wip_sha[:12]}"
+    target = ref or "HEAD"
+    sha = git_out(["rev-parse", f"{target}^{{commit}}"], repo)
+    branch = ""
+    if ref is None:
+        branch = git_out(["rev-parse", "--abbrev-ref", "HEAD"], repo)
+    if branch == "integration/one-state":
+        return sha, "refs/heads/integration/one-state"
+    return sha, f"refs/ci/commit-{sha[:12]}"
+
+
+def check_clean_unless_wip(repo: Path, ref: str | None, wip: bool) -> None:
+    if wip or ref is not None:
+        return
+    dirty = git_out(["status", "--porcelain", "--untracked-files=no"], repo)
+    if dirty:
+        lines = dirty.splitlines()
+        preview = ", ".join(line.strip() for line in lines[:5])
+        raise RuntimeError(
+            f"working tree has {len(lines)} modified tracked file(s) ({preview}); "
+            "commit first or pass --wip to test your uncommitted edits cleanly."
+        )
+
+
+def push_commit(repo: Path, sha: str, remote_ref: str) -> float:
+    t0 = time.monotonic()
+    env = dict(os.environ, GIT_SSH_COMMAND=ssh_cmd_str())
+    url = f"ssh://{GATE_HOST}{GATE_REPO}"
+    proc = subprocess.run(
+        ["git", "push", "--quiet", "--force", url, f"{sha}:{remote_ref}"],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"git push to {url} failed: {proc.stderr.strip()}")
+    return time.monotonic() - t0
+
+
+def remote_run(command: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [*ssh_base(), "-n", GATE_HOST, command],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def ensure_runner_deployed(repo: Path) -> None:
+    local_runner = repo / ".agents" / "tools" / "ci_runner.py"
+    if not local_runner.is_file():
+        return
+    local_bytes = local_runner.read_bytes()
+    check = remote_run(
+        f"python3 -c 'import hashlib,pathlib; p=pathlib.Path({GATE_RUNNER!r}); "
+        "print(hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else \"\")'"
+    )
+    import hashlib
+
+    want_sha = hashlib.sha256(local_bytes).hexdigest()
+    if check.returncode == 0 and check.stdout.strip() == want_sha:
+        # Just ensure the resident daemon is alive
+        remote_run(
+            f"if [ ! -f /work/ci/runner.pid ] || ! kill -0 $(cat /work/ci/runner.pid) 2>/dev/null; then "
+            f"nohup python3 {GATE_RUNNER} daemon </dev/null >/work/data/ci/runner.log 2>&1 & fi"
+        )
+        return
+    # Upload updated runner atomically and restart daemon cleanly if idle
+    proc = subprocess.run(
+        [*ssh_base(), GATE_HOST, f"mkdir -p /work/ci /work/data/ci && cat > {GATE_RUNNER}.tmp && chmod +x {GATE_RUNNER}.tmp && mv {GATE_RUNNER}.tmp {GATE_RUNNER}"],
+        input=local_bytes,
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"failed to sync ci_runner.py: {proc.stderr.decode('utf-8', 'replace')}")
+    remote_run(
+        f"if [ ! -f /work/ci/runner.pid ] || ! kill -0 $(cat /work/ci/runner.pid) 2>/dev/null; then "
+        f"nohup python3 {GATE_RUNNER} daemon </dev/null >/work/data/ci/runner.log 2>&1 & fi"
+    )
+
+
+def print_verdict(verdict: dict[str, Any], *, cached: bool = False) -> None:
+    sha = str(verdict.get("sha", ""))[:12]
+    mode = verdict.get("mode", "")
+    status = verdict.get("status", "UNKNOWN")
+    wall_s = float(verdict.get("wall_ms", 0)) / 1000.0
+    tag = " (CACHED)" if cached else ""
+    print(f"CI {status}{tag}  sha={sha}  mode={mode}  wall={wall_s:.2f}s  linker={verdict.get('linker', '?')}")
+    print(f"  logs: gate-1:{verdict.get('log_dir', '')}")
+    if "load_start" in verdict:
+        print(f"  load: start={verdict.get('load_start', '')}  end={verdict.get('load_end', '')}")
+    lanes = verdict.get("lanes", {})
+    for lane_name, lane in lanes.items():
+        if not isinstance(lane, dict):
+            continue
+        ms = float(lane.get("elapsed_ms", 0)) / 1000.0
+        rc = lane.get("exit_code", "?")
+        print(f"  lane {lane_name:12s}: rc={rc}  {ms:.2f}s")
+        steps = lane.get("steps", {})
+        if isinstance(steps, dict):
+            for step_name, step in steps.items():
+                sms = float(step.get("elapsed_ms", 0)) / 1000.0
+                src = step.get("exit_code", "?")
+                extra = ""
+                details = step.get("details")
+                if isinstance(details, dict) and details.get("summary"):
+                    extra = f"  [{details['summary']}]"
+                print(f"    - {step_name:18s}: rc={src}  {sms:.2f}s{extra}")
+                if isinstance(details, dict):
+                    failed = details.get("failed") or []
+                    for f in failed[:10]:
+                        print(f"        FAIL: {f}")
+                    slowest = details.get("slowest") or []
+                    if slowest:
+                        top = ", ".join(f"{s['seconds']:.1f}s {s['test'].split()[-1]}" for s in slowest[:5])
+                        print(f"        slowest: {top}")
+                ast_audit = step.get("ast_audit")
+                if isinstance(ast_audit, dict):
+                    total = ast_audit.get("total_remaining", 0)
+                    shrink = ast_audit.get("shrinkable", 0)
+                    by_owner = ast_audit.get("by_owner") or {}
+                    owners_str = ", ".join(f"{k}={v}" for k, v in sorted(by_owner.items()))
+                    print(f"        ast_audit: remaining={total} shrinkable={shrink} ({owners_str})")
+
+
+def cmd_sync(repo: Path, name: str, ref: str | None, wip: bool) -> int:
+    check_clean_unless_wip(repo, ref, wip)
+    sha, remote_ref = resolve_commit(repo, ref, wip)
+    dt = push_commit(repo, sha, remote_ref)
+    dest = f"/work/src/{name}"
+    cmd = (
+        f"set -e; "
+        f"if [ ! -d {dest}/.git ]; then rm -rf {dest}; git clone --no-checkout {GATE_REPO} {dest}; fi; "
+        f"git -C {dest} fetch --quiet {GATE_REPO} '+refs/heads/*:refs/remotes/ci/heads/*' '+refs/ci/*:refs/remotes/ci/ci/*'; "
+        f"git -C {dest} checkout --quiet --force {sha}; "
+        f"git -C {dest} clean -fdxq -e lean/.lake -e rows/evidence/captures; "
+        f"git -C {dest} rev-parse --short HEAD"
+    )
+    res = remote_run(cmd)
+    if res.returncode != 0:
+        print(f"sync failed: {res.stderr.strip()}", file=sys.stderr)
+        return res.returncode
+    print(f"synced {sha[:12]} -> gate-1:{dest} in {dt:.2f}s (git checkout, mtimes preserved)")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Single command for SemArb CI on gate-1")
+    parser.add_argument("target", nargs="?", help="Git ref/SHA to verify, or 'sync'")
+    parser.add_argument("sync_name", nargs="?", help="Destination name under /work/src/<name> when target=='sync'")
+    parser.add_argument("--wip", action="store_true", help="Test uncommitted working tree via immutable git stash commit")
+    parser.add_argument("--release", action="store_true", help="Run per-commit CI using --release incremental")
+    parser.add_argument("--release-gate", action="store_true", help="Run full xtask gate + shipping binaries + Lean")
+    parser.add_argument("--force", action="store_true", help="Ignore cached verdict and re-run")
+    parser.add_argument("--priority", type=int, default=None, help="Queue priority (0=integration, 1=branch)")
+    parser.add_argument("--detach", action="store_true", help="Enqueue and return immediately without waiting")
+    parser.add_argument("--status", action="store_true", help="Check verdict/queue status without enqueuing")
+    parser.add_argument("--json", action="store_true", help="Print raw JSON verdict")
+    args = parser.parse_args(argv)
+
+    repo = Path(git_out(["rev-parse", "--show-toplevel"], Path.cwd()))
+    if args.target == "sync":
+        if not args.sync_name:
+            print("usage: ci.py sync <name> [--wip]", file=sys.stderr)
+            return 2
+        return cmd_sync(repo, args.sync_name, None, args.wip)
+
+    mode = "release-gate" if args.release_gate else ("release" if args.release else "fast")
+    if args.status:
+        sha, _ = resolve_commit(repo, args.target, args.wip)
+        res = remote_run(f"python3 {GATE_RUNNER} status {sha} --mode {mode}")
+        if res.returncode != 0:
+            print(res.stderr.strip(), file=sys.stderr)
+            return res.returncode
+        data = json.loads(res.stdout)
+        if args.json:
+            print(json.dumps(data, indent=2, sort_keys=True))
+        elif data.get("state") == "done":
+            print_verdict(data["verdict"], cached=True)
+            return int(data["verdict"]["exit_code"])
+        else:
+            print(json.dumps(data))
+        return 0
+
+    check_clean_unless_wip(repo, args.target, args.wip)
+    sha, remote_ref = resolve_commit(repo, args.target, args.wip)
+    dt_push = push_commit(repo, sha, remote_ref)
+    ensure_runner_deployed(repo)
+
+    prio = args.priority
+    if prio is None:
+        prio = 0 if remote_ref == "refs/heads/integration/one-state" else 1
+    force_flag = " --force" if args.force else ""
+    enq = remote_run(
+        f"python3 {GATE_RUNNER} enqueue {sha} --mode {mode} --priority {prio}{force_flag} --ref {remote_ref}"
+    )
+    if enq.returncode != 0:
+        print(f"enqueue failed: {enq.stderr.strip()}", file=sys.stderr)
+        return enq.returncode
+    info = json.loads(enq.stdout)
+    if info.get("state") == "cached":
+        verdict = info["verdict"]
+        if args.json:
+            print(json.dumps(verdict, indent=2, sort_keys=True))
+        else:
+            print_verdict(verdict, cached=True)
+        return int(verdict["exit_code"])
+
+    if args.detach:
+        out = {
+            "state": "queued",
+            "sha": sha,
+            "mode": mode,
+            "push_s": round(dt_push, 2),
+            "check_cmd": f"python3 .agents/tools/ci.py --status {sha}" + (f" --{mode}" if mode != "fast" else ""),
+            "verdict_path": f"gate-1:/work/ci/verdicts/{mode}/{sha}.json",
+        }
+        print(json.dumps(out, indent=2))
+        return 0
+
+    print(f"pushed {sha[:12]} in {dt_push:.2f}s -> queued on gate-1 (mode={mode}, prio={prio})", flush=True)
+    t_wait = time.monotonic()
+    last_state = ""
+    while True:
+        time.sleep(2.0)
+        st = remote_run(f"python3 {GATE_RUNNER} status {sha} --mode {mode}")
+        if st.returncode != 0:
+            continue
+        data = json.loads(st.stdout)
+        state = str(data.get("state", ""))
+        if state == "done":
+            verdict = data["verdict"]
+            if args.json:
+                print(json.dumps(verdict, indent=2, sort_keys=True))
+            else:
+                print_verdict(verdict, cached=False)
+            return int(verdict["exit_code"])
+        if state != last_state:
+            print(f"  [{time.monotonic() - t_wait:5.1f}s] state={state}", flush=True)
+            last_state = state
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

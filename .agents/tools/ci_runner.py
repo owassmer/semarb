@@ -1,0 +1,705 @@
+#!/usr/bin/env python3
+"""Serialized, git-backed CI runner for SemArb on gate-1.
+
+Owns one canonical warm checkout (/work/ci/work) fed by a bare git mirror
+(/work/ci/repo.git), lock-disjoint warm Cargo targets (/fast/ci-{clippy,test,release}),
+a RAM-backed test scratch directory (/dev/shm/ci-tmp), and a commit-SHA verdict store
+(/work/ci/verdicts/<mode>/<sha>.json).
+
+Zero tarballs, zero `rm -rf` mtime destruction, zero duplicate worker builds, and
+zero weakening of any check.
+"""
+
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+import fcntl
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import time
+from typing import Any
+
+
+CI_ROOT = Path(os.environ.get("SEMARB_CI_ROOT", "/work/ci"))
+REPO_BARE = CI_ROOT / "repo.git"
+WORK_DIR = CI_ROOT / "work"
+QUEUE_DIR = CI_ROOT / "queue"
+VERDICTS_DIR = CI_ROOT / "verdicts"
+LOGS_ROOT = Path(os.environ.get("SEMARB_CI_LOGS", "/work/data/ci"))
+FAST_ROOT = Path(os.environ.get("SEMARB_CI_FAST", "/fast"))
+SHM_ROOT = Path(os.environ.get("SEMARB_CI_SHM", "/dev/shm/ci-tmp"))
+VENV_BIN = CI_ROOT / "venv" / "bin"
+RUNNER_LOCK = CI_ROOT / "runner.lock"
+RUNNER_PID = CI_ROOT / "runner.pid"
+ACTIVE_JOB = CI_ROOT / "active.json"
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def monotonic_ms() -> int:
+    return time.monotonic_ns() // 1_000_000
+
+
+def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def build_tool_path() -> str:
+    home = Path.home()
+    parts = [
+        str(home / ".cargo" / "bin"),
+        str(home / ".elan" / "bin"),
+        str(home / ".local" / "share" / "aeneas" / "nightly-2026.12.06-7d2dc39"),
+        str(VENV_BIN),
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+    ]
+    existing = os.environ.get("PATH", "")
+    if existing:
+        parts.append(existing)
+    return ":".join(parts)
+
+
+def detect_linker_flag(path_env: str) -> tuple[str, str]:
+    for name, flag in (("mold", "-C link-arg=-fuse-ld=mold"), ("ld.lld", "-C link-arg=-fuse-ld=lld")):
+        if shutil.which(name, path=path_env):
+            return name, flag
+    return "default", ""
+
+
+def base_rustflags(work_dir: Path, path_env: str) -> tuple[str, str]:
+    linker_name, linker_flag = detect_linker_flag(path_env)
+    flags = [f"--remap-path-prefix={work_dir}=/semarb"]
+    if linker_flag:
+        flags.append(linker_flag)
+    return linker_name, " ".join(flags)
+
+
+def base_env(work_dir: Path, target_dir: Path, tmp_dir: Path, rustflags: str, *, use_sccache: bool, incremental: bool) -> dict[str, str]:
+    path_env = build_tool_path()
+    env = dict(os.environ)
+    env["PATH"] = path_env
+    env["CARGO_TARGET_DIR"] = str(target_dir)
+    env["CARGO_INCREMENTAL"] = "1" if incremental else "0"
+    env["RUSTFLAGS"] = rustflags
+    env["TMPDIR"] = str(tmp_dir)
+    env["SEMARB_PRIVATE_EVIDENCE"] = str(Path.home() / "private-evidence")
+    env["SEMARB_LEAN_THREADS"] = str(min(os.cpu_count() or 4, 16))
+    env.pop("CI", None)
+
+    sccache_bin = shutil.which("sccache", path=path_env)
+    if use_sccache and sccache_bin and not incremental:
+        env["RUSTC_WRAPPER"] = sccache_bin
+        sccache_dir = FAST_ROOT / "sccache" if FAST_ROOT.is_dir() else Path.home() / ".cache" / "semarb-sccache"
+        sccache_dir.mkdir(parents=True, exist_ok=True)
+        env["SCCACHE_DIR"] = str(sccache_dir)
+        env["SCCACHE_CACHE_SIZE"] = "40G"
+    else:
+        env.pop("RUSTC_WRAPPER", None)
+    return env
+
+
+def run_step(
+    cmd: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    log_path: Path,
+) -> dict[str, Any]:
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    t0 = monotonic_ms()
+    with log_path.open("wb") as log_file:
+        proc = subprocess.run(
+            cmd,
+            cwd=cwd,
+            env=env,
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+            check=False,
+        )
+    elapsed_ms = monotonic_ms() - t0
+    return {
+        "cmd": cmd,
+        "exit_code": proc.returncode,
+        "elapsed_ms": elapsed_ms,
+        "log": str(log_path),
+    }
+
+
+def parse_nextest_log(log_path: Path) -> dict[str, Any]:
+    if not log_path.is_file():
+        return {"parsed": 0, "failed": [], "slowest": [], "summary": ""}
+    text = log_path.read_text(encoding="utf-8", errors="replace")
+    summary_line = ""
+    body = text
+    marker = "Summary ["
+    if marker in text:
+        idx = text.index(marker)
+        body = text[:idx]
+        for line in text[idx:].splitlines():
+            if line.strip().startswith(marker):
+                summary_line = line.strip()
+                break
+
+    rows: list[tuple[float, str, str]] = []
+    failed: list[str] = []
+    for raw in body.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        status = None
+        for prefix in ("PASS [", "FAIL [", "LEAK ["):
+            if line.startswith(prefix):
+                status = prefix[:4]
+                break
+        if status is None:
+            continue
+        close_bracket = line.find("]")
+        if close_bracket < 0:
+            continue
+        dur_str = line[len(status) + 2 : close_bracket].strip()
+        if not dur_str.endswith("s"):
+            continue
+        try:
+            dur = float(dur_str[:-1])
+        except ValueError:
+            continue
+        rest = line[close_bracket + 1 :].strip()
+        if rest.startswith("("):
+            close_paren = rest.find(")")
+            if close_paren > 0:
+                rest = rest[close_paren + 1 :].strip()
+        rows.append((dur, status, rest))
+        if status != "PASS":
+            failed.append(f"{status} [{dur:.2f}s] {rest}")
+
+    rows.sort(reverse=True)
+    slowest = [{"seconds": round(sec, 3), "status": st, "test": name} for sec, st, name in rows[:12]]
+    return {
+        "parsed": len(rows),
+        "failed": failed,
+        "slowest": slowest,
+        "summary": summary_line,
+    }
+
+
+def checkout_commit(sha: str, log_dir: Path) -> dict[str, Any]:
+    t0 = monotonic_ms()
+    if not (WORK_DIR / ".git").exists():
+        WORK_DIR.parent.mkdir(parents=True, exist_ok=True)
+        res = subprocess.run(
+            ["git", "clone", "--no-checkout", str(REPO_BARE), str(WORK_DIR)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode != 0:
+            return {"ok": False, "error": res.stderr.strip(), "elapsed_ms": monotonic_ms() - t0}
+
+    # Fetch pushed refs from local bare mirror (preserves mtime of all untouched files on checkout)
+    for args in (
+        [
+            "git",
+            "-C",
+            str(WORK_DIR),
+            "fetch",
+            "--quiet",
+            str(REPO_BARE),
+            "+refs/heads/*:refs/remotes/ci/heads/*",
+            "+refs/ci/*:refs/remotes/ci/ci/*",
+        ],
+        ["git", "-C", str(WORK_DIR), "checkout", "--quiet", "--force", sha],
+        ["git", "-C", str(WORK_DIR), "clean", "-fdxq", "-e", "lean/.lake", "-e", "rows/evidence/captures"],
+    ):
+        res = subprocess.run(args, capture_output=True, text=True, check=False)
+        if res.returncode != 0:
+            return {
+                "ok": False,
+                "error": f"{' '.join(args)} failed: {res.stderr.strip()}",
+                "elapsed_ms": monotonic_ms() - t0,
+            }
+
+    # Ensure prebuilt Lean Mathlib/Aeneas packages remain seeded
+    lake_pkgs = WORK_DIR / "lean" / ".lake" / "packages"
+    seed_pkgs = Path.home() / "semarb" / "lean" / ".lake" / "packages"
+    if not lake_pkgs.exists() and seed_pkgs.exists():
+        lake_pkgs.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(seed_pkgs, lake_pkgs, symlinks=True)
+
+    # Ensure private evidence symlink exists if expected by any test
+    captures_link = WORK_DIR / "rows" / "evidence" / "captures"
+    private_dir = Path.home() / "private-evidence"
+    if private_dir.is_dir() and not captures_link.exists():
+        captures_link.parent.mkdir(parents=True, exist_ok=True)
+        captures_link.symlink_to(private_dir)
+
+    resolved = subprocess.run(
+        ["git", "-C", str(WORK_DIR), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.strip()
+    log_dir.mkdir(parents=True, exist_ok=True)
+    return {"ok": resolved == sha, "resolved": resolved, "elapsed_ms": monotonic_ms() - t0}
+
+
+def has_xtask_subcommand(work_dir: Path, token: str) -> bool:
+    main_rs = work_dir / "rust" / "xtask" / "src" / "main.rs"
+    if not main_rs.is_file():
+        return False
+    return f'Some("{token}")' in main_rs.read_text(encoding="utf-8", errors="replace")
+
+
+def has_profile(work_dir: Path, name: str) -> bool:
+    toml = work_dir / "rust" / "Cargo.toml"
+    if not toml.is_file():
+        return False
+    return f"[profile.{name}]" in toml.read_text(encoding="utf-8", errors="replace")
+
+
+def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
+    sha = str(job["sha"])
+    mode = str(job.get("mode", "fast"))
+    started_utc = utc_now()
+    t_total = monotonic_ms()
+    log_dir = LOGS_ROOT / sha[:12] / mode
+    log_dir.mkdir(parents=True, exist_ok=True)
+
+    checkout = checkout_commit(sha, log_dir)
+    if not checkout.get("ok"):
+        verdict = {
+            "sha": sha,
+            "mode": mode,
+            "status": "FAIL",
+            "exit_code": 2,
+            "started_utc": started_utc,
+            "finished_utc": utc_now(),
+            "wall_ms": monotonic_ms() - t_total,
+            "checkout": checkout,
+            "log_dir": str(log_dir),
+        }
+        atomic_write_json(VERDICTS_DIR / mode / f"{sha}.json", verdict)
+        return verdict
+
+    path_env = build_tool_path()
+    linker_name, rustflags = base_rustflags(WORK_DIR, path_env)
+    tmp_dir = SHM_ROOT / f"{sha[:12]}-{os.getpid()}"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    rust_dir = WORK_DIR / "rust"
+    load_start = Path("/proc/loadavg").read_text(encoding="utf-8").strip() if Path("/proc/loadavg").is_file() else ""
+
+    try:
+        if mode == "release-gate":
+            rel_target = FAST_ROOT / "ci-release"
+            env = base_env(WORK_DIR, rel_target, tmp_dir, rustflags, use_sccache=False, incremental=False)
+            # xtask gate manages its own parallel lanes (clippy, nextest+bins, checks+controls+AST, extract+Lean)
+            gate_step = run_step(
+                ["cargo", "run", "--release", "--locked", "--offline", "-p", "xtask", "--", "gate"],
+                cwd=rust_dir,
+                env=env,
+                log_path=log_dir / "xtask_gate.log",
+            )
+            py_step = run_python_suite(WORK_DIR, env, log_dir / "pytest.log")
+            exit_code = 0 if (gate_step["exit_code"] == 0 and py_step["exit_code"] == 0) else 1
+            verdict = {
+                "sha": sha,
+                "mode": mode,
+                "status": "PASS" if exit_code == 0 else "FAIL",
+                "exit_code": exit_code,
+                "started_utc": started_utc,
+                "finished_utc": utc_now(),
+                "wall_ms": monotonic_ms() - t_total,
+                "linker": linker_name,
+                "load_start": load_start,
+                "load_end": Path("/proc/loadavg").read_text(encoding="utf-8").strip() if Path("/proc/loadavg").is_file() else "",
+                "checkout_ms": checkout["elapsed_ms"],
+                "lanes": {
+                    "xtask_gate": gate_step,
+                    "python": py_step,
+                },
+                "log_dir": str(log_dir),
+            }
+            atomic_write_json(VERDICTS_DIR / mode / f"{sha}.json", verdict)
+            return verdict
+
+        # Per-commit modes:
+        # - "fast": uses [profile.ci] if defined (else --release) with incremental=1 + mold
+        # - "release": uses --release with incremental=1 + mold
+        use_ci_profile = (mode == "fast") and has_profile(WORK_DIR, "ci")
+        profile_args = ["--profile", "ci"] if use_ci_profile else ["--release"]
+        test_target = FAST_ROOT / ("ci-test" if use_ci_profile else "ci-release-test")
+        clippy_target = FAST_ROOT / "ci-clippy"
+        formal_target = FAST_ROOT / "ci-formal"
+
+        env_clippy = base_env(WORK_DIR, clippy_target, tmp_dir, rustflags, use_sccache=False, incremental=False)
+        env_test = base_env(WORK_DIR, test_target, tmp_dir, rustflags, use_sccache=False, incremental=True)
+        env_formal = base_env(WORK_DIR, formal_target, tmp_dir, rustflags, use_sccache=False, incremental=False)
+
+        def lane_clippy() -> dict[str, Any]:
+            return run_step(
+                [
+                    "cargo",
+                    "clippy",
+                    "--offline",
+                    "--locked",
+                    "--release",
+                    "--workspace",
+                    "--all-targets",
+                    "--",
+                    "-D",
+                    "warnings",
+                ],
+                cwd=rust_dir,
+                env=env_clippy,
+                log_path=log_dir / "clippy.log",
+            )
+
+        def lane_tests() -> dict[str, Any]:
+            t0 = monotonic_ms()
+            steps: dict[str, Any] = {}
+            nextest_log = log_dir / "nextest.log"
+            nextest = run_step(
+                [
+                    "cargo",
+                    "nextest",
+                    "run",
+                    "--offline",
+                    "--locked",
+                    *profile_args,
+                    "--workspace",
+                    "--exclude",
+                    "xtask",
+                    "--no-fail-fast",
+                    "--status-level",
+                    "pass",
+                    "--final-status-level",
+                    "fail",
+                ],
+                cwd=rust_dir,
+                env=env_test,
+                log_path=nextest_log,
+            )
+            nextest["details"] = parse_nextest_log(nextest_log)
+            steps["nextest"] = nextest
+
+            doctests = run_step(
+                [
+                    "cargo",
+                    "test",
+                    "--doc",
+                    "--offline",
+                    "--locked",
+                    *profile_args,
+                    "--workspace",
+                    "--exclude",
+                    "xtask",
+                ],
+                cwd=rust_dir,
+                env=env_test,
+                log_path=log_dir / "doctests.log",
+            )
+            steps["doctests"] = doctests
+
+            xtask_unit = run_step(
+                [
+                    "cargo",
+                    "test",
+                    "--offline",
+                    "--locked",
+                    *profile_args,
+                    "-p",
+                    "xtask",
+                    "--",
+                    "--skip",
+                    "the_release_profile_cargo_resolves",
+                    "--skip",
+                    "each_extraction_control",
+                    "--skip",
+                    "the_crate_graph_is_the_table",
+                    "--skip",
+                    "exact_builds_with_no_os",
+                ],
+                cwd=rust_dir,
+                env=env_test,
+                log_path=log_dir / "xtask_unit.log",
+            )
+            steps["xtask_unit"] = xtask_unit
+
+            ok = all(s["exit_code"] == 0 for s in steps.values())
+            return {
+                "exit_code": 0 if ok else 1,
+                "elapsed_ms": monotonic_ms() - t0,
+                "profile": "ci" if use_ci_profile else "release",
+                "steps": steps,
+            }
+
+        def lane_formal() -> dict[str, Any]:
+            t0 = monotonic_ms()
+            steps: dict[str, Any] = {}
+            if has_xtask_subcommand(WORK_DIR, "ci-checks"):
+                ci_log = log_dir / "xtask_ci_checks.log"
+                ci_step = run_step(
+                    ["cargo", "run", "--release", "--locked", "--offline", "-p", "xtask", "--", "ci-checks"],
+                    cwd=rust_dir,
+                    env=env_formal,
+                    log_path=ci_log,
+                )
+                if ci_step["exit_code"] == 0 and ci_log.is_file():
+                    raw = ci_log.read_text(encoding="utf-8", errors="replace")
+                    brace = raw.find("{")
+                    if brace >= 0:
+                        try:
+                            parsed_ci = json.loads(raw[brace:])
+                            if isinstance(parsed_ci.get("ast_audit"), dict):
+                                ci_step["ast_audit"] = parsed_ci["ast_audit"]
+                            if isinstance(parsed_ci.get("timings_ms"), dict):
+                                ci_step["timings_ms"] = parsed_ci["timings_ms"]
+                        except json.JSONDecodeError:
+                            pass
+                steps["xtask_ci_checks"] = ci_step
+            else:
+                steps["check_graph_noos"] = run_step(
+                    ["cargo", "run", "--release", "--locked", "--offline", "-p", "xtask", "--", "check-graph-noos"],
+                    cwd=rust_dir,
+                    env=env_formal,
+                    log_path=log_dir / "check_graph_noos.log",
+                )
+            steps["python"] = run_python_suite(WORK_DIR, env_formal, log_dir / "pytest.log")
+            ok = all(s["exit_code"] == 0 for s in steps.values())
+            return {
+                "exit_code": 0 if ok else 1,
+                "elapsed_ms": monotonic_ms() - t0,
+                "steps": steps,
+            }
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            f_clippy = pool.submit(lane_clippy)
+            f_tests = pool.submit(lane_tests)
+            f_formal = pool.submit(lane_formal)
+            res_clippy = f_clippy.result()
+            res_tests = f_tests.result()
+            res_formal = f_formal.result()
+
+        exit_code = 0 if (
+            res_clippy["exit_code"] == 0
+            and res_tests["exit_code"] == 0
+            and res_formal["exit_code"] == 0
+        ) else 1
+        verdict = {
+            "sha": sha,
+            "mode": mode,
+            "status": "PASS" if exit_code == 0 else "FAIL",
+            "exit_code": exit_code,
+            "started_utc": started_utc,
+            "finished_utc": utc_now(),
+            "wall_ms": monotonic_ms() - t_total,
+            "linker": linker_name,
+            "load_start": load_start,
+            "load_end": Path("/proc/loadavg").read_text(encoding="utf-8").strip() if Path("/proc/loadavg").is_file() else "",
+            "checkout_ms": checkout["elapsed_ms"],
+            "lanes": {
+                "clippy": res_clippy,
+                "tests": res_tests,
+                "formal": res_formal,
+            },
+            "log_dir": str(log_dir),
+        }
+        atomic_write_json(VERDICTS_DIR / mode / f"{sha}.json", verdict)
+        return verdict
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def run_python_suite(work_dir: Path, env: dict[str, str], log_path: Path) -> dict[str, Any]:
+    pytest_bin = VENV_BIN / "pytest"
+    if not pytest_bin.is_file():
+        return {"exit_code": 1, "elapsed_ms": 0, "error": f"missing {pytest_bin}", "log": str(log_path)}
+    targets = []
+    for name in ("tests/test_lint.py", "tests/test_roadmap_lock.py", "tests/test_agent_tools.py", "tests/test_recorder.py"):
+        if (work_dir / name).is_file():
+            targets.append(name)
+    return run_step(
+        [str(pytest_bin), "-q", *targets],
+        cwd=work_dir,
+        env=env,
+        log_path=log_path,
+    )
+
+
+def pick_next_job() -> tuple[Path, dict[str, Any]] | None:
+    QUEUE_DIR.mkdir(parents=True, exist_ok=True)
+    candidates: list[tuple[int, str, Path, dict[str, Any]]] = []
+    for path in sorted(QUEUE_DIR.glob("*.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        prio = int(data.get("priority", 1))
+        submitted = str(data.get("submitted_utc", ""))
+        candidates.append((prio, submitted, path, data))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], item[1], item[2].name))
+    _, _, chosen_path, chosen_data = candidates[0]
+    return chosen_path, chosen_data
+
+
+def daemon_loop(idle_exit_s: int) -> int:
+    CI_ROOT.mkdir(parents=True, exist_ok=True)
+    lock_file = RUNNER_LOCK.open("w", encoding="utf-8")
+    try:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return 0
+    RUNNER_PID.write_text(f"{os.getpid()}\n", encoding="utf-8")
+    idle_since = time.monotonic()
+    try:
+        while True:
+            picked = pick_next_job()
+            if picked is None:
+                ACTIVE_JOB.unlink(missing_ok=True)
+                if idle_exit_s > 0 and (time.monotonic() - idle_since) >= idle_exit_s:
+                    return 0
+                time.sleep(0.25)
+                continue
+
+            idle_since = time.monotonic()
+            job_path, job = picked
+            sha = str(job["sha"])
+            mode = str(job.get("mode", "fast"))
+            force = bool(job.get("force", False))
+            verdict_path = VERDICTS_DIR / mode / f"{sha}.json"
+
+            # Collect and deduplicate any duplicate queued requests for the exact same (sha, mode)
+            dup_paths = [job_path]
+            for other in sorted(QUEUE_DIR.glob("*.json")):
+                if other == job_path:
+                    continue
+                try:
+                    odata = json.loads(other.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    continue
+                if odata.get("sha") == sha and odata.get("mode", "fast") == mode:
+                    force = force or bool(odata.get("force", False))
+                    dup_paths.append(other)
+
+            if verdict_path.is_file() and not force:
+                for p in dup_paths:
+                    p.unlink(missing_ok=True)
+                continue
+
+            atomic_write_json(ACTIVE_JOB, {"sha": sha, "mode": mode, "started_utc": utc_now(), "pid": os.getpid()})
+            # Remove queue files before running so a fresh --force submission during execution queues cleanly
+            for p in dup_paths:
+                p.unlink(missing_ok=True)
+            run_ci_job(job)
+            ACTIVE_JOB.unlink(missing_ok=True)
+    finally:
+        ACTIVE_JOB.unlink(missing_ok=True)
+        RUNNER_PID.unlink(missing_ok=True)
+        lock_file.close()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="SemArb gate-1 serialized CI runner")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_daemon = sub.add_parser("daemon", help="Run the serialized CI queue worker")
+    p_daemon.add_argument("--idle-exit", type=int, default=0, help="Exit after N idle seconds (0 = stay resident)")
+
+    p_enqueue = sub.add_parser("enqueue", help="Enqueue a commit SHA and print status JSON")
+    p_enqueue.add_argument("sha")
+    p_enqueue.add_argument("--mode", choices=("fast", "release", "release-gate"), default="fast")
+    p_enqueue.add_argument("--priority", type=int, default=1)
+    p_enqueue.add_argument("--force", action="store_true")
+    p_enqueue.add_argument("--ref", default="")
+    p_enqueue.add_argument("--by", default="")
+
+    p_status = sub.add_parser("status", help="Inspect verdict/queue state for a SHA")
+    p_status.add_argument("sha")
+    p_status.add_argument("--mode", choices=("fast", "release", "release-gate"), default="fast")
+
+    p_run = sub.add_parser("run-now", help="Run one SHA directly under the runner lock")
+    p_run.add_argument("sha")
+    p_run.add_argument("--mode", choices=("fast", "release", "release-gate"), default="fast")
+
+    args = parser.parse_args(argv)
+    if args.cmd == "daemon":
+        return daemon_loop(args.idle_exit)
+
+    if args.cmd == "run-now":
+        CI_ROOT.mkdir(parents=True, exist_ok=True)
+        with RUNNER_LOCK.open("w", encoding="utf-8") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            verdict = run_ci_job({"sha": args.sha, "mode": args.mode})
+            print(json.dumps(verdict, indent=2, sort_keys=True))
+            return int(verdict["exit_code"])
+
+    if args.cmd == "enqueue":
+        verdict_path = VERDICTS_DIR / args.mode / f"{args.sha}.json"
+        if verdict_path.is_file() and not args.force:
+            verdict = json.loads(verdict_path.read_text(encoding="utf-8"))
+            print(json.dumps({"state": "cached", "verdict": verdict}))
+            return 0
+        if args.force and verdict_path.is_file():
+            verdict_path.unlink(missing_ok=True)
+        QUEUE_DIR.mkdir(parents=True, exist_ok=True)
+        job_id = f"{args.priority}-{int(time.time() * 1000)}-{args.sha[:12]}-{args.mode}"
+        atomic_write_json(
+            QUEUE_DIR / f"{job_id}.json",
+            {
+                "job_id": job_id,
+                "sha": args.sha,
+                "mode": args.mode,
+                "priority": args.priority,
+                "force": args.force,
+                "ref": args.ref,
+                "submitted_by": args.by,
+                "submitted_utc": utc_now(),
+            },
+        )
+        print(json.dumps({"state": "queued", "job_id": job_id, "sha": args.sha, "mode": args.mode}))
+        return 0
+
+    if args.cmd == "status":
+        verdict_path = VERDICTS_DIR / args.mode / f"{args.sha}.json"
+        if verdict_path.is_file():
+            verdict = json.loads(verdict_path.read_text(encoding="utf-8"))
+            print(json.dumps({"state": "done", "verdict": verdict}))
+            return 0
+        if ACTIVE_JOB.is_file():
+            active = json.loads(ACTIVE_JOB.read_text(encoding="utf-8"))
+            if active.get("sha") == args.sha and active.get("mode") == args.mode:
+                print(json.dumps({"state": "running", "active": active}))
+                return 0
+        queued = 0
+        found = False
+        if QUEUE_DIR.is_dir():
+            for p in QUEUE_DIR.glob("*.json"):
+                queued += 1
+                try:
+                    d = json.loads(p.read_text(encoding="utf-8"))
+                    if d.get("sha") == args.sha and d.get("mode") == args.mode:
+                        found = True
+                except (OSError, json.JSONDecodeError):
+                    pass
+        print(json.dumps({"state": "queued" if found else "unknown", "queue_depth": queued}))
+        return 0
+
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

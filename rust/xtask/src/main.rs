@@ -16,6 +16,8 @@
 
 #![forbid(unsafe_code)]
 
+mod ast_audit;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fmt;
@@ -456,14 +458,16 @@ fn find_executable(path_env: &str, name: &str) -> Option<PathBuf> {
     None
 }
 
-/// Optional zero-semantics-change CI acceleration (`sccache`, `cargo-nextest`, Linux `ld.lld`).
+/// Optional zero-semantics-change CI acceleration (`sccache`, `cargo-nextest`, Linux `mold`/`ld.lld`).
 /// Never touches Charon/Aeneas extraction (`extract_crate_to` explicitly clears `RUSTC_WRAPPER`
-/// and `RUSTFLAGS`).
+/// and `RUSTFLAGS`). Never wraps `clippy-driver` with `sccache` (sccache rejects clippy-driver's
+/// `rustc` + input argument pair as `multiple input files`). Applies identical `RUSTFLAGS` across
+/// `clippy`, `nextest`, and `build` so Cargo never invalidates fingerprints between phases.
 struct CiAccel {
     sccache_bin: Option<PathBuf>,
     sccache_dir: Option<PathBuf>,
     nextest_bin: Option<PathBuf>,
-    use_linux_lld: bool,
+    linux_linker: Option<&'static str>,
 }
 
 impl CiAccel {
@@ -480,10 +484,19 @@ impl CiAccel {
         let sccache_dir = if sccache_bin.is_some() {
             match env::var("SCCACHE_DIR") {
                 Ok(val) if !val.is_empty() => Some(PathBuf::from(val)),
-                Ok(_) | Err(_) => match env::var("HOME") {
-                    Ok(h) if !h.is_empty() => Some(PathBuf::from(h).join(".cache").join("semarb-sccache")),
-                    Ok(_) | Err(_) => None,
-                },
+                Ok(_) | Err(_) => {
+                    let fast_cache = PathBuf::from("/fast/sccache");
+                    if Path::new("/fast").is_dir() {
+                        Some(fast_cache)
+                    } else {
+                        match env::var("HOME") {
+                            Ok(h) if !h.is_empty() => {
+                                Some(PathBuf::from(h).join(".cache").join("semarb-sccache"))
+                            }
+                            Ok(_) | Err(_) => None,
+                        }
+                    }
+                }
             }
         } else {
             None
@@ -502,32 +515,49 @@ impl CiAccel {
         let has_custom_linker = existing_rf
             .as_deref()
             .is_some_and(|rf| bytes_contain(rf.as_bytes(), b"-fuse-ld="));
-        let use_linux_lld = cfg!(target_os = "linux")
-            && !no_lld
-            && !has_custom_linker
-            && find_executable(&paths.path_env, "ld.lld").is_some();
+        let linux_linker = if cfg!(target_os = "linux") && !no_lld && !has_custom_linker {
+            if find_executable(&paths.path_env, "mold").is_some() {
+                Some("mold")
+            } else if find_executable(&paths.path_env, "ld.lld").is_some() {
+                Some("lld")
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         Self {
             sccache_bin,
             sccache_dir,
             nextest_bin,
-            use_linux_lld,
+            linux_linker,
         }
     }
 
-    fn apply(&self, cmd: &mut Command, for_link: bool) {
-        if let Some(ref wrapper) = self.sccache_bin {
-            cmd.env("RUSTC_WRAPPER", wrapper);
-            if let Some(ref dir) = self.sccache_dir {
-                let _ = fs::create_dir_all(dir);
-                cmd.env("SCCACHE_DIR", dir);
-            }
-        }
-        if for_link && self.use_linux_lld {
+    fn apply_rustflags(&self, cmd: &mut Command) {
+        if let Some(linker) = self.linux_linker {
+            let arg = format!("-C link-arg=-fuse-ld={linker}");
             let joined = match env::var("RUSTFLAGS") {
-                Ok(v) if !v.trim().is_empty() => format!("{v} -C link-arg=-fuse-ld=lld"),
-                Ok(_) | Err(_) => "-C link-arg=-fuse-ld=lld".to_owned(),
+                Ok(v) if !v.trim().is_empty() => format!("{v} {arg}"),
+                Ok(_) | Err(_) => arg,
             };
             cmd.env("RUSTFLAGS", joined);
+        }
+    }
+
+    fn apply(&self, cmd: &mut Command, use_sccache: bool) {
+        self.apply_rustflags(cmd);
+        if use_sccache {
+            if let Some(ref wrapper) = self.sccache_bin {
+                cmd.env("RUSTC_WRAPPER", wrapper);
+                if let Some(ref dir) = self.sccache_dir {
+                    let _ = fs::create_dir_all(dir);
+                    cmd.env("SCCACHE_DIR", dir);
+                    cmd.env("SCCACHE_CACHE_SIZE", "40G");
+                }
+            }
+        } else {
+            cmd.env_remove("RUSTC_WRAPPER");
         }
     }
 
@@ -535,7 +565,8 @@ impl CiAccel {
         json!({
             "sccache": self.sccache_bin.is_some(),
             "nextest": self.nextest_bin.is_some(),
-            "linux_lld": self.use_linux_lld,
+            "linux_linker": self.linux_linker,
+            "linux_lld": self.linux_linker.is_some(),
             "exact_codegen_units": 1,
             "workspace_codegen_units": 16
         })
@@ -788,7 +819,21 @@ fn xtask_cache_dir(paths: &Paths, bucket: &str) -> PathBuf {
 fn lean_num_threads() -> String {
     match env::var("SEMARB_LEAN_THREADS") {
         Ok(val) if !val.is_empty() => val,
-        Ok(_) | Err(_) => "2".to_owned(),
+        Ok(_) | Err(_) => {
+            let cores = match thread::available_parallelism() {
+                Ok(n) => n.get(),
+                Err(_) => 2,
+            };
+            // Scale Lean elaboration with host parallelism while bounding memory on large hosts.
+            let threads = if cores >= 16 {
+                16
+            } else if cores >= 2 {
+                cores
+            } else {
+                1
+            };
+            threads.to_string()
+        }
     }
 }
 
@@ -2108,31 +2153,9 @@ fn hash_dir_files_into(dir: &Path, root: &Path, hasher: &mut Sha256) -> Result<(
     Ok(())
 }
 
-/// Cryptographic digest of every input that determines `exact`'s release Charon+Aeneas extraction:
-/// workspace `Cargo.toml` + `Cargo.lock`, `exact/Cargo.toml`, every file under `exact/src/`,
-/// `charon` binary, `aeneas` binary, and `rustc -vV`.
-fn exact_extraction_input_sha256(paths: &Paths, rustc_v: &str) -> Result<String, String> {
+fn hash_dir_sha256(dir: &Path, root: &Path) -> Result<String, String> {
     let mut hasher = Sha256::new();
-    for file in [
-        paths.rust_dir.join("Cargo.toml"),
-        paths.rust_dir.join("Cargo.lock"),
-        paths.rust_dir.join("exact").join("Cargo.toml"),
-        paths.charon_bin(),
-        paths.aeneas_bin(),
-    ] {
-        let bytes =
-            fs::read(&file).map_err(|err| format!("failed to read {}: {err}", file.display()))?;
-        hasher.update(file.to_string_lossy().as_bytes());
-        hasher.update(b"\0");
-        let len_u64 = u64::try_from(bytes.len())
-            .map_err(|err| format!("file length overflow: {err}"))?;
-        hasher.update(len_u64.to_le_bytes());
-        hasher.update(&bytes);
-    }
-    hasher.update(rustc_v.as_bytes());
-    hasher.update(b"\0");
-    let exact_src = paths.rust_dir.join("exact").join("src");
-    hash_dir_files_into(&exact_src, &paths.rust_dir, &mut hasher)?;
+    hash_dir_files_into(dir, root, &mut hasher)?;
     let digest = hasher.finalize();
     let mut hex = String::with_capacity(64);
     for b in digest {
@@ -2142,14 +2165,265 @@ fn exact_extraction_input_sha256(paths: &Paths, rustc_v: &str) -> Result<String,
     Ok(hex)
 }
 
+fn combine_named_digests(entries: &BTreeMap<String, String>) -> String {
+    let mut hasher = Sha256::new();
+    for (k, v) in entries {
+        hasher.update(k.as_bytes());
+        hasher.update(b"=");
+        hasher.update(v.as_bytes());
+        hasher.update(b"\n");
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
+}
+
+fn named_input_digests(
+    paths: &Paths,
+    files: &[(&str, PathBuf)],
+    dirs: &[(&str, PathBuf)],
+    strings: &[(&str, &str)],
+) -> Result<(String, BTreeMap<String, String>), String> {
+    let mut map: BTreeMap<String, String> = BTreeMap::new();
+    for (label, path) in files {
+        map.insert((*label).to_owned(), sha256_file(path)?);
+    }
+    for (label, dir) in dirs {
+        map.insert((*label).to_owned(), hash_dir_sha256(dir, &paths.repo_root)?);
+    }
+    for (label, value) in strings {
+        map.insert((*label).to_owned(), sha256_bytes(value.as_bytes()));
+    }
+    let combined = combine_named_digests(&map);
+    Ok((combined, map))
+}
+
+/// Cryptographic digest of every input that determines `exact`'s release Charon+Aeneas extraction:
+/// workspace `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `exact/Cargo.toml`, `exact/src/**`,
+/// `xtask/src/main.rs` (allowlist & audit logic), `charon` binary, `aeneas` binary, and `rustc -vV`.
+fn exact_extraction_input_digests(
+    paths: &Paths,
+    rustc_v: &str,
+) -> Result<(String, BTreeMap<String, String>), String> {
+    named_input_digests(
+        paths,
+        &[
+            ("rust/Cargo.toml", paths.rust_dir.join("Cargo.toml")),
+            ("rust/Cargo.lock", paths.rust_dir.join("Cargo.lock")),
+            (
+                "rust/rust-toolchain.toml",
+                paths.rust_dir.join("rust-toolchain.toml"),
+            ),
+            (
+                "rust/exact/Cargo.toml",
+                paths.rust_dir.join("exact").join("Cargo.toml"),
+            ),
+            (
+                "rust/xtask/src/main.rs",
+                paths.rust_dir.join("xtask").join("src").join("main.rs"),
+            ),
+            ("bin/charon", paths.charon_bin()),
+            ("bin/aeneas", paths.aeneas_bin()),
+        ],
+        &[("rust/exact/src", paths.rust_dir.join("exact").join("src"))],
+        &[("rustc -vV", rustc_v)],
+    )
+}
+
+#[cfg(test)]
+fn exact_extraction_input_sha256(paths: &Paths, rustc_v: &str) -> Result<String, String> {
+    exact_extraction_input_digests(paths, rustc_v).map(|(sha, _)| sha)
+}
+
+/// Cryptographic digest of every input that determines the `aarch64-unknown-none` no-OS check
+/// (both `exact` positive build and `std_in_noos` negative control).
+fn no_os_input_digests(
+    paths: &Paths,
+    rustc_v: &str,
+) -> Result<(String, BTreeMap<String, String>), String> {
+    named_input_digests(
+        paths,
+        &[
+            ("rust/Cargo.toml", paths.rust_dir.join("Cargo.toml")),
+            ("rust/Cargo.lock", paths.rust_dir.join("Cargo.lock")),
+            (
+                "rust/rust-toolchain.toml",
+                paths.rust_dir.join("rust-toolchain.toml"),
+            ),
+            (
+                "rust/exact/Cargo.toml",
+                paths.rust_dir.join("exact").join("Cargo.toml"),
+            ),
+            (
+                "rust/xtask/src/main.rs",
+                paths.rust_dir.join("xtask").join("src").join("main.rs"),
+            ),
+        ],
+        &[
+            ("rust/exact/src", paths.rust_dir.join("exact").join("src")),
+            (
+                "rust/xtask/controls/std_in_noos",
+                paths
+                    .rust_dir
+                    .join("xtask")
+                    .join("controls")
+                    .join("std_in_noos"),
+            ),
+        ],
+        &[("rustc -vV", rustc_v), ("target", NO_OS_TARGET)],
+    )
+}
+
+/// Cryptographic digest of every input that determines the 3 in-tree Charon+Aeneas controls
+/// (`unmodeled_external`, `signed_rem_divergence`, `release_cfg_probe`).
+fn controls_input_digests(
+    paths: &Paths,
+    rustc_v: &str,
+) -> Result<(String, BTreeMap<String, String>), String> {
+    let ctrl = paths.rust_dir.join("xtask").join("controls");
+    named_input_digests(
+        paths,
+        &[
+            (
+                "rust/rust-toolchain.toml",
+                paths.rust_dir.join("rust-toolchain.toml"),
+            ),
+            (
+                "rust/xtask/src/main.rs",
+                paths.rust_dir.join("xtask").join("src").join("main.rs"),
+            ),
+            ("bin/charon", paths.charon_bin()),
+            ("bin/aeneas", paths.aeneas_bin()),
+        ],
+        &[
+            (
+                "rust/xtask/controls/unmodeled_external",
+                ctrl.join("unmodeled_external"),
+            ),
+            (
+                "rust/xtask/controls/signed_rem_divergence",
+                ctrl.join("signed_rem_divergence"),
+            ),
+            (
+                "rust/xtask/controls/release_cfg_probe",
+                ctrl.join("release_cfg_probe"),
+            ),
+        ],
+        &[("rustc -vV", rustc_v)],
+    )
+}
+
+fn verify_exact_no_os_or_cached(
+    paths: &Paths,
+    scratch: &Path,
+    rustc_v: &str,
+) -> Result<Value, String> {
+    let force = matches!(
+        env::var("SEMARB_FORCE_CONTROLS").as_deref(),
+        Ok("1" | "true")
+    );
+    let (input_sha, input_digests) = no_os_input_digests(paths, rustc_v)?;
+    let receipt_path = xtask_cache_dir(paths, "noos-receipt.json");
+    if !force {
+        if let Ok(raw) = fs::read_to_string(&receipt_path) {
+            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                if val["input_sha256"].as_str() == Some(input_sha.as_str())
+                    && val["result"]["exact_built"].as_bool() == Some(true)
+                    && val["result"]["std_in_noos_rejected"].as_bool() == Some(true)
+                {
+                    let mut out = val["result"].clone();
+                    if let Some(obj) = out.as_object_mut() {
+                        obj.insert("receipt_hit".to_owned(), json!(true));
+                        obj.insert("input_sha256".to_owned(), json!(input_sha));
+                        obj.insert("covered_digests".to_owned(), json!(input_digests));
+                    }
+                    return Ok(out);
+                }
+            }
+        }
+    }
+    let mut res = verify_exact_no_os_build(paths, scratch)?;
+    if let Some(parent) = receipt_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let receipt = json!({
+        "input_sha256": input_sha,
+        "covered_digests": input_digests,
+        "result": res
+    });
+    if let Ok(text) = serde_json::to_string_pretty(&receipt) {
+        let _ = fs::write(&receipt_path, text);
+    }
+    if let Some(obj) = res.as_object_mut() {
+        obj.insert("receipt_hit".to_owned(), json!(false));
+        obj.insert("input_sha256".to_owned(), json!(input_sha));
+        obj.insert("covered_digests".to_owned(), json!(input_digests));
+    }
+    Ok(res)
+}
+
+fn run_in_tree_controls_or_cached(
+    paths: &Paths,
+    scratch: &Path,
+    rustc_v: &str,
+) -> Result<Value, String> {
+    let force = matches!(
+        env::var("SEMARB_FORCE_CONTROLS").as_deref(),
+        Ok("1" | "true")
+    );
+    let (input_sha, input_digests) = controls_input_digests(paths, rustc_v)?;
+    let receipt_path = xtask_cache_dir(paths, "controls-receipt.json");
+    if !force {
+        if let Ok(raw) = fs::read_to_string(&receipt_path) {
+            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                if val["input_sha256"].as_str() == Some(input_sha.as_str())
+                    && val["result"]["signed_rem_release_panicked"].as_bool() == Some(true)
+                    && val["result"]["release_cfg_probe_rust_and_lean_agree_on_1"].as_bool()
+                        == Some(true)
+                {
+                    let mut out = val["result"].clone();
+                    if let Some(obj) = out.as_object_mut() {
+                        obj.insert("receipt_hit".to_owned(), json!(true));
+                        obj.insert("input_sha256".to_owned(), json!(input_sha));
+                        obj.insert("covered_digests".to_owned(), json!(input_digests));
+                    }
+                    return Ok(out);
+                }
+            }
+        }
+    }
+    let mut res = run_in_tree_controls(paths, scratch)?;
+    if let Some(parent) = receipt_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let receipt = json!({
+        "input_sha256": input_sha,
+        "covered_digests": input_digests,
+        "result": res
+    });
+    if let Ok(text) = serde_json::to_string_pretty(&receipt) {
+        let _ = fs::write(&receipt_path, text);
+    }
+    if let Some(obj) = res.as_object_mut() {
+        obj.insert("receipt_hit".to_owned(), json!(false));
+        obj.insert("input_sha256".to_owned(), json!(input_sha));
+        obj.insert("covered_digests".to_owned(), json!(input_digests));
+    }
+    Ok(res)
+}
+
 fn verify_exact_extraction_or_cached(
     paths: &Paths,
     scratch: &Path,
     rustc_v: &str,
-) -> Result<(ExtractionAudit, bool), String> {
+) -> Result<(ExtractionAudit, bool, String, BTreeMap<String, String>), String> {
     let committed_dir = paths.lean_dir.join("Exact");
     let force_extract = matches!(env::var("SEMARB_FORCE_EXTRACT").as_deref(), Ok("1" | "true"));
-    let input_sha = exact_extraction_input_sha256(paths, rustc_v)?;
+    let (input_sha, input_digests) = exact_extraction_input_digests(paths, rustc_v)?;
     let receipt_path = xtask_cache_dir(paths, "exact-extract-receipt.json");
 
     if !force_extract {
@@ -2163,7 +2437,7 @@ fn verify_exact_extraction_or_cached(
                         if rec_types == Some(audit.types_sha256.as_str())
                             && rec_funs == Some(audit.funs_sha256.as_str())
                         {
-                            return Ok((audit, true));
+                            return Ok((audit, true, input_sha, input_digests));
                         }
                     }
                 }
@@ -2201,13 +2475,144 @@ fn verify_exact_extraction_or_cached(
     }
     let receipt = json!({
         "input_sha256": input_sha,
+        "covered_digests": input_digests,
         "types_sha256": audit.types_sha256,
         "funs_sha256": audit.funs_sha256
     });
     if let Ok(text) = serde_json::to_string_pretty(&receipt) {
         let _ = fs::write(&receipt_path, text);
     }
-    Ok((audit, false))
+    Ok((audit, false, input_sha, input_digests))
+}
+
+fn cmd_ci_checks(paths: &Paths) -> Result<(), String> {
+    let scratch = env::temp_dir().join(format!("semarb-xtask-cichecks-{}", std::process::id()));
+    if scratch.exists() {
+        let _ = fs::remove_dir_all(&scratch);
+    }
+    fs::create_dir_all(&scratch).map_err(|err| format!("failed to create scratch dir: {err}"))?;
+    let res = cmd_ci_checks_inner(paths, &scratch);
+    let _ = fs::remove_dir_all(&scratch);
+    res
+}
+
+struct ChecksLaneOut {
+    release_profile: Value,
+    roadmap_lock: Value,
+    crate_graph: Value,
+    ast_audit: Value,
+    no_os: Value,
+    controls: Value,
+    elapsed_ms: u128,
+}
+
+struct ExtractLaneOut {
+    audit: ExtractionAudit,
+    cached: bool,
+    input_sha: String,
+    covered_digests: BTreeMap<String, String>,
+    extract_ms: u128,
+    lean_status: String,
+    lake_ms: u128,
+    lean_audit_ms: u128,
+}
+
+fn cmd_ci_checks_inner(paths: &Paths, scratch: &Path) -> Result<(), String> {
+    let t_total = Instant::now();
+    let rustc_v = run_checked(
+        Command::new("rustc")
+            .env("PATH", &paths.path_env)
+            .arg("-vV"),
+        "rustc -vV",
+    )?;
+    let (checks, formal) = thread::scope(|scope| {
+        let h_checks = scope.spawn(|| -> Result<ChecksLaneOut, String> {
+            let t0 = Instant::now();
+            let release_profile = release_profile_held(paths, scratch)?;
+            let roadmap_lock = verify_roadmap_lock(paths, false)?;
+            let crate_graph = verify_workspace_crate_graph(paths)?;
+            let ast_audit = ast_audit::run_audit(&paths.repo_root, ast_audit::AuditMode::Check)?;
+            let no_os = verify_exact_no_os_or_cached(paths, scratch, &rustc_v)?;
+            let controls = run_in_tree_controls_or_cached(paths, scratch, &rustc_v)?;
+            Ok(ChecksLaneOut {
+                release_profile,
+                roadmap_lock,
+                crate_graph,
+                ast_audit,
+                no_os,
+                controls,
+                elapsed_ms: t0.elapsed().as_millis(),
+            })
+        });
+        let h_formal = scope.spawn(|| -> Result<ExtractLaneOut, String> {
+            let t0 = Instant::now();
+            let (audit, cached, input_sha, covered_digests) =
+                verify_exact_extraction_or_cached(paths, scratch, &rustc_v)?;
+            let extract_ms = t0.elapsed().as_millis();
+            let (lean_status, lake_ms, lean_audit_ms) = run_lean_build_and_audit(paths)?;
+            Ok(ExtractLaneOut {
+                audit,
+                cached,
+                input_sha,
+                covered_digests,
+                extract_ms,
+                lean_status,
+                lake_ms,
+                lean_audit_ms,
+            })
+        });
+        let c_res = h_checks
+            .join()
+            .map_err(|_| "ci-checks lane panicked".to_owned())
+            .and_then(|r| r);
+        let f_res = h_formal
+            .join()
+            .map_err(|_| "ci-formal lane panicked".to_owned())
+            .and_then(|r| r);
+        match (c_res, f_res) {
+            (Ok(c), Ok(f)) => Ok((c, f)),
+            (c, f) => {
+                let mut errs = Vec::new();
+                if let Err(e) = c {
+                    errs.push(format!("[checks lane] {e}"));
+                }
+                if let Err(e) = f {
+                    errs.push(format!("[formal/lean lane] {e}"));
+                }
+                Err(errs.join("\n\n"))
+            }
+        }
+    })?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "action": "ci-checks",
+            "release_profile": checks.release_profile,
+            "roadmap_lock": checks.roadmap_lock,
+            "crate_graph": checks.crate_graph,
+            "ast_audit": checks.ast_audit,
+            "no_os_build": checks.no_os,
+            "controls": checks.controls,
+            "exact_model": {
+                "types_sha256": formal.audit.types_sha256,
+                "funs_sha256": formal.audit.funs_sha256,
+                "receipt_hit": formal.cached,
+                "input_sha256": formal.input_sha,
+                "covered_digests": formal.covered_digests,
+                "approved_external_symbols": formal.audit.external_symbols.len()
+            },
+            "lean_audit": formal.lean_status,
+            "timings_ms": {
+                "checks_and_controls": checks.elapsed_ms,
+                "charon_aeneas_extract": formal.extract_ms,
+                "lake_build": formal.lake_ms,
+                "lean_audit": formal.lean_audit_ms,
+                "total": t_total.elapsed().as_millis()
+            }
+        }))
+        .map_err(|err| format!("json error: {err}"))?
+    );
+    Ok(())
 }
 
 fn cmd_gate_inner(
@@ -2226,29 +2631,30 @@ fn cmd_gate_inner(
         "rustc -vV",
     )?;
 
-    // Run three lock-disjoint lanes in parallel (with Lean build + Audit overlapped right after
-    // Charon+Aeneas extraction inside Lane C instead of waiting serially for Rust tests!):
-    //   Lane A (main Cargo target): workspace release clippy -> parallel `cargo nextest` (+ doc
-    //           tests; falls back cleanly to `cargo test`) + fast xtask unit tests -> release
-    //           binaries (`capture` & `desk`), accelerated by shared `sccache` + Linux `ld.lld`.
-    //   Lane B (isolated xtask-cache/*): release profile pin + roadmap lock + crate graph + no-OS
-    //           build + 3 parallel in-tree controls.
-    //   Lane C (isolated xtask-cache/charon-exact + lean/): Charon+Aeneas extraction of `exact` +
-    //           positive allowlist + byte-identity check -> immediate overlapped `lake build` +
-    //           `Audit.lean` (zero serial tail after Rust tests!).
+    // Run four lock-disjoint lanes in parallel:
+    //   Lane A1 (isolated xtask-cache/clippy-target): strict workspace release clippy (zero sccache
+    //           wrapper on clippy-driver, identical RUSTFLAGS, 100% overlapped with tests + binaries!).
+    //   Lane A2 (main Cargo target): parallel `cargo nextest` (+ doctests) + fast xtask unit tests
+    //           + release binaries (`capture`, `desk`, `zstar`), using `mold`/`ld.lld`.
+    //   Lane B (isolated xtask-cache/*): release profile pin + roadmap lock + crate graph +
+    //           positive AST canonical-realization audit + content-addressed no-OS & 3 controls.
+    //   Lane C (isolated xtask-cache/charon-exact + lean/): content-addressed Charon+Aeneas
+    //           extraction + overlapped multi-core `lake build` + `Audit.lean`.
     let (
+        lane_clippy_ms,
         (release_binaries, workspace_test_stdout, lane_rust_ms),
-        (release_profile_json, roadmap_lock_json, no_os_json, crate_graph_json, controls_json, lane_checks_ms),
-        (audit, extract_cached, lane_extract_ms, lean_status, lake_build_ms, lean_audit_ms),
+        checks,
+        formal,
     ) = thread::scope(|scope| {
-        let h_rust = scope.spawn(|| -> Result<(Value, String, u128), String> {
+        let h_clippy = scope.spawn(|| -> Result<u128, String> {
             let t0 = Instant::now();
-            // 1. Strict Clippy on workspace & exact in --release.
+            let clippy_target = xtask_cache_dir(paths, "clippy-target");
             let mut clippy = Command::new(&paths.cargo_bin);
             clippy
                 .current_dir(&paths.rust_dir)
                 .env("PATH", &paths.path_env)
                 .env("CARGO_INCREMENTAL", "0")
+                .env("CARGO_TARGET_DIR", &clippy_target)
                 .args([
                     "clippy",
                     "--workspace",
@@ -2260,11 +2666,16 @@ fn cmd_gate_inner(
                     "-D",
                     "warnings",
                 ]);
+            // Never wrap clippy-driver in sccache (multiple input files), but keep identical RUSTFLAGS.
             accel.apply(&mut clippy, false);
             run_checked(&mut clippy, "workspace release clippy")?;
+            Ok(t0.elapsed().as_millis())
+        });
 
+        let h_rust = scope.spawn(|| -> Result<(Value, String, u128), String> {
+            let t0 = Instant::now();
             // 4. Workspace tests in --release --locked --offline: use `cargo-nextest` (parallel
-            //    scheduling across all 77 test binaries + doc-tests) when installed, falling back
+            //    scheduling across all test binaries + doc-tests) when installed, falling back
             //    cleanly to `cargo test`.
             let test_stdout = if accel.nextest_bin.is_some() {
                 let mut nextest = Command::new(&paths.cargo_bin);
@@ -2352,7 +2763,7 @@ fn cmd_gate_inner(
             accel.apply(&mut xtask_unit, true);
             run_checked(&mut xtask_unit, "xtask fast unit tests")?;
 
-            // 5. Bind all three live processes and the supervisor to this build.
+            // 5. Bind all live processes and the supervisor to this build.
             let binaries = if skip_repro_build {
                 Value::Null
             } else {
@@ -2361,55 +2772,59 @@ fn cmd_gate_inner(
             Ok((binaries, test_stdout, t0.elapsed().as_millis()))
         });
 
-        let h_checks = scope.spawn(|| -> Result<(Value, Value, Value, Value, Value, u128), String> {
+        let h_checks = scope.spawn(|| -> Result<ChecksLaneOut, String> {
             let t0 = Instant::now();
-            // 0. The release configuration the proofs are of is the one cargo resolves.
             let release_profile = release_profile_held(paths, scratch)?;
-            // 0b. Frozen roadmap acceptance lock & structural/file checks (Rust acceptance tests
-            //     execute once in Lane A and are verified against `test_stdout` after join).
             let roadmap_lock = verify_roadmap_lock(paths, false)?;
-            // 1b. Gate §6.1 no-OS build of `exact` (+ `std_in_noos` control) and §6.6 crate graph.
             let crate_graph = verify_workspace_crate_graph(paths)?;
-            let no_os = verify_exact_no_os_build(paths, scratch)?;
-            // 3. In-tree pass/fail and executable-vs-model semantic differential controls.
+            let ast_audit = ast_audit::run_audit(&paths.repo_root, ast_audit::AuditMode::Check)?;
+            let no_os = verify_exact_no_os_or_cached(paths, scratch, &rustc_v)?;
             let controls = if skip_controls {
                 json!("skipped")
             } else {
-                run_in_tree_controls(paths, scratch)?
+                run_in_tree_controls_or_cached(paths, scratch, &rustc_v)?
             };
-            Ok((
+            Ok(ChecksLaneOut {
                 release_profile,
                 roadmap_lock,
-                no_os,
                 crate_graph,
+                ast_audit,
+                no_os,
                 controls,
-                t0.elapsed().as_millis(),
-            ))
+                elapsed_ms: t0.elapsed().as_millis(),
+            })
         });
 
-        let h_extract = scope.spawn(
-            || -> Result<(ExtractionAudit, bool, u128, String, u128, u128), String> {
-                let t0 = Instant::now();
-                // 2. Release Charon + Aeneas extraction of `exact` + positive allowlist + diff check
-                //    (cryptographic input-digest receipt skips redundant re-extraction when every byte
-                //    of `exact`, Cargo config/lock, charon, aeneas, rustc, and `lean/Exact/*` matches).
-                let (audit, cached) = verify_exact_extraction_or_cached(paths, scratch, &rustc_v)?;
-                let extract_ms = t0.elapsed().as_millis();
-                // Overlapped Phase 2: Lean 4.36 full build (`CI` unset) + Audit.lean runs
-                // immediately in parallel with Rust tests instead of waiting serially!
-                let (lean_status, lake_ms, audit_ms) = if skip_lean {
-                    ("skipped".to_owned(), 0u128, 0u128)
-                } else {
-                    run_lean_build_and_audit(paths)?
-                };
-                Ok((audit, cached, extract_ms, lean_status, lake_ms, audit_ms))
-            },
-        );
+        let h_extract = scope.spawn(|| -> Result<ExtractLaneOut, String> {
+            let t0 = Instant::now();
+            let (audit, cached, input_sha, covered_digests) =
+                verify_exact_extraction_or_cached(paths, scratch, &rustc_v)?;
+            let extract_ms = t0.elapsed().as_millis();
+            let (lean_status, lake_ms, lean_audit_ms) = if skip_lean {
+                ("skipped".to_owned(), 0u128, 0u128)
+            } else {
+                run_lean_build_and_audit(paths)?
+            };
+            Ok(ExtractLaneOut {
+                audit,
+                cached,
+                input_sha,
+                covered_digests,
+                extract_ms,
+                lean_status,
+                lake_ms,
+                lean_audit_ms,
+            })
+        });
 
         // Every lane's verdict is reported: a failure in one lane does not hide another's.
+        let clippy_res = h_clippy
+            .join()
+            .map_err(|_| "clippy lane panicked".to_owned())
+            .and_then(|res| res);
         let rust_res = h_rust
             .join()
-            .map_err(|_| "rust clippy/test/build lane panicked".to_owned())
+            .map_err(|_| "rust test/build lane panicked".to_owned())
             .and_then(|res| res);
         let checks_res = h_checks
             .join()
@@ -2419,10 +2834,15 @@ fn cmd_gate_inner(
             .join()
             .map_err(|_| "charon/aeneas extraction + lean lane panicked".to_owned())
             .and_then(|res| res);
-        match (rust_res, checks_res, extract_res) {
-            (Ok(rust), Ok(checks), Ok(extract)) => Ok::<_, String>((rust, checks, extract)),
-            (rust, checks, extract) => {
+        match (clippy_res, rust_res, checks_res, extract_res) {
+            (Ok(clippy_ms), Ok(rust), Ok(checks), Ok(extract)) => {
+                Ok::<_, String>((clippy_ms, rust, checks, extract))
+            }
+            (clippy, rust, checks, extract) => {
                 let mut failures: Vec<String> = Vec::new();
+                if let Err(err) = clippy {
+                    failures.push(format!("[clippy lane] {err}"));
+                }
                 if let Err(err) = rust {
                     failures.push(format!("[rust lane] {err}"));
                 }
@@ -2437,7 +2857,7 @@ fn cmd_gate_inner(
         }
     })?;
 
-    verify_checked_acceptance_targets_ran(&roadmap_lock_json, &workspace_test_stdout)?;
+    verify_checked_acceptance_targets_ran(&checks.roadmap_lock, &workspace_test_stdout)?;
     if !test_output_passed_test(
         &workspace_test_stdout,
         "live_vs_replay_equivalence_on_real_four_venue_tapes",
@@ -2449,7 +2869,7 @@ fn cmd_gate_inner(
     }
 
     // If `F1` is checked in ROADMAP.md, execute AcceptanceF1.lean explicitly.
-    if let Some(ids) = roadmap_lock_json["checked_ids"].as_array() {
+    if let Some(ids) = checks.roadmap_lock["checked_ids"].as_array() {
         if ids.iter().any(|v| v.as_str() == Some("F1")) {
             check_roadmap_item_gate("F1", paths, true).map_err(|reasons| {
                 format!(
@@ -2478,33 +2898,37 @@ fn cmd_gate_inner(
         "git_head": git_head.trim(),
         "rustc": rustc_v.trim(),
         "lean_toolchain": lean_toolchain.trim(),
-        "release_profile": release_profile_json,
+        "release_profile": checks.release_profile,
         "ci_acceleration": accel.summary_json(),
-        "roadmap_lock": roadmap_lock_json,
+        "roadmap_lock": checks.roadmap_lock,
+        "ast_audit": checks.ast_audit,
         "pins": {
             "cargo_lock_sha256": lock_sha,
             "charon_sha256": charon_sha,
             "aeneas_sha256": aeneas_sha
         },
         "exact_model": {
-            "types_sha256": audit.types_sha256,
-            "funs_sha256": audit.funs_sha256,
+            "types_sha256": formal.audit.types_sha256,
+            "funs_sha256": formal.audit.funs_sha256,
             "external_templates": 0,
-            "receipt_hit": extract_cached,
-            "approved_external_symbols": audit.external_symbols.into_iter().collect::<Vec<_>>()
+            "receipt_hit": formal.cached,
+            "input_sha256": formal.input_sha,
+            "covered_digests": formal.covered_digests,
+            "approved_external_symbols": formal.audit.external_symbols.into_iter().collect::<Vec<_>>()
         },
-        "no_os_build": no_os_json,
-        "crate_graph": crate_graph_json,
-        "controls": controls_json,
+        "no_os_build": checks.no_os,
+        "crate_graph": checks.crate_graph,
+        "controls": checks.controls,
         "live_vs_replay_equivalence": "verified (kalshi, polymarket-us, coinbase, ibkr)",
         "release_binaries": release_binaries,
-        "lean_audit": lean_status,
+        "lean_audit": formal.lean_status,
         "timings_ms": {
-            "phase1_rust_clippy_test_build": lane_rust_ms,
-            "phase1_checks_and_controls": lane_checks_ms,
-            "phase1_charon_aeneas_extract": lane_extract_ms,
-            "phase2_lake_build": lake_build_ms,
-            "phase2_lean_audit": lean_audit_ms,
+            "phase1_clippy": lane_clippy_ms,
+            "phase1_rust_test_build": lane_rust_ms,
+            "phase1_checks_and_controls": checks.elapsed_ms,
+            "phase1_charon_aeneas_extract": formal.extract_ms,
+            "phase2_lake_build": formal.lake_ms,
+            "phase2_lean_audit": formal.lean_audit_ms,
             "total": total_ms
         }
     });
@@ -2528,6 +2952,26 @@ fn main() -> ExitCode {
     let result = match args.first().map(String::as_str) {
         Some("extract") => cmd_extract(&paths),
         Some("check-graph-noos") => cmd_check_graph_noos(&paths),
+        Some("ci-checks") => cmd_ci_checks(&paths),
+        Some("audit-ast") => {
+            let mode = match args.get(1).map(String::as_str) {
+                None => ast_audit::AuditMode::Check,
+                Some("--shrink") => ast_audit::AuditMode::Shrink,
+                Some("--init-remaining") => ast_audit::AuditMode::InitRemaining,
+                Some(other) => {
+                    eprintln!("unknown audit-ast flag: {other}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            ast_audit::run_audit(&paths.repo_root, mode).and_then(|val| {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&val)
+                        .map_err(|err| format!("json error: {err}"))?
+                );
+                Ok(())
+            })
+        }
         Some("gate") => {
             let mut skip_lean = false;
             let mut skip_repro = false;
@@ -2546,9 +2990,9 @@ fn main() -> ExitCode {
             cmd_gate(&paths, skip_lean, skip_repro, skip_controls)
         }
         Some(other) => Err(format!(
-            "unknown subcommand `{other}` (expected `extract`, `check-graph-noos`, or `gate`)"
+            "unknown subcommand `{other}` (expected `extract`, `check-graph-noos`, `ci-checks`, `audit-ast`, or `gate`)"
         )),
-        None => Err("usage: cargo run --release -p xtask -- <extract|check-graph-noos|gate [--skip-lean] [--skip-repro-build] [--skip-controls]>".to_owned()),
+        None => Err("usage: cargo run --release -p xtask -- <extract|check-graph-noos|ci-checks|audit-ast [--shrink|--init-remaining]|gate [--skip-lean] [--skip-repro-build] [--skip-controls]>".to_owned()),
     };
 
     match result {
@@ -2858,5 +3302,20 @@ mod tests {
         let d3 = super::exact_extraction_input_sha256(&p, "rustc-b").expect("digest b");
         assert_eq!(d1, d2);
         assert_ne!(d1, d3, "rustc change must invalidate extraction digest");
+
+        let (n1, n_map) = super::no_os_input_digests(&p, "rustc-a").expect("no-os digest a");
+        let (n2, _) = super::no_os_input_digests(&p, "rustc-b").expect("no-os digest b");
+        assert_ne!(n1, n2, "rustc change must invalidate no-OS digest");
+        assert!(n_map.contains_key("rust/exact/src"));
+        assert!(n_map.contains_key("rust/xtask/controls/std_in_noos"));
+        assert!(n_map.contains_key("rust/xtask/src/main.rs"));
+
+        let (c1, c_map) = super::controls_input_digests(&p, "rustc-a").expect("controls digest a");
+        let (c2, _) = super::controls_input_digests(&p, "rustc-b").expect("controls digest b");
+        assert_ne!(c1, c2, "rustc change must invalidate controls digest");
+        assert!(c_map.contains_key("rust/xtask/controls/unmodeled_external"));
+        assert!(c_map.contains_key("rust/xtask/controls/signed_rem_divergence"));
+        assert!(c_map.contains_key("rust/xtask/controls/release_cfg_probe"));
+        assert!(c_map.contains_key("rust/xtask/src/main.rs"));
     }
 }

@@ -1,0 +1,1030 @@
+{
+  "by_owner": {
+    "asuusiha": 1,
+    "avior": 102,
+    "brachium": 86,
+    "homam": 45,
+    "liesma": 141,
+    "marohu": 48,
+    "montuno": 13,
+    "ukdah": 145
+  },
+  "by_rule": {
+    "lint_evasion": 53,
+    "name_proxy": 80,
+    "pipeline_ignorance": 6,
+    "unclassified_number": 442
+  },
+  "description": "Remaining canonical-realization proxy violations tracked monotonically toward zero. Entries may only be reduced or removed; delete this file when empty.",
+  "entries": [
+    {
+      "count": 3,
+      "file": "rust/capture/src/feeds.rs",
+      "owner": "liesma",
+      "rule": "lint_evasion"
+    },
+    {
+      "count": 33,
+      "file": "rust/capture/src/feeds.rs",
+      "owner": "liesma",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 1,
+      "file": "rust/capture/src/feeds/discovery.rs",
+      "owner": "liesma",
+      "rule": "lint_evasion"
+    },
+    {
+      "count": 1,
+      "file": "rust/capture/src/feeds/discovery.rs",
+      "owner": "liesma",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 1,
+      "file": "rust/capture/src/feeds/ibkr_public.rs",
+      "owner": "liesma",
+      "rule": "name_proxy"
+    },
+    {
+      "count": 1,
+      "file": "rust/capture/src/feeds/lines.rs",
+      "owner": "liesma",
+      "rule": "lint_evasion"
+    },
+    {
+      "count": 3,
+      "file": "rust/capture/src/feeds/lines.rs",
+      "owner": "liesma",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 1,
+      "file": "rust/capture/src/feeds/symbols.rs",
+      "owner": "liesma",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 1,
+      "file": "rust/capture/src/governing.rs",
+      "owner": "montuno",
+      "rule": "name_proxy"
+    },
+    {
+      "count": 12,
+      "file": "rust/capture/src/governing.rs",
+      "owner": "montuno",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 7,
+      "file": "rust/capture/src/governor.rs",
+      "owner": "liesma",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 4,
+      "file": "rust/capture/src/latency.rs",
+      "owner": "liesma",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 1,
+      "file": "rust/capture/src/lib.rs",
+      "owner": "liesma",
+      "rule": "name_proxy"
+    },
+    {
+      "count": 6,
+      "file": "rust/capture/src/lib.rs",
+      "owner": "liesma",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 1,
+      "file": "rust/capture/src/main.rs",
+      "owner": "liesma",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 6,
+      "file": "rust/capture/src/orders.rs",
+      "owner": "avior",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 6,
+      "file": "rust/capture/src/orders/authority.rs",
+      "owner": "avior",
+      "rule": "name_proxy"
+    },
+    {
+      "count": 3,
+      "file": "rust/capture/src/orders/authority.rs",
+      "owner": "avior",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 2,
+      "file": "rust/capture/src/orders/connections.rs",
+      "owner": "avior",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 6,
+      "file": "rust/capture/src/orders/drills.rs",
+      "owner": "avior",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 2,
+      "file": "rust/capture/src/orders/http.rs",
+      "owner": "avior",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 1,
+      "file": "rust/codec/src/codecs.rs",
+      "owner": "ukdah",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 2,
+      "file": "rust/codec/src/coinbase/lane.rs",
+      "owner": "ukdah",
+      "rule": "name_proxy"
+    },
+    {
+      "count": 1,
+      "file": "rust/codec/src/coinbase/market.rs",
+      "owner": "ukdah",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 1,
+      "file": "rust/codec/src/delivery.rs",
+      "owner": "ukdah",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 2,
+      "file": "rust/codec/src/global_discovery.rs",
+      "owner": "ukdah",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 17,
+      "file": "rust/codec/src/gzip.rs",
+      "owner": "ukdah",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 52,
+      "file": "rust/codec/src/ibkr.rs",
+      "owner": "ukdah",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 2,
+      "file": "rust/codec/src/ibkr_public.rs",
+      "owner": "ukdah",
+      "rule": "name_proxy"
+    },
+    {
+      "count": 1,
+      "file": "rust/codec/src/kalshi.rs",
+      "owner": "ukdah",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 14,
+      "file": "rust/codec/src/kalshi_margin_sbe.rs",
+      "owner": "ukdah",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 31,
+      "file": "rust/codec/src/kalshi_sbe.rs",
+      "owner": "ukdah",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 2,
+      "file": "rust/codec/src/lib.rs",
+      "owner": "ukdah",
+      "rule": "lint_evasion"
+    },
+    {
+      "count": 3,
+      "file": "rust/codec/src/lib.rs",
+      "owner": "ukdah",
+      "rule": "name_proxy"
+    },
+    {
+      "count": 1,
+      "file": "rust/codec/src/lib.rs",
+      "owner": "ukdah",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 1,
+      "file": "rust/codec/src/loopback_fixture.rs",
+      "owner": "ukdah",
+      "rule": "name_proxy"
+    },
+    {
+      "count": 4,
+      "file": "rust/codec/src/num.rs",
+      "owner": "ukdah",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 3,
+      "file": "rust/codec/src/order_wire.rs",
+      "owner": "avior",
+      "rule": "name_proxy"
+    },
+    {
+      "count": 2,
+      "file": "rust/codec/src/pmus.rs",
+      "owner": "ukdah",
+      "rule": "name_proxy"
+    },
+    {
+      "count": 1,
+      "file": "rust/codec/src/release.rs",
+      "owner": "ukdah",
+      "rule": "name_proxy"
+    },
+    {
+      "count": 6,
+      "file": "rust/codec/src/sources.rs",
+      "owner": "ukdah",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 1,
+      "file": "rust/codec/src/terms.rs",
+      "owner": "ukdah",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 4,
+      "file": "rust/desk/src/bin/zstar.rs",
+      "owner": "brachium",
+      "rule": "name_proxy"
+    },
+    {
+      "count": 2,
+      "file": "rust/desk/src/bin/zstar.rs",
+      "owner": "brachium",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 2,
+      "file": "rust/desk/src/bin/zstar/factors.rs",
+      "owner": "brachium",
+      "rule": "name_proxy"
+    },
+    {
+      "count": 1,
+      "file": "rust/desk/src/bin/zstar/factors.rs",
+      "owner": "brachium",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 1,
+      "file": "rust/desk/src/bin/zstar/forecast.rs",
+      "owner": "brachium",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 1,
+      "file": "rust/desk/src/bin/zstar/isolation.rs",
+      "owner": "brachium",
+      "rule": "name_proxy"
+    },
+    {
+      "count": 1,
+      "file": "rust/desk/src/bin/zstar/openings.rs",
+      "owner": "brachium",
+      "rule": "name_proxy"
+    },
+    {
+      "count": 1,
+      "file": "rust/desk/src/bin/zstar/openings.rs",
+      "owner": "brachium",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 1,
+      "file": "rust/desk/src/bin/zstar/panel_stream.rs",
+      "owner": "brachium",
+      "rule": "lint_evasion"
+    },
+    {
+      "count": 2,
+      "file": "rust/desk/src/bin/zstar/panel_stream.rs",
+      "owner": "brachium",
+      "rule": "name_proxy"
+    },
+    {
+      "count": 2,
+      "file": "rust/desk/src/bin/zstar/rfq.rs",
+      "owner": "brachium",
+      "rule": "name_proxy"
+    },
+    {
+      "count": 3,
+      "file": "rust/desk/src/bin/zstar/rfq.rs",
+      "owner": "brachium",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 1,
+      "file": "rust/desk/src/bin/zstar/source.rs",
+      "owner": "brachium",
+      "rule": "lint_evasion"
+    },
+    {
+      "count": 1,
+      "file": "rust/desk/src/decide.rs",
+      "owner": "brachium",
+      "rule": "name_proxy"
+    },
+    {
+      "count": 3,
+      "file": "rust/desk/src/decide.rs",
+      "owner": "brachium",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 1,
+      "file": "rust/desk/src/economic_choice.rs",
+      "owner": "brachium",
+      "rule": "lint_evasion"
+    },
+    {
+      "count": 1,
+      "file": "rust/desk/src/economic_group.rs",
+      "owner": "brachium",
+      "rule": "lint_evasion"
+    },
+    {
+      "count": 1,
+      "file": "rust/desk/src/economic_ladder.rs",
+      "owner": "brachium",
+      "rule": "lint_evasion"
+    },
+    {
+      "count": 1,
+      "file": "rust/desk/src/economic_partition.rs",
+      "owner": "brachium",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 1,
+      "file": "rust/desk/src/economic_policy.rs",
+      "owner": "brachium",
+      "rule": "lint_evasion"
+    },
+    {
+      "count": 1,
+      "file": "rust/desk/src/economic_valuation/publication.rs",
+      "owner": "brachium",
+      "rule": "name_proxy"
+    },
+    {
+      "count": 1,
+      "file": "rust/desk/src/execution.rs",
+      "owner": "brachium",
+      "rule": "name_proxy"
+    },
+    {
+      "count": 4,
+      "file": "rust/desk/src/execution/ignition.rs",
+      "owner": "brachium",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 1,
+      "file": "rust/desk/src/execution/scheduler.rs",
+      "owner": "brachium",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 7,
+      "file": "rust/desk/src/lib.rs",
+      "owner": "brachium",
+      "rule": "name_proxy"
+    },
+    {
+      "count": 2,
+      "file": "rust/desk/src/lib.rs",
+      "owner": "brachium",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 2,
+      "file": "rust/desk/src/main.rs",
+      "owner": "brachium",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 1,
+      "file": "rust/desk/src/markout.rs",
+      "owner": "brachium",
+      "rule": "lint_evasion"
+    },
+    {
+      "count": 5,
+      "file": "rust/desk/src/markout/latency.rs",
+      "owner": "homam",
+      "rule": "name_proxy"
+    },
+    {
+      "count": 1,
+      "file": "rust/desk/src/markout/tests.rs",
+      "owner": "brachium",
+      "rule": "name_proxy"
+    },
+    {
+      "count": 1,
+      "file": "rust/desk/src/persistence.rs",
+      "owner": "brachium",
+      "rule": "name_proxy"
+    },
+    {
+      "count": 1,
+      "file": "rust/desk/src/publication.rs",
+      "owner": "brachium",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 1,
+      "file": "rust/desk/src/settlement/calibration.rs",
+      "owner": "brachium",
+      "rule": "lint_evasion"
+    },
+    {
+      "count": 2,
+      "file": "rust/desk/src/settlement/observation.rs",
+      "owner": "brachium",
+      "rule": "lint_evasion"
+    },
+    {
+      "count": 1,
+      "file": "rust/desk/src/settlement/observation.rs",
+      "owner": "brachium",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 1,
+      "file": "rust/desk/src/settlement/observation/rolling/windows.rs",
+      "owner": "brachium",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 5,
+      "file": "rust/desk/src/settlement/reader.rs",
+      "owner": "brachium",
+      "rule": "lint_evasion"
+    },
+    {
+      "count": 1,
+      "file": "rust/desk/src/settlement/response.rs",
+      "owner": "brachium",
+      "rule": "lint_evasion"
+    },
+    {
+      "count": 1,
+      "file": "rust/desk/src/settlement/response.rs",
+      "owner": "brachium",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 1,
+      "file": "rust/desk/src/settlement/response/completion.rs",
+      "owner": "brachium",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 1,
+      "file": "rust/desk/src/settlement/response/transport.rs",
+      "owner": "brachium",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 1,
+      "file": "rust/evidence/src/lib.rs",
+      "owner": "asuusiha",
+      "rule": "lint_evasion"
+    },
+    {
+      "count": 1,
+      "file": "rust/exact/src/certificate.rs",
+      "owner": "avior",
+      "rule": "lint_evasion"
+    },
+    {
+      "count": 1,
+      "file": "rust/exact/src/fees.rs",
+      "owner": "avior",
+      "rule": "pipeline_ignorance"
+    },
+    {
+      "count": 1,
+      "file": "rust/exact/src/num.rs",
+      "owner": "avior",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 3,
+      "file": "rust/exact/src/payout.rs",
+      "owner": "avior",
+      "rule": "pipeline_ignorance"
+    },
+    {
+      "count": 3,
+      "file": "rust/exact/src/payout.rs",
+      "owner": "avior",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 6,
+      "file": "rust/exact/src/schema.rs",
+      "owner": "avior",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 1,
+      "file": "rust/intake/src/admission/cancel.rs",
+      "owner": "brachium",
+      "rule": "lint_evasion"
+    },
+    {
+      "count": 2,
+      "file": "rust/intake/src/book_lane.rs",
+      "owner": "liesma",
+      "rule": "name_proxy"
+    },
+    {
+      "count": 1,
+      "file": "rust/intake/src/execution.rs",
+      "owner": "brachium",
+      "rule": "lint_evasion"
+    },
+    {
+      "count": 1,
+      "file": "rust/intake/src/execution.rs",
+      "owner": "brachium",
+      "rule": "name_proxy"
+    },
+    {
+      "count": 12,
+      "file": "rust/intake/src/fold.rs",
+      "owner": "liesma",
+      "rule": "name_proxy"
+    },
+    {
+      "count": 5,
+      "file": "rust/intake/src/forecast.rs",
+      "owner": "brachium",
+      "rule": "lint_evasion"
+    },
+    {
+      "count": 1,
+      "file": "rust/intake/src/forecast/measured.rs",
+      "owner": "brachium",
+      "rule": "lint_evasion"
+    },
+    {
+      "count": 1,
+      "file": "rust/intake/src/forecast/measured.rs",
+      "owner": "brachium",
+      "rule": "name_proxy"
+    },
+    {
+      "count": 1,
+      "file": "rust/intake/src/forecast_delivery_tests.rs",
+      "owner": "brachium",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 2,
+      "file": "rust/intake/src/history.rs",
+      "owner": "brachium",
+      "rule": "name_proxy"
+    },
+    {
+      "count": 1,
+      "file": "rust/intake/src/transport.rs",
+      "owner": "brachium",
+      "rule": "name_proxy"
+    },
+    {
+      "count": 3,
+      "file": "rust/latent/src/encode.rs",
+      "owner": "homam",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 3,
+      "file": "rust/latent/src/factor/copula.rs",
+      "owner": "homam",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 1,
+      "file": "rust/latent/src/factor/learn.rs",
+      "owner": "homam",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 1,
+      "file": "rust/latent/src/factor/scenarios.rs",
+      "owner": "homam",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 1,
+      "file": "rust/latent/src/factor/surface.rs",
+      "owner": "homam",
+      "rule": "lint_evasion"
+    },
+    {
+      "count": 1,
+      "file": "rust/latent/src/factor/underlying.rs",
+      "owner": "homam",
+      "rule": "lint_evasion"
+    },
+    {
+      "count": 2,
+      "file": "rust/latent/src/factor/underlying.rs",
+      "owner": "homam",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 12,
+      "file": "rust/latent/src/model.rs",
+      "owner": "homam",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 4,
+      "file": "rust/latent/src/number.rs",
+      "owner": "homam",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 4,
+      "file": "rust/latent/src/projection.rs",
+      "owner": "homam",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 3,
+      "file": "rust/latent/src/read.rs",
+      "owner": "homam",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 2,
+      "file": "rust/latent/src/step.rs",
+      "owner": "homam",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 1,
+      "file": "rust/latent/src/world.rs",
+      "owner": "homam",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 2,
+      "file": "rust/latent/src/world/history.rs",
+      "owner": "homam",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 2,
+      "file": "rust/proposer/src/growth.rs",
+      "owner": "brachium",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 1,
+      "file": "rust/proposer/src/growth/outer/frontier.rs",
+      "owner": "brachium",
+      "rule": "lint_evasion"
+    },
+    {
+      "count": 1,
+      "file": "rust/proposer/src/growth/sequence/causal.rs",
+      "owner": "brachium",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 1,
+      "file": "rust/proposer/src/sparse_portfolio.rs",
+      "owner": "brachium",
+      "rule": "lint_evasion"
+    },
+    {
+      "count": 1,
+      "file": "rust/reading/src/attachment.rs",
+      "owner": "marohu",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 3,
+      "file": "rust/reading/src/bin/encoder_check.rs",
+      "owner": "marohu",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 6,
+      "file": "rust/reading/src/boundary.rs",
+      "owner": "marohu",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 2,
+      "file": "rust/reading/src/combination/circuit.rs",
+      "owner": "marohu",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 1,
+      "file": "rust/reading/src/combination/dependency.rs",
+      "owner": "marohu",
+      "rule": "name_proxy"
+    },
+    {
+      "count": 1,
+      "file": "rust/reading/src/combination/production.rs",
+      "owner": "marohu",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 1,
+      "file": "rust/reading/src/combination/terms.rs",
+      "owner": "marohu",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 1,
+      "file": "rust/reading/src/decision.rs",
+      "owner": "marohu",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 13,
+      "file": "rust/reading/src/encoder.rs",
+      "owner": "marohu",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 1,
+      "file": "rust/reading/src/formula/history.rs",
+      "owner": "marohu",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 1,
+      "file": "rust/reading/src/formula/structure.rs",
+      "owner": "marohu",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 1,
+      "file": "rust/reading/src/formula/synthesis.rs",
+      "owner": "marohu",
+      "rule": "lint_evasion"
+    },
+    {
+      "count": 1,
+      "file": "rust/reading/src/formula/synthesis.rs",
+      "owner": "marohu",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 1,
+      "file": "rust/reading/src/governing/compile.rs",
+      "owner": "marohu",
+      "rule": "name_proxy"
+    },
+    {
+      "count": 1,
+      "file": "rust/reading/src/governing/question.rs",
+      "owner": "marohu",
+      "rule": "name_proxy"
+    },
+    {
+      "count": 1,
+      "file": "rust/reading/src/measurement/column.rs",
+      "owner": "marohu",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 1,
+      "file": "rust/reading/src/outcome.rs",
+      "owner": "marohu",
+      "rule": "name_proxy"
+    },
+    {
+      "count": 1,
+      "file": "rust/reading/src/prefill.rs",
+      "owner": "marohu",
+      "rule": "pipeline_ignorance"
+    },
+    {
+      "count": 1,
+      "file": "rust/reading/src/prefill.rs",
+      "owner": "marohu",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 2,
+      "file": "rust/reading/src/rules.rs",
+      "owner": "marohu",
+      "rule": "name_proxy"
+    },
+    {
+      "count": 1,
+      "file": "rust/reading/src/safetensors.rs",
+      "owner": "marohu",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 2,
+      "file": "rust/reading/src/semantic/execution.rs",
+      "owner": "marohu",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 1,
+      "file": "rust/reading/src/semantic/graph.rs",
+      "owner": "marohu",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 3,
+      "file": "rust/reading/src/semantic/shard.rs",
+      "owner": "marohu",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 12,
+      "file": "rust/tape/src/columnar.rs",
+      "owner": "liesma",
+      "rule": "lint_evasion"
+    },
+    {
+      "count": 22,
+      "file": "rust/tape/src/columnar.rs",
+      "owner": "liesma",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 2,
+      "file": "rust/tape/src/live.rs",
+      "owner": "liesma",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 13,
+      "file": "rust/tape/src/record.rs",
+      "owner": "avior",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 11,
+      "file": "rust/tape/src/retention.rs",
+      "owner": "avior",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 4,
+      "file": "rust/tape/src/segment.rs",
+      "owner": "liesma",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 12,
+      "file": "rust/tape/src/shm.rs",
+      "owner": "liesma",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 2,
+      "file": "rust/tape/src/store.rs",
+      "owner": "avior",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 5,
+      "file": "rust/tape/src/submission.rs",
+      "owner": "liesma",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 1,
+      "file": "rust/view/src/event.rs",
+      "owner": "liesma",
+      "rule": "pipeline_ignorance"
+    },
+    {
+      "count": 1,
+      "file": "rust/view/src/state.rs",
+      "owner": "liesma",
+      "rule": "lint_evasion"
+    },
+    {
+      "count": 1,
+      "file": "rust/view/src/state.rs",
+      "owner": "liesma",
+      "rule": "name_proxy"
+    },
+    {
+      "count": 1,
+      "file": "rust/view/src/state/depth.rs",
+      "owner": "liesma",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 1,
+      "file": "rust/view/src/terms.rs",
+      "owner": "liesma",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 1,
+      "file": "rust/view/src/terms/order.rs",
+      "owner": "liesma",
+      "rule": "name_proxy"
+    },
+    {
+      "count": 1,
+      "file": "rust/view/src/transition.rs",
+      "owner": "liesma",
+      "rule": "lint_evasion"
+    },
+    {
+      "count": 1,
+      "file": "rust/wire/src/credentials.rs",
+      "owner": "avior",
+      "rule": "name_proxy"
+    },
+    {
+      "count": 2,
+      "file": "rust/wire/src/ftp.rs",
+      "owner": "avior",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 5,
+      "file": "rust/wire/src/http1.rs",
+      "owner": "avior",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 5,
+      "file": "rust/wire/src/ntp.rs",
+      "owner": "avior",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 5,
+      "file": "rust/wire/src/sign.rs",
+      "owner": "avior",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 1,
+      "file": "rust/wire/src/tls.rs",
+      "owner": "avior",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 1,
+      "file": "rust/wire/src/tws.rs",
+      "owner": "avior",
+      "rule": "lint_evasion"
+    },
+    {
+      "count": 1,
+      "file": "rust/wire/src/tws.rs",
+      "owner": "avior",
+      "rule": "unclassified_number"
+    },
+    {
+      "count": 12,
+      "file": "rust/wire/src/ws.rs",
+      "owner": "avior",
+      "rule": "unclassified_number"
+    }
+  ],
+  "total_remaining": 581
+}

@@ -105,6 +105,71 @@ opt-level = 3
 [profile.dev.package.macerator]
 opt-level = 3
 
+# Fast per-commit branch CI profile (`cargo nextest --profile ci`). Keeps `overflow-checks = true`
+# and `debug-assertions = true` (stricter than release), enables per-CGU incremental compilation on
+# the single warm CI target, and keeps full `opt-level = 3` on every timing-sensitive, numerical,
+# crypto, compression, and tensor crate (`exact`, `proposer`, `reading`, `tape`, `wire`, `intake`,
+# `capture`, `burn-flex`, `gemm*`, `zstd`, `aws-lc-rs`). Shipping binaries and `integration/one-state`
+# release gates always run `[profile.release]` (`exact` pinned at `codegen-units = 1`).
+[profile.ci]
+inherits = "dev"
+opt-level = 1
+overflow-checks = true
+debug-assertions = true
+debug = "line-tables-only"
+codegen-units = 64
+incremental = true
+
+[profile.ci.package."*"]
+opt-level = 2
+debug = false
+
+[profile.ci.package.exact]
+opt-level = 3
+codegen-units = 1
+
+[profile.ci.package.proposer]
+opt-level = 3
+
+[profile.ci.package.reading]
+opt-level = 3
+
+[profile.ci.package.tape]
+opt-level = 3
+
+[profile.ci.package.wire]
+opt-level = 3
+
+[profile.ci.package.intake]
+opt-level = 3
+
+[profile.ci.package.capture]
+opt-level = 3
+
+[profile.ci.package.burn-flex]
+opt-level = 3
+
+[profile.ci.package.gemm]
+opt-level = 3
+
+[profile.ci.package.gemm-common]
+opt-level = 3
+
+[profile.ci.package.gemm-f32]
+opt-level = 3
+
+[profile.ci.package.pulp]
+opt-level = 3
+
+[profile.ci.package.macerator]
+opt-level = 3
+
+[profile.ci.package.zstd]
+opt-level = 3
+
+[profile.ci.package.aws-lc-rs]
+opt-level = 3
+
 # For every crate but `exact`, which states its own, stricter table. What these crates may not
 # call is in `clippy.toml` beside this file.
 [workspace.lints.rust]
