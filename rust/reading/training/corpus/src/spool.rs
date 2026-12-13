@@ -1,9 +1,9 @@
 //! The spool: a tape's public evidence, decoded once.
 //!
-//! `corpus spool` folds a tape and writes every public item (`harvest`) in tape order to
-//! `events.jsonl`, each body a served source carried inline to `blobs/<sha256>`, and
-//! `manifest.json`: the tape, the first and the last receipt read (`from`, `through`), the
-//! decoder's identity (the corpus binary, which links the one codec), the harvest's accounting,
+//! `corpus spool` folds a tape, reading the governing bodies it cites from a content-addressed
+//! blob store, and writes every public item (`harvest`) in tape order to `events.jsonl`, each body
+//! a served source carried inline to `blobs/<sha256>`, and `manifest.json`: the tape, the blob
+//! store, the first and the last receipt read (`from`, `through`), the decoder's identity (the corpus binary, which links the one codec), the harvest's accounting,
 //! and the file's digest. Every channel reads the spool and none decodes the tape again; a new
 //! decoder makes a new spool. A build reads its spools, one per tape, as one stream in receipt
 //! order (`merged`).
@@ -57,10 +57,17 @@ fn lock<T>(m: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, String> {
 }
 
 /// Fold one stretch into its part file, writing the bodies served sources carried inline.
-fn write_part(tape_dir: &Path, tape_id: &str, stretch: &Stretch, part: &Path, blobs: &Path) -> Result<Summary, String> {
+fn write_part(
+    tape_dir: &Path,
+    blob_dir: &Path,
+    tape_id: &str,
+    stretch: &Stretch,
+    part: &Path,
+    blobs: &Path,
+) -> Result<Summary, String> {
     let file = File::create_new(part).map_err(|e| format!("{}: {e}", part.display()))?;
     let mut writer = BufWriter::new(file);
-    let summary = harvest::harvest_stretch(tape_dir, tape_id, stretch, |keyed| {
+    let summary = harvest::harvest_stretch(tape_dir, blob_dir, tape_id, stretch, |keyed| {
         if let (Some(bytes), Item::Served(served)) = (&keyed.harvested.body, &keyed.harvested.item) {
             if let Some(sha) = &served.inline_body {
                 let path = blobs.join(sha);
@@ -93,7 +100,13 @@ fn lift(receipt: &mut Receipt, base: u64) {
 /// each run's receipts put on the whole tape's cut clock, and an item repeating its subject's last
 /// content from an earlier run is a repeat, decided by the same keys one pass uses, so the spool is
 /// the one pass's.
-pub fn write(tape_dir: &Path, tape_id: &str, out: &Path, workers: usize) -> Result<serde_json::Value, String> {
+pub fn write(
+    tape_dir: &Path,
+    blob_dir: &Path,
+    tape_id: &str,
+    out: &Path,
+    workers: usize,
+) -> Result<serde_json::Value, String> {
     let blobs = out.join("blobs");
     let parts = out.join("runs");
     for dir in [&blobs, &parts] {
@@ -117,7 +130,7 @@ pub fn write(tape_dir: &Path, tape_id: &str, out: &Path, workers: usize) -> Resu
                 loop {
                     let Some(i) = lock(&queue)?.pop() else { return Ok(()) };
                     let part = parts.join(format!("{i:06}.jsonl"));
-                    let result = write_part(tape_dir, tape_id, &stretches[i], &part, &blobs);
+                    let result = write_part(tape_dir, blob_dir, tape_id, &stretches[i], &part, &blobs);
                     lock(&results)?[i] = Some(result);
                 }
             }));
@@ -171,6 +184,7 @@ pub fn write(tape_dir: &Path, tape_id: &str, out: &Path, workers: usize) -> Resu
     let manifest = serde_json::json!({
         "spool": FORMAT,
         "tape": tape_id,
+        "blob_store": blob_dir.display().to_string(),
         "from": summary.from,
         "through": summary.through,
         "runs": began,

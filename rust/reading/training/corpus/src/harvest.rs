@@ -388,10 +388,12 @@ pub fn runs(tape_dir: &Path) -> Result<Vec<u64>, String> {
     Ok(out)
 }
 
-/// Fold one stretch of the tape's permanent ledger and hand every public item new within the
-/// stretch to `each`, keyed.
+/// Fold one stretch of the tape's permanent ledger, reading governing bodies from the
+/// content-addressed store at `blob_dir`, and hand every public item new within the stretch to
+/// `each`, keyed.
 pub fn harvest_stretch(
     tape_dir: &Path,
+    blob_dir: &Path,
     tape_id: &str,
     stretch: &Stretch,
     mut each: impl FnMut(Keyed) -> Result<(), String>,
@@ -401,6 +403,7 @@ pub fn harvest_stretch(
         None => TapeReader::open_with_rolling_limit(tape_dir, 0),
     }
     .map_err(|e| format!("open tape: {e}"))?;
+    reader.set_blob_dir(blob_dir.to_path_buf());
     let mut fold = intake::Fold::with_blob_store(reader.blob_store());
     let mut summary = Summary::default();
     let mut last: HashMap<[u8; 32], [u8; 32]> = HashMap::new();
@@ -457,10 +460,11 @@ pub fn harvest_stretch(
 /// Fold the whole tape in one pass and hand every new public item to `each`.
 pub fn harvest(
     tape_dir: &Path,
+    blob_dir: &Path,
     tape_id: &str,
     mut each: impl FnMut(Harvested) -> Result<(), String>,
 ) -> Result<Summary, String> {
-    harvest_stretch(tape_dir, tape_id, &Stretch { began: None, until: None }, |keyed| each(keyed.harvested))
+    harvest_stretch(tape_dir, blob_dir, tape_id, &Stretch { began: None, until: None }, |keyed| each(keyed.harvested))
 }
 
 impl Summary {
