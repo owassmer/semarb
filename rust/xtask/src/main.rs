@@ -1602,7 +1602,7 @@ fn build_release_binaries(paths: &Paths, accel: &CiAccel) -> Result<Value, Strin
     Ok(json!({
         "capture_sha256": sha256_file(&release_dir.join("capture"))?,
         "desk_sha256": sha256_file(&release_dir.join("desk"))?,
-        "supervisor_sha256": sha256_file(&paths.repo_root.join(".agents/tools/live_desk.py"))?,
+        "supervisor_sha256": sha256_file(&paths.repo_root.join("deploy/start_capture.py"))?,
     }))
 }
 

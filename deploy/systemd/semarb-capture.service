@@ -1,7 +1,8 @@
-# Capture on the operating tape. Placed by the release as
+# Capture on the operating tape, the directory SEMARB_TAPE names. Placed by the release as
 # /etc/systemd/system/semarb-capture.service.
 #
-# A stop is the stop file: capture closes its sessions, writes its Stopped record and exits on
+# A stop is the stop file, which is the tape's own (SEMARB_TAPE/stop), so stopping this capture
+# stops no capture of another tape: capture closes its sessions, writes its Stopped record and exits on
 # its own. ExecStop makes the file and then waits for the main process to go; systemd sends
 # SIGTERM only if TimeoutStopSec passes first. ExecStartPre removes a file left by the last stop,
 # so a start is never a stop.
@@ -15,15 +16,13 @@ UMask=0077
 LimitNOFILE=65536
 LimitCORE=0
 MemoryMax=90%
-RuntimeDirectory=semarb
-RuntimeDirectoryPreserve=yes
-ExecStartPre=/bin/rm -f /run/semarb/capture.stop
+ExecStartPre=/bin/sh -c 'rm -f "$$SEMARB_TAPE/stop"'
 EnvironmentFile=/data/operating/config/capture.env
 # The launcher checks the release against its manifest and the sources and mandate against
 # their digests, then becomes capture. With SEMARB_MANDATE_ARGS empty capture records and
 # cannot send an order; with "--mandate PATH --mandate-sha256 HEX" it acts under that word.
-ExecStart=/usr/bin/python3 -IS /opt/semarb/current/live_desk.py /opt/semarb/current /data/operating/tape /data/operating/config/demand.json --release-sha256 ${SEMARB_RELEASE_SHA256} --sources /data/operating/config/sources.json --sources-sha256 ${SEMARB_SOURCES_SHA256} --stop-file /run/semarb/capture.stop --floor ${SEMARB_DISK_FLOOR_BYTES} --bus ${SEMARB_BUS} $SEMARB_MANDATE_ARGS
-ExecStop=/bin/sh -c 'touch /run/semarb/capture.stop && exec tail --pid="$$1" -f /dev/null' stop $MAINPID
+ExecStart=/usr/bin/python3 -IS /opt/semarb/current/start_capture.py /opt/semarb/current ${SEMARB_TAPE} /data/operating/config/demand.json --release-sha256 ${SEMARB_RELEASE_SHA256} --sources /data/operating/config/sources.json --sources-sha256 ${SEMARB_SOURCES_SHA256} --bindings /run/semarb/secrets.json --bindings /data/operating/config/broker.json --stop-file ${SEMARB_TAPE}/stop --floor ${SEMARB_DISK_FLOOR_BYTES} --bus ${SEMARB_BUS} $SEMARB_MANDATE_ARGS
+ExecStop=/bin/sh -c 'touch "$$SEMARB_TAPE/stop" && exec tail --pid="$$1" -f /dev/null' stop $MAINPID
 TimeoutStopSec=1min
 Restart=on-failure
 RestartSec=10s

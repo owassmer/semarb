@@ -472,6 +472,18 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
         let _ = writer.close("began_write_error");
         return Err(format!("append Record::Began: {err}"));
     }
+    // What a mandate for this tape names: whoever deploys reads it here.
+    match orders::tape_identity(&writer) {
+        Ok((_, digest)) => println!(
+            "capture: tape {} first envelope sha256 {}",
+            config.directory.display(),
+            digest.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        ),
+        Err(reason) => {
+            let _ = writer.close("tape_identity_error");
+            return Err(reason);
+        }
+    }
 
     // The source bundle is loaded before anything can take a frame: its declarations bind the
     // reader of every frame this run records, and the run writes them onto its tape first.
@@ -675,7 +687,7 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
                 ))
             }
         };
-        if let Err(err) = orders::record_word(&writer, &word) {
+        if let Err(err) = orders::record_word(&writer, &word, run_id) {
             return Err(cleanup_on_startup_error(
                 handles,
                 &stop,

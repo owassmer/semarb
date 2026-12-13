@@ -1,41 +1,83 @@
-//! `order_audit TAPE [--archive DIR] [--blob-dir DIR] [--stop-file PATH] [--follow MILLIS]`
+//! `order_audit TAPE [--archive DIR] [--blob-dir DIR] [--stop-file PATH] [--follow]`
 //!
 //! Derive every recorded order admission again from the recording
 //! ([`capture::orders::audit`]) and print one JSON line for each intent. At the first intent
 //! the recording contradicts, create `--stop-file` (the file a running capture stops on) and
-//! exit 1. Without `--follow` it ends at the tape's present end; with it, it looks again every
-//! MILLIS milliseconds, a figure of the machine it runs on that whoever deploys it states.
+//! exit 1. Without `--follow` it ends at the tape's present end. With it, it waits there until
+//! the tape's directory changes (inotify) and reads on, so it is behind the tape by the disk's
+//! own lag and by nothing it was told; on a host without inotify it says so and exits.
 
 use std::env;
 use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::thread;
-use std::time::Duration;
 
 use capture::orders::audit::{Auditor, Verdict};
 use serde_json::json;
 use tape::blob::BlobStore;
 
 const USAGE: &str =
-    "order_audit TAPE [--archive DIR] [--blob-dir DIR] [--stop-file PATH] [--follow MILLIS]";
+    "order_audit TAPE [--archive DIR] [--blob-dir DIR] [--stop-file PATH] [--follow]";
+
+/// The tape directory's changes: a write to a file in it, or a file created in or moved into it.
+#[cfg(target_os = "linux")]
+struct Changes(std::os::fd::OwnedFd);
+
+#[cfg(target_os = "linux")]
+impl Changes {
+    fn of(dir: &std::path::Path) -> Result<Self, String> {
+        use rustix::fs::inotify::{add_watch, init, CreateFlags, WatchFlags};
+        let watch = init(CreateFlags::CLOEXEC).map_err(|err| format!("inotify: {err}"))?;
+        let events = WatchFlags::MODIFY
+            | WatchFlags::CLOSE_WRITE
+            | WatchFlags::CREATE
+            | WatchFlags::MOVED_TO;
+        add_watch(&watch, dir, events)
+            .map_err(|err| format!("watch {}: {err}", dir.display()))?;
+        Ok(Self(watch))
+    }
+
+    /// Block until the directory has changed since the last call. A change made before this
+    /// call and after the watch began is already waiting, so none is missed between reading
+    /// the tape to its end and waiting here.
+    fn wait(&mut self) -> Result<(), String> {
+        let mut space = [std::mem::MaybeUninit::<u8>::uninit(); 4096];
+        rustix::fs::inotify::Reader::new(&self.0, &mut space)
+            .next()
+            .map(drop)
+            .map_err(|err| format!("inotify read: {err}"))
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+struct Changes;
+
+#[cfg(not(target_os = "linux"))]
+impl Changes {
+    fn of(_: &std::path::Path) -> Result<Self, String> {
+        Err("--follow waits on the tape directory with inotify, which this host does not have"
+            .to_owned())
+    }
+
+    fn wait(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+}
 
 fn run() -> Result<ExitCode, String> {
     let mut args = env::args().skip(1);
     let tape = PathBuf::from(args.next().ok_or_else(|| USAGE.to_owned())?);
-    let (mut archive, mut blobs, mut stop_file, mut follow) = (None, None, None, None);
+    let (mut archive, mut blobs, mut stop_file, mut follow) = (None, None, None, false);
     while let Some(flag) = args.next() {
+        if flag == "--follow" {
+            follow = true;
+            continue;
+        }
         let value = args.next().ok_or_else(|| format!("{flag} needs a value\n{USAGE}"))?;
         match flag.as_str() {
             "--archive" => archive = Some(PathBuf::from(value)),
             "--blob-dir" => blobs = Some(PathBuf::from(value)),
             "--stop-file" => stop_file = Some(PathBuf::from(value)),
-            "--follow" => {
-                let millis = value
-                    .parse::<u64>()
-                    .map_err(|_| format!("--follow {value:?} is not a count of milliseconds"))?;
-                follow = Some(Duration::from_millis(millis));
-            }
             _ => return Err(format!("unknown flag {flag}\n{USAGE}")),
         }
     }
@@ -43,13 +85,15 @@ fn run() -> Result<ExitCode, String> {
         Some(dir) => BlobStore::new(dir),
         None => BlobStore::for_tape_dir(&tape),
     };
+    // The watch begins before the first read, so nothing written after that read is missed.
+    let mut changes = if follow { Some(Changes::of(&tape)?) } else { None };
     let mut auditor = Auditor::open(&tape, archive.as_deref(), blobs)
         .map_err(|err| format!("open {}: {err}", tape.display()))?;
     loop {
         let Some(finding) = auditor.judge_next()? else {
-            match follow {
-                Some(pause) => {
-                    thread::sleep(pause);
+            match &mut changes {
+                Some(changes) => {
+                    changes.wait()?;
                     continue;
                 }
                 None => return Ok(ExitCode::SUCCESS),

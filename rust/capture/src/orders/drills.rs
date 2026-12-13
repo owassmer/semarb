@@ -47,6 +47,18 @@ fn run(cfg: CaptureConfig, stop: StopSignal) -> Result<String, String> {
     assert!(cfg.host_overrides.values().all(|addr| addr
         .split_once(':')
         .is_some_and(|(host, port)| host == "localhost" && port.parse::<u16>().is_ok())));
+    // A tape with records on it is a custody history that already exists, so its word names
+    // it by its first envelope; an empty one is begun by this run.
+    let first = TapeReader::open(&cfg.directory)
+        .and_then(|mut reader| reader.read_next())
+        .expect("seeded tape");
+    if let (Some(first), Some(path)) = (first, cfg.word_path.as_ref()) {
+        let bytes = tape::record::encode_envelope(&first).expect("first envelope");
+        let mut word: serde_json::Value =
+            serde_json::from_slice(&fs::read(path).expect("word")).expect("word json");
+        word["tape"] = json!(tape::blob::sha256_bytes(&bytes).to_vec());
+        fs::write(path, word.to_string()).expect("word for this tape");
+    }
     crate::run(cfg, stop)
 }
 

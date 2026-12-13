@@ -115,20 +115,49 @@ pub fn load_word(path: &Path) -> Result<WordSpec, String> {
     })
 }
 
-/// Write the word to the tape it was given for. A word that names a tape holds on that custody
-/// history only: the tape's first envelope must be a run boundary with that digest.
-pub fn record_word(writer: &TapeWriter, word: &WordSpec) -> Result<(), String> {
-    if let Some(expected) = word.tape {
-        let first = tape::store::TapeReader::open(&writer.dir())
-            .and_then(|mut reader| reader.read_next())
-            .map_err(|err| format!("read the tape's first record: {err}"))?
-            .ok_or("the word names a tape and this one is empty")?;
-        let bytes = tape::record::encode_envelope(&first).map_err(|err| err.to_string())?;
-        if first.seq.0 != 0
-            || !matches!(first.record, Record::Began { .. })
-            || tape::blob::sha256_bytes(&bytes) != expected
-        {
-            return Err("the word was given for another custody tape".to_owned());
+/// The identity of a custody tape: its first envelope, and the SHA-256 of that envelope's bytes,
+/// which is what a word names.
+pub fn tape_identity(writer: &TapeWriter) -> Result<(tape::record::Envelope, [u8; 32]), String> {
+    let first = tape::store::TapeReader::open(&writer.dir())
+        .and_then(|mut reader| reader.read_next())
+        .map_err(|err| format!("read the tape's first record: {err}"))?
+        .ok_or("the tape is empty")?;
+    let bytes = tape::record::encode_envelope(&first).map_err(|err| err.to_string())?;
+    let digest = tape::blob::sha256_bytes(&bytes);
+    Ok((first, digest))
+}
+
+/// Write the word to the tape it was given for. One word holds on one custody history: the
+/// tape whose first envelope has the digest the word names. A word that names no digest is for
+/// a tape no run has begun before this one; once this run has recorded it, every later start
+/// of that tape needs the digest, which capture prints when it starts.
+pub fn record_word(writer: &TapeWriter, word: &WordSpec, run_id: u64) -> Result<(), String> {
+    match word.tape {
+        Some(expected) => {
+            let (first, digest) = tape_identity(writer)?;
+            if first.seq.0 != 0 || digest != expected {
+                return Err("the word was given for another custody tape".to_owned());
+            }
+        }
+        None => {
+            // The first run boundary on the tape is this run's own.
+            let mut reader = tape::store::TapeReader::open(&writer.dir())
+                .map_err(|err| format!("read the tape: {err}"))?;
+            let first_run = loop {
+                match reader.read_next().map_err(|err| format!("read the tape: {err}"))? {
+                    Some(env) => {
+                        if let Record::Began { run_id, .. } = env.record {
+                            break Some(run_id);
+                        }
+                    }
+                    None => break None,
+                }
+            };
+            if first_run != Some(run_id) {
+                return Err(
+                    "a word that names no tape holds only on a tape this run began".to_owned(),
+                );
+            }
         }
     }
     writer

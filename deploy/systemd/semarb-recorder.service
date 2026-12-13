@@ -10,8 +10,10 @@ Wants=network-online.target
 UMask=0077
 Nice=10
 IOSchedulingClass=idle
+# capture.env states the tape (SEMARB_TAPE); recorder.env states where it is archived.
+EnvironmentFile=/data/operating/config/capture.env
 EnvironmentFile=/data/operating/config/recorder.env
-ExecStart=/usr/bin/python3 -IS /opt/semarb/current/recorder.py /data/operating/tape ${SEMARB_TAPE_ARCHIVE} ${SEMARB_BLOB_ARCHIVE}
+ExecStart=/usr/bin/python3 -IS /opt/semarb/current/recorder.py ${SEMARB_TAPE} ${SEMARB_TAPE_ARCHIVE} ${SEMARB_BLOB_ARCHIVE}
 Restart=on-failure
 RestartSec=10s
 StandardOutput=append:/data/operating/recorder.log

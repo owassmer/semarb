@@ -1,8 +1,8 @@
 """Start capture from a pinned release, on pinned sources, under the standing mandate.
 
-    live_desk.py RELEASE TAPE DEMAND --release-sha256 HEX --sources PATH --sources-sha256 HEX
-                 --stop-file PATH --floor BYTES [--bus RING=BYTES]
-                 [--mandate PATH --mandate-sha256 HEX] [--check]
+    start_capture.py RELEASE TAPE DEMAND --release-sha256 HEX --sources PATH --sources-sha256 HEX
+                     --stop-file PATH --floor BYTES [--bus RING=BYTES] [--bindings PATH]...
+                     [--mandate PATH --mandate-sha256 HEX] [--check]
 
 It checks every file of the release against the release's manifest, resolves the
 feed selection against the release's source declarations, and then replaces
@@ -15,11 +15,14 @@ manifest origins; signed entries name origin, id_env and key_env. A signed
 lane includes its public data. hosts maps selected origins to declared hosts.
 The optional broker sets origin, gateway (loopback:port or unix:/path),
 client, environment (optional Flex pair and optional SEMARB_PRODUCTION_ACCOUNTS),
-and exclude_publishers. Only capture receives a key, in its environment and
-never in its arguments.
+and exclude_publishers. Each named variable is taken from this process's
+environment, else from a --bindings file (a JSON object of name to value, such
+as the machine's fetched secrets), else from .env in the working directory.
+Only capture receives a key, in its environment and never in its arguments.
 
 --mandate PATH --mandate-sha256 HEX pins the standing mandate: said, at,
-given_in, acting, tape and tape_sha256. It names the acting origins and states
+given_in, acting, tape and tape_sha256 (the digest capture prints when it
+starts a tape; absent only for a tape that does not exist yet). It names the acting origins and states
 no amount: the bankroll is each acting account's balance as its venue reports
 it. Capture receives the word as an inherited descriptor, so no path stands
 between the pinned bytes and what capture reads. Without a mandate capture
@@ -154,8 +157,17 @@ def source_profile(args):
                 local = {}
                 if Path('.env').is_file():
                     from dotenv import dotenv_values
-                    local = dotenv_values('.env', interpolate=False)
+                    local = dict(dotenv_values('.env', interpolate=False))
+                # A later file does not replace an earlier file's binding: two files that
+                # both state a name are a configuration to refuse, not to resolve.
+                for path in args.bindings:
+                    stated = json.loads(path.read_bytes(), object_pairs_hook=unique_fields)
+                    if not isinstance(stated, dict) or stated.keys() & local.keys():
+                        raise ValueError('bindings must be one object per file and state each name once')
+                    local.update(stated)
             field = local.get(key)
+        if not isinstance(field, str):
+            raise ValueError('missing capture environment binding')
         if not field or not field.strip() or '\0' in field:
             raise ValueError('missing capture environment binding')
         return field
@@ -207,7 +219,7 @@ def verify(release, digest):
     what capture reads and how, so one the manifest does not name is refused.
     """
     manifest = pinned(release / 'binaries.sha256', digest)
-    if Path(__file__).resolve() != release / 'live_desk.py':
+    if Path(__file__).resolve() != release / 'start_capture.py':
         raise ValueError('launcher must run from its pinned release')
     if not (release / 'rows' / 'sources').is_dir():
         raise ValueError('missing release sources')
@@ -230,7 +242,7 @@ def verify(release, digest):
         pinned(path, sha)
     if not rows <= named:
         raise ValueError(f'unpinned release entries: {sorted(rows - named)}')
-    if not {'capture', 'live_desk.py'} <= named or not os.access(release / 'capture', os.X_OK):
+    if not {'capture', 'start_capture.py'} <= named or not os.access(release / 'capture', os.X_OK):
         raise ValueError('missing executable: capture')
 
 
@@ -247,7 +259,8 @@ def mandate_word(args):
     authorization = json.loads(pinned(args.mandate, args.mandate_sha256), object_pairs_hook=unique_fields)
     if not isinstance(authorization, dict) or 'bound' in authorization:
         raise ValueError('mandate states an amount; the standing mandate has none')
-    if authorization.keys() != {'said', 'at', 'given_in', 'acting', 'tape', 'tape_sha256'}:
+    stated = {'said', 'at', 'given_in', 'acting', 'tape'}
+    if not stated <= authorization.keys() <= stated | {'tape_sha256'}:
         raise ValueError('mandate fields are said, at, given_in, acting, tape and tape_sha256')
     if Path(authorization['tape']) != args.tape:
         raise ValueError('mandate belongs to a different custody tape')
@@ -262,9 +275,12 @@ def mandate_word(args):
         raise ValueError('mandate requires authenticated feeds for every acting origin')
     word = {k: authorization[k] for k in ('said', 'at', 'given_in', 'acting')}
     # The word holds on one custody history: the tape whose first envelope has this digest.
-    word['tape'] = list(bytes.fromhex(authorization['tape_sha256']))
-    if len(word['tape']) != hashlib.sha256().digest_size:
-        raise ValueError('mandate tape_sha256 is not a SHA-256 digest')
+    # A mandate without it is for a tape that does not exist yet: capture accepts its word only
+    # on a tape that very run begins, and prints the digest every later start must state.
+    if 'tape_sha256' in authorization:
+        word['tape'] = list(bytes.fromhex(authorization['tape_sha256']))
+        if len(word['tape']) != hashlib.sha256().digest_size:
+            raise ValueError('mandate tape_sha256 is not a SHA-256 digest')
     return json.dumps(word, separators=(',', ':')).encode()
 
 
@@ -293,6 +309,7 @@ def run() -> int:
     parser.add_argument('--stop-file', required=True, type=Path)
     parser.add_argument('--floor', required=True, type=int)
     parser.add_argument('--bus')
+    parser.add_argument('--bindings', type=Path, action='append', default=[])
     parser.add_argument('--mandate', type=Path)
     parser.add_argument('--mandate-sha256')
     parser.add_argument('--check', action='store_true')

@@ -102,7 +102,7 @@ fn a_word_given_for_another_tape_opens_no_submission_socket() {
         .expect("json"),
     )
     .expect("write word");
-    let cfg = CaptureConfig {
+    let cfg = || CaptureConfig {
         directory: dir.clone(),
         public_origins: Vec::new(),
         credentials: Arc::new(Credentials::new()),
@@ -117,8 +117,21 @@ fn a_word_given_for_another_tape_opens_no_submission_socket() {
         bus: None,
         enable_feeds: false,
     };
-    let err = run(cfg, StopSignal::new()).expect_err("this tape's first envelope has another digest");
+    let err = run(cfg(), StopSignal::new()).expect_err("this tape's first envelope has another digest");
     assert_eq!(err, "the word was given for another custody tape");
+    assert!(!dir.join(tape::submission::SOCKET_NAME).exists());
+    // That refused run began the tape. A word that names no tape is for a tape its own run
+    // begins, so a later run with such a word is refused on this one as well.
+    fs::write(
+        &word_file,
+        serde_json::to_vec(&json!({
+            "said": "Test", "at": "2026-12-09T22:00:00Z", "given_in": "test", "acting": ["kalshi"]
+        }))
+        .expect("json"),
+    )
+    .expect("write word");
+    let err = run(cfg(), StopSignal::new()).expect_err("the tape was begun by an earlier run");
+    assert_eq!(err, "a word that names no tape holds only on a tape this run began");
     assert!(!dir.join(tape::submission::SOCKET_NAME).exists());
     let _ = fs::remove_dir_all(&dir);
 }

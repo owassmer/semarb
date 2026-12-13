@@ -12,6 +12,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOLS = ROOT / ".agents" / "tools"
+DEPLOY = ROOT / "deploy"
 
 
 def run_tool(name: str, *args: object) -> subprocess.CompletedProcess:
@@ -61,11 +62,11 @@ def release(root):
     (root / 'capture').write_text(f'#!{sys.executable}\n' + CAPTURE)
     (root / 'capture').chmod(0o700)
     (root / 'order_audit').write_text('a second release binary this launcher never starts')
-    (root / 'live_desk.py').write_bytes((TOOLS / 'live_desk.py').read_bytes())
+    (root / 'start_capture.py').write_bytes((DEPLOY / 'start_capture.py').read_bytes())
     manifest = root / 'binaries.sha256'
     manifest.write_text(''.join(f'{digest(root / p)}  {p}\n' for p in (
-        'capture', 'order_audit', 'live_desk.py', 'rows/sources/test.json', 'rows/sources/future.json')))
-    return [sys.executable, str(root / 'live_desk.py'), str(root), str(root / 'tape'), str(root / 'demand'),
+        'capture', 'order_audit', 'start_capture.py', 'rows/sources/test.json', 'rows/sources/future.json')))
+    return [sys.executable, str(root / 'start_capture.py'), str(root), str(root / 'tape'), str(root / 'demand'),
             '--release-sha256', digest(manifest), '--sources', str(root / 'sources'),
             '--sources-sha256', digest(root / 'sources'),
             '--stop-file', str(root / 'stop'), '--floor', '4096']
@@ -102,9 +103,10 @@ def repin_release(root, cmd, names):
 
 def test_the_launcher_starts_nothing_but_capture_and_takes_no_flag_that_arms_it() -> None:
     for flag in ('--dispatch', '--word', '--persist-economic', '--plan'):
-        result = run_tool('live_desk.py', 'release', 'tape', 'demand', '--sources', 'sources',
-                          '--sources-sha256', '2' * 64, '--release-sha256', '1' * 64,
-                          '--stop-file', 'stop', '--floor', '1', flag)
+        result = subprocess.run(
+            [sys.executable, str(DEPLOY / 'start_capture.py'), 'release', 'tape', 'demand',
+             '--sources', 'sources', '--sources-sha256', '2' * 64, '--release-sha256', '1' * 64,
+             '--stop-file', 'stop', '--floor', '1', flag], capture_output=True, text=True, timeout=60)
         assert result.returncode == 2
         assert f'unrecognized arguments: {flag}' in result.stderr
 
@@ -209,7 +211,7 @@ def test_all_declared_origins_and_independent_gateway(monkeypatch, tmp_path):
     from runpy import run_path
     from types import SimpleNamespace
 
-    launcher = run_path(str(TOOLS / 'live_desk.py'))
+    launcher = run_path(str(DEPLOY / 'start_capture.py'))
     monkeypatch.chdir(tmp_path)
     manifests = [json.loads(p.read_bytes()) for p in (ROOT / 'rows/sources').glob('*.json')]
     origins = {m['origin'] for m in manifests if any(t['rule']['kind'] == 'feed_manifest' for t in m['terms'])}
@@ -226,7 +228,8 @@ def test_all_declared_origins_and_independent_gateway(monkeypatch, tmp_path):
                'broker': {'origin': 'ibkr', 'gateway': '[::1]:4001', 'client': 17,
                           'environment': [], 'exclude_publishers': ['KALSHI']}}
     sources.write_text(json.dumps(profile))
-    args = SimpleNamespace(sources=sources, sources_sha256=digest(sources), release=ROOT, demand=tmp_path / 'demand')
+    args = SimpleNamespace(sources=sources, sources_sha256=digest(sources), release=ROOT,
+                           demand=tmp_path / 'demand', bindings=[])
     flags, private = launcher['source_profile'](args)
     assert flags.count('--key') == 3 and flags.count('--public') == len(origins) - 3
     assert flags.count('--tws') == 1 and flags.count('--server') == 1
@@ -259,6 +262,34 @@ def test_reject_invalid_sources_before_start(monkeypatch):
                         'unix:/tmp/../bad', 'unix:/tmp/a=b', 'unix:/tmp/\x00', 'unix://bad']:
             repin_sources(root, cmd, dict(profile, broker=dict(broker, gateway=gateway)))
             refused(root, cmd)
+
+
+def test_keys_are_read_from_binding_files_when_the_environment_does_not_state_them(monkeypatch):
+    with tempfile.TemporaryDirectory(dir='/tmp') as temp:
+        root = Path(temp).resolve()
+        cmd = release(root)
+        (root / '.env').unlink()
+        for name in ('IBKR_FLEX_TOKEN', 'IBKR_FLEX_QUERY_ID', 'TEST_ID', 'TEST_KEY'):
+            monkeypatch.delenv(name, raising=False)
+        profile = json.loads((root / 'sources').read_text())
+        profile['signed'] = [{'origin': 'future-feed', 'id_env': 'TEST_ID', 'key_env': 'TEST_KEY'}]
+        repin_sources(root, cmd, profile)
+        (root / 'secrets.json').write_text(json.dumps({'TEST_ID': 'test-id', 'TEST_KEY': 'test-private'}))
+        (root / 'broker.json').write_text(json.dumps(
+            {'IBKR_FLEX_TOKEN': 'test-private', 'IBKR_FLEX_QUERY_ID': 'example'}))
+        files = ['--bindings', str(root / 'secrets.json'), '--bindings', str(root / 'broker.json')]
+        refused(root, cmd + files[:2])
+        p = launch(root, cmd + files)
+        assert p.returncode == 0, p.stderr
+        values = json.loads((root / 'started-values').read_text())
+        assert values['SEMARB_CAPTURE_KEY_0'] == 'test-private' and values['IBKR_FLEX_QUERY_ID'] == 'example'
+        assert '--bindings' not in started(root)['args']
+        assert b'test-private' not in p.stdout + p.stderr
+        # Two files that both state a name are refused, whichever value either gives.
+        (root / 'started').unlink()
+        (root / 'broker.json').write_text(json.dumps(
+            {'IBKR_FLEX_TOKEN': 'test-private', 'IBKR_FLEX_QUERY_ID': 'example', 'TEST_KEY': 'test-private'}))
+        refused(root, cmd + files, b'state each name once')
 
 
 def test_the_standing_mandate_reaches_capture_as_the_word_for_its_own_tape():
@@ -295,22 +326,28 @@ def test_the_standing_mandate_reaches_capture_as_the_word_for_its_own_tape():
         assert seen['args'][1:3] == ['--word', '<descriptor>']
         assert sorted(p.name for p in (root / 'tape').iterdir()) == []
         assert digest(path) in p.stdout.decode()
+        # A mandate for a tape that does not exist yet states no digest, and neither does its
+        # word: capture holds such a word to a tape that very run begins.
+        (root / 'started').unlink()
+        fresh = {k: v for k, v in mandate.items() if k != 'tape_sha256'}
+        assert launch(root, pin(fresh)).returncode == 0
+        assert 'tape' not in started(root)['word']
 
 
 def test_every_release_file_is_the_one_the_manifest_names():
     with tempfile.TemporaryDirectory(dir='/tmp') as temp:
         root = Path(temp).resolve()
         cmd = release(root)
-        names = ['capture', 'order_audit', 'live_desk.py', 'rows/sources/test.json', 'rows/sources/future.json']
+        names = ['capture', 'order_audit', 'start_capture.py', 'rows/sources/test.json', 'rows/sources/future.json']
         # A changed launcher, a launcher from outside the release, a changed binary the
         # launcher never starts, an unnamed source declaration, and a manifest that does not
         # name capture: each is refused before anything starts.
-        with (root / 'live_desk.py').open('a') as out:
+        with (root / 'start_capture.py').open('a') as out:
             out.write('\n# another revision\n')
         refused(root, cmd, b'wrong SHA256')
-        (root / 'live_desk.py').write_bytes((TOOLS / 'live_desk.py').read_bytes())
+        (root / 'start_capture.py').write_bytes((DEPLOY / 'start_capture.py').read_bytes())
         outside = cmd.copy()
-        outside[1] = str(TOOLS / 'live_desk.py')
+        outside[1] = str(DEPLOY / 'start_capture.py')
         refused(root, outside, b'pinned release')
         (root / 'order_audit').write_text('changed')
         refused(root, cmd, b'wrong SHA256')
