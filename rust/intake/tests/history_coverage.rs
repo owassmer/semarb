@@ -226,16 +226,16 @@ fn complete_native_empty_portfolio_and_history_establish_a_whole_account() {
         seq: Seq(9),
         stamp: balance(9).stamp,
         record: Record::EconomicDecision {
-            cut: Seq(9),
+            cut: Seq(8),
             schema: tape::record::ECONOMIC_INLINE_SCHEMA,
             payload: b"{}".to_vec(),
         },
     };
     assert!(fold.take(&decision).decode_error.is_none());
-    assert_eq!(fold.view().decision_funding(), Ok((9, 9, fingerprint)));
+    assert_eq!(fold.view().decision_receipt(), Some((9, 8)));
     let mut restarted = fold.view().clone();
     restarted.retire_all_session_books();
-    assert!(restarted.decision_funding().is_err());
+    assert_eq!(restarted.decision_receipt(), None);
     let ledger = restarted
         .account("polymarket-us", "coverage-control", &asset)
         .unwrap();

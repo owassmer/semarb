@@ -554,11 +554,13 @@ impl Standing {
             deadline_monotonic_ns: deadline,
             legs: Vec::new(),
         };
+        let asset = input.authorized_loss_asset.as_ref().ok_or("missing successor funding unit")?;
         let mut certificate = Certificate {
             schema: 2,
             run_seq: epoch.run_seq,
             run_id: epoch.run_id,
             word_seq: epoch.word_seq,
+            funding_basis_sha256: admission::funding_basis_sha256(view, asset)?,
             sources,
             lower: self.certificate.lower.clone(),
             relative_lower: qs(&price.lower),

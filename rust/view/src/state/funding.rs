@@ -3,18 +3,7 @@
 use super::*;
 use exact::conservation::{liability_closed, LiabilityEdge};
 
-pub(super) type Receipt = (u64, u64, [u8; 32]);
-
 impl View {
-    pub fn record_decision_funding(&mut self, seq: u64, cut: u64, digest: Result<[u8; 32], String>) {
-        self.decision_funding = Some(digest.map(|hash| (seq, cut, hash)));
-    }
-
-    pub fn decision_funding(&self) -> Result<Receipt, &str> {
-        self.decision_funding.as_ref().ok_or("missing decision receipt")?
-            .as_ref().copied().map_err(String::as_str)
-    }
-
     /// Follow directed clearing links and every unit of an undivided
     /// account. A currency match alone creates no edge.
     pub fn funding_component(

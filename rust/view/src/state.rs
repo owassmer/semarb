@@ -1413,9 +1413,8 @@ impl Listing {
 pub struct View {
     cut: u64,
     session_start: u64,
-    /// The last private funding comparison pinned by the physical
-    /// decision receipt. Superseded decisions cannot authorize dispatch.
-    decision_funding: Option<Result<funding::Receipt, String>>,
+    /// Latest physical decision sequence and its exclusive valuation cut.
+    decision_receipt: Option<(u64, u64)>,
     last_stamp: Option<Stamp>,
     listings: BTreeMap<Key, Listing>,
     agreements: BTreeMap<Key, AgreementEntry>,
@@ -1529,6 +1528,14 @@ impl View {
 
     pub fn cut_u64(&self) -> u64 {
         self.cut
+    }
+
+    pub fn record_decision_receipt(&mut self, seq: u64, valuation: u64) {
+        self.decision_receipt = Some((seq, valuation));
+    }
+
+    pub fn decision_receipt(&self) -> Option<(u64, u64)> {
+        self.decision_receipt
     }
 
     pub fn last_stamp(&self) -> Option<Stamp> {
@@ -2858,7 +2865,7 @@ impl View {
                 bound_loss,
                 acting,
             } => {
-                self.decision_funding = None;
+                self.decision_receipt = None;
                 // Monotone across restarts: first valid authorization establishes the run's word;
                 // any subsequent `--word` on the same asset can ONLY tighten `bound_loss` via
                 // `#![no_std]` `exact::funding::tighten_loss_bound` and restrict `acting`, NEVER
@@ -5656,7 +5663,7 @@ impl View {
     /// positions, reserves, determinations, and settlements) is strictly preserved.
     pub fn retire_all_session_books(&mut self) -> usize {
         self.session_start = self.cut;
-        self.decision_funding = None;
+        self.decision_receipt = None;
         self.account_terms
             .retain(|(_, _, (scope, _)), _| scope != b"capital_environment");
         let removed = self.full_books.len();

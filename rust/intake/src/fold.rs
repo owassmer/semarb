@@ -786,15 +786,7 @@ impl Fold {
             }
             Record::EconomicDecision { cut: valuation, .. } => {
                 self.count.economic_decisions += 1;
-                // Joining the decision to the currently eligible component
-                // prevents a later loss of a pool from silently shrinking
-                // both the action and the hold comparator.
-                let basis = self.view.word()
-                    .ok_or_else(|| "no word at decision receipt".to_owned())
-                    .and_then(|word| crate::admission::funding_basis_sha256(
-                        &self.view, &word.bound_asset,
-                    ));
-                self.view.record_decision_funding(cut, valuation.0, basis);
+                self.view.record_decision_receipt(cut, valuation.0);
                 self.view.advance(cut, stamp);
             }
             Record::Word {

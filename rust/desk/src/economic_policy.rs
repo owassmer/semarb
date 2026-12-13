@@ -600,6 +600,7 @@ fn activation(
         run_seq: epoch.run_seq,
         run_id: epoch.run_id,
         word_seq: epoch.word_seq,
+        funding_basis_sha256: admission::funding_basis_sha256(view, asset)?,
         sources,
         lower: qs(&identified.bound.positive_lower),
         relative_lower: qs(&identified.bound.relative_lower),

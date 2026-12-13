@@ -213,6 +213,121 @@ fn registered_same_treatment_does_not_require_or_invent_an_initial_fill() -> Res
     exercise(None, true, true, true)
 }
 
+const COMPARISON_ACCOUNT: &str = "comparison-pool";
+
+fn balance(account: &str, amount: &str) -> Record {
+    frame(
+        "polymarket-us",
+        "rest/balances",
+        account,
+        json!({"balances":[{"currency":"USD","currentBalance":amount,"buyingPower":amount}]}),
+    )
+}
+
+// The second keeper contributes to holding cash but carries no order leg.
+fn comparison_pool(writer: &TapeWriter, at: u64) {
+    let account = COMPARISON_ACCOUNT;
+    append(writer, at, balance(account, "1.00"));
+    let deposit = json!({
+        "type":"ACTIVITY_TYPE_ACCOUNT_DEPOSIT",
+        "accountBalanceChange":{"transactionId":"control-deposit","amount":{"value":"1.00"},
+            "status":"ACCOUNT_BALANCE_CHANGE_STATUS_COMPLETED","updateTime":"2026-12-01T00:00:00Z"}
+    });
+    for (kind, data) in [("positions", json!({})), ("activities", json!([deposit]))] {
+        let path = format!("/v1/portfolio/{kind}");
+        let channel = format!("rest/{kind}");
+        let request = json!({
+            "schema":1,"origin":"polymarket-us","channel":channel,"base_path":path,
+            "target":format!("{path}?limit=100"),"cursor":null,"cursor_param":"cursor",
+            "limit":100,"walk_id":format!("control-{kind}"),"page":1
+        });
+        let mut outbound = frame("capture", "history/request", account, request);
+        if let Record::Frame { direction, .. } = &mut outbound {
+            *direction = Direction::Out;
+        }
+        append(writer, at, outbound);
+        let response = json!({(kind):data,"eof":true,"nextCursor":""});
+        append(writer, at, frame("polymarket-us", &channel, account, response));
+    }
+    let environment = json!({
+        "schema":1,"origin":"polymarket-us","account":account,"host":"api.polymarket.us",
+        "authenticated":true,"tls_verified":true,"channel":"rest/balances"
+    });
+    append(writer, at, frame("capture", "session/environment", account, environment));
+}
+
+fn deliver(desk: &mut crate::Desk, record: Record) -> u64 {
+    let seq = tape::record::Seq(desk.view().cut_u64());
+    let last = desk.view().last_stamp().unwrap();
+    let stamp = Stamp {
+        wall_ns: last.wall_ns + 1,
+        monotonic_ns: last.monotonic_ns + 1,
+    };
+    let receipt = desk.step_live(&Envelope { seq, stamp, record }).unwrap();
+    assert!(receipt.decode_error.is_none(), "{:?}", receipt.decode_error);
+    seq.0
+}
+
+fn check_delayed_decision(
+    dir: &Path,
+    decision: &Record,
+    key: &DecisionKey,
+    manifest: &Manifest,
+    certificate: &Value,
+    intent: &Record,
+) -> Result<(), String> {
+    use intake::admission::{check_choice, funding_basis, verify, verify_after};
+    let mut delayed = key.clone();
+    delayed.seq += 1;
+    let changed = Err("funding comparison changed since valuation".to_owned());
+    for account in ["uncovered", COMPARISON_ACCOUNT] {
+        let mut fork = crate::Desk::open_view_only(dir).unwrap();
+        assert_eq!(fork.catch_up_limit(key.cut).unwrap(), key.cut);
+        let asset = fork.view().word().unwrap().bound_asset.clone();
+        assert_eq!(funding_basis(fork.view(), &asset)?.len(), 2);
+        check_choice(fork.view(), manifest, certificate)?;
+        let mut altered = certificate.clone();
+        altered["funding_basis_sha256"] = json!(vec![0u8; 32]);
+        assert_eq!(check_choice(fork.view(), manifest, &altered), changed);
+
+        deliver(&mut fork, balance(account, "2.00"));
+        let basis = funding_basis(fork.view(), &asset)?;
+        assert!(basis.iter().any(|pool| pool.account == ACCOUNT));
+        let lost_pool = account == COMPARISON_ACCOUNT;
+        assert_eq!(basis.len(), if lost_pool { 1 } else { 2 });
+        assert_eq!(deliver(&mut fork, decision.clone()), delayed.seq);
+        assert_eq!(
+            verify(fork.view(), key, manifest, certificate, 0).unwrap_err(),
+            "missing or superseded decision receipt"
+        );
+        let before = verify(fork.view(), &delayed, manifest, certificate, 0);
+
+        // Custody reserves liquidity after the physical receipt, using the
+        // unchanged order and book at the actual submission cut.
+        let mut request = intent.clone();
+        let Record::OrderIntent { origin, payload, .. } = &mut request else {
+            unreachable!()
+        };
+        let mut meta: Value = serde_json::from_slice(payload).unwrap();
+        let view = fork.view();
+        let depth = intake::liquidity::admit_wire_liquidity(
+            view,
+            origin,
+            &meta["body"],
+            &view.current_utc().unwrap(),
+        )?;
+        meta["liquidity"] = depth.encoded()?;
+        meta["economic_decision"]["decision"] = json!(delayed);
+        meta["economic_decision"]["basket"] = json!(manifest.basket_id(&delayed)?);
+        *payload = serde_json::to_vec(&meta).unwrap();
+        let wal = deliver(&mut fork, request);
+        let after = verify_after(fork.view(), &delayed, manifest, certificate, 0, wal);
+        let expected = if lost_pool { changed.clone() } else { Ok(()) };
+        assert_eq!([before, after], [expected.clone(), expected], "{account}");
+    }
+    Ok(())
+}
+
 // Fork the approved prefix in memory. Keep the original decision, book, wire
 // and fee IDs while changing one published rate at a time before the WAL.
 fn check_fee_revision(
@@ -227,17 +342,6 @@ fn check_fee_revision(
         certificate["sources"]["issues"][0]["tickets"][0]["condition"],
         "limit_ioc"
     );
-    let deliver = |desk: &mut crate::Desk, record| {
-        let seq = tape::record::Seq(desk.view().cut_u64());
-        let last = desk.view().last_stamp().unwrap();
-        let stamp = Stamp {
-            wall_ns: last.wall_ns + 1,
-            monotonic_ns: last.monotonic_ns + 1,
-        };
-        let receipt = desk.step_live(&Envelope { seq, stamp, record }).unwrap();
-        assert!(receipt.decode_error.is_none(), "{:?}", receipt.decode_error);
-        seq.0
-    };
     let terms: Value =
         serde_json::from_str(include_str!("../../../../rows/sources/kalshi.json")).unwrap();
     let declared = |id: &str| {
@@ -332,6 +436,9 @@ fn exercise(through: Option<bool>, armed: bool, refused: bool, direct: bool) -> 
         (CLOSE - (HISTORY + 1) * PERIOD) * NS,
         armed.then(|| sha256_bytes(&raw)),
     );
+    if direct {
+        comparison_pool(&writer, (CLOSE - (HISTORY + 1) * PERIOD) * NS);
+    }
     let mut issuer = Issuer::open(&dir, latent::Latent::new(43), None)?;
     let reference = archive(issuer.desk(), &raw);
     let fixture: Value = serde_json::from_str(include_str!("../bin/zstar/eth_leg.json")).unwrap();
@@ -463,9 +570,10 @@ fn exercise(through: Option<bool>, armed: bool, refused: bool, direct: bool) -> 
     let public = live::policy(None, None, cut, &rows, &result);
     assert!(public["evaluations"].as_u64().is_some_and(|n| n > 0));
     let current=rows.iter().rev().find(|r|r["keeper"].is_object()).ok_or("no active funding status")?;
-    assert_eq!(current["keeper"]["pools"],1);
-    assert_eq!(current["keeper"]["eligible"],1);
-    assert_eq!(current["keeper"]["production"],1);
+    let pools = 1 + usize::from(direct);
+    assert_eq!(current["keeper"]["pools"], pools);
+    assert_eq!(current["keeper"]["eligible"], pools);
+    assert_eq!(current["keeper"]["production"], pools);
     if direct {
         let t = &current["alternatives"][0]["transport"];
         assert_eq!(t["paid"]["n"], 0);
@@ -591,7 +699,7 @@ fn exercise(through: Option<bool>, armed: bool, refused: bool, direct: bool) -> 
     let prepared = persistence::prepare(journal.desk().view(), &d)?
         .archive_payload(&journal.desk().blob_store())?;
     let now = (CLOSE - 170) * NS + 2_000_000;
-    append(&writer, now, prepared.record);
+    append(&writer, now, prepared.record.clone());
     journal.catch_up()?;
     // A reprice trigger cannot repeat this issued intervention, including
     // when no order write or WAL has arrived yet.
@@ -678,6 +786,16 @@ fn exercise(through: Option<bool>, armed: bool, refused: bool, direct: bool) -> 
     };
     if refused {
         check_fee_revision(&dir, &key, &manifest, &verified["certificate"], &intent)?;
+    }
+    if direct {
+        check_delayed_decision(
+            &dir,
+            &prepared.record,
+            &key,
+            &manifest,
+            &verified["certificate"],
+            &intent,
+        )?;
     }
     append(&writer, now + 1, intent);
     journal.catch_up()?;

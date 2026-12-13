@@ -70,6 +70,8 @@ pub struct Certificate {
     pub run_seq: u64,
     pub run_id: u64,
     pub word_seq: u64,
+    /// Keeper components used to price both the action and holding cash.
+    pub funding_basis_sha256: [u8; 32],
     pub sources: Sources,
     pub lower: String,
     /// Lower bound on E[log W_action - log W_hold] per second, same law.
@@ -130,7 +132,12 @@ fn current(
     wal: Option<u64>,
 ) -> Result<(), String> {
     let cut = match receipt {
-        Some(k) if k.cut <= k.seq && k.seq < view.cut_u64() => k.cut,
+        Some(k) if k.cut <= k.seq && k.seq < view.cut_u64() => {
+            if view.decision_receipt() != Some((k.seq, k.cut)) {
+                return Err("missing or superseded decision receipt".into());
+            }
+            k.cut
+        }
         Some(_) => return Err("decision outside current prefix".into()),
         None => view.cut_u64(),
     };
@@ -174,7 +181,7 @@ fn current(
         receipt,
         leg,
         wal,
-        Some(law),
+        Some((law, c.funding_basis_sha256)),
     )?;
     // Each removal was independently tied to an active predecessor and
     // checked for nonincreasing exposure. It spends no additional room.
@@ -223,7 +230,7 @@ fn native(
     receipt: Option<&DecisionKey>,
     leg: usize,
     wal: Option<u64>,
-    law: Option<&Issue>,
+    approval: Option<(&Issue, [u8; 32])>,
 ) -> Result<(Q, Q), String> {
     let (cut, mut previous) = match receipt {
         Some(r) => (r.cut, r.seq),
@@ -256,13 +263,16 @@ fn native(
     }
     let asset = c.asset;
     let basis = keeper::components(view, asset)?;
-    if let Some(key) = receipt {
-        if view.decision_funding()?
-            != (key.seq, key.cut, keeper::fingerprint(view, asset, &basis)?)
-        {
-            return Err("funding comparison changed since decision receipt".into());
+    // A pool can disappear while the decision waits for its receipt.
+    // Compare with the full basis priced at the producer's cut.
+    let law = if let Some((issue, priced)) = approval {
+        if priced != keeper::fingerprint(view, asset, &basis)? {
+            return Err("funding comparison changed since valuation".into());
         }
-    }
+        Some(issue)
+    } else {
+        None
+    };
     if m.legs.iter().any(|l| {
         !basis
             .iter()
