@@ -14,7 +14,7 @@ use std::{
 };
 use tape::{
     clock::Stamp,
-    live::Client,
+    live::{Client, Taken},
     record::{Direction, Envelope, Record, Seq},
     retention::StorageClass,
     store::{TapeConfig, TapeReader, TapeWriter},
@@ -44,6 +44,79 @@ fn frame(id: u64, payload: &[u8]) -> Record {
         kind: 1,
         payload: payload.to_vec(),
     }
+}
+
+#[test]
+fn a_tap_holds_every_receipt_from_its_first_in_order_however_far_behind() -> io::Result<()> {
+    let dir = Directory::new("tap")?;
+    let writer = TapeWriter::open_live(&dir.0, TapeConfig::unbounded())?;
+    let body = include_bytes!("../../../rows/evidence/fixtures/kalshi/sbe_orderbook_delta.json");
+    let stamp = Stamp {
+        wall_ns: 100,
+        monotonic_ns: 10,
+    };
+    // Two receipts are on the tape before the tap exists: it starts after them.
+    writer.ingest(stamp, frame(1, body), StorageClass::Rolling)?;
+    writer.ingest(stamp, frame(1, body), StorageClass::Permanent)?;
+    let mut tap = writer.tap()?;
+    assert_eq!(tap.first(), Seq(2));
+    assert!(tap.try_take().is_none());
+    assert_eq!(tap.behind(), 0);
+    // Two feeds sequence concurrently and nothing takes from the tap meanwhile. It is not a
+    // bounded queue: all of it is there afterwards, contiguous, in the sequencer's order.
+    let each = 5_000u64;
+    thread::scope(|scope| -> io::Result<()> {
+        let feeds: Vec<_> = (2..4u64)
+            .map(|stream| {
+                let writer = &writer;
+                scope.spawn(move || -> io::Result<()> {
+                    for _ in 0..each {
+                        writer.ingest(stamp, frame(stream, body), StorageClass::Rolling)?;
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        for feed in feeds {
+            feed.join().expect("feed thread")?;
+        }
+        Ok(())
+    })?;
+    assert_eq!(u64::try_from(tap.behind()).expect("a count"), 2 * each);
+    // A nudge from another thread is seen before the receipts that are waiting, once.
+    let nudge = tap.nudger();
+    thread::spawn(move || nudge.nudge()).join().expect("nudging thread");
+    assert!(matches!(tap.take(), Taken::Nudged));
+    let mut per_stream = [0u64; 2];
+    for expected in 2..2 + 2 * each {
+        let Some(Taken::Receipt(receipt)) = tap.try_take() else {
+            panic!("no receipt at {expected} though the tap was behind");
+        };
+        assert_eq!(receipt.seq, Seq(expected));
+        let Record::Frame { stream_id, .. } = &receipt.record else {
+            panic!("a record no feed sent: {:?}", receipt.record);
+        };
+        match stream_id {
+            2 => per_stream[0] += 1,
+            3 => per_stream[1] += 1,
+            other => panic!("a stream no feed sent on: {other}"),
+        }
+    }
+    assert_eq!(per_stream, [each, each]);
+    assert!(tap.try_take().is_none());
+    assert_eq!(tap.behind(), 0);
+    // And the sequencer published exactly that many.
+    assert_eq!(writer.published_cut()?, Seq(2 + 2 * each));
+    // Closing the tape is the last receipt, and after it the end: a holder waiting on the tap
+    // is released, not left asleep.
+    let closed = writer.close("sealed")?;
+    let Taken::Receipt(last) = tap.take() else {
+        panic!("the tape's closing record did not reach the tap");
+    };
+    assert_eq!(last.seq, closed);
+    assert!(matches!(last.record, Record::Stopped { .. }));
+    assert!(matches!(tap.take(), Taken::Ended));
+    Ok(())
 }
 
 #[test]

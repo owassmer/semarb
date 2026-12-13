@@ -1003,6 +1003,10 @@ impl TapeWriter {
         self.live.as_ref().ok_or_else(||io::Error::other("no live sequencer"))?.ingest(stamp,record,class).map(drop)
     }
     pub fn live_failed(&self)->bool{self.live.as_ref().is_some_and(|live|live.failed())}
+    /// Every receipt this writer sequences from now on, in order, for a holder in this process.
+    pub fn tap(&self)->io::Result<crate::live::Tap>{
+        self.live.as_ref().ok_or_else(||io::Error::other("no live sequencer"))?.tap()
+    }
     fn ordered(&self)->io::Result<Option<std::sync::MutexGuard<'_,crate::live::Front>>>{
         let front=self.live.as_ref().map(|live|live.lock());
         if let Some(f)=&front {f.drain()?;}

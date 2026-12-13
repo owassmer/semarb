@@ -7,6 +7,7 @@ use crate::{
     store::TapeWriter,
 };
 use std::{
+    collections::VecDeque,
     fs,
     io::{self, Read, Write as _},
     os::unix::{
@@ -17,7 +18,7 @@ use std::{
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, Receiver, SyncSender},
-        Arc, Mutex, MutexGuard, Weak,
+        Arc, Condvar, Mutex, MutexGuard, Weak,
     },
     thread,
     time::Duration,
@@ -181,6 +182,105 @@ impl Drop for Intake {
 }
 
 type Receipt = Arc<Envelope>;
+
+struct TapQueue {
+    receipts: VecDeque<Receipt>,
+    nudged: bool,
+    /// The sequencer is gone, or revoked its prefix: no further receipt will be queued.
+    ended: bool,
+    /// The holder is gone: nothing queued here will be taken.
+    dropped: bool,
+}
+struct TapShared {
+    queue: Mutex<TapQueue>,
+    ready: Condvar,
+}
+impl TapShared {
+    fn lock(&self) -> MutexGuard<'_, TapQueue> {
+        self.queue.lock().expect("tap")
+    }
+}
+
+/// Every receipt the sequencer publishes from `first` on, in order, inside the process that
+/// sequences them. Nothing is dropped and the sequencer never waits: a receipt the holder has
+/// not taken yet stays in memory, so how far behind it is ([`Tap::behind`]) is a measured
+/// quantity and the machine's memory is its only bound.
+pub struct Tap {
+    first: Seq,
+    shared: Arc<TapShared>,
+}
+
+/// What a tap's holder found when it looked.
+pub enum Taken {
+    /// The next receipt.
+    Receipt(Arc<Envelope>),
+    /// Someone asked for the holder's attention ([`Nudge::nudge`]). Any number of nudges since
+    /// the holder last looked are one.
+    Nudged,
+    /// Every receipt has been taken and the sequencer will publish no more.
+    Ended,
+}
+
+/// A way to wake a tap's holder from another thread without a receipt.
+#[derive(Clone)]
+pub struct Nudge {
+    shared: Arc<TapShared>,
+}
+impl Nudge {
+    pub fn nudge(&self) {
+        self.shared.lock().nudged = true;
+        self.shared.ready.notify_one();
+    }
+}
+
+impl Tap {
+    /// The sequence number of the first receipt this tap delivers. Everything before it was
+    /// on the tape when the tap was made.
+    pub fn first(&self) -> Seq {
+        self.first
+    }
+    pub fn nudger(&self) -> Nudge {
+        Nudge {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+    fn look(queue: &mut TapQueue) -> Option<Taken> {
+        if queue.nudged {
+            queue.nudged = false;
+            return Some(Taken::Nudged);
+        }
+        match queue.receipts.pop_front() {
+            Some(receipt) => Some(Taken::Receipt(receipt)),
+            None => queue.ended.then_some(Taken::Ended),
+        }
+    }
+    /// What is next, waiting for it. A nudge is reported before a waiting receipt.
+    pub fn take(&mut self) -> Taken {
+        let mut queue = self.shared.lock();
+        loop {
+            if let Some(taken) = Self::look(&mut queue) {
+                return taken;
+            }
+            queue = self.shared.ready.wait(queue).expect("tap");
+        }
+    }
+    /// What is next if anything is: `None` when the tap is level with the sequencer and nobody
+    /// has nudged.
+    pub fn try_take(&mut self) -> Option<Taken> {
+        Self::look(&mut self.shared.lock())
+    }
+    /// How many published receipts this tap has not taken yet.
+    pub fn behind(&self) -> usize {
+        self.shared.lock().receipts.len()
+    }
+}
+impl Drop for Tap {
+    fn drop(&mut self) {
+        let mut queue = self.shared.lock();
+        queue.dropped = true;
+        queue.receipts.clear();
+    }
+}
 enum Job {
     Data(Receipt, StorageClass),
     Fence(SyncSender<Seq>),
@@ -234,6 +334,7 @@ pub(crate) struct Front {
     next: Seq,
     archive: SyncSender<Job>,
     subscribers: Vec<Subscriber>,
+    taps: Vec<Arc<TapShared>>,
     failed: Arc<AtomicBool>,
     closed: bool,
 }
@@ -256,7 +357,43 @@ impl Front {
                 false
             }
         });
+        // A tap whose holder is gone is forgotten; one that is merely behind keeps everything.
+        self.taps.retain(|tap| {
+            let mut queue = tap.lock();
+            if queue.dropped {
+                return false;
+            }
+            queue.receipts.push_back(Arc::clone(&env));
+            drop(queue);
+            tap.ready.notify_one();
+            true
+        });
         self.next = env.seq.next();
+    }
+    fn tap(&mut self) -> io::Result<Tap> {
+        self.check()?;
+        let shared = Arc::new(TapShared {
+            queue: Mutex::new(TapQueue {
+                receipts: VecDeque::new(),
+                nudged: false,
+                ended: false,
+                dropped: false,
+            }),
+            ready: Condvar::new(),
+        });
+        self.taps.push(Arc::clone(&shared));
+        Ok(Tap {
+            first: self.next,
+            shared,
+        })
+    }
+    /// No further receipt will be queued on any tap: each holder takes what it has and then
+    /// sees the end.
+    fn end_taps(&mut self) {
+        for tap in self.taps.drain(..) {
+            tap.lock().ended = true;
+            tap.ready.notify_one();
+        }
     }
     fn barrier(&self) -> io::Result<Receiver<Seq>> {
         self.check()?;
@@ -285,11 +422,14 @@ impl Front {
         for s in self.subscribers.drain(..) {
             let _ = s.cancel.shutdown(std::net::Shutdown::Both);
         }
+        // A revoked prefix ends every tap: its holder sees the end, not a hole.
+        self.end_taps();
     }
     pub(crate) fn finish(&mut self, dir: &Path) {
         let _ = fs::remove_file(dir.join("live"));
         self.closed = true;
         self.subscribers.clear();
+        self.end_taps();
     }
 }
 
@@ -317,6 +457,7 @@ impl Hub {
             next: disk.next_seq(),
             archive,
             subscribers: vec![],
+            taps: vec![],
             failed: Arc::clone(&failed),
             closed: false,
         }));
@@ -374,6 +515,10 @@ impl Hub {
         f.fanout(Arc::clone(&env));
         Ok(env)
     }
+    /// An in-process tap on everything sequenced from now on.
+    pub(crate) fn tap(&self) -> io::Result<Tap> {
+        self.lock().tap()
+    }
     pub(crate) fn visible(&self) -> io::Result<Seq> {
         let reply = self.lock().barrier()?;
         reply.recv().map_err(|_| broken())
@@ -383,9 +528,12 @@ impl Drop for Hub {
     fn drop(&mut self) {
         // A closed writer may still be referenced after the successor has
         // acquired the tape. Never unlink the successor's endpoint.
-        if !self.lock().closed {
+        let mut front = self.lock();
+        if !front.closed {
             let _ = fs::remove_file(&self.path);
         }
+        // Nothing sequences through a dropped hub: a tap's holder is told, not left waiting.
+        front.end_taps();
     }
 }
 
