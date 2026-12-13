@@ -31,8 +31,8 @@ use serde_json::Value;
 use view::Event;
 
 use crate::{
-    coinbase, global_discovery, ibkr, ibkr_public, kalshi, pmus, provenance, sources, terms,
-    DecodeError,
+    coinbase, global_discovery, ibkr, ibkr_public, kalshi, message, pmus, provenance, sources,
+    terms, DecodeError,
 };
 
 /// The channel a recorder writes its source declarations on, under each declaration's origin.
@@ -127,14 +127,27 @@ pub enum Reader {
     BundleDocument,
     /// One of the recorder's own records.
     Capture(CaptureRecord),
+    /// A message a source declaration states the layout of, read by the reader `build.rs`
+    /// writes from that statement ([`message`]).
+    Declared(message::Message),
     /// Explicitly constructed issuer evidence for custody loopback drills.
     #[cfg(feature = "test-fixtures")]
     Loopback,
 }
 
 impl Reader {
-    /// The reader a declaration names, by its whole name.
+    /// The reader a declaration names, by its whole name. A name that both a compiled reader
+    /// and a declared message answer to names neither.
     pub fn named(name: &str) -> Option<Self> {
+        let declared = message::Message::named(name).map(Self::Declared);
+        match (Self::compiled(name), declared) {
+            (Some(reader), None) | (None, Some(reader)) => Some(reader),
+            (Some(_), Some(_)) | (None, None) => None,
+        }
+    }
+
+    /// The reader compiled into this crate that a name names.
+    fn compiled(name: &str) -> Option<Self> {
         let (family, message) = name.split_once('.')?;
         Some(match family {
             "kalshi" => Self::Kalshi(kalshi::Reader::named(message)?),
@@ -183,6 +196,7 @@ impl Reader {
             Self::IssuerDocument => "issuer.document".into(),
             Self::BundleDocument => "bundle.document".into(),
             Self::Capture(r) => format!("capture.{}", r.name()),
+            Self::Declared(m) => m.name().to_owned(),
             #[cfg(feature = "test-fixtures")]
             Self::Loopback => "loopback.statement".into(),
         }
@@ -691,6 +705,10 @@ impl Codecs {
             Reader::IssuerDocument => Ok(sources::decode_issuer_document(channel, payload)),
             Reader::BundleDocument => sources::decode_bundle_document(origin, channel, payload),
             Reader::Capture(_) => Ok(Vec::new()),
+            Reader::Declared(m) => {
+                let frame = message::Frame { origin, channel, account };
+                message::read(m, frame, payload).map(|stated| stated.events)
+            }
             #[cfg(feature = "test-fixtures")]
             Reader::Loopback => crate::loopback_fixture::decode(channel, payload),
         }?;
@@ -884,6 +902,18 @@ mod tests {
         assert!(codecs
             .declare(br#"{"schema_version":1,"origin":"x","readers":{"a":"kalshi.guess"}}"#)
             .is_err());
+    }
+
+    /// Every message a declaration states the layout of is bound by its own name, and no
+    /// compiled reader answers to that name as well.
+    #[test]
+    fn a_declared_message_is_read_by_its_name_alone() {
+        assert!(!message::Message::ALL.is_empty());
+        for declared in message::Message::ALL {
+            assert_eq!(Reader::compiled(declared.name()), None, "{}", declared.name());
+            assert_eq!(Reader::named(declared.name()), Some(Reader::Declared(declared)));
+            assert_eq!(Reader::Declared(declared).name(), declared.name());
+        }
     }
 
     #[test]

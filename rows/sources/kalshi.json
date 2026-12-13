@@ -130,6 +130,9 @@
       "declares": "listing",
       "subject": {"at": "$.ticker", "registry": "kalshi market"},
       "constituting_source": {"registry": "kalshi source", "code": "kalshi_rulebook"},
+      "provenance": [
+        {"doc_key": "kalshi_openapi", "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3", "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml", "from": "    Market:", "through": "x-omitempty: false"}
+      ],
       "fields": [
         {"at": "$.event_ticker", "states": "event", "as": {"agreement": "kalshi event"}},
         {"at": "$.exchange_index", "states": "exchange_index", "as": "decimal"},
@@ -189,6 +192,9 @@
     "event": {
       "declares": "agreement",
       "subject": {"at": "$.event_ticker", "registry": "kalshi event"},
+      "provenance": [
+        {"doc_key": "kalshi_openapi", "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3", "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml", "from": "    EventData:", "through": "x-omitempty: false"}
+      ],
       "fields": [
         {"at": "$.series_ticker", "states": "series", "as": {"agreement": "kalshi series"}},
         {"at": "$.mutually_exclusive", "states": "mutually_exclusive", "as": "flag"},
@@ -199,15 +205,66 @@
       "withheld": [
         "$.markets"
       ]
+    },
+    "archived_position": {
+      "declares": "account_terms",
+      "subject": {"at": "$.ticker", "registry": "kalshi archived position"},
+      "whole": true,
+      "provenance": [
+        {"doc_key": "kalshi_openapi", "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3", "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml", "from": "    MarketPosition:", "through": "description: Whether netting applies to this position's event. Set at the subaccount's first order in the event."}
+      ],
+      "fields": [
+        {"at": "$.position_fp", "states": "position", "as": "decimal"},
+        {"at": "$.market_exposure_dollars", "states": "exposure", "as": "decimal"},
+        {"at": "$.realized_pnl_dollars", "states": "realized_pnl", "as": "decimal"},
+        {"at": "$.fees_paid_dollars", "states": "fees_paid", "as": "decimal"},
+        {"at": "$.total_traded_dollars", "states": "total_traded", "as": "decimal"},
+        {"at": "$.last_updated_ts", "states": "last_updated", "as": "rfc3339"},
+        {"at": "$.netting_enabled", "states": "netting_enabled", "as": "flag"},
+        {"at": "$.exchange_index", "states": "exchange_index", "as": "decimal"}
+      ]
+    },
+    "archived_event_position": {
+      "declares": "account_terms",
+      "subject": {"at": "$.event_ticker", "registry": "kalshi archived event"},
+      "whole": true,
+      "provenance": [
+        {"doc_key": "kalshi_openapi", "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3", "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml", "from": "    EventPosition:", "through": "description: Fees paid on fill orders, in dollars"}
+      ],
+      "fields": [
+        {"at": "$.event_exposure_dollars", "states": "exposure", "as": "decimal"},
+        {"at": "$.realized_pnl_dollars", "states": "realized_pnl", "as": "decimal"},
+        {"at": "$.fees_paid_dollars", "states": "fees_paid", "as": "decimal"},
+        {"at": "$.total_cost_dollars", "states": "total_cost", "as": "decimal"},
+        {"at": "$.total_cost_shares_fp", "states": "total_cost_shares", "as": "decimal"}
+      ]
     }
   },
   "messages": {
-    "kalshi.catalog_page": [
-      {"each": "$.markets[*]", "record": "market"},
-      {"each": "$.events[*]", "record": "event", "holds": [{"each": "$.markets[*]", "record": "market", "inherits": [{"at": "$.event_ticker", "states": "event", "as": {"agreement": "kalshi event"}}, {"at": "$.mutually_exclusive", "states": "mutually_exclusive", "as": "flag"}]}]},
-      {"each": "$.event", "record": "event", "holds": [{"each": "$.markets[*]", "record": "market", "inherits": [{"at": "$.event_ticker", "states": "event", "as": {"agreement": "kalshi event"}}, {"at": "$.mutually_exclusive", "states": "mutually_exclusive", "as": "flag"}]}]},
-      {"each": "$.market", "record": "market"}
-    ]
+    "kalshi.catalog_page": {
+      "provenance": [
+        {"doc_key": "kalshi_openapi", "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3", "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml", "from": "    GetMarketsResponse:", "through": "type: string"},
+        {"doc_key": "kalshi_openapi", "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3", "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml", "from": "    GetMarketResponse:", "through": "$ref: '#/components/schemas/Market'"},
+        {"doc_key": "kalshi_openapi", "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3", "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml", "from": "    GetEventsResponse:", "through": "description: Pagination cursor for the next page. Empty if there are no more results."},
+        {"doc_key": "kalshi_openapi", "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3", "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml", "from": "    GetEventResponse:", "through": "$ref: '#/components/schemas/Market'"}
+      ],
+      "places": [
+        {"each": "$.markets[*]", "record": "market"},
+        {"each": "$.events[*]", "record": "event", "holds": [{"each": "$.markets[*]", "record": "market", "inherits": [{"at": "$.event_ticker", "states": "event", "as": {"agreement": "kalshi event"}}, {"at": "$.mutually_exclusive", "states": "mutually_exclusive", "as": "flag"}]}]},
+        {"each": "$.event", "record": "event", "holds": [{"each": "$.markets[*]", "record": "market", "inherits": [{"at": "$.event_ticker", "states": "event", "as": {"agreement": "kalshi event"}}, {"at": "$.mutually_exclusive", "states": "mutually_exclusive", "as": "flag"}]}]},
+        {"each": "$.market", "record": "market"}
+      ]
+    },
+    "kalshi.archived_positions": {
+      "provenance": [
+        {"doc_key": "kalshi_openapi", "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3", "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml", "from": "  /historical/positions:", "through": "$ref: '#/components/responses/InternalServerError'"},
+        {"doc_key": "kalshi_openapi", "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3", "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml", "from": "    GetPositionsResponse:", "through": "description: List of event positions"}
+      ],
+      "places": [
+        {"each": "$.market_positions[*]", "record": "archived_position"},
+        {"each": "$.event_positions[*]", "record": "archived_event_position"}
+      ]
+    }
   },
   "terms": [
     {

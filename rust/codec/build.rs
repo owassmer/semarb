@@ -2,8 +2,9 @@
 //!
 //! A source declaration (`rows/sources/<origin>.json`) states the records its venue's messages
 //! hold: for each record, which member names its subject, what each field states and how its
-//! token encodes the value, and which fields are live state that a declaration of terms leaves
-//! out (`"records"`). It states each message by where its records sit in the payload
+//! token encodes the value, which fields are live state that a declaration of terms leaves out,
+//! and the passage of the venue's own schema that defines the record (`"records"`). It states
+//! each message by where its records sit in the payload, citing the schema of the reply
 //! (`"messages"`). This program turns those statements into Rust: one function per record that
 //! matches each member name it declares and calls the typed read for it, and one per message
 //! that walks to each record. `src/message.rs` includes the result; nothing reads a declared
@@ -180,10 +181,16 @@ impl Shape {
 }
 
 /// What a record declares of its subject.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Declares {
-    Listing,
+    /// A listing, constituted by the source `code` in `registry`.
+    Listing { registry: String, code: String },
+    /// Terms of an agreement that listings are under.
     Agreement,
+    /// Terms of an account at the venue, scoped by the subject. `whole` where each record is
+    /// the venue's whole statement of its scope, so that a quantity it stops stating is
+    /// withdrawn.
+    AccountTerms { whole: bool },
 }
 
 #[derive(Debug)]
@@ -194,8 +201,30 @@ struct Record {
     declares: Declares,
     subject: String,
     registry: String,
-    constituting: Option<(String, String)>,
     shape: Shape,
+}
+
+/// A declaration's citation of the passages that define what it states: each a document by
+/// its key, digest and archived file, and the first and last text of the passage.
+fn provenance(stated: Option<&Value>) -> Result<(), String> {
+    let citations = stated
+        .and_then(Value::as_array)
+        .filter(|citations| !citations.is_empty())
+        .ok_or("cites no provenance")?;
+    for citation in citations {
+        let map = citation.as_object().ok_or("a citation is not an object")?;
+        for key in map.keys() {
+            if !matches!(key.as_str(), "doc_key" | "sha256" | "file" | "from" | "through") {
+                return Err(format!("a citation states an unknown member {key:?}"));
+            }
+        }
+        for key in ["doc_key", "sha256", "file", "from", "through"] {
+            if !map.get(key).and_then(Value::as_str).is_some_and(|text| !text.is_empty()) {
+                return Err(format!("a citation states no {key}"));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A string as a Rust string literal.
@@ -229,16 +258,18 @@ fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Recor
     for key in map.keys() {
         if !matches!(
             key.as_str(),
-            "declares" | "subject" | "constituting_source" | "fields" | "withheld"
+            "declares"
+                | "subject"
+                | "constituting_source"
+                | "whole"
+                | "provenance"
+                | "fields"
+                | "withheld"
         ) {
             return Err(format!("unknown member {key:?}"));
         }
     }
-    let declares = match map.get("declares").and_then(Value::as_str) {
-        Some("listing") => Declares::Listing,
-        Some("agreement") => Declares::Agreement,
-        Some(_) | None => return Err("declares is neither \"listing\" nor \"agreement\"".into()),
-    };
+    provenance(map.get("provenance"))?;
     let text = |of: &Value, key: &str| {
         of.get(key)
             .and_then(Value::as_str)
@@ -251,15 +282,33 @@ fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Recor
         return Err("a subject is one member of its record".into());
     };
     let registry = text(subject, "registry").ok_or("subject states no registry")?;
-    let constituting = match (declares, map.get("constituting_source")) {
-        (Declares::Listing, Some(source)) => Some((
-            text(source, "registry").ok_or("constituting_source states no registry")?,
-            text(source, "code").ok_or("constituting_source states no code")?,
-        )),
-        (Declares::Listing, None) => return Err("a listing states no constituting_source".into()),
-        (Declares::Agreement, None) => None,
-        (Declares::Agreement, Some(_)) => {
-            return Err("only a listing states a constituting_source".into())
+    let stated = (
+        map.get("declares").and_then(Value::as_str),
+        map.get("constituting_source"),
+        map.get("whole"),
+    );
+    let declares = match stated {
+        (Some("listing"), Some(source), None) => Declares::Listing {
+            registry: text(source, "registry").ok_or("constituting_source states no registry")?,
+            code: text(source, "code").ok_or("constituting_source states no code")?,
+        },
+        (Some("listing"), None, _) => return Err("a listing states no constituting_source".into()),
+        (Some("agreement"), None, None) => Declares::Agreement,
+        (Some("account_terms"), None, Some(Value::Bool(whole))) => {
+            Declares::AccountTerms { whole: *whole }
+        }
+        (Some("account_terms"), None, _) => {
+            return Err("account terms state whether each record is the whole statement of its \
+                        scope (\"whole\": true or false)"
+                .into())
+        }
+        (Some("listing" | "agreement" | "account_terms"), _, _) => {
+            return Err("only a listing states a constituting_source, and only account terms \
+                        state \"whole\""
+                .into())
+        }
+        (Some(_) | None, _, _) => {
+            return Err("declares is not \"listing\", \"agreement\" or \"account_terms\"".into())
         }
     };
     let mut shape = Shape::default();
@@ -287,7 +336,6 @@ fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Recor
         declares,
         subject: subject_member.clone(),
         registry,
-        constituting,
         shape,
     })
 }
@@ -455,11 +503,12 @@ fn write_record(out: &mut String, record: &Record) {
 
 /// The statement a record's reading ends in.
 fn finish(record: &Record) -> String {
-    match (&record.declares, &record.constituting) {
-        (Declares::Listing, Some((registry, code))) => {
+    match &record.declares {
+        Declares::Listing { registry, code } => {
             format!("st.listing({}, {}, out);", lit(registry), lit(code))
         }
-        (Declares::Listing, None) | (Declares::Agreement, _) => "st.agreement_terms(out);".into(),
+        Declares::Agreement => "st.agreement_terms(out);".into(),
+        Declares::AccountTerms { whole } => format!("st.account_terms({whole}, out);"),
     }
 }
 
@@ -634,15 +683,23 @@ fn generate(sources: &[(String, Value)]) -> Result<String, String> {
             .and_then(Value::as_object)
             .ok_or(within("records without messages".into()))?;
         let mut held = BTreeSet::new();
-        for (name, places) in stated_messages {
+        for (name, stated) in stated_messages {
             let within = |why: String| within(format!("message {name:?}: {why}"));
             let function = format!("message_{}", ident(name));
             let mut body = String::new();
             let mut counter = 0;
-            let places = places
-                .as_array()
+            let map = stated.as_object().ok_or(within("not an object".into()))?;
+            for key in map.keys() {
+                if !matches!(key.as_str(), "provenance" | "places") {
+                    return Err(within(format!("unknown member {key:?}")));
+                }
+            }
+            provenance(map.get("provenance")).map_err(within)?;
+            let places = map
+                .get("places")
+                .and_then(Value::as_array)
                 .filter(|places| !places.is_empty())
-                .ok_or(within("not a list of places".into()))?;
+                .ok_or(within("states no places".into()))?;
             for stated in places {
                 let stated = place(stated, false).map_err(within)?;
                 write_place(&mut body, 1, &mut counter, &records, &stated, "root", true)
@@ -696,6 +753,12 @@ fn generate(sources: &[(String, Value)]) -> Result<String, String> {
     let _ = writeln!(out, "            _ => None,");
     let _ = writeln!(out, "        }}");
     let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "\n    /// Every message this build declares.");
+    let _ = writeln!(out, "    pub const ALL: [Self; {}] = [", messages.len());
+    for name in messages.keys() {
+        let _ = writeln!(out, "        Self::{},", variant(name));
+    }
+    let _ = writeln!(out, "    ];");
     let _ = writeln!(out, "\n    pub fn name(self) -> &'static str {{");
     let _ = writeln!(out, "        match self {{");
     for name in messages.keys() {

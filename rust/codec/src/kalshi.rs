@@ -54,8 +54,6 @@ pub enum Reader {
     Orders,
     /// Current positions: a mark on the live inventory.
     Positions,
-    /// Archived positions of settled events: never a mark on the current inventory.
-    ArchivedPositions,
     HistoricalCutoff,
     Incentives,
     IncentiveSchedules,
@@ -93,7 +91,6 @@ impl Reader {
             "credit_history" => Self::CreditHistory,
             "orders" => Self::Orders,
             "positions" => Self::Positions,
-            "archived_positions" => Self::ArchivedPositions,
             "historical_cutoff" => Self::HistoricalCutoff,
             "incentives" => Self::Incentives,
             "incentive_schedules" => Self::IncentiveSchedules,
@@ -129,7 +126,6 @@ impl Reader {
             Self::CreditHistory => "credit_history",
             Self::Orders => "orders",
             Self::Positions => "positions",
-            Self::ArchivedPositions => "archived_positions",
             Self::HistoricalCutoff => "historical_cutoff",
             Self::Incentives => "incentives",
             Self::IncentiveSchedules => "incentive_schedules",
@@ -198,8 +194,7 @@ pub(crate) fn read(
         Reader::Withdrawals => decode_withdrawals(channel, account, &val),
         Reader::CreditHistory => decode_credit_history(channel, account, &val),
         Reader::Orders => decode_orders(channel, account, &val, payload),
-        Reader::Positions => decode_positions(channel, account, &val, false),
-        Reader::ArchivedPositions => decode_positions(channel, account, &val, true),
+        Reader::Positions => decode_positions(channel, account, &val),
         Reader::HistoricalCutoff => decode_historical_cutoff(channel, &val),
         Reader::Incentives => decode_incentives(channel, &val),
         Reader::IncentiveSchedules => decode_incentive_schedules(channel, &val),
@@ -2120,12 +2115,7 @@ fn parse_kalshi_levels(
     Ok(out)
 }
 
-fn decode_positions(
-    channel: &str,
-    account: &str,
-    val: &Value,
-    archived: bool,
-) -> Result<Vec<Event>, DecodeError> {
+fn decode_positions(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
     let mut events = Vec::new();
     let mut recognized = false;
     if let Some(mpos) = val.get("market_positions").and_then(Value::as_array) {
@@ -2153,28 +2143,6 @@ fn decode_positions(
                 Some(v) => Some(parse_q_value(ORIGIN, channel, "realized_pnl_dollars", v)?),
                 None => None,
             };
-            // An archive reports settled rows. They must never replace
-            // a current inventory mark, including during a handoff retry.
-            if archived {
-                let mut params = vec![term_param(b"position", ParamValue::Scalar { value: qty })];
-                if let Some(value) = cost_basis {
-                    params.push(term_param(b"exposure", ParamValue::Scalar { value }));
-                }
-                if let Some(value) = realized_pnl {
-                    params.push(term_param(b"realized_pnl", ParamValue::Scalar { value }));
-                }
-                events.push(Event::AccountTerms {
-                    replace_scope: false,
-                    origin: ORIGIN.to_owned(),
-                    account: json_subaccount(channel, account, p)?,
-                    scope: Agreement::of(Scoped::of(
-                        b"kalshi archived position",
-                        ticker.as_bytes(),
-                    )),
-                    params,
-                });
-                continue;
-            }
             events.push(Event::PositionAttested {
                 origin: ORIGIN.to_owned(),
                 account: json_subaccount(channel, account, p)?,
@@ -2213,14 +2181,7 @@ fn decode_positions(
                     replace_scope: false,
                     origin: ORIGIN.to_owned(),
                     account: json_subaccount(channel, account, ep)?,
-                    scope: Agreement::of(Scoped::of(
-                        if archived {
-                            b"kalshi archived event"
-                        } else {
-                            b"kalshi event"
-                        },
-                        ev_ticker.as_bytes(),
-                    )),
+                    scope: Agreement::of(Scoped::of(b"kalshi event", ev_ticker.as_bytes())),
                     params,
                 });
             }

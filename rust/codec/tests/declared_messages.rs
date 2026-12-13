@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use codec::message::scan::{Doc, Value as Token};
-use codec::message::{self, Frame, Message};
+use codec::message::{self, Frame, Message, Stated};
+use exact::name::{Agreement, Quantity, Scoped};
 use exact::schema::{Param, ParamValue};
 use serde_json::Value;
 use view::Event;
@@ -128,7 +129,7 @@ fn catalog_page() -> Vec<u8> {
     serde_json::to_vec(&fixture["payload"]).expect("payload")
 }
 
-const FRAME: Frame<'static> = Frame { origin: "kalshi", channel: "rest/markets" };
+const FRAME: Frame<'static> = Frame { origin: "kalshi", channel: "rest/markets", account: "" };
 
 fn page_message() -> Message {
     Message::named("kalshi.catalog_page").expect("declared in rows/sources/kalshi.json")
@@ -183,20 +184,27 @@ fn the_declared_kalshi_market_states_what_the_hand_reader_states() {
     assert!(compared > hand.len());
 }
 
-/// Every parameter is cited to the bytes it was read from: slicing the payload at its span
-/// gives the token that parameter's value is the reading of.
-#[test]
-fn every_declared_parameter_cites_its_own_token() {
-    let payload = catalog_page();
-    let stated = message::read(page_message(), FRAME, &payload).expect("declared");
+/// The parameters an event states, where it states its terms as parameters.
+fn stated_params(event: &Event) -> Option<&Vec<Param>> {
+    if let Event::ListingDeclared { params, .. }
+    | Event::AgreementTerms { params, .. }
+    | Event::AccountTerms { params, .. } = event
+    {
+        Some(params)
+    } else {
+        None
+    }
+}
+
+/// Every parameter of every statement is cited to the bytes it was read from: slicing the
+/// payload at its span gives the token that parameter's value is the reading of. Returns how
+/// many parameters were checked.
+fn each_parameter_cites_its_own_token(payload: &[u8], stated: &Stated, frame: Frame<'_>) -> usize {
     assert_eq!(stated.events.len(), stated.cited.len());
     let mut cited = 0usize;
     for (event, citation) in stated.events.iter().zip(&stated.cited) {
-        assert_eq!((citation.origin.as_str(), citation.venue), ("kalshi", "kalshi"));
-        assert_eq!(citation.channel, "rest/markets");
-        let Event::ListingDeclared { params, .. } = event else {
-            continue;
-        };
+        assert_eq!((citation.origin.as_str(), citation.channel.as_str()), (frame.origin, frame.channel));
+        let params = stated_params(event).expect("a declared record states parameters");
         assert_eq!(params.len(), citation.spans.len());
         for (param, spans) in params.iter().zip(&citation.spans) {
             let [(start, stop)] = spans.as_slice() else {
@@ -225,13 +233,146 @@ fn every_declared_parameter_cites_its_own_token() {
                 }
                 ParamValue::Instant { .. } => assert!(!token.is_empty(), "{at}"),
                 ParamValue::Asset { .. } | ParamValue::Legs { .. } => {
-                    panic!("{at}: no declared Kalshi market field is an asset or a leg list")
+                    panic!("{at}: no field declared here is an asset or a leg list")
                 }
             }
             cited += 1;
         }
     }
+    cited
+}
+
+#[test]
+fn every_declared_parameter_cites_its_own_token() {
+    let payload = catalog_page();
+    let stated = message::read(page_message(), FRAME, &payload).expect("declared");
+    assert!(stated.events.iter().all(|event| matches!(event, Event::ListingDeclared { .. })));
+    let cited = each_parameter_cites_its_own_token(&payload, &stated, FRAME);
     assert!(cited > stated.events.len());
+}
+
+/// A page of archived positions, written the way the cited schema (kalshi_openapi c0d6c41f,
+/// MarketPosition and EventPosition) states it; constructed, not recorded, because the
+/// recorded pages are an account's. The tape's pages are compared with the hand reader they
+/// replace by the census, not here.
+const ARCHIVED_POSITIONS: &[u8] = br#"{"cursor":"","market_positions":[{"ticker":"KXHIGHNY-26DEC12-B45.5","exchange_index":1,"total_traded_dollars":"12.3400","position_fp":"0.00","market_exposure_dollars":"0.0000","realized_pnl_dollars":"-1.2500","fees_paid_dollars":"0.1700","last_updated_ts":"2026-12-12T21:05:00.123456Z","netting_enabled":true}],"event_positions":[{"event_ticker":"KXHIGHNY-26DEC12","total_cost_dollars":"12.3400","total_cost_shares_fp":"20.00","event_exposure_dollars":"0.0000","realized_pnl_dollars":"-1.2500","fees_paid_dollars":"0.1700"}]}"#;
+
+fn decimal(name: &str, written: &str) -> Param {
+    Param {
+        quantity: Quantity::of(Scoped::of(b"term", name.as_bytes())),
+        value: ParamValue::Scalar { value: codec::num::read_q(written.as_bytes()).expect("decimal") },
+    }
+}
+
+/// The archived positions page is read by the declared message its channel is bound to, as
+/// account terms of the frame's account, each record the venue's whole statement of its
+/// position, every field the schema defines stated and cited.
+#[test]
+fn archived_positions_are_account_terms_stating_every_field_of_the_schema() {
+    let frame = Frame { origin: "kalshi", channel: "rest/historical_positions", account: "acct" };
+    let codecs = codec::declared().expect("declarations");
+    let (reader, _) = codecs.reader(frame.origin, frame.channel).expect("bound");
+    assert_eq!(reader.name(), "kalshi.archived_positions");
+    let message = Message::named("kalshi.archived_positions").expect("declared");
+    let stated = message::read(message, frame, ARCHIVED_POSITIONS).expect("read");
+    assert_eq!(each_parameter_cites_its_own_token(ARCHIVED_POSITIONS, &stated, frame), 13);
+    let [market, event] = stated.events.as_slice() else {
+        panic!("one market position and one event position");
+    };
+    let Event::AccountTerms { replace_scope, origin, account, scope, params } = market else {
+        panic!("a market position is account terms");
+    };
+    assert!(*replace_scope);
+    assert_eq!((origin.as_str(), account.as_str()), ("kalshi", "acct"));
+    assert!(*scope == Agreement::of(Scoped::of(b"kalshi archived position", b"KXHIGHNY-26DEC12-B45.5")));
+    for expected in [
+        decimal("position", "0.00"),
+        decimal("exposure", "0.0000"),
+        decimal("realized_pnl", "-1.2500"),
+        decimal("fees_paid", "0.1700"),
+        decimal("total_traded", "12.3400"),
+        decimal("exchange_index", "1"),
+    ] {
+        assert!(params.contains(&expected), "{}", name(&expected));
+    }
+    let mut names: Vec<String> = params.iter().map(name).collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "exchange_index",
+            "exposure",
+            "fees_paid",
+            "last_updated",
+            "netting_enabled",
+            "position",
+            "realized_pnl",
+            "total_traded"
+        ]
+    );
+    let Event::AccountTerms { replace_scope, scope, params, .. } = event else {
+        panic!("an event position is account terms");
+    };
+    assert!(*replace_scope);
+    assert!(*scope == Agreement::of(Scoped::of(b"kalshi archived event", b"KXHIGHNY-26DEC12")));
+    for expected in [
+        decimal("exposure", "0.0000"),
+        decimal("realized_pnl", "-1.2500"),
+        decimal("fees_paid", "0.1700"),
+        decimal("total_cost", "12.3400"),
+        decimal("total_cost_shares", "20.00"),
+    ] {
+        assert!(params.contains(&expected), "{}", name(&expected));
+    }
+    assert_eq!(params.len(), 5);
+    // Through the bindings, as a tape is read: the same statements.
+    let decoded = codec::declared_frame(frame.origin, frame.channel, frame.account, 1, ARCHIVED_POSITIONS)
+        .expect("decoded");
+    let terms: Vec<&Event> =
+        decoded.iter().filter(|event| matches!(event, Event::AccountTerms { .. })).collect();
+    assert_eq!(terms.len(), 2);
+    assert!(message::read(message, frame, br#"{"cursor":""}"#).is_err());
+}
+
+/// Every record and every message a declaration states cites a passage of an archived document:
+/// the file is there, its bytes have the cited digest, and the passage's first text is in it
+/// with its last text after it.
+#[test]
+fn every_declared_record_and_message_cites_a_passage_of_an_archived_document() {
+    let rows = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows");
+    let mut checked = 0usize;
+    for entry in std::fs::read_dir(rows.join("sources")).expect("listing") {
+        let path = entry.expect("entry").path();
+        if path.extension().is_none_or(|x| x != "json") {
+            continue;
+        }
+        let doc: Value = serde_json::from_slice(&std::fs::read(&path).expect("read")).expect("json");
+        let stated = ["records", "messages"]
+            .iter()
+            .filter_map(|key| doc.get(*key).and_then(Value::as_object))
+            .flat_map(|map| map.iter());
+        for (name, statement) in stated {
+            let citations = statement["provenance"].as_array().expect("provenance");
+            assert!(!citations.is_empty(), "{name}");
+            for citation in citations {
+                let field = |key: &str| citation[key].as_str().expect("a citation's text");
+                let bytes = std::fs::read(rows.join("evidence").join(field("file"))).expect("cited file");
+                let digest = String::from_utf8(view::source::sha256_digest(&bytes).lower_hex())
+                    .expect("hex");
+                assert_eq!(digest, field("sha256"), "{name}");
+                let at = |text: &str, from: usize| {
+                    bytes[from..]
+                        .windows(text.len())
+                        .position(|window| window == text.as_bytes())
+                        .map(|offset| from + offset)
+                };
+                let first = at(field("from"), 0).expect("the passage's first text");
+                assert!(at(field("through"), first).is_some(), "{name}: the passage's last text");
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked > 0);
 }
 
 /// A token that is not encoded as declared is kept as it is written, under the declared name.

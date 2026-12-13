@@ -35,11 +35,13 @@ mod generated {
 
 pub use generated::Message;
 
-/// The frame a message arrived as.
+/// The frame a message arrived as: who fetched it, on what channel, and the account the
+/// connection is signed in as (empty for a public one).
 #[derive(Clone, Copy, Debug)]
 pub struct Frame<'a> {
     pub origin: &'a str,
     pub channel: &'a str,
+    pub account: &'a str,
 }
 
 /// A run of a payload's bytes: its first, and one past its last.
@@ -314,5 +316,19 @@ impl<'f> Statement<'f> {
     pub fn agreement_terms(mut self, out: &mut Stated) {
         out.cited.push(self.cited());
         out.events.push(Event::AgreementTerms { agreement: self.subject(), params: self.params });
+    }
+
+    /// End the statement as terms of the frame's account at the venue, scoped by the subject.
+    /// `whole` where the record is the venue's whole statement of that scope, so that a
+    /// quantity it no longer states is withdrawn.
+    pub fn account_terms(mut self, whole: bool, out: &mut Stated) {
+        out.cited.push(self.cited());
+        out.events.push(Event::AccountTerms {
+            replace_scope: whole,
+            origin: self.venue.to_owned(),
+            account: self.frame.account.to_owned(),
+            scope: self.subject(),
+            params: self.params,
+        });
     }
 }
