@@ -6,7 +6,7 @@ use exact::{
     amount::Rounding,
     fees::FillTerm,
     funding::{fill_debit, spot_exchange, AwardFunding},
-    num::{Cmp, Q},
+    num::Q,
     opt::Opt,
     schema::{BookLevel, Side},
 };
@@ -149,16 +149,4 @@ impl Venue {
         Ok(None)
     }
 
-    /// What one unit pays a holder of the short side when a unit of the long
-    /// side is awarded `long`. Only a claim with a fixed full payout has one.
-    pub fn short_pay(&self, long: &Q) -> Option<Q> {
-        let Self::Claim(terms) = self else {
-            return None;
-        };
-        let Ok(full) = terms.binary_unit() else {
-            return None;
-        };
-        let short = full.sub(long);
-        (short.compare(&Q::zero()) != Cmp::Less).then_some(short)
-    }
 }

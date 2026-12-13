@@ -98,7 +98,7 @@ impl Default for Held {
 
 struct Applied {
     outcome: Key,
-    pay: Q,
+    pay: Option<Q>,
     short_pay: Option<Q>,
     held: BTreeMap<Coordinate, Held>,
 }
@@ -248,24 +248,29 @@ impl Table {
             }
             Kind::Settled {
                 outcome,
-                pay,
-                short_pay,
+                long,
+                short,
                 preliminary,
                 ..
             } => {
                 if *preliminary {
                     return;
                 }
+                // One unit's award on each side, under the cited terms.
+                let unit = |award: &Option<Box<reading::outcome::Award>>| {
+                    award.as_ref().map(|award| award.amount.clone())
+                };
+                let (pay, short_pay) = (unit(long), unit(short));
                 let Some(held) = self.held.remove(outcome) else {
                     return;
                 };
-                self.award(&held, pay, short_pay.as_ref(), false);
+                self.award(&held, pay.as_ref(), short_pay.as_ref(), false);
                 self.applied.insert(
                     label.id,
                     Applied {
                         outcome: outcome.clone(),
-                        pay: pay.clone(),
-                        short_pay: short_pay.clone(),
+                        pay,
+                        short_pay,
                         held,
                     },
                 );
@@ -280,7 +285,7 @@ impl Table {
                 else {
                     return;
                 };
-                self.award(&held, &pay, short_pay.as_ref(), true);
+                self.award(&held, pay.as_ref(), short_pay.as_ref(), true);
                 let open = self.held.entry(outcome).or_default();
                 for (at, back) in held {
                     let slot = open.entry(at).or_default();
@@ -294,21 +299,24 @@ impl Table {
     }
 
     /// Credit, or take back, a final award over everything held on a listing.
-    /// A short side with no stated award stays unsettled in the counts.
+    /// A side with no stated award stays unsettled in the counts.
     fn award(
         &mut self,
         held: &BTreeMap<Coordinate, Held>,
-        pay: &Q,
+        pay: Option<&Q>,
         short_pay: Option<&Q>,
         undo: bool,
     ) {
         for (at, h) in held {
-            let short = match (h.short.is_zero(), short_pay) {
-                (true, _) => Q::zero(),
-                (false, Some(unit)) => h.short.mul(unit),
-                (false, None) => continue,
+            let side = |quantity: &Q, unit: Option<&Q>| match (quantity.is_zero(), unit) {
+                (true, _) => Some(Q::zero()),
+                (false, Some(unit)) => Some(quantity.mul(unit)),
+                (false, None) => None,
             };
-            let realized = h.cash.add(&h.long.mul(pay)).add(&short);
+            let (Some(long), Some(short)) = (side(&h.long, pay), side(&h.short, short_pay)) else {
+                continue;
+            };
+            let realized = h.cash.add(&long).add(&short);
             let quantity = h.long.add(&h.short);
             let cell = self.cells.entry(at.clone()).or_default();
             if undo {

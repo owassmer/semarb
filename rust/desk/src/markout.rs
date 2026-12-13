@@ -20,10 +20,11 @@ use cash::Venue;
 use exact::{
     name::Agreement,
     num::{Cmp, PosQ, Q},
-    schema::{BookLevel, FixBasis, Side},
+    schema::{BookLevel, Side},
 };
 use intake::{admission::LimitMode, execution::DecisionKey, order_wire::format_ratio};
 use latency::Routes;
+use reading::outcome::{Award, Compiler};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -178,13 +179,14 @@ pub enum Kind {
     Settled {
         outcome: Key,
         grade: String,
-        /// What one unit of the long side is paid, in the fix's own unit.
+        /// The fix in its own unit, as the venue stated it.
         pay: Q,
-        /// What one unit of the short side is paid, where the claim has a
-        /// fixed full payout.
-        short_pay: Option<Q>,
-        basis: Option<FixBasis>,
-        determined: Stamp,
+        /// What the listing's cited settlement terms award one unit held on
+        /// each side at this grade: asset, amount, basis, determination and
+        /// payment schedule. Absent where those terms did not compile or do
+        /// not award that side.
+        long: Option<Box<Award>>,
+        short: Option<Box<Award>>,
         preliminary: bool,
     },
     Retracted {
@@ -496,12 +498,12 @@ pub struct Fold {
     // which venue order carries which action.
     registered: BTreeMap<String, (Market, ActionId)>,
     orders: BTreeMap<(String, String), (Market, ActionId)>,
-    // An origin each listing's actions were issued on.
-    listed: BTreeMap<Key, String>,
     // One public outcome reference per scope, never a copy per price or lot.
     pending: BTreeMap<Key, BTreeMap<u64, ActionId>>,
     last_grade: BTreeMap<Key, (String, Q, bool, bool)>,
     notice: BTreeMap<Key, Vec<(ActionId, LabelId)>>,
+    // The cited settlement terms of each listing, compiled once per source.
+    compiler: Compiler,
     /// Books no action was issued on, by reason.
     pub refusals: BTreeMap<String, u64>,
     /// Labels and awards the venue's terms did not price, by reason.
@@ -521,10 +523,10 @@ impl Fold {
             live: BTreeSet::new(),
             registered: BTreeMap::new(),
             orders: BTreeMap::new(),
-            listed: BTreeMap::new(),
             pending: BTreeMap::new(),
             last_grade: BTreeMap::new(),
             notice: BTreeMap::new(),
+            compiler: Compiler::default(),
             refusals: BTreeMap::new(),
             unpriced: BTreeMap::new(),
         })
@@ -692,13 +694,24 @@ impl Fold {
             return;
         }
         let pay = fix.unit.quantity(&fix.value);
-        let short_pay = match self.terms(view, listing) {
-            Ok(venue) => venue.short_pay(&pay),
-            Err(reason) => {
-                *self.unpriced.entry(reason).or_default() += 1;
-                None
-            }
+        let settlement = match view.listing(listing) {
+            Some(declared) => self.compiler.compile(view, &declared),
+            None => Err("no declaration".into()),
         };
+        let mut awards = [Side::Buy, Side::Sell].map(|side| {
+            let award = settlement
+                .as_ref()
+                .map_err(Clone::clone)
+                .and_then(|terms| terms.observed(fix, side, &Q::one()));
+            match award {
+                Ok(award) => Some(Box::new(award)),
+                Err(reason) => {
+                    *self.unpriced.entry(reason).or_default() += 1;
+                    None
+                }
+            }
+        });
+        let (long, short) = (awards[0].take(), awards[1].take());
         for id in ids {
             let row = label(
                 id,
@@ -706,12 +719,8 @@ impl Fold {
                     outcome: key.clone(),
                     grade: fix.label.clone(),
                     pay: pay.clone(),
-                    short_pay: short_pay.clone(),
-                    basis: fix.basis,
-                    determined: Stamp {
-                        wall_ns: fix.stamp.wall_ns,
-                        monotonic_ns: fix.stamp.monotonic_ns,
-                    },
+                    long: long.clone(),
+                    short: short.clone(),
                     preliminary: fix.preliminary,
                 },
                 cut,
@@ -725,15 +734,6 @@ impl Fold {
                 .push((id, row.id));
             out.push(Emitted::Label(Box::new(row)));
         }
-    }
-    /// The venue's terms for a listing at the view's cut, on an origin its
-    /// actions were issued on. An award belongs to the listing, not to a route.
-    fn terms(&self, view: &View, listing: &Agreement) -> Result<Venue, String> {
-        let origin = self
-            .listed
-            .get(&scoped_key(listing.id()))
-            .ok_or("no observed market for the listing")?;
-        Self::venue(view, origin, listing).and_then(|resolved| resolved.0)
     }
     /// The one account on an origin whose terms the view holds, or none.
     /// A venue that charges by account tier prices an order only for an
@@ -821,7 +821,6 @@ impl Fold {
             }
         };
         w.lot = Some(lot.clone());
-        self.listed.entry(key.1.clone()).or_insert_with(|| key.0.clone());
         for side in [Side::Buy, Side::Sell] {
             if side == Side::Sell && !sell {
                 continue;
