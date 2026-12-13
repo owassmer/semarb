@@ -406,8 +406,12 @@ def stage(host, sha: str) -> dict:
     verdict = json.loads(ci('--release-gate', '--status', sha, '--json'))
     if verdict.get('state') != 'done' or verdict['verdict'].get('exit_code') != 0:
         raise SystemExit(f'no passing release-gate verdict for {sha}')
+    # Every binary is queued before any is waited for, so the runner builds them one after
+    # another instead of taking other work between them.
     for binary in host['binaries']:
-        ci('build', binary['name'], sha, '-p', binary['package'])
+        ci('build', binary['name'], sha, '-p', binary['package'], '--priority', '0', '--detach')
+    for binary in host['binaries']:
+        ci('build', binary['name'], sha, '-p', binary['package'], '--priority', '0')
     # The gate writes the manifest with this file's own definition of it.
     assemble = inspect.getsource(manifest) + ASSEMBLE
     assembled = json.loads(on_gate(host, assemble, json.dumps(host), sha))
