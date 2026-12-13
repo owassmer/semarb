@@ -784,64 +784,7 @@ struct CompactJob {
     path: PathBuf,
 }
 
-/// Writer-local compare point, not an admission proof. A fresh process or
-/// recovery must establish its own Began, Word and decision. A new decision
-/// supersedes even when it has no selected legs. Market observations never
-/// substitute for an epoch, and by themselves do not invalidate one.
-#[derive(Default)]
-struct DecisionEpoch {
-    began: Option<Seq>,
-    word: Option<Seq>,
-    latest: Option<Seq>,
-    clients: std::collections::BTreeSet<(String, String, String)>,
-}
-
-impl DecisionEpoch {
-    fn observe(&mut self, env: &Envelope) {
-        match &env.record {
-            Record::Began { .. } => {
-                *self = Self {
-                    began: Some(env.seq),
-                    ..Self::default()
-                }
-            }
-            Record::Word { .. } => {
-                self.word = self.began.map(|_| env.seq);
-                self.latest = None;
-                self.clients.clear();
-            }
-            Record::Stopped { .. } => *self = Self::default(),
-            Record::EconomicDecision { cut, schema, .. } => {
-                self.clients.clear();
-                self.latest = if self.word.is_some_and(|w| w < *cut)
-                    && *cut <= env.seq
-                    && matches!(
-                        *schema,
-                        crate::record::ECONOMIC_INLINE_SCHEMA | crate::record::ECONOMIC_BLOB_SCHEMA
-                    ) {
-                    Some(env.seq)
-                } else {
-                    None
-                };
-            }
-            Record::OrderIntent {
-                origin,
-                account,
-                client_order_id,
-                ..
-            } => {
-                if self.latest.is_some() {
-                    self.clients
-                        .insert((origin.clone(), account.clone(), client_order_id.clone()));
-                }
-            }
-            Record::Frame { .. } | Record::Forecast { .. } | Record::OrderOutcome { .. } => {}
-        }
-    }
-}
-
 struct Inner {
-    epoch: DecisionEpoch,
     dir: PathBuf,
     config: TapeConfig,
     next_seq: Seq,
@@ -960,7 +903,6 @@ impl TapeWriter {
             None
         };
         let inner = Arc::new(Mutex::new(Inner {
-            epoch: DecisionEpoch::default(),
             dir: dir.to_path_buf(),
             config,
             next_seq: recov.next_seq,
@@ -1120,7 +1062,6 @@ impl TapeWriter {
         let _ = guard.market_writer.take();
         let _ = guard.retention_writer.take();
         let recov = scan_and_recover_dir(&guard.dir)?;
-        guard.epoch = DecisionEpoch::default();
         guard.next_seq = recov.next_seq;
         guard.ledger_segment_index = recov.next_ledger_index;
         guard.market_segment_index = recov.next_market_index;
@@ -1256,7 +1197,6 @@ impl TapeWriter {
                     return Err(err);
                 }
             };
-            guard.epoch.observe(&env);
             guard.next_seq = env.seq.next();
             match class {
                 StorageClass::Permanent => guard.open_ledger_runs.insert_seq(env.seq),
@@ -1362,49 +1302,6 @@ impl TapeWriter {
             }
         }
         Ok(())
-    }
-
-    /// Compare the physical decision at WAL linearization, not the global
-    /// record count. No pin, write or sequence advance on supersession.
-    pub fn append_intent_with_decision(
-        &self,
-        record: Record,
-        deps: &[Seq],
-        expected: Seq,
-    ) -> io::Result<Option<Envelope>> {
-        let Record::OrderIntent {
-            origin,
-            account,
-            client_order_id,
-            ..
-        } = &record
-        else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "decision requires order intent",
-            ));
-        };
-        if deps.iter().filter(|d| **d == expected).count() != 1 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "decision pin missing or repeated",
-            ));
-        }
-        let mut front=self.ordered()?;
-        let guard = self.inner.lock().expect("tape mutex poisoned");
-        guard.ensure_writable()?;
-        if guard.epoch.latest != Some(expected)
-            || guard.epoch.clients.contains(&(
-                origin.clone(),
-                account.clone(),
-                client_order_id.clone(),
-            ))
-        {
-            return Ok(None);
-        }
-        let env=Self::append_locked(guard, record, StorageClass::Permanent, true, deps, None)?;
-        if let Some(f)=&mut front {f.committed(&env)?;}
-        Ok(Some(env))
     }
 
     fn append_inner(
@@ -1573,7 +1470,6 @@ impl TapeWriter {
         };
 
         // Advance sequence strictly AFTER write/flush/fsync succeeds.
-        guard.epoch.observe(&env);
         guard.next_seq = env.seq.next();
         if durable {
             guard.durable_watermark = Some(env.seq);
@@ -1991,7 +1887,6 @@ impl TapeWriter {
             let closed_idx = guard.ledger_segment_index;
             lw.append(&env)?;
             let receipt = lw.finish_receipt()?;
-            guard.epoch.observe(&env);
             guard.next_seq = env.seq.next();
             guard.durable_watermark = Some(env.seq);
             guard.open_ledger_runs.insert_seq(env.seq);
@@ -3330,136 +3225,6 @@ mod tests {
         assert_eq!(writer2.next_seq(), Seq(7));
         writer2.close("second run").expect("close2");
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn decision_wal_compare_is_atomic_across_publications_and_recovery() {
-        use crate::record::{EconomicBlobRef, ECONOMIC_BLOB_SCHEMA, ECONOMIC_INLINE_SCHEMA};
-        let dir = fresh_dir("decision-wal");
-        let w = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("open");
-        let began = || Record::Began {
-            run_id: 9,
-            monotonic_clock: crate::clock::MONOTONIC_CLOCK.into(),
-            binary_sha256: [1; 32],
-        };
-        let word = || Record::Word {
-            said: "test".into(),
-            at: "test".into(),
-            given_in: "test".into(),
-            acting: vec!["origin".into()],
-            withdrawn_bound: None,
-        };
-        let intent = |id: &str| Record::OrderIntent {
-            client_order_id: id.into(),
-            origin: "origin".into(),
-            account: "acct".into(),
-            asset: "USD".into(),
-            worst_debit: "1".into(),
-            worst_loss: "1".into(),
-            deadline_monotonic_ns: 100,
-            payload: b"{}".to_vec(),
-        };
-        let decision = |cut| Record::EconomicDecision {
-            cut,
-            schema: ECONOMIC_INLINE_SCHEMA,
-            payload: b"{}".to_vec(),
-        };
-        w.append_durable(began()).expect("begin");
-        w.append_durable(word()).expect("word");
-        let first = w.append_durable(decision(w.next_seq())).expect("first").seq;
-        w.append_with_class(rolling_frame("unrelated", 1), StorageClass::Rolling)
-            .expect("market");
-        assert!(w
-            .append_intent_with_decision(intent("a"), &[first, first], first)
-            .is_err());
-        assert!(w
-            .append_intent_with_decision(intent("a"), &[first, w.next_seq()], first)
-            .is_err());
-        assert!(w
-            .append_intent_with_decision(word(), &[first], first)
-            .is_err());
-        assert!(w
-            .append_intent_with_decision(intent("a"), &[first], first)
-            .unwrap()
-            .is_some());
-        let before = w.next_seq();
-        assert!(w
-            .append_intent_with_decision(intent("a"), &[first], first)
-            .unwrap()
-            .is_none());
-        assert_eq!(w.next_seq(), before);
-        let blob = Record::EconomicDecision {
-            cut: before,
-            schema: ECONOMIC_BLOB_SCHEMA,
-            payload: EconomicBlobRef {
-                sha256: [4; 32],
-                bytes: 123,
-            }
-            .encode(),
-        };
-        w.append_batch_stamped(vec![(now(), blob, StorageClass::Permanent)])
-            .expect("publish");
-        let unchanged = w.next_seq();
-        let watermark = w.durable_contiguous_watermark();
-        assert!(w
-            .append_intent_with_decision(intent("b"), &[first], first)
-            .unwrap()
-            .is_none());
-        assert_eq!(w.next_seq(), unchanged);
-        assert_eq!(w.durable_contiguous_watermark(), watermark);
-        assert!(w
-            .append_intent_with_decision(intent("b"), &[before], before)
-            .unwrap()
-            .is_some());
-        let gate = Arc::new(std::sync::Barrier::new(2));
-        let t = gate.clone();
-        let other = w.clone();
-        let worker = std::thread::spawn(move || {
-            t.wait();
-            other.append_durable(decision(unchanged)).unwrap().seq
-        });
-        gate.wait();
-        let result = w
-            .append_intent_with_decision(intent("race"), &[before], before)
-            .unwrap();
-        let next = worker.join().expect("join");
-        if let Some(env) = result {
-            assert!(env.seq < next);
-        }
-        assert!(w
-            .append_intent_with_decision(intent("late"), &[before], before)
-            .unwrap()
-            .is_none());
-        w.append_durable(word()).expect("changed word");
-        assert!(w
-            .append_intent_with_decision(intent("d"), &[next], next)
-            .unwrap()
-            .is_none());
-        let new = w.append_durable(decision(w.next_seq())).unwrap().seq;
-        w.append_durable(began()).expect("new epoch");
-        assert!(w
-            .append_intent_with_decision(intent("d"), &[new], new)
-            .unwrap()
-            .is_none());
-        w.append_durable(word()).unwrap();
-        let last = w.append_durable(decision(w.next_seq())).unwrap().seq;
-        w.inner.lock().unwrap().needs_recovery = true;
-        assert!(w
-            .append_intent_with_decision(intent("d"), &[last], last)
-            .is_err());
-        w.recover().unwrap();
-        assert!(w
-            .append_intent_with_decision(intent("d"), &[last], last)
-            .unwrap()
-            .is_none());
-        w.close("stop").unwrap();
-        let again = TapeWriter::open(&dir, TapeConfig::unbounded()).unwrap();
-        assert!(again
-            .append_intent_with_decision(intent("d"), &[last], last)
-            .unwrap()
-            .is_none());
-        again.close("done").unwrap();
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
