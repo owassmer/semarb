@@ -2553,6 +2553,24 @@ pub fn decode_venue_terms(bytes: &[u8]) -> Result<Vec<Event>, DecodeError> {
     Ok(events)
 }
 
+/// The venue terms this build's declarations state (`rows/sources`, compiled in), in the order
+/// of their files: what a test or fixture puts in a view to stand for the build's declarations.
+/// A tape is read by the terms it recorded.
+pub fn declared_terms() -> Result<&'static [Event], DecodeError> {
+    static TERMS: std::sync::OnceLock<Result<Vec<Event>, DecodeError>> = std::sync::OnceLock::new();
+    TERMS
+        .get_or_init(|| {
+            let mut events = Vec::new();
+            for (_, payload) in crate::codecs::SOURCES {
+                events.extend(decode_venue_terms(payload)?);
+            }
+            Ok(events)
+        })
+        .as_ref()
+        .map(Vec::as_slice)
+        .map_err(Clone::clone)
+}
+
 /// Load and decode one venue term JSON file from disk.
 pub fn load_venue_terms_file(path: &Path) -> Result<Vec<Event>, DecodeError> {
     let bytes = fs::read(path).map_err(|err| {

@@ -428,3 +428,23 @@ fn what_a_record_holds_is_kept_as_written_or_refused_never_guessed() {
     assert_eq!(event_of(b"T"), b"E");
     assert_eq!(event_of(b"U"), b"E2");
 }
+
+/// The terms the build's declarations state are the terms its checkout's rows/sources state,
+/// file by file: the compiled-in declarations are those files.
+#[test]
+fn the_declared_terms_are_the_checkouts_declarations() {
+    let dir = codec::terms::locate_sources_dir().expect("rows/sources");
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .expect("listing")
+        .map(|entry| entry.expect("entry").path())
+        .filter(|path| path.extension().is_some_and(|x| x == "json"))
+        .collect();
+    paths.sort();
+    let mut from_disk = Vec::new();
+    for path in paths {
+        from_disk.extend(codec::terms::decode_venue_terms(&std::fs::read(path).expect("read")).expect("terms"));
+    }
+    let declared = codec::terms::declared_terms().expect("declared");
+    assert!(!declared.is_empty());
+    assert!(declared == from_disk.as_slice());
+}
