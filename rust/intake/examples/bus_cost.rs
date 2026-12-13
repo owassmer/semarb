@@ -14,16 +14,21 @@
 //! - the bytes of a step, which is what sizes the ring;
 //! - the delay from a receipt's recorded arrival to the fold holding it, and to the follower
 //!   holding it, had the recording's own arrival times been served one at a time at the
-//!   measured service times. That last figure is computed from the two measured series; it is
-//!   not a timing of a live run.
+//!   measured service times. That last figure is computed online from the two measured series; it
+//!   is not a timing of a live run.
+//!
+//! All series use bounded-memory log-linear histograms (exact below 512, <= 0.39% upper-bound
+//! quantization error above, exact count/sum/max) and bounded sliding arrival windows so long
+//! recordings (tens of millions of receipts) never exhaust host memory.
 //!
 //! Service times are wall-clock on the thread that did the work, so a host that deschedules the
 //! thread shows in the tail: run it on idle cores. The CPU-time mean does not have that defect.
 
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 
 use intake::bus::{Followed, Follower, Publisher, Replica};
 use intake::Fold;
@@ -32,64 +37,273 @@ use tape::record::Record;
 use tape::store::TapeReader;
 use view::Op;
 
-/// The value at `per_mille` thousandths of the way through `sorted`.
-fn at(sorted: &[u64], per_mille: usize) -> u64 {
-    match sorted.len().checked_sub(1) {
-        Some(last) => sorted[(last * per_mille).div_ceil(1000)],
-        None => 0,
+const SUB_BITS: u32 = 8;
+const SUB_COUNT: usize = 1 << SUB_BITS;
+const LINEAR_LIMIT: u64 = 1 << (SUB_BITS + 1);
+const LINEAR_BUCKETS: usize = 1 << (SUB_BITS + 1);
+
+/// Bounded-memory log-linear histogram covering `0..=u64::MAX` in at most 14,592 buckets
+/// (~114 KiB worst case, ~54 KiB for typical nanosecond series). Values below 512 are exact;
+/// larger values use 256 sub-buckets per power-of-two octave (<= 0.39% upper-bound error), while
+/// `count`, `sum`, and `max` remain exact.
+#[derive(Default)]
+struct Hist {
+    buckets: Vec<u64>,
+    count: u64,
+    sum: u128,
+    max: u64,
+}
+
+impl Hist {
+    fn bucket_index(v: u64) -> usize {
+        if v < LINEAR_LIMIT {
+            return usize::try_from(v).expect("below linear limit fits usize");
+        }
+        let msb = 63 - v.leading_zeros();
+        let shift = msb - SUB_BITS;
+        let octave = usize::try_from(shift - 1).expect("octave fits usize");
+        let sub = usize::try_from((v >> shift) & 0xff).expect("8-bit sub-bucket fits usize");
+        LINEAR_BUCKETS + octave * SUB_COUNT + sub
+    }
+
+    fn bucket_upper(idx: usize) -> u64 {
+        if idx < LINEAR_BUCKETS {
+            return u64::try_from(idx).expect("linear bucket fits u64");
+        }
+        let rel = idx - LINEAR_BUCKETS;
+        let shift = u32::try_from(rel / SUB_COUNT + 1).expect("shift <= 55");
+        let sub = u64::try_from(rel % SUB_COUNT).expect("sub < 256");
+        let base = u64::try_from(SUB_COUNT).expect("256 fits u64");
+        let lo = (base + sub) << shift;
+        let mask = (1u64 << shift) - 1;
+        lo | mask
+    }
+
+    fn record(&mut self, value: u64) {
+        let idx = Self::bucket_index(value);
+        if idx >= self.buckets.len() {
+            let next_len = ((idx / SUB_COUNT) + 1) * SUB_COUNT;
+            self.buckets.resize(next_len, 0);
+        }
+        self.buckets[idx] += 1;
+        self.count += 1;
+        self.sum += u128::from(value);
+        if value > self.max {
+            self.max = value;
+        }
+    }
+
+    fn count(&self) -> u64 {
+        self.count
+    }
+
+    fn sum(&self) -> u128 {
+        self.sum
+    }
+
+    /// Value at `per_mille` thousandths through the sorted series (upper end of its bucket,
+    /// clamped to the exact observed `max`).
+    fn at(&self, per_mille: u64) -> u64 {
+        let Some(last) = self.count.checked_sub(1) else {
+            return 0;
+        };
+        if per_mille >= 1000 {
+            return self.max;
+        }
+        let target_idx = (u128::from(last) * u128::from(per_mille)).div_ceil(1000);
+        let target_rank = target_idx + 1;
+        let mut seen = 0u128;
+        for (idx, &n) in self.buckets.iter().enumerate() {
+            if n == 0 {
+                continue;
+            }
+            seen += u128::from(n);
+            if seen >= target_rank {
+                return Self::bucket_upper(idx).min(self.max);
+            }
+        }
+        self.max
     }
 }
 
-fn line(name: &str, samples: &mut [u64]) {
-    samples.sort_unstable();
+fn line(name: &str, hist: &Hist) {
     println!(
         "{name:<44} n={:<10} p50={:<9} p99={:<9} p99.9={:<10} max={}",
-        samples.len(),
-        at(samples, 500),
-        at(samples, 990),
-        at(samples, 999),
-        at(samples, 1000),
+        hist.count(),
+        hist.at(500),
+        hist.at(990),
+        hist.at(999),
+        hist.at(1000),
     );
 }
 
-/// The most receipts whose arrival stamps fall within any `window_ns` of each other. `sorted`
-/// is the stamps in time order (readers stamp before the sequencer orders, so sequence order
-/// is not quite time order).
-fn busiest(sorted: &[u64], window_ns: u64) -> usize {
-    let mut most = 0;
-    let mut from = 0;
-    for (to, arrived) in sorted.iter().enumerate() {
-        while arrived - sorted[from] >= window_ns {
-            from += 1;
+const REORDER_HORIZON_NS: u64 = 10_000_000_000;
+const ONE_SECOND_NS: u64 = 1_000_000_000;
+const TEN_MILLIS_NS: u64 = 10_000_000;
+
+/// Streaming arrival-rate tracker with a bounded reorder heap (readers stamp before the
+/// sequencer orders, so sequence order is not quite time order).
+#[derive(Default)]
+struct ArrivalWindow {
+    heap: BinaryHeap<Reverse<u64>>,
+    has_seen: bool,
+    first_ts: u64,
+    last_ts: u64,
+    has_emitted: bool,
+    last_emitted: u64,
+    max_reorder_ns: u64,
+    late_beyond_horizon: u64,
+    w_1s: VecDeque<u64>,
+    best_1s: usize,
+    w_10ms: VecDeque<u64>,
+    best_10ms: usize,
+}
+
+impl ArrivalWindow {
+    fn push(&mut self, ts: u64) {
+        if !self.has_seen {
+            self.has_seen = true;
+            self.first_ts = ts;
+            self.last_ts = ts;
+        } else {
+            if ts < self.first_ts {
+                self.first_ts = ts;
+            }
+            if let Some(lag) = self.last_ts.checked_sub(ts) {
+                if lag > self.max_reorder_ns {
+                    self.max_reorder_ns = lag;
+                }
+            } else {
+                self.last_ts = ts;
+            }
         }
-        most = most.max(to + 1 - from);
+        if self.has_emitted && ts < self.last_emitted {
+            self.late_beyond_horizon += 1;
+        }
+        self.heap.push(Reverse(ts));
+        while let Some(&Reverse(oldest)) = self.heap.peek() {
+            if self
+                .last_ts
+                .checked_sub(oldest)
+                .is_some_and(|gap| gap >= REORDER_HORIZON_NS)
+            {
+                let _ = self.heap.pop();
+                self.emit(oldest);
+            } else {
+                break;
+            }
+        }
     }
-    most
+
+    fn emit(&mut self, ts: u64) {
+        self.has_emitted = true;
+        if ts > self.last_emitted {
+            self.last_emitted = ts;
+        }
+        while let Some(&front) = self.w_1s.front() {
+            if ts.checked_sub(front).is_some_and(|d| d >= ONE_SECOND_NS) {
+                let _ = self.w_1s.pop_front();
+            } else {
+                break;
+            }
+        }
+        self.w_1s.push_back(ts);
+        if self.w_1s.len() > self.best_1s {
+            self.best_1s = self.w_1s.len();
+        }
+        while let Some(&front) = self.w_10ms.front() {
+            if ts.checked_sub(front).is_some_and(|d| d >= TEN_MILLIS_NS) {
+                let _ = self.w_10ms.pop_front();
+            } else {
+                break;
+            }
+        }
+        self.w_10ms.push_back(ts);
+        if self.w_10ms.len() > self.best_10ms {
+            self.best_10ms = self.w_10ms.len();
+        }
+    }
+
+    fn finish(&mut self) {
+        while let Some(Reverse(ts)) = self.heap.pop() {
+            self.emit(ts);
+        }
+    }
+
+    fn span_ns(&self) -> u64 {
+        if self.has_seen {
+            self.last_ts - self.first_ts
+        } else {
+            0
+        }
+    }
 }
 
 /// `count` per second over `span_ns`, in whole units.
-fn per_second(count: u64, span_ns: u64) -> u64 {
-    let rate = u128::from(count) * 1_000_000_000 / u128::from(span_ns.max(1));
+fn per_second(count: u128, span_ns: u128) -> u64 {
+    let rate = count * 1_000_000_000 / span_ns.max(1);
     u64::try_from(rate).expect("a rate fits u64")
 }
 
-fn mean(total: u64, count: u64) -> u64 {
-    total / count.max(1)
+fn mean(total: u128, count: u64) -> u64 {
+    u64::try_from(total / u128::from(count.max(1))).expect("a mean fits u64")
 }
 
-/// Each receipt's delay from arrival to leaving a server that takes them one at a time, in
-/// arrival order, and takes `service[i]` for the i-th. Returns the delays and the departures.
-fn served(arrivals: &[u64], service: &[u64]) -> (Vec<u64>, Vec<u64>) {
-    let mut free_at = 0u64;
-    let mut delays = Vec::with_capacity(arrivals.len());
-    let mut departures = Vec::with_capacity(arrivals.len());
-    for (arrived, takes) in arrivals.iter().zip(service) {
-        let leaves = free_at.max(*arrived) + takes;
-        delays.push(leaves - arrived);
-        departures.push(leaves);
-        free_at = leaves;
+fn record_by_class(
+    by_class: &mut BTreeMap<String, BTreeMap<String, Hist>>,
+    origin: &str,
+    channel: &str,
+    value: u64,
+) {
+    if let Some(channels) = by_class.get_mut(origin) {
+        if let Some(hist) = channels.get_mut(channel) {
+            hist.record(value);
+            return;
+        }
+        let mut hist = Hist::default();
+        hist.record(value);
+        channels.insert(channel.to_owned(), hist);
+        return;
     }
-    (delays, departures)
+    let mut channels = BTreeMap::new();
+    let mut hist = Hist::default();
+    hist.record(value);
+    channels.insert(channel.to_owned(), hist);
+    by_class.insert(origin.to_owned(), channels);
+}
+
+fn record_inbound(inbound: &mut BTreeMap<String, Hist>, origin: &str, value: u64) {
+    if let Some(hist) = inbound.get_mut(origin) {
+        hist.record(value);
+        return;
+    }
+    let mut hist = Hist::default();
+    hist.record(value);
+    inbound.insert(origin.to_owned(), hist);
+}
+
+fn linux_rss_summary() -> Option<String> {
+    let Ok(text) = std::fs::read_to_string("/proc/self/status") else {
+        return None;
+    };
+    let mut hwm = None;
+    let mut rss = None;
+    for row in text.lines() {
+        let Some((key, val)) = row.split_once(':') else {
+            continue;
+        };
+        if key == "VmHWM" {
+            hwm = Some(val.trim().to_owned());
+        } else if key == "VmRSS" {
+            rss = Some(val.trim().to_owned());
+        }
+    }
+    match (rss, hwm) {
+        (Some(r), Some(h)) => Some(format!("rss={r}  peak_rss={h}")),
+        (Some(r), None) => Some(format!("rss={r}")),
+        (None, Some(h)) => Some(format!("peak_rss={h}")),
+        (None, None) => None,
+    }
 }
 
 fn main() {
@@ -99,7 +313,7 @@ fn main() {
         std::process::exit(2);
     };
     let ring_bytes: u64 = ring_bytes.parse().expect("RING_BYTES is a byte count");
-    let limit: Option<usize> = args.get(4).map(|n| n.parse().expect("RECEIPTS is a count"));
+    let limit: Option<u64> = args.get(4).map(|n| n.parse().expect("RECEIPTS is a count"));
     let ring = Path::new(ring).to_owned();
 
     let mut reader = TapeReader::open(Path::new(dir)).expect("open the tape");
@@ -114,17 +328,31 @@ fn main() {
     // not a wake-up. It reports how far it has got so the fold can stay within the ring of it.
     let applied = Arc::new(AtomicU64::new(first));
     let done = Arc::new(AtomicU64::new(u64::MAX));
+    let (timing_tx, timing_rx) = mpsc::channel::<(u64, u64, u64)>();
     let following = {
         let (applied, done, ring) = (Arc::clone(&applied), Arc::clone(&done), ring.clone());
         std::thread::spawn(move || {
             let mut follower =
                 Follower::attach(&ring, Replica::new(Some(blobs))).expect("attach to the ring");
-            let mut service = Vec::new();
+            let mut follow_service = Hist::default();
+            let mut to_follower = Hist::default();
+            let mut follow_free_at = 0u64;
             loop {
                 let began = clock::now().monotonic_ns;
                 match follower.poll() {
                     Ok(Followed::Step(step)) => {
-                        service.push(clock::now().monotonic_ns - began);
+                        let took = clock::now().monotonic_ns - began;
+                        follow_service.record(took);
+                        loop {
+                            let (seq, arrived, fold_leaves) =
+                                timing_rx.recv().expect("step timing from publisher");
+                            if seq == step.outcome.cut {
+                                let follow_leaves = follow_free_at.max(fold_leaves) + took;
+                                follow_free_at = follow_leaves;
+                                to_follower.record(follow_leaves - arrived);
+                                break;
+                            }
+                        }
                         applied.store(step.outcome.cut + 1, Ordering::Release);
                     }
                     Ok(Followed::Level) => {
@@ -133,26 +361,31 @@ fn main() {
                         }
                         std::hint::spin_loop();
                     }
-                    Ok(Followed::Gap { from, to }) => panic!("the follower was lapped: {from}..{to}"),
+                    Ok(Followed::Gap { from, to }) => {
+                        panic!("the follower was lapped: {from}..{to}")
+                    }
                     Err(stopped) => panic!("the follower stopped: {stopped:?}"),
                 }
             }
-            service
+            (follow_service, to_follower)
         })
     };
 
-    let mut arrivals = Vec::new();
-    let mut fold_service = Vec::new();
-    let mut by_class: BTreeMap<(String, String), Vec<u64>> = BTreeMap::new();
-    let mut step_bytes = Vec::new();
-    let mut inbound: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+    let mut receipts = 0u64;
+    let mut arrivals = ArrivalWindow::default();
+    let mut fold_service = Hist::default();
+    let mut to_view = Hist::default();
+    let mut fold_free_at = 0u64;
+    let mut by_class: BTreeMap<String, BTreeMap<String, Hist>> = BTreeMap::new();
+    let mut step_bytes = Hist::default();
+    let mut inbound: BTreeMap<String, Hist> = BTreeMap::new();
     let mut decode_errors = 0u64;
     let mut refused: BTreeMap<(String, String, String), u64> = BTreeMap::new();
-    let mut fold_cpu = 0u64;
+    let mut fold_cpu = 0u128;
     let mut next = first;
     let mut encoded = Vec::new();
     loop {
-        if limit.is_some_and(|limit| arrivals.len() >= limit) {
+        if limit.is_some_and(|cap| receipts >= cap) {
             break;
         }
         let Some(env) = reader.read_next().expect("read the tape") else {
@@ -161,7 +394,10 @@ fn main() {
         // The recording's rolling files can end before its ledger does: past that point the
         // tape is not what arrived, so the contiguous prefix is what is measured.
         if env.seq.0 != next {
-            println!("contiguous prefix ends before seq {} (next on tape {})", next, env.seq.0);
+            println!(
+                "contiguous prefix ends before seq {} (next on tape {})",
+                next, env.seq.0
+            );
             break;
         }
         next += 1;
@@ -169,32 +405,47 @@ fn main() {
         while env.seq.0 - applied.load(Ordering::Acquire) > 4096 {
             std::hint::spin_loop();
         }
-        let class = match &env.record {
-            Record::Frame { origin, channel, .. } => (origin.clone(), channel.clone()),
-            Record::Began { .. } => ("tape".to_owned(), "began".to_owned()),
-            Record::OrderIntent { .. } => ("tape".to_owned(), "order_intent".to_owned()),
-            Record::OrderOutcome { .. } => ("tape".to_owned(), "order_outcome".to_owned()),
-            Record::Forecast { .. } => ("tape".to_owned(), "forecast".to_owned()),
-            Record::EconomicDecision { .. } => ("tape".to_owned(), "economic_decision".to_owned()),
-            Record::Word { .. } => ("tape".to_owned(), "word".to_owned()),
-            Record::Stopped { .. } => ("tape".to_owned(), "stopped".to_owned()),
+        let (origin, channel): (&str, &str) = match &env.record {
+            Record::Frame {
+                origin, channel, ..
+            } => (origin.as_str(), channel.as_str()),
+            Record::Began { .. } => ("tape", "began"),
+            Record::OrderIntent { .. } => ("tape", "order_intent"),
+            Record::OrderOutcome { .. } => ("tape", "order_outcome"),
+            Record::Forecast { .. } => ("tape", "forecast"),
+            Record::EconomicDecision { .. } => ("tape", "economic_decision"),
+            Record::Word { .. } => ("tape", "word"),
+            Record::Stopped { .. } => ("tape", "stopped"),
         };
         let began_cpu = clock::thread_cpu_ns();
         let began = clock::now().monotonic_ns;
         let published = publisher.take(&env).expect("fold and publish");
         let took = clock::now().monotonic_ns - began;
-        fold_cpu += clock::thread_cpu_ns() - began_cpu;
+        fold_cpu += u128::from(clock::thread_cpu_ns() - began_cpu);
 
-        arrivals.push(env.stamp.monotonic_ns);
-        fold_service.push(took);
-        by_class.entry(class.clone()).or_default().push(took);
+        let arrived = env.stamp.monotonic_ns;
+        let fold_leaves = fold_free_at.max(arrived) + took;
+        fold_free_at = fold_leaves;
+        to_view.record(fold_leaves - arrived);
+        timing_tx
+            .send((env.seq.0, arrived, fold_leaves))
+            .expect("send step timing");
+
+        receipts += 1;
+        arrivals.push(arrived);
+        fold_service.record(took);
+        record_by_class(&mut by_class, origin, channel, took);
         encoded.clear();
         view::encoding::Encoded::encode(&published.step, &mut encoded);
-        step_bytes.push(u64::try_from(encoded.len()).expect("a length") + 32);
+        step_bytes.record(u64::try_from(encoded.len()).expect("a length") + 32);
         if let Some(error) = &published.step.decode_error {
             decode_errors += 1;
             *refused
-                .entry((error.origin.clone(), error.channel.clone(), error.detail.clone()))
+                .entry((
+                    error.origin.clone(),
+                    error.channel.clone(),
+                    error.detail.clone(),
+                ))
                 .or_default() += 1;
         }
         for op in &published.step.transition.ops {
@@ -204,83 +455,163 @@ fn main() {
             } = op
             {
                 if let Some(delay) = env.stamp.wall_ns.checked_sub(*sent) {
-                    inbound.entry(class.0.clone()).or_default().push(delay);
+                    record_inbound(&mut inbound, origin, delay);
                 }
                 break;
             }
         }
     }
+    drop(timing_tx);
     done.store(next, Ordering::Release);
-    let mut follow_service = following.join().expect("the follower's thread");
+    let (follow_service, to_follower) = following.join().expect("the follower's thread");
     let _ = std::fs::remove_file(&ring);
 
-    let receipts = arrivals.len();
-    let count = u64::try_from(receipts).expect("a count");
-    let mut in_time = arrivals.clone();
-    in_time.sort_unstable();
-    let span_ns = match (in_time.first(), in_time.last()) {
-        (Some(first), Some(last)) => last - first,
-        _ => 0,
-    };
+    arrivals.finish();
+    let span_ns = arrivals.span_ns();
     println!("receipts {receipts}  seq {first}..{next}  decode errors {decode_errors}");
+    if let Some(mem) = linux_rss_summary() {
+        println!("memory   {mem}");
+    }
     println!(
-        "recorded span {} ms  mean {} receipts/s  busiest 1 s: {}  busiest 10 ms: {}",
+        "recorded span {} ms  mean {} receipts/s  busiest 1 s: {}  busiest 10 ms: {}  (max_reorder_ns={} late_beyond_10s={})",
         span_ns / 1_000_000,
-        per_second(count, span_ns),
-        busiest(&in_time, 1_000_000_000),
-        busiest(&in_time, 10_000_000),
+        per_second(u128::from(receipts), u128::from(span_ns)),
+        arrivals.best_1s,
+        arrivals.best_10ms,
+        arrivals.max_reorder_ns,
+        arrivals.late_beyond_horizon,
     );
     let mut reasons: Vec<_> = refused.into_iter().collect();
-    reasons.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+    reasons.sort_by_key(|(_, count)| Reverse(*count));
     for ((origin, channel, detail), count) in reasons.iter().take(24) {
         println!("  refused {count:>8}  {origin} {channel}: {detail}");
     }
     println!();
-    for (origin, delays) in &mut inbound {
+    for (origin, delays) in &inbound {
         line(&format!("receive minus venue send, {origin} (ns)"), delays);
     }
     println!();
 
-    // The delay under the recording's own arrivals, before the service series are sorted.
-    let (fold_delay, fold_left) = served(&arrivals, &fold_service);
-    let both = follow_service.len().min(fold_left.len());
-    let (follow_delay, _) = served(&fold_left[..both], &follow_service[..both]);
-    let mut to_view = fold_delay.clone();
-    let mut to_follower: Vec<u64> = fold_delay.iter().zip(&follow_delay).map(|(a, b)| a + b).collect();
-
-    line("fold service per receipt (ns, wall)", &mut fold_service);
+    line("fold service per receipt (ns, wall)", &fold_service);
     println!(
         "{:<44} {} ns CPU  -> {} receipts/s on one core",
         "fold service mean",
-        mean(fold_cpu, count),
-        per_second(count, fold_cpu),
+        mean(fold_cpu, receipts),
+        per_second(u128::from(receipts), fold_cpu),
     );
-    let mut classes: Vec<_> = by_class.into_iter().collect();
-    classes.sort_by_key(|(_, samples)| std::cmp::Reverse(samples.len()));
-    for ((origin, channel), samples) in classes.iter_mut().take(16) {
-        line(&format!("  {origin} {channel}"), samples);
+    let mut classes: Vec<(String, String, Hist)> = Vec::new();
+    for (origin, channels) in by_class {
+        for (channel, hist) in channels {
+            classes.push((origin.clone(), channel, hist));
+        }
+    }
+    classes.sort_by_key(|(_, _, hist)| Reverse(hist.count()));
+    for (origin, channel, hist) in classes.iter().take(16) {
+        line(&format!("  {origin} {channel}"), hist);
     }
     println!();
-    let steps = u64::try_from(follow_service.len()).expect("a count");
-    let follow_wall: u64 = follow_service.iter().sum();
-    line("follower service per step (ns, wall)", &mut follow_service);
+    let steps = follow_service.count();
+    let follow_wall = follow_service.sum();
+    line("follower service per step (ns, wall)", &follow_service);
     println!(
         "{:<44} {} ns wall -> {} steps/s on one core",
         "follower service mean",
         mean(follow_wall, steps),
-        per_second(steps, follow_wall),
+        per_second(u128::from(steps), follow_wall),
     );
     println!();
-    let total_bytes: u64 = step_bytes.iter().sum();
-    line("step bytes on the ring", &mut step_bytes);
+    let total_bytes = step_bytes.sum();
+    line("step bytes on the ring", &step_bytes);
     println!(
         "{:<44} {} bytes over the span -> {} bytes/s of recording",
         "ring bytes",
         total_bytes,
-        per_second(total_bytes, span_ns),
+        per_second(total_bytes, u128::from(span_ns)),
     );
     println!();
-    println!("computed from the two measured series and the recording's arrival stamps:");
-    line("arrival to the fold holding it (ns)", &mut to_view);
-    line("arrival to the follower holding it (ns)", &mut to_follower);
+    println!("computed online from the two measured series and the recording's arrival stamps:");
+    line("arrival to the fold holding it (ns)", &to_view);
+    line("arrival to the follower holding it (ns)", &to_follower);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reference_at(sorted: &[u64], per_mille: usize) -> u64 {
+        match sorted.len().checked_sub(1) {
+            Some(last) => sorted[(last * per_mille).div_ceil(1000)],
+            None => 0,
+        }
+    }
+
+    fn reference_busiest(sorted: &[u64], window_ns: u64) -> usize {
+        let mut most = 0;
+        let mut from = 0;
+        for (to, arrived) in sorted.iter().enumerate() {
+            while arrived - sorted[from] >= window_ns {
+                from += 1;
+            }
+            most = most.max(to + 1 - from);
+        }
+        most
+    }
+
+    #[test]
+    fn hist_matches_exact_below_512_and_within_half_percent_above() {
+        let mut h = Hist::default();
+        let mut exact = Vec::new();
+        for v in 0u64..10_000 {
+            let sample = if v < 600 { v } else { v * v * 3 + 17 };
+            h.record(sample);
+            exact.push(sample);
+        }
+        exact.sort_unstable();
+        assert_eq!(h.count(), u64::try_from(exact.len()).expect("len"));
+        assert_eq!(h.sum(), exact.iter().map(|&x| u128::from(x)).sum::<u128>());
+        assert_eq!(h.at(1000), *exact.last().expect("max"));
+        for pm in [500usize, 990, 999] {
+            let want = reference_at(&exact, pm);
+            let got = h.at(u64::try_from(pm).expect("pm"));
+            assert!(got >= want, "pm={pm}: got {got} < want {want}");
+            let err = got - want;
+            assert!(
+                err * 256 <= want.max(1),
+                "pm={pm}: got={got}, want={want}, err={err}"
+            );
+        }
+        // Extreme boundary: u64::MAX never overflows.
+        h.record(u64::MAX);
+        assert_eq!(h.at(1000), u64::MAX);
+    }
+
+    #[test]
+    fn arrival_window_matches_full_sort_under_reordering() {
+        let raw = [
+            1_000_000_500u64,
+            1_000_000_100,
+            1_000_005_000,
+            1_000_002_000,
+            1_005_000_000,
+            1_500_000_000,
+            1_500_009_999,
+            1_500_000_001,
+            25_000_000_000,
+            25_000_001_000,
+            24_999_500_000,
+            25_000_002_000,
+            25_000_003_000,
+        ];
+        let mut w = ArrivalWindow::default();
+        for &ts in &raw {
+            w.push(ts);
+        }
+        w.finish();
+        let mut sorted = raw.to_vec();
+        sorted.sort_unstable();
+        assert_eq!(w.late_beyond_horizon, 0);
+        assert_eq!(w.span_ns(), *sorted.last().expect("last") - sorted[0]);
+        assert_eq!(w.best_1s, reference_busiest(&sorted, ONE_SECOND_NS));
+        assert_eq!(w.best_10ms, reference_busiest(&sorted, TEN_MILLIS_NS));
+    }
 }
