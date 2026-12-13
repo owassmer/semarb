@@ -2648,12 +2648,18 @@ fn cmd_gate_inner(
     ) = thread::scope(|scope| {
         let h_clippy = scope.spawn(|| -> Result<u128, String> {
             let t0 = Instant::now();
+            let cores = match thread::available_parallelism() {
+                Ok(n) => n.get(),
+                Err(_) => 4,
+            };
+            let clippy_jobs = (cores / 3).max(2).to_string();
             let clippy_target = xtask_cache_dir(paths, "clippy-target");
             let mut clippy = Command::new(&paths.cargo_bin);
             clippy
                 .current_dir(&paths.rust_dir)
                 .env("PATH", &paths.path_env)
                 .env("CARGO_INCREMENTAL", "0")
+                .env("CARGO_BUILD_JOBS", &clippy_jobs)
                 .env("CARGO_TARGET_DIR", &clippy_target)
                 .args([
                     "clippy",
@@ -2674,6 +2680,11 @@ fn cmd_gate_inner(
 
         let h_rust = scope.spawn(|| -> Result<(Value, String, u128), String> {
             let t0 = Instant::now();
+            let cores = match thread::available_parallelism() {
+                Ok(n) => n.get(),
+                Err(_) => 4,
+            };
+            let rust_jobs = ((cores * 2) / 3).max(4).to_string();
             // 4. Workspace tests in --release --locked --offline: use `cargo-nextest` (parallel
             //    scheduling across all test binaries + doc-tests) when installed, falling back
             //    cleanly to `cargo test`.
@@ -2683,6 +2694,8 @@ fn cmd_gate_inner(
                     .current_dir(&paths.rust_dir)
                     .env("PATH", &paths.path_env)
                     .env("CARGO_INCREMENTAL", "0")
+                    .env("CARGO_BUILD_JOBS", &rust_jobs)
+                    .env("NEXTEST_TEST_THREADS", &rust_jobs)
                     .args([
                         "nextest",
                         "run",
@@ -2705,6 +2718,7 @@ fn cmd_gate_inner(
                     .current_dir(&paths.rust_dir)
                     .env("PATH", &paths.path_env)
                     .env("CARGO_INCREMENTAL", "0")
+                    .env("CARGO_BUILD_JOBS", &rust_jobs)
                     .args([
                         "test",
                         "--doc",
@@ -2724,6 +2738,7 @@ fn cmd_gate_inner(
                     .current_dir(&paths.rust_dir)
                     .env("PATH", &paths.path_env)
                     .env("CARGO_INCREMENTAL", "0")
+                    .env("CARGO_BUILD_JOBS", &rust_jobs)
                     .args([
                         "test",
                         "--workspace",

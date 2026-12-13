@@ -87,8 +87,20 @@ def base_rustflags(work_dir: Path, path_env: str) -> tuple[str, str]:
     return linker_name, " ".join(flags)
 
 
-def base_env(work_dir: Path, target_dir: Path, tmp_dir: Path, rustflags: str, *, use_sccache: bool, incremental: bool) -> dict[str, str]:
+def base_env(
+    work_dir: Path,
+    target_dir: Path,
+    tmp_dir: Path,
+    rustflags: str,
+    *,
+    use_sccache: bool,
+    incremental: bool,
+    build_jobs: int | None = None,
+    test_threads: int | None = None,
+    lean_threads: int | None = None,
+) -> dict[str, str]:
     path_env = build_tool_path()
+    cpus = os.cpu_count() or 4
     env = dict(os.environ)
     env["PATH"] = path_env
     env["CARGO_TARGET_DIR"] = str(target_dir)
@@ -96,7 +108,11 @@ def base_env(work_dir: Path, target_dir: Path, tmp_dir: Path, rustflags: str, *,
     env["RUSTFLAGS"] = rustflags
     env["TMPDIR"] = str(tmp_dir)
     env["SEMARB_PRIVATE_EVIDENCE"] = str(Path.home() / "private-evidence")
-    env["SEMARB_LEAN_THREADS"] = str(min(os.cpu_count() or 4, 16))
+    env["SEMARB_LEAN_THREADS"] = str(lean_threads if lean_threads is not None else min(cpus, 16))
+    if build_jobs is not None:
+        env["CARGO_BUILD_JOBS"] = str(max(1, build_jobs))
+    if test_threads is not None:
+        env["NEXTEST_TEST_THREADS"] = str(max(1, test_threads))
     env.pop("CI", None)
 
     sccache_bin = shutil.which("sccache", path=path_env)
@@ -343,9 +359,40 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
         clippy_target = FAST_ROOT / "ci-clippy"
         formal_target = FAST_ROOT / "ci-formal"
 
-        env_clippy = base_env(WORK_DIR, clippy_target, tmp_dir, rustflags, use_sccache=False, incremental=False)
-        env_test = base_env(WORK_DIR, test_target, tmp_dir, rustflags, use_sccache=False, incremental=True)
-        env_formal = base_env(WORK_DIR, formal_target, tmp_dir, rustflags, use_sccache=False, incremental=False)
+        cpus = os.cpu_count() or 4
+        clippy_jobs = max(2, cpus // 3)
+        test_jobs = max(4, (cpus * 2) // 3)
+        formal_jobs = max(2, cpus // 6)
+        lean_jobs = max(2, cpus // 3)
+        env_clippy = base_env(
+            WORK_DIR,
+            clippy_target,
+            tmp_dir,
+            rustflags,
+            use_sccache=False,
+            incremental=False,
+            build_jobs=clippy_jobs,
+        )
+        env_test = base_env(
+            WORK_DIR,
+            test_target,
+            tmp_dir,
+            rustflags,
+            use_sccache=False,
+            incremental=True,
+            build_jobs=test_jobs,
+            test_threads=test_jobs,
+        )
+        env_formal = base_env(
+            WORK_DIR,
+            formal_target,
+            tmp_dir,
+            rustflags,
+            use_sccache=False,
+            incremental=False,
+            build_jobs=formal_jobs,
+            lean_threads=lean_jobs,
+        )
 
         def lane_clippy() -> dict[str, Any]:
             return run_step(
