@@ -1,30 +1,33 @@
-//! Real-world amendment-intervention supervision over declaration revisions.
+//! Real-world amendment-intervention supervision over same-source declaration revisions.
 //!
-//! When an issuer amends a live contract declaration (`revisions.jsonl` in Schema 3),
-//! the world runs a controlled natural experiment: one or a few terms change while the
-//! rest of the governing text and declared fields stay fixed.
+//! When one declared stating source amends a live contract declaration (`revisions.jsonl` in
+//! Schema 4, keyed strictly by `(subject, stated_by)` where `stated_by = { origin, grammar }`
+//! so distinct feeds stating different field subsets never synthesize false amendments), the
+//! world runs a controlled natural experiment: one or a few terms change while the rest of
+//! that source's governing text and declared fields stay fixed.
 //!
 //! This module extracts:
 //! 1. **Exact UTF-8 token-aligned minimal edited byte spans** `(before_span, after_span)`
 //!    without regexes, closed token grammars, or fabricated counterfactuals.
-//! 2. **Causal amendment `GraphChoice`s**: when an edit accompanies a strict non-empty
-//!    subset of declared field changes, every unchanged declared field is ruled out while
-//!    changed fields AND calibrated abstention (`BindingTarget::Null`) remain compatible
+//! 2. **Causal amendment `GraphChoice`s**: when a same-reader text edit accompanies a strict
+//!    non-empty subset of declared field changes, every unchanged declared field is ruled out
+//!    while changed fields AND calibrated abstention (`BindingTarget::Null`) remain compatible
 //!    (never falsely assuming an edit could not also alter an undeclared prose clause).
-//! 3. **Material vs surface-wording `AmendmentContrast` pairs** for `EquivalenceHead`:
-//!    material amendments push `before_span` and `after_span` apart; wording-only
-//!    revisions with zero economic/field change preserve semantic equivalence.
+//! 3. **Positive material `AmendmentContrast` pairs**: emitted ONLY when at least one declared
+//!    economic field positively changed (never assuming an edit with empty `changed_fields` is
+//!    economically equivalent — undeclared prose clauses may have changed).
 
 use std::collections::BTreeSet;
 
 use crate::semantic::graph::{BindingTarget, ByteSpan, GraphChoice, TypedEdge};
-use crate::semantic::shard::Name;
+use crate::semantic::shard::{Name, StatedBy};
 
-/// One observed declaration revision linking its `before` and `after` verified text layers
-/// alongside the subject's full declared field inventory and the subset that changed.
+/// One observed same-source declaration revision linking its `before` and `after` verified
+/// text layers alongside that source's declared field inventory and the subset that changed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AmendmentEvidence {
     pub id: String,
+    pub stated_by: StatedBy,
     pub before_layer: String,
     pub before_text: String,
     pub after_layer: String,
@@ -33,16 +36,16 @@ pub struct AmendmentEvidence {
     pub changed_fields: Vec<Name>,
 }
 
-/// A real-world semantic intervention pair linking the exact edited spans across versions.
+/// A positively established material semantic intervention pair linking the exact edited spans
+/// across two versions from the same declared stating source.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AmendmentContrast {
     pub id: String,
+    pub stated_by: StatedBy,
     pub before_layer: String,
     pub before_span: ByteSpan,
     pub after_layer: String,
     pub after_span: ByteSpan,
-    /// True when at least one declared economic field changed alongside the text edit.
-    pub is_material: bool,
 }
 
 fn is_token_char(c: char) -> bool {
@@ -96,7 +99,6 @@ fn expand_to_tokens(text: &str, mut start: usize, mut end: usize) -> Result<Byte
         }
     }
     if start >= end {
-        // Pure whitespace-only change or insertion at boundary: fall back to entire non-empty text.
         if text.trim().is_empty() {
             return Err("empty amended text".into());
         }
@@ -146,7 +148,7 @@ pub fn diff_spans(before: &str, after: &str) -> Result<Option<(ByteSpan, ByteSpa
     Ok(Some((b_span, a_span)))
 }
 
-/// Derive a causal, non-vacuous `GraphChoice` from a live amendment whenever:
+/// Derive a causal, non-vacuous `GraphChoice` from a same-reader live amendment whenever:
 /// - `before_text` and `after_text` differ on a valid non-empty edited span,
 /// - `changed_fields` is non-empty, AND
 /// - at least one declared field on the subject remained unchanged (strict subset, so
@@ -210,20 +212,25 @@ pub fn extract_amendment_choice(ev: &AmendmentEvidence) -> Result<Option<GraphCh
     Ok(Some(choice.distinguishing()?))
 }
 
-/// Extract a paired edited-span contrast (`is_material = !changed_fields.is_empty()`).
-pub fn extract_amendment_contrast(
+/// Extract a positively established material edited-span contrast ONLY when at least one
+/// declared economic field changed alongside the text edit. Empty `changed_fields` returns
+/// `None` (never treating silence on declared fields as proof of semantic equivalence).
+pub fn extract_material_amendment_contrast(
     ev: &AmendmentEvidence,
 ) -> Result<Option<AmendmentContrast>, String> {
+    if ev.changed_fields.is_empty() {
+        return Ok(None);
+    }
     let Some((before_span, after_span)) = diff_spans(&ev.before_text, &ev.after_text)? else {
         return Ok(None);
     };
     Ok(Some(AmendmentContrast {
         id: ev.id.clone(),
+        stated_by: ev.stated_by.clone(),
         before_layer: ev.before_layer.clone(),
         before_span,
         after_layer: ev.after_layer.clone(),
         after_span,
-        is_material: !ev.changed_fields.is_empty(),
     }))
 }
 
@@ -235,6 +242,13 @@ mod tests {
         Name {
             registry: reg.into(),
             code: code.into(),
+        }
+    }
+
+    fn stated_by() -> StatedBy {
+        StatedBy {
+            origin: "kalshi".into(),
+            grammar: "rest/markets".into(),
         }
     }
 
@@ -263,6 +277,7 @@ mod tests {
         let close = name("term", "close_ts");
         let ev = AmendmentEvidence {
             id: "rev-1".into(),
+            stated_by: stated_by(),
             before_layer: "layer-before".into(),
             before_text: "If BTC is at or above $90000 on Dec 15, 2026, then Yes.".into(),
             after_layer: "layer-after".into(),
@@ -281,10 +296,11 @@ mod tests {
             "$95000"
         );
 
-        let contrast = extract_amendment_contrast(&ev)
+        let contrast = extract_material_amendment_contrast(&ev)
             .unwrap()
             .expect("material contrast");
-        assert!(contrast.is_material);
+        assert_eq!(&ev.before_text[contrast.before_span.range()], "$90000");
+        assert_eq!(&ev.after_text[contrast.after_span.range()], "$95000");
 
         // Vacuous control: when ALL declared fields changed, zero gradient -> None.
         let all_changed = AmendmentEvidence {
@@ -293,15 +309,17 @@ mod tests {
         };
         assert!(extract_amendment_choice(&all_changed).unwrap().is_none());
 
-        // Surface wording revision with zero field change -> no choice, non-material contrast.
-        let wording_only = AmendmentEvidence {
+        // Epistemic control: empty changed_fields emits neither a choice nor a false
+        // equivalence label (an undeclared prose clause could have changed).
+        let undeclared_edit = AmendmentEvidence {
             changed_fields: Vec::new(),
             ..ev
         };
-        assert!(extract_amendment_choice(&wording_only).unwrap().is_none());
-        let surface = extract_amendment_contrast(&wording_only)
+        assert!(extract_amendment_choice(&undeclared_edit)
             .unwrap()
-            .expect("surface contrast");
-        assert!(!surface.is_material);
+            .is_none());
+        assert!(extract_material_amendment_contrast(&undeclared_edit)
+            .unwrap()
+            .is_none());
     }
 }

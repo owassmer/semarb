@@ -30,8 +30,8 @@ use crate::safetensors::hex;
 use crate::semantic::graph::GraphChoice;
 use crate::semantic::model::{SemanticGraph, ShardEvaluation};
 use crate::semantic::shard::{
-    BodyRecord, CausalShard, FamilyPartition, Name, RoleContrastExample, SlotChoiceExample,
-    VerifiedManifest,
+    parse_receipt, BodyRecord, CausalShard, FamilyPartition, Name, RoleContrastExample,
+    SlotChoiceExample, VerifiedManifest,
 };
 
 const CHECKPOINT_HEADER: &[u8] = b"semarb system-one 1\n";
@@ -127,7 +127,7 @@ fn bucket_bps(seed: &str, kind: &str, key: &str) -> u64 {
 }
 
 /// Deterministically partition all constituting source families and construction templates
-/// visible before `eval_cut_seq` using SHA-256 hashing of `(seed, kind, identity)` BEFORE
+/// visible before `eval_cut_ns` using SHA-256 hashing of `(seed, kind, identity)` BEFORE
 /// reading any compatibility labels.
 ///
 /// Guarantees:
@@ -137,50 +137,51 @@ fn bucket_bps(seed: &str, kind: &str, key: &str) -> u64 {
 pub fn prospective_family_split(
     shard_dir: &Path,
     manifest: &VerifiedManifest,
-    eval_cut_seq: u64,
+    eval_cut_ns: u64,
     holdout_bps: u64,
     seed: &str,
 ) -> Result<ProspectiveSplit, String> {
+    if eval_cut_ns == 0 {
+        return Err("eval_cut_ns must be strictly positive".into());
+    }
     // classified(wire_fact): basis-point scale denominator (10_000 bps = 100%)
     if holdout_bps >= 10_000 {
         return Err("holdout_bps must be strictly below 10000".into());
     }
-    let choices_path = shard_dir.join(&manifest.files["choices"].path);
-    let file = File::open(&choices_path).map_err(|e| format!("{}: {e}", choices_path.display()))?;
     let mut all_sources = BTreeSet::<Name>::new();
     let mut all_constructions = BTreeSet::<String>::new();
 
-    for (idx, line) in BufReader::new(file).lines().enumerate() {
-        let line = line.map_err(|e| format!("{}:{}: {e}", choices_path.display(), idx + 1))?;
-        let v: Value = serde_json::from_str(&line)
-            .map_err(|e| format!("{}:{}: {e}", choices_path.display(), idx + 1))?;
-        let seq = v
-            .get("usable_from")
-            .and_then(|u| u.get("seq"))
-            .and_then(Value::as_u64)
-            .ok_or("choice missing usable_from.seq")?;
-        if seq >= eval_cut_seq {
-            continue;
-        }
-        let fam = v.get("families").ok_or("choice missing families")?;
-        if let Some(sources) = fam.get("sources").and_then(Value::as_array) {
-            for s in sources {
-                let registry = s
-                    .get("registry")
-                    .and_then(Value::as_str)
-                    .ok_or("family source missing registry")?;
-                let code = s
-                    .get("code")
-                    .and_then(Value::as_str)
-                    .ok_or("family source missing code")?;
-                all_sources.insert(Name {
-                    registry: registry.to_owned(),
-                    code: code.to_owned(),
-                });
+    for channel in ["choices", "revisions"] {
+        let path = shard_dir.join(&manifest.files[channel].path);
+        let file = File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        for (idx, line) in BufReader::new(file).lines().enumerate() {
+            let line = line.map_err(|e| format!("{}:{}: {e}", path.display(), idx + 1))?;
+            let v: Value = serde_json::from_str(&line)
+                .map_err(|e| format!("{}:{}: {e}", path.display(), idx + 1))?;
+            let usable = parse_receipt(v.get("usable_from").ok_or("record missing usable_from")?)?;
+            if usable.cut_ns >= eval_cut_ns {
+                continue;
             }
-        }
-        if let Some(construction) = fam.get("construction").and_then(Value::as_str) {
-            all_constructions.insert(construction.to_owned());
+            let fam = v.get("families").ok_or("record missing families")?;
+            if let Some(sources) = fam.get("sources").and_then(Value::as_array) {
+                for s in sources {
+                    let registry = s
+                        .get("registry")
+                        .and_then(Value::as_str)
+                        .ok_or("family source missing registry")?;
+                    let code = s
+                        .get("code")
+                        .and_then(Value::as_str)
+                        .ok_or("family source missing code")?;
+                    all_sources.insert(Name {
+                        registry: registry.to_owned(),
+                        code: code.to_owned(),
+                    });
+                }
+            }
+            if let Some(construction) = fam.get("construction").and_then(Value::as_str) {
+                all_constructions.insert(construction.to_owned());
+            }
         }
     }
 
@@ -430,8 +431,8 @@ impl SemanticTrainer {
                 return Err("obs_stride must be positive when set".into());
             }
         }
-        if shard.slot_choices.is_empty() {
-            return Err("training shard has zero slot choices".into());
+        if shard.slot_choices.is_empty() && shard.amendment_choices.is_empty() {
+            return Err("training shard has zero slot choices and zero amendment choices".into());
         }
         let mut results = Vec::new();
         let contrasts_by_template: BTreeMap<&str, Vec<&RoleContrastExample>> = {
@@ -473,6 +474,17 @@ impl SemanticTrainer {
                 &rotated_choices,
                 &batch_contrasts,
                 &[],
+                backbone_lr,
+                head_lr,
+            )?;
+            results.push(stats);
+        }
+        for amend_chunk in shard.amendment_choices.chunks(batch_choices) {
+            let stats = self.step_minibatch(
+                &shard.bodies,
+                &[],
+                &[],
+                amend_chunk,
                 backbone_lr,
                 head_lr,
             )?;
@@ -622,5 +634,126 @@ impl SemanticTrainer {
     /// Format any 32-byte digest as lowercase hex.
     pub fn hex_digest(digest: &[u8; 32]) -> String {
         hex(digest)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn sha(bytes: &[u8]) -> String {
+        let d: [u8; 32] = Sha256::digest(bytes).into();
+        hex(&d)
+    }
+
+    fn write_jsonl(dir: &Path, name: &str, rows: &[Value]) -> Value {
+        let mut raw = Vec::new();
+        for row in rows {
+            raw.extend_from_slice(&serde_json::to_vec(row).expect("json"));
+            raw.push(b'\n');
+        }
+        fs::write(dir.join(name), &raw).expect("write jsonl");
+        json!({
+            "path": name,
+            "lines": rows.len(),
+            "bytes": raw.len(),
+            "sha256": sha(&raw),
+        })
+    }
+
+    #[test]
+    fn prospective_family_split_is_deterministic_disjoint_and_validates_inputs() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "semarb-split-test-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let schema_doc = b"# schema 4\n";
+        fs::write(dir.join("SCHEMA.md"), schema_doc).expect("schema");
+
+        let rec = |seq: u64, cut_ns: u64| {
+            json!({"tape": "t1", "seq": seq, "wall_ns": cut_ns, "cut_ns": cut_ns})
+        };
+        let mut choices = Vec::new();
+        for i in 0u64..12 {
+            let src = json!({"registry": "issuer", "code": format!("src-{i}")});
+            let con = format!("con-{i}");
+            choices.push(json!({
+                "record": "choice",
+                "id": format!("ch-{i}"),
+                "version": 1,
+                "usable_from": rec(i + 1, 1000 + i),
+                "families": {"sources": [src], "parents": [], "construction": con},
+            }));
+        }
+        let revisions = vec![json!({
+            "record": "revision",
+            "id": "rev-extra",
+            "usable_from": rec(20, 2000),
+            "families": {
+                "sources": [{"registry": "issuer", "code": "src-rev-only"}],
+                "parents": [],
+                "construction": null,
+            },
+        })];
+        let manifest = json!({
+            "schema": 4,
+            "tapes": [{"tape": "t1", "from": rec(1, 1000), "through": rec(20, 2000)}],
+            "schema_doc": {"path": "SCHEMA.md", "sha256": sha(schema_doc)},
+            "files": {
+                "bodies": write_jsonl(&dir, "bodies.jsonl", &[]),
+                "texts": write_jsonl(&dir, "texts.jsonl", &[]),
+                "occurrences": write_jsonl(&dir, "occurrences.jsonl", &[]),
+                "propositions": write_jsonl(&dir, "propositions.jsonl", &[]),
+                "templates": write_jsonl(&dir, "templates.jsonl", &[]),
+                "choices": write_jsonl(&dir, "choices.jsonl", &choices),
+                "cases": write_jsonl(&dir, "cases.jsonl", &[]),
+                "revisions": write_jsonl(&dir, "revisions.jsonl", &revisions),
+            },
+        });
+        fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest).expect("manifest"),
+        )
+        .expect("write manifest");
+
+        let verified = VerifiedManifest::open_and_verify(&dir).expect("verify");
+        let full_cut = verified.full_exclusive_cut().expect("cut");
+        let split_a =
+            prospective_family_split(&dir, &verified, full_cut, 3000, "seed-v1").expect("split a");
+        let split_b =
+            prospective_family_split(&dir, &verified, full_cut, 3000, "seed-v1").expect("split b");
+        assert_eq!(split_a.holdout_digest, split_b.holdout_digest);
+        // Includes the revision-only source (`src-rev-only`) plus all 12 choice sources.
+        assert_eq!(split_a.total_sources, 13);
+        assert_eq!(split_a.total_constructions, 12);
+        // Train partition MUST exclude every held-out source and every held-out construction.
+        for s in &split_a.unseen_sources.include_sources {
+            assert!(split_a.train.exclude_sources.contains(s));
+            assert!(split_a.unseen_constructions.exclude_sources.contains(s));
+        }
+        for c in &split_a.unseen_constructions.include_constructions {
+            assert!(split_a.train.exclude_constructions.contains(c));
+        }
+        // Earlier cut excludes the revision-only source at cut_ns=2000.
+        let earlier =
+            prospective_family_split(&dir, &verified, 1500, 3000, "seed-v1").expect("earlier");
+        assert_eq!(earlier.total_sources, 12);
+
+        // Adversarial controls: zero cut_ns and holdout_bps >= 10_000 fail closed.
+        assert!(prospective_family_split(&dir, &verified, 0, 3000, "seed-v1").is_err());
+        assert!(prospective_family_split(&dir, &verified, full_cut, 10_000, "seed-v1").is_err());
+
+        // Device selection: Flex works; unknown device refuses fail-closed.
+        assert!(device("flex").is_ok());
+        assert!(device("bogus:0").is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

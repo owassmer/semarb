@@ -54,13 +54,13 @@ fn write_jsonl_receipt(dir: &Path, name: &str, lines: &[Value]) -> Value {
     })
 }
 
-/// Build a genuine Schema-2 shard on disk from real Polymarket US price-range declarations.
+/// Build a genuine Schema-4 shard on disk from real Polymarket US price-range declarations.
 fn build_real_pmus_shard(dir: &Path) -> Result<(String, usize, usize, usize, usize), String> {
     let receipt: Value = serde_json::from_slice(include_bytes!(
         "../../../rows/evidence/fixtures/polymarket-us/catalog/rest_events_price_range.json"
     ))
     .map_err(|e| e.to_string())?;
-    let schema_doc = b"# System One corpus shard, schema 3\n";
+    let schema_doc = b"# System One corpus shard, schema 4\n";
     std::fs::write(dir.join("SCHEMA.md"), schema_doc).map_err(|e| e.to_string())?;
 
     let mut bodies = Vec::new();
@@ -68,10 +68,12 @@ fn build_real_pmus_shard(dir: &Path) -> Result<(String, usize, usize, usize, usi
     let mut propositions = Vec::new();
     let mut first_span_info: Option<(String, usize, usize, usize, usize)> = None;
     let rec = |seq: u64| {
+        let ts = 1_797_134_400_000_000_000u64 + seq;
         json!({
             "tape": "pmus-fixture",
             "seq": seq,
-            "wall_ns": 1_797_134_400_000_000_000u64 + seq,
+            "wall_ns": ts,
+            "cut_ns": ts,
         })
     };
     let fam = json!({
@@ -209,9 +211,12 @@ fn build_real_pmus_shard(dir: &Path) -> Result<(String, usize, usize, usize, usi
     ];
 
     let manifest = json!({
-        "schema": 3,
-        "tape": "pmus-fixture",
-        "through": rec(20),
+        "schema": 4,
+        "tapes": [{
+            "tape": "pmus-fixture",
+            "from": rec(1),
+            "through": rec(20),
+        }],
         "schema_doc": {"path": "SCHEMA.md", "sha256": sha(schema_doc)},
         "files": {
             "bodies": write_jsonl_receipt(dir, "bodies.jsonl", &bodies),
@@ -242,7 +247,8 @@ fn open_vocabulary_semantic_graph_backpropagates_through_backbone_and_all_heads(
     let dir = temp_dir("pmus");
     let (layer, lo_start, lo_end, hi_start, hi_end) = build_real_pmus_shard(&dir)?;
 
-    let shard = CausalShard::load(&dir, 20, &FamilyPartition::default(), None)?;
+    let cut_ns = 1_797_134_400_000_000_020u64;
+    let shard = CausalShard::load(&dir, cut_ns, &FamilyPartition::default(), None)?;
     assert_eq!(shard.slot_choices.len(), 2);
     assert_eq!(shard.role_contrasts.len(), 2);
 
@@ -454,7 +460,8 @@ fn differential_lr_training_reduces_loss_and_checkpoints_round_trip_with_corrupt
     let checkpoint = PathBuf::from(std::env::var_os("SEMARB_TEST_READER").ok_or("reader path")?);
     let dir = temp_dir("train-roundtrip");
     let _ = build_real_pmus_shard(&dir)?;
-    let shard = CausalShard::load(&dir, 20, &FamilyPartition::default(), None)?;
+    let cut_ns = 1_797_134_400_000_000_020u64;
+    let shard = CausalShard::load(&dir, cut_ns, &FamilyPartition::default(), None)?;
     let manifest_sha = SemanticTrainer::manifest_digest(&dir)?;
 
     let mut trainer = SemanticTrainer::new(&checkpoint, Device::flex().autodiff(), 0.01)?;
@@ -491,7 +498,7 @@ fn differential_lr_training_reduces_loss_and_checkpoints_round_trip_with_corrupt
     );
 
     let ckpt_path = dir.join("system-one.pack");
-    let digest = trainer.save(&ckpt_path, 20, manifest_sha, [9u8; 32])?;
+    let digest = trainer.save(&ckpt_path, cut_ns, manifest_sha, [9u8; 32])?;
     let (restored, restored_digest) =
         SemanticTrainer::resume(&checkpoint, Device::flex().autodiff(), &ckpt_path, 0.01)?;
     assert_eq!(digest, restored_digest);

@@ -14,7 +14,7 @@
 //! - Exact set-valued single-event loss (`event_loss`) and established-pair intervention
 //!   contrastive loss — unannotated spans are masked, never treated as negative examples.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::Path;
 
@@ -404,7 +404,6 @@ impl SemanticGraph {
         if occurrences.is_empty() || candidates.is_empty() {
             return Err("slot choice requires at least one occurrence and candidate".into());
         }
-        let rel_vec = self.cached_descriptor(descriptors, processor, relation_text)?;
         let mut span_vecs = Vec::with_capacity(occurrences.len());
         for occ in occurrences {
             let tok = tokenized
@@ -416,6 +415,27 @@ impl SemanticGraph {
             let range = tok.token_range(&occ.bytes)?;
             span_vecs.push(self.heads.span.encode(states, range)?);
         }
+        self.score_span_vectors(
+            &span_vecs,
+            relation_text,
+            candidates,
+            descriptors,
+            processor,
+        )
+    }
+
+    fn score_span_vectors(
+        &self,
+        span_vecs: &[Tensor<2>],
+        relation_text: &str,
+        candidates: &[Option<Name>],
+        descriptors: &mut BTreeMap<String, Tensor<2>>,
+        processor: &Processor,
+    ) -> Result<Tensor<1>, String> {
+        if span_vecs.is_empty() || candidates.is_empty() {
+            return Err("slot choice requires at least one occurrence and candidate".into());
+        }
+        let rel_vec = self.cached_descriptor(descriptors, processor, relation_text)?;
         let inv_obs = 1.0f32 / f32_from_usize(span_vecs.len())?;
         let mut cand_logits = Vec::with_capacity(candidates.len());
         for cand in candidates {
@@ -424,7 +444,7 @@ impl SemanticGraph {
                 None => self.heads.null_anchor.val(),
             };
             let mut obs_scores = Vec::with_capacity(span_vecs.len());
-            for occ_vec in &span_vecs {
+            for occ_vec in span_vecs {
                 obs_scores.push(self.heads.relation.score(
                     occ_vec.clone(),
                     rel_vec.clone(),
@@ -657,38 +677,44 @@ impl SemanticGraph {
     }
 
     /// Prospective, no-update evaluation across every slot-to-field choice in `shard`.
-    /// Returns calibrated distributions over all candidates (including explicit `none`),
-    /// exact log-space set-valued NLL, compatible probability mass, and top-1 hit count.
+    /// Runs in non-autodiff `valid()` mode and streams each unique body layer once into
+    /// compact `[1, HIDDEN]` span vectors (dropping full `[T, HIDDEN]` token matrices
+    /// immediately), keeping GPU VRAM bounded even on multi-million-token shards without
+    /// discarding any observation.
     pub fn evaluate_shard(
         &self,
         processor: &Processor,
         shard: &CausalShard,
     ) -> Result<ShardEvaluation, String> {
-        let mut tokenized = BTreeMap::<String, TokenizedBody>::new();
-        let mut page_states = BTreeMap::<String, Tensor<2>>::new();
-        let mut descriptors = BTreeMap::<String, Tensor<2>>::new();
-
-        let mut needed_layers = Vec::new();
+        let eval_model = self.valid();
+        let mut spans_by_layer = BTreeMap::<&str, BTreeSet<(usize, usize)>>::new();
         for ch in &shard.slot_choices {
             for occ in &ch.occurrences {
-                needed_layers.push(occ.layer.clone());
+                spans_by_layer
+                    .entry(occ.layer.as_str())
+                    .or_default()
+                    .insert((occ.bytes.start, occ.bytes.end));
             }
         }
-        needed_layers.sort();
-        needed_layers.dedup();
 
-        for layer in &needed_layers {
+        let mut span_cache = BTreeMap::<(String, usize, usize), Tensor<2>>::new();
+        for (layer, spans) in spans_by_layer {
             let body = shard
                 .bodies
                 .get(layer)
                 .ok_or_else(|| format!("missing verified body for layer `{layer}`"))?;
             let (tokens, offsets): (Vec<u32>, Vec<Range<usize>>) =
                 processor.aligned(&body.text)?.into_iter().unzip();
-            let states = self.reader.states(&tokens)?;
-            tokenized.insert(layer.clone(), TokenizedBody { offsets });
-            page_states.insert(layer.clone(), states);
+            let tok = TokenizedBody { offsets };
+            let states = eval_model.reader.states(&tokens)?;
+            for (start, end) in spans {
+                let range = tok.token_range(&(start..end))?;
+                let vec = eval_model.heads.span.encode(&states, range)?;
+                span_cache.insert((layer.to_owned(), start, end), vec);
+            }
         }
 
+        let mut descriptors = BTreeMap::<String, Tensor<2>>::new();
         let mut predictions = Vec::with_capacity(shard.slot_choices.len());
         let mut nll_sum: f32 = 0.0;
         let mut mass_sum: f32 = 0.0;
@@ -696,12 +722,18 @@ impl SemanticGraph {
 
         for ch in &shard.slot_choices {
             let relation_text = format!("slot states declared field ({})", ch.form);
-            let logits = self.score_slot_candidates(
-                &ch.occurrences,
+            let mut span_vecs = Vec::with_capacity(ch.occurrences.len());
+            for occ in &ch.occurrences {
+                let key = (occ.layer.clone(), occ.bytes.start, occ.bytes.end);
+                let vec = span_cache
+                    .get(&key)
+                    .ok_or("missing cached span vector for evaluation")?;
+                span_vecs.push(vec.clone());
+            }
+            let logits = eval_model.score_span_vectors(
+                &span_vecs,
                 &relation_text,
                 &ch.candidates,
-                &page_states,
-                &tokenized,
                 &mut descriptors,
                 processor,
             )?;

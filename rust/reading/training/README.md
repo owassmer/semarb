@@ -4,9 +4,9 @@
 GLiNER2.5 checkpoint (`config.json`, `tokenizer.json`, `model.safetensors`). It is
 never frozen during System One training.
 
-## Universal Corpus (Schema 3+)
+## Universal Corpus (Schema 4)
 
-The universal, self-expanding semantic corpus is generated natively in Rust by
+The universal, self-expanding multi-tape semantic corpus is generated natively in Rust by
 `rust/reading/training/corpus/` (owned by `montuno`) from real public tapes and
 content-addressed governing archives, with:
 
@@ -14,9 +14,9 @@ content-addressed governing archives, with:
 - whole-address `occurrences.jsonl` (`body[start..end] == quote`),
 - observed-equality `rendered_value_equals` kept strictly apart from semantic attachment,
 - versioned canonical partition `choices.jsonl` carrying explicit calibrated abstention (`none`),
-- determination `cases.jsonl` (with `supersedes` latest-causal resolution) and declaration
-  amendment `revisions.jsonl`,
-- strict causal cuts (`usable_from` strictly before cut), and
+- determination `cases.jsonl` (with `supersedes` latest-causal resolution) and same-source
+  declaration amendment `revisions.jsonl` keyed strictly by `(subject, stated_by)`,
+- strict multi-tape causal cuts (`usable_from.cut_ns < cut_ns` over `manifest.tapes`), and
 - `families.{sources, parents, construction}` metadata for zero-leakage prospective splits.
 
 All legacy Python corpus-mining/panel-scraping scripts and all 11 static seed JSONL/JSON

@@ -1,32 +1,41 @@
-//! Verified, causal, family-partitioned reader for System One Schema-2 corpus shards.
+//! Verified, causal, multi-tape, family-partitioned reader for System One Schema-4 corpus shards.
 //!
 //! Every shard is held mechanically to its `manifest.json` before any record is consumed:
-//! schema version, `SCHEMA.md` digest, and every JSONL file's exact SHA-256, line count,
-//! and byte count (streamed, never loaded whole into RAM for hashing).
+//! schema version (`4`, failing closed on older schemas), `SCHEMA.md` digest, per-tape
+//! receipt spans (`tapes: [{tape, from, through}]`), and every JSONL file's exact SHA-256,
+//! line count, and byte count (streamed, never loaded whole into RAM for hashing).
 //!
-//! At an exclusive cut `cut_seq`, only records with `usable_from.seq < cut_seq` enter the
-//! view. For every shared choice `id`, only the latest version before `cut_seq` is kept,
-//! ensuring each choice is scored once. Repeated subject references to identical
-//! `(body, value)` observations are deduplicated by `observation` key so volume does not
-//! distort gradient weight. Unannotated spans are never converted into negative labels.
+//! Multi-tape causality:
+//! - Every receipt carries `{ tape, seq, wall_ns, cut_ns }`, where `cut_ns` is the monotonic
+//!   running maximum of `wall_ns` along that tape through `seq`.
+//! - The loader rejects `cut_ns == 0`, rejects `cut_ns < wall_ns`, verifies every receipt's
+//!   `tape` and `seq` lie inside `manifest.tapes[tape]`, and fails closed if `cut_ns` ever
+//!   decreases as `seq` increases within any tape.
+//! - At an exclusive cut `cut_ns`, only records with `usable_from.cut_ns < cut_ns` enter
+//!   the view — guaranteed to be an exact `seq`-prefix of every constituent tape.
+//! - Statement-derived records (`texts`, `cases`, `revisions`) carry `stated_by: { origin,
+//!   grammar }` so declaration versions and amendments are compared strictly within one
+//!   `(subject, stated_by)` lineage, never across distinct feeds.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
-use std::ops::Range;
+use std::ops::{Bound, Range};
 use std::path::Path;
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::safetensors::hex;
+use crate::semantic::graph::GraphChoice;
+use crate::semantic::intervention::{extract_amendment_choice, AmendmentEvidence};
 
-/// Supported corpus shard schema version (Schema 3: includes `cases.jsonl` and `revisions.jsonl`).
-// classified(wire_fact): Schema 3 corpus format in rust/reading/training/corpus/SCHEMA.md
-pub const SCHEMA_VERSION: u64 = 3;
+/// Supported corpus shard schema version (Schema 4: multi-tape `cut_ns` + `stated_by` keying).
+// classified(wire_fact): Schema 4 multi-tape corpus format agreed with rust/reading/training/corpus
+pub const SCHEMA_VERSION: u64 = 4;
 
-/// Core required JSONL channels of a Schema-3 shard. Any additional channel recorded in
+/// Core required JSONL channels of a Schema-4 shard. Any additional channel recorded in
 /// `manifest.files` (such as `documents`) is verified dynamically by exact SHA-256, line
 /// count, and byte count without requiring a closed channel list.
 pub const CORE_SHARD_KINDS: [&str; 8] = [
@@ -61,12 +70,31 @@ impl fmt::Display for Name {
     }
 }
 
-/// Tape receipt coordinate. Known at `seq`, usable at exclusive cuts `> seq`.
+/// Identity of the declared stating source (`origin`, declared channel `grammar`) that
+/// produced a statement (`rows/sources`). Declaration versions and amendments are keyed
+/// strictly by `(subject, stated_by)`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StatedBy {
+    pub origin: String,
+    pub grammar: String,
+}
+
+/// Tape receipt coordinate. `wall_ns` is the raw receipt stamp; `cut_ns` is the monotonic
+/// running maximum of `wall_ns` along `tape` through `seq`. Usable at exclusive cuts `> cut_ns`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Receipt {
     pub tape: String,
     pub seq: u64,
     pub wall_ns: u64,
+    pub cut_ns: u64,
+}
+
+/// Covered `[from, through]` receipt interval of one constituent tape in a multi-tape shard.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TapeSpan {
+    pub tape: String,
+    pub from: Receipt,
+    pub through: Receipt,
 }
 
 /// Source identity and SHA-256 digest of a document version.
@@ -93,14 +121,37 @@ pub struct FileReceipt {
     pub bytes: u64,
 }
 
-/// Verified manifest of a Schema-2 shard.
+/// Verified manifest of a multi-tape Schema-4 shard.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedManifest {
     pub schema: u64,
-    pub tape: String,
-    pub through: Receipt,
+    pub tapes: BTreeMap<String, TapeSpan>,
     pub schema_doc_sha256: String,
     pub files: BTreeMap<String, FileReceipt>,
+}
+
+impl VerifiedManifest {
+    /// True iff `cut_ns` lies inside the union of covered `[from.cut_ns, through.cut_ns]`
+    /// intervals across the shard's constituent tapes.
+    pub fn covers_cut(&self, cut_ns: u64) -> bool {
+        self.tapes
+            .values()
+            .any(|t| cut_ns >= t.from.cut_ns && cut_ns <= t.through.cut_ns)
+    }
+
+    /// Exclusive cut immediately after the latest receipt across all constituent tapes,
+    /// for full-shard evaluation without claiming a false contiguous manifest span.
+    pub fn full_exclusive_cut(&self) -> Result<u64, String> {
+        let max_cut = self
+            .tapes
+            .values()
+            .map(|t| t.through.cut_ns)
+            .max()
+            .ok_or("manifest has no tapes")?;
+        max_cut
+            .checked_add(1)
+            .ok_or_else(|| "manifest cut_ns overflow".into())
+    }
 }
 
 /// Exact UTF-8 bytes of one content-addressed text layer.
@@ -109,6 +160,27 @@ pub struct BodyRecord {
     pub sha256: String,
     pub bytes: u64,
     pub text: String,
+}
+
+/// One extracted page/layer entry on a `TextRecord`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextPageRecord {
+    pub number: u32,
+    pub layer: String,
+    pub bytes: u64,
+    pub cell: Option<String>,
+}
+
+/// One edition of one declared text parameter under `(subject, stated_by)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextRecord {
+    pub id: String,
+    pub subject_agreement: Name,
+    pub subject_parameter: Name,
+    pub stated_by: StatedBy,
+    pub extraction: String,
+    pub pages: Vec<TextPageRecord>,
+    pub usable_from: Receipt,
 }
 
 /// A contextual span addressed to its immutable text layer.
@@ -161,11 +233,12 @@ pub struct ContextualOccurrence {
     pub bytes: Range<usize>,
     pub quote: String,
     pub observation: String,
+    pub usable_cut_ns: u64,
     pub usable_seq: u64,
 }
 
 /// One deduplicated, non-vacuous slot-to-field canonical partition choice ready for training
-/// or prospective evaluation at an exclusive cut.
+/// or prospective evaluation at an exclusive `cut_ns`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlotChoiceExample {
     pub choice_id: String,
@@ -181,7 +254,7 @@ pub struct SlotChoiceExample {
     pub candidates: Vec<Option<Name>>,
     /// Strict non-empty compatible mask aligned with `candidates`.
     pub compatible: Vec<bool>,
-    pub usable_seq: u64,
+    pub usable_cut_ns: u64,
 }
 
 /// An established structural role equivalence or within-template role contrast pair,
@@ -246,12 +319,14 @@ impl FamilyPartition {
     }
 }
 
-/// An issuer's worked example: the declaration in force and its public determination.
+/// An issuer's worked example: one source's declaration in force and its public determination.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CaseRecord {
     pub id: String,
     pub listing: Name,
+    pub stated_by: StatedBy,
     pub texts: Vec<String>,
+    pub declared_fields: Vec<Name>,
     pub label: String,
     pub payout: String,
     pub basis: Option<String>,
@@ -263,7 +338,7 @@ pub struct CaseRecord {
     pub families: Families,
 }
 
-/// One text parameter added, amended, or withdrawn in a declaration revision.
+/// One text parameter added, amended, or withdrawn in a same-source declaration revision.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TextChangeRecord {
     pub parameter: Name,
@@ -271,11 +346,12 @@ pub struct TextChangeRecord {
     pub after: Option<String>,
 }
 
-/// A declaration amendment recording changed texts and fields between two versions.
+/// A same-source declaration amendment recording changed texts and fields between two versions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RevisionRecord {
     pub id: String,
     pub subject: Name,
+    pub stated_by: StatedBy,
     pub before: Receipt,
     pub after: Receipt,
     pub text_changes: Vec<TextChangeRecord>,
@@ -284,22 +360,91 @@ pub struct RevisionRecord {
     pub families: Families,
 }
 
-/// Causal, verified, family-filtered view of a Schema-3 shard at exclusive cut `cut_seq`.
+/// Causal, verified, family-filtered view of a multi-tape Schema-4 shard at exclusive `cut_ns`.
 #[derive(Clone, Debug)]
 pub struct CausalShard {
     pub manifest: VerifiedManifest,
-    pub cut_seq: u64,
+    pub cut_ns: u64,
     pub bodies: BTreeMap<String, BodyRecord>,
+    pub texts: BTreeMap<String, TextRecord>,
     pub slot_choices: Vec<SlotChoiceExample>,
     pub role_contrasts: Vec<RoleContrastExample>,
-    /// Latest non-superseded public determination cases usable before `cut_seq`.
+    /// Latest non-superseded public determination cases usable before `cut_ns`.
     pub cases: Vec<CaseRecord>,
-    /// Declaration amendments usable before `cut_seq`.
+    /// Same-reader declaration amendments usable before `cut_ns`.
     pub revisions: Vec<RevisionRecord>,
+    /// Non-vacuous causal amendment `GraphChoice`s derived from `revisions` + `texts`.
+    pub amendment_choices: Vec<GraphChoice>,
     pub total_choices_seen: usize,
     pub deduplicated_choices: usize,
     pub filtered_out_by_family: usize,
     pub choices_without_occurrences: usize,
+}
+
+/// Per-tape monotonic clock auditor ensuring every receipt belongs to a declared tape span
+/// and `cut_ns` never decreases as `seq` increases within any tape.
+struct TapeClockAudit<'a> {
+    tapes: &'a BTreeMap<String, TapeSpan>,
+    seen: BTreeMap<String, BTreeMap<u64, u64>>,
+}
+
+impl<'a> TapeClockAudit<'a> {
+    fn new(tapes: &'a BTreeMap<String, TapeSpan>) -> Self {
+        Self {
+            tapes,
+            seen: BTreeMap::new(),
+        }
+    }
+
+    fn verify(&mut self, r: &Receipt) -> Result<(), String> {
+        let span = self
+            .tapes
+            .get(&r.tape)
+            .ok_or_else(|| format!("receipt references undeclared tape `{}`", r.tape))?;
+        if r.seq < span.from.seq || r.seq > span.through.seq {
+            return Err(format!(
+                "receipt seq {} outside tape `{}` span [{}..={}]",
+                r.seq, r.tape, span.from.seq, span.through.seq
+            ));
+        }
+        if r.cut_ns < span.from.cut_ns || r.cut_ns > span.through.cut_ns {
+            return Err(format!(
+                "receipt cut_ns {} outside tape `{}` span [{}..={}]",
+                r.cut_ns, r.tape, span.from.cut_ns, span.through.cut_ns
+            ));
+        }
+        let tape_map = self.seen.entry(r.tape.clone()).or_default();
+        if let Some(&existing) = tape_map.get(&r.seq) {
+            if existing != r.cut_ns {
+                return Err(format!(
+                    "conflicting cut_ns ({existing} vs {}) for ({}, seq={})",
+                    r.cut_ns, r.tape, r.seq
+                ));
+            }
+            return Ok(());
+        }
+        if let Some((&prev_seq, &prev_cut)) = tape_map.range(..r.seq).next_back() {
+            if prev_cut > r.cut_ns {
+                return Err(format!(
+                    "non-monotonic cut_ns on tape `{}`: seq {prev_seq} has {prev_cut} > seq {} has {}",
+                    r.tape, r.seq, r.cut_ns
+                ));
+            }
+        }
+        if let Some((&next_seq, &next_cut)) = tape_map
+            .range((Bound::Excluded(r.seq), Bound::Unbounded))
+            .next()
+        {
+            if r.cut_ns > next_cut {
+                return Err(format!(
+                    "non-monotonic cut_ns on tape `{}`: seq {} has {} > seq {next_seq} has {next_cut}",
+                    r.tape, r.seq, r.cut_ns
+                ));
+            }
+        }
+        tape_map.insert(r.seq, r.cut_ns);
+        Ok(())
+    }
 }
 
 fn req<'a>(v: &'a Value, key: &str) -> Result<&'a Value, String> {
@@ -339,15 +484,39 @@ fn parse_name(v: &Value) -> Result<Name, String> {
     })
 }
 
-fn parse_receipt(v: &Value) -> Result<Receipt, String> {
+fn parse_stated_by(v: &Value) -> Result<StatedBy, String> {
+    let origin = req_str(v, "origin")?;
+    let grammar = req_str(v, "grammar")?;
+    if origin.is_empty() || grammar.is_empty() {
+        return Err("empty origin or grammar in StatedBy".into());
+    }
+    Ok(StatedBy {
+        origin: origin.to_owned(),
+        grammar: grammar.to_owned(),
+    })
+}
+
+pub(crate) fn parse_receipt(v: &Value) -> Result<Receipt, String> {
     let tape = req_str(v, "tape")?;
     if tape.is_empty() {
         return Err("empty tape identity in Receipt".into());
     }
+    let seq = req_u64(v, "seq")?;
+    let wall_ns = req_u64(v, "wall_ns")?;
+    let cut_ns = req_u64(v, "cut_ns")?;
+    if cut_ns == 0 {
+        return Err("receipt cut_ns must be strictly positive".into());
+    }
+    if cut_ns < wall_ns {
+        return Err(format!(
+            "receipt cut_ns ({cut_ns}) precedes raw wall_ns ({wall_ns})"
+        ));
+    }
     Ok(Receipt {
         tape: tape.to_owned(),
-        seq: req_u64(v, "seq")?,
-        wall_ns: req_u64(v, "wall_ns")?,
+        seq,
+        wall_ns,
+        cut_ns,
     })
 }
 
@@ -436,8 +605,9 @@ fn read_jsonl(
 }
 
 impl VerifiedManifest {
-    /// Verify `manifest.json`, `SCHEMA.md`, and all six `.jsonl` files by streaming SHA-256,
-    /// line count, and byte count. Any corruption or drift fails closed.
+    /// Verify `manifest.json`, `SCHEMA.md`, `tapes: [{tape, from, through}]`, and every
+    /// declared `.jsonl` channel by streaming SHA-256, line count, and byte count.
+    /// Any corruption, older schema, or clock violation fails closed.
     pub fn open_and_verify(dir: &Path) -> Result<Self, String> {
         let manifest_path = dir.join("manifest.json");
         let manifest_file =
@@ -450,13 +620,41 @@ impl VerifiedManifest {
                 "unsupported corpus shard schema {schema} (expected {SCHEMA_VERSION})"
             ));
         }
-        let tape = req_str(&manifest, "tape")?.to_owned();
-        if tape.is_empty() {
-            return Err("empty tape identity in manifest".into());
+        let tapes_arr = req(&manifest, "tapes")?
+            .as_array()
+            .ok_or("manifest.tapes is not an array")?;
+        if tapes_arr.is_empty() {
+            return Err("manifest.tapes must be non-empty".into());
         }
-        let through = parse_receipt(req(&manifest, "through")?)?;
-        if through.tape != tape {
-            return Err("manifest through.tape does not match manifest tape".into());
+        let mut tapes = BTreeMap::new();
+        for entry in tapes_arr {
+            let tape = req_str(entry, "tape")?.to_owned();
+            if tape.is_empty() {
+                return Err("empty tape name in manifest.tapes".into());
+            }
+            let from = parse_receipt(req(entry, "from")?)?;
+            let through = parse_receipt(req(entry, "through")?)?;
+            if from.tape != tape || through.tape != tape {
+                return Err(format!(
+                    "manifest tape span `{tape}` receipt tape mismatch"
+                ));
+            }
+            if from.seq > through.seq || from.cut_ns > through.cut_ns {
+                return Err(format!("inverted manifest tape span for `{tape}`"));
+            }
+            if tapes
+                .insert(
+                    tape.clone(),
+                    TapeSpan {
+                        tape,
+                        from,
+                        through,
+                    },
+                )
+                .is_some()
+            {
+                return Err("duplicate tape entry in manifest.tapes".into());
+            }
         }
         let schema_doc = req(&manifest, "schema_doc")?;
         let schema_doc_rel = req_str(schema_doc, "path")?;
@@ -510,8 +708,7 @@ impl VerifiedManifest {
         }
         Ok(Self {
             schema,
-            tape,
-            through,
+            tapes,
             schema_doc_sha256: schema_doc_actual,
             files,
         })
@@ -519,29 +716,31 @@ impl VerifiedManifest {
 }
 
 impl CausalShard {
-    /// Verify the shard on disk and load a strictly causal (`usable_from.seq < cut_seq`),
+    /// Verify the shard on disk and load a strictly causal (`usable_from.cut_ns < cut_ns`),
     /// family-filtered, observation-deduplicated training/evaluation view.
-    ///
-    /// Pass `max_observations_per_choice` to bound memory/compute deterministically in
-    /// canonical order (selecting the earliest causal distinct observations for each slot).
     pub fn load(
         dir: &Path,
-        cut_seq: u64,
+        cut_ns: u64,
         filter: &FamilyPartition,
         max_observations_per_choice: Option<usize>,
     ) -> Result<Self, String> {
         let manifest = VerifiedManifest::open_and_verify(dir)?;
-        Self::load_with_manifest(dir, manifest, cut_seq, filter, max_observations_per_choice)
+        Self::load_with_manifest(dir, manifest, cut_ns, filter, max_observations_per_choice)
     }
 
     /// Load using a pre-verified manifest (for loading multiple cuts/splits from one verified shard).
     pub fn load_with_manifest(
         dir: &Path,
         manifest: VerifiedManifest,
-        cut_seq: u64,
+        cut_ns: u64,
         filter: &FamilyPartition,
         max_observations_per_choice: Option<usize>,
     ) -> Result<Self, String> {
+        if cut_ns == 0 {
+            return Err("exclusive cut_ns must be strictly positive".into());
+        }
+        let mut clock = TapeClockAudit::new(&manifest.tapes);
+
         // 1. Load and hash-verify all content-addressed bodies.
         let mut all_bodies = BTreeMap::<String, BodyRecord>::new();
         read_jsonl(&dir.join(&manifest.files["bodies"].path), "body", |v| {
@@ -572,17 +771,82 @@ impl CausalShard {
             Ok(())
         })?;
 
-        // 2. Load occurrences usable before `cut_seq` and verify every byte range against its body.
+        // 2. Load texts usable before `cut_ns` (resolving text_id -> verified body layers).
+        let mut texts = BTreeMap::<String, TextRecord>::new();
+        read_jsonl(&dir.join(&manifest.files["texts"].path), "text", |v| {
+            let usable_from = parse_receipt(req(v, "usable_from")?)?;
+            clock.verify(&usable_from)?;
+            if usable_from.cut_ns >= cut_ns {
+                return Ok(());
+            }
+            let id = req_str(v, "id")?.to_owned();
+            let subject = req(v, "subject")?;
+            let subject_agreement = parse_name(req(subject, "agreement")?)?;
+            let subject_parameter = parse_name(req(subject, "parameter")?)?;
+            let stated_by = parse_stated_by(req(v, "stated_by")?)?;
+            let extraction = req_str(v, "extraction")?.to_owned();
+            let pages_arr = req(v, "pages")?
+                .as_array()
+                .ok_or("text.pages is not an array")?;
+            let mut pages = Vec::with_capacity(pages_arr.len());
+            for item in pages_arr {
+                let number = req_u32(item, "number")?;
+                if number == 0 {
+                    return Err("text page number must be 1-based".into());
+                }
+                let layer = req_str(item, "layer")?.to_owned();
+                let bytes = req_u64(item, "bytes")?;
+                let body = all_bodies.get(&layer).ok_or_else(|| {
+                    format!("text {id} page {number} references unknown body layer {layer}")
+                })?;
+                if body.bytes != bytes {
+                    return Err(format!(
+                        "text {id} page {number} byte count mismatch against body {layer}"
+                    ));
+                }
+                let cell = match item.get("cell") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) => Some(s.clone()),
+                    Some(
+                        Value::Bool(_) | Value::Number(_) | Value::Array(_) | Value::Object(_),
+                    ) => return Err("text.page.cell must be string or null".into()),
+                };
+                pages.push(TextPageRecord {
+                    number,
+                    layer,
+                    bytes,
+                    cell,
+                });
+            }
+            if texts
+                .insert(
+                    id.clone(),
+                    TextRecord {
+                        id,
+                        subject_agreement,
+                        subject_parameter,
+                        stated_by,
+                        extraction,
+                        pages,
+                        usable_from,
+                    },
+                )
+                .is_some()
+            {
+                return Err("duplicate text id".into());
+            }
+            Ok(())
+        })?;
+
+        // 3. Load occurrences usable before `cut_ns` and verify every byte range against its body.
         let mut occurrences = BTreeMap::<String, OccurrenceRecord>::new();
         read_jsonl(
             &dir.join(&manifest.files["occurrences"].path),
             "occurrence",
             |v| {
                 let usable_from = parse_receipt(req(v, "usable_from")?)?;
-                if usable_from.tape != manifest.tape {
-                    return Err("occurrence receipt belongs to a different tape".into());
-                }
-                if usable_from.seq >= cut_seq {
+                clock.verify(&usable_from)?;
+                if usable_from.cut_ns >= cut_ns {
                     return Ok(());
                 }
                 let id = req_str(v, "id")?.to_owned();
@@ -644,15 +908,13 @@ impl CausalShard {
             },
         )?;
 
-        // 3. Load latest causal version of every shared Choice before `cut_seq`.
+        // 4. Load latest causal version of every shared Choice before `cut_ns`.
         let mut latest_choices = BTreeMap::<String, ChoiceRecord>::new();
         let mut total_choices_seen: usize = 0;
         read_jsonl(&dir.join(&manifest.files["choices"].path), "choice", |v| {
             let usable_from = parse_receipt(req(v, "usable_from")?)?;
-            if usable_from.tape != manifest.tape {
-                return Err("choice receipt belongs to a different tape".into());
-            }
-            if usable_from.seq >= cut_seq {
+            clock.verify(&usable_from)?;
+            if usable_from.cut_ns >= cut_ns {
                 return Ok(());
             }
             total_choices_seen = total_choices_seen
@@ -746,23 +1008,64 @@ impl CausalShard {
 
         let deduplicated_choices = latest_choices.len();
 
-        // 4. Collect deduplicated `fills_slot` observations usable before `cut_seq`.
-        // Key: (template, slot) -> BTreeMap<observation_key, ContextualOccurrence>
+        // 5. Collect deduplicated `fills_slot` observations and causal per-(subject, reader)
+        //    declared field inventory usable before `cut_ns`.
         type SlotObsMap = BTreeMap<(String, u32), BTreeMap<String, ContextualOccurrence>>;
         let mut slot_obs: SlotObsMap = BTreeMap::new();
         let mut template_families: BTreeMap<String, Families> = BTreeMap::new();
+        let mut declared_fields: BTreeMap<(Name, StatedBy), BTreeMap<Name, u64>> = BTreeMap::new();
+        let record_declared_field =
+            |map: &mut BTreeMap<(Name, StatedBy), BTreeMap<Name, u64>>,
+             subject: Name,
+             stated_by: StatedBy,
+             field: Name,
+             seen_cut_ns: u64| {
+                let entry = map
+                    .entry((subject, stated_by))
+                    .or_default()
+                    .entry(field)
+                    .or_insert(seen_cut_ns);
+                if seen_cut_ns < *entry {
+                    *entry = seen_cut_ns;
+                }
+            };
         read_jsonl(
             &dir.join(&manifest.files["propositions"].path),
             "proposition",
             |v| {
                 let usable_from = parse_receipt(req(v, "usable_from")?)?;
-                if usable_from.tape != manifest.tape {
-                    return Err("proposition receipt belongs to a different tape".into());
-                }
-                if usable_from.seq >= cut_seq {
+                clock.verify(&usable_from)?;
+                if usable_from.cut_ns >= cut_ns {
                     return Ok(());
                 }
                 let claim = req_str(v, "claim")?;
+                if claim == "rendered_value_equals" {
+                    if let Some(sb_val) = v.get("stated_by") {
+                        if !sb_val.is_null() {
+                            let stated_by = parse_stated_by(sb_val)?;
+                            let field = parse_name(req(v, "field")?)?;
+                            if let Some(ev_arr) = v.get("evidence").and_then(Value::as_array) {
+                                for ev in ev_arr {
+                                    if ev.get("channel").and_then(Value::as_str)
+                                        == Some("structured_field")
+                                    {
+                                        if let Some(subj_val) = ev.get("subject") {
+                                            let subject = parse_name(subj_val)?;
+                                            record_declared_field(
+                                                &mut declared_fields,
+                                                subject,
+                                                stated_by.clone(),
+                                                field.clone(),
+                                                usable_from.cut_ns,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
                 if claim != "fills_slot" {
                     return Ok(());
                 }
@@ -778,10 +1081,18 @@ impl CausalShard {
                 let occ = occurrences.get(occ_id).ok_or_else(|| {
                     format!("fills_slot references unknown or post-cut occurrence `{occ_id}`")
                 })?;
-                if occ.usable_from.seq > usable_from.seq {
+                if occ.usable_from.cut_ns > usable_from.cut_ns
+                    || (occ.usable_from.tape == usable_from.tape
+                        && occ.usable_from.seq > usable_from.seq)
+                {
                     return Err(format!(
-                        "fills_slot usable_from {} precedes occurrence usable_from {}",
-                        usable_from.seq, occ.usable_from.seq
+                        "fills_slot usable_from ({}, seq={}, cut_ns={}) precedes occurrence ({}, seq={}, cut_ns={})",
+                        usable_from.tape,
+                        usable_from.seq,
+                        usable_from.cut_ns,
+                        occ.usable_from.tape,
+                        occ.usable_from.seq,
+                        occ.usable_from.cut_ns
                     ));
                 }
                 if !filter.admits(&families) {
@@ -796,11 +1107,14 @@ impl CausalShard {
                     bytes: occ.start..occ.end,
                     quote: occ.quote.clone(),
                     observation: observation.clone(),
+                    usable_cut_ns: usable_from.cut_ns,
                     usable_seq: usable_from.seq,
                 };
                 let by_obs = slot_obs.entry((template, slot)).or_default();
                 match by_obs.get(&observation) {
-                    Some(prev) if prev.usable_seq <= candidate.usable_seq => {}
+                    Some(prev)
+                        if (prev.usable_cut_ns, prev.usable_seq)
+                            <= (candidate.usable_cut_ns, candidate.usable_seq) => {}
                     Some(_) | None => {
                         by_obs.insert(observation, candidate);
                     }
@@ -809,7 +1123,7 @@ impl CausalShard {
             },
         )?;
 
-        // 5. Assemble family-filtered SlotChoiceExamples and track retained bodies.
+        // 6. Assemble family-filtered SlotChoiceExamples and track retained bodies.
         let mut used_layers = BTreeSet::<String>::new();
         let mut slot_choices = Vec::new();
         let mut filtered_out_by_family: usize = 0;
@@ -828,8 +1142,9 @@ impl CausalShard {
                     None => Vec::new(),
                 };
             occs.sort_by(|a, b| {
-                a.usable_seq
-                    .cmp(&b.usable_seq)
+                a.usable_cut_ns
+                    .cmp(&b.usable_cut_ns)
+                    .then_with(|| a.usable_seq.cmp(&b.usable_seq))
                     .then_with(|| a.observation.cmp(&b.observation))
             });
             if let Some(cap) = max_observations_per_choice {
@@ -862,19 +1177,18 @@ impl CausalShard {
                 occurrences: occs,
                 candidates,
                 compatible,
-                usable_seq: choice.usable_from.seq,
+                usable_cut_ns: choice.usable_from.cut_ns,
             });
         }
 
-        // 6. Build established within-template structural role contrast pairs:
-        //    anchor and same_role fill the same (template, slot) across two distinct observations;
-        //    different_roles come from strictly different slots of the SAME template.
+        // 7. Build established within-template structural role contrast pairs.
         let mut by_template = BTreeMap::<String, BTreeMap<u32, Vec<ContextualOccurrence>>>::new();
         for ((template, slot), map) in &slot_obs {
             let mut list: Vec<ContextualOccurrence> = map.values().cloned().collect();
             list.sort_by(|a, b| {
-                a.usable_seq
-                    .cmp(&b.usable_seq)
+                a.usable_cut_ns
+                    .cmp(&b.usable_cut_ns)
+                    .then_with(|| a.usable_seq.cmp(&b.usable_seq))
                     .then_with(|| a.observation.cmp(&b.observation))
             });
             by_template
@@ -927,16 +1241,14 @@ impl CausalShard {
             }
         }
 
-        // 7. Load causal determination cases (`cases.jsonl`), keeping only non-superseded
-        //    latest editions usable before `cut_seq` and matching `filter`.
+        // 8. Load causal determination cases (`cases.jsonl`), keeping only non-superseded
+        //    latest editions usable before `cut_ns` and matching `filter`.
         let mut raw_cases = Vec::<CaseRecord>::new();
         let mut superseded_case_ids = BTreeSet::<String>::new();
         read_jsonl(&dir.join(&manifest.files["cases"].path), "case", |v| {
             let usable_from = parse_receipt(req(v, "usable_from")?)?;
-            if usable_from.tape != manifest.tape {
-                return Err("case receipt belongs to a different tape".into());
-            }
-            if usable_from.seq >= cut_seq {
+            clock.verify(&usable_from)?;
+            if usable_from.cut_ns >= cut_ns {
                 return Ok(());
             }
             let families = parse_families(req(v, "families")?)?;
@@ -945,16 +1257,34 @@ impl CausalShard {
             }
             let id = req_str(v, "id")?.to_owned();
             let listing = parse_name(req(v, "listing")?)?;
+            let stated_by = parse_stated_by(req(v, "stated_by")?)?;
             let texts_arr = req(v, "texts")?
                 .as_array()
                 .ok_or("case.texts is not an array")?;
-            let mut texts = Vec::with_capacity(texts_arr.len());
+            let mut case_texts = Vec::with_capacity(texts_arr.len());
             for item in texts_arr {
-                texts.push(
+                case_texts.push(
                     item.as_str()
                         .ok_or("case.texts entry is not a string")?
                         .to_owned(),
                 );
+            }
+            let declared_receipt = parse_receipt(req(v, "declared")?)?;
+            clock.verify(&declared_receipt)?;
+            let fields_arr = req(v, "fields")?
+                .as_array()
+                .ok_or("case.fields is not an array")?;
+            let mut case_fields = Vec::with_capacity(fields_arr.len());
+            for item in fields_arr {
+                let fname = parse_name(req(item, "name")?)?;
+                record_declared_field(
+                    &mut declared_fields,
+                    listing.clone(),
+                    stated_by.clone(),
+                    fname.clone(),
+                    declared_receipt.cut_ns,
+                );
+                case_fields.push(fname);
             }
             let outcome = req(v, "outcome")?;
             let label = req_str(outcome, "label")?.to_owned();
@@ -1003,7 +1333,9 @@ impl CausalShard {
             raw_cases.push(CaseRecord {
                 id,
                 listing,
-                texts,
+                stated_by,
+                texts: case_texts,
+                declared_fields: case_fields,
                 label,
                 payout,
                 basis,
@@ -1020,18 +1352,25 @@ impl CausalShard {
             .into_iter()
             .filter(|c| !superseded_case_ids.contains(&c.id))
             .collect();
+        for c in &cases {
+            for tid in &c.texts {
+                if let Some(t) = texts.get(tid) {
+                    for p in &t.pages {
+                        used_layers.insert(p.layer.clone());
+                    }
+                }
+            }
+        }
 
-        // 8. Load causal declaration amendments (`revisions.jsonl`).
+        // 9. Load causal same-reader declaration amendments (`revisions.jsonl`).
         let mut revisions = Vec::<RevisionRecord>::new();
         read_jsonl(
             &dir.join(&manifest.files["revisions"].path),
             "revision",
             |v| {
                 let usable_from = parse_receipt(req(v, "usable_from")?)?;
-                if usable_from.tape != manifest.tape {
-                    return Err("revision receipt belongs to a different tape".into());
-                }
-                if usable_from.seq >= cut_seq {
+                clock.verify(&usable_from)?;
+                if usable_from.cut_ns >= cut_ns {
                     return Ok(());
                 }
                 let families = parse_families(req(v, "families")?)?;
@@ -1040,8 +1379,16 @@ impl CausalShard {
                 }
                 let id = req_str(v, "id")?.to_owned();
                 let subject = parse_name(req(v, "subject")?)?;
+                let stated_by = parse_stated_by(req(v, "stated_by")?)?;
                 let before = parse_receipt(req(v, "before")?)?;
                 let after = parse_receipt(req(v, "after")?)?;
+                clock.verify(&before)?;
+                clock.verify(&after)?;
+                if before.cut_ns > after.cut_ns
+                    || (before.tape == after.tape && before.seq >= after.seq)
+                {
+                    return Err(format!("inverted revision `{id}` before/after receipts"));
+                }
                 let text_arr = req(v, "texts")?
                     .as_array()
                     .ok_or("revision.texts is not an array")?;
@@ -1071,11 +1418,20 @@ impl CausalShard {
                     .ok_or("revision.fields is not an array")?;
                 let mut changed_field_names = Vec::with_capacity(field_arr.len());
                 for item in field_arr {
-                    changed_field_names.push(parse_name(req(item, "name")?)?);
+                    let fname = parse_name(req(item, "name")?)?;
+                    record_declared_field(
+                        &mut declared_fields,
+                        subject.clone(),
+                        stated_by.clone(),
+                        fname.clone(),
+                        after.cut_ns,
+                    );
+                    changed_field_names.push(fname);
                 }
                 revisions.push(RevisionRecord {
                     id,
                     subject,
+                    stated_by,
                     before,
                     after,
                     text_changes,
@@ -1087,6 +1443,72 @@ impl CausalShard {
             },
         )?;
 
+        // 10. Derive causal non-vacuous amendment `GraphChoice`s from same-source revisions
+        //     whose before/after text editions resolve cleanly in `texts` + `all_bodies`.
+        //     Only fields already declared by `(subject, stated_by)` on or before `rev.after.cut_ns`
+        //     enter the candidate partition (zero intra-shard future-field leakage).
+        let mut amendment_choices = Vec::new();
+        for rev in &revisions {
+            let subject_fields: Vec<Name> = match declared_fields
+                .get(&(rev.subject.clone(), rev.stated_by.clone()))
+            {
+                Some(map) => map
+                    .iter()
+                    .filter(|(_, &first_cut_ns)| first_cut_ns <= rev.after.cut_ns)
+                    .map(|(name, _)| name.clone())
+                    .collect(),
+                None => Vec::new(),
+            };
+            for (tc_idx, tc) in rev.text_changes.iter().enumerate() {
+                let (Some(before_id), Some(after_id)) = (&tc.before, &tc.after) else {
+                    continue;
+                };
+                let (Some(before_rec), Some(after_rec)) =
+                    (texts.get(before_id), texts.get(after_id))
+                else {
+                    continue;
+                };
+                if before_rec.stated_by != rev.stated_by || after_rec.stated_by != rev.stated_by {
+                    return Err(format!(
+                        "revision `{}` references cross-source text edition",
+                        rev.id
+                    ));
+                }
+                for b_page in &before_rec.pages {
+                    let Some(a_page) = after_rec
+                        .pages
+                        .iter()
+                        .find(|p| p.number == b_page.number && p.cell == b_page.cell)
+                    else {
+                        continue;
+                    };
+                    if b_page.layer == a_page.layer {
+                        continue;
+                    }
+                    let (Some(b_body), Some(a_body)) =
+                        (all_bodies.get(&b_page.layer), all_bodies.get(&a_page.layer))
+                    else {
+                        continue;
+                    };
+                    let ev = AmendmentEvidence {
+                        id: format!("{}:{tc_idx}:p{}", rev.id, b_page.number),
+                        stated_by: rev.stated_by.clone(),
+                        before_layer: b_page.layer.clone(),
+                        before_text: b_body.text.clone(),
+                        after_layer: a_page.layer.clone(),
+                        after_text: a_body.text.clone(),
+                        declared_fields: subject_fields.clone(),
+                        changed_fields: rev.changed_field_names.clone(),
+                    };
+                    if let Some(choice) = extract_amendment_choice(&ev)? {
+                        used_layers.insert(b_page.layer.clone());
+                        used_layers.insert(a_page.layer.clone());
+                        amendment_choices.push(choice);
+                    }
+                }
+            }
+        }
+
         let bodies = all_bodies
             .into_iter()
             .filter(|(k, _)| used_layers.contains(k))
@@ -1094,12 +1516,14 @@ impl CausalShard {
 
         Ok(Self {
             manifest,
-            cut_seq,
+            cut_ns,
             bodies,
+            texts,
             slot_choices,
             role_contrasts,
             cases,
             revisions,
+            amendment_choices,
             total_choices_seen,
             deduplicated_choices,
             filtered_out_by_family,
@@ -1126,7 +1550,7 @@ mod tests {
             .expect("system clock")
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "semarb-shard-{label}-{}-{nanos}",
+            "semarb-shard4-{label}-{}-{nanos}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).expect("create temp shard dir");
@@ -1152,7 +1576,7 @@ mod tests {
     }
 
     fn build_fixture_shard(dir: &Path) {
-        let schema_doc = b"# System One corpus shard, schema 3\n";
+        let schema_doc = b"# System One corpus shard, schema 4\n";
         std::fs::write(dir.join("SCHEMA.md"), schema_doc).expect("write SCHEMA.md");
 
         let body1 = "If BTC is at or above $90000 on Dec 15, 2026, then Yes.";
@@ -1165,9 +1589,46 @@ mod tests {
             json!({"record": "body", "sha256": h2, "bytes": body2.len(), "text": body2}),
         ];
 
-        let rec = |seq: u64| json!({"tape": "tape-1", "seq": seq, "wall_ns": 1_797_100_000_000_000_000u64 + seq});
+        // Multi-tape receipts: tape-1 covers cut_ns 1000..=2000; tape-2 covers 2500..=5000.
+        let rec = |tape: &str, seq: u64, wall_ns: u64, cut_ns: u64| {
+            json!({"tape": tape, "seq": seq, "wall_ns": wall_ns, "cut_ns": cut_ns})
+        };
+        let stated_k = json!({
+            "origin": "kalshi",
+            "grammar": "rest/markets"
+        });
         let source_a = json!({"registry": "issuer", "code": "rulebook-a"});
         let fam_a = json!({"sources": [source_a], "parents": [], "construction": "tmpl-1"});
+        let listing_k = json!({"registry": "kalshi", "code": "KXBTC-1"});
+
+        let texts = vec![
+            json!({
+                "record": "text",
+                "id": "t1",
+                "version": {"source": {"registry": "field", "code": "rules"}, "sha256": h1},
+                "extraction": "inline-utf8",
+                "pages": [{"number": 1, "layer": h1, "bytes": body1.len()}],
+                "subject": {"agreement": listing_k, "parameter": {"registry": "field", "code": "rules"}},
+                "constituting_source": source_a,
+                "parents": [],
+                "stated_by": stated_k,
+                "received": rec("tape-1", 10, 1000, 1000),
+                "usable_from": rec("tape-1", 10, 1000, 1000),
+            }),
+            json!({
+                "record": "text",
+                "id": "t2",
+                "version": {"source": {"registry": "field", "code": "rules"}, "sha256": h2},
+                "extraction": "inline-utf8",
+                "pages": [{"number": 1, "layer": h2, "bytes": body2.len()}],
+                "subject": {"agreement": listing_k, "parameter": {"registry": "field", "code": "rules"}},
+                "constituting_source": source_a,
+                "parents": [],
+                "stated_by": stated_k,
+                "received": rec("tape-1", 20, 1980, 2000),
+                "usable_from": rec("tape-1", 20, 1980, 2000),
+            }),
+        ];
 
         let o1_num_start = body1.bytes().position(|b| b == b'9').expect("9");
         let o1_num_end = o1_num_start + 5;
@@ -1178,7 +1639,7 @@ mod tests {
         let o2_date_start = o2_num_end + 4;
         let o2_date_end = o2_date_start + "Dec 22, 2026".len();
 
-        let occ = |id: &str, layer: &str, s: usize, e: usize, q: &str, seq: u64| {
+        let occ = |id: &str, layer: &str, s: usize, e: usize, q: &str, r: Value| {
             json!({
                 "record": "occurrence",
                 "id": id,
@@ -1190,34 +1651,20 @@ mod tests {
                 "start": s,
                 "end": e,
                 "quote": q,
-                "usable_from": rec(seq),
+                "usable_from": r,
             })
         };
 
+        // Note seq 20 has raw wall_ns=1980 < cut_ns=2000 (simulating capture thread stamp skew).
         let occurrences = vec![
-            occ("occ-1-num", &h1, o1_num_start, o1_num_end, "90000", 10),
-            occ("occ-2-num", &h2, o2_num_start, o2_num_end, "95000", 20),
-            occ(
-                "occ-1-date",
-                &h1,
-                o1_date_start,
-                o1_date_end,
-                "Dec 15, 2026",
-                10,
-            ),
-            occ(
-                "occ-2-date",
-                &h2,
-                o2_date_start,
-                o2_date_end,
-                "Dec 22, 2026",
-                20,
-            ),
-            // Duplicate subject referencing the same observation key at a later seq
-            occ("occ-1-num-dup", &h1, o1_num_start, o1_num_end, "90000", 25),
+            occ("occ-1-num", &h1, o1_num_start, o1_num_end, "90000", rec("tape-1", 10, 1000, 1000)),
+            occ("occ-2-num", &h2, o2_num_start, o2_num_end, "95000", rec("tape-1", 20, 1980, 2000)),
+            occ("occ-1-date", &h1, o1_date_start, o1_date_end, "Dec 15, 2026", rec("tape-1", 10, 1000, 1000)),
+            occ("occ-2-date", &h2, o2_date_start, o2_date_end, "Dec 22, 2026", rec("tape-1", 20, 1980, 2000)),
+            occ("occ-1-num-dup", &h1, o1_num_start, o1_num_end, "90000", rec("tape-2", 5, 2500, 2500)),
         ];
 
-        let fills = |id: &str, occ_id: &str, slot: u32, obs: &str, seq: u64| {
+        let fills = |id: &str, occ_id: &str, slot: u32, obs: &str, r: Value| {
             json!({
                 "record": "proposition",
                 "id": id,
@@ -1227,7 +1674,7 @@ mod tests {
                 "slot": slot,
                 "status": "affirmed",
                 "evidence": [{"channel": "typed_skeleton", "template": "tmpl-1"}],
-                "usable_from": rec(seq),
+                "usable_from": r,
                 "observation": obs,
                 "generator": {"name": "corpus", "binary_sha256": "00"},
                 "families": fam_a,
@@ -1235,12 +1682,28 @@ mod tests {
         };
 
         let propositions = vec![
-            fills("p1", "occ-1-num", 0, "obs-1", 20),
-            fills("p2", "occ-2-num", 0, "obs-2", 20),
-            // Duplicate observation key should be deduplicated to one entry.
-            fills("p3", "occ-1-num-dup", 0, "obs-1", 25),
-            fills("p4", "occ-1-date", 1, "obs-1-d", 20),
-            fills("p5", "occ-2-date", 1, "obs-2-d", 20),
+            fills("p1", "occ-1-num", 0, "obs-1", rec("tape-1", 20, 1980, 2000)),
+            fills("p2", "occ-2-num", 0, "obs-2", rec("tape-1", 20, 1980, 2000)),
+            fills("p3", "occ-1-num-dup", 0, "obs-1", rec("tape-2", 5, 2500, 2500)),
+            fills("p4", "occ-1-date", 1, "obs-1-d", rec("tape-1", 20, 1980, 2000)),
+            fills("p5", "occ-2-date", 1, "obs-2-d", rec("tape-1", 20, 1980, 2000)),
+            // Structured field evidence establishing an unchanged declared field (`cap_strike`) on listing_k.
+            json!({
+                "record": "proposition",
+                "id": "p-cap",
+                "claim": "rendered_value_equals",
+                "occurrence": "occ-1-num",
+                "field": {"registry": "term", "code": "cap_strike"},
+                "value": {"kind": "number", "exact": "100000"},
+                "rendering": {"form": "number", "written": "100000", "relation": "equals"},
+                "stated_by": stated_k,
+                "status": "affirmed",
+                "evidence": [{"channel": "structured_field", "subject": listing_k, "field": {"registry": "term", "code": "cap_strike"}, "value": "100000", "received": rec("tape-1", 10, 1000, 1000)}],
+                "usable_from": rec("tape-1", 10, 1000, 1000),
+                "observation": "obs-cap",
+                "generator": {"name": "corpus", "binary_sha256": "00"},
+                "families": fam_a,
+            }),
         ];
 
         let cands_v1 = json!([
@@ -1249,7 +1712,7 @@ mod tests {
             {"id": "c-none", "states": null, "support": null}
         ]);
 
-        // Choice v1 at seq 20 leaves floor + none compatible; v2 at seq 40 narrows further (future at cut 30).
+        // Choice v1 on tape-1 (cut_ns=2000); v2 on tape-2 (cut_ns=4000).
         let choices = vec![
             json!({
                 "record": "choice",
@@ -1266,7 +1729,7 @@ mod tests {
                 "observations": 2,
                 "precision_changes": [],
                 "precision_change_count": 0,
-                "usable_from": rec(20),
+                "usable_from": rec("tape-1", 20, 1980, 2000),
                 "generator": {"name": "corpus", "binary_sha256": "00"},
                 "families": fam_a,
             }),
@@ -1285,22 +1748,27 @@ mod tests {
                 "observations": 3,
                 "precision_changes": [],
                 "precision_change_count": 0,
-                "usable_from": rec(40),
+                "usable_from": rec("tape-2", 15, 4000, 4000),
                 "generator": {"name": "corpus", "binary_sha256": "00"},
                 "families": fam_a,
             }),
         ];
 
+        // Cross-tape case: declared on tape-1, preliminary on tape-2 (cut_ns=2500), final on tape-2 (cut_ns=4500).
         let cases = vec![
             json!({
                 "record": "case",
                 "id": "case-prelim",
-                "listing": {"registry": "kalshi", "code": "KXBTC-1"},
+                "listing": listing_k,
+                "stated_by": stated_k,
                 "constituting_source": source_a,
                 "parents": [],
-                "declared": rec(10),
+                "declared": rec("tape-1", 10, 1000, 1000),
                 "texts": ["t1"],
-                "fields": [],
+                "fields": [
+                    {"name": {"registry": "term", "code": "floor_strike"}, "value": {"kind": "number", "exact": "90000"}},
+                    {"name": {"registry": "term", "code": "cap_strike"}, "value": {"kind": "number", "exact": "100000"}}
+                ],
                 "outcome": {
                     "label": "yes",
                     "payout": "1",
@@ -1308,23 +1776,27 @@ mod tests {
                     "basis": "nominal",
                     "preliminary": true,
                     "stated_underlying": {"text": "91000", "exact": "91000"},
-                    "received": rec(25),
+                    "received": rec("tape-2", 5, 2500, 2500),
                     "frame": {"origin": "kalshi", "channel": "rest/markets"}
                 },
                 "supersedes": null,
-                "usable_from": rec(25),
+                "usable_from": rec("tape-2", 5, 2500, 2500),
                 "generator": {"name": "corpus", "binary_sha256": "00"},
                 "families": fam_a,
             }),
             json!({
                 "record": "case",
                 "id": "case-final",
-                "listing": {"registry": "kalshi", "code": "KXBTC-1"},
+                "listing": listing_k,
+                "stated_by": stated_k,
                 "constituting_source": source_a,
                 "parents": [],
-                "declared": rec(10),
+                "declared": rec("tape-1", 10, 1000, 1000),
                 "texts": ["t1"],
-                "fields": [],
+                "fields": [
+                    {"name": {"registry": "term", "code": "floor_strike"}, "value": {"kind": "number", "exact": "90000"}},
+                    {"name": {"registry": "term", "code": "cap_strike"}, "value": {"kind": "number", "exact": "100000"}}
+                ],
                 "outcome": {
                     "label": "yes",
                     "payout": "1",
@@ -1332,36 +1804,49 @@ mod tests {
                     "basis": "nominal",
                     "preliminary": false,
                     "stated_underlying": {"text": "91000", "exact": "91000"},
-                    "received": rec(45),
+                    "received": rec("tape-2", 20, 4500, 4500),
                     "frame": {"origin": "kalshi", "channel": "rest/markets"}
                 },
                 "supersedes": "case-prelim",
-                "usable_from": rec(45),
+                "usable_from": rec("tape-2", 20, 4500, 4500),
                 "generator": {"name": "corpus", "binary_sha256": "00"},
                 "families": fam_a,
             }),
         ];
+
+        // Same-reader revision amending t1 -> t2 while only `floor_strike` changed (`cap_strike` unchanged).
         let revisions = vec![json!({
             "record": "revision",
             "id": "rev-1",
-            "subject": {"registry": "kalshi", "code": "KXBTC-1"},
-            "before": rec(10),
-            "after": rec(20),
+            "subject": listing_k,
+            "stated_by": stated_k,
+            "before": rec("tape-1", 10, 1000, 1000),
+            "after": rec("tape-1", 20, 1980, 2000),
             "texts": [{"parameter": {"registry": "field", "code": "rules"}, "before": "t1", "after": "t2"}],
             "fields": [{"name": {"registry": "term", "code": "floor_strike"}, "before": {"kind": "number", "exact": "90000"}, "after": {"kind": "number", "exact": "95000"}}],
-            "usable_from": rec(20),
+            "usable_from": rec("tape-1", 20, 1980, 2000),
             "generator": {"name": "corpus", "binary_sha256": "00"},
             "families": fam_a,
         })];
 
         let manifest = json!({
-            "schema": 3,
-            "tape": "tape-1",
-            "through": rec(50),
+            "schema": 4,
+            "tapes": [
+                {
+                    "tape": "tape-1",
+                    "from": rec("tape-1", 10, 1000, 1000),
+                    "through": rec("tape-1", 20, 1980, 2000)
+                },
+                {
+                    "tape": "tape-2",
+                    "from": rec("tape-2", 5, 2500, 2500),
+                    "through": rec("tape-2", 25, 5000, 5000)
+                }
+            ],
             "schema_doc": {"path": "SCHEMA.md", "sha256": sha(schema_doc)},
             "files": {
                 "bodies": write_file_receipt(dir, "bodies.jsonl", &bodies),
-                "texts": write_file_receipt(dir, "texts.jsonl", &[]),
+                "texts": write_file_receipt(dir, "texts.jsonl", &texts),
                 "documents": write_file_receipt(dir, "documents.jsonl", &[]),
                 "occurrences": write_file_receipt(dir, "occurrences.jsonl", &occurrences),
                 "propositions": write_file_receipt(dir, "propositions.jsonl", &propositions),
@@ -1379,48 +1864,79 @@ mod tests {
     }
 
     #[test]
-    fn causal_cuts_deduplicate_versions_and_observations_and_enforce_families() {
+    fn multi_tape_cut_ns_revisions_and_adversarial_clock_controls() {
         let dir = temp_dir("causal");
         build_fixture_shard(&dir);
 
-        // At cut 30: only v1 (seq 20) is visible; v2 (seq 40) is strictly excluded.
-        // Only preliminary case (seq 25) is visible before finalization at seq 45.
-        let shard30 = CausalShard::load(&dir, 30, &FamilyPartition::default(), None).unwrap();
-        assert_eq!(shard30.slot_choices.len(), 1);
-        let c30 = &shard30.slot_choices[0];
-        assert_eq!(c30.version, 1);
-        assert_eq!(c30.compatible, vec![true, false, true]);
-        assert_eq!(c30.occurrences.len(), 2);
-        assert_eq!(shard30.role_contrasts.len(), 2);
-        assert_eq!(shard30.cases.len(), 1);
-        assert!(shard30.cases[0].preliminary);
-        assert_eq!(shard30.revisions.len(), 1);
+        // At cut_ns 3000: tape-1 whole + tape-2 seq 5 (preliminary case) visible;
+        // v2 (cut_ns=4000) and final case (cut_ns=4500) are strictly excluded.
+        let shard3000 = CausalShard::load(&dir, 3000, &FamilyPartition::default(), None).unwrap();
+        assert!(shard3000.manifest.covers_cut(1500));
+        assert!(!shard3000.manifest.covers_cut(2200)); // gap between tapes is NOT covered
+        assert_eq!(shard3000.slot_choices.len(), 1);
+        assert_eq!(shard3000.slot_choices[0].version, 1);
+        assert_eq!(shard3000.slot_choices[0].compatible, vec![true, false, true]);
+        assert_eq!(shard3000.slot_choices[0].occurrences.len(), 2);
+        assert_eq!(shard3000.role_contrasts.len(), 2);
+        assert_eq!(shard3000.cases.len(), 1);
+        assert!(shard3000.cases[0].preliminary);
+        assert_eq!(shard3000.revisions.len(), 1);
+        // Same-reader revision automatically produces a non-vacuous causal GraphChoice!
+        assert_eq!(shard3000.amendment_choices.len(), 1);
+        assert_eq!(shard3000.amendment_choices[0].alternatives.len(), 3);
+        assert_eq!(shard3000.amendment_choices[0].compatible, vec![false, true, true]);
 
-        // At cut 50: v2 supersedes v1 and final case supersedes preliminary case.
-        let shard50 = CausalShard::load(&dir, 50, &FamilyPartition::default(), None).unwrap();
-        assert_eq!(shard50.slot_choices.len(), 1);
-        assert_eq!(shard50.slot_choices[0].version, 2);
-        assert_eq!(shard50.slot_choices[0].compatible, vec![true, false, false]);
-        assert_eq!(shard50.cases.len(), 1);
-        assert_eq!(shard50.cases[0].id, "case-final");
-        assert!(!shard50.cases[0].preliminary);
+        // At full exclusive cut (5001): v2 supersedes v1 and final case supersedes preliminary.
+        let full_cut = shard3000.manifest.full_exclusive_cut().unwrap();
+        assert_eq!(full_cut, 5001);
+        let shard_full =
+            CausalShard::load(&dir, full_cut, &FamilyPartition::default(), None).unwrap();
+        assert_eq!(shard_full.slot_choices[0].version, 2);
+        assert_eq!(shard_full.slot_choices[0].compatible, vec![true, false, false]);
+        assert_eq!(shard_full.cases.len(), 1);
+        assert_eq!(shard_full.cases[0].id, "case-final");
+        assert!(!shard_full.cases[0].preliminary);
 
-        // Family exclusion blocks the held-out source family completely.
+        // Family exclusion blocks the held-out source family across choices, contrasts, and amendments.
         let mut holdout = FamilyPartition::default();
         holdout.exclude_sources.insert(Name {
             registry: "issuer".into(),
             code: "rulebook-a".into(),
         });
-        let held = CausalShard::load(&dir, 50, &holdout, None).unwrap();
+        let held = CausalShard::load(&dir, full_cut, &holdout, None).unwrap();
         assert!(held.slot_choices.is_empty());
         assert!(held.role_contrasts.is_empty());
+        assert!(held.amendment_choices.is_empty());
         assert_eq!(held.filtered_out_by_family, 1);
 
-        // Adversarial integrity control: mutating one byte of bodies.jsonl fails closed.
+        // Adversarial control 1: non-monotonic cut_ns on one tape fails closed.
+        let mut audit = TapeClockAudit::new(&shard3000.manifest.tapes);
+        audit
+            .verify(&Receipt {
+                tape: "tape-1".into(),
+                seq: 12,
+                wall_ns: 1500,
+                cut_ns: 1600,
+            })
+            .unwrap();
+        assert!(audit
+            .verify(&Receipt {
+                tape: "tape-1".into(),
+                seq: 15,
+                wall_ns: 1400,
+                cut_ns: 1500,
+            })
+            .is_err());
+
+        // Adversarial control 2: cut_ns == 0 or cut_ns < wall_ns fails closed.
+        assert!(parse_receipt(&json!({"tape": "tape-1", "seq": 10, "wall_ns": 0, "cut_ns": 0})).is_err());
+        assert!(parse_receipt(&json!({"tape": "tape-1", "seq": 10, "wall_ns": 2000, "cut_ns": 1999})).is_err());
+
+        // Adversarial control 3: mutating one byte of bodies.jsonl fails closed.
         let mut tampered = std::fs::read(dir.join("bodies.jsonl")).unwrap();
         tampered[0] ^= 0x01;
         std::fs::write(dir.join("bodies.jsonl"), tampered).unwrap();
-        assert!(CausalShard::load(&dir, 50, &FamilyPartition::default(), None).is_err());
+        assert!(CausalShard::load(&dir, full_cut, &FamilyPartition::default(), None).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

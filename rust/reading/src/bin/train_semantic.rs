@@ -70,11 +70,8 @@ fn run() -> Result<(), String> {
 
     let manifest = VerifiedManifest::open_and_verify(&shard_dir)?;
     let manifest_sha = SemanticTrainer::manifest_digest(&shard_dir)?;
-    let default_cut = manifest
-        .through
-        .seq
-        .checked_add(1)
-        .ok_or("manifest through.seq overflow")?;
+    let default_cut_ns = manifest.full_exclusive_cut()?;
+    let tape_names: Vec<String> = manifest.tapes.keys().cloned().collect();
     let dev = device(&dev_name)?;
 
     let mut trainer = match &resume_path {
@@ -83,9 +80,9 @@ fn run() -> Result<(), String> {
     };
 
     if cmd == "eval" {
-        let cut: u64 = match flags.remove("--cut") {
-            Some(s) => s.parse().map_err(|_| "invalid --cut")?,
-            None => default_cut,
+        let cut_ns: u64 = match flags.remove("--cut-ns") {
+            Some(s) => s.parse().map_err(|_| "invalid --cut-ns")?,
+            None => default_cut_ns,
         };
         if !flags.is_empty() {
             return Err(format!(
@@ -93,18 +90,18 @@ fn run() -> Result<(), String> {
                 flags.keys().collect::<Vec<_>>()
             ));
         }
-        let split = prospective_family_split(&shard_dir, &manifest, cut, holdout_bps, &seed)?;
+        let split = prospective_family_split(&shard_dir, &manifest, cut_ns, holdout_bps, &seed)?;
         let unseen_src = CausalShard::load_with_manifest(
             &shard_dir,
             manifest.clone(),
-            cut,
+            cut_ns,
             &split.unseen_sources,
             None,
         )?;
         let unseen_con = CausalShard::load_with_manifest(
             &shard_dir,
             manifest,
-            cut,
+            cut_ns,
             &split.unseen_constructions,
             None,
         )?;
@@ -113,7 +110,8 @@ fn run() -> Result<(), String> {
         let out = json!({
             "command": "eval",
             "device": dev_name,
-            "cut": cut,
+            "tapes": tape_names,
+            "cut_ns": cut_ns,
             "steps": trainer.lineage().steps,
             "shard_manifest_sha256": SemanticTrainer::hex_digest(&manifest_sha),
             "holdout_digest": SemanticTrainer::hex_digest(&split.holdout_digest),
@@ -134,16 +132,16 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
-    let train_cut: u64 = match flags.remove("--train-cut") {
-        Some(s) => s.parse().map_err(|_| "invalid --train-cut")?,
-        None => default_cut,
+    let train_cut_ns: u64 = match flags.remove("--train-cut-ns") {
+        Some(s) => s.parse().map_err(|_| "invalid --train-cut-ns")?,
+        None => default_cut_ns,
     };
-    let eval_cut: u64 = match flags.remove("--eval-cut") {
-        Some(s) => s.parse().map_err(|_| "invalid --eval-cut")?,
-        None => default_cut,
+    let eval_cut_ns: u64 = match flags.remove("--eval-cut-ns") {
+        Some(s) => s.parse().map_err(|_| "invalid --eval-cut-ns")?,
+        None => default_cut_ns,
     };
-    if eval_cut < train_cut {
-        return Err("--eval-cut must be >= --train-cut".into());
+    if eval_cut_ns < train_cut_ns {
+        return Err("--eval-cut-ns must be >= --train-cut-ns".into());
     }
     let epochs: usize = take_req(&mut flags, "--epochs")?
         .parse()
@@ -169,25 +167,25 @@ fn run() -> Result<(), String> {
         ));
     }
 
-    let split = prospective_family_split(&shard_dir, &manifest, eval_cut, holdout_bps, &seed)?;
+    let split = prospective_family_split(&shard_dir, &manifest, eval_cut_ns, holdout_bps, &seed)?;
     let train_shard = CausalShard::load_with_manifest(
         &shard_dir,
         manifest.clone(),
-        train_cut,
+        train_cut_ns,
         &split.train,
         None,
     )?;
     let unseen_src = CausalShard::load_with_manifest(
         &shard_dir,
         manifest.clone(),
-        eval_cut,
+        eval_cut_ns,
         &split.unseen_sources,
         None,
     )?;
     let unseen_con = CausalShard::load_with_manifest(
         &shard_dir,
         manifest,
-        eval_cut,
+        eval_cut_ns,
         &split.unseen_constructions,
         None,
     )?;
@@ -229,15 +227,16 @@ fn run() -> Result<(), String> {
 
     let ckpt_sha = trainer.save(
         &checkpoint_path,
-        train_cut,
+        train_cut_ns,
         manifest_sha,
         split.holdout_digest,
     )?;
     let out = json!({
         "command": "train",
         "device": dev_name,
-        "train_cut": train_cut,
-        "eval_cut": eval_cut,
+        "tapes": tape_names,
+        "train_cut_ns": train_cut_ns,
+        "eval_cut_ns": eval_cut_ns,
         "backbone_lr": backbone_lr,
         "head_lr": head_lr,
         "weight_decay": weight_decay,
@@ -253,6 +252,9 @@ fn run() -> Result<(), String> {
             "heldout_constructions": split.heldout_constructions,
             "train_choices": train_shard.slot_choices.len(),
             "train_role_contrasts": train_shard.role_contrasts.len(),
+            "train_amendment_choices": train_shard.amendment_choices.len(),
+            "train_cases": train_shard.cases.len(),
+            "train_revisions": train_shard.revisions.len(),
             "unseen_source_choices": unseen_src.slot_choices.len(),
             "unseen_construction_choices": unseen_con.slot_choices.len(),
         },
