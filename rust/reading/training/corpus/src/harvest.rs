@@ -138,6 +138,9 @@ pub enum Item {
     Measured(Measured),
 }
 
+/// The kinds of item, as each is tagged in a spool.
+pub const ITEM_KINDS: &[&str] = &["declared", "determined", "finalized", "served", "measured"];
+
 impl Item {
     pub fn kind(&self) -> &'static str {
         match self {

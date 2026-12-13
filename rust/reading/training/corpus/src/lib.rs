@@ -51,6 +51,36 @@ pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+fn nibble(digit: u8) -> Option<u8> {
+    match digit {
+        b'0'..=b'9' => digit.checked_sub(b'0'),
+        // classified(wire_fact): lower-case hexadecimal digits a-f are 10-15
+        b'a'..=b'f' => digit.checked_sub(b'a').and_then(|d| d.checked_add(10)),
+        _ => None,
+    }
+}
+
+/// A SHA-256 written as 64 lower-case hexadecimal digits, as `hex` writes one.
+pub fn unhex(digits: &str) -> Result<Sha, String> {
+    // classified(wire_fact): a SHA-256 digest is 32 bytes (FIPS 180-4)
+    let mut out: Sha = [0; 32];
+    let bytes = digits.as_bytes();
+    // classified(wire_fact): two hexadecimal digits per byte
+    if bytes.len() != out.len() * 2 {
+        return Err(format!("{digits} is not a SHA-256"));
+    }
+    for (i, byte) in out.iter_mut().enumerate() {
+        // classified(wire_fact): two hexadecimal digits per byte, the high one first
+        let (high, low) = (bytes.get(2 * i).copied().and_then(nibble), bytes.get(2 * i + 1).copied().and_then(nibble));
+        match (high, low) {
+            // classified(wire_fact): a hexadecimal digit is four bits
+            (Some(h), Some(l)) => *byte = (h << 4) | l,
+            (None, _) | (_, None) => return Err(format!("{digits} is not a SHA-256")),
+        }
+    }
+    Ok(out)
+}
+
 /// SHA-256 of the parts, each prefixed by its length.
 pub fn digest(parts: &[&str]) -> Sha {
     let mut h = Sha256::new();
@@ -115,8 +145,13 @@ impl Out {
     pub fn put_line<T: Serialize>(&mut self, value: &T) -> Result<(), String> {
         let mut line = serde_json::to_vec(value).map_err(|e| e.to_string())?;
         line.push(b'\n');
-        self.hash.update(&line);
-        self.writer.write_all(&line).map_err(|e| format!("{}: {e}", self.kind))?;
+        self.put_raw(&line)
+    }
+
+    /// Write one line already serialized, its newline included.
+    pub fn put_raw(&mut self, line: &[u8]) -> Result<(), String> {
+        self.hash.update(line);
+        self.writer.write_all(line).map_err(|e| format!("{}: {e}", self.kind))?;
         self.lines += 1;
         self.bytes += count(line.len());
         Ok(())

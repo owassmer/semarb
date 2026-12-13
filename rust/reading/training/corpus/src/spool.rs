@@ -6,7 +6,8 @@
 //! store, the first and the last receipt read (`from`, `through`), the decoder's identity (the corpus binary, which links the one codec), the harvest's accounting,
 //! and the file's digest. Every channel reads the spool and none decodes the tape again; a new
 //! decoder makes a new spool. A build reads its spools, one per tape, as one stream in receipt
-//! order (`merged`).
+//! order (`merged`). Each line of `events.jsonl` carries its item's repeat keys (`harvest::keys`), so a
+//! reader decides repeats without deriving them again.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
@@ -23,7 +24,7 @@ use crate::{hex, Out, Sha};
 
 /// The spool format `write` and `write_items` write and every reader requires.
 // classified(wire_fact): the spool format this module writes, stated in SCHEMA.md
-pub const FORMAT: u64 = 2;
+pub const FORMAT: u64 = 3;
 
 fn manifest(dir: &Path) -> Result<serde_json::Value, String> {
     let path = dir.join("manifest.json");
@@ -42,12 +43,29 @@ fn follows(previous: &Receipt, next: &Receipt) -> bool {
     next.tape == previous.tape && next.seq >= previous.seq && next.cut_ns >= previous.cut_ns && next.cut_ns >= next.wall_ns
 }
 
-/// One harvested item of one run, with the digests that decide repeats.
+/// One line of a spool: an item, with the keys that decide whether it repeats its subject.
 #[derive(Serialize, Deserialize)]
-struct PartLine {
+struct Line {
     subject: String,
     content: String,
     item: Item,
+}
+
+/// A line of a run's part file: `<kind> <subject> <content> <cut_ns>\t<item>`, so a merge reads the
+/// keys and the cut clock without parsing the item.
+fn part_line(kind: &str, subject: &Sha, content: &Sha, cut_ns: u64, item: &[u8]) -> Vec<u8> {
+    let mut line = format!("{kind} {} {} {cut_ns}\t", hex(subject), hex(content)).into_bytes();
+    line.extend_from_slice(item);
+    line.push(b'\n');
+    line
+}
+
+/// A spool line from its keys and an item already serialized.
+fn spool_line(subject: &str, content: &str, item: &[u8]) -> Vec<u8> {
+    let mut line = format!("{{\"subject\":\"{subject}\",\"content\":\"{content}\",\"item\":").into_bytes();
+    line.extend_from_slice(item);
+    line.extend_from_slice(b"}\n");
+    line
 }
 
 fn lock<T>(m: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, String> {
@@ -82,9 +100,10 @@ fn write_part(
                 }
             }
         }
-        let line = PartLine { subject: hex(&keyed.subject), content: hex(&keyed.content), item: keyed.harvested.item };
-        serde_json::to_writer(&mut writer, &line).map_err(|e| e.to_string())?;
-        writer.write_all(b"\n").map_err(|e| format!("{}: {e}", part.display()))
+        let item = serde_json::to_vec(&keyed.harvested.item).map_err(|e| e.to_string())?;
+        let kind = keyed.harvested.item.kind();
+        let line = part_line(kind, &keyed.subject, &keyed.content, keyed.harvested.item.received().cut_ns, &item);
+        writer.write_all(&line).map_err(|e| format!("{}: {e}", part.display()))
     })?;
     writer.flush().map_err(|e| format!("{}: {e}", part.display()))?;
     Ok(summary)
@@ -150,7 +169,7 @@ pub fn write(
     };
     let mut events = Out::create(out, "events")?;
     let mut summary = Summary::default();
-    let mut last: HashMap<String, String> = HashMap::new();
+    let mut last: HashMap<Sha, Sha> = HashMap::new();
     let mut base: u64 = 0;
     for (i, result) in results.into_iter().enumerate() {
         let Some(result) = result else { return Err(format!("run {i} was never folded")) };
@@ -165,18 +184,35 @@ pub fn write(
         let file = File::open(&part).map_err(|e| format!("{}: {e}", part.display()))?;
         for line in BufReader::new(file).lines() {
             let line = line.map_err(|e| format!("{}: {e}", part.display()))?;
-            let PartLine { subject, content, mut item } =
-                serde_json::from_str(&line).map_err(|e| format!("{}: {e}", part.display()))?;
-            if last.get(&subject) == Some(&content) {
-                let kind = item.kind();
+            let (prefix, item) = line.split_once('\t').ok_or_else(|| format!("{}: a line without its keys", part.display()))?;
+            let mut keys = prefix.split(' ');
+            let (Some(kind), Some(subject), Some(content), Some(cut), None) =
+                (keys.next(), keys.next(), keys.next(), keys.next(), keys.next())
+            else {
+                return Err(format!("{}: a line whose keys are not kind, subject, content and cut", part.display()));
+            };
+            let kind = harvest::ITEM_KINDS
+                .iter()
+                .copied()
+                .find(|k| *k == kind)
+                .ok_or_else(|| format!("{}: no item is a {kind}", part.display()))?;
+            let cut: u64 = cut.parse().map_err(|e| format!("{}: {e}", part.display()))?;
+            let (subject_key, content_key) = (crate::unhex(subject)?, crate::unhex(content)?);
+            if last.get(&subject_key) == Some(&content_key) {
                 let items = summary.items.entry(kind).or_default();
                 *items = items.checked_sub(1).ok_or("a repeat across runs of an item never counted")?;
                 *summary.repeats.entry(kind).or_default() += 1;
                 continue;
             }
-            last.insert(subject, content);
-            lift(item.received_mut(), base);
-            events.put_line(&item)?;
+            last.insert(subject_key, content_key);
+            if cut >= base {
+                events.put_raw(&spool_line(subject, content, item.as_bytes()))?;
+            } else {
+                let mut parsed: Item = serde_json::from_str(item).map_err(|e| format!("{}: {e}", part.display()))?;
+                lift(parsed.received_mut(), base);
+                let lifted = serde_json::to_vec(&parsed).map_err(|e| e.to_string())?;
+                events.put_raw(&spool_line(subject, content, &lifted))?;
+            }
         }
         std::fs::remove_file(&part).map_err(|e| format!("{}: {e}", part.display()))?;
         base = next;
@@ -218,7 +254,8 @@ pub fn write_items(items: &[Item], tape_id: &str, out: &Path) -> Result<serde_js
             return Err(format!("an item at {}:{} out of order on tape {tape_id}", at.tape, at.seq));
         }
         previous = Some(at);
-        events.put_line(item)?;
+        let (subject, content) = harvest::keys(item)?;
+        events.put_line(&Line { subject: hex(&subject), content: hex(&content), item: item.clone() })?;
     }
     let manifest = serde_json::json!({
         "spool": FORMAT,
@@ -245,7 +282,8 @@ struct Lane {
     hash: Sha256,
     stated: String,
     lines: u64,
-    head: Option<Item>,
+    /// The next item, with its subject key and content key.
+    head: Option<(Item, Sha, Sha)>,
     last: Option<Receipt>,
     done: bool,
 }
@@ -298,7 +336,7 @@ impl Lane {
         }
         self.lines += 1;
         self.hash.update(line.as_bytes());
-        let item: Item =
+        let Line { subject, content, item } =
             serde_json::from_str(&line).map_err(|e| format!("{}:{}: {e}", self.path.display(), self.lines))?;
         let at = item.received();
         let in_order = match &self.last {
@@ -309,7 +347,7 @@ impl Lane {
             return Err(format!("{}:{}: an item out of order on tape {}", self.path.display(), self.lines, self.tape));
         }
         self.last = Some(at.clone());
-        self.head = Some(item);
+        self.head = Some((item, crate::unhex(&subject)?, crate::unhex(&content)?));
         Ok(())
     }
 }
@@ -346,9 +384,9 @@ pub fn merged(
     loop {
         let mut next: Option<usize> = None;
         for (i, lane) in lanes.iter().enumerate() {
-            let Some(head) = &lane.head else { continue };
+            let Some((head, _, _)) = &lane.head else { continue };
             let earlier = match next.and_then(|j| lanes[j].head.as_ref()) {
-                Some(best) => head.received() < best.received(),
+                Some((best, _, _)) => head.received() < best.received(),
                 None => true,
             };
             if earlier {
@@ -356,9 +394,10 @@ pub fn merged(
             }
         }
         let Some(i) = next else { break };
-        let Some(item) = lanes[i].head.take() else { return Err("a lane chosen with no item".to_owned()) };
+        let Some((item, subject, content)) = lanes[i].head.take() else {
+            return Err("a lane chosen with no item".to_owned());
+        };
         lanes[i].advance()?;
-        let (subject, content) = harvest::keys(&item)?;
         if last.get(&subject) == Some(&content) {
             *merge.repeats.entry(item.kind()).or_default() += 1;
             continue;

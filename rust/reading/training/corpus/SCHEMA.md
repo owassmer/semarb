@@ -4,8 +4,9 @@ A tape is decoded once into a spool (`corpus spool TAPE_DIR BLOB_DIR TAPE_ID SPO
 governing bodies read from the content-addressed store the manifest names: every
 item of public evidence in tape order, read only from public frames (those the run's own source
 declarations state its venue sends alike to everyone who asks, `Codecs::broadcast`; never a frame
-we sent, and never an account's, whatever events it carries), in `events.jsonl` with its digest in
-the spool's manifest, the first and the last receipt read on the tape (`from`, `through`), and the decoder's
+we sent, and never an account's, whatever events it carries), in `events.jsonl` (spool format 3:
+each line `{subject, content, item}`, the item with the two keys that decide whether it repeats its
+subject's last content) with its digest in the spool's manifest, the first and the last receipt read on the tape (`from`, `through`), and the decoder's
 identity. A declaration version, a determination, a finalization, a served source version and a
 measurement are each an item; an item repeating its subject's last content is one item. A shard is
 built from the spools of the tapes it reads, one per tape (`corpus build BLOB_DIR OUT_DIR

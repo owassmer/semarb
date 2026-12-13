@@ -53,38 +53,8 @@ fn seq(v: &Value, key: &str) -> Result<u64, String> {
     number(field(v, key)?, "seq")
 }
 
-fn nibble(digit: u8) -> Option<u8> {
-    match digit {
-        b'0'..=b'9' => digit.checked_sub(b'0'),
-        // classified(wire_fact): lower-case hexadecimal digits a-f are 10-15
-        b'a'..=b'f' => digit.checked_sub(b'a').and_then(|d| d.checked_add(10)),
-        _ => None,
-    }
-}
-
-/// A SHA-256 written as 64 lower-case hexadecimal digits.
-fn id32(digits: &str) -> Result<Id, String> {
-    // classified(wire_fact): a SHA-256 digest is 32 bytes (FIPS 180-4)
-    let mut out: Id = [0; 32];
-    let bytes = digits.as_bytes();
-    // classified(wire_fact): two hexadecimal digits per byte
-    if bytes.len() != out.len() * 2 {
-        return Err(format!("{digits} is not a SHA-256"));
-    }
-    for (i, byte) in out.iter_mut().enumerate() {
-        // classified(wire_fact): two hexadecimal digits per byte, the high one first
-        let (high, low) = (bytes.get(2 * i).copied().and_then(nibble), bytes.get(2 * i + 1).copied().and_then(nibble));
-        match (high, low) {
-            // classified(wire_fact): a hexadecimal digit is four bits
-            (Some(h), Some(l)) => *byte = (h << 4) | l,
-            (None, _) | (_, None) => return Err(format!("{digits} is not a SHA-256")),
-        }
-    }
-    Ok(out)
-}
-
 fn id_at(v: &Value, key: &str) -> Result<Id, String> {
-    id32(text(v, key)?)
+    crate::unhex(text(v, key)?)
 }
 
 /// A receipt's place in receipt order: the cut clock, the tape (by its index in name order), and
@@ -349,7 +319,7 @@ impl Checker {
             if number(&v, "bytes")? != count(body.len()) {
                 self.fails.add("body length", format!("body {sha}: its length is not its bytes"));
             }
-            if self.bodies.at.insert(id32(sha)?, (offset, count(body.len()))).is_some() {
+            if self.bodies.at.insert(crate::unhex(sha)?, (offset, count(body.len()))).is_some() {
                 self.fails.add("body twice", format!("body {sha} twice"));
             }
             offset += count(n);
@@ -392,7 +362,7 @@ impl Checker {
             self.fails.add("text order", format!("{owner}: usable before it was received"));
         }
         let stated_by = self.sources.of(v)?;
-        if self.texts.insert(id32(id)?, HeldText { layer, version, usable, stated_by }).is_some() {
+        if self.texts.insert(crate::unhex(id)?, HeldText { layer, version, usable, stated_by }).is_some() {
             self.fails.add("text twice", format!("{owner} twice"));
         }
         Ok(())
@@ -436,7 +406,7 @@ impl Checker {
         if number(v, "observations")? < 2 {
             self.fails.add("template observations", format!("template {id}: fewer than two observations"));
         }
-        self.templates.insert(id32(id)?, (slots, usable));
+        self.templates.insert(crate::unhex(id)?, (slots, usable));
         Ok(())
     }
 
@@ -466,7 +436,7 @@ impl Checker {
                 format!("occurrence {id}: its range is outside its body or off a character boundary"),
             ),
         }
-        if self.occurrences.insert(id32(id)?, (quote.into(), usable)).is_some() {
+        if self.occurrences.insert(crate::unhex(id)?, (quote.into(), usable)).is_some() {
             self.fails.add("occurrence twice", format!("occurrence {id} twice"));
         }
         Ok(())
@@ -539,7 +509,7 @@ impl Checker {
         if compatible.len() >= candidates.len() {
             self.fails.add("choice gradient", format!("choice {id} v{version}: no gradient"));
         }
-        let key = id32(id)?;
+        let key = crate::unhex(id)?;
         let in_order = match self.versions.get(&key) {
             Some((before, before_usable)) => version == before + 1 && usable >= *before_usable,
             None => version == 1,
@@ -567,7 +537,7 @@ impl Checker {
         id_at(v, "determination")?;
         for t in field(v, "texts")?.as_array().ok_or("a case's texts are not a list")? {
             let t = t.as_str().ok_or("a case's text is not an id")?;
-            match self.texts.get(&id32(t)?) {
+            match self.texts.get(&crate::unhex(t)?) {
                 Some(held) => {
                     let (late, other) = (held.usable > usable, held.stated_by != by);
                     if late {
@@ -583,7 +553,7 @@ impl Checker {
         let supersedes = field(v, "supersedes")?;
         if !supersedes.is_null() {
             let prior = supersedes.as_str().ok_or("supersedes is neither null nor an id")?;
-            match self.cases.get(&id32(prior)?) {
+            match self.cases.get(&crate::unhex(prior)?) {
                 Some((prior_listing, prior_usable)) => {
                     if *prior_listing != listing || *prior_usable > usable {
                         self.fails.add("case supersedes", format!("case {id}: supersedes another listing's case, or a later one"));
@@ -592,7 +562,7 @@ impl Checker {
                 None => self.fails.add("case supersedes", format!("case {id}: supersedes a case not before it")),
             }
         }
-        if self.cases.insert(id32(id)?, (listing, usable)).is_some() {
+        if self.cases.insert(crate::unhex(id)?, (listing, usable)).is_some() {
             self.fails.add("case twice", format!("case {id} twice"));
         }
         Ok(())
@@ -610,7 +580,7 @@ impl Checker {
         for change in field(v, "texts")?.as_array().ok_or("a revision's texts are not a list")? {
             for side in ["before", "after"] {
                 if let Some(t) = change.get(side).and_then(Value::as_str) {
-                    let other = self.texts.get(&id32(t)?).map(|held| held.stated_by != by);
+                    let other = self.texts.get(&crate::unhex(t)?).map(|held| held.stated_by != by);
                     match other {
                         Some(false) => {}
                         Some(true) => self.fails.add("revision text source", format!("revision {id}: a text another source stated")),
