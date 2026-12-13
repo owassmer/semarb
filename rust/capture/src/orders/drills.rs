@@ -2153,13 +2153,36 @@ fn an_order_request_reaches_the_venue_as_the_wire_its_terms_state() {
     // recording supports it.
     let mut reader = TapeReader::open(&dir).expect("reader");
     let mut priced = None;
+    let mut entered_at = None;
+    let mut trips = Vec::new();
+    let mut fold = intake::Fold::declared().expect("checked-in declarations");
     while let Some(env) = reader.read_next().expect("read") {
+        trips.extend(fold.take(&env).routes);
         if let Record::OrderIntent { client_order_id, worst_debit, worst_loss, .. } = env.record {
             if client_order_id == "typed" {
                 priced = Some((worst_debit, worst_loss));
+                entered_at = Some(env.seq.0);
             }
         }
     }
+    // Each order that was written to the venue is one round trip on the bus, joined to its
+    // intent by sequence: written, then flushed, then answered, on one clock.
+    let [intake::Route::OrderRoundTrip {
+        origin,
+        client_order_id,
+        intent_seq,
+        write_start_ns,
+        write_end_ns,
+        flushed: true,
+        receive_ns: Some(receive_ns),
+    }, intake::Route::OrderRoundTrip { client_order_id: cancelled, .. }] = trips.as_slice()
+    else {
+        panic!("two orders reached the venue, found {} round trips", trips.len());
+    };
+    assert_eq!((origin.as_str(), client_order_id.as_str()), ("kalshi", "typed"));
+    assert_eq!(Some(*intent_seq), entered_at);
+    assert!(write_start_ns <= write_end_ns && write_end_ns <= receive_ns);
+    assert_eq!(cancelled, "typed-cancel");
     // Five contracts at 0.50 commit 2.50 of principal before any fee, so the bound the terms
     // give is at least that, and for a claim bought outright the worst loss is the debit.
     let (debit, loss) = priced.expect("the typed order's intent");

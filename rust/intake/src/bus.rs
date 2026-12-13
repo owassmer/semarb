@@ -330,6 +330,24 @@ impl Encoded for Route {
                 variation_ns.encode(out);
                 least_ns.encode(out);
             }
+            Route::OrderRoundTrip {
+                origin,
+                client_order_id,
+                intent_seq,
+                write_start_ns,
+                write_end_ns,
+                flushed,
+                receive_ns,
+            } => {
+                out.push(1);
+                origin.encode(out);
+                client_order_id.encode(out);
+                intent_seq.encode(out);
+                write_start_ns.encode(out);
+                write_end_ns.encode(out);
+                flushed.encode(out);
+                receive_ns.encode(out);
+            }
         }
     }
 
@@ -344,6 +362,15 @@ impl Encoded for Route {
                 smoothed_ns: Encoded::decode(input)?,
                 variation_ns: Encoded::decode(input)?,
                 least_ns: Encoded::decode(input)?,
+            }),
+            1 => Ok(Route::OrderRoundTrip {
+                origin: Encoded::decode(input)?,
+                client_order_id: Encoded::decode(input)?,
+                intent_seq: Encoded::decode(input)?,
+                write_start_ns: Encoded::decode(input)?,
+                write_end_ns: Encoded::decode(input)?,
+                flushed: Encoded::decode(input)?,
+                receive_ns: Encoded::decode(input)?,
             }),
             _ => Err(Malformed { reading: "Route" }),
         }

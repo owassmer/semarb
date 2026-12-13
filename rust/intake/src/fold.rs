@@ -85,6 +85,22 @@ pub enum Route {
         /// The least round trip the kernel has seen on the connection, where it keeps one.
         least_ns: Option<u64>,
     },
+    /// One order's round trip as the order thread measured it on its own monotonic clock: when
+    /// it began writing the order to the venue's connection, when the last byte was handed to
+    /// the kernel, and when the venue's complete reply had been read. A round trip, and nothing
+    /// about either direction alone. An order whose write failed has no flush; one that got no
+    /// complete reply has no receive time, and is still an observation.
+    OrderRoundTrip {
+        origin: String,
+        /// The order, by the id its intent was written under and that intent's sequence.
+        client_order_id: String,
+        intent_seq: u64,
+        write_start_ns: u64,
+        write_end_ns: u64,
+        /// Whether every byte of the order was written.
+        flushed: bool,
+        receive_ns: Option<u64>,
+    },
 }
 
 /// One row of capture's latency report: how long one path of one origin took over the interval
@@ -789,7 +805,18 @@ impl Fold {
                         }
                         advance(&mut self.view, &mut self.ops, cut, stamp);
                         let valid = if own == Some(CaptureRecord::OrderTransport) {
-                            crate::transport::decode(env).map(|_| ())
+                            crate::transport::decode(env).map(|receipt| {
+                                routes.push(Route::OrderRoundTrip {
+                                    origin: receipt.origin,
+                                    client_order_id: receipt.client_order_id,
+                                    intent_seq: receipt.intent_seq,
+                                    write_start_ns: receipt.write_start_monotonic_ns,
+                                    write_end_ns: receipt.write_end_monotonic_ns,
+                                    flushed: receipt.write_outcome
+                                        == crate::transport::WriteOutcome::Flushed,
+                                    receive_ns: receipt.response_monotonic_ns,
+                                });
+                            })
                         } else {
                             crate::execution::Verifier::decode(env).map(|_| ())
                         };
