@@ -1,8 +1,11 @@
 //! Public evidence read from a tape through the one door (`intake::Fold`), each item with the
 //! receipt it became known at.
 //!
-//! Only frames recorded under no account are read. An account's frames are private, so none of
-//! their events enter the corpus, whatever the events are. The fold is projected to nothing: every
+//! Only public frames are read: a frame its venue sends alike to everyone who asks, as the run's
+//! own source declarations state it (`Codecs::broadcast`, asked through the fold's bindings for
+//! the run). A frame we sent is never public. No other frame's events enter the corpus, whatever
+//! the events are, so a settlement an account's portfolio reports is never a public determination,
+//! and a public catalog page fetched on an authenticated session is read like any other. The fold is projected to nothing: every
 //! frame is decoded exactly as a full fold decodes it, and no event is kept in its view, so a
 //! harvest holds one item at a time and not the world. The items:
 //!
@@ -31,7 +34,7 @@ use exact::schema::{FixBasis, Param, ParamValue};
 use exact::unit::{Denominator, UnitSpec};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tape::record::Record as TapeRecord;
+use tape::record::{Direction, Record as TapeRecord};
 use tape::store::TapeReader;
 use view::Event;
 
@@ -179,7 +182,8 @@ pub struct Summary {
     /// The greatest stamp read: the cut clock at `through`.
     pub clock: u64,
     pub frames: u64,
-    /// Frames recorded under an account, read by the fold and by nothing here.
+    /// Frames the run's declarations do not state public, and frames we sent: read by the fold
+    /// and by nothing here.
     pub private_frames: u64,
     pub items: BTreeMap<&'static str, u64>,
     pub repeats: BTreeMap<&'static str, u64>,
@@ -412,8 +416,13 @@ pub fn harvest_stretch(
         if summary.from.is_none() {
             summary.from = Some(received.clone());
         }
-        let framed = if let TapeRecord::Frame { origin, channel, account, .. } = &env.record {
-            Some((Frame { origin: origin.clone(), channel: channel.clone() }, account.is_empty()))
+        let framed = if let TapeRecord::Frame { origin, channel, direction, kind, payload, .. } = &env.record {
+            let public = *direction == Direction::In
+                && fold
+                    .codecs()
+                    .broadcast(origin, channel, *kind, payload)
+                    .map_err(|e| format!("{origin} {channel}: {e}"))?;
+            Some((Frame { origin: origin.clone(), channel: channel.clone() }, public))
         } else {
             None
         };

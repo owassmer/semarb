@@ -566,6 +566,13 @@ impl Fold {
         }
     }
 
+    /// The reader bindings in force for the run being folded: those the fold started with and
+    /// every declaration the run has recorded since. A reader of a tape asks
+    /// `Codecs::broadcast` through them, so a frame is judged by its own run's declarations.
+    pub fn codecs(&self) -> &std::sync::Arc<Codecs> {
+        self.decoder.codecs()
+    }
+
     /// Only an independent reader that starts at the original prefix may
     /// request derived observations. Both lanes retain identical raw evidence.
     pub fn subscribe_publications(&mut self)->Result<(),String>{

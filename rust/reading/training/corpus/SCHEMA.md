@@ -1,9 +1,10 @@
 # System One corpus shard, schema 4
 
 A tape is decoded once into a spool (`corpus spool TAPE_DIR TAPE_ID SPOOL_DIR WORKERS`): every
-item of public evidence in tape order, read only from frames recorded under no account (an
-account's frames never enter the corpus), in `events.jsonl` with its digest in the spool's
-manifest, the first and the last receipt read on the tape (`from`, `through`), and the decoder's
+item of public evidence in tape order, read only from public frames (those the run's own source
+declarations state its venue sends alike to everyone who asks, `Codecs::broadcast`; never a frame
+we sent, and never an account's, whatever events it carries), in `events.jsonl` with its digest in
+the spool's manifest, the first and the last receipt read on the tape (`from`, `through`), and the decoder's
 identity. A declaration version, a determination, a finalization, a served source version and a
 measurement are each an item; an item repeating its subject's last content is one item. A shard is
 built from the spools of the tapes it reads, one per tape (`corpus build BLOB_DIR OUT_DIR
