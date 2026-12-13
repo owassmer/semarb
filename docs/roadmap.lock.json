@@ -1,7 +1,7 @@
 {
   "locked_document": "docs/ACCEPTANCE.md",
-  "frozen_from_commit": "owen-lock-2026-12-10",
-  "full_document_sha256": "a3932704b80f8aea29489330c02bdc8258cd793c1a313236f1fb796c66ae6251",
+  "frozen_from_commit": "owen-lock-2026-12-13-standing-mandate",
+  "full_document_sha256": "621898d25e94e3262c02979319697a8b7f85cdab2809fdb302ccebbb8f5388ff",
   "locked_sections": [
     {
       "id": "HEADER",
@@ -13,7 +13,7 @@
       "id": "META_LAW",
       "section_marker": "## Universal Meta-Law & Standing Invariants",
       "title": "Universal Meta-Law & Standing Invariants (Binding on Every Stage)",
-      "body_sha256": "50389c0f5dd344a80e083addc2590b2c912948e66df5a31921fd1dd5e075e27e"
+      "body_sha256": "83183615e48cfbc06e8753e2844c0853a621bd49463c2674ceba645271e44210"
     },
     {
       "id": "FOUNDATION_0A",
@@ -55,7 +55,7 @@
       "id": "C3",
       "section_marker": "### C3.",
       "title": "C3. Live Full-Universe Shadow Measurement, Fault-Injection & Live-Venue Drills, and Authorized Live Launch",
-      "body_sha256": "1e0d6ed4725c421301a8f742fd1130ff8930b865e502abfeee3812569dbe0781"
+      "body_sha256": "abea7658eb606d4ca1c68496184227182f141dd6cefaebbbc936d56dafe572b9"
     },
     {
       "id": "D1",

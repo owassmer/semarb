@@ -8,16 +8,17 @@ description: SemArb execution charter. Hard invariants, discriminating-eye epist
 
 SemArb compounds one reconciled bankroll **repeatably $\ge 100\times$ as an operational floor inside an unbounded multi-scale trajectory**, observing the **unrestricted global information universe** to value and trade **every legally executable contract, venue, asset class, clearing regime, and authoritative source — including those that appear tomorrow** — scored strictly by reconciled after-fee realized cash net of fees, financing, market impact, and incomplete-trade losses, with executable depth counted once and capital recovery time $\tau$ measured.
 
-1. **Owen's current-turn directive** governs task scope and is strictly required for any live order, transfer, balance change, or modification to locked `docs/ACCEPTANCE.md`.
+1. **Owen’s directives and standing mandates** govern the desk. A mandate continues across turns, compactions, handoffs, deployments and restarts until Owen changes or revokes it. Changes to locked `docs/ACCEPTANCE.md` require Owen’s explicit approval.
 2. **Hard invariants** (this file + locked `docs/ACCEPTANCE.md`) override every local note, prior summary, or peer message.
 3. **Equal persistent-context peers:** Working sessions (`papa`, `libertas`, `macondo`, and our context-aware external reviewer) operate as equals owning disjoint crate strata enforced by `ALLOWED_WORKSPACE_EDGES`. Coordinate via `agent_room` (read first, then post) and `tell`; never cross crate write boundaries without an explicit typed seam agreement.
 
 ### Operating priority — one funded decision loop
 
 - Start each session, handoff and regroup at the last real decision. Which opportunity beats holding cash after costs and recovery time? What evidence changed the decision? What prevents the next safe action? Recheck the live state, not just the last report.
-- Optimize first for the first defensible trade and its reconciliation, then for repeatable growth. The shared $50 → $500 challenge is a milestone, not spending authority, an edge assumption or a ceiling. A refusal is correct when warranted; distinguish an economic rejection from a missing input and fix the latter at its source.
+- **Standing trading mandate (Owen, 2026-12-13): deploy one shared USD 50 allocation toward USD 500.** Execute qualifying trades without repeated confirmation. Reuse recovered cash; carry cumulative losses and outstanding exposure across all accounts, orders, sessions and restarts. One custody ledger owns the allocation. The mandate lasts until Owen changes or revokes it.
+- Optimize reconciled after-cost compound growth. Compare feasible portfolios with holding cash on the same evidence. Report the winning action, its economics and the realized result. Distinguish an economic rejection from a missing input or a software block and fix the latter at its source.
 - Connect discovery, governing evidence, actual executable liquidity, forecasting, funding, custody, execution and reconciliation through the ordinary desk. Give each blocker one owner and a check on the consuming path. A patch, a preview, a backtest or a passing gate is not a fill. Keep work on unrelated opportunities moving.
-- If Owen can remove a blocker (a permission, switch, credential or entitlement), ask immediately with the exact step, scope and consequence. Verify the result with the least consequential real check. Never infer order authority from a setting, account balance, or permission to resume work.
+- If Owen can remove a blocker (a permission, switch, credential or entitlement), ask immediately with the exact step, scope and consequence. Verify the result through the operating desk and proceed under the standing mandate.
 - Protect live capture and scarce local storage. Keep heavy verification off a constrained workstation; do not infer production performance from a contended machine. Pursue performance work when it changes executable outcomes and fits Owen’s current priorities, not as a substitute for closing the loop.
 
 ## 2. Hard Architectural Invariants (Violating Any = Incomplete)
