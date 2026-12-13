@@ -28,14 +28,6 @@ pub struct Surface {
     pub steps: Vec<CreditStep>,
 }
 
-/// Invert the rank evidence after charging an adverse contamination
-/// budget and allowing completion to select the worst grades first.
-pub enum RankRequirement {
-    BaseSuffices,
-    StrictlyAbove(LogInterval),
-    NoHigherCredit,
-}
-
 fn log_ratio(a: &Q, b: &Q) -> Result<LogInterval> {
     let ratio = q_div(a, b)?;
     if ratio == Q::one() {
@@ -146,45 +138,5 @@ impl Surface {
             previous = t;
         }
         self.rate(&paid, seconds)
-    }
-
-    /// Minimum ordinary credit M, a higher target H, ordinary fraction v
-    /// reaching H, adversarial contamination e and completion floor m.
-    /// Then the tight paid tails are [m-e]+ and [m+(1-e)v-1]+.
-    /// The credited completion may otherwise have arbitrary dependence
-    /// on the settlement. A threshold at or above one is unattainable.
-    pub fn rank_requirement(
-        &self, minimum: &Q, target: &Q, contamination: &Q, completion: &Q,
-    ) -> Result<RankRequirement> {
-        let level = |x:&Q| x.is_zero() || self.steps.iter().any(|s| s.credit == *x);
-        if !level(minimum) || !level(target) || q_cmp(minimum,target).is_gt()
-            || [contamination,completion].iter().any(|x| x.is_negative() || q_cmp(x,&Q::one()).is_gt()) {
-            return Err(ProposerError::InvalidInput("foreign rank or completion coordinate".into()));
-        }
-        let zero = LogInterval {lower: Q::zero(), upper: Q::zero()};
-        let mut floor = zero.clone();
-        let mut extra = zero;
-        for step in self.steps.iter().take_while(|s| !q_cmp(&s.credit,target).is_gt()) {
-            let part = if q_cmp(&step.credit,minimum).is_gt() { &mut extra } else { &mut floor };
-            part.lower = part.lower.add(&step.increment.lower);
-            part.upper = part.upper.add(&step.increment.upper);
-        }
-        let base_paid = completion.sub(contamination).max(&Q::zero());
-        let low = self.deficit.lower.sub(&floor.upper.mul(&base_paid));
-        let high = self.deficit.upper.sub(&floor.lower.mul(&base_paid));
-        if high.is_negative() {
-            return Ok(RankRequirement::BaseSuffices);
-        }
-        let clean = Q::one().sub(contamination);
-        if clean.is_zero() || extra.lower.is_zero() {
-            return Ok(RankRequirement::NoHigherCredit);
-        }
-        let boundary = |need:&Q, gain:&Q| {
-            q_div(&Q::one().sub(completion).add(&q_div(need,gain)?), &clean)
-        };
-        let lower = if low.is_negative() { Q::zero() } else { boundary(&low,&extra.upper)? };
-        Ok(RankRequirement::StrictlyAbove(LogInterval {
-            lower, upper: boundary(&high,&extra.lower)?,
-        }))
     }
 }

@@ -9,7 +9,7 @@ fn retired_authority_removes_only_its_own_ticket_sets() -> Result<(), String> {
     use view::Event;
     let original = crate::economic::interval::controls::original(true);
     let stamp = original.last_stamp().ok_or("no time")?;
-    let spec = json!({"schema":3,"role":"joint","first_ns":stamp.wall_ns,"period_ns":60000000000_u64,"width_ns":5000000000_u64,"cadence_ns":60000000000_u64,"windows_per_period":1,"risk":"1/20","floor":"1/2","contamination":"1/20","learning_rate":0.001,"claims":[],"payouts":[],"group":{"native":true,"unit":["asset","USD"],"buy":true,"lots":1,"condition":"limit_ioc"},"portfolio":{"estimator_sha256":vec![4u8;32],"horizon_ns":600000000000_u64,"orders":[],"groups":[],"scenarios":[]}});
+    let spec = json!({"schema":3,"role":"joint","first_ns":stamp.wall_ns,"period_ns":60000000000_u64,"width_ns":5000000000_u64,"cadence_ns":60000000000_u64,"windows_per_period":1,"risk":"1/20","floor":"1/2","learning_rate":0.001,"claims":[],"payouts":[],"group":{"native":true,"unit":["asset","USD"],"buy":true,"lots":1,"condition":"limit_ioc"},"portfolio":{"estimator_sha256":vec![4u8;32],"horizon_ns":600000000000_u64,"orders":[],"groups":[],"scenarios":[]}});
     let plan = Program::parse(&serde_json::to_vec(&spec).unwrap())?;
     verify_passive_registration(&original, &spec)?;
     let mut sweep = spec.clone();
@@ -23,7 +23,7 @@ fn retired_authority_removes_only_its_own_ticket_sets() -> Result<(), String> {
     assert_eq!(menu.orders.len(), 4);
     let ordinary = serde_json::from_value(inspected["ordinary_grades"].clone()).unwrap();
     let surface = crate::economic::surface::at(
-        &original, &domain, &menu, &ordinary, (fixed, 600_000_000_000), Some("0"), Some("1/2"),
+        &original, &domain, &menu, &ordinary, (fixed, 600_000_000_000), Some("0"),
     )?;
     assert_eq!(surface["cut"], original.cut_u64());
     assert_eq!(surface["orders"].as_array().unwrap().len(), menu.orders.len());
@@ -83,7 +83,7 @@ fn retired_authority_removes_only_its_own_ticket_sets() -> Result<(), String> {
     };
     changed.apply(changed.cut_u64(), stamp, &replacement);
     let after = crate::economic::surface::at(
-        &changed, &domain, &menu, &ordinary, (fixed, 600_000_000_000), Some("0"), Some("1/2"),
+        &changed, &domain, &menu, &ordinary, (fixed, 600_000_000_000), Some("0"),
     )?;
     assert_ne!(surface["market_sha256"], after["market_sha256"]);
     assert!(after["orders"].as_array().unwrap().iter().any(|r| r["requires"].is_string()));
@@ -311,7 +311,7 @@ fn one_prospective_family_across_measurement_dates() -> Result<(), String> {
     let view = crate::economic::interval::controls::atlanta(true, true);
     let stamp = view.last_stamp().ok_or("no time")?;
     let plan = |schema, sweep| {
-        let raw = json!({"schema":schema,"role":"events","first_ns":stamp.wall_ns,"period_ns":60000000000_u64,"width_ns":5000000000_u64,"cadence_ns":60000000000_u64,"windows_per_period":1,"risk":"1/20","floor":"1/2","contamination":"1/20","learning_rate":0.001,"claims":[],"payouts":[],"group":{"native":true,"sweep":sweep,"unit":["asset","USD"],"buy":true,"lots":1,"condition":"limit_ioc"},"portfolio":{"estimator_sha256":vec![4u8;32],"horizon_ns":600000000000_u64,"orders":[],"groups":[],"scenarios":[]}});
+        let raw = json!({"schema":schema,"role":"events","first_ns":stamp.wall_ns,"period_ns":60000000000_u64,"width_ns":5000000000_u64,"cadence_ns":60000000000_u64,"windows_per_period":1,"risk":"1/20","floor":"1/2","learning_rate":0.001,"claims":[],"payouts":[],"group":{"native":true,"sweep":sweep,"unit":["asset","USD"],"buy":true,"lots":1,"condition":"limit_ioc"},"portfolio":{"estimator_sha256":vec![4u8;32],"horizon_ns":600000000000_u64,"orders":[],"groups":[],"scenarios":[]}});
         Program::parse(&serde_json::to_vec(&raw).unwrap())
     };
     assert!(plan(4, false).is_err());

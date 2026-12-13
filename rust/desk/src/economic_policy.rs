@@ -452,9 +452,6 @@ fn treatment(
         "full basket spendable at horizon", transport.treatment, rules,
         domain.factors.iter().map(|f| &f.asset).collect::<Vec<_>>(),
     )).map_err(|e|e.to_string())?);
-    if r.transfer.as_ref().is_none_or(|t|t.paid_drift.is_none()) {
-        return Ok(key);
-    }
     // Bind even non-sweep ranks to their public ticket coordinates and
     // source revisions. Receipt numbers and private balances are not terms.
     let terms = orders.iter().map(|(origin, ids)| super::rule_sources(view, origin, ids)).collect::<Vec<_>>();
@@ -753,7 +750,6 @@ pub(crate) fn select(
             let measure=|x:Result<Value,String>|match x{Ok(v)=>v,Err(error)=>json!({"measurement_error":error})};
             let domain=super::shadow::native_domain(view,&corpus,&issue.manifest.domain)?;
             if domain!=issue.manifest.domain {return Err("public payout support changed".into());}
-            let contamination = program.contamination()?;
             let registration = program.registration()?;
             let registered_menu = obs.menu.as_ref().zip(registration);
             let native_menu = registered_menu.filter(|_| program.native_menu());
@@ -763,34 +759,10 @@ pub(crate) fn select(
                 if r.actions().len()!=m.alternatives.len()+1{return Err("incomplete native seed roster".into());}
             }
             issuances.register(view, &r, sweep)?;
-            let locked = if sweep { choice::locked_witness(&r,e.feedback,e.panel)? } else { None };
-            if let (Some((m, rule)), Some(witness), Some(terms)) = (native_menu, &locked, &r.transfer) {
-                // This admissible completion applies identically to the
-                // issued maxima and every implicit size. A funded ticket
-                // cannot acquire a positive floor by changing its size.
-                let mut family = super::surface::sweep_for(assessment.view(), view, &domain, m, rule, &terms.opportunity_cost, None)?;
-                family["common_bound"] = witness.clone();
-                row["family"] = family;
-                row["break_even"] = json!({
-                    "manifest":issue.manifest_sha256,"horizon_ns":r.horizon_ns,
-                    "displacement":terms.opportunity_cost,
-                    "limit_rule":"A buy of k lots needs spendable resale net of all charges above its exact limit principal plus displacement. For a sale the value forgone plus charges and displacement must be below its proceeds.",
-                    "completion_rule":"Use joint mass of execution and spendable recovery at each credit threshold, including the all-unresolved path.",
-                });
-                let claims = domain.claims().count();
-                if m.orders.iter().any(|o| o.claim < claims) {
-                    row["break_even"]["cash_awards"] = measure(
-                        super::surface::issued(view, &r, m, contamination.as_ref(), rule, true)
-                    );
-                }
-                row["execution_support"]=witness.clone();
-                row["refused"]=json!("no strict improvement over holding under the supported unresolved completion");
-                return Ok(());
-            }
             row["execution_support"]=measure(support::marginal_audit(&r));
             row["gross_perfect_information"]=measure(super::information::public_premium(&r));
             if let Some((m, rule)) = registered_menu {
-                row["break_even"] = measure(super::surface::issued(view, &r, m, contamination.as_ref(), rule, false));
+                row["break_even"] = measure(super::surface::issued(view, &r, m, rule));
                 if m.residual_grade.is_some() {
                     row["break_even"]["score_condition"] = json!("conditional on the scored endpoint, with full adverse support on the residual. Joint attainability requires the physical settlement image");
                 }
@@ -908,22 +880,21 @@ pub(crate) fn select(
                     // Licensed quantity events get half the intervention test
                     // budget. A missing transfer premise yields no extrapolation.
                     let mut transport=e.run.ok_or_else(||"run stopped".to_string()).and_then(|run|e.panel.evidence(&r,program.action,run,e.pins));
-                    if let (Some(raw),Ok(t))=(r.transfer.as_ref().and_then(|x|x.paid_drift.as_deref()),&mut transport) {
+                    // The desk's own whole fills and its own partial fills
+                    // are evidence on this same act wherever the public
+                    // observation is, each at the bound its trials give.
+                    let mut recovered=Vec::new();
+                    if let Ok(t)=&mut transport {
                         let key = treatment(view, &input, &r, program, t)?;
                         let share = proposer::qmath::q_div(&t.alpha,&Q::from_u64(2)).map_err(|e|e.to_string())?;
-                        let (lower, mut row) = e.feedback.paid_bound(arm.id(),key,(issue.manifest.cut,input.cut),t.horizon,&share)?;
-                        let drift = intake::forecast::number(raw)?;
-                        row["drift"] = json!(qs(&drift));
+                        let (lower, row) = e.feedback.paid_bound(arm.id(),key,(issue.manifest.cut,input.cut),t.horizon,&share)?;
                         let pinned = e.pinned_at.is_some_and(|s|s < issue.manifest.cut) && t.receipt["pinned"] == true;
-                        t.include_paid(lower, drift, pinned, row)?;
-                    }
-                    let mut recovered=Vec::new();
-                    if let (Some(drift),Ok(t))=(&r.recovery_drift,&mut transport){
+                        t.include_paid(lower, pinned, row)?;
                         t.alpha=proposer::qmath::q_div(&t.alpha,&Q::from_u64(2)).map_err(|e|e.to_string())?;
-                        recovered=e.feedback.recovery_floors(arm.id(),&r.actions()[program.action],(issue.manifest.cut,input.cut),t.horizon,&t.alpha,drift)?;
-                        t.receipt["keeper_recovery"]=json!({"alpha":qs(&t.alpha),"drift":qs(drift),"events":recovered.iter().map(|(v,p)|json!({"quantities":v.iter().map(qs).collect::<Vec<_>>(),"lower":qs(p)})).collect::<Vec<_>>()});
+                        recovered=e.feedback.recovery_floors(arm.id(),&r.actions()[program.action],(issue.manifest.cut,input.cut),t.horizon,&t.alpha)?;
+                        t.receipt["keeper_recovery"]=json!({"alpha":qs(&t.alpha),"events":recovered.iter().map(|(v,p)|json!({"quantities":v.iter().map(qs).collect::<Vec<_>>(),"lower":qs(p)})).collect::<Vec<_>>()});
                     }
-                    let frontier=support::frontier(&input,&r,p,index,&recovered,contamination.as_ref())?;
+                    let frontier=support::frontier(&input,&r,p,index,&recovered)?;
                     assessed["frontier"]=frontier.receipt()?;
                     let (envelope, economics, peak) = frontier.at_capacity();
                     let competing = winner.competing_rate(&input, &p.unit, &peak.elapsed)?;
@@ -935,10 +906,6 @@ pub(crate) fn select(
                     assessed["frontier"]["displacement_cost"]=json!(r.transfer.as_ref().map(|t|&t.opportunity_cost));
                     assessed["frontier"]["orders"]=program.receipt();
                     if let Some(terms)=&r.transfer {
-                        // On this event the full permitted transfer discount is
-                        // spent BEFORE the minimum completion mass is compared.
-                        let discount=terms.discount_for(r.actions()[program.action].legs.iter().map(|l|l.origin.as_str()))?;
-                        assessed["frontier"]["required_public_floor_strictly_above"]=json!(frontier.boundary().map(|m|qs(&m.add(&discount))));
                         assessed["frontier"]["arrival_ns"]=json!(terms.arrival_ns);
                         assessed["frontier"]["write_ns"]=json!(terms.write_ns);
                     }

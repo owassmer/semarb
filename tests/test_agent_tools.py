@@ -373,11 +373,7 @@ def test_check_startup_replays_transition_without_taking_custody(tmp_path):
     assert ok.returncode == 0, ok.stderr
     receipt = json.loads(ok.stdout)
     assert receipt['transition'] and receipt['replay_cut']==17 and not receipt['dispatch']
-    assert receipt['completion_protocol'] is None
-    for ceiling in ("0", "3/4"):
-        protocol = {"completion_ceiling": ceiling, "can_earn_positive_completion": ceiling != "0"}
-        (root/'override').write_text(json.dumps({"completion_protocol": protocol}))
-        assert json.loads(check().stdout)["completion_protocol"] == protocol
+    assert 'completion_protocol' not in receipt
     for change in ({'missed':True},{'tape':'b'*64},{'cut':14},{'next_before_ns':1},{'issues':1}):
         (root/'override').write_text(json.dumps(change))
         assert check().returncode != 0

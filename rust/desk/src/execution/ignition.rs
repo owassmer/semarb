@@ -176,7 +176,7 @@ fn schedule() -> Vec<u8> {
     };
     serde_json::to_vec(&json!({"schema":1,"start_s":CLOSE-(HISTORY+1)*PERIOD,"period_s":PERIOD,"lead_s":180,"issue_grace_s":60,"max_age_s":20,"min_span_s":10,"lookback_s":60,"average_s":60,"samples":60,"risk":"1/20","floor":"1/2","opponents":[1,0,1],"operator":"controlled positive","target":"ETH","roles":[{"id":"eth","series":"KXETH15M","venue":"kalshi","registry":"kalshi market","publisher":"kraken","source":["kraken","XETHZUSD"],"strike":["term","floor strike"]}],
       "responses":{"estimator_sha256":vec![3u8;32],"horizon_ns":600*NS,
-       "transport":{"write_ns":2*NS,"arrival_ns":3*NS,"issuer_clock_error_ns":1000,"max_age_ns":8*NS,"drift":"0.01","late_or_rejected":"0.01","displacement":"0.01","unpaid_at_horizon":"0.01","opportunity_cost":"0.01"},
+       "transport":{"write_ns":2*NS,"arrival_ns":3*NS,"issuer_clock_error_ns":1000,"max_age_ns":8*NS,"opportunity_cost":"0.01"},
        "baskets":[{"tag":"hold","legs":[],"outcomes":scenarios(json!([]))},{"tag":"take","legs":[{"origin":"kalshi","claim":0,"buy":true,"limit":"ask","quantity":"1","condition":"limit_ioc"}],"outcomes":scenarios(json!([[]]))}]}})).unwrap()
 }
 
@@ -412,11 +412,6 @@ fn exercise(through: Option<bool>, armed: bool, refused: bool, direct: bool) -> 
     ));
     let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).unwrap();
     let mut raw = schedule();
-    if direct {
-        let mut program: Value = serde_json::from_slice(&raw).unwrap();
-        program["responses"]["transport"]["paid_drift"] = json!("1");
-        raw = serde_json::to_vec(&program).unwrap();
-    }
     if through.is_some() {
         let mut program: Value = serde_json::from_slice(&raw).unwrap();
         let menu = program["responses"]["baskets"].as_array_mut().unwrap();

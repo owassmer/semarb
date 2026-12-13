@@ -25,7 +25,7 @@ fn two_constituent_receipts_bind_distinct_legs_of_one_joint_program() -> Result<
         let claims=series.iter().map(|s|json!({"registry":"kalshi market","close_after_ns":170*NS,"terms":[{"name":["term","series"],"value":{"agreement":["kalshi series",s]}}]})).collect::<Vec<_>>();
         let orders=(0..series.len()).map(|claim|json!({"origin":"kalshi","claim":claim,"buy":true,"limit":"ask","quantity":"1","condition":"limit_ioc"})).collect::<Vec<_>>();
         let groups = (0..series.len()).map(|i| vec![vec![i]]).collect::<Vec<_>>();
-        let plan = json!({"schema":3,"role":role,"first_ns":first,"period_ns":PERIOD*NS,"width_ns":5*NS,"cadence_ns":PERIOD*NS,"windows_per_period":1,"risk":"1/20","floor":"1/2","contamination":"1/20","learning_rate":0.001,"claims":claims,"payouts":payouts,"portfolio":{"estimator_sha256":vec![3u8;32],"horizon_ns":600*NS,"transport":transport["responses"]["transport"],"orders":orders,"groups":groups,"scenarios":[]}});
+        let plan = json!({"schema":3,"role":role,"first_ns":first,"period_ns":PERIOD*NS,"width_ns":5*NS,"cadence_ns":PERIOD*NS,"windows_per_period":1,"risk":"1/20","floor":"1/2","learning_rate":0.001,"claims":claims,"payouts":payouts,"portfolio":{"estimator_sha256":vec![3u8;32],"horizon_ns":600*NS,"transport":transport["responses"]["transport"],"orders":orders,"groups":groups,"scenarios":[]}});
         let bytes = serde_json::to_vec(&plan).unwrap();
         let digest = writer.blob_store().put(&bytes).unwrap();
         plans.push((Program::parse(&bytes)?, digest));

@@ -13,7 +13,7 @@ fn public_frontier_publication_requires_open_claim_and_original_image() -> Resul
     ))
     .unwrap();
     let at = 1_796_745_600 * NS;
-    let spec = json!({"schema":3,"role":"source-observation","first_ns":at,"period_ns":600*NS,"width_ns":300*NS,"cadence_ns":600*NS,"windows_per_period":1,"risk":"1/20","floor":"1/2","contamination":"1/20","learning_rate":0.001,"claims":[],"payouts":[],"group":{"unit":["asset","USD"],"buy":true,"lots":1,"condition":"limit_ioc"},"require_trigger":true,"portfolio":{"estimator_sha256":vec![4u8;32],"horizon_ns":600*NS,"orders":[],"groups":[],"scenarios":[]}});
+    let spec = json!({"schema":3,"role":"source-observation","first_ns":at,"period_ns":600*NS,"width_ns":300*NS,"cadence_ns":600*NS,"windows_per_period":1,"risk":"1/20","floor":"1/2","learning_rate":0.001,"claims":[],"payouts":[],"group":{"unit":["asset","USD"],"buy":true,"lots":1,"condition":"limit_ioc"},"require_trigger":true,"portfolio":{"estimator_sha256":vec![4u8;32],"horizon_ns":600*NS,"orders":[],"groups":[],"scenarios":[]}});
     for (extended, native) in [(false, false), (true, false), (true, true)] {
         let mut rule = spec.clone();
         if native {

@@ -1112,7 +1112,7 @@ mod tests {
             true,
             Some(start),
         );
-        let t:super::super::transport::Transfer=serde_json::from_value(json!({"write_ns":1000000,"arrival_ns":10000000,"max_age_ns":50000000,"issuer_clock_error_ns":100,"drift":"0","displacement":"0","late_or_rejected":"0","unpaid_at_horizon":"0","opportunity_cost":"0"})).unwrap();
+        let t:super::super::transport::Transfer=serde_json::from_value(json!({"write_ns":1000000,"arrival_ns":10000000,"max_age_ns":50000000,"issuer_clock_error_ns":100,"opportunity_cost":"0"})).unwrap();
         let bind = |buy, limit: &str, tif: &str, rest: Option<u64>, amount: &str| {
             let a:super::super::Offer=serde_json::from_value(json!({"tag":"arbitrary","legs":[{"origin":"kalshi","claim":0,"buy":buy,"limit":limit,"quantity":amount,"condition":tif,"rest_until_ns":rest}],"outcomes":[]})).unwrap();
             a.bind(f.view(), &domain, Some(&t), 100_000_000)
@@ -1368,7 +1368,6 @@ mod tests {
         let clock = super::super::transport::ReceiptClock {
             origins: BTreeSet::from(["kalshi".into()]),
             max_lag_ns: 3,
-            violation: "1/20".into(),
         };
         let (mut v, mut leg, mut change) = fixture(false);
         // An interrupted published sequence cannot be reinterpreted as an

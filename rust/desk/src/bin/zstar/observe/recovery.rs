@@ -63,7 +63,6 @@ pub(super) fn status(dir:&Path,journal:&Journal,next:u64,program:&Program)->Resu
             "reconciled":true, "last_issue":prior.map(|x|x.0),
             "last_before_ns":prior.map(|x|x.1), "recovered_issue":recovered,
             "next_before_ns":next, "missed":now.max(tape::clock::now().wall_ns)>=next,
-            "completion_protocol":program.completion_protocol()?,
         }))
 }
 impl<'a> Guard<'a>{
@@ -137,40 +136,48 @@ impl<'a> Guard<'a>{
         let mut raw = json!({
             "schema":4,"role":"public","first_ns":first,"period_ns":100,"width_ns":100,
             "cadence_ns":100,"windows_per_period":1,"risk":"1/20","floor":"1/2",
-            "contamination":"1/2","learning_rate":0.001,"claims":[],"payouts":[],
+            "learning_rate":0.001,"claims":[],"payouts":[],
             "group":{"unit":["asset","USD"],"buy":true,"lots":1,"condition":"limit_ioc","native":true,"sweep":true},
             "portfolio":{"estimator_sha256":vec![3u8;32],"horizon_ns":600,"orders":[],"groups":[],"scenarios":[],
                 "transport":{"write_ns":1,"arrival_ns":2,"max_age_ns":2,"issuer_clock_error_ns":0,
-                    "drift":"1","displacement":"1","late_or_rejected":"1","unpaid_at_horizon":"1",
-                    "paid_drift":"1","opportunity_cost":"0",
-                    "receipt_clock":{"origins":["ibkr"],"max_lag_ns":1,"violation":"1"}}}
+                    "opportunity_cost":"0",
+                    "receipt_clock":{"origins":["ibkr"],"max_lag_ns":1}}}
         });
         let bytes = serde_json::to_vec(&raw).unwrap();
         let program = Program::parse(&bytes)?;
         let next = program.reconcile_rolling(&mut journal)?;
         let row = status(&dir, &journal, next, &program)?;
         assert_eq!(row["plan"], digest_hex(&sha256_bytes(&bytes)));
-        assert_eq!(row["completion_protocol"]["without_receipt_clock"]["discount"], "4");
-        assert_eq!(row["completion_protocol"]["with_receipt_clock"]["discount"], "5");
-        assert_eq!(row["completion_protocol"]["can_earn_positive_completion"], false);
-        assert_eq!(row["completion_protocol"]["ordinary_rank"]["single_rank_floor_ceiling"], "0");
+        // The status states no ceiling: no plan field can cap the mass
+        // that observed trials earn.
+        assert!(row.get("completion_protocol").is_none());
 
-        raw["portfolio"]["transport"]["paid_drift"] = json!("1/4");
-        raw["rank_drift"] = json!("1/8");
+        raw["portfolio"]["transport"]["arrival_ns"] = json!(3);
+        raw["portfolio"]["transport"]["max_age_ns"] = json!(3);
         let other = Program::parse(&serde_json::to_vec(&raw).unwrap())?;
-        let other_next = other.reconcile_rolling(&mut journal)?;
-        let other_row = status(&dir, &journal, other_next, &other)?;
-        let protocol = &other_row["completion_protocol"];
-        assert_eq!(protocol["paid_ceiling"], "3/4");
-        assert_eq!(protocol["ordinary_rank"]["single_rank_floor_ceiling"], "3/8");
-        assert_eq!(protocol["without_receipt_clock"]["can_earn_positive_completion_without_paid_history"], false);
         let mut output = Vec::new();
         let start = Guard::start(&dir, &bytes, &journal, next, &other, &mut output);
         assert!(matches!(start, Err(e) if e == "plan differs from parsed program"));
         assert!(output.is_empty());
         assert!(!dir.join(".rolling-lock").exists());
-        raw["portfolio"]["transport"]["paid_drift"] = json!("2");
-        assert!(Program::parse(&serde_json::to_vec(&raw).unwrap()).is_err());
+        // A plan that states a violation bound, a contamination share or
+        // a drift is refused at parse: those fields do not exist.
+        for (at, field) in [("transport", "drift"), ("transport", "late_or_rejected"),
+            ("transport", "displacement"), ("transport", "unpaid_at_horizon"),
+            ("transport", "paid_drift"), ("", "recovery_drift")] {
+            let mut stated = raw.clone();
+            if at.is_empty() { stated["portfolio"][field] = json!("0"); }
+            else { stated["portfolio"][at][field] = json!("0"); }
+            assert!(Program::parse(&serde_json::to_vec(&stated).unwrap()).is_err(), "{field}");
+        }
+        for field in ["contamination", "rank_drift"] {
+            let mut stated = raw.clone();
+            stated[field] = json!("1/2");
+            assert!(Program::parse(&serde_json::to_vec(&stated).unwrap()).is_err(), "{field}");
+        }
+        let mut stated = raw.clone();
+        stated["portfolio"]["transport"]["receipt_clock"]["violation"] = json!("0");
+        assert!(Program::parse(&serde_json::to_vec(&stated).unwrap()).is_err());
         fs::remove_dir_all(&dir).unwrap();
         Ok(())
     }

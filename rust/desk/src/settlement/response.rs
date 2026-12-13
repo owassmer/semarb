@@ -157,7 +157,6 @@ pub struct Law {
 pub struct Responses<'a> {
     assessment: &'a ShadowAssessment,
     pub(crate) transfer: Option<transport::Transfer>,
-    pub(crate) recovery_drift: Option<Q>,
     pub(crate) horizon_ns: u64,
     actions: Vec<Basket>,
     pub(crate) unavailable: Vec<Unavailable>,
@@ -181,7 +180,6 @@ pub(super) struct Design {
     /// Historical estimation provenance; not itself a license to act.
     estimator_sha256: [u8; 32],
     transport: Option<transport::Transfer>,
-    recovery_drift: Option<String>,
     horizon_ns: u64,
     baskets: Vec<Offer>,
 }
@@ -461,21 +459,11 @@ struct Menu {
     kernels: Vec<Kernel>,
     unavailable: Vec<Unavailable>,
 }
-fn check_transport(
-    transport: Option<&transport::Transfer>,
-    horizon_ns: u64,
-    recovery_drift: Option<&str>,
-) -> Result<(), String> {
-    if let Some(t) = transport {
-        t.check(horizon_ns)?;
+fn check_transport(transport: Option<&transport::Transfer>, horizon_ns: u64) -> Result<(), String> {
+    match transport {
+        Some(t) => t.check(horizon_ns),
+        None => Ok(()),
     }
-    if let Some(s) = recovery_drift {
-        let x = number(s)?;
-        if transport.is_none() || x.is_negative() || x.sub(&Q::one()).is_positive() {
-            return Err("invalid keeper transfer bound".into());
-        }
-    }
-    Ok(())
 }
 
 impl Design {
@@ -520,7 +508,7 @@ impl Design {
     }
 
     fn compile(&self, view: &View, domain: &NativeDomain) -> Result<Menu, String> {
-        check_transport(self.transport.as_ref(), self.horizon_ns, self.recovery_drift.as_deref())?;
+        check_transport(self.transport.as_ref(), self.horizon_ns)?;
         let mut tags = BTreeSet::new();
         if self.estimator_sha256 == [0; 32]
             || self.horizon_ns == 0
@@ -872,7 +860,6 @@ impl<'a> Registered<'a> {
             estimator_sha256: design.estimator_sha256,
             horizon_ns: design.horizon_ns,
             transport: design.transport.clone(),
-            recovery_drift: design.recovery_drift.clone(),
             baskets: vec![
                 Offer {
                     tag: hold.tag.clone(),
@@ -935,7 +922,6 @@ fn compile_committed<'a>(
     Ok(Responses {
         assessment,
         transfer: design.transport.clone(),
-        recovery_drift: design.recovery_drift.as_deref().map(number).transpose()?,
         horizon_ns: design.horizon_ns,
         actions: kernels.into_iter().map(|k| k.action).collect(),
         unavailable,

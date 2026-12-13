@@ -42,10 +42,6 @@ pub(super) struct Schedule {
     windows_per_period: u64,
     risk: String,
     floor: String,
-    contamination: String,
-    /// Optional precommitted bound on downward drift of each rank's
-    /// conditional hit probability vs its prospective historical average.
-    rank_drift: Option<String>,
     /// Content address of an archive initialization fixed before this
     /// calendar. Plans without an archive start at the registered seed.
     initial_model: Option<[u8; 32]>,
@@ -250,16 +246,10 @@ impl Schedule {
         {
             return Err("invalid rolling portfolio schedule".into());
         }
-        for x in [&p.risk, &p.floor, &p.contamination] {
+        for x in [&p.risk, &p.floor] {
             let q = number(x)?;
             if !q.is_positive() || !Q::one().sub(&q).is_positive() {
                 return Err("expected a strict unit fraction".into());
-            }
-        }
-        if let Some(x) = &p.rank_drift {
-            let drift = number(x)?;
-            if !p.native() || drift.is_negative() || Q::one().sub(&drift).is_negative() {
-                return Err("invalid native rank drift".into());
             }
         }
         if let Some(g) = &p.group {
@@ -568,9 +558,11 @@ impl Schedule {
             &NativeDomain { factors, rows },
         )
     }
-    /// K contains (1-epsilon)P + epsilon R for *any* joint law R on the
-    /// registered grades. Normalize a uniform challenger against the most
-    /// adverse vertex so the expected test factor is <=1 throughout K.
+    /// K is the issued law P where no grade is ranked, and otherwise every
+    /// law that gives each rank at least the hit rate its scored record
+    /// bounds from below. Nothing else is mixed in. Normalize a uniform
+    /// challenger against the most adverse vertex so the expected test
+    /// factor is <=1 throughout K.
     fn family(
         &self,
         desk: &Desk,
@@ -581,54 +573,35 @@ impl Schedule {
         previous: Option<[u8; 32]>,
     ) -> Result<(TestFamily, latent::JointLaw), String> {
         let law = joint_law(desk, &selected.domain, selected.evidence.clone(), None)?;
-        let eps = number(&self.contamination)?;
-        let base: Vec<_> = law
-            .probabilities
-            .iter()
-            .map(|q| q.mul(&Q::one().sub(&eps)))
-            .collect();
+        let base = law.probabilities.clone();
+        if base.iter().any(|p| !p.is_positive()) {
+            return Err("issued law gives a registered grade no mass".into());
+        }
         // Share the plan budget across simultaneous role slots first,
         // then across the calibration test and the rank confidence sequence.
         let mut budget = number(&self.risk)?;
         if self.native() {
             let k = Q::from_u64(self.slot(role)?).add(&Q::one());
             budget = divide(&budget, &k.mul(&k.add(&Q::one())))?;
-        }
-        // The same slot can alternate between standalone delivery and
-        // ranked payouts. Its registered test risk must span both.
-        if self.rank_drift.is_some() {
+            // The same slot can alternate between standalone delivery and
+            // ranked payouts, and its ranks are scored on every issue: the
+            // calibration test and the rank confidence sequence share it.
             budget = half(&budget);
         }
-        let bases = if selected.permitted.is_empty() {
+        let vertices = if selected.permitted.is_empty() {
             vec![base.clone()]
         } else {
-            let mut drift = Q::one();
-            let history = if let Some(raw) = &self.rank_drift {
-                drift = number(raw)?;
+            let history = if self.native() {
                 rank::History::read(desk, self, id, role, previous)?
             } else {
                 rank::History::default()
             };
             evidence.extend(&history.records);
-            history.bases(
-                &law.probabilities,
-                &selected.permitted,
-                &eps,
-                &budget,
-                &drift,
-            )?
+            history.bases(&law.probabilities, &selected.permitted, &budget)?
         };
-        let mut vertices = Vec::new();
-        for b in bases {
-            for i in 0..b.len() {
-                let mut row = b.clone();
-                row[i] = row[i].add(&eps);
-                vertices.push(row);
-            }
-        }
         let scores: Vec<_> = base
             .iter()
-            .map(|p| divide(&Q::one(), &p.add(&eps)))
+            .map(|p| divide(&Q::one(), p))
             .collect::<Result<_, _>>()?;
         let max = vertices
             .iter()
@@ -832,12 +805,6 @@ impl Program {
     pub(crate) fn native_menu(&self) -> bool {
         matches!(&self.source, Source::Rolling(p) if p.native())
     }
-    pub(crate) fn contamination(&self) -> Result<Option<Q>, String> {
-        match &self.source {
-            Source::Rolling(p) if p.native() => number(&p.contamination).map(Some),
-            Source::Rolling(_) | Source::Average(_) | Source::Joint(_) => Ok(None),
-        }
-    }
     pub(crate) fn recheck_publication(
         &self,
         view: &View,
@@ -863,31 +830,6 @@ impl Program {
         }
         Ok(())
     }
-    /// Best possible completion floor permitted by this registration.
-    pub fn completion_protocol(&self) -> Result<Option<serde_json::Value>, String> {
-        let Source::Rolling(p) = &self.source else {
-            return Err("rolling plan required".into());
-        };
-        let Some(mut report) = p.portfolio.ceilings()? else {
-            return Ok(None);
-        };
-        if p.native() {
-            // A public execution history cannot identify a contingent grade.
-            // A basket may also pay over the entire ordinary support, without
-            // requiring an individual rank to get a positive lower bound.
-            let eps = number(&p.contamination)?;
-            let limit = match &p.rank_drift {
-                Some(raw) => rank::ordinary_floor(&Q::one(), &number(raw)?, &eps),
-                None => Q::zero(),
-            };
-            report["ordinary_rank"] = serde_json::json!({
-                "drift":p.rank_drift, "contamination":ratio(&eps),
-                "single_rank_floor_ceiling":ratio(&limit)
-            });
-        }
-        Ok(Some(report))
-    }
-
     /// Read-only census. The cash comparison is attached after membership
     /// and menu selection, outside the predictive and issuance paths.
     pub fn inspect_rolling(&self, view: &View) -> Result<serde_json::Value, String> {
@@ -912,8 +854,7 @@ impl Program {
         }
         let (start, end) = p.window(index)?;
         let base = p.window(index - index % p.windows_per_period)?.0;
-        let mut output = json!({"cut":view.cut_u64(),"time":now,"role":p.role,"inspection_window":[start,end],"books":view.books().len(),"tops":view.top_quotes().len(),
-            "completion_protocol":self.completion_protocol()?});
+        let mut output = json!({"cut":view.cut_u64(),"time":now,"role":p.role,"inspection_window":[start,end],"books":view.books().len(),"tops":view.top_quotes().len()});
         let scan = if p.group.is_some() {
             None
         } else {
@@ -963,7 +904,6 @@ impl Program {
                     &selection.permitted,
                     (group.registration(p)?, horizon_ns),
                     displacement,
-                    Some(&p.contamination),
                 ) {
                     Ok(surface) => surface,
                     Err(error) => json!({"measurement_error":error}),

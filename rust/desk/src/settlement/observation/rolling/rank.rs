@@ -10,10 +10,6 @@ use exact::{
 };
 use intake::forecast::Manifest;
 
-pub(super) fn ordinary_floor(historical: &Q, drift: &Q, eps: &Q) -> Q {
-    historical.sub(drift).sub(eps).max(&Q::zero())
-}
-
 fn ranking(p: &[Q]) -> Vec<Option<usize>> {
     let mut order = (0..p.len()).collect::<Vec<_>>();
     order.sort_by(|&a, &b| match p[b].compare(&p[a]) {
@@ -142,19 +138,16 @@ impl History {
         }
     }
     /// Every rank gets a disjoint share of the time-uniform error budget.
-    /// L bounds the historical conditional average only. Drift is a pinned
-    /// *assumption* on transfer to this decision. Even the entire epsilon
-    /// mass could have contributed to the observed grade probability.
+    /// Each rank's floor is the lower bound of its own scored record, whole;
+    /// the mass no record accounts for may sit on any permitted grade.
     pub fn bases(
         &self,
         p: &[Q],
         permitted: &BTreeSet<usize>,
-        eps: &Q,
         alpha: &Q,
-        drift: &Q,
     ) -> Result<Vec<Vec<Q>>, String> {
         let mut floors = vec![Q::zero(); p.len()];
-        let mut free = Q::one().sub(eps);
+        let mut free = Q::one();
         for (rank, i) in ranking(p).into_iter().enumerate() {
             let Some(i) = i.filter(|i| permitted.contains(i)) else {
                 continue;
@@ -164,8 +157,7 @@ impl History {
             };
             let k = Q::from_u64(u64::try_from(rank).map_err(|_| "rank overflow")?).add(&Q::one());
             let budget = divide(alpha, &k.mul(&k.add(&Q::one())))?;
-            let historical = success::bound(self.n, hits, &budget)?;
-            floors[i] = ordinary_floor(&historical, drift, eps);
+            floors[i] = success::bound(self.n, hits, &budget)?;
             free = free.sub(&floors[i]);
         }
         if free.is_negative() {
@@ -200,7 +192,7 @@ impl Program {
 }
 
 #[test]
-fn rank_floors_preserve_coupling_charge_transfer_and_ignore_ties() -> Result<(), String> {
+fn rank_floors_are_the_scored_record_and_ignore_ties() -> Result<(), String> {
     // A controlled sequence, not an empirical estimate. Vary the outcome
     // order so credit for the top rank cannot mean credit for column zero.
     let high = number("3/4")?;
@@ -208,11 +200,12 @@ fn rank_floors_preserve_coupling_charge_transfer_and_ignore_ties() -> Result<(),
     let p = [low.clone(), high.clone()];
     let reversed = [high, low];
     let mut h = History::default();
-    let eps = number("1/20")?;
     let alpha = number("1/40")?;
     let support = BTreeSet::from([0, 1]);
-    let bases = |h: &History, p: &[Q], drift: &Q| h.bases(p, &support, &eps, &alpha, drift);
-    let prior = bases(&h, &p, &Q::zero())?;
+    let bases = |h: &History, p: &[Q]| h.bases(p, &support, &alpha);
+    let prior = bases(&h, &p)?;
+    // With no record every law on the permitted grades is in the set.
+    assert!(prior == vec![vec![Q::one(), Q::zero()], vec![Q::zero(), Q::one()]]);
     let tie = [number("1/2")?, number("1/2")?];
     h.record(&tie, Some(0));
     h.record(&p, None);
@@ -221,14 +214,17 @@ fn rank_floors_preserve_coupling_charge_transfer_and_ignore_ties() -> Result<(),
         h.record(&p, Some(1));
         h.record(&reversed, Some(0));
     }
-    let learned = bases(&h, &p, &Q::zero())?;
+    let learned = bases(&h, &p)?;
+    let top = success::bound(h.n, 128, &divide(&alpha, &Q::from_u64(2))?)?;
+    assert!(top.is_positive());
+    // The top rank's floor is its record's bound, with nothing taken off.
+    assert!(learned[0] == vec![Q::one().sub(&top), top.clone()]);
     assert!(learned
         .iter()
-        .all(|r| r[1].is_positive() && r[0].add(&r[1]).add(&eps) == Q::one()));
-    assert!(bases(&h, &reversed, &Q::zero())?
+        .all(|r| r[1].is_positive() && r[0].add(&r[1]) == Q::one()));
+    assert!(bases(&h, &reversed)?
         .iter()
         .all(|r| r[0].is_positive()));
-    assert!(bases(&h, &tie, &Q::zero())? == prior);
-    assert!(bases(&h, &p, &Q::one())? == prior);
+    assert!(bases(&h, &tie)? == prior);
     Ok(())
 }

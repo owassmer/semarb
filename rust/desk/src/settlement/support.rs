@@ -134,10 +134,8 @@ impl Frontier {
     pub(crate) fn learning(&self, transport: &Transport) -> Result<Value, String> {
         let current = strict(&self.cuts, &transport.mass)?;
         let channel = |e: &response::transport::Experiment, other: &Q| -> Result<Value, String> {
-            // Test this source on its own. In particular a hypothetical
-            // paid history cannot help the first paid decision. The limit
-            // may only be approached, and must respect every law's capacity.
-            let ceiling = e.ceiling();
+            // Test this source on its own, within every law's capacity.
+            let ceiling = if e.applicable { Q::one() } else { Q::zero() };
             let compatible = ceiling.min(&self.optimistic.mass);
             let project = |hit| -> Result<Value, String> {
                 let mass = e.next(hit)?.max(other);
@@ -147,7 +145,7 @@ impl Frontier {
             Ok(json!({"n":e.n,"hits":e.hits,"alpha":ratio(&e.alpha),"applicable":e.applicable,
                 "ceiling":ratio(&ceiling), "compatible_ceiling":ratio(&compatible),
                 "beats_hold_at_compatible_ceiling_alone":strict(&self.cuts, &compatible)?,
-                "historical_floor_required_strictly_above":self.boundary().map(|m|ratio(&m.add(&e.discount))),
+                "historical_floor_required_strictly_above":self.boundary().as_ref().map(ratio),
                 "next_hit":project(true)?,"next_miss":project(false)?}))
         };
         let other = match &transport.paid {
@@ -220,18 +218,79 @@ impl Identified {
     }
 }
 
-mod contamination;
+/// The issued settlement laws, grouped by the hypothesis each is a vertex
+/// of. Barycentric coordinates are shared across action and hold inside one
+/// hypothesis, never between survivors. Nothing is mixed into a law here.
+fn families(
+    ids: &[([u8; 32], usize)],
+    vertices: Vec<Vec<Q>>,
+) -> Result<Vec<horizon::Hypothesis>, String> {
+    let n = vertices.first().ok_or("empty settlement law")?.len();
+    if n == 0 || ids.len() != vertices.len() {
+        return Err("invalid settlement law coordinates".into());
+    }
+    let mut families: Vec<horizon::Hypothesis> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for (&(id, index), vertex) in ids.iter().zip(vertices) {
+        if vertex.len() != n || !exact::growth_certificate::probability_law(&vertex) {
+            return Err("misaligned settlement vertex".into());
+        }
+        match families.last_mut().filter(|f| f.id == id) {
+            Some(family) if index == family.vertices.len() => family.vertices.push(vertex),
+            None if index == 0 && seen.insert(id) => families.push(horizon::Hypothesis {
+                id,
+                vertices: vec![vertex],
+            }),
+            _ => return Err("noncontiguous survivor".into()),
+        }
+    }
+    Ok(families)
+}
 
 pub(crate) fn settlement(
     r: &Responses<'_>,
     action: usize,
     hold: usize,
-    epsilon: Option<&Q>,
 ) -> Result<horizon::Settlement, String> {
     let env = response::outer::analyze(r, action, hold)?;
     let vertices = env.marginals().map(<[Q]>::to_vec).collect::<Vec<_>>();
     let ids = r.laws().iter().map(|law| (law.id, law.vertex)).collect::<Vec<_>>();
-    contamination::lift(&ids, &vertices, epsilon)
+    Ok(horizon::Settlement {
+        families: families(&ids, vertices)?,
+        review: None,
+    })
+}
+
+#[test]
+fn issued_laws_group_by_hypothesis_unchanged() -> Result<(), String> {
+    let quarter = intake::forecast::number("1/4")?;
+    let rest = Q::one().sub(&quarter);
+    let rows = vec![
+        vec![Q::one(), Q::zero()],
+        vec![rest.clone(), quarter.clone()],
+        vec![quarter, rest],
+    ];
+    let ids = vec![([1; 32], 0), ([1; 32], 1), ([2; 32], 0)];
+    let grouped = families(&ids, rows.clone())?;
+    assert!(grouped.len() == 2);
+    assert_eq!(grouped[0].id, ids[0].0);
+    assert_eq!(grouped[1].id, ids[2].0);
+    // Every vertex is the issued law itself: no mass is moved to an
+    // outcome the issuer did not put it on.
+    assert!(grouped[0].vertices == rows[..2]);
+    assert!(grouped[1].vertices == rows[2..]);
+    let mut stale = ids.clone();
+    stale[2].1 = 1;
+    assert!(families(&stale, rows.clone()).is_err());
+    stale[2] = ids[0];
+    assert!(families(&stale, rows.clone()).is_err());
+    let mut short = rows.clone();
+    short[1] = vec![Q::one()];
+    assert!(families(&ids, short).is_err());
+    let mut unnormalized = rows;
+    unnormalized[0] = vec![Q::one(), Q::one()];
+    assert!(families(&ids, unnormalized).is_err());
+    Ok(())
 }
 
 pub(crate) fn frontier(
@@ -240,10 +299,9 @@ pub(crate) fn frontier(
     p: &Valuation,
     index: usize,
     recovered: &[(Vec<Q>,Q)],
-    contamination: Option<&Q>,
 ) -> Result<Frontier, String> {
     let action = p.program(index)?.action;
-    let settlement = settlement(r, action, p.action_indices[p.hold], contamination)?;
+    let settlement = settlement(r, action, p.action_indices[p.hold])?;
     let seconds = proposer::q_ratio_u64(r.horizon_ns, 1_000_000_000).map_err(|e| e.to_string())?;
     // Without a transfer premise this is only an optimistic screen at
     // zero displacement. Such a menu cannot produce Transport evidence.

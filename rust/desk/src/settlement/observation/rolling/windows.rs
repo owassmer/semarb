@@ -108,7 +108,7 @@ fn schedule_plan(first: u64) -> serde_json::Value {
     json!({
         "schema":4,"role":"public","first_ns":first,"period_ns":10*NS,
         "width_ns":10*NS,"cadence_ns":10*NS,"windows_per_period":1,
-        "risk":"1/20","floor":"1/2","contamination":"1/20","learning_rate":0.001,
+        "risk":"1/20","floor":"1/2","learning_rate":0.001,
         "claims":[],"payouts":[],
         "group":{"unit":["asset","USD"],"buy":true,"lots":1,"condition":"limit_ioc","native":true,"sweep":true},
         "portfolio":{"estimator_sha256":vec![3u8;32],"horizon_ns":600*NS,"orders":[],"groups":[],"scenarios":[]}
@@ -180,7 +180,6 @@ fn standalone_delivery_replays_without_settlement_evidence() -> Result<(), Strin
     let mut plan = schedule_plan(first);
     plan["windows_per_period"] = json!(2);
     plan["period_ns"] = json!(mixed - first);
-    plan["rank_drift"] = json!("1");
     let (program, dir, writer) = schedule_with_plan(plan)?;
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows");
     for f in load_scoped_bundle(&root.join("sources"), |_| false)
@@ -519,8 +518,7 @@ fn inspection_prices_each_signed_cohort_at_its_own_market() -> Result<(), String
     let mut plan = schedule_plan(first);
     plan["portfolio"]["transport"] = json!({
         "arrival_ns":2*NS, "write_ns":NS, "issuer_clock_error_ns":1_000_000,
-        "max_age_ns":2*NS, "drift":"1", "late_or_rejected":"1",
-        "displacement":"1", "unpaid_at_horizon":"1", "paid_drift":"1",
+        "max_age_ns":2*NS,
         "opportunity_cost":"1/8"
     });
     for (schema, count) in [(3, 2), (4, 1)] {

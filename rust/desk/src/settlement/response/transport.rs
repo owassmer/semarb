@@ -1,8 +1,8 @@
 //! Transfer of a public, prospective depth observation into a risk law.
-//! No fills are required. This is K, never Γ. The empirical inequality is
-//! for the historical conditional average only. Transport to this decision,
-//! selection, latency tails, priority, interference, and keeper delays are
-//! separate model assumptions approved by digest BEFORE the current issue.
+//! No fills are required. This is K, never Γ. The completion mass is the
+//! time-uniform lower confidence bound of the observed trials and nothing
+//! is subtracted from it: an order's value is not charged for an event
+//! nobody measured.
 use super::{persistence::Exposure, Leg, Liquidity, Program, Responses};
 use crate::settlement::arm::Instruction;
 use crate::{execution::ReleaseTrial, settlement::success, Desk};
@@ -17,19 +17,17 @@ mod corroboration;
 mod sizes;
 use corroboration::Corroboration;
 
-/// For feeds without a publisher sequence or sending timestamp, a separate
-/// bound on the probability of delayed, reordered or omitted updates for the
-/// entire intervention. Never substitute this for a broken sequence.
+/// For feeds without a publisher sequence or sending timestamp, the longest
+/// receipt lag an observation of these origins is read through. Never
+/// substitute this for a broken sequence.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ReceiptClock {
     pub origins: BTreeSet<String>,
     pub max_lag_ns: u64,
-    pub violation: String,
 }
 
-/// Upper probabilities of violations, for the WHOLE basket, conditional on
-/// the deciding information. No assumption of independence between events.
+/// The clocks of one public execution observation, for the WHOLE basket.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Transfer {
@@ -41,15 +39,6 @@ pub(crate) struct Transfer {
     pub(super) receipt_clock: Option<ReceiptClock>,
     #[serde(skip_serializing_if = "Option::is_none")]
     corroboration: Option<Corroboration>,
-    pub drift: String,
-    pub late_or_rejected: String,
-    pub displacement: String,
-    pub unpaid_at_horizon: String,
-    /// Separate deterioration allowance for the observed, same-treatment
-    /// whole-action event. Its presence prospectively registers both
-    /// sparse confidence sequences; omission preserves the original bets.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub paid_drift: Option<String>,
     /// Upper incremental value lost to carry and displaced opportunities
     /// in the common native unit (on hold, never recycled into spendable cash).
     pub opportunity_cost: String,
@@ -70,7 +59,6 @@ impl Transfer {
                 || clock.origins.iter().any(String::is_empty)
                 || clock.max_lag_ns == 0
                 || clock.max_lag_ns > self.max_age_ns
-                || !number(&clock.violation)?.is_positive()
                 || self
                     .arrival_ns
                     .checked_add(clock.max_lag_ns)
@@ -82,78 +70,7 @@ impl Transfer {
         if let Some(c) = &self.corroboration {
             c.check(self, h)?;
         }
-        if let Some(raw) = &self.paid_drift {
-            let drift = number(raw)?;
-            if drift.is_negative() || drift.sub(&Q::one()).is_positive() {
-                return Err("invalid same-treatment release drift".into());
-            }
-        }
-        self.discount().map(|_| ())
-    }
-    /// Supremum with perfect observations and all pin requirements met.
-    /// This is a diagnostic about the protocol, never an empirical floor.
-    pub(in crate::settlement) fn ceilings(&self) -> Result<Value, String> {
-        let discount = self.discount()?;
-        let public = Q::one().sub(&discount).max(&Q::zero());
-        let sequenced = self.discount_for(std::iter::empty())?;
-        let sequenced_ceiling = Q::one().sub(&sequenced).max(&Q::zero());
-        let paid = self
-            .paid_drift
-            .as_deref()
-            .map(number)
-            .transpose()?
-            .map(|drift| Q::one().sub(&drift));
-        let ceiling = match &paid {
-            Some(p) => sequenced_ceiling.max(p),
-            None => sequenced_ceiling.clone(),
-        };
-        let route = |cost: &Q, limit: &Q| {
-            json!({
-                "discount":ratio(cost), "ceiling":ratio(limit),
-                "can_earn_positive_completion_without_paid_history":limit.is_positive()
-            })
-        };
-        Ok(json!({
-            "with_receipt_clock":route(&discount, &public),
-            "without_receipt_clock":route(&sequenced, &sequenced_ceiling),
-            "lower_without_trials":"0",
-            "paid_ceiling":paid.as_ref().map(ratio), "completion_ceiling":ratio(&ceiling),
-            "can_earn_positive_completion":ceiling.is_positive()
-        }))
-    }
-
-    pub(crate) fn discount(&self) -> Result<Q, String> {
-        self.discount_for(
-            self.receipt_clock
-                .iter()
-                .flat_map(|c| c.origins.iter().map(String::as_str)),
-        )
-    }
-    /// The ordered-delivery premise applies once to a basket referencing
-    /// any of its origins. Unrelated publisher-sequenced routes avoid it.
-    pub(crate) fn discount_for<'a>(
-        &self,
-        mut origins: impl Iterator<Item = &'a str>,
-    ) -> Result<Q, String> {
-        let clock = self
-            .receipt_clock
-            .as_ref()
-            .filter(|c| origins.any(|o| c.origins.contains(o)));
-        [
-            &self.drift,
-            &self.late_or_rejected,
-            &self.displacement,
-            &self.unpaid_at_horizon,
-        ]
-        .into_iter()
-        .chain(clock.map(|c| &c.violation))
-        .try_fold(Q::zero(), |a, x| {
-            let q = number(x)?;
-            if q.is_negative() || q.compare(&Q::one()) == Cmp::Greater {
-                return Err("invalid conditional violation bound".into());
-            }
-            Ok(a.add(&q))
-        })
+        Ok(())
     }
 }
 
@@ -249,23 +166,14 @@ pub(in crate::settlement) struct Experiment {
     pub n: u64,
     pub hits: u64,
     pub alpha: Q,
-    pub sparse: bool,
-    pub discount: Q,
     pub applicable: bool,
     pub mass: Q,
 }
 
 impl Experiment {
-    pub fn ceiling(&self) -> Q {
-        if self.applicable {
-            Q::one().sub(&self.discount).max(&Q::zero())
-        } else {
-            Q::zero()
-        }
-    }
-
+    /// The bound this channel reaches after one more trial.
     pub fn next(&self, hit: bool) -> Result<Q, String> {
-        if self.ceiling().is_zero() {
+        if !self.applicable {
             return Ok(Q::zero());
         }
         let n = self.n.checked_add(1).ok_or("trial count overflow")?;
@@ -273,14 +181,7 @@ impl Experiment {
             .hits
             .checked_add(u64::from(hit))
             .ok_or("hit count overflow")?;
-        let estimate = if self.sparse {
-            success::sparse
-        } else {
-            success::bound
-        };
-        Ok(estimate(n, hits, &self.alpha)?
-            .sub(&self.discount)
-            .max(&Q::zero()))
+        success::sparse(n, hits, &self.alpha)
     }
 }
 
@@ -290,15 +191,10 @@ impl Transport {
     pub(crate) fn include_paid(
         &mut self,
         lower: Q,
-        drift: Q,
         pinned: bool,
         mut row: Value,
     ) -> Result<(), String> {
-        let paid = if pinned {
-            lower.sub(&drift).max(&Q::zero())
-        } else {
-            Q::zero()
-        };
+        let paid = if pinned { lower } else { Q::zero() };
         let n = row["n"].as_u64().ok_or("missing recovery trial count")?;
         let hits = row["hits"]
             .as_u64()
@@ -311,8 +207,6 @@ impl Transport {
             n,
             hits,
             alpha,
-            sparse: true,
-            discount: drift,
             applicable: pinned,
             mass: paid.clone(),
         });
@@ -320,7 +214,7 @@ impl Transport {
         row["completion_lower"] = json!(ratio(&paid));
         self.mass = self.mass.max(&paid);
         self.receipt["paid"] = row;
-        self.receipt["basis"] = json!("maximum of simultaneous public-transfer and full keeper recovery floors; conditional on registered drift, not certification");
+        self.receipt["basis"] = json!("maximum of simultaneous public-transfer and full keeper recovery floors; not certification");
         self.receipt["completion_lower"] = json!(ratio(&self.mass));
         Ok(())
     }
@@ -743,9 +637,6 @@ impl Panel {
                     id: &id,
                     weight: &weight,
                     observation_ns: &observation_ns,
-                    discount: c
-                        .transfer
-                        .discount_for(action.legs.iter().map(|l| l.origin.as_str()))?,
                     rules,
                 },
             );
@@ -798,13 +689,6 @@ impl Panel {
                 id,
                 weight,
                 observation_ns,
-                discount: c.transfer.discount_for(
-                    binding
-                        .as_ref()
-                        .map_err(Clone::clone)?
-                        .iter()
-                        .map(|(o, _)| o.origin.as_str()),
-                )?,
                 rules,
             },
         )
@@ -897,7 +781,6 @@ struct Sample<'a> {
     weight: &'a Q,
     observation_ns: &'a u64,
     rules: Vec<&'a Liquidity>,
-    discount: Q,
 }
 impl Commitment {
     /// Each constituent keeps its own deadline. The conjunction is a
@@ -924,7 +807,6 @@ impl Commitment {
             weight,
             observation_ns,
             rules,
-            discount,
         } = sample;
         if rows.iter().any(|t| t.observed_at > cut) {
             return Err("unresolved exposure at forecast cut".into());
@@ -935,25 +817,13 @@ impl Commitment {
         // bounds on the SAME event. Feedback.evaluate has its own separate
         // test budget from registration. The original estimator is immutable.
         let (n, hits) = success::population(rows, *id, c.plan, *observation_ns)?;
-        let sparse = c.transfer.paid_drift.is_some();
-        let share = if sparse {
-            proposer::qmath::q_div(&alpha, &Q::from_u64(2)).map_err(|e| e.to_string())?
-        } else {
-            alpha.clone()
-        };
-        let average = if sparse {
-            success::sparse(n, hits, &share)?
-        } else {
-            success::bound(n, hits, &share)?
-        };
-        // Frechet lower bound on the intersection, not an independence
-        // product. Corroborated transfers need a precommitted policy pin.
+        // The desk's own whole fills are the second channel on this event,
+        // always: each takes half of the risk.
+        let share = proposer::qmath::q_div(&alpha, &Q::from_u64(2)).map_err(|e| e.to_string())?;
+        let average = success::sparse(n, hits, &share)?;
+        // Corroborated transfers need a precommitted policy pin.
         let applicable = c.transfer.corroboration.is_none() || pinned;
-        let mass = if applicable {
-            average.sub(&discount).max(&Q::zero())
-        } else {
-            Q::zero()
-        };
+        let mass = if applicable { average.clone() } else { Q::zero() };
         let deadline = c
             .start
             .checked_add(c.transfer.write_ns)
@@ -962,13 +832,11 @@ impl Commitment {
             .wall
             .checked_add(c.transfer.write_ns)
             .ok_or("write wall overflow")?;
-        let mut receipt = json!({"basis":"conditional on the ordered public execution event and explicit transfer; not a certified fill","liquidity":rules,"observation_ns":observation_ns,"pinned":pinned,"plan":c.plan,"protocol":c.protocol,"estimator":c.estimator,"violations":c.transfer,"alpha":ratio(&alpha),"trials":rows.len(),"covered":rows.iter().filter(|r|r.success).count(),"historical_average_lower":ratio(&average),"completion_lower":ratio(&mass),"start_ns":c.start,"horizon_ns":c.horizon});
+        let mut receipt = json!({"basis":"conditional on the ordered public execution event and explicit transfer; not a certified fill","liquidity":rules,"observation_ns":observation_ns,"pinned":pinned,"plan":c.plan,"protocol":c.protocol,"estimator":c.estimator,"transfer":c.transfer,"alpha":ratio(&alpha),"trials":rows.len(),"covered":rows.iter().filter(|r|r.success).count(),"historical_average_lower":ratio(&average),"completion_lower":ratio(&mass),"start_ns":c.start,"horizon_ns":c.horizon});
         receipt["registration_rank"] = json!(c.registration_rank);
-        if sparse {
-            receipt["sparse"] =
-                json!({"public_alpha":ratio(&share),"paid_alpha":ratio(&share),"n":n,"hits":hits});
-            receipt["public_completion_lower"] = json!(ratio(&mass));
-        }
+        receipt["sparse"] =
+            json!({"public_alpha":ratio(&share),"paid_alpha":ratio(&share),"n":n,"hits":hits});
+        receipt["public_completion_lower"] = json!(ratio(&mass));
         if let Some(proof) = &c.transfer.corroboration {
             let event = if rules.iter().any(|r| matches!(r, Liquidity::Resting { .. })) {
                 "a single signed opposing print strictly through each resting direction and corroborated depth for each take"
@@ -980,8 +848,7 @@ impl Commitment {
                 "unsigned_permitted":proof.allow_unsigned,
                 "through_ns":proof.matched_by_ns,
                 "eligible_arm":id,
-                "tail_budget":ratio(&discount),
-                "model_status":if pinned {"pinned conditional assumptions"} else {"unapproved; no mass"},
+                "model_status":if pinned {"pinned"} else {"unapproved; no mass"},
                 "customer_release_observed":false
             });
         }
@@ -990,8 +857,6 @@ impl Commitment {
                 n,
                 hits,
                 alpha: share,
-                sparse,
-                discount,
                 applicable,
                 mass: mass.clone(),
             },
@@ -1012,27 +877,21 @@ impl Commitment {
 mod tests {
     use super::*;
     #[test]
-    fn intervention_projections_require_exposure_and_account_for_full_discount(
-    ) -> Result<(), String> {
+    fn a_channel_projects_one_more_trial_only_where_it_applies() -> Result<(), String> {
         let mut experiment = Experiment {
             n: 0,
             hits: 0,
             alpha: number("1/64")?,
-            sparse: true,
-            discount: Q::one(),
-            applicable: true,
+            applicable: false,
             mass: Q::zero(),
         };
         assert!(experiment.next(true)?.is_zero());
-        experiment.discount = number("1/512")?;
-        experiment.applicable = false;
-        assert!(experiment.next(true)?.is_zero());
         experiment.applicable = true;
         assert!(experiment.next(false)?.is_zero());
-        assert!(experiment.next(true)? == number("1/512")?);
+        // Nothing is subtracted from the bound the trials give.
+        assert!(experiment.next(true)? == success::sparse(1, 1, &experiment.alpha)?);
+        assert!(experiment.next(true)?.is_positive());
         assert!(experiment.n == 0 && experiment.mass.is_zero());
-        experiment.sparse = false;
-        assert!(experiment.next(true)?.is_zero());
         Ok(())
     }
 
@@ -1049,11 +908,6 @@ mod tests {
             max_age_ns: 20_000_000,
             receipt_clock: None,
             corroboration: None,
-            drift: "0.01".into(),
-            late_or_rejected: "0.02".into(),
-            displacement: "0.01".into(),
-            unpaid_at_horizon: "0.01".into(),
-            paid_drift: None,
             opportunity_cost: "0".into(),
         };
         transfer.check(7).unwrap();
@@ -1061,22 +915,12 @@ mod tests {
         priced.receipt_clock = Some(ReceiptClock {
             origins: BTreeSet::from(["ordered".into()]),
             max_lag_ns: 1,
-            violation: "1".into(),
         });
         priced.check(7).unwrap();
-        let limits = priced.ceilings().unwrap();
-        assert_eq!(limits["without_receipt_clock"]["ceiling"], "19/20");
-        assert_eq!(limits["with_receipt_clock"]["ceiling"], "0");
-        let field = "can_earn_positive_completion_without_paid_history";
-        assert_eq!(limits["without_receipt_clock"][field], true);
-        assert_eq!(limits["with_receipt_clock"][field], false);
-        assert!(priced.discount_for(["other"].into_iter()).unwrap() == number("1/20").unwrap());
-        assert!(
-            priced
-                .discount_for(["other", "ordered", "ordered"].into_iter())
-                .unwrap()
-                == number("21/20").unwrap()
-        );
+        // A plan that still states a violation bound is not this plan.
+        let mut stated = serde_json::to_value(&transfer).unwrap();
+        stated["drift"] = json!("0.01");
+        assert!(serde_json::from_value::<Transfer>(stated).is_err());
         assert!(transfer.check(4).is_err());
         p.issues.insert(
             302,
@@ -1116,15 +960,18 @@ mod tests {
             .collect();
         let a = p.estimate(302, tag, 300, 13, &[plan]).unwrap();
         assert_eq!(a.receipt["registration_rank"], 2);
+        // The mass is the bound of the hundred observed trials, whole.
+        let share = number("0.0025").unwrap();
+        assert!(a.mass == success::sparse(100, 100, &share).unwrap());
         assert!(a.mass.sub(&number("0.8").unwrap()).is_positive());
-        assert!(a.mass.compare(&number("0.95").unwrap()) == Cmp::Less);
+        assert!(a.mass.compare(&Q::one()) == Cmp::Less);
         assert_eq!(a.deadline, 502);
         assert_eq!(a.wall_end, 602);
         assert!(p.estimate(302, tag, 299, 13, &[plan]).is_err());
         assert!(p.estimate(302, tag, 300, 14, &[plan]).is_err());
         // A new opt-in treatment has a separate trial population. Even
-        // after all 100 corroborated successes, the pin and the explicit
-        // violation budgets are necessary. No existing stake was borrowed.
+        // after all 100 corroborated successes the pin is necessary. No
+        // existing stake was borrowed.
         let reference = intake::forecast::SourceVersion {
             registry: b"control".to_vec(),
             code: b"terms".to_vec(),
@@ -1168,11 +1015,6 @@ mod tests {
         let matched = p.estimate(302, tag, 300, 13, &[plan]).unwrap();
         assert!(matched.mass == a.mass);
         assert_eq!(matched.receipt["witness"]["through_ns"], 5);
-        let transfer = &mut p.issues.get_mut(&302).unwrap().transfer;
-        transfer.paid_drift = Some("2".into());
-        assert!(transfer.check(7).is_err());
-        transfer.paid_drift = Some("1".into());
-        transfer.check(7).unwrap();
         let mut sparse = p.estimate(302, tag, 300, 13, &[plan]).unwrap();
         assert!(sparse.mass.is_positive()); // No past paid order required.
         assert_eq!(sparse.receipt["sparse"]["public_alpha"], "1/400");
@@ -1181,31 +1023,28 @@ mod tests {
         let (lower, row) = crate::execution::Feedback::default()
             .paid_bound(id, plan, (300, 302), sparse.horizon, &sparse.public.alpha)
             .unwrap();
-        sparse.include_paid(lower, Q::one(), true, row).unwrap();
+        sparse.include_paid(lower, true, row).unwrap();
         assert_eq!(sparse.receipt["paid"]["n"], 0);
         assert_eq!(sparse.receipt["paid"]["alpha"], "1/800");
         assert_eq!(sparse.receipt["paid"]["completion_lower"], "0");
         assert!(sparse.mass == before);
-        p.issues.get_mut(&302).unwrap().transfer.displacement = "1".into();
-        let mut paid = p.estimate(302, tag, 300, 13, &[plan]).unwrap();
+        // Without the pin the public channel has no mass, and the desk's
+        // own whole fills supply it only once pinned, at their own bound.
+        let mut paid = p.estimate(302, tag, 300, 13, &[]).unwrap();
         assert!(paid.mass.is_zero());
         let half = number("1/2").unwrap();
         let sample = json!({"n":8,"hits":8,"alpha":"1/64"});
-        assert!(paid
-            .include_paid(half.clone(), Q::zero(), true, json!({}))
-            .is_err());
-        paid.include_paid(half.clone(), Q::zero(), false, sample.clone())
+        assert!(paid.include_paid(half.clone(), true, json!({})).is_err());
+        paid.include_paid(half.clone(), false, sample.clone())
             .unwrap();
         assert!(paid.mass.is_zero());
-        paid.include_paid(half.clone(), number("1/8").unwrap(), true, sample.clone())
+        paid.include_paid(half.clone(), true, sample.clone())
             .unwrap();
-        assert_eq!(paid.receipt["completion_lower"], "3/8");
+        assert_eq!(paid.receipt["completion_lower"], "1/2");
         assert_eq!(paid.receipt["public_completion_lower"], "0");
         let mut combined = sparse;
         let public = combined.mass.clone();
-        combined
-            .include_paid(half, Q::zero(), true, sample)
-            .unwrap();
-        assert!(combined.mass == public);
+        combined.include_paid(half.clone(), true, sample).unwrap();
+        assert!(combined.mass == public.max(&half));
     }
 }

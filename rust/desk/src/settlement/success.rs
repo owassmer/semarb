@@ -1,4 +1,4 @@
-//! Time-uniform empirical evidence, never a license for the next action.
+//! Time-uniform empirical evidence on a whole-basket event.
 //! For previsible nonoverlapping whole-basket trials, Y_i is the frozen
 //! horizon event and p_i its conditional probability given the decision.
 //! For each fixed stake t>0, product (1+t Y_i)/(1+t p_i) is a nonnegative
@@ -8,8 +8,9 @@
 //! Concavity gives two upper tangents at p=0 and p=1. Invert both for
 //! sum p_i, taking outward log enclosures. No iid assumption, no reuse of
 //! unresolved outcomes, no dependence on private balances. This bounds
-//! the *past average conditional probability* only. A lower bound for a
-//! new intervention requires a separate externally justified transfer law.
+//! the past average conditional probability of the trials counted, and the
+//! caller uses it whole: how well those trials stand for the next act is
+//! decided by which trials are counted, never by subtracting a typed share.
 use crate::execution::ReleaseTrial;
 use exact::logarithm::log_interval;
 use exact::num::{PosMag, PosQ, Sign, Q};

@@ -142,26 +142,15 @@ fn gap(item: &Value) -> Result<Value, String> {
         .as_bool()
         .ok_or("missing paired capacity test")?;
     let capacity = rational(&f["maximum_compatible_mass"])?;
-    let mut transfer_blocked = false;
     if !f["required_mass_strictly_above"].is_null() {
         let required = rational(&f["required_mass_strictly_above"])?;
         result["capacity_minus_boundary"] = json!(ratio(&capacity.sub(&required)));
         if let Some(paid) = t.get("paid") {
-            result["paid_drift_strictly_below"] = json!(ratio(&rational(&paid["historical_average_lower"])?.sub(&required)));
             result["paid_slack"] = json!(ratio(&rational(&paid["completion_lower"])?.sub(&required)));
         }
-        if !f["required_public_floor_strictly_above"].is_null() {
-            // The producer has charged the joint violation allowance once.
-            // Even perfect observed persistence cannot contribute more than 1.
-            let public = rational(&f["required_public_floor_strictly_above"])?;
-            transfer_blocked = !Q::one().sub(&public).is_positive();
-            result["transfer_allowance"] = json!(ratio(&public.sub(&required)));
-            result["perfect_public_slack"] = json!(ratio(&Q::one().sub(&public)));
-            if !t.is_null() {
-                let observed = rational(&t["historical_average_lower"])?;
-                result["public_slack"] = json!(ratio(&observed.sub(&public)));
-                result["violation_budget_strictly_below"] = json!(ratio(&observed.sub(&required)));
-            }
+        if !t.is_null() {
+            let observed = rational(&t["historical_average_lower"])?;
+            result["public_slack"] = json!(ratio(&observed.sub(&required)));
         }
     }
     let above_capacity = !t.is_null()
@@ -175,8 +164,6 @@ fn gap(item: &Value) -> Result<Value, String> {
         "incompatible_completion_floor"
     } else if !possible {
         "no_strict_improvement_at_capacity"
-    } else if !passed && transfer_blocked && t.get("paid").is_none() {
-        "public_evidence_alone_insufficient"
     } else if t.is_null() {
         "missing_transfer_evidence"
     } else if t.get("witness").is_some() && t["pinned"] == false {
@@ -218,30 +205,20 @@ mod tests {
 
     #[test]
     fn strict_floor_missing_evidence_and_contradictory_mass_are_distinct() {
-        let mut row = json!({"frontier":{"possible":true,"maximum_compatible_mass":"3/4","required_mass_strictly_above":"1/2","required_public_floor_strictly_above":"11/2"}});
-        let blocked = gap(&row).unwrap();
-        assert_eq!(blocked["status"], "public_evidence_alone_insufficient");
-        assert_eq!(blocked["perfect_public_slack"], "-9/2");
+        let mut row = json!({"frontier":{"possible":true,"maximum_compatible_mass":"3/4","required_mass_strictly_above":"1/2"}});
+        assert_eq!(gap(&row).unwrap()["status"], "missing_transfer_evidence");
         let mut direct = row.clone();
         direct["transport"] = json!({"historical_average_lower":"1/2","completion_lower":"3/5",
             "paid":{"historical_average_lower":"7/10","completion_lower":"3/5"}});
         direct["horizon"] = json!({"positive_lower":"1/10","relative_lower":"1/10"});
         let diagnostic = gap(&direct).unwrap();
-        assert_eq!(diagnostic["paid_drift_strictly_below"], "1/5");
         assert_eq!(diagnostic["paid_slack"], "1/10");
         assert_eq!(diagnostic["status"], "positive_comparison");
         direct["transport"].as_object_mut().unwrap().remove("paid");
         assert_eq!(gap(&direct).unwrap()["status"], "positive_comparison");
         direct["refused"] = json!("expired quote");
         assert_eq!(gap(&direct).unwrap()["status"], "positive_comparison_not_activated");
-        row["frontier"]["required_public_floor_strictly_above"] = json!("1");
-        assert_eq!(
-            gap(&row).unwrap()["status"],
-            "public_evidence_alone_insufficient"
-        );
-        row["frontier"]["required_public_floor_strictly_above"] = json!("3/5");
-        assert_eq!(gap(&row).unwrap()["status"], "missing_transfer_evidence");
-        row["transport"] = json!({"completion_lower":"1/2","historical_average_lower":"3/5"});
+        row["transport"] = json!({"completion_lower":"1/2","historical_average_lower":"1/2"});
         row["horizon"] = json!({"positive_lower":"1/2000","relative_lower":"0"});
         let tie = gap(&row).unwrap();
         assert_eq!(tie["public_slack"], "0");

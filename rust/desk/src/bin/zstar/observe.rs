@@ -176,16 +176,6 @@ impl Observer {
 /// advances the schedule. A missed slot cannot be backfilled after the fact.
 pub(super) fn roll(args: &[String]) -> Result<(), String> {
     let (path, plan, options) = match args {
-        [flag, plan] if flag == "--protocol" => {
-            let bytes = std::fs::read(plan).map_err(|e| e.to_string())?;
-            let program = Program::parse(&bytes)?;
-            let report = json!({
-                "plan":digest_hex(&program.plan_sha256()),
-                "completion_protocol":program.completion_protocol()?
-            });
-            println!("{report}");
-            return Ok(());
-        }
         [path, plan, options @ ..] => (path, plan, options),
         _ => return Err(super::USAGE.into()),
     };

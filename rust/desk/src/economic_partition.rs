@@ -245,7 +245,7 @@ fn original_ladders_reject_equal_count_substitution_and_overlapping_bounds() -> 
     use crate::settlement::observation::Program;
     let view = crate::economic::interval::controls::original(true);
     let now = view.last_stamp().ok_or("missing quote clock")?.wall_ns;
-    let spec = json!({"schema":3,"role":"joint","first_ns":now,"period_ns":60000000000_u64,"width_ns":5000000000_u64,"cadence_ns":60000000000_u64,"windows_per_period":1,"risk":"1/20","floor":"1/2","contamination":"1/20","learning_rate":0.001,"claims":[],"payouts":[],"group":{"native":true,"sweep":true,"unit":["asset","USD"],"buy":true,"lots":1,"condition":"limit_ioc"},"portfolio":{"estimator_sha256":vec![4u8;32],"horizon_ns":600000000000_u64,"orders":[],"groups":[],"scenarios":[]}});
+    let spec = json!({"schema":3,"role":"joint","first_ns":now,"period_ns":60000000000_u64,"width_ns":5000000000_u64,"cadence_ns":60000000000_u64,"windows_per_period":1,"risk":"1/20","floor":"1/2","learning_rate":0.001,"claims":[],"payouts":[],"group":{"native":true,"sweep":true,"unit":["asset","USD"],"buy":true,"lots":1,"condition":"limit_ioc"},"portfolio":{"estimator_sha256":vec![4u8;32],"horizon_ns":600000000000_u64,"orders":[],"groups":[],"scenarios":[]}});
     let plan = Program::parse(&serde_json::to_vec(&spec).unwrap())?;
     let inspected = plan.inspect_rolling(&view)?;
     let domain = serde_json::from_value(inspected["domain"].clone()).map_err(|e| e.to_string())?;

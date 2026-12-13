@@ -17,49 +17,7 @@ fn charge(q: &Q, lot: &PosQ) -> Result<Q, String> {
     proposer::qmath::q_div(&Q::one(), &k.mul(&k.add(&Q::one()))).map_err(|e| e.to_string())
 }
 
-/// For n<=N observations with stake 0<t<=1 even all successes have
-/// log product <=N log 2. If alpha*2^N<=1 both tangents in success::bound
-/// are nonpositive: the first directly, the second since (1+1/t)log 2>1.
-/// This proves zero *certified floor*, not zero success probability.
-fn insufficient(alpha: &Q, trials: usize) -> bool {
-    if !alpha.is_positive() || !Q::one().sub(alpha).is_positive() {
-        return false;
-    }
-    let mut x = alpha.clone();
-    for _ in 0..trials {
-        x = x.add(&x);
-        if x.compare(&Q::one()) == Cmp::Greater {
-            return false;
-        }
-    }
-    true
-}
-
 impl Panel {
-    /// The original issue's protocol and risk, never a future cohort.
-    /// Every implicit vector's trial set is a subset of these issues;
-    /// its arm charge and all size charges only decrease alpha.
-    pub(crate) fn zero_sweep_floor(&self, r: &Responses<'_>) -> Option<Value> {
-        let issue = r.assessment().issue();
-        let c = self.issues.get(&issue.seq)?;
-        if !c.sweep
-            || c.plan != issue.manifest.observation.as_ref()?.plan_sha256
-            || c.horizon != r.horizon_ns
-        {
-            return None;
-        }
-        let n = self
-            .issues
-            .range(..issue.seq)
-            .filter(|(_, v)| v.plan == c.plan && v.protocol == c.protocol)
-            .count();
-        // Sparse bets have unbounded stakes. Even one earlier opportunity
-        // can supply a positive lower bound; never prune it as low-power.
-        if c.transfer.paid_drift.is_some() {
-            return (n == 0).then(|| json!({"issue":issue.seq,"prior_trials_at_most":0,"witness":"no prior public trial in registered protocol"}));
-        }
-        insufficient(&c.alpha,n).then(||json!({"issue":issue.seq,"prior_trials_at_most":n,"alpha_at_most":ratio(&c.alpha),"witness":"alpha * 2^prior_trials <= 1, including all-success history"}))
-    }
     pub(super) fn sized(
         &self,
         c: &Commitment,
@@ -167,9 +125,6 @@ impl Panel {
                 weight: &weight,
                 observation_ns: &observation_ns,
                 rules: action.legs.iter().map(|l| &l.liquidity).collect(),
-                discount: c
-                    .transfer
-                    .discount_for(action.legs.iter().map(|l| l.origin.as_str()))?,
             },
         )?;
         result.receipt["size_query"] = json!(action
@@ -184,19 +139,6 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn zero_floor_bound_includes_equality_but_not_an_earned_positive_floor() {
-        let alpha = number("1/16").unwrap();
-        assert!(insufficient(&alpha, 4));
-        for n in 0..=4 {
-            for hits in 0..=n {
-                assert!(success::bound(n, hits, &alpha).unwrap().is_zero());
-            }
-        }
-        assert!(!insufficient(&alpha, 5));
-        assert!(!insufficient(&alpha, 32));
-        assert!(success::bound(32, 32, &alpha).unwrap().is_positive());
-    }
     #[test]
     fn fractional_lots_and_simultaneous_charge() {
         let Q::Of { size: lot, .. } = number("1/100").unwrap() else {

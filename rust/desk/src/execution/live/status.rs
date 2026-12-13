@@ -33,7 +33,6 @@ const DIAGNOSES: &[&str] = &[
     "not_priced",
     "incompatible_completion_floor",
     "no_strict_improvement_at_capacity",
-    "public_evidence_alone_insufficient",
     "missing_transfer_evidence",
     "unregistered_transfer",
     "forward_comparison_refused",

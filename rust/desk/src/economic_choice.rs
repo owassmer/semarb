@@ -53,56 +53,6 @@ impl Basis {
     }
 }
 
-/// A joint witness, not an estimate from missing keeper observations.
-/// For generated sweeps, horizon::build imposes the common settlement
-/// marginal, the completion floor and each disjoint partial quantity
-/// floor. If ALL these floors are zero, put the entire grade mass on
-/// that grade's open path in every program. Hold has the same marginal.
-/// An unspent order can at best tie cash, and locking a debit cannot
-/// help. The bound is on this guaranteed spendable objective only.
-pub(super) fn locked_witness(
-    r: &Responses<'_>,
-    feedback: &crate::execution::Feedback,
-    panel: &crate::settlement::response::transport::Panel,
-) -> Result<Option<Value>, String> {
-    let Some(t) = &r.transfer else {
-        return Ok(None);
-    };
-    let cut = r.assessment().issue().manifest.cut;
-    let discount = t.discount_for(std::iter::empty())?;
-    let evidence = panel.zero_sweep_floor(r);
-    if (discount.compare(&Q::one()) == Cmp::Less && evidence.is_none())
-        || (r.recovery_drift.is_some() && feedback.has_partial_before(cut))
-        || (t.paid_drift.is_some() && feedback.has_full_before(cut))
-    {
-        return Ok(None);
-    }
-    if r.actions().iter().any(|a| {
-        a.outcomes
-            .iter()
-            .any(|o| o.released || o.trajectory.is_some() || o.fills.iter().any(|v| !v.is_empty()))
-    }) {
-        return Ok(None);
-    }
-    for h in r.assessment().survivors() {
-        let m = &h.domain.projection;
-        let n = m.first().ok_or("empty native law")?.len();
-        if n == 0
-            || m.iter().any(|x| x.len() != n)
-            || (0..n).any(|i| {
-                !exact::growth_certificate::probability_law(
-                    &m.iter().map(|row| row[i].clone()).collect::<Vec<_>>(),
-                )
-            })
-        {
-            return Err("unsupported native law".into());
-        }
-    }
-    Ok(Some(
-        json!({"scope":"issued sweep: whole-action spendable lower objective only; not realized profit or a fill forecast", "evidence_cut":cut,"witness":"each joint settlement mass on its own unresolved path, identical grade for hold", "completion_floor":"0", "partial_floors":"zero", "transfer_discount":qs(&discount),"trial_bound":evidence, "upper":"0", "requires":"evidence supporting positive execution and usable recovery"}),
-    ))
-}
-
 /// One common set of native columns, indexed by the original public slots.
 /// A retired book prevents pricing its own branches, not disjoint branches.
 pub(super) struct Ceiling {
@@ -111,7 +61,6 @@ pub(super) struct Ceiling {
     slots: Vec<Option<usize>>,
     debit_floor: Vec<Q>,
     opening: Q,
-    partial: bool,
 }
 impl Ceiling {
     pub(super) fn issued(
@@ -151,7 +100,6 @@ impl Ceiling {
             &Payments::issued(r.assessment())?,
             marginals,
             r.horizon_ns,
-            r.recovery_drift.is_some(),
             registration,
         )
     }
@@ -162,7 +110,6 @@ impl Ceiling {
         payments: &Payments<'_>,
         marginals: Vec<Vec<Q>>,
         horizon_ns: u64,
-        partial: bool,
         registration: Registration,
     ) -> Result<Self, String> {
         let seconds =
@@ -200,11 +147,8 @@ impl Ceiling {
             }) {
                 let t = &order.terms;
                 let cap = order_debit(t, side, &quantity, &limit, registration.mode)?;
-                let debit = if partial || registration.sweep {
-                    scalable(t, side, &quantity, &limit, registration.mode, &cap)?
-                } else {
-                    cap
-                };
+                // An order can fill at any quantity from nothing up.
+                let debit = scalable(t, side, &quantity, &limit, registration.mode, &cap)?;
                 cheapest = Some(match cheapest {
                     Some(cost) => cost.min(&debit),
                     None => debit.clone(),
@@ -245,7 +189,6 @@ impl Ceiling {
             slots,
             debit_floor,
             opening,
-            partial,
         })
     }
     pub(super) fn exclude(
@@ -283,12 +226,7 @@ impl Ceiling {
         for (j, span) in forced.into_iter().zip(spans) {
             let minimum_fraction = fraction(&span.lo, &span.total)?;
             minimum = minimum.add(&minimum_fraction.mul(&self.debit_floor[j]));
-            let lo = if self.partial {
-                Q::zero()
-            } else {
-                minimum_fraction
-            };
-            bounds.push((j, lo, fraction(&span.hi, &span.total)?));
+            bounds.push((j, Q::zero(), fraction(&span.hi, &span.total)?));
         }
         if minimum.compare(&self.opening) == Cmp::Greater {
             return Ok(Some(
@@ -307,7 +245,7 @@ impl Ceiling {
             .verify_box(&bounds, &w)
             .map_err(|e| e.to_string())?;
         Ok(Some(
-            json!({"scope":"native spendable log growth per second; relaxed account and physical capacity", "completion_witness":if self.partial {"grade-independent quantity floors then complete"} else {"complete in every grade"}, "elapsed":qs(&self.basis.seconds),"law_weights":w.weights.iter().map(qs).collect::<Vec<_>>(),"upper":qs(&w.upper),"funded_floor":qs(&floor)}),
+            json!({"scope":"native spendable log growth per second; relaxed account and physical capacity", "completion_witness":"grade-independent quantity floors then complete", "elapsed":qs(&self.basis.seconds),"law_weights":w.weights.iter().map(qs).collect::<Vec<_>>(),"upper":qs(&w.upper),"funded_floor":qs(&floor)}),
         ))
     }
 }
@@ -373,7 +311,7 @@ pub(crate) fn check_recorded_bounds(
         total: Q::one(),
     }];
     let payments = Payments { domain, rows: domain.cash_bounds()?.into() };
-    for partial in [false, true] {
+    {
         let create = |laws| {
             Ceiling::new(
                 &a.input,
@@ -381,7 +319,6 @@ pub(crate) fn check_recorded_bounds(
                 &payments,
                 laws,
                 p.transport.horizon,
-                partial,
                 Registration { sweep: false, ..Registration::SWEEP },
             )
         };
@@ -397,22 +334,11 @@ pub(crate) fn check_recorded_bounds(
         masses[loss] = Q::one();
         let bad = create(vec![masses])?;
         assert!(bad.exclude(&[0], &[], &box_one, &empty)?.is_none());
+        // On a law that only loses, the best the act can do is not fill.
         let proof = bad
             .exclude(&[1], &[], &box_one, &empty)?
             .ok_or("unpriced loss")?;
-        let rate = number(proof["upper"].as_str().ok_or("no upper")?)?;
-        let wealth = sum_postings(
-            &bad.basis
-                .pools
-                .iter()
-                .map(|(_, v)| v.clone())
-                .collect::<Vec<_>>(),
-        );
-        if partial {
-            assert!(rate.is_zero());
-        } else {
-            assert!(rate.mul(&wealth).mul(&p.bound.elapsed) == o.worst_debit.neg());
-        }
+        assert!(number(proof["upper"].as_str().ok_or("no upper")?)?.is_zero());
     }
     // Price the recorded action with an unrestricted residual. An order
     // that did not fill is returned its reserved cash even on review,

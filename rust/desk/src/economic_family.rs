@@ -463,11 +463,10 @@ pub(in crate::economic) fn check_recorded(
     let evaluate = |view, settlement: &Settlement| {
         let grades = super::Grades {
             ordinary: &ordinary,
-            contamination: None,
             settlement: Some(settlement),
             registration: super::Registration::SWEEP,
         };
-        super::evaluate(view, domain, menu, grades, 600_000_000_000, Some("1"), true)
+        super::evaluate(view, domain, menu, grades, 600_000_000_000, Some("1"))
     };
     let mut support = Settlement {
         families: vec![Hypothesis {

@@ -37,24 +37,6 @@ fn partial_budget(share: &Q, amounts: &[Q]) -> Result<Q, String> {
 }
 
 impl Feedback {
-    /// One usable partial anywhere disables a family-wide zero-recovery
-    /// bound. It does not give a different action any recovery credit.
-    pub(crate) fn has_partial_before(&self, cut: u64) -> bool {
-        self.trials.range(..cut).any(|(id, t)| {
-            t.observed_at <= cut
-                && !self.retracted(*id, cut)
-                && self.recovered.get(id).is_some_and(|r| !r.full)
-        })
-    }
-
-    /// A family-wide exclusion must not hide a prior complete release.
-    /// This is only a pruning guard; it never transfers credit across arms.
-    pub(crate) fn has_full_before(&self, cut: u64) -> bool {
-        self.trials.range(..cut).any(|(&id, t)| {
-            t.observed_at <= cut && t.success && !self.retracted(id, cut)
-        })
-    }
-
     /// Direct full-fill AND spendable recovery by the committed horizon.
     /// The denominator is decisions, not orders, attempts, or keeper credits.
     /// Charge each treatment on first appearance, before reading its result:
@@ -127,9 +109,8 @@ impl Feedback {
     }
 
     /// The prospective arm covers all native realizations of the same pinned
-    /// program. Price drift, policy selection and term changes are paid for
-    /// by its *separate* registered recovery transfer discount. No extrapolation
-    /// at all if that premise is absent. The current decision never contributes.
+    /// program. Each floor is the bound its own trials give, whole. The
+    /// current decision never contributes.
     pub(crate) fn recovery_floors(
         &self,
         arm: [u8; 32],
@@ -137,7 +118,6 @@ impl Feedback {
         (cut, decision_cut): (u64, u64),
         horizon: u64,
         alpha: &Q,
-        drift: &Q,
     ) -> Result<Vec<(Vec<Q>, Q)>, String> {
         if decision_cut < cut {
             return Err("decision precedes recovery evidence".into());
@@ -225,8 +205,7 @@ impl Feedback {
                 } else {
                     partial_budget(&half, &v)?
                 };
-                let observed = crate::settlement::success::bound(n, h, &risk)?;
-                Ok((v, observed.sub(drift).max(&Q::zero())))
+                Ok((v, crate::settlement::success::bound(n, h, &risk)?))
             })
             .collect()
     }
@@ -248,7 +227,6 @@ fn paid_population_includes_failures_and_excludes_future_and_foreign_credit() ->
                 unexposed:BTreeSet::new(), full:true, elapsed_ns:85});
         }
     }
-    assert!(!f.has_full_before(8) && f.has_full_before(9));
     assert!(check(&f, 8)?.0.is_zero());
     let (first, row) = check(&f, 9)?;
     assert!(first.is_positive());
@@ -279,7 +257,6 @@ fn paid_population_includes_failures_and_excludes_future_and_foreign_credit() ->
     assert_eq!(next["n"], 3);
     f.corrections.insert(8, 26);
     f.corrections.insert(18, 26);
-    assert!(f.has_full_before(26) && !f.has_full_before(27));
     f.recovered.remove(&5);
     assert!(check(&f,25).is_err());
     Ok(())
@@ -334,13 +311,7 @@ fn sparse_partial_quantities_are_joint_previsible_and_retractable() -> Result<()
             },
         );
     }
-    let check = |f: &Feedback, cut| f.recovery_floors(arm, &action, (cut,cut), 100, &alpha, &Q::zero());
-    assert!(!f.has_partial_before(3));
-    assert!(f.has_partial_before(4));
-    f.corrections.insert(3, 4);
-    assert!(f.has_partial_before(4));
-    assert!(!f.has_partial_before(5));
-    f.corrections.remove(&3);
+    let check = |f: &Feedback, cut| f.recovery_floors(arm, &action, (cut,cut), 100, &alpha);
     let at = check(&f, 3)?;
     assert_eq!(at.len(), 1);
     assert!(at[0].1.is_zero());
@@ -350,9 +321,9 @@ fn sparse_partial_quantities_are_joint_previsible_and_retractable() -> Result<()
     assert!(at[0].1.is_zero() && at[1].1.is_positive());
     f.corrections.insert(3, 362);
     assert!(check(&f, 362)? == at);
-    let corrected = f.recovery_floors(arm, &action, (362,363), 100, &alpha, &Q::zero())?;
+    let corrected = f.recovery_floors(arm, &action, (362,363), 100, &alpha)?;
     assert!(corrected == check(&f, 363)?);
     assert!(corrected[1].1.is_positive() && at[1].1.sub(&corrected[1].1).is_positive());
-    assert!(f.recovery_floors(arm, &action, (363,362), 100, &alpha, &Q::zero()).is_err());
+    assert!(f.recovery_floors(arm, &action, (363,362), 100, &alpha).is_err());
     Ok(())
 }

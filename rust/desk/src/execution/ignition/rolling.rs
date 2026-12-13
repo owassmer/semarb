@@ -14,7 +14,7 @@ fn public_frontier_first_issue_replays_without_prior_stakes() -> Result<(), Stri
     ));
     let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).unwrap();
     let first = (CLOSE - 170) * NS;
-    let plan = json!({"schema":3,"role":"unseeded","first_ns":first,"period_ns":PERIOD*NS,"width_ns":5*NS,"cadence_ns":20*NS,"windows_per_period":2,"risk":"1/20","floor":"1/2","contamination":"1/20","learning_rate":0.001,"claims":[],"payouts":[],"group":{"unit":["asset","USD"],"buy":true,"lots":1,"condition":"limit_ioc"},"portfolio":{"estimator_sha256":vec![3u8;32],"horizon_ns":600*NS,"orders":[],"groups":[],"scenarios":[]}});
+    let plan = json!({"schema":3,"role":"unseeded","first_ns":first,"period_ns":PERIOD*NS,"width_ns":5*NS,"cadence_ns":20*NS,"windows_per_period":2,"risk":"1/20","floor":"1/2","learning_rate":0.001,"claims":[],"payouts":[],"group":{"unit":["asset","USD"],"buy":true,"lots":1,"condition":"limit_ioc"},"portfolio":{"estimator_sha256":vec![3u8;32],"horizon_ns":600*NS,"orders":[],"groups":[],"scenarios":[]}});
     let bytes = serde_json::to_vec(&plan).unwrap();
     let program = Program::parse(&bytes)?;
     declarations(&writer, first - 60 * NS, None);
@@ -212,7 +212,7 @@ fn rolling_native_portfolio_reprices_learns_and_restarts() -> Result<(), String>
     let selectors=["KXBTC15M","KXETH15M"].map(|key|json!({"registry":"kalshi market","close_after_ns":170*NS,"terms":[{"name":["term","series"],"value":{"agreement":["kalshi series",key]}}]}));
     let base: Value = serde_json::from_slice(&schedule()).unwrap();
     let orders=[0,1].map(|claim|json!({"origin":"kalshi","claim":claim,"buy":true,"limit":"ask","quantity":"1","condition":"limit_ioc"}));
-    let mut raw = json!({"schema":3,"role":"paired","first_ns":first,"period_ns":PERIOD*NS,"width_ns":5*NS,"cadence_ns":20*NS,"windows_per_period":2,"risk":"1/20","floor":"1/2","contamination":"1/20","learning_rate":0.001,"claims":selectors,"payouts":[["0","0"],["1","0"],["0","1"],["1","1"]],"portfolio":{"estimator_sha256":vec![3u8;32],"horizon_ns":600*NS,"transport":base["responses"]["transport"],"orders":orders,"groups":[[[0]],[[1]]],"scenarios":[]}});
+    let mut raw = json!({"schema":3,"role":"paired","first_ns":first,"period_ns":PERIOD*NS,"width_ns":5*NS,"cadence_ns":20*NS,"windows_per_period":2,"risk":"1/20","floor":"1/2","learning_rate":0.001,"claims":selectors,"payouts":[["0","0"],["1","0"],["0","1"],["1","1"]],"portfolio":{"estimator_sha256":vec![3u8;32],"horizon_ns":600*NS,"transport":base["responses"]["transport"],"orders":orders,"groups":[[[0]],[[1]]],"scenarios":[]}});
     let bytes = serde_json::to_vec(&raw).unwrap();
     let plan = Program::parse(&bytes)?;
     raw["portfolio"]["groups"][1][0][0] = json!(0);

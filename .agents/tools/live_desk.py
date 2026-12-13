@@ -417,11 +417,6 @@ class Recovery:
         child.stdin.flush()
         self.approved=True
         print(f'ISSUER READY plan={self.plan} replay_cut={cut} last_issue={last}',flush=True)
-        if row.get('completion_protocol') is not None:
-            print('COMPLETION ' + json.dumps({
-                'plan': self.plan, 'cut': cut,
-                'completion_protocol': row['completion_protocol'],
-            }), flush=True)
 
     def read(self,chunk,child,live):
         self.buffer.extend(chunk)
@@ -498,7 +493,6 @@ def check_startup(args):
     print(json.dumps({'check': 'startup', 'release': args.release_sha256, 'sources': args.sources_sha256,
                       'plan': recovery.plan, 'replay_cut': row['cut'], 'issues': row['issues'],
                       'next_before_ns': row['next_before_ns'], 'transition': recovery.retirement is not None,
-                      'completion_protocol': row.get('completion_protocol'),
                       'dispatch': False}))
     return 0
 

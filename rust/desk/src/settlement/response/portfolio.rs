@@ -10,7 +10,6 @@ use super::*;
 pub(in crate::settlement) struct Portfolio {
     estimator_sha256: [u8; 32],
     transport: Option<transport::Transfer>,
-    recovery_drift: Option<String>,
     horizon_ns: u64,
     /// The observation window is committed at issuance. A generated
     /// roster with this field joins its own side at every limit.
@@ -28,21 +27,11 @@ impl Portfolio {
         )
     }
 
-    pub(in crate::settlement) fn ceilings(&self) -> Result<Option<serde_json::Value>, String> {
-        self.transport
-            .as_ref()
-            .map(transport::Transfer::ceilings)
-            .transpose()
-    }
-
     pub(in crate::settlement) fn has_transport(&self) -> bool {
         self.transport.is_some()
     }
     fn generated(&self) -> bool {
-        self.orders.is_empty()
-            && self.groups.is_empty()
-            && self.scenarios.is_empty()
-            && (self.recovery_drift.is_none() || self.transport.is_some())
+        self.orders.is_empty() && self.groups.is_empty() && self.scenarios.is_empty()
     }
     pub(in crate::settlement) fn check_generated(&self, condition: &str) -> Result<(), String> {
         if !self.generated() || self.estimator_sha256 == [0; 32] || self.horizon_ns == 0 {
@@ -58,11 +47,7 @@ impl Portfolio {
         } else if self.has_transport() && mode.post_only {
             return Err("resting transport requires rest_until_ns".into());
         }
-        check_transport(
-            self.transport.as_ref(),
-            self.horizon_ns,
-            self.recovery_drift.as_deref(),
-        )
+        check_transport(self.transport.as_ref(), self.horizon_ns)
     }
 
     /// Check every generated ticket against its route without expanding
@@ -138,7 +123,6 @@ impl Portfolio {
             horizon_ns: self.horizon_ns,
             rest_until_ns: None,
             estimator_sha256: self.estimator_sha256,
-            recovery_drift: self.recovery_drift.clone(),
         };
         let mut design = menu.design(domain.rows.len())?;
         for (index, b) in design.baskets.iter_mut().enumerate() {
@@ -284,7 +268,6 @@ impl Portfolio {
         Ok(Design {
             estimator_sha256: self.estimator_sha256,
             transport: self.transport.clone(),
-            recovery_drift: self.recovery_drift.clone(),
             horizon_ns: self.horizon_ns,
             baskets,
         })

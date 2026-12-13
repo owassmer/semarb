@@ -11,7 +11,7 @@ use exact::name::{Agreement, Asset};
 use exact::num::Q;
 use exact::schema::Side;
 use intake::forecast::{number, NativeDomain, PublicMenu};
-use proposer::growth::surface::{Boundary, CompletionCut, RankRequirement, Surface};
+use proposer::growth::surface::{Boundary, CompletionCut, Surface};
 use proposer::qmath::q_cmp;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -112,7 +112,7 @@ fn contrast(
     let mut result = json!({"opening":qs(opening),"unresolved_cash":qs(&opening.sub(debit)),
         "deficit_nats":interval(&surface.deficit),"credit_tails":thresholds,
         "best_grade_log_per_second":interval(&at_best)});
-    result["settlement"] = grades.requirement(&surface, credits, seconds)?;
+    result["settlement"] = grades.requirement(&surface, credits)?;
     if let Some(settlement) = grades.settlement {
         result["completion"] = Criterion::Growth(&surface)
             .price(settlement, credits)?
@@ -185,7 +185,6 @@ impl Criterion<'_> {
 
 struct Grades<'a> {
     ordinary: &'a BTreeSet<usize>,
-    contamination: Option<Q>,
     settlement: Option<&'a Settlement>,
     registration: Registration,
 }
@@ -197,7 +196,7 @@ fn witness(cut: &CompletionCut) -> Value {
 }
 
 impl Grades<'_> {
-    fn requirement(&self, surface: &Surface, credits: &[Q], seconds: &Q) -> Result<Value, String> {
+    fn requirement(&self, surface: &Surface, credits: &[Q]) -> Result<Value, String> {
         let Some(min) = self
             .ordinary
             .iter()
@@ -207,7 +206,6 @@ impl Grades<'_> {
             return Ok(json!({"requires":"identified ordinary grades"}));
         };
         let mut rows = Vec::new();
-        let mut premium = Q::zero();
         for step in &surface.steps {
             let grades = self
                 .ordinary
@@ -218,45 +216,11 @@ impl Grades<'_> {
             if grades.is_empty() || step.credit.sub(min).is_negative() {
                 continue;
             }
-            let mut row = json!({"credit":qs(&step.credit),"ordinary_grades_at_least":grades,
-                "best_case_contamination_strictly_below":step.boundary.as_ref().map(|(lo,hi)|
-                    [qs(&Q::one().sub(hi)),qs(&Q::one().sub(lo))])});
-            if let Some(eps) = &self.contamination {
-                let floor = surface
-                    .rank_requirement(min, &step.credit, eps, &Q::one())
-                    .map_err(|e| e.to_string())?;
-                row["at_certain_completion"] = match floor {
-                    RankRequirement::BaseSuffices => json!({"ordinary_minimum_suffices":true}),
-                    RankRequirement::NoHigherCredit => json!({"ordinary_minimum_suffices":false}),
-                    RankRequirement::StrictlyAbove(x) => {
-                        json!({"ordinary_mass_strictly_above":interval(&x),
-                        "out_of_reach":!x.lower.sub(&Q::one()).is_negative()})
-                    }
-                };
-                let eligible = Q::one().sub(eps);
-                let tails = surface
-                    .steps
-                    .iter()
-                    .map(|s| {
-                        if step.credit.sub(&s.credit).is_negative() {
-                            Q::zero()
-                        } else {
-                            eligible.clone()
-                        }
-                    })
-                    .collect::<Vec<_>>();
-                let gain = surface
-                    .adverse_rate(&tails, &Q::one(), seconds)
-                    .map_err(|e| e.to_string())?;
-                row["all_ordinary_at_target_log_per_second"] = interval(&gain);
-                premium = premium.max(&gain.upper);
-            }
-            rows.push(row);
+            rows.push(json!({"credit":qs(&step.credit),"ordinary_grades_at_least":grades}));
         }
         Ok(
-            json!({"ordinary_minimum":qs(min),"contamination":self.contamination.as_ref().map(qs),
-            "perfect_rank_positive_rate_ceiling":self.contamination.as_ref().map(|_|qs(&premium)),
-            "targets":rows,"credit_rule":"allocate adverse completion to the smallest credits first, charging one contamination budget across the basket"}),
+            json!({"ordinary_minimum":qs(min),
+            "targets":rows,"credit_rule":"allocate adverse completion to the smallest credits first"}),
         )
     }
 }
@@ -390,7 +354,6 @@ pub(super) fn unscored(
     }
     let grades = Grades {
         ordinary: &ordinary,
-        contamination: None,
         settlement: None,
         registration,
     };
@@ -712,15 +675,13 @@ pub(crate) fn at(
     ordinary: &BTreeSet<usize>,
     (registration, horizon_ns): (Registration, u64),
     displacement: Option<&str>,
-    contamination: Option<&str>,
 ) -> Result<Value, String> {
     let grades = Grades {
         ordinary,
-        contamination: contamination.map(number).transpose()?,
         settlement: None,
         registration,
     };
-    evaluate(view, domain, menu, grades, horizon_ns, displacement, false)
+    evaluate(view, domain, menu, grades, horizon_ns, displacement)
 }
 
 fn evaluate(
@@ -730,24 +691,12 @@ fn evaluate(
     grades: Grades<'_>,
     horizon_ns: u64,
     displacement: Option<&str>,
-    cash_only: bool,
 ) -> Result<Value, String> {
-    let n = domain.claims().count();
-    let include = |i: usize| !cash_only || menu.orders.get(i).is_some_and(|o| o.claim < n);
-    let tickets = (0..menu.orders.len())
-        .filter(|&i| include(i))
-        .collect::<Vec<_>>();
+    let tickets = (0..menu.orders.len()).collect::<Vec<_>>();
     if tickets.is_empty() {
         return Ok(json!({"orders":[], "seeds":[]}));
     }
     let payouts = super::shadow::Payments::at(view, domain, Some(menu))?.rows;
-    if grades
-        .contamination
-        .as_ref()
-        .is_some_and(|x| x.is_negative() || x.sub(&Q::one()).is_positive())
-    {
-        return Err("contamination outside the probability simplex".into());
-    }
     if grades.ordinary.iter().any(|&i| i >= payouts.len()) {
         return Err("foreign ordinary grade".into());
     }
@@ -802,7 +751,6 @@ fn evaluate(
     let seeds = menu
         .alternatives
         .iter()
-        .filter(|ids| ids.iter().all(|&i| include(i)))
         .map(|ids| {
             let surface = match ids.as_slice() {
                 [index]
@@ -829,7 +777,6 @@ fn evaluate(
                 market.grades.registration.rest_until_ns),
             horizon_ns,
             displacement,
-            market.grades.contamination.as_ref().map(qs),
         ))
         .map_err(|e| e.to_string())?,
     );
@@ -851,9 +798,7 @@ pub(super) fn issued(
     view: &View,
     r: &crate::settlement::response::Responses<'_>,
     menu: &PublicMenu,
-    epsilon: Option<&Q>,
     registration: Registration,
-    cash_only: bool,
 ) -> Result<Value, String> {
     let assessment = r.assessment();
     let domain = &assessment.issue().manifest.domain;
@@ -867,14 +812,13 @@ pub(super) fn issued(
         .iter()
         .position(|a| !a.legs.is_empty())
         .ok_or("missing paid action")?;
-    let settlement = crate::settlement::support::settlement(r, action, hold, epsilon)?;
+    let settlement = crate::settlement::support::settlement(r, action, hold)?;
     let n = domain.rows.len();
-    let width = if epsilon.is_some() { n + 1 } else { 1 };
     let mut ordinary = BTreeSet::new();
     let mut bases = Vec::new();
     for family in &settlement.families {
-        for (index, block) in family.vertices.chunks_exact(width).enumerate() {
-            let clean = &block[width - 1][..n];
+        for (index, vertex) in family.vertices.iter().enumerate() {
+            let clean = vertex.get(..n).ok_or("settlement law narrower than its domain")?;
             ordinary.extend(
                 clean
                     .iter()
@@ -882,15 +826,14 @@ pub(super) fn issued(
                     .filter_map(|(i, q)| q.is_positive().then_some(i)),
             );
             bases.push(
-                json!({"law":family.id, "column":index * if epsilon.is_some() { n } else { 1 },
-                "first_vertex":index * width,"vertices":width,
+                json!({"law":family.id, "column":index,
+                "first_vertex":index,"vertices":1,
                 "ordinary_mass_by_grade":clean.iter().map(qs).collect::<Vec<_>>()}),
             );
         }
     }
     let grades = Grades {
         ordinary: &ordinary,
-        contamination: epsilon.cloned(),
         settlement: Some(&settlement),
         registration,
     };
@@ -901,14 +844,13 @@ pub(super) fn issued(
         grades,
         r.horizon_ns,
         r.transfer.as_ref().map(|t| t.opportunity_cost.as_str()),
-        cash_only,
     )?;
     result["issued_settlement_bases"] = json!(bases);
     result["settlement_evidence_cut"] = json!(assessment.issue().manifest.cut);
     result["completion_witness"] = json!({
         "prefix":"[vertex, number of positive credit levels paid from the bottom]. Zero credit grades are included.",
         "mixture":"Left and right prefixes use one shared convex mixture within the named hypothesis.",
-        "columns":"Each ordinary base has one vertex per contamination grade followed by review when registered. Review credits zero.",
+        "columns":"Each issued settlement law is one vertex of its hypothesis.",
         "order_indices":"Original market ordinals"
     });
     Ok(result)
