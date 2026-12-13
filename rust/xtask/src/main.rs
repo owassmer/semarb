@@ -66,6 +66,7 @@ const ALLOWED_WORKSPACE_EDGES: &[(&str, &str)] = &[
     ("codec", "view"),
     ("corpus", "exact"),
     ("corpus", "intake"),
+    ("corpus", "reading"),
     ("corpus", "tape"),
     ("corpus", "view"),
     ("desk", "exact"),

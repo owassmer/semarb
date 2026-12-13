@@ -49,6 +49,9 @@ pub struct Page {
     pub number: u32,
     pub layer: String,
     pub bytes: u64,
+    /// The workbook cell the layer is, as `{sheet}!{coordinate}`, where the layer is a cell.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cell: Option<String>,
 }
 
 /// The agreement a text is declared for (a listing, or a parent agreement such as an event), and
@@ -410,4 +413,23 @@ pub struct Revision {
     pub usable_from: Receipt,
     pub generator: Generator,
     pub families: Families,
+}
+
+/// One served version of a governing source, read into its text layers, with its lineage.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Document {
+    pub id: String,
+    pub version: SourceVersion,
+    /// How the version's bytes became its text layers.
+    pub extraction: String,
+    pub pages: Vec<Page>,
+    pub content_type: Option<String>,
+    pub version_tag: Option<String>,
+    /// Nanoseconds from the Unix epoch, as the issuer states them.
+    pub published_at: Option<String>,
+    pub effective_at: Option<String>,
+    /// The SHA-256 of the version this one supersedes.
+    pub supersedes: Option<String>,
+    pub received: Receipt,
+    pub usable_from: Receipt,
 }

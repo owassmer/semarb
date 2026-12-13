@@ -6,7 +6,7 @@ frames never enter the corpus), in `events.jsonl` with its digest in the spool's
 decoder's identity. A declaration version, a determination, a finalization, a served source
 version and a measurement are each an item; an item repeated unchanged is one item. A shard is
 built from a spool (`corpus build SPOOL_DIR OUT_DIR`), which it reads twice, and holds the spool's
-digest. A shard is one directory: eight JSONL files, this `SCHEMA.md`, and `manifest.json`, which
+digest. A shard is one directory: nine JSONL files, this `SCHEMA.md`, and `manifest.json`, which
 holds each file's SHA-256, line count and byte count (computed as the bytes were written), the
 generator's identity (the SHA-256 of its binary), the tape, the spool and its decoder, and the
 counts of each channel. Every line is one JSON object tagged by `record`. An id is
@@ -17,6 +17,7 @@ in two shards has one id. `corpus check DIR` reads a shard back whole and holds 
 |---|---|---|
 | bodies.jsonl | body | exact UTF-8 bytes of one page's text layer, once per sha256 |
 | texts.jsonl | text | one edition of one source under one subject: every declared text |
+| documents.jsonl | document | one served version of a governing source, read into its text layers |
 | occurrences.jsonl | occurrence | a span of one text, addressed whole |
 | propositions.jsonl | proposition | an observed fact about an occurrence |
 | templates.jsonl | template | a typed skeleton seen in two or more distinct observations |
@@ -120,3 +121,16 @@ counts them as `undeclared`.
 A revision is an amendment of a declaration: `subject`, the receipts `before` and `after`, and
 every text (`parameter`, text ids `before` and `after`) and field (`name`, values `before` and
 `after`) that changed; an absent side is a text or field added or withdrawn.
+
+## Documents
+
+A document is one version of a governing source an issuer served (`version`: the source and the
+SHA-256 of its exact bytes), read into the text layers System One cites: `extraction` is
+`reading-source-text-utf8-v1` (a UTF-8 text is one layer, its own bytes, so the layer is the
+version), `reading-source-text-pdf-v1` (one layer per page) or `reading-source-text-workbook-v1` (one
+layer per cell, with `cell` as `{sheet}!{coordinate}`). Each page names its layer's SHA-256, the key
+of its body. The lineage is the issuer's: `version_tag`, `published_at` and `effective_at`
+(nanoseconds from the Unix epoch), and `supersedes`, the SHA-256 of the version this one replaces. A
+document is usable from its receipt. One document serves every subject it governs. The bytes are
+the spool's (a body its frame carried) or the blob store's; a version whose bytes are not held or
+that does not read has no record, and the manifest counts each by reason.

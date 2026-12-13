@@ -11,6 +11,7 @@ publish.workspace = true
 [dependencies]
 exact = { path = "../../../exact" }
 intake = { path = "../../../intake" }
+reading = { path = "../..", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

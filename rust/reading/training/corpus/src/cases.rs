@@ -359,7 +359,9 @@ mod tests {
         let spool = root.join("spool");
         let shard = root.join("shard");
         crate::spool::write_items(items, "t", &spool).expect("spool");
-        let manifest = crate::build(&spool, &shard).expect("build");
+        let blobs = root.join("blobs");
+        std::fs::create_dir_all(&blobs).expect("blobs");
+        let manifest = crate::build(&spool, &blobs, &shard).expect("build");
         crate::check::check(&shard).expect("the shard holds what it claims");
         let records = crate::KINDS.iter().map(|kind| (*kind, lines(&shard.join(format!("{kind}.jsonl"))))).collect();
         (root, records, manifest)

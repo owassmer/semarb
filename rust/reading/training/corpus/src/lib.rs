@@ -9,6 +9,8 @@
 //! - outcomes (`cases`): every public determination is a worked example, joined to the declaration
 //!   in force when the issuer determined it;
 //! - amendments (`cases`): every change between two versions of a declaration;
+//! - governing documents (`documents`): every served source version, read into the text layers
+//!   System One cites, with the lineage its issuer stated;
 //! - issuer alignment (`align`): each declared text's typed values against the structured fields
 //!   of the same declaration, and across the observations of the text's template.
 
@@ -16,6 +18,7 @@ pub mod align;
 pub mod cases;
 pub mod check;
 pub mod civil;
+pub mod documents;
 pub mod harvest;
 pub mod record;
 pub mod spool;
@@ -37,8 +40,8 @@ use crate::record::{Page, SourceVersion, Subject, Text};
 pub const SCHEMA_DOC: &str = include_str!("../SCHEMA.md");
 
 /// A shard's files, each `<kind>.jsonl`.
-pub const KINDS: [&str; 8] =
-    ["bodies", "texts", "occurrences", "propositions", "templates", "choices", "cases", "revisions"];
+pub const KINDS: [&str; 9] =
+    ["bodies", "texts", "documents", "occurrences", "propositions", "templates", "choices", "cases", "revisions"];
 
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -127,6 +130,7 @@ impl Out {
 pub struct Shard {
     pub bodies: Out,
     pub texts: Out,
+    pub documents: Out,
     pub occurrences: Out,
     pub propositions: Out,
     pub templates: Out,
@@ -141,6 +145,7 @@ impl Shard {
         Ok(Shard {
             bodies: Out::create(dir, "bodies")?,
             texts: Out::create(dir, "texts")?,
+            documents: Out::create(dir, "documents")?,
             occurrences: Out::create(dir, "occurrences")?,
             propositions: Out::create(dir, "propositions")?,
             templates: Out::create(dir, "templates")?,
@@ -156,20 +161,34 @@ impl Shard {
         self.written.insert(digest(&[kind, record_id]))
     }
 
+    /// Write a page layer's body once.
+    pub fn body(&mut self, layer: &str, body: &str) -> Result<(), String> {
+        if self.first("body", layer) {
+            self.bodies.put(
+                "body",
+                &record::Body { sha256: layer.to_owned(), bytes: count(body.len()), text: body.to_owned() },
+            )?;
+        }
+        Ok(())
+    }
+
     /// Write a text, and its body, once.
     pub fn text(&mut self, text: &Text, body: &str) -> Result<(), String> {
         let layer = match text.pages.first() {
             Some(page) => page.layer.clone(),
             None => return Err(format!("text {} has no page", text.id)),
         };
-        if self.first("body", &layer) {
-            self.bodies.put(
-                "body",
-                &record::Body { sha256: layer, bytes: count(body.len()), text: body.to_owned() },
-            )?;
-        }
+        self.body(&layer, body)?;
         if self.first("text", &text.id) {
             self.texts.put("text", text)?;
+        }
+        Ok(())
+    }
+
+    /// Write a document once.
+    pub fn document(&mut self, document: &record::Document) -> Result<(), String> {
+        if self.first("document", &document.id) {
+            self.documents.put("document", document)?;
         }
         Ok(())
     }
@@ -192,6 +211,7 @@ impl Shard {
         Ok(serde_json::json!({
             "bodies": self.bodies.close()?,
             "texts": self.texts.close()?,
+            "documents": self.documents.close()?,
             "occurrences": self.occurrences.close()?,
             "propositions": self.propositions.close()?,
             "templates": self.templates.close()?,
@@ -222,7 +242,7 @@ pub fn declare_texts(d: &Declared, shard: &mut Shard) -> Result<Vec<String>, Str
             id: text_id.clone(),
             version: SourceVersion { source: t.source.clone(), sha256: sha.clone() },
             extraction: align::INLINE.to_owned(),
-            pages: vec![Page { number: 1, layer: sha, bytes: count(t.text.len()) }],
+            pages: vec![Page { number: 1, layer: sha, bytes: count(t.text.len()), cell: None }],
             subject: Subject { agreement: d.subject.clone(), parameter: t.parameter.clone() },
             constituting_source: d.constituting_source.clone(),
             parents: d.parents.clone(),
@@ -268,10 +288,11 @@ pub struct Read {
     pub measured: u64,
 }
 
-/// Build one shard from one spool. The spool is read twice: the first pass finds each template's
-/// second distinct observation and the listings with a public determination; the second writes
-/// the records.
-pub fn build(spool_dir: &Path, out: &Path) -> Result<serde_json::Value, String> {
+/// Build one shard from one spool, reading the served versions' bytes from the spool or from the
+/// content-addressed blob store at `blob_root`. The spool is read twice: the first pass finds each
+/// template's second distinct observation and the listings with a public determination; the
+/// second writes the records.
+pub fn build(spool_dir: &Path, blob_root: &Path, out: &Path) -> Result<serde_json::Value, String> {
     std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
     let generator = generator("corpus")?;
     let mut census = align::Census::default();
@@ -288,6 +309,8 @@ pub fn build(spool_dir: &Path, out: &Path) -> Result<serde_json::Value, String> 
     let mut miner = align::Miner::new(generator.clone(), census);
     let mut book = cases::Book::new(generator.clone(), determined);
     let mut read = Read::default();
+    let mut documents = documents::Stats::default();
+    let spool_blobs = spool_dir.join("blobs");
     spool::read(spool_dir, |item| match item {
         Item::Declared(d) => {
             read.declared += 1;
@@ -303,9 +326,9 @@ pub fn build(spool_dir: &Path, out: &Path) -> Result<serde_json::Value, String> 
             read.finalized += 1;
             book.finalized(&f, &mut shard)
         }
-        Item::Served(_) => {
+        Item::Served(s) => {
             read.served += 1;
-            Ok(())
+            documents::read(&s, &spool_blobs, blob_root, &mut shard, &mut documents)
         }
         Item::Measured(_) => {
             read.measured += 1;
@@ -328,6 +351,8 @@ pub fn build(spool_dir: &Path, out: &Path) -> Result<serde_json::Value, String> 
             },
             "generator": generator,
             "read": read,
+            "blob_root": blob_root.display().to_string(),
+            "documents": documents,
             "cases": outcomes,
             "alignment": alignment,
         }),

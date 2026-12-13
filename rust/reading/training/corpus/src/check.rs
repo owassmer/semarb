@@ -197,6 +197,39 @@ pub fn check(dir: &Path) -> Result<Value, String> {
         Ok(())
     })?;
 
+    let mut documents: u64 = 0;
+    each(&dir.join("documents.jsonl"), |v| {
+        let id = text(v, "id")?;
+        let version = text(field(v, "version")?, "sha256")?;
+        let extraction = text(v, "extraction")?;
+        let pages = field(v, "pages")?.as_array().ok_or("a document's pages are not a list")?;
+        if pages.is_empty() {
+            fails.add(format!("document {id}: no pages"));
+        }
+        for (n, page) in pages.iter().enumerate() {
+            let layer = text(page, "layer")?;
+            if number(page, "number")? != count(n + 1) {
+                fails.add(format!("document {id}: its pages are out of order"));
+            }
+            match bodies.get(layer) {
+                Some(body) => {
+                    if count(body.len()) != number(page, "bytes")? {
+                        fails.add(format!("document {id}: a page's length is not its body's"));
+                    }
+                }
+                None => fails.add(format!("document {id}: no body for a page's layer")),
+            }
+            if extraction == crate::documents::VERBATIM && layer != version {
+                fails.add(format!("document {id}: a verbatim layer that is not its version"));
+            }
+        }
+        if seq(v, "usable_from")? < seq(v, "received")? {
+            fails.add(format!("document {id}: usable before it was received"));
+        }
+        documents += 1;
+        Ok(())
+    })?;
+
     let mut templates: HashMap<String, (u64, u64)> = HashMap::new();
     each(&dir.join("templates.jsonl"), |v| {
         let id = text(v, "id")?;
@@ -381,6 +414,7 @@ pub fn check(dir: &Path) -> Result<Value, String> {
     Ok(json!({
         "bodies": bodies.len(),
         "texts": texts.len(),
+        "documents": documents,
         "templates": templates.len(),
         "occurrences": occurrences.len(),
         "propositions": claims,
