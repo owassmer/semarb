@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use rustls::{ClientConnection, StreamOwned};
 
+use crate::tcp::Stamped;
+
 use crate::sign::Header;
 use crate::tls::{connect_tls_interruptible, ShutdownHandle, TrustStore};
 use crate::write::WriteProbe;
@@ -50,7 +52,7 @@ fn check_no_crlf(label: &str, value: &str) -> io::Result<()> {
 /// HTTPS/1.1 connection with immediate stop interruption, RFC 9112 keep-alive reuse, and idle
 /// socket liveness detection.
 pub struct HttpConnection {
-    tls: StreamOwned<ClientConnection, TcpStream>,
+    tls: StreamOwned<ClientConnection, Stamped>,
     host: String,
     buf: Vec<u8>,
     closed: bool,
@@ -133,7 +135,7 @@ impl HttpConnection {
                 return false;
             }
         }
-        if self.tls.sock.set_nonblocking(true).is_err() {
+        if self.tls.sock.socket().set_nonblocking(true).is_err() {
             self.closed = true;
             return false;
         }
@@ -148,7 +150,7 @@ impl HttpConnection {
                 }
             }
         };
-        if self.tls.sock.set_nonblocking(false).is_err() {
+        if self.tls.sock.socket().set_nonblocking(false).is_err() {
             self.closed = true;
             return false;
         }
@@ -176,6 +178,12 @@ impl HttpConnection {
 
     pub fn shutdown_handle(&self) -> io::Result<ShutdownHandle> {
         ShutdownHandle::of(&self.tls.sock)
+    }
+
+    /// The kernel's wall-clock time for the last byte this connection has read from its socket
+    /// ([`Stamped::arrived_wall_ns`]): after a response, when its last byte reached this host.
+    pub fn arrived_wall_ns(&self) -> Option<u64> {
+        self.tls.sock.arrived_wall_ns()
     }
 
     /// Execute one HTTP/1.1 request and read the full response. Returns `(bytes_written_to_wire,
@@ -222,7 +230,7 @@ impl HttpConnection {
         stop: &AtomicBool,
         probe: &mut WriteProbe,
     ) -> io::Result<PendingResponse> {
-        self.tls.sock.set_nonblocking(true)?;
+        self.tls.sock.socket().set_nonblocking(true)?;
         let (_, sent) = self.send_request(method, target, headers, body, stop, Some(probe));
         sent?;
         Ok(PendingResponse {
@@ -297,7 +305,7 @@ impl HttpConnection {
         if let Some(p) = probe.as_ref() {
             match p.deadline.checked_duration_since(Instant::now()) {
                 Some(rem) if !rem.is_zero() => {
-                    if let Err(err) = self.tls.sock.set_write_timeout(Some(rem)) {
+                    if let Err(err) = self.tls.sock.socket().set_write_timeout(Some(rem)) {
                         return (false, Err(err));
                     }
                 }
@@ -418,7 +426,7 @@ impl PendingResponse {
         {
             return Ok(None);
         }
-        self.conn.tls.sock.set_nonblocking(false)?;
+        self.conn.tls.sock.socket().set_nonblocking(false)?;
         self.conn.closed = false;
         Ok(Some(self.conn))
     }

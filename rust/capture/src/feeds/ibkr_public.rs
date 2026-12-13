@@ -99,7 +99,7 @@ pub(super) fn run(
             }
         }
     }
-    let mut pool = KeepAlivePool::new();
+    let mut pool = KeepAlivePool::new(writer.latency());
     let mut known = BTreeSet::new();
     while !stop.is_stopped() {
         let mut queue = roots.iter().chain(&known).cloned().collect::<VecDeque<_>>();
@@ -144,7 +144,7 @@ pub(super) fn run(
             match req {
                 Request::Index(_) => {
                     let children = links(&body);
-                    if !record_http_body(
+                    if !record_http_body(pool.arrived(), 
                         &writer,
                         &stop,
                         stream_id,
@@ -178,7 +178,7 @@ pub(super) fn run(
                 }
                 Request::Product(_) => {
                     let page = codec::ibkr_public::contract_page(&channel, "", &body);
-                    if !record_http_body(
+                    if !record_http_body(pool.arrived(), 
                         &writer, &stop, stream_id, &origin, &channel, "", status, body,
                     ) {
                         return;

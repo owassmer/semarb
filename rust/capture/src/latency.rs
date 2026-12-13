@@ -9,9 +9,10 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use serde_json::{json, Value};
+use wire::tls::ShutdownHandle;
 
 /// Sub-buckets per power-of-two doubling (`16` => `<= 6.25%` relative bucket width).
 const SUB_BINS: usize = 16;
@@ -150,6 +151,34 @@ pub struct LatencySummary {
 pub struct LatencyRegistry {
     /// By origin, then by path: a lookup by two borrowed names allocates nothing.
     series: RwLock<BTreeMap<String, BTreeMap<String, Arc<LatencySeries>>>>,
+    /// The connections capture holds whose route is observed at each report.
+    watched: Mutex<BTreeMap<u64, Watched>>,
+    next_watch: AtomicU64,
+}
+
+struct Watched {
+    origin: String,
+    endpoint: String,
+    stream_id: Option<u64>,
+    kernel_stamps: bool,
+    socket: ShutdownHandle,
+}
+
+/// A connection being watched: while this is held, each latency report states the kernel's
+/// round-trip estimate for it.
+pub struct RouteWatch {
+    registry: Arc<LatencyRegistry>,
+    id: u64,
+}
+
+impl Drop for RouteWatch {
+    fn drop(&mut self) {
+        self.registry
+            .watched
+            .lock()
+            .expect("watched routes")
+            .remove(&self.id);
+    }
 }
 
 impl LatencyRegistry {
@@ -174,13 +203,67 @@ impl LatencyRegistry {
         )
     }
 
+    /// Watch a connection capture holds: `origin` is whose feed it carries, `endpoint` the
+    /// declared host or address it reaches, `stream_id` the stream recorded from it where it has
+    /// one, `kernel_stamps` whether the receipts read from it are stamped with the kernel's
+    /// receive time and not the time capture drained them. `socket` is the handle capture
+    /// already keeps to shut it.
+    pub fn watch(
+        self: &Arc<Self>,
+        origin: &str,
+        endpoint: &str,
+        stream_id: Option<u64>,
+        kernel_stamps: bool,
+        socket: ShutdownHandle,
+    ) -> RouteWatch {
+        let id = self.next_watch.fetch_add(1, Ordering::Relaxed);
+        self.watched.lock().expect("watched routes").insert(
+            id,
+            Watched {
+                origin: origin.to_owned(),
+                endpoint: endpoint.to_owned(),
+                stream_id,
+                kernel_stamps,
+                socket,
+            },
+        );
+        RouteWatch {
+            registry: Arc::clone(self),
+            id,
+        }
+    }
+
+    /// One row per watched connection the kernel states a round trip for, as of now.
+    fn sample_routes(&self) -> Vec<Value> {
+        let mut rows = Vec::new();
+        #[cfg(target_os = "linux")]
+        for watched in self.watched.lock().expect("watched routes").values() {
+            // A connection that closed since it was watched has no round trip to state.
+            if let Ok(seen) = wire::tcp::round_trip(&watched.socket) {
+                rows.push(json!({
+                    "kind": "tcp_rtt",
+                    "origin": watched.origin,
+                    "endpoint": watched.endpoint,
+                    "stream_id": watched.stream_id,
+                    "kernel_stamps": watched.kernel_stamps,
+                    "sampled_ns": tape::clock::now().monotonic_ns,
+                    "rtt_ns": seen.smoothed_ns,
+                    "rttvar_ns": seen.variation_ns,
+                    "min_rtt_ns": seen.least_ns,
+                }));
+            }
+        }
+        rows
+    }
+
     /// Record one sample directly by `(origin, path)`.
     pub fn record_ns(&self, origin: &str, path: &str, ns: u64) {
         self.series(origin, path).record_ns(ns);
     }
 
-    /// Drain all active series into one canonical `capture:runtime/latency` schema-1 JSON payload.
-    /// Returns `None` when zero samples were recorded since the previous snapshot.
+    /// Drain all active series, and sample every watched connection, into one
+    /// `capture:runtime/latency` schema-2 JSON payload: `series` as schema 1 had them, and
+    /// `routes`. Returns `None` when there is neither a sample nor a watched connection.
     pub fn drain_report_json(&self) -> Option<Vec<u8>> {
         let snapshot: Vec<(String, String, Arc<LatencySeries>)> = {
             let Ok(map) = self.series.read() else {
@@ -208,13 +291,15 @@ impl LatencyRegistry {
                 }));
             }
         }
-        if entries.is_empty() {
+        let routes = self.sample_routes();
+        if entries.is_empty() && routes.is_empty() {
             return None;
         }
         Some(
             json!({
-                "schema": 1,
+                "schema": 2,
                 "series": entries,
+                "routes": routes,
             })
             .to_string()
             .into_bytes(),
@@ -276,7 +361,8 @@ mod tests {
 
         let bytes = reg.drain_report_json().expect("report present");
         let val: Value = serde_json::from_slice(&bytes).expect("valid json");
-        assert_eq!(val["schema"], 1);
+        assert_eq!(val["schema"], 2);
+        assert_eq!(val["routes"], json!([]));
         let row = &val["series"][0];
         assert_eq!(row["origin"], "kalshi");
         assert_eq!(row["path"], "enqueue_to_dequeue");

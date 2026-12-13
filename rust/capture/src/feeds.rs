@@ -42,6 +42,8 @@ use wire::ntp;
 use wire::poll::{WakeHandle, WakeablePoll};
 use wire::sign::{sha256, Header};
 use wire::tls::{ShutdownHandle, TrustStore};
+
+use crate::latency::{LatencyRegistry, RouteWatch};
 use wire::tws::TwsConnection;
 use wire::ws::{WsConnection, WsMessage};
 
@@ -169,14 +171,24 @@ impl WsSlotAssignment {
 /// Per-lane persistent HTTP/1.1 keep-alive connection pool eliminating repeated cold TCP+TLS
 /// handshakes across paginated REST walks (`B3`).
 struct KeepAlivePool {
-    conns: BTreeMap<String, (HttpConnection, crate::HandleGuard)>,
+    conns: BTreeMap<String, (HttpConnection, crate::HandleGuard, RouteWatch)>,
+    routes: Arc<LatencyRegistry>,
+    /// When the kernel received the last byte of the last response this pool returned.
+    arrived_wall_ns: Option<u64>,
 }
 
 impl KeepAlivePool {
-    fn new() -> Self {
+    fn new(routes: &Arc<LatencyRegistry>) -> Self {
         Self {
             conns: BTreeMap::new(),
+            routes: Arc::clone(routes),
+            arrived_wall_ns: None,
         }
+    }
+
+    /// When the kernel received the last byte of the response `get` last returned.
+    fn arrived(&self) -> Option<u64> {
+        self.arrived_wall_ns
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -198,27 +210,29 @@ impl KeepAlivePool {
                 format!("rate governor aborted ({err:?})"),
             ));
         }
-        if let Some((mut conn, guard)) = self.conns.remove(host) {
+        if let Some((mut conn, guard, route)) = self.conns.remove(host) {
             if conn.check_idle_alive() {
                 match conn.request("GET", target, headers, None, stop.flag()) {
                     Ok(resp) => {
                         governor.observe_response(origin, &resp);
+                        self.arrived_wall_ns = conn.arrived_wall_ns();
                         if conn.is_reusable() {
-                            self.conns.insert(host.to_owned(), (conn, guard));
+                            self.conns.insert(host.to_owned(), (conn, guard, route));
                         }
                         return Ok(resp);
                     }
                     Err(_) if !stop.is_stopped() => {
-                        drop(guard);
+                        drop((guard, route));
                         // Peer closed keep-alive socket concurrently: reconnect once below.
                     }
                     Err(err) => return Err(err),
                 }
             } else {
-                drop(guard);
+                drop((guard, route));
             }
         }
         let mut guard = None;
+        let routes = &self.routes;
         let mut conn = HttpConnection::connect_interruptible(
             host,
             port,
@@ -227,15 +241,19 @@ impl KeepAlivePool {
             Some(HTTP_READ_TIMEOUT),
             stop.flag(),
             |sock| {
-                guard = Some(stop.register(ShutdownHandle::of(sock)?));
+                let socket = ShutdownHandle::of(sock)?;
+                let route =
+                    routes.watch(origin, host, None, wire::tcp::KERNEL_STAMPS, socket.clone());
+                guard = Some((stop.register(socket), route));
                 Ok(())
             },
         )?;
         let resp = conn.request("GET", target, headers, None, stop.flag())?;
+        self.arrived_wall_ns = conn.arrived_wall_ns();
         governor.observe_response(origin, &resp);
         if conn.is_reusable() {
-            if let Some(g) = guard {
-                self.conns.insert(host.to_owned(), (conn, g));
+            if let Some((g, route)) = guard {
+                self.conns.insert(host.to_owned(), (conn, g, route));
             }
         }
         Ok(resp)
@@ -287,7 +305,32 @@ fn append_with_known_class(
 }
 
 fn append_or_stop(sink: &AsyncTapeSink, stop: &StopSignal, record: Record) -> bool {
-    let stamp = clock::now();
+    append_arrived(sink, stop, None, record)
+}
+
+/// Append a record read from a connection whose last byte the kernel received at
+/// `arrived_wall_ns`, where it said ([`AsyncTapeSink::arrived`]).
+fn append_arrived(
+    sink: &AsyncTapeSink,
+    stop: &StopSignal,
+    arrived_wall_ns: Option<u64>,
+    record: Record,
+) -> bool {
+    let stamp = match &record {
+        Record::Frame {
+            origin,
+            direction: Direction::In,
+            ..
+        } => sink.arrived(origin, clock::now(), arrived_wall_ns),
+        Record::Frame { .. }
+        | Record::Began { .. }
+        | Record::Stopped { .. }
+        | Record::Word { .. }
+        | Record::OrderIntent { .. }
+        | Record::OrderOutcome { .. }
+        | Record::Forecast { .. }
+        | Record::EconomicDecision { .. } => clock::now(),
+    };
     let class = match &record {
         Record::Frame {
             origin,
@@ -385,6 +428,7 @@ fn record_stream_closed(
 
 #[allow(clippy::too_many_arguments)]
 fn record_http_body(
+    arrived_wall_ns: Option<u64>,
     sink: &AsyncTapeSink,
     stop: &StopSignal,
     stream_id: u64,
@@ -394,9 +438,10 @@ fn record_http_body(
     kind: u16,
     payload: Vec<u8>,
 ) -> bool {
-    append_or_stop(
+    append_arrived(
         sink,
         stop,
+        arrived_wall_ns,
         Record::Frame {
             stream_id,
             origin: origin.to_owned(),
@@ -690,7 +735,7 @@ pub(crate) fn run_rest_manifest_poller(
         .clone()
         .or_else(|| primary_host.clone());
 
-    let mut pool = KeepAlivePool::new();
+    let mut pool = KeepAlivePool::new(writer.latency());
     for ep in &manifest.rest_endpoints {
         if let Some(dq) = ep.dedicated_quota {
             let bucket_key = format!("{origin}:ep:{}", ep.channel);
@@ -838,7 +883,7 @@ pub(crate) fn run_rest_manifest_poller(
                             );
                         }
                         if (!ep.dedup_unchanged
-                            || writer.page_is_news(&origin, &ep.channel, &account, stream_id, &body)) && !record_http_body(
+                            || writer.page_is_news(&origin, &ep.channel, &account, stream_id, &body)) && !record_http_body(pool.arrived(), 
                             &writer,
                             &stop,
                             stream_id,
@@ -969,7 +1014,7 @@ pub(crate) fn run_rest_manifest_poller(
                                 || (!ep.dedup_unchanged
                             || writer.page_is_news(&origin, &ep.channel, &account, stream_id, &body));
                             if must_record
-                                && !record_http_body(
+                                && !record_http_body(pool.arrived(), 
                                     &writer,
                                     &stop,
                                     stream_id,
@@ -1056,7 +1101,7 @@ pub(crate) fn run_rest_manifest_poller(
                             handle_page(&body, &val, page_num);
                         }
                         if (!ep.dedup_unchanged
-                            || writer.page_is_news(&origin, &ep.channel, &account, stream_id, &body)) && !record_http_body(
+                            || writer.page_is_news(&origin, &ep.channel, &account, stream_id, &body)) && !record_http_body(pool.arrived(), 
                             &writer,
                             &stop,
                             stream_id,
@@ -1143,7 +1188,7 @@ pub(crate) fn run_rest_manifest_poller(
                             Err(_) => None,
                         };
                         if (!ep.dedup_unchanged
-                            || writer.page_is_news(&origin, &ep.channel, &account, stream_id, &body)) && !record_http_body(
+                            || writer.page_is_news(&origin, &ep.channel, &account, stream_id, &body)) && !record_http_body(pool.arrived(), 
                             &writer,
                             &stop,
                             stream_id,
@@ -1186,7 +1231,7 @@ pub(crate) fn run_rest_manifest_poller(
                             let Ok((_,body))=gunzip_strict(resp) else{break 'wallet};
                             let continuation=serde_json::from_slice::<Value>(&body).map_err(|_|"invalid wallet response").and_then(|val|intake::wallets::next(&val,cursor_path,cursor.as_deref(),*limit,unit));
                             let kind=if *stamp_genesis && i+1==wallets.len() && matches!(continuation,Ok(None)){FRAME_KIND_HISTORY_COMPLETE}else{status};
-                            if !record_http_body(&writer,&stop,stream_id,&origin,&ep.channel,&account,kind,body){return;}
+                            if !record_http_body(pool.arrived(), &writer,&stop,stream_id,&origin,&ep.channel,&account,kind,body){return;}
                             match continuation {
                                 Ok(Some(c)) if seen.insert(c.clone())=>cursor=Some(c),
                                 Ok(None)=>break,
@@ -1754,6 +1799,7 @@ struct LiveWsConn {
     messages: Messages,
     ws: WsConnection,
     _guard: Option<HandleGuard>,
+    _route: Option<RouteWatch>,
     stream_id: u64,
     subscribed: BTreeSet<String>,
     last_synced_version: u64,
@@ -1803,6 +1849,7 @@ fn dial_nonblocking_ws(
         hdrs.push(Header::plain("Sec-WebSocket-Protocol", proto));
     }
     let mut handle_guard = None;
+    let mut socket = None;
     let mut ws = match WsConnection::connect_interruptible(
         host,
         443,
@@ -1813,7 +1860,9 @@ fn dial_nonblocking_ws(
         Some(WS_POLL_SLICE),
         stop.flag(),
         |sock| {
-            handle_guard = Some(stop.register(ShutdownHandle::of(sock)?));
+            let handle = ShutdownHandle::of(sock)?;
+            socket = Some(handle.clone());
+            handle_guard = Some(stop.register(handle));
             Ok(())
         },
     ) {
@@ -1845,6 +1894,10 @@ fn dial_nonblocking_ws(
         Some(id) => id,
         None => stream_alloc.fetch_add(1, Ordering::Relaxed),
     };
+    let route = socket.map(|socket| {
+        sink.latency()
+            .watch(origin, host, Some(stream_id), wire::tcp::KERNEL_STAMPS, socket)
+    });
     let mut cmd_id: u64 = 1;
     let messages = Messages {
         key: governor.ws_message_bucket(
@@ -1873,6 +1926,7 @@ fn dial_nonblocking_ws(
         messages,
         ws,
         _guard: handle_guard,
+        _route: route,
         stream_id,
         subscribed: BTreeSet::new(),
         last_synced_version: u64::MAX,
@@ -2410,6 +2464,7 @@ pub fn run_dynamic_ws_pool(
             if let Some(ref mut c) = slots[idx].conn {
                 match c.ws.read_turn(&mut msg_buf, clock::now) {
                     Ok(batch_stamp) => {
+                        let batch_stamp = sink.arrived(&origin, batch_stamp, c.ws.arrived_wall_ns());
                         if !msg_buf.is_empty() {
                             c.last_activity = Instant::now();
                             for msg in msg_buf.drain(..) {
@@ -2661,6 +2716,7 @@ pub fn run_sharded_ws_worker(
                 msg_buf.clear();
                 match conn.ws.read_turn(&mut msg_buf, clock::now) {
                     Ok(batch_stamp) => {
+                        let batch_stamp = sink.arrived(&origin, batch_stamp, conn.ws.arrived_wall_ns());
                         let mut closed = false;
                         if !msg_buf.is_empty() {
                             conn.last_activity = Instant::now();
@@ -2808,6 +2864,7 @@ pub(crate) fn run_brokerage_session_worker(
 
     while !stop.is_stopped() {
         let mut handle_guard = None;
+        let mut socket = None;
         let Ok(mut tws) = TwsConnection::connect_interruptible(
             &cfg.addr,
             &cfg.versions,
@@ -2817,7 +2874,9 @@ pub(crate) fn run_brokerage_session_worker(
             Some(Duration::from_millis(25)),
             stop.flag(),
             |sock| {
-                handle_guard = Some(stop.register(ShutdownHandle::of(sock)?));
+                let handle = ShutdownHandle::of(sock)?;
+                socket = Some(handle.clone());
+                handle_guard = Some(stop.register(handle));
                 Ok(())
             },
         ) else {
@@ -2825,6 +2884,11 @@ pub(crate) fn run_brokerage_session_worker(
             backoff = next_backoff(backoff);
             continue;
         };
+        let _route = socket.map(|socket| {
+            writer
+                .latency()
+                .watch(&origin, &cfg.addr, None, tws.kernel_stamps(), socket)
+        });
         backoff = Duration::from_secs(3);
         let stream_id = match primary_stream_id.take() {
             Some(id) => id,
@@ -2968,9 +3032,10 @@ pub(crate) fn run_brokerage_session_worker(
             }
             match tws.read_frame(stop.flag()) {
                 Ok(frame) => {
-                    if !append_or_stop(
+                    if !append_arrived(
                         &writer,
                         &stop,
+                        tws.arrived_wall_ns(),
                         Record::Frame {
                             stream_id,
                             origin: origin.clone(),
@@ -3453,7 +3518,7 @@ pub fn run_ibkr_flex_worker(
     governor: Arc<RateGovernor>,
     stop: StopSignal,
 ) {
-    let mut pool = KeepAlivePool::new();
+    let mut pool = KeepAlivePool::new(writer.latency());
     let headers = vec![Header::plain("User-Agent", "SemArb/1.0")];
     let mut last_sha256: Option<[u8; 32]> = None;
 
@@ -3537,7 +3602,7 @@ pub fn run_ibkr_flex_worker(
                                     if writer.codecs().decode(&origin, "flex/statement", "", stream_id, &body2).is_ok() {
                                         let digest = sha256(&body2);
                                         if last_sha256 != Some(digest) {
-                                            if !record_http_body(
+                                            if !record_http_body(pool.arrived(), 
                                                 &writer,
                                                 &stop,
                                                 stream_id,

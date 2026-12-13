@@ -254,6 +254,38 @@ fn current_exe_sha256() -> [u8; 32] {
 
 /// Publish directly into the one sequence shared by the hot stream and
 /// archive. No disk-worker dequeue or compression precedes live publication.
+/// The stamp of a receipt drained at `drained` whose last byte the kernel received at
+/// `arrived_wall_ns`, and how long it waited between the two where that can be stated.
+///
+/// Where the kernel said when, that is the receipt's time: its wall reading is the kernel's, and
+/// its monotonic reading is the drain's less the wait, the same instant on the other clock.
+/// Where it did not, the receipt's time is the drain's. Were the wall clock stepped back between
+/// the two readings there is no wait to state; the kernel's reading still stands as the arrival,
+/// beside the drain's monotonic reading.
+fn receipt_stamp(drained: clock::Stamp, arrived_wall_ns: Option<u64>) -> (clock::Stamp, Option<u64>) {
+    let Some(arrived) = arrived_wall_ns else {
+        return (drained, None);
+    };
+    let stepped = clock::Stamp {
+        wall_ns: arrived,
+        monotonic_ns: drained.monotonic_ns,
+    };
+    let Some(waited) = drained.wall_ns.checked_sub(arrived) else {
+        return (stepped, None);
+    };
+    match drained.monotonic_ns.checked_sub(waited) {
+        Some(monotonic_ns) => (
+            clock::Stamp {
+                wall_ns: arrived,
+                monotonic_ns,
+            },
+            Some(waited),
+        ),
+        // A wait longer than the host has been up is not one this host could have measured.
+        None => (stepped, None),
+    }
+}
+
 pub struct AsyncTapeSink {
     writer: Arc<TapeWriter>,
     latency: Arc<latency::LatencyRegistry>,
@@ -295,6 +327,20 @@ impl AsyncTapeSink {
             Ok(all)=>!all,
             Err(applier::Ended)=>true,
         }
+    }
+    /// The registry capture's latency report is drawn from.
+    pub(crate) fn latency(&self)->&Arc<latency::LatencyRegistry>{&self.latency}
+    /// The stamp of a receipt read from a connection: when the kernel received its last byte,
+    /// where the kernel said (`arrived_wall_ns`), and otherwise `drained`, when this thread got
+    /// to it. How long the bytes waited between the two is recorded as the origin's
+    /// `receive_to_drain` series, so a reader's backlog is a measured quantity beside the
+    /// stamp and no longer inside it.
+    pub(crate) fn arrived(&self,origin:&str,drained:clock::Stamp,arrived_wall_ns:Option<u64>)->clock::Stamp {
+        let (stamp,waited)=receipt_stamp(drained,arrived_wall_ns);
+        if let Some(waited)=waited {
+            self.latency.record_ns(origin,"receive_to_drain",waited);
+        }
+        stamp
     }
     pub fn enqueue(&self, stamp:clock::Stamp,record:Record,class:StorageClass)->bool {
         let series=if let Record::Frame{origin,direction:Direction::In,..}=&record {
@@ -1409,6 +1455,46 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
     // Closing the tape ends the fold's tap; it publishes what it still holds and returns.
     let _ = applier.join();
     Ok(reason)
+}
+
+#[cfg(test)]
+mod receipt_stamp_tests {
+    use super::*;
+
+    #[test]
+    fn a_receipt_is_stamped_when_the_kernel_received_it_and_its_wait_is_stated_beside() {
+        let drained = clock::Stamp {
+            wall_ns: 1_797_000_000_030_000_000,
+            monotonic_ns: 5_000_000_000,
+        };
+        // The kernel received the bytes 30 ms before this thread drained them.
+        let arrived = drained.wall_ns - 30_000_000;
+        assert_eq!(
+            receipt_stamp(drained, Some(arrived)),
+            (
+                clock::Stamp {
+                    wall_ns: arrived,
+                    monotonic_ns: 4_970_000_000,
+                },
+                Some(30_000_000)
+            )
+        );
+        // No kernel time: the drain's reading is all there is, and no wait is claimed.
+        assert_eq!(receipt_stamp(drained, None), (drained, None));
+        // A wall clock stepped back after the kernel's reading: the kernel's reading stands,
+        // and no wait is made up from two readings that do not bracket one.
+        let later = drained.wall_ns + 1;
+        assert_eq!(
+            receipt_stamp(drained, Some(later)),
+            (
+                clock::Stamp {
+                    wall_ns: later,
+                    monotonic_ns: drained.monotonic_ns,
+                },
+                None
+            )
+        );
+    }
 }
 
 #[cfg(test)]

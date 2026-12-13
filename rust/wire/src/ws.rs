@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use rustls::{ClientConnection, StreamOwned};
 
+use crate::tcp::Stamped;
+
 use crate::poll::WakeablePoll;
 use crate::sign::Header;
 use crate::tls::{connect_tls_interruptible, ShutdownHandle, TrustStore};
@@ -70,7 +72,7 @@ fn parse_retry_after_header(headers: &[httparse::Header<'_>]) -> Option<u64> {
 }
 
 pub struct WsConnection {
-    tls: StreamOwned<ClientConnection, TcpStream>,
+    tls: StreamOwned<ClientConnection, Stamped>,
     buf: Vec<u8>,
     msg_opcode: Option<u8>,
     assembled: Vec<u8>,
@@ -300,7 +302,7 @@ impl WsConnection {
             }
         }
 
-        tls.sock.set_read_timeout(read_timeout)?;
+        tls.sock.socket().set_read_timeout(read_timeout)?;
         buf.drain(..head_end);
         Ok(Self {
             tls,
@@ -339,6 +341,13 @@ impl WsConnection {
 
     pub fn shutdown_handle(&self) -> io::Result<ShutdownHandle> {
         ShutdownHandle::of(&self.tls.sock)
+    }
+
+    /// The kernel's wall-clock time for the last byte this connection has read from its
+    /// socket: when what the latest message was made of reached this host, however long it
+    /// then waited to be read ([`Stamped::arrived_wall_ns`]).
+    pub fn arrived_wall_ns(&self) -> Option<u64> {
+        self.tls.sock.arrived_wall_ns()
     }
 
     pub fn send_text(&mut self, text: &str) -> io::Result<()> {
@@ -392,7 +401,7 @@ impl WsConnection {
         for (i, &b) in payload.iter().enumerate() {
             frame.push(b ^ mask[i & 3]);
         }
-        self.tls.sock.set_nonblocking(false)?;
+        self.tls.sock.socket().set_nonblocking(false)?;
         self.tls.write_all(&frame)?;
         self.tls.flush()
     }
@@ -427,10 +436,10 @@ impl WsConnection {
             if let Some(wp) = wake {
                 // Drain any already-buffered TLS plaintext or immediately readable socket bytes
                 // in non-blocking mode before sleeping in poll(2).
-                self.tls.sock.set_nonblocking(true)?;
+                self.tls.sock.socket().set_nonblocking(true)?;
                 let mut tmp = [0u8; 16 * 1024];
                 let read_res = self.tls.read(&mut tmp);
-                self.tls.sock.set_nonblocking(false)?;
+                self.tls.sock.socket().set_nonblocking(false)?;
                 match read_res {
                     Ok(0) => {
                         return Err(io::Error::new(
@@ -463,7 +472,7 @@ impl WsConnection {
                     Err(err) => return Err(err),
                 }
             } else {
-                self.tls.sock.set_read_timeout(Some(rem))?;
+                self.tls.sock.socket().set_read_timeout(Some(rem))?;
                 let mut tmp = [0u8; 16 * 1024];
                 match self.tls.read(&mut tmp) {
                     Ok(0) => {
@@ -496,25 +505,25 @@ impl WsConnection {
 
     /// Toggle non-blocking mode on the underlying TCP socket for multiplexed reactors.
     pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
-        self.tls.sock.set_nonblocking(nonblocking)
+        self.tls.sock.socket().set_nonblocking(nonblocking)
     }
 
     /// Write a WebSocket text message cleanly even when the socket is configured non-blocking
     /// (temporarily uses blocking write with write timeout so partial TLS records never fail with
     /// `WouldBlock`, then restores non-blocking mode).
     pub fn send_text_nonblocking_safe(&mut self, text: &str) -> io::Result<()> {
-        self.tls.sock.set_nonblocking(false)?;
+        self.tls.sock.socket().set_nonblocking(false)?;
         let res = self.send_text(text);
-        let restore = self.tls.sock.set_nonblocking(true);
+        let restore = self.tls.sock.socket().set_nonblocking(true);
         res?;
         restore
     }
 
     /// Write a WebSocket ping cleanly when the socket is configured non-blocking.
     pub fn send_ping_nonblocking_safe(&mut self, payload: &[u8]) -> io::Result<()> {
-        self.tls.sock.set_nonblocking(false)?;
+        self.tls.sock.socket().set_nonblocking(false)?;
         let res = self.send_ping(payload);
-        let restore = self.tls.sock.set_nonblocking(true);
+        let restore = self.tls.sock.socket().set_nonblocking(true);
         res?;
         restore
     }
@@ -670,9 +679,9 @@ impl WsConnection {
 
             match opcode {
                 0x9 => {
-                    self.tls.sock.set_nonblocking(false)?;
+                    self.tls.sock.socket().set_nonblocking(false)?;
                     let res = self.send_pong(&payload);
-                    let restore = self.tls.sock.set_nonblocking(true);
+                    let restore = self.tls.sock.socket().set_nonblocking(true);
                     res?;
                     restore?;
                 }

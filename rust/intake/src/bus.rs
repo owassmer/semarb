@@ -31,7 +31,7 @@ use view::release::Bulletin;
 use view::{Event, Op, Transition, View};
 
 use crate::book_lane::Prepared;
-use crate::fold::{apply_recorded, Fold, FoldOutcome, LatencyRow};
+use crate::fold::{apply_recorded, Fold, FoldOutcome, LatencyRow, Route};
 use crate::{ReportablePrint, TradeDelivery};
 
 /// What the record was: everything of it but the bytes it carried. A frame is named by its
@@ -117,6 +117,8 @@ pub struct Step {
     pub bulletins: Vec<Bulletin>,
     /// The rows of capture's own latency report, when the receipt is one.
     pub latency: Vec<LatencyRow>,
+    /// The route observations of that report.
+    pub routes: Vec<Route>,
     /// Why the receipt, or part of it, could not be read. It is carried so that a failure in the
     /// one process that decodes is known to every process that does not.
     pub decode_error: Option<DecodeError>,
@@ -138,6 +140,7 @@ impl Step {
             decode_error,
             forecast_receipt,
             latency,
+            routes,
         } = outcome;
         Step {
             receipt,
@@ -146,6 +149,7 @@ impl Step {
             reportable,
             bulletins,
             latency,
+            routes,
             decode_error,
             forecast_receipt,
         }
@@ -303,6 +307,49 @@ impl Encoded for LatencyRow {
     }
 }
 
+impl Encoded for Route {
+    fn encode(&self, out: &mut Vec<u8>) {
+        match self {
+            Route::TcpRoundTrip {
+                origin,
+                endpoint,
+                stream_id,
+                kernel_stamps,
+                sampled_ns,
+                smoothed_ns,
+                variation_ns,
+                least_ns,
+            } => {
+                out.push(0);
+                origin.encode(out);
+                endpoint.encode(out);
+                stream_id.encode(out);
+                kernel_stamps.encode(out);
+                sampled_ns.encode(out);
+                smoothed_ns.encode(out);
+                variation_ns.encode(out);
+                least_ns.encode(out);
+            }
+        }
+    }
+
+    fn decode(input: &mut Input<'_>) -> Result<Self, Malformed> {
+        match u8::decode(input)? {
+            0 => Ok(Route::TcpRoundTrip {
+                origin: Encoded::decode(input)?,
+                endpoint: Encoded::decode(input)?,
+                stream_id: Encoded::decode(input)?,
+                kernel_stamps: Encoded::decode(input)?,
+                sampled_ns: Encoded::decode(input)?,
+                smoothed_ns: Encoded::decode(input)?,
+                variation_ns: Encoded::decode(input)?,
+                least_ns: Encoded::decode(input)?,
+            }),
+            _ => Err(Malformed { reading: "Route" }),
+        }
+    }
+}
+
 impl Encoded for Step {
     fn encode(&self, out: &mut Vec<u8>) {
         let Step {
@@ -312,6 +359,7 @@ impl Encoded for Step {
             reportable,
             bulletins,
             latency,
+            routes,
             decode_error,
             forecast_receipt,
         } = self;
@@ -349,6 +397,7 @@ impl Encoded for Step {
         }
         bulletins.encode(out);
         latency.encode(out);
+        routes.encode(out);
         put_tag(decode_error.is_some(), out);
         if let Some(DecodeError {
             origin,
@@ -390,6 +439,7 @@ impl Encoded for Step {
         };
         let bulletins = Encoded::decode(input)?;
         let latency = Encoded::decode(input)?;
+        let routes = Encoded::decode(input)?;
         let decode_error = if take_tag(input, "Step.decode_error")? {
             Some(DecodeError {
                 origin: Encoded::decode(input)?,
@@ -407,6 +457,7 @@ impl Encoded for Step {
             reportable,
             bulletins,
             latency,
+            routes,
             decode_error,
             forecast_receipt,
         })
@@ -639,6 +690,7 @@ impl Replica {
             decode_error: step.decode_error.clone(),
             forecast_receipt: step.forecast_receipt,
             latency: step.latency.clone(),
+            routes: step.routes.clone(),
         })
     }
 

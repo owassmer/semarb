@@ -16,6 +16,7 @@ pub mod http1;
 pub mod ntp;
 pub mod poll;
 pub mod sign;
+pub mod tcp;
 pub mod tls;
 pub mod tws;
 pub mod write;

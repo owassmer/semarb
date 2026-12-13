@@ -10,7 +10,7 @@ use capture::applier::{self, Bus, Ended, STAMP_TO_VIEW};
 use capture::latency::LatencyRegistry;
 use capture::{run, CaptureConfig, StopSignal};
 use intake::bus::{Applied, Followed, Follower, Publisher, Receipt, Replica};
-use intake::{Fold, LatencyRow};
+use intake::{Fold, LatencyRow, Route};
 use tape::clock;
 use tape::record::{Direction, Record, Seq};
 use tape::retention::StorageClass;
@@ -224,7 +224,7 @@ fn a_read_of_the_one_state_runs_when_the_fold_has_reached_its_cut_and_not_before
     assert_eq!(ledger.now(|view| view.cut_u64()), Ok(1));
     // Two of capture's own latency reports, the second with one series of one sample, in the
     // bytes capture's registry writes.
-    let reported = LatencyRegistry::new();
+    let reported = Arc::new(LatencyRegistry::new());
     assert!(reported.drain_report_json().is_none());
     writer
         .ingest(
@@ -234,6 +234,26 @@ fn a_read_of_the_one_state_runs_when_the_fold_has_reached_its_cut_and_not_before
         )
         .expect("ingest");
     reported.record_ns("kalshi", "stamp_to_sequence", 1_234);
+    // And one connection it holds: a loopback pair that has exchanged bytes, watched the way
+    // capture watches a feed's socket.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let mut near = std::net::TcpStream::connect(listener.local_addr().expect("addr")).expect("connect");
+    let (mut far, _) = listener.accept().expect("accept");
+    for _ in 0..4 {
+        use std::io::{Read, Write};
+        let mut byte = [0u8; 1];
+        near.write_all(b"x").expect("send");
+        far.read_exact(&mut byte).expect("receive");
+        far.write_all(b"y").expect("reply");
+        near.read_exact(&mut byte).expect("receive the reply");
+    }
+    let watch = reported.watch(
+        "kalshi",
+        "loopback.test",
+        Some(9),
+        false,
+        wire::tls::ShutdownHandle::of(&near).expect("a handle"),
+    );
     writer
         .ingest(
             clock::now(),
@@ -241,6 +261,9 @@ fn a_read_of_the_one_state_runs_when_the_fold_has_reached_its_cut_and_not_before
             StorageClass::Permanent,
         )
         .expect("ingest");
+    // A connection no longer watched is in no later report.
+    drop(watch);
+    assert!(reported.drain_report_json().is_none());
     // It runs once the receipts before its cut are folded, and it saw them.
     assert_eq!(later.wait(), Ok(3));
     assert_eq!(ledger.at(Seq(3), |view| view.cut_u64()), Ok(3));
@@ -297,6 +320,27 @@ fn a_read_of_the_one_state_runs_when_the_fold_has_reached_its_cut_and_not_before
         max_ns: 1_234,
     };
     assert_eq!(rows, [&[][..], &[][..], std::slice::from_ref(&one), &[][..]]);
+    // The watched connection's round trip reached the follower as a value, with the names it
+    // was watched under. (On a host whose kernel states none, the report has no route row.)
+    let routes: Vec<&Route> = steps.iter().flat_map(|step| &step.outcome.routes).collect();
+    if cfg!(target_os = "linux") {
+        let [Route::TcpRoundTrip {
+            origin,
+            endpoint,
+            stream_id,
+            kernel_stamps: false,
+            sampled_ns,
+            smoothed_ns,
+            ..
+        }] = routes.as_slice()
+        else {
+            panic!("one watched connection is one route row, found {}", routes.len());
+        };
+        assert_eq!((origin.as_str(), endpoint.as_str(), *stream_id), ("kalshi", "loopback.test", Some(9)));
+        assert!(*sampled_ns > 0 && *smoothed_ns > 0);
+    } else {
+        assert!(routes.is_empty());
+    }
 
     // The fold measured, on each of the four live receipts, how long after its stamp the state
     // held it: that series is in the registry capture reports from.

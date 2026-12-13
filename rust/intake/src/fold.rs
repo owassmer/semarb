@@ -57,6 +57,32 @@ pub struct FoldOutcome {
     pub forecast_receipt: Option<([u8; 32], u64)>,
     /// The rows of capture's own latency report, when the receipt is one.
     pub latency: Vec<LatencyRow>,
+    /// The route observations of that report.
+    pub routes: Vec<Route>,
+}
+
+/// One observation of a route capture holds a connection on, taken when the report was made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Route {
+    /// The kernel's round-trip estimate for a TCP connection: a round trip, made from the
+    /// acknowledgements of what capture sent on it, and nothing about either direction alone.
+    TcpRoundTrip {
+        /// Whose feed the connection carries.
+        origin: String,
+        /// The declared host or address it reaches.
+        endpoint: String,
+        /// The stream recorded from it, where it has one.
+        stream_id: Option<u64>,
+        /// Whether the receipts read from it are stamped with the kernel's receive time, and
+        /// not with the time capture drained them.
+        kernel_stamps: bool,
+        /// When it was sampled, on capture's monotonic clock.
+        sampled_ns: u64,
+        smoothed_ns: u64,
+        variation_ns: u64,
+        /// The least round trip the kernel has seen on the connection, where it keeps one.
+        least_ns: Option<u64>,
+    },
 }
 
 /// One row of capture's latency report: how long one path of one origin took over the interval
@@ -74,18 +100,73 @@ pub struct LatencyRow {
 }
 
 /// Every row of a `capture:runtime/latency` report, each with every field its writer states.
-fn decode_capture_latency(payload: &[u8]) -> Result<Vec<LatencyRow>, DecodeError> {
+/// A schema-1 report (every tape recorded before route observations existed) has series only;
+/// a schema-2 report has series and routes.
+fn decode_capture_latency(payload: &[u8]) -> Result<(Vec<LatencyRow>, Vec<Route>), DecodeError> {
     let invalid = || {
         DecodeError::new(
             "capture",
             "runtime/latency",
-            "invalid capture runtime/latency schema-1 JSON",
+            "invalid capture runtime/latency JSON",
         )
     };
     let report = serde_json::from_slice::<Value>(payload).map_err(|_| invalid())?;
-    if report.get("schema").and_then(Value::as_u64) != Some(1) {
-        return Err(invalid());
-    }
+    let routes = match report.get("schema").and_then(Value::as_u64) {
+        Some(1) => Vec::new(),
+        Some(2) => {
+            let stated = report
+                .get("routes")
+                .and_then(Value::as_array)
+                .ok_or_else(invalid)?;
+            let mut routes = Vec::with_capacity(stated.len());
+            for row in stated {
+                let text = |name: &str| row.get(name).and_then(Value::as_str);
+                let count = |name: &str| row.get(name).and_then(Value::as_u64);
+                // A field a row may leave unstated is written as null, never left out.
+                let optional = |name: &str| match row.get(name) {
+                    Some(Value::Null) => Some(None),
+                    Some(value) => value.as_u64().map(Some),
+                    None => None,
+                };
+                let (
+                    Some("tcp_rtt"),
+                    Some(origin),
+                    Some(endpoint),
+                    Some(stream_id),
+                    Some(kernel_stamps),
+                    Some(sampled_ns),
+                    Some(smoothed_ns),
+                    Some(variation_ns),
+                    Some(least_ns),
+                ) = (
+                    text("kind"),
+                    text("origin"),
+                    text("endpoint"),
+                    optional("stream_id"),
+                    row.get("kernel_stamps").and_then(Value::as_bool),
+                    count("sampled_ns"),
+                    count("rtt_ns"),
+                    count("rttvar_ns"),
+                    optional("min_rtt_ns"),
+                )
+                else {
+                    return Err(invalid());
+                };
+                routes.push(Route::TcpRoundTrip {
+                    origin: origin.to_owned(),
+                    endpoint: endpoint.to_owned(),
+                    stream_id,
+                    kernel_stamps,
+                    sampled_ns,
+                    smoothed_ns,
+                    variation_ns,
+                    least_ns,
+                });
+            }
+            routes
+        }
+        Some(_) | None => return Err(invalid()),
+    };
     let series = report
         .get("series")
         .and_then(Value::as_array)
@@ -124,7 +205,7 @@ fn decode_capture_latency(payload: &[u8]) -> Result<Vec<LatencyRow>, DecodeError
             max_ns,
         });
     }
-    Ok(rows)
+    Ok((rows, routes))
 }
 
 pub(crate) fn decode_capture_stream_closed(payload: &[u8]) -> Result<(String, u64), DecodeError> {
@@ -597,6 +678,7 @@ impl Fold {
         let mut observations = Vec::new();
         let mut bulletins = Vec::new();
         let mut latency = Vec::new();
+        let mut routes = Vec::new();
         let mut forecast_receipt = None;
         let mut trade=None;
         let mut reportable=None;
@@ -751,7 +833,10 @@ impl Fold {
                         } else if origin == "capture" && channel == "runtime/latency" {
                             advance(&mut self.view, &mut self.ops, cut, stamp);
                             match decode_capture_latency(payload) {
-                                Ok(rows) => latency = rows,
+                                Ok((rows, observed)) => {
+                                    latency = rows;
+                                    routes = observed;
+                                }
                                 Err(error) => {
                                     stats.errors += 1;
                                     decode_error = Some(error);
@@ -1336,6 +1421,7 @@ impl Fold {
             events,
             decode_error,
             latency,
+            routes,
         }
     }
 }
@@ -1349,23 +1435,48 @@ mod tests {
     #[test]
     fn a_latency_report_is_its_rows_and_a_row_short_of_a_field_is_refused() {
         let whole = br#"{"schema":1,"series":[{"origin":"kalshi","path":"stamp_to_sequence","count":3,"p50_ns":10,"p99_ns":20,"p999_ns":30,"max_ns":40}]}"#;
+        let row = LatencyRow {
+            origin: "kalshi".to_owned(),
+            path: "stamp_to_sequence".to_owned(),
+            count: 3,
+            p50_ns: 10,
+            p99_ns: 20,
+            p999_ns: 30,
+            max_ns: 40,
+        };
+        assert_eq!(decode_capture_latency(whole), Ok((vec![row], Vec::new())));
         assert_eq!(
-            decode_capture_latency(whole),
-            Ok(vec![LatencyRow {
-                origin: "kalshi".to_owned(),
-                path: "stamp_to_sequence".to_owned(),
-                count: 3,
-                p50_ns: 10,
-                p99_ns: 20,
-                p999_ns: 30,
-                max_ns: 40,
-            }])
+            decode_capture_latency(br#"{"schema":1,"series":[]}"#),
+            Ok((Vec::new(), Vec::new()))
         );
-        assert_eq!(decode_capture_latency(br#"{"schema":1,"series":[]}"#), Ok(Vec::new()));
+        // Schema 2 adds route observations. A field a row may leave unstated is null; a row
+        // that leaves one out, or is of a kind nobody declared, is refused.
+        let routed = br#"{"schema":2,"series":[],"routes":[{"kind":"tcp_rtt","origin":"kalshi","endpoint":"api.elections.kalshi.com","stream_id":7,"kernel_stamps":true,"sampled_ns":99,"rtt_ns":12917000,"rttvar_ns":400000,"min_rtt_ns":null}]}"#;
+        assert_eq!(
+            decode_capture_latency(routed),
+            Ok((
+                Vec::new(),
+                vec![Route::TcpRoundTrip {
+                    origin: "kalshi".to_owned(),
+                    endpoint: "api.elections.kalshi.com".to_owned(),
+                    stream_id: Some(7),
+                    kernel_stamps: true,
+                    sampled_ns: 99,
+                    smoothed_ns: 12_917_000,
+                    variation_ns: 400_000,
+                    least_ns: None,
+                }]
+            ))
+        );
+        let no_least = br#"{"schema":2,"series":[],"routes":[{"kind":"tcp_rtt","origin":"kalshi","endpoint":"h","stream_id":7,"kernel_stamps":true,"sampled_ns":99,"rtt_ns":1,"rttvar_ns":1}]}"#;
+        assert!(decode_capture_latency(no_least).is_err());
+        let other_kind = br#"{"schema":2,"series":[],"routes":[{"kind":"guess","origin":"kalshi","endpoint":"h","stream_id":7,"kernel_stamps":true,"sampled_ns":99,"rtt_ns":1,"rttvar_ns":1,"min_rtt_ns":null}]}"#;
+        assert!(decode_capture_latency(other_kind).is_err());
+        assert!(decode_capture_latency(br#"{"schema":2,"series":[]}"#).is_err());
         // No p999_ns: the writer states all seven, so a row without one is not a row.
         let short = br#"{"schema":1,"series":[{"origin":"kalshi","path":"stamp_to_sequence","count":3,"p50_ns":10,"p99_ns":20,"max_ns":40}]}"#;
         assert!(decode_capture_latency(short).is_err());
-        assert!(decode_capture_latency(br#"{"schema":2,"series":[]}"#).is_err());
+        assert!(decode_capture_latency(br#"{"schema":3,"series":[]}"#).is_err());
         assert!(decode_capture_latency(br#"{"schema":1}"#).is_err());
         assert!(decode_capture_latency(b"not json").is_err());
     }

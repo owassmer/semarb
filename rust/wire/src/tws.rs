@@ -4,12 +4,12 @@
 //! never discards partial TCP reads or desynchronizes framing.
 
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use crate::tcp::Stamped;
 use crate::tls::{connect_tcp_interruptible, ShutdownHandle};
 use crate::write::WriteProbe;
 
@@ -26,7 +26,7 @@ pub struct TwsHandshake {
 // Plain TCP is for a Gateway on the same host. Both use the same framing,
 // deadline, write probe, and interruptible shutdown.
 enum Channel {
-    Local(TcpStream),
+    Local(Stamped),
     Forwarded(UnixStream),
 }
 impl AsFd for Channel {
@@ -40,19 +40,19 @@ impl AsFd for Channel {
 impl Channel {
     fn set_nonblocking(&self, yes: bool) -> io::Result<()> {
         match self {
-            Self::Local(s) => s.set_nonblocking(yes),
+            Self::Local(s) => s.socket().set_nonblocking(yes),
             Self::Forwarded(s) => s.set_nonblocking(yes),
         }
     }
     fn set_read_timeout(&self, t: Option<Duration>) -> io::Result<()> {
         match self {
-            Self::Local(s) => s.set_read_timeout(t),
+            Self::Local(s) => s.socket().set_read_timeout(t),
             Self::Forwarded(s) => s.set_read_timeout(t),
         }
     }
     fn set_write_timeout(&self, t: Option<Duration>) -> io::Result<()> {
         match self {
-            Self::Local(s) => s.set_write_timeout(t),
+            Self::Local(s) => s.socket().set_write_timeout(t),
             Self::Forwarded(s) => s.set_write_timeout(t),
         }
     }
@@ -137,7 +137,11 @@ impl TwsConnection {
                 Channel::Forwarded(UnixStream::connect(path)?)
             }
             Some(_) | None => {
-                Channel::Local(connect_tcp_interruptible(addr, connect_timeout, stop)?)
+                Channel::Local(Stamped::new(connect_tcp_interruptible(
+                    addr,
+                    connect_timeout,
+                    stop,
+                )?)?)
             }
         };
         on_socket(&tcp.as_fd())?;
@@ -246,6 +250,24 @@ impl TwsConnection {
     /// across `TimedOut`/`WouldBlock` so framing can never desynchronize.
     pub fn read_frame(&mut self, stop: &AtomicBool) -> io::Result<Vec<u8>> {
         read_framed_buffered(&mut self.tcp, &mut self.rx_buf, stop)
+    }
+
+    /// The kernel's wall-clock time for the last byte read from the Gateway, where this
+    /// connection is one the kernel stamps ([`Stamped::arrived_wall_ns`]). A connection
+    /// forwarded over a local socket has none: what reached this host was the forwarder's copy.
+    pub fn arrived_wall_ns(&self) -> Option<u64> {
+        match &self.tcp {
+            Channel::Local(stream) => stream.arrived_wall_ns(),
+            Channel::Forwarded(_) => None,
+        }
+    }
+
+    /// Whether receipts read from this connection carry the kernel's receive time.
+    pub fn kernel_stamps(&self) -> bool {
+        match &self.tcp {
+            Channel::Local(_) => crate::tcp::KERNEL_STAMPS,
+            Channel::Forwarded(_) => false,
+        }
     }
 }
 

@@ -8,6 +8,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+
+use crate::tcp::Stamped;
 use rustls_pki_types::{CertificateDer, ServerName};
 
 /// Root certificates for TLS verification.
@@ -50,6 +52,12 @@ impl TrustStore {
 #[derive(Clone)]
 pub struct ShutdownHandle {
     socket: Arc<OwnedFd>,
+}
+
+impl AsFd for ShutdownHandle {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.socket.as_fd()
+    }
 }
 
 impl ShutdownHandle {
@@ -126,7 +134,7 @@ pub fn connect_tls_interruptible<F>(
     read_timeout: Option<Duration>,
     stop: &AtomicBool,
     on_socket: F,
-) -> io::Result<StreamOwned<ClientConnection, TcpStream>>
+) -> io::Result<StreamOwned<ClientConnection, Stamped>>
 where
     F: FnOnce(&TcpStream) -> io::Result<()>,
 {
@@ -146,14 +154,14 @@ where
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, format!("SNI: {err}")))?;
     let conn = ClientConnection::new(config, sni)
         .map_err(|err| io::Error::other(format!("TLS client: {err}")))?;
-    let mut stream = StreamOwned::new(conn, tcp);
+    let mut stream = StreamOwned::new(conn, Stamped::new(tcp)?);
     while stream.conn.is_handshaking() {
         if stop.load(Ordering::Acquire) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
         }
         stream.conn.complete_io(&mut stream.sock)?;
     }
-    stream.sock.set_read_timeout(read_timeout)?;
+    stream.sock.socket().set_read_timeout(read_timeout)?;
     Ok(stream)
 }
 
@@ -164,7 +172,7 @@ pub fn connect_tls(
     trust: &TrustStore,
     connect_timeout: Duration,
     read_timeout: Option<Duration>,
-) -> io::Result<StreamOwned<ClientConnection, TcpStream>> {
+) -> io::Result<StreamOwned<ClientConnection, Stamped>> {
     let never = AtomicBool::new(false);
     connect_tls_interruptible(
         addr,
