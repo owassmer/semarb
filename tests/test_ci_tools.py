@@ -178,3 +178,72 @@ def test_python_suite_runs_whole_tests_directory_not_closed_list(tmp_path: Path,
     assert res["exit_code"] == 0
     assert seen_cmd == [str(pytest_bin), "-q", "tests"]
 
+
+def test_build_bin_wins_tiebreak_within_same_priority(tmp_path: Path, monkeypatch) -> None:
+    runner = _load("ci_runner")
+    qdir = tmp_path / "queue"
+    qdir.mkdir()
+    monkeypatch.setattr(runner, "QUEUE_DIR", qdir)
+    runner.atomic_write_json(
+        qdir / "1-1000-branch.json",
+        {"sha": "a" * 40, "mode": "release", "priority": 1, "submitted_utc": "2026-12-13T21:00:00Z"},
+    )
+    runner.atomic_write_json(
+        qdir / "1-2000-build.json",
+        {
+            "sha": "b" * 40,
+            "mode": "build-bin",
+            "bin_kind": "bin",
+            "bin_name": "corpus",
+            "priority": 1,
+            "submitted_utc": "2026-12-13T21:05:00Z",
+        },
+    )
+    picked = runner.pick_next_job()
+    assert picked is not None
+    _, data = picked
+    assert data["sha"] == "b" * 40
+    assert data["mode"] == "build-bin"
+
+
+def test_publish_release_gate_binaries_discovers_executables_and_seeds_verdicts(
+    tmp_path: Path, monkeypatch
+) -> None:
+    runner = _load("ci_runner")
+    rel_target = tmp_path / "ci-release"
+    rel_dir = rel_target / "release"
+    rel_dir.mkdir(parents=True)
+    bins_dir = tmp_path / "bins"
+    verdicts_dir = tmp_path / "verdicts"
+    monkeypatch.setattr(runner, "BINS_DIR", bins_dir)
+    monkeypatch.setattr(runner, "VERDICTS_DIR", verdicts_dir)
+
+    for name, body, mode in (
+        ("capture", b"elf-capture", 0o755),
+        ("desk", b"elf-desk", 0o755),
+        ("stale_deleted_bin", b"elf-old", 0o755),
+        ("xtask", b"elf-xtask", 0o755),
+        ("notes", b"non-exec", 0o644),
+    ):
+        p = rel_dir / name
+        p.write_bytes(body)
+        p.chmod(mode)
+
+    sha = "abcdef0123456789abcdef0123456789abcdef01"
+    published = runner.publish_release_gate_binaries(
+        sha,
+        rel_target,
+        ["capture", "desk", "xtask", "notes"],
+        "mold",
+        tmp_path / "logs",
+        "2026-12-13T23:00:00Z",
+    )
+    assert sorted(published.keys()) == ["capture", "desk"]
+    assert not (bins_dir / sha[:12] / "stale_deleted_bin").exists()
+    assert (bins_dir / sha[:12] / "capture").read_bytes() == b"elf-capture"
+    assert (bins_dir / sha[:12] / "desk.sha256").is_file()
+    v_cap = json.loads((verdicts_dir / "build-bin-capture" / f"{sha}.json").read_text(encoding="utf-8"))
+    assert v_cap["status"] == "PASS"
+    assert v_cap["source"] == "release-gate"
+    assert v_cap["artifact"]["path"] == str(bins_dir / sha[:12] / "capture")
+

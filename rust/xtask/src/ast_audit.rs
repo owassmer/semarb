@@ -152,7 +152,7 @@ pub fn owner_of(rel_path: &str) -> &'static str {
         || path_starts_with_segments(rel_path, "rust/proposer/")
         || path_starts_with_segments(rel_path, "rust/intake/")
     {
-        return "brachium";
+        return "xihe";
     }
     if path_starts_with_segments(rel_path, "rust/evidence/") {
         return "asuusiha";
@@ -1258,6 +1258,7 @@ mod tests {
         assert_eq!(owner_of("rust/reading/src/outcome.rs"), "marohu");
         assert_eq!(owner_of("rust/reading/training/corpus/src/civil.rs"), "montuno");
         assert_eq!(owner_of("rust/capture/src/governing.rs"), "montuno");
+        assert_eq!(owner_of("rust/desk/src/decide.rs"), "xihe");
     }
 
     #[test]

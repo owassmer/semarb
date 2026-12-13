@@ -16,6 +16,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -318,6 +319,91 @@ def has_profile(work_dir: Path, name: str) -> bool:
     return f"[profile.{name}]" in toml.read_text(encoding="utf-8", errors="replace")
 
 
+def workspace_bin_names(work_dir: Path, env: dict[str, str]) -> list[str]:
+    """Query Cargo metadata for every non-xtask binary target declared by this commit's workspace."""
+    res = subprocess.run(
+        ["cargo", "metadata", "--no-deps", "--offline", "--format-version", "1"],
+        cwd=work_dir / "rust",
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        return []
+    try:
+        meta = json.loads(res.stdout)
+    except json.JSONDecodeError:
+        return []
+    names: list[str] = []
+    for pkg in meta.get("packages", []):
+        if pkg.get("name") == "xtask":
+            continue
+        for target in pkg.get("targets", []):
+            kinds = target.get("kind") or []
+            name = target.get("name")
+            if "bin" in kinds and isinstance(name, str) and name:
+                names.append(name)
+    return sorted(set(names))
+
+
+def publish_release_gate_binaries(
+    sha: str,
+    rel_target: Path,
+    bin_names: list[str],
+    linker_name: str,
+    log_dir: Path,
+    started_utc: str,
+) -> dict[str, Any]:
+    """Publish every workspace binary declared by this commit and built by `xtask gate` into
+    `/work/ci/bins/<sha12>/` and seed cached `build-bin-<name>` verdicts (zero closed list and
+    immune to stale deleted binaries left in `<rel_target>/release/`)."""
+    release_dir = rel_target / "release"
+    if not release_dir.is_dir():
+        return {}
+    dest_dir = BINS_DIR / sha[:12]
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    published: dict[str, Any] = {}
+    finished_utc = utc_now()
+    for name in sorted(set(bin_names)):
+        if not name or name == "xtask":
+            continue
+        entry = release_dir / name
+        if not entry.is_file() or entry.is_symlink() or not os.access(entry, os.X_OK):
+            continue
+        dest = dest_dir / name
+        tmp_bin = dest.with_name(f".{name}.{os.getpid()}.tmp")
+        shutil.copy2(entry, tmp_bin)
+        os.replace(tmp_bin, dest)
+        digest = hashlib.sha256(dest.read_bytes()).hexdigest()
+        (dest_dir / f"{name}.sha256").write_text(f"{digest}  {name}\n", encoding="utf-8")
+        artifact = {
+            "path": str(dest),
+            "sha256": digest,
+            "bytes": dest.stat().st_size,
+            "features": "",
+        }
+        published[name] = artifact
+        mode_key = f"build-bin-{name}"
+        atomic_write_json(
+            VERDICTS_DIR / mode_key / f"{sha}.json",
+            {
+                "sha": sha,
+                "mode": mode_key,
+                "status": "PASS",
+                "exit_code": 0,
+                "started_utc": started_utc,
+                "finished_utc": finished_utc,
+                "wall_ms": 0,
+                "linker": linker_name,
+                "artifact": artifact,
+                "source": "release-gate",
+                "log_dir": str(log_dir),
+            },
+        )
+    return published
+
+
 def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
     sha = str(job["sha"])
     mode = str(job.get("mode", "fast"))
@@ -367,6 +453,18 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
                 gate_step = f_gate.result()
                 py_step = f_py.result()
             exit_code = 0 if (gate_step["exit_code"] == 0 and py_step["exit_code"] == 0) else 1
+            published_bins = (
+                publish_release_gate_binaries(
+                    sha,
+                    rel_target,
+                    workspace_bin_names(WORK_DIR, env),
+                    linker_name,
+                    log_dir,
+                    started_utc,
+                )
+                if exit_code == 0
+                else {}
+            )
             verdict = {
                 "sha": sha,
                 "mode": mode,
@@ -379,6 +477,7 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
                 "load_start": load_start,
                 "load_end": Path("/proc/loadavg").read_text(encoding="utf-8").strip() if Path("/proc/loadavg").is_file() else "",
                 "checkout_ms": checkout["elapsed_ms"],
+                "published_bins": published_bins,
                 "lanes": {
                     "xtask_gate": gate_step,
                     "python": py_step,
@@ -422,8 +521,6 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
                     tmp_bin = dest.with_name(f".{out_name}.{os.getpid()}.tmp")
                     shutil.copy2(built, tmp_bin)
                     os.replace(tmp_bin, dest)
-                    import hashlib
-
                     digest = hashlib.sha256(dest.read_bytes()).hexdigest()
                     (dest_dir / f"{out_name}.sha256").write_text(f"{digest}  {out_name}\n", encoding="utf-8")
                     artifact = {"path": str(dest), "sha256": digest, "bytes": dest.stat().st_size, "features": features}
@@ -557,31 +654,6 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
             )
             steps["doctests"] = doctests
 
-            xtask_unit = run_step(
-                [
-                    "cargo",
-                    "test",
-                    "--offline",
-                    "--locked",
-                    *cargo_profile_args,
-                    "-p",
-                    "xtask",
-                    "--",
-                    "--skip",
-                    "the_release_profile_cargo_resolves",
-                    "--skip",
-                    "each_extraction_control",
-                    "--skip",
-                    "the_crate_graph_is_the_table",
-                    "--skip",
-                    "exact_builds_with_no_os",
-                ],
-                cwd=rust_dir,
-                env=env_test,
-                log_path=log_dir / "xtask_unit.log",
-            )
-            steps["xtask_unit"] = xtask_unit
-
             ok = all(s["exit_code"] == 0 for s in steps.values())
             return {
                 "exit_code": 0 if ok else 1,
@@ -621,6 +693,31 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
                     env=env_formal,
                     log_path=log_dir / "check_graph_noos.log",
                 )
+            # Run fast xtask unit tests in /fast/ci-formal (where xtask was just compiled), keeping
+            # them completely off the `tests` critical path and avoiding a second xtask build.
+            steps["xtask_unit"] = run_step(
+                [
+                    "cargo",
+                    "test",
+                    "--offline",
+                    "--locked",
+                    "--release",
+                    "-p",
+                    "xtask",
+                    "--",
+                    "--skip",
+                    "the_release_profile_cargo_resolves",
+                    "--skip",
+                    "each_extraction_control",
+                    "--skip",
+                    "the_crate_graph_is_the_table",
+                    "--skip",
+                    "exact_builds_with_no_os",
+                ],
+                cwd=rust_dir,
+                env=env_formal,
+                log_path=log_dir / "xtask_unit.log",
+            )
             ok = all(s["exit_code"] == 0 for s in steps.values())
             return {
                 "exit_code": 0 if ok else 1,
@@ -740,19 +837,20 @@ def enqueue_job(job_payload: dict[str, Any]) -> dict[str, Any]:
 
 def pick_next_job() -> tuple[Path, dict[str, Any]] | None:
     QUEUE_DIR.mkdir(parents=True, exist_ok=True)
-    candidates: list[tuple[int, str, Path, dict[str, Any]]] = []
+    candidates: list[tuple[int, int, str, Path, dict[str, Any]]] = []
     for path in sorted(QUEUE_DIR.glob("*.json")):
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             continue
         prio = int(data.get("priority", 1))
+        mode_rank = 0 if data.get("mode") == "build-bin" else 1
         submitted = str(data.get("submitted_utc", ""))
-        candidates.append((prio, submitted, path, data))
+        candidates.append((prio, mode_rank, submitted, path, data))
     if not candidates:
         return None
-    candidates.sort(key=lambda item: (item[0], item[1], item[2].name))
-    _, _, chosen_path, chosen_data = candidates[0]
+    candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3].name))
+    _, _, _, chosen_path, chosen_data = candidates[0]
     return chosen_path, chosen_data
 
 
