@@ -3,6 +3,7 @@
 //! `intake::Fold` transition record by record.
 
 pub mod markout;
+pub mod outcome;
 mod publication;
 
 pub use proposer;
