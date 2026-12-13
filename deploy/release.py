@@ -60,8 +60,9 @@ def run(argv, *, stdin: bytes | None = None, check: bool = True) -> str:
 
 def on_gate(host, script: str, *args: str) -> str:
     gate = host['gate']
+    # ssh hands the remote shell one string, so every argument is quoted for that shell.
     return run(['ssh', '-i', os.path.expanduser(gate['key']), '-o', 'BatchMode=yes', gate['ssh'],
-                'python3', '-IS', '-', *args], stdin=script.encode())
+                shlex.join(['python3', '-IS', '-', *args])], stdin=script.encode())
 
 
 def on_desk(host, script: str, *args: str) -> str:
