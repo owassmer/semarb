@@ -198,6 +198,8 @@ pub struct SharedBookMirrorRule {
 /// chain under this law can establish inception coverage bound to a keeper attestation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CashHistorySpec {
+    /// The private snapshot that starts an ordered roster/history traversal.
+    pub balance_stream: Option<String>,
     pub supports_genesis_from_api: bool,
     pub required_streams: Vec<String>,
     /// Exact unfiltered endpoint paths governed by the coverage assertion. Pagination controls

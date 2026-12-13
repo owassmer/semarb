@@ -9,6 +9,10 @@ lane includes its public data. hosts maps selected origins to declared hosts.
 The optional broker sets origin, gateway (loopback:port or unix:/path),
 client, environment (optional Flex pair and optional SEMARB_PRODUCTION_ACCOUNTS),
 and exclude_publishers. Account identity does not authorize dispatch.
+
+--check-startup checks the same release, sources, mandate and issuer replay
+against an existing tape without taking custody or starting live children.
+It cannot attest live broker connectivity, funding or market availability.
 """
 from __future__ import annotations
 
@@ -367,7 +371,23 @@ class Recovery:
         self.retiring=None
         self.buffer.clear()
 
-    def start(self,row,child,live):
+    def payload(self, args):
+        payload = pinned(args.plan, self.plan)
+        schedule = json.loads(payload, object_pairs_hook=unique_fields)
+        if not isinstance(schedule, dict):
+            raise ValueError('invalid plan document')
+        if schedule.get('schema') == 4:
+            group = schedule.get('group')
+            if not isinstance(group, dict) or group.get('native') is not True or group.get('sweep') is not True:
+                raise ValueError('joint schedule requires native price sweeps')
+        if self.retiring:
+            self.first_ns = schedule['first_ns']
+            if not natural(self.first_ns) or self.first_ns <= time.time_ns():
+                raise ValueError('new schedule must start in the future')
+            return pinned(args.prior_plan, self.retiring)
+        return payload
+
+    def reconcile(self, row):
         if row.get('missed',False) is not False:
             raise ValueError('missed rolling window; never backfill')
         self.state=self.check(row,self.plan)
@@ -377,6 +397,9 @@ class Recovery:
             self.state['retired']=self.retirement
         elif 'retired' in self.previous:
             self.state['retired']=self.previous['retired']
+
+    def start(self,row,child,live):
+        self.reconcile(row)
         tape=self.state['tape'];cut=self.state['cut'];last=self.state['last']
         save(self.path,self.state)
         if not live() or child.poll() is not None: raise ValueError('lost selector or writer during replay')
@@ -420,13 +443,55 @@ def terminate(child):
         child.wait()
 
 
-def supervise(args, shutdown, lock):
-    release, tape = args.release, args.tape
-    verify(release, args.release_sha256)
+def prepare(args):
+    verify(args.release, args.release_sha256)
     flags, bindings = source_profile(args)
     public = {k: os.environ[k] for k in ('HOME', 'PATH', 'TMPDIR') if k in os.environ}
-    public['SEMARB_SOURCES_DIR'] = str(release / 'rows' / 'sources')
-    private = public | bindings
+    public['SEMARB_SOURCES_DIR'] = str(args.release / 'rows' / 'sources')
+    return flags, public, public | bindings, mandate_word(args)
+
+
+def check_startup(args):
+    flags, public, _, word = prepare(args)
+    if '--tws-demand' in flags:
+        # Demand is hot-replaced, not immutable release data. Capture owns
+        # subscription validation against the live brokerage allocation.
+        if not isinstance(json.loads(args.demand.read_bytes(), object_pairs_hook=unique_fields), dict):
+            raise ValueError('invalid demand document')
+    recovery = Recovery(args)
+    while True:
+        payload = recovery.payload(args)
+        # zstar's audit mode consumes the WAL without acquiring the issuer
+        # lock, clearing pending intent, training, or following the writer.
+        with tempfile.TemporaryFile() as plan:
+            plan.write(payload)
+            plan.seek(0)
+            cmd = [args.release / 'zstar', 'roll', args.tape,
+                   f'/dev/fd/{plan.fileno()}', '--reconcile-only']
+            result = subprocess.run(cmd, env=public, pass_fds=(plan.fileno(),), stdin=subprocess.DEVNULL,
+                                    capture_output=True, check=False)
+        if result.returncode:
+            raise ValueError(f'issuer audit failed: exit {result.returncode}')
+        if not recovery.retiring:
+            break
+        recovery.buffer.extend(result.stdout)
+        recovery.retire()
+    row = json.loads(result.stdout)
+    if row.get('missed') is not False or not natural(row.get('next_before_ns')) or row['next_before_ns'] <= time.time_ns():
+        raise ValueError('expired or missing next issuer window')
+    recovery.reconcile(row)
+    if word is not None and bytes(json.loads(word)['verifier']['custody_tape']).hex() != row['tape']:
+        raise ValueError('mandate and replay identify different tapes')
+    print(json.dumps({'check': 'startup', 'release': args.release_sha256, 'sources': args.sources_sha256,
+                      'plan': recovery.plan, 'replay_cut': row['cut'], 'issues': row['issues'],
+                      'next_before_ns': row['next_before_ns'], 'transition': recovery.retirement is not None,
+                      'dispatch': False}))
+    return 0
+
+
+def supervise(args, shutdown, lock):
+    release, tape = args.release, args.tape
+    flags, public, private, word = prepare(args)
     stop = tape / f'.stop-{os.getpid()}'
     stop.unlink(missing_ok=True)
     capture, desk, issuer = commands(release, tape, flags, stop, args.plan)
@@ -439,7 +504,6 @@ def supervise(args, shutdown, lock):
     retry_at = 0.0
     current = None
     options = dict(stdin=subprocess.DEVNULL, pass_fds=(lock,))
-    word = mandate_word(args)
     dispatch = word is not None
     if dispatch:
         # Pass the exact approved bytes into the existing custody boundary;
@@ -470,18 +534,12 @@ def supervise(args, shutdown, lock):
 
     def launch():
         verify(release, args.release_sha256)
-        payload = pinned(args.plan, args.plan_sha256)
-        schedule=json.loads(payload)
-        if not isinstance(schedule,dict): raise ValueError('invalid plan document')
+        payload = recovery.payload(args)
         command=issuer.copy()
         env=dict(public,SEMARB_SUPERVISED_ISSUER='1')
         role='issuer'
         if recovery.retiring:
             role='retirement'
-            recovery.first_ns=schedule['first_ns']
-            if not natural(recovery.first_ns) or recovery.first_ns<=time.time_ns():
-                raise ValueError('new schedule must start in the future')
-            payload=pinned(args.prior_plan,recovery.retiring)
             command[4:]=['--reconcile-only']
             env=public
         # Seal precisely the bytes that passed verification, not a path
@@ -601,6 +659,7 @@ def run() -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     for name in ('release', 'tape', 'demand'):
         parser.add_argument(name, type=Path)
+    parser.add_argument('--check-startup', action='store_true')
     parser.add_argument('--sources', required=True, type=Path)
     parser.add_argument('--sources-sha256', required=True)
     parser.add_argument('--mandate', type=Path)
@@ -616,6 +675,8 @@ def run() -> int:
     args.release = args.release.resolve(strict=True)
     args.tape = args.tape.resolve(strict=True)
     args.demand = args.demand.absolute()
+    if args.check_startup:
+        return check_startup(args)
     shutdown = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: shutdown.set())

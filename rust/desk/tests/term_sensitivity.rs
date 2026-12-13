@@ -3668,15 +3668,28 @@ fn all_venue_terms_verify_provenance_and_pass_term_by_term_mutation_sensitivity(
             }
         };
         let base_c = eval_ch(raw);
-        let mutated = mutate_term(raw, term_id, |t| {
-            let cur = t["rule"]["supports_genesis_from_api"].as_bool() == Some(true);
+        let flip = |t: &mut Value| {
+            let cur = t["rule"]["supports_genesis_from_api"].as_bool().unwrap();
             t["rule"]["supports_genesis_from_api"] = json!(!cur);
+        };
+        let mut original = View::new();
+        load_terms(&mut original, raw);
+        let spec = original.cash_history_spec(origin, &today).unwrap();
+        if spec.balance_stream.is_some() {
+            // A snapshot anchor cannot survive removal of its history law.
+            let invalid = mutate_term(raw, term_id, flip);
+            assert!(matches!(intake::terms::decode_venue_terms(&invalid),
+                Err(e) if e.detail == "invalid account history anchor"));
+        }
+        let mutated = mutate_term(raw, term_id, |t| {
+            flip(t);
+            t["rule"].as_object_mut().unwrap().remove("balance_stream");
         });
         assert_eq!(eval_ch(&drop_term(raw, term_id)).replay_failures, 1);
         record_row(
             origin,
             term_id,
-            "flip supports_genesis_from_api",
+            "flip supports_genesis_from_api and remove any dependent anchor",
             &base_c,
             &eval_ch(&mutated),
             &eval_ch(raw),
@@ -3786,6 +3799,74 @@ fn all_venue_terms_verify_provenance_and_pass_term_by_term_mutation_sensitivity(
             false,
             true,
         );
+    }
+
+    // The broker's production law is not a TLS host map. Keep the original
+    // managed-account message and Activity control fixed, and change only
+    // the carrying entity required by the declaration.
+    {
+        let term_id = "ibkr.capital_environment";
+        let wire: Value = serde_json::from_slice(include_bytes!(
+            "../../../rows/evidence/fixtures/ibkr/account/tws_v228_history_window.json"
+        )).unwrap();
+        let hex = wire["frames"].as_array().unwrap().iter()
+            .filter(|r| r["kind"] == "received")
+            .find_map(|r| r["hex"].as_str()).expect("managed roster");
+        let (pairs, tail) = hex.as_bytes().as_chunks::<2>();
+        assert!(tail.is_empty());
+        let roster: Vec<u8> = pairs.iter()
+            .map(|b| u8::from_str_radix(std::str::from_utf8(b).unwrap(), 16).unwrap()).collect();
+        assert_eq!(&roster[..4], &215u32.to_be_bytes());
+        let account = "U00000000";
+        let statement = include_bytes!("../../intake/tests/accounts/activity.xml");
+        let frame = |origin:&str, channel:&str, account:&str, stream_id, kind, payload: &[u8]| Record::Frame {
+            origin:origin.into(), channel:channel.into(), account:account.into(), stream_id,
+            kind, direction:Direction::In, payload:payload.to_vec(),
+        };
+        let records = [
+            Record::Began {run_id:1,monotonic_clock:"test".into(),binary_sha256:[1;32]},
+            frame("capture",intake::clearing::DESIGNATION,account,1,1,b"ibkr"),
+            frame("ibkr","tws/v228","",2,228,&roster),
+            frame("ibkr","flex/statement","",3,200,statement),
+        ];
+        let eval = |raw: &[u8]| {
+            let mut fold = intake::Fold::new();
+            fold.load_venue_terms_bytes(raw).unwrap();
+            let decls = intake::terms::decode_venue_terms(&ibkr_raw).unwrap();
+            let mut retained = BTreeSet::new();
+            for ev in decls {
+                let Event::VenueTermDeclared(term) = ev else { unreachable!() };
+                for c in term.provenance {
+                    if !retained.insert((c.doc_key.clone(),c.sha256.bytes().to_vec())) { continue; }
+                    let doc = view::RetainedSourceDocument::from_bytes(
+                        Source::of(Scoped::of(b"governing-document",c.doc_key.as_bytes())),
+                        fs::read(evidence_dir().join(c.file)).unwrap());
+                    assert!(doc.version().digest == c.sha256);
+                    fold.view_mut().apply(0,stamp(0),&doc.into_event());
+                }
+            }
+            for (i, record) in records.iter().enumerate() {
+                let n = u64::try_from(i).unwrap();
+                let out = fold.take(&Envelope {seq:Seq(n), stamp:TapeStamp {monotonic_ns:n,wall_ns:1_797_050_000_000_000_000+n},record:record.clone()});
+                assert!(out.decode_error.is_none(), "broker receipt {i}");
+            }
+            let view = fold.view();
+            let ledger = view.account("ibkr",account,&usd()).expect("statement pool");
+            let domain = intake::clearing::domain(view,ledger);
+            EvalSnapshot {
+                replay_failures:usize::from(domain.is_err()),
+                replay_detail:match &domain {Ok(d)=>d.domain.clone(),Err(why)=>why.clone()},
+                consumer_metric:match domain {Ok(d)=>d.environment,Err(_)=>"refused".into()},
+                native_funding:None,
+            }
+        };
+        let base = eval(&ibkr_raw);
+        assert_eq!(base.consumer_metric,"production", "{}",base.replay_detail);
+        let mutation = mutate_term(&ibkr_raw,term_id,|t|t["rule"]["statement_entity"]=json!("other-entity"));
+        let changed = eval(&mutation);
+        assert_eq!(changed.replay_detail,"statement outside declared clearing domain");
+        assert_eq!(eval(&drop_term(&ibkr_raw,term_id)).replay_failures,1);
+        record_row("ibkr",term_id,"different carrying entity",&base,&changed,&eval(&ibkr_raw),true,true);
     }
 
     // --- SHARED BOOK MIRROR (IBKR ForecastEx Rule 401(d): verify View mirror dedup turns on/off) ---

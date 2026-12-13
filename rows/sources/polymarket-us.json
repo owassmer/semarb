@@ -301,6 +301,7 @@
       "rule": {
         "kind": "cash_history_streams",
         "supports_genesis_from_api": true,
+        "balance_stream": "rest/balances",
         "required_streams": [
           "rest/activities"
         ],

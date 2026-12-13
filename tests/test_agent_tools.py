@@ -101,7 +101,14 @@ else:
     assert args[:2]==['roll',str(Path.cwd()/'tape')]
     blob=Path(args[2]).read_bytes()
     if args[3:]==['--reconcile-only']:
-        assert 'SEMARB_SUPERVISED_ISSUER' not in os.environ and blob==Path('prior').read_bytes()
+        assert 'SEMARB_SUPERVISED_ISSUER' not in os.environ
+        if blob==Path('plan').read_bytes():
+            row={'plan':hashlib.sha256(blob).hexdigest(),'tape':'a'*64,'cut':17,'issues':0,'reconciled':True,
+                 'last_issue':None,'last_before_ns':None,'missed':False,'next_before_ns':time.time_ns()+60000000000}
+            if Path('override').exists(): row.update(json.loads(Path('override').read_bytes()))
+            print(json.dumps(row),flush=True)
+            sys.exit(0)
+        assert blob==Path('prior').read_bytes()
         n=int(Path('old-history').exists())
         print(json.dumps({'plan':hashlib.sha256(blob).hexdigest(),'tape':'a'*64,'cut':15,'issues':n,'reconciled':True,'last_issue':13 if n else None,'last_before_ns':100 if n else None,'recovered_issue':None,'missed':True,'next_before_ns':200}),flush=True)
         sys.exit(0)
@@ -315,6 +322,46 @@ def test_standing_mandate_binds_native_plan_and_custody_tape():
         cmd[-1]=digest(path)
         p=subprocess.run(cmd,cwd=root,capture_output=True,timeout=5)
         assert p.returncode and b'different custody tape' in p.stderr
+
+
+def test_check_startup_replays_transition_without_taking_custody(tmp_path):
+    root = tmp_path.resolve()
+    cmd = release(root) + ['--check-startup']
+    checkpoint = root/'tape/.live-desk-issuer.json'
+    old = digest(root/'plan')
+    checkpoint.write_text(json.dumps({'plan':old,'release':'0'*64}))
+    original = checkpoint.read_bytes()
+    (root/'plan').rename(root/'prior')
+    (root/'plan').write_text(json.dumps({'schema':3,'first_ns':time.time_ns()+60_000_000_000}))
+    cmd[cmd.index('--plan-sha256')+1] = digest(root/'plan')
+    cmd += ['--transition-from',old,'--prior-plan','prior','--adopt-v1','13']
+
+    def check():
+        p = subprocess.run(cmd,cwd=root,capture_output=True,timeout=5)
+        assert list((root/'tape').iterdir()) == [checkpoint] and checkpoint.read_bytes() == original
+        assert all(line.startswith('zstar ') for line in (root/'starts').read_text().splitlines())
+        assert not (root/'followed').exists()
+        assert b'test-only' not in p.stdout+p.stderr
+        return p
+
+    assert b'differs from replay' in check().stderr
+    (root/'old-history').touch()
+    schedule = {'schema':4,'first_ns':time.time_ns()+60_000_000_000,'group':{'native':True}}
+    (root/'plan').write_text(json.dumps(schedule))
+    cmd[cmd.index('--plan-sha256')+1] = digest(root/'plan')
+    assert b'native price sweeps' in check().stderr
+    schedule['group']['sweep'] = True
+    (root/'plan').write_text(json.dumps(schedule))
+    cmd[cmd.index('--plan-sha256')+1] = digest(root/'plan')
+    ok = check()
+    assert ok.returncode == 0, ok.stderr
+    receipt = json.loads(ok.stdout)
+    assert receipt['transition'] and receipt['replay_cut']==17 and not receipt['dispatch']
+    for change in ({'missed':True},{'tape':'b'*64},{'cut':14},{'next_before_ns':1},{'issues':1}):
+        (root/'override').write_text(json.dumps(change))
+        assert check().returncode != 0
+    (root/'prior').write_text('changed')
+    assert b'wrong SHA256' in check().stderr
 
 
 def test_supervisor_is_part_of_the_release():

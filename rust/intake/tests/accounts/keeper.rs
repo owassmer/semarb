@@ -232,7 +232,7 @@ fn no_cross_session_account_request_or_unrequested_empty_inventory() {
 
 #[test]
 fn retained_statement_and_current_roster_bind_the_same_account_not_a_new_balance() {
-    let base_summary_xml = br#"<FlexQueryResponse queryName="Ledger" type="AF"><FlexStatements count="1"><FlexStatement accountId="U00000000" fromDate="20260101" toDate="20261211" period="YearToDate"><AccountInformation dateOpened="20261204" accountId="U00000000" currency="USD" accountType="Individual" accountCapabilities="Margin" ibEntity="IBLLC-US" /><OpenPositions /><CashReport><CashReportCurrency accountId="U00000000" currency="BASE_SUMMARY" levelOfDetail="BaseCurrency" startingCash="0" endingCash="59" /></CashReport><CashTransactions><CashTransaction dateTime="20261204;230919" type="Deposits/Withdrawals" amount="10" currency="USD" accountId="U00000000" transactionID="txBaseA" /><CashTransaction dateTime="20261204;232056" type="Deposits/Withdrawals" amount="49" currency="USD" accountId="U00000000" transactionID="txBaseB" /></CashTransactions></FlexStatement></FlexStatements></FlexQueryResponse>"#;
+    let base_summary_xml = include_bytes!("activity.xml");
     let rows = batch();
     let statement = std::str::from_utf8(base_summary_xml).unwrap();
     for case in 0..7 {

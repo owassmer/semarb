@@ -411,6 +411,7 @@ fn run_with_verifier(
     let stream_alloc = Arc::new(AtomicU64::new(writer.stream_id_base()));
     let rate_governor = Arc::new(governor::RateGovernor::new());
     let mut manifests: BTreeMap<String, FeedManifestSpec> = BTreeMap::new();
+    let mut cycles=BTreeMap::new();
     if let Some(sources_dir) = codec::terms::locate_sources_dir() {
         let bundle = match codec::provenance::load_scoped_bundle(&sources_dir, |origin| config.credentials.get(origin).is_some()) {
             Ok(bundle) => bundle,
@@ -430,6 +431,15 @@ fn run_with_verifier(
             if let view::Event::VenueTermDeclared(term) = event {
                 if let VenueTermRule::FeedManifest(manifest) = &term.rule {
                     manifests.insert(term.origin.clone(), manifest.clone());
+                }
+                if let VenueTermRule::CashHistoryStreams(history)=&term.rule {
+                    if let Some(anchor)=&history.balance_stream {
+                        let mut order=vec![anchor.clone()];
+                        for ch in history.position_inventory_stream.iter().chain(&history.required_streams){
+                            if !order.contains(ch){order.push(ch.clone());}
+                        }
+                        cycles.insert(term.origin.clone(),order);
+                    }
                 }
             }
         }
@@ -698,7 +708,6 @@ fn run_with_verifier(
             stream_id: u64,
             manifest: FeedManifestSpec,
             symbol_bus: Arc<feeds::SymbolBus>,
-            wallet_bus: Arc<feeds::WalletBus>,
         },
         Brokerage {
             origin: String,
@@ -727,7 +736,6 @@ fn run_with_verifier(
             continue;
         }
         let symbol_bus = Arc::new(feeds::SymbolBus::new());
-        let wallet_bus = Arc::new(feeds::WalletBus::new());
         let has_creds = config.credentials.get(&origin).is_some();
 
         // 1. Plan declared WebSocket streams (fixed or dynamically capacity-scaled pools).
@@ -814,13 +822,20 @@ fn run_with_verifier(
             }
         }
 
-        // 2. Plan dual isolated REST lanes (`LiveDiscovery` vs `HistoryBackfill`) with persistent
-        //    keep-alive connections so long historical/catalog walks NEVER head-of-line block live
-        //    balances, orders, series, or active market discovery.
+        // The snapshot, position roster and all dependent walks must
+        // share one ordered cycle. A refresh on another lane can otherwise
+        // supersede the snapshot before its last page arrives. Other live
+        // requests, market data and archive walks stay independent.
+        let cycle=cycles.get(&origin);
+        let mut keeper_eps=Vec::new();
         let mut live_eps = Vec::new();
         let mut backfill_eps = Vec::new();
         for ep in &manifest.rest_endpoints {
             if ep.auth_only && !has_creds {
+                continue;
+            }
+            if let Some(i)=cycle.and_then(|v|v.iter().position(|ch|ch==&ep.channel)) {
+                keeper_eps.push((i,ep.clone()));
                 continue;
             }
             match ep.priority {
@@ -828,7 +843,9 @@ fn run_with_verifier(
                 view::FeedPriority::HistoryBackfill => backfill_eps.push(ep.clone()),
             }
         }
-        for (lane_name, lane_eps) in [("live", live_eps), ("backfill", backfill_eps)] {
+        keeper_eps.sort_by_key(|(i,_)|*i);
+        let ordered=keeper_eps.into_iter().map(|(_,ep)|ep).collect();
+        for (lane_name, lane_eps) in [("live", live_eps), ("backfill", backfill_eps),("keeper",ordered)] {
             if lane_eps.is_empty() {
                 continue;
             }
@@ -848,7 +865,6 @@ fn run_with_verifier(
                 stream_id: rest_stream,
                 manifest: lane_mf,
                 symbol_bus: Arc::clone(&symbol_bus),
-                wallet_bus: Arc::clone(&wallet_bus),
             });
         }
 
@@ -1079,7 +1095,6 @@ fn run_with_verifier(
                 stream_id,
                 manifest,
                 symbol_bus,
-                wallet_bus,
             } => {
                 let orig = origin.clone();
                 let host_ov = host_overrides.get(&origin).cloned();
@@ -1094,7 +1109,7 @@ fn run_with_verifier(
                     .name(format!("{origin}-rest-{lane_name}"))
                     .spawn(move || {
                         feeds::run_rest_manifest_poller(
-                            orig, stream_id, manifest, host_ov, sink, c, t, symbol_bus, wallet_bus,
+                            orig, stream_id, manifest, host_ov, sink, c, t, symbol_bus,
                             gov, gq, details, s,
                         )
                     }) {

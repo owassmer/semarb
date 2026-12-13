@@ -11,6 +11,7 @@ pub mod fold;
 pub mod forecast;
 pub mod liquidity;
 mod history;
+pub mod wallets;
 pub mod transport;
 
 pub use codec::delivery::{ReportablePrint, TradeDelivery};

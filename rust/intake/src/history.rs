@@ -24,14 +24,20 @@ struct Request {
     walk_id: String,
     page: u64,
     cursor: Option<String>,
-    cursor_field: String,
-    eof_field: Option<String>,
-    has_next_field: Option<String>,
+    pagination: PaginationSpec,
+    roster: bool,
     source: SourceVersion,
     position_inventory: bool,
 }
 
+struct Children {
+    roster: StreamKey,
+    at: u64,
+    remaining: crate::wallets::Roster,
+}
 struct Walk {
+    wallets: crate::wallets::Roster,
+    children: Option<Children>,
     rows: Rows,
     id: String,
     next_page: u64,
@@ -44,6 +50,7 @@ struct Walk {
 }
 
 struct Completion {
+    wallets: crate::wallets::Roster,
     rows: Rows,
     id: String,
     sources: Vec<SourceVersion>,
@@ -193,26 +200,63 @@ impl HistoryCompiler {
         if endpoints.len() != 1 {
             return Err(error("history request has no unique declared endpoint"));
         }
-        let PaginationSpec::Cursor {
-            cursor_param: declared_param,
-            cursor_field,
-            limit: declared_limit,
-            eof_field,
-            has_next_field,
-            ..
-        } = &endpoints[0].pagination
-        else {
-            return Ok(Vec::new());
+        let endpoint = endpoints[0];
+        let (declared_param, declared_limit, base, parent) = match &endpoint.pagination {
+            PaginationSpec::Cursor {
+                cursor_param,
+                limit,
+                ..
+            } => {
+                if value.get("wallet").is_some() || value.get("roster").is_some() {
+                    return Err(error("foreign wallet scope"));
+                }
+                (cursor_param, *limit, path.to_owned(), None)
+            }
+            PaginationSpec::PerAccountWallet {
+                path_template,
+                cursor_param,
+                limit,
+                ..
+            } => {
+                if path_template != path {
+                    return Err(error("wallet template differs from declared path"));
+                }
+                let wallet = text("wallet")?;
+                let roster_id = text("roster")?;
+                let stream = view
+                    .cash_history_spec(native_origin, &at)
+                    .and_then(|s| s.balance_stream.as_ref())
+                    .ok_or_else(|| error("no declared wallet scope"))?;
+                let key = (native_origin.to_owned(), account.clone(), stream.clone());
+                let roster = self
+                    .complete
+                    .get(&key)
+                    .filter(|r| {
+                        r.id == roster_id
+                            && r.source_cut < env.seq.0
+                            && r.wallets.contains_key(wallet)
+                    })
+                    .ok_or_else(|| error("wallet outside completed roster"))?;
+                (
+                    cursor_param,
+                    *limit,
+                    crate::wallets::target(path_template, wallet).map_err(error)?,
+                    Some((key, roster, wallet)),
+                )
+            }
+            PaginationSpec::Single
+            | PaginationSpec::Offset { .. }
+            | PaginationSpec::PageToken { .. } => return Ok(Vec::new()),
         };
         if declared_param != cursor_param
-            || u64::from(*declared_limit) != limit
+            || u64::from(declared_limit) != limit
             || path.split_once('?').is_some()
         {
             return Err(error("history request changes declared unfiltered scope"));
         }
         let expected = match &cursor {
-            None => format!("{path}?limit={limit}"),
-            Some(cursor) => format!("{path}?limit={limit}&{cursor_param}={}", escape(cursor)),
+            None => format!("{base}?limit={limit}"),
+            Some(cursor) => format!("{base}?limit={limit}&{cursor_param}={}", escape(cursor)),
         };
         if expected != target {
             return Err(error(
@@ -229,15 +273,26 @@ impl HistoryCompiler {
             self.walks.remove(&key);
         }
         if page == 1 && cursor.is_none() {
+            let mut sources = vec![governing];
+            let children = parent.as_ref().map(|(roster, r, _)| {
+                sources.extend(r.sources.iter().cloned());
+                Children {
+                    roster: roster.clone(),
+                    at: r.source_cut,
+                    remaining: r.wallets.clone(),
+                }
+            });
             self.walks.insert(
                 key.clone(),
                 Walk {
+                    wallets: crate::wallets::Roster::new(),
+                    children,
                     rows: Rows::default(),
                     id: walk_id.to_owned(),
                     next_page: 1,
                     next_cursor: None,
                     seen_cursors: BTreeSet::new(),
-                    sources: vec![governing],
+                    sources,
                     positions: BTreeMap::new(),
                     first_request_cut: env.seq.0,
                     attestations: view
@@ -258,7 +313,20 @@ impl HistoryCompiler {
         let Some(walk) = self.walks.get(&key) else {
             return Err(error("history starts after first page"));
         };
-        if walk.id != walk_id || walk.next_page != page || walk.next_cursor != cursor {
+        let valid_scope = match (&walk.children, parent) {
+            (None, None) => true,
+            (Some(c), Some((roster, r, id))) => {
+                c.roster == roster
+                    && c.at == r.source_cut
+                    && c.remaining.first_key_value().is_some_and(|(k, _)| k == id)
+            }
+            (None, Some(_)) | (Some(_), None) => false,
+        };
+        if !valid_scope
+            || walk.id != walk_id
+            || walk.next_page != page
+            || walk.next_cursor != cursor
+        {
             self.walks.remove(&key);
             return Err(error("broken history request cursor lineage"));
         }
@@ -276,9 +344,8 @@ impl HistoryCompiler {
                 walk_id: walk_id.to_owned(),
                 page,
                 cursor,
-                cursor_field: cursor_field.clone(),
-                eof_field: eof_field.clone(),
-                has_next_field: has_next_field.clone(),
+                pagination: endpoint.pagination.clone(),
+                roster: endpoint.extract_wallet_uuids,
                 source: doc.version().clone(),
                 position_inventory,
             },
@@ -458,6 +525,7 @@ impl HistoryCompiler {
                 self.complete.insert(
                     stream_key,
                     Completion {
+                        wallets: crate::wallets::Roster::new(),
                         rows,
                         id: walk_id,
                         sources: vec![governing.clone(), doc.version().clone()],
@@ -491,36 +559,84 @@ impl HistoryCompiler {
         }
         let value: Value =
             serde_json::from_slice(payload).map_err(|_| error("invalid history response JSON"))?;
-        let flag = |field: &Option<String>| -> Result<Option<bool>, DecodeError> {
-            match field {
-                None => Ok(None),
-                Some(name) => value
-                    .get(name)
-                    .and_then(Value::as_bool)
-                    .map(Some)
-                    .ok_or_else(|| error("history response missing declared pagination flag")),
+        if request.roster {
+            crate::wallets::add_page(&mut walk.wallets, &value).map_err(error)?;
+        }
+        let (finished, next) = match &request.pagination {
+            PaginationSpec::Cursor {
+                cursor_field,
+                eof_field,
+                has_next_field,
+                ..
+            } => {
+                let flag = |field: &Option<String>| {
+                    field
+                        .as_ref()
+                        .map(|k| {
+                            value.get(k).and_then(Value::as_bool).ok_or_else(|| {
+                                error("history response missing declared pagination flag")
+                            })
+                        })
+                        .transpose()
+                };
+                let eof = flag(eof_field)?;
+                let more = flag(has_next_field)?;
+                let next = match value.get(cursor_field) {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) if s.is_empty() => None,
+                    Some(Value::String(s)) => Some(s.clone()),
+                    _ => return Err(error("history response cursor has wrong type")),
+                };
+                if eof.is_some() && eof == more {
+                    self.withdraw(&(origin.clone(), account.clone(), channel.clone()));
+                    return Err(error("keeper continuation flags disagree"));
+                }
+                let finished = eof == Some(true)
+                    || more == Some(false)
+                    || (eof.is_none() && more.is_none() && next.is_none());
+                if !finished && next.is_none() {
+                    return Err(error(
+                        "history response has neither continuation nor explicit EOF",
+                    ));
+                }
+                (finished, next)
             }
+            PaginationSpec::PerAccountWallet {
+                cursor_path, limit, ..
+            } => {
+                let c = walk
+                    .children
+                    .as_mut()
+                    .ok_or_else(|| error("missing parent wallet walk"))?;
+                if self
+                    .complete
+                    .get(&c.roster)
+                    .is_none_or(|r| r.source_cut != c.at)
+                {
+                    return Err(error("wallet roster changed during traversal"));
+                }
+                let (_, unit) = c
+                    .remaining
+                    .first_key_value()
+                    .ok_or_else(|| error("unrequested wallet"))?;
+                let next = crate::wallets::next(
+                    &value,
+                    cursor_path,
+                    request.cursor.as_deref(),
+                    *limit,
+                    unit,
+                )
+                .map_err(error)?;
+                if next.is_none() {
+                    c.remaining.pop_first();
+                    walk.seen_cursors.clear();
+                }
+                (c.remaining.is_empty(), next)
+            }
+            PaginationSpec::Single
+            | PaginationSpec::Offset { .. }
+            | PaginationSpec::PageToken { .. } => return Err(error("unexpected history grammar")),
         };
-        let eof = flag(&request.eof_field)?;
-        let has_next = flag(&request.has_next_field)?;
-        let next = match value.get(&request.cursor_field) {
-            None | Some(Value::Null) => None,
-            Some(Value::String(s)) if s.is_empty() => None,
-            Some(Value::String(s)) => Some(s.clone()),
-            _ => return Err(error("history response cursor has wrong type")),
-        };
-        if eof.is_some() && eof == has_next {
-            self.withdraw(&(origin.clone(), account.clone(), channel.clone()));
-            return Err(error("keeper continuation flags disagree"));
-        }
-        let finished = eof == Some(true)
-            || has_next == Some(false)
-            || (eof.is_none() && has_next.is_none() && next.is_none());
-        if !finished && next.is_none() {
-            return Err(error(
-                "history response has neither continuation nor explicit EOF",
-            ));
-        }
         let doc = document("history-response", origin, account, channel, payload);
         for event in events {
             if let Event::PositionAttested {
@@ -573,6 +689,7 @@ impl HistoryCompiler {
                 self.complete.insert(
                     stream,
                     Completion {
+                        wallets: walk.wallets,
                         rows: walk.rows,
                         id: walk.id,
                         sources: walk.sources,
@@ -590,12 +707,17 @@ impl HistoryCompiler {
                 );
             }
         } else {
-            let next = next.expect("continuation checked");
-            if !walk.seen_cursors.insert(next.clone()) {
+            if next
+                .as_ref()
+                .is_some_and(|c| !walk.seen_cursors.insert(c.clone()))
+            {
                 return Err(error("history cursor cycle"));
             }
-            walk.next_page += 1;
-            walk.next_cursor = Some(next);
+            walk.next_page = walk
+                .next_page
+                .checked_add(1)
+                .ok_or_else(|| error("history page overflow"))?;
+            walk.next_cursor = next;
             self.walks.insert(key, walk);
         }
         emitted.insert(0, doc.into_account_event(origin, account));
@@ -676,10 +798,17 @@ impl HistoryCompiler {
             // this exact total and started after the complete report may
             // also carry its split balance coordinates. A self-contained
             // statement cannot lend coverage to a separate observation.
-            if let Some(summary)=view.summary_delivery(ledger) {
-                if histories.iter().all(|h| h.first_request_cut>summary.window.end.seq) {
-                    for row in std::iter::once(&summary.available).chain(summary.net_liquidation.as_ref()) {
-                        if let Some(s)=ledger.attestation_sources.get(&row.seq).filter(|s|s.digest==row.digest && view.retained_account_evidence(s).is_some()) {
+            if let Some(summary) = view.summary_delivery(ledger) {
+                if histories
+                    .iter()
+                    .all(|h| h.first_request_cut > summary.window.end.seq)
+                {
+                    for row in
+                        std::iter::once(&summary.available).chain(summary.net_liquidation.as_ref())
+                    {
+                        if let Some(s) = ledger.attestation_sources.get(&row.seq).filter(|s| {
+                            s.digest == row.digest && view.retained_account_evidence(s).is_some()
+                        }) {
                             sources.push(s.clone());
                         }
                     }
@@ -729,7 +858,8 @@ impl HistoryCompiler {
             // Never relabel a later independent enumeration as part of
             // an earlier history merely because both inventories were empty.
             if ledger.inventory_cut.is_some_and(|cut| {
-                cut > inventory.source_cut || (cut == inventory.source_cut && ledger.covered_inventory_cut == Some(cut))
+                cut > inventory.source_cut
+                    || (cut == inventory.source_cut && ledger.covered_inventory_cut == Some(cut))
             }) {
                 continue;
             }

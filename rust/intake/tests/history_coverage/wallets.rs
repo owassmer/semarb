@@ -1,0 +1,144 @@
+//! Real archived USD account, fill and transaction responses. Reconstruct
+//! only the original request grammar. Never promote that cash tie-out to a
+//! fee proof or an authenticated live account.
+use super::*;
+use serde_json::Value;
+const ACCOUNTS: &str = "/api/v3/brokerage/accounts";
+const FILLS: &str = "/api/v3/brokerage/orders/historical/fills";
+const TX: &str = "/v2/accounts/{uuid}/transactions";
+fn feed() -> Fold {
+    let mut f = Fold::new();
+    f.load_default_venue_terms().unwrap();
+    // The archived response requested 10 per page. Restore that very
+    // plan, not a purported 100-row request for the retained ten rows.
+    let mut profile: Value =
+        serde_json::from_slice(include_bytes!("../../../../rows/sources/coinbase.json")).unwrap();
+    let manifest = profile["terms"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|t| t["rule"]["kind"] == "feed_manifest")
+        .unwrap();
+    let transactions = manifest["rule"]["rest_endpoints"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|e| e["channel"] == "rest/transactions")
+        .unwrap();
+    transactions["pagination"]["limit"] = json!(10);
+    f.load_venue_terms_bytes(&serde_json::to_vec(&profile).unwrap())
+        .unwrap();
+    f
+}
+fn req(cut: u64, channel: &str, path: &str, walk: &str, limit: u32) -> Envelope {
+    frame(
+        cut,
+        "capture",
+        "history/request",
+        Direction::Out,
+        json!({"schema":1,"origin":"coinbase","channel":channel,"base_path":path,"target":format!("{path}?limit={limit}"),"cursor":null,"cursor_param":"cursor","limit":limit,"walk_id":walk,"page":1}),
+    )
+}
+fn body(cut: u64, channel: &str, v: &Value) -> Envelope {
+    frame(cut, "coinbase", channel, Direction::In, v.clone())
+}
+fn send(f: &mut Fold, env: Envelope) {
+    let seq = env.seq.0;
+    let o = f.take(&env);
+    assert!(
+        o.decode_error.is_none(),
+        "unreadable account evidence at {seq}"
+    );
+}
+fn fixture() -> Vec<Value> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../rows/evidence/fixtures/coinbase/account/usd_order_settlement.json");
+    let value: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    value["exchanges"].as_array().unwrap().clone()
+}
+fn start(f: &mut Fold, accounts: &Value) {
+    send(f, req(1, "rest/accounts", ACCOUNTS, "roster", 250));
+    send(f, body(2, "rest/accounts", accounts));
+}
+fn page(cut: u64, id: &str, i: usize, row: &Value) -> Envelope {
+    frame(
+        cut,
+        "capture",
+        "history/request",
+        Direction::Out,
+        json!({"schema":1,"origin":"coinbase","channel":"rest/transactions","base_path":TX,
+    "target":row["target"],"cursor":row["body"]["pagination"]["starting_after"],"cursor_param":"starting_after","limit":10,"walk_id":"history","page":i,"roster":"roster","wallet":id}),
+    )
+}
+fn ledger(f: &Fold) -> &view::AccountLedger {
+    f.view()
+        .account("coinbase", "coverage-control", &codec::num::usd_asset())
+        .unwrap()
+}
+#[test]
+fn all_wallet_pages_and_fills_bind_the_account_snapshot() {
+    let x = fixture();
+    let accounts = &x[1]["body"];
+    let wallet = accounts["accounts"][0]["uuid"].as_str().unwrap();
+    let mut f = feed();
+    start(&mut f, accounts);
+    for (i, tx) in x[4..].iter().enumerate() {
+        let n = u64::try_from(i).unwrap() * 2 + 3;
+        send(&mut f, page(n, wallet, i + 1, tx));
+        send(&mut f, body(n + 1, "rest/transactions", &tx["body"]));
+        assert!(ledger(&f).active_inception_completion.is_none());
+    }
+    send(&mut f, req(9, "rest/fills", FILLS, "fills", 100));
+    send(&mut f, body(10, "rest/fills", &x[3]["body"]));
+    let l = ledger(&f);
+    assert_eq!(l.postings.len(), 23);
+    assert!(matches!(
+        l.check_inception_cash(),
+        Verdict::Established { .. }
+    ));
+    assert_eq!(
+        l.inception_completions[&l.active_inception_completion.unwrap()].attestation_cut,
+        2
+    );
+    assert!(!matches!(
+        f.view()
+            .check_account_conservation("coinbase", "coverage-control"),
+        Verdict::Established { .. }
+    ));
+    send(&mut f, body(11, "rest/accounts", accounts));
+    assert!(!matches!(
+        ledger(&f).check_inception_cash(),
+        Verdict::Established { .. }
+    ));
+}
+#[test]
+fn no_partial_foreign_or_repeated_wallet_closes_the_roster() {
+    let x = fixture();
+    let mut accounts = x[1]["body"].clone();
+    let wallet = accounts["accounts"][0]["uuid"].as_str().unwrap().to_owned();
+    let mut other = accounts["accounts"][0].clone();
+    other["uuid"] = json!("zzzz");
+    other["currency"] = json!("EUR");
+    accounts["accounts"].as_array_mut().unwrap().push(other);
+    let mut f = feed();
+    start(&mut f, &accounts);
+    for (i, tx) in x[4..].iter().enumerate() {
+        let n = u64::try_from(i).unwrap() * 2 + 3;
+        send(&mut f, page(n, &wallet, i + 1, tx));
+        send(&mut f, body(n + 1, "rest/transactions", &tx["body"]));
+    }
+    send(&mut f, req(9, "rest/fills", FILLS, "fills", 100));
+    send(&mut f, body(10, "rest/fills", &x[3]["body"]));
+    assert!(ledger(&f).active_inception_completion.is_none());
+    assert!(f.take(&page(11, &wallet, 4, &x[4])).decode_error.is_some());
+    let mut f = feed();
+    start(&mut f, &accounts);
+    assert!(f.take(&page(3, "other", 1, &x[4])).decode_error.is_some());
+    let mut f = feed();
+    start(&mut f, &accounts);
+    send(&mut f, page(3, &wallet, 1, &x[4]));
+    assert!(f
+        .take(&body(4, "rest/transactions", &x[5]["body"]))
+        .decode_error
+        .is_some());
+}

@@ -164,7 +164,11 @@ fn live_issue_audit_does_not_reopen_market_segments() {
     cold.catch_up().unwrap();
     let (expected,comparisons)=cold.select().unwrap();
     assert!(expected.is_none());
-    assert!(!comparisons.is_empty());
+    let verdict = comparisons.last().expect("even a closed forecast has an audit");
+    assert_eq!(verdict["refused"], "no current forecast window");
+    assert_eq!(verdict["audited_issues"], 3);
+    assert_eq!(verdict["last_audited_issue"], 5);
+    assert_eq!(verdict["duplicate_receipts"], 1);
     let writer=TapeWriter::open_live(tape,TapeConfig::unbounded()).unwrap();
     let mut hot=desk::execution::ExecutionJournal::live(tape,None,None).unwrap();
     // Leave the signed model blobs in place but move every market and ledger

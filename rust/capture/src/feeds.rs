@@ -24,7 +24,7 @@ use std::fmt::Write as _;
 use std::io;
 use std::os::fd::BorrowedFd;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use codec::FRAME_KIND_HISTORY_COMPLETE;
@@ -132,46 +132,6 @@ mod discovery;
 mod symbols;
 use discovery::Discovery;
 pub use symbols::SymbolBus;
-
-/// Shared wallet UUID bus connecting `LiveDiscovery` account listings (`rest/accounts`) to the
-/// isolated `HistoryBackfill` per-wallet transaction traversal (`PerAccountWallet`).
-pub struct WalletBus {
-    uuids: RwLock<Vec<String>>,
-    seen: RwLock<BTreeSet<String>>,
-}
-
-impl Default for WalletBus {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl WalletBus {
-    pub fn new() -> Self {
-        Self {
-            uuids: RwLock::new(Vec::new()),
-            seen: RwLock::new(BTreeSet::new()),
-        }
-    }
-
-    pub fn add_uuid(&self, uuid: &str) {
-        if uuid.is_empty() {
-            return;
-        }
-        if let (Ok(mut list), Ok(mut seen)) = (self.uuids.write(), self.seen.write()) {
-            if seen.insert(uuid.to_owned()) {
-                list.push(uuid.to_owned());
-            }
-        }
-    }
-
-    pub fn snapshot(&self) -> Vec<String> {
-        match self.uuids.read() {
-            Ok(g) => g.clone(),
-            Err(_) => Vec::new(),
-        }
-    }
-}
 
 /// Deterministic symbol ownership assignment for a WebSocket worker connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -438,14 +398,6 @@ fn record_http_body(
     )
 }
 
-fn extract_nested_str<'a>(val: &'a Value, path: &[String]) -> Option<&'a str> {
-    let mut cur = val;
-    for key in path {
-        cur = cur.get(key.as_str())?;
-    }
-    cur.as_str().filter(|s| !s.is_empty())
-}
-
 fn extract_symbols_from_page(
     spec: &SymbolExtractSpec,
     val: &Value,
@@ -514,18 +466,6 @@ fn extract_symbols_from_page(
 
 fn status_accepted(status: u16, extra: &[u16]) -> bool {
     status == HTTP_OK_FRAME_KIND || extra.contains(&status)
-}
-
-fn substitute_uuid_template(template: &str, uuid: &str) -> String {
-    let mut out = String::with_capacity(template.len() + uuid.len());
-    let mut rest = template;
-    while let Some((before, after)) = rest.split_once("{uuid}") {
-        out.push_str(before);
-        out.push_str(uuid);
-        rest = after;
-    }
-    out.push_str(rest);
-    out
 }
 
 fn log_http_status_once(
@@ -937,7 +877,6 @@ pub(crate) fn run_rest_manifest_poller(
     creds: Arc<Credentials>,
     trust: Arc<TrustStore>,
     symbol_bus: Arc<SymbolBus>,
-    wallet_bus: Arc<WalletBus>,
     governor: Arc<RateGovernor>,
     governing: Arc<GoverningQueue>,
     catalog: Arc<details::Catalog>,
@@ -972,7 +911,6 @@ pub(crate) fn run_rest_manifest_poller(
         }
     }
     let mut genesis_done: Vec<bool> = vec![false; manifest.rest_endpoints.len()];
-    let mut wallet_genesis_done: BTreeSet<String> = BTreeSet::new();
     let mut fetched_historical_tickers: BTreeSet<String> = BTreeSet::new();
     let mut page_dedup = SemanticPageDedup::new();
     let mut err_log_seen: BTreeSet<(String, u16)> = BTreeSet::new();
@@ -980,6 +918,9 @@ pub(crate) fn run_rest_manifest_poller(
     let mut cycle: u64 = 0;
 
     while !stop.is_stopped() {
+        // A roster belongs to this cycle only; no page can nominate
+        // wallets before the complete parent list has closed.
+        let mut roster:Option<(String,intake::wallets::Roster)>=None;
         for (ep_idx, ep) in manifest.rest_endpoints.iter().enumerate() {
             if stop.is_stopped() {
                 return;
@@ -1052,15 +993,6 @@ pub(crate) fn run_rest_manifest_poller(
                         }
                     }
                 }
-                if ep.extract_wallet_uuids {
-                    if let Some(arr) = val.get("accounts").and_then(Value::as_array) {
-                        for acc in arr {
-                            if let Some(uuid) = acc.get("uuid").and_then(Value::as_str) {
-                                wallet_bus.add_uuid(uuid);
-                            }
-                        }
-                    }
-                }
                 if let Some(ref rl_path) = ep.live_rate_limit_path {
                     if let Some(rl) = extract_nested_u64(val, rl_path) {
                         let div = u64::from(ep.live_rate_limit_divisor.max(1));
@@ -1104,7 +1036,7 @@ pub(crate) fn run_rest_manifest_poller(
                         handle_page(&body, &val, 1);
                         ep_walk_completed = true;
                     }
-                    if ep.require_auth
+                    if ep.require_auth && status==200
                         && !account.is_empty()
                         && env_recorded_hosts.insert(host.to_owned())
                     {
@@ -1157,6 +1089,7 @@ pub(crate) fn run_rest_manifest_poller(
                     let mut seen_cursors: BTreeSet<String> = BTreeSet::new();
                     let mut page_num: usize = 0;
                     let mut walk_completed_cleanly = false;
+                    let mut wallets=intake::wallets::Roster::new();
                     loop {
                         if stop.is_stopped() {
                             return;
@@ -1222,6 +1155,9 @@ pub(crate) fn run_rest_manifest_poller(
                             Ok(v) => v,
                             Err(_) => break,
                         };
+                        if ep.require_auth && status==200 && !account.is_empty() && env_recorded_hosts.insert(host.to_owned()) {
+                            record_session_environment(&writer,&stop,stream_id,&origin,&account,host,true,&ep.channel);
+                        }
                         page_num += 1;
                         handle_page(&body, &val, page_num);
                         let eof_flag = match eof_field.as_deref() {
@@ -1274,6 +1210,7 @@ pub(crate) fn run_rest_manifest_poller(
                         {
                             return;
                         }
+                        if ep.extract_wallet_uuids && intake::wallets::add_page(&mut wallets,&val).is_err(){break;}
                         if page_eof {
                             walk_completed_cleanly = true;
                             if full_walk {
@@ -1290,6 +1227,7 @@ pub(crate) fn run_rest_manifest_poller(
                         }
                     }
                     ep_walk_completed = walk_completed_cleanly;
+                    if ep.extract_wallet_uuids && full_walk && ep_walk_completed && !wallets.is_empty(){roster=Some((history_walk_id,wallets));}
                 }
                 PaginationSpec::Offset {
                     limit,
@@ -1464,137 +1402,38 @@ pub(crate) fn run_rest_manifest_poller(
                         }
                     }
                 }
-                PaginationSpec::PerAccountWallet {
-                    path_template,
-                    cursor_param,
-                    cursor_path,
-                    limit,
-                    stamp_genesis,
-                } => {
-                    // Wait briefly on cycle 0 for `LiveDiscovery` lane's `rest/accounts` to publish
-                    // wallet UUIDs rather than sleeping a full poll interval.
-                    let mut wallets = wallet_bus.snapshot();
-                    if wallets.is_empty() && cycle == 0 {
-                        for _ in 0..20 {
-                            if stop.is_stopped() {
-                                return;
-                            }
-                            stop.sleep_interruptible(Duration::from_millis(250));
-                            wallets = wallet_bus.snapshot();
-                            if !wallets.is_empty() {
-                                break;
-                            }
-                        }
-                    }
-                    if wallets.is_empty() {
-                        continue;
-                    }
-                    let any_needs_genesis =
-                        wallets.iter().any(|u| !wallet_genesis_done.contains(u));
-                    let mut all_wallets_eof = true;
-                    for (w_idx, uuid) in wallets.iter().enumerate() {
-                        let is_last_wallet = w_idx + 1 == wallets.len();
-                        let full_walk = !wallet_genesis_done.contains(uuid);
-                        let base_path = substitute_uuid_template(path_template, uuid);
-                        let mut cursor: Option<String> = None;
-                        let mut seen_cursors: BTreeSet<String> = BTreeSet::new();
-                        let mut wallet_eof = false;
+                PaginationSpec::PerAccountWallet {path_template,cursor_param,cursor_path,limit,stamp_genesis} => {
+                    let Some((parent,wallets))=&roster else{continue};
+                    let walk_id=format!("{origin}:{stream_id}:{ep_idx}:{}",clock::now().wall_ns);
+                    let mut page=0usize;
+                    'wallet: for (i,(uuid,unit)) in wallets.iter().enumerate(){
+                        let Ok(base_path)=intake::wallets::target(path_template,uuid) else{break};
+                        let mut cursor:Option<String>=None;
+                        let mut seen=BTreeSet::new();
                         loop {
-                            if stop.is_stopped() {
-                                return;
-                            }
-                            let with_limit =
-                                append_query_param(&base_path, "limit", &limit.to_string());
-                            let target = match &cursor {
-                                Some(c) => append_query_param(
-                                    &with_limit,
-                                    cursor_param,
-                                    &percent_encode_query(c),
-                                ),
-                                None => with_limit,
+                            if stop.is_stopped(){return;}
+                            page+=1;
+                            let with_limit=append_query_param(&base_path,"limit",&limit.to_string());
+                            let target=match &cursor {
+                                Some(c)=>append_query_param(&with_limit,cursor_param,&percent_encode_query(c)),
+                                None=>with_limit,
                             };
-                            let Ok(hdrs) = sign_headers(
-                                &creds,
-                                &origin,
-                                "GET",
-                                host,
-                                &target,
-                                ep.require_auth,
-                            ) else {
-                                break;
-                            };
-                            let Ok(resp) = pool.get(
-                                &rate_key, priority, &governor, host, 443, &target, &hdrs, &trust,
-                                &stop,
-                            ) else {
-                                break;
-                            };
-                            let status = resp.status;
-                            if !status_accepted(status, &ep.accept_statuses) {
-                                log_http_status_once(
-                                    &mut err_log_seen,
-                                    &origin,
-                                    &ep.channel,
-                                    status,
-                                    &target,
-                                );
-                                break;
-                            }
-                            let Ok((_, body)) = gunzip_strict(resp) else {
-                                break;
-                            };
-                            let val = match serde_json::from_slice::<Value>(&body) {
-                                Ok(v) => v,
-                                Err(_) => break,
-                            };
-                            let next_cursor =
-                                extract_nested_str(&val, cursor_path).map(str::to_owned);
-                            let page_eof = next_cursor.is_none();
-                            // Stamp `FRAME_KIND_HISTORY_COMPLETE` strictly once ALL wallets in this
-                            // pass reach EOF cleanly (fail-closed if any wallet failed mid-walk!).
-                            let stamp_complete = *stamp_genesis
-                                && any_needs_genesis
-                                && is_last_wallet
-                                && page_eof
-                                && all_wallets_eof;
-                            let kind = if stamp_complete {
-                                FRAME_KIND_HISTORY_COMPLETE
-                            } else {
-                                status
-                            };
-                            if !record_http_body(
-                                &writer,
-                                &stop,
-                                stream_id,
-                                &origin,
-                                &ep.channel,
-                                &account,
-                                kind,
-                                body,
-                            ) {
-                                return;
-                            }
-                            if page_eof {
-                                wallet_eof = true;
-                                if full_walk {
-                                    wallet_genesis_done.insert(uuid.clone());
-                                }
-                                break;
-                            }
-                            if !full_walk {
-                                break;
-                            }
-                            match next_cursor {
-                                Some(c) if seen_cursors.insert(c.clone()) => cursor = Some(c),
-                                _ => break,
+                            let Ok(headers)=sign_headers(&creds,&origin,"GET",host,&target,ep.require_auth) else {break 'wallet};
+                            let request=json!({"schema":1,"origin":origin,"channel":ep.channel,"target":target,"base_path":path_template,"cursor":cursor,"cursor_param":cursor_param,"limit":limit,"walk_id":walk_id,"page":page,"wallet":uuid,"roster":parent});
+                            if !append_or_stop(&writer,&stop,Record::Frame{stream_id,origin:"capture".to_owned(),channel:"history/request".to_owned(),account:account.clone(),direction:Direction::Out,kind:1,payload:request.to_string().into_bytes()}){return;}
+                            let Ok(resp)=pool.get(&rate_key,priority,&governor,host,443,&target,&headers,&trust,&stop) else {break 'wallet};
+                            let status=resp.status;
+                            if status!=200 {log_http_status_once(&mut err_log_seen,&origin,&ep.channel,status,path_template);break 'wallet;}
+                            let Ok((_,body))=gunzip_strict(resp) else{break 'wallet};
+                            let continuation=serde_json::from_slice::<Value>(&body).map_err(|_|"invalid wallet response").and_then(|val|intake::wallets::next(&val,cursor_path,cursor.as_deref(),*limit,unit));
+                            let kind=if *stamp_genesis && i+1==wallets.len() && matches!(continuation,Ok(None)){FRAME_KIND_HISTORY_COMPLETE}else{status};
+                            if !record_http_body(&writer,&stop,stream_id,&origin,&ep.channel,&account,kind,body){return;}
+                            match continuation {
+                                Ok(Some(c)) if seen.insert(c.clone())=>cursor=Some(c),
+                                Ok(None)=>break,
+                                Ok(Some(_))|Err(_)=>break 'wallet,
                             }
                         }
-                        if !wallet_eof {
-                            all_wallets_eof = false;
-                        }
-                    }
-                    if any_needs_genesis && all_wallets_eof {
-                        genesis_done[ep_idx] = true;
                     }
                 }
             }
@@ -4070,7 +3909,6 @@ pub fn run_ibkr_flex_worker(
 mod tests {
     use super::{
         append_query_param, ends_with_bytes, flex_error_is_retryable, shard_of_symbol,
-        substitute_uuid_template,
     };
 
     #[test]
@@ -4112,7 +3950,7 @@ mod tests {
     #[test]
     fn template_and_suffix_helpers_are_exact() {
         assert_eq!(
-            substitute_uuid_template("/v2/accounts/{uuid}/transactions", "abc-123"),
+            intake::wallets::target("/v2/accounts/{uuid}/transactions", "abc-123").unwrap(),
             "/v2/accounts/abc-123/transactions"
         );
         assert!(ends_with_bytes("CFBTC_12102616_46000_YES", "_YES"));

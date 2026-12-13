@@ -714,7 +714,7 @@ impl PolicyContext {
             return Err("policy context differs from economic cut".into());
         }
         let continuation = feedback.continuation(desk.view());
-        if !self.issued || (self.issue().is_none() && self.trigger().is_none()) {
+        if !self.issued {
             let rows = if self.last_funding().is_some() || continuation.is_some() {
                 vec![json!({"decision":"hold", "cut":self.next, "refused":"no current forecast window",
                     "funding_seq":self.last_funding(), "continuation":continuation})]
@@ -739,6 +739,17 @@ impl PolicyContext {
         }
         let journal = self.journal.as_mut().ok_or("missing physical audit")?;
         journal.advance_comparisons(self.next, self.prefix)?;
+        // An expired action is no longer available, but its issue and the
+        // evidence it used still belong to this prefix. Never skip that audit
+        // just because no new order or balance change woke the reader.
+        if self.interests.latest().is_none() && self.interests.trigger.is_none() {
+            let rows = vec![json!({"decision":"hold", "cut":self.next,
+                "refused":"no current forecast window", "funding_seq":self.interests.last_funding,
+                "continuation":continuation, "audited_issues":journal.entries().len(),
+                "duplicate_receipts":journal.duplicates(),
+                "last_audited_issue":journal.entries().last().map(|entry| entry.issue.seq)})];
+            return Ok((None, rows));
+        }
         let pins = match self
             .verifier
             .as_ref()

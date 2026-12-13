@@ -277,8 +277,10 @@
       "rule": {
         "kind": "cash_history_streams",
         "supports_genesis_from_api": true,
+        "balance_stream": "rest/accounts",
         "required_streams": ["rest/transactions", "rest/fills"],
         "unfiltered_paths": {
+          "rest/transactions": "/v2/accounts/{uuid}/transactions",
           "rest/fills": "/api/v3/brokerage/orders/historical/fills",
           "rest/accounts": "/api/v3/brokerage/accounts"
         },
@@ -324,7 +326,7 @@
             "require_auth": true,
             "auth_only": true,
             "priority": "live_discovery",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 250, "has_next_field": "has_next", "full_walk_once": false, "stamp_genesis": false },
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 250, "has_next_field": "has_next", "full_walk_once": false, "stamp_genesis": true },
             "every_n_cycles": 1,
             "phase_offset": 0,
             "extract_wallet_uuids": true

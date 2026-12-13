@@ -1,6 +1,9 @@
 //! Controls for the production request-lineage compiler, using the real published PMUS grammar.
 //! The records are constructed controls, not claimed observations from a private live account.
 
+#[path = "history_coverage/wallets.rs"]
+mod wallets;
+
 use exact::certificate::{RejectReason, Verdict};
 use intake::Fold;
 use serde_json::json;

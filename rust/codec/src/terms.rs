@@ -754,7 +754,9 @@ fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
                 })?;
                 required_streams.push(s.to_owned());
             }
+            let balance_stream=obj.get("balance_stream").map(|v|v.as_str().filter(|s| !s.is_empty() && supports_genesis_from_api).map(str::to_owned).ok_or_else(||DecodeError::new(origin,"venue/terms","invalid account history anchor"))).transpose()?;
             Ok(VenueTermRule::CashHistoryStreams(CashHistorySpec {
+                balance_stream,
                 supports_genesis_from_api,
                 required_streams,
                 unfiltered_paths: match obj.get("unfiltered_paths") {
