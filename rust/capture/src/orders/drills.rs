@@ -2064,6 +2064,16 @@ fn an_order_request_reaches_the_venue_as_the_wire_its_terms_state() {
     assert_eq!((method.as_str(), target.as_str()), ("POST", by_hand["target"].as_str().expect("target")));
     assert_eq!(body, by_hand["body"]);
 
+    // A decision cites a cut of the tape. One that cites a cut the tape has not reached was not
+    // made on this tape's state and is refused; nothing is sent for it.
+    let mut ahead = enter("ahead", b"KXKA");
+    ahead.decision = Some(view::DecisionRef { tape: [7; 32], seq: u64::MAX, cut: u64::MAX, sha256: [9; 32], leg: 0 });
+    assert_eq!(
+        send(&ahead).expect_err("a later cut").to_string(),
+        "submission refused: decision_cites_a_later_cut"
+    );
+    assert!(at_venue.try_recv().is_err());
+
     // A listing the venue has not declared is not an order, and nothing is sent for it.
     assert_eq!(
         send(&enter("undeclared", b"KXNONE")).expect_err("no such listing").to_string(),

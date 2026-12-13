@@ -1262,7 +1262,6 @@ pub fn wire_request(view: &View, request: &OrderRequest, local: &Local) -> Resul
             "sha256": decision.sha256,
             "leg": decision.leg,
         });
-        wire["evidence_seqs"] = json!([decision.seq]);
     }
     Ok(wire)
 }
@@ -1537,6 +1536,14 @@ pub fn admit(view: &View, req: &Value, local: &Local) -> Result<Admitted, Refusa
         }
     };
 
+    // A decision is made on a state the tape already holds: the cut it cites is at or before
+    // the cut this order is read at. Whether the digest it cites is the chain's at that cut is
+    // for the audit, which replays to it.
+    if let Some(cited) = req.get("decision") {
+        if !cited["cut"].as_u64().is_some_and(|cut| cut <= view.cut_u64()) {
+            return Err(Refusal::recorded(account, "decision_cites_a_later_cut"));
+        }
+    }
     if resolved_host.is_empty() {
         return Err(Refusal::recorded(account, "missing_order_host"));
     }
@@ -1955,18 +1962,11 @@ fn handle_order(
         deadline_monotonic_ns: deadline_mono,
         payload: intent_meta,
     };
-    let append = match req.get("decision") {
-        Some(cited) => {
-            let Some(seq) = cited["seq"].as_u64() else {
-                let _ = pending.reply(false, "invalid_decision_link");
-                return;
-            };
-            writer.append_intent_with_decision(intent, &evidence_seqs, Seq(seq))
-        }
-        None => writer
-            .append_durable_with_deps(intent, &evidence_seqs)
-            .map(Some),
-    };
+    // An intent that cites a decision is written like any other. What a citation must satisfy
+    // was settled in the reading that admitted the order.
+    let append = writer
+        .append_durable_with_deps(intent, &evidence_seqs)
+        .map(Some);
     let intent_seq = match append {
         Ok(Some(env)) => env.seq.0,
         Ok(None) => {
