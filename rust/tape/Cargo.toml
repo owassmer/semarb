@@ -6,7 +6,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
-rustix = { version = "1", features = ["fs", "time", "net", "event"] }
+rustix = { version = "1", features = ["fs", "time", "net", "event", "mm", "thread"] }
 zstd = "0.14"
 sha2 = "0.10"
 
@@ -15,10 +15,10 @@ sha2 = "0.10"
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
 
-# The workspace's table (`rust/Cargo.toml`) but for one thing. Reading the continuous clock on
-# macOS is one call that is not safe Rust, so `unsafe_code` is denied, which lets that one
-# function allow it, and not forbidden, which would let nothing. No other item of this crate
-# allows it.
+# The workspace's table (`rust/Cargo.toml`) but for two things. Reading the continuous clock on
+# macOS is one call that is not safe Rust, and `shm` maps a file shared with other processes.
+# So `unsafe_code` is denied, which lets that one function and that one module allow it, and
+# not forbidden, which would let nothing. No other item of this crate allows it.
 [lints.rust]
 unsafe_code = "deny"
 

@@ -1,0 +1,662 @@
+//! Shared memory between the one process that writes the world and the processes that read it.
+//!
+//! [`RingWriter`] publishes each sequenced record once, in order, into a file-backed circular
+//! region. Any number of [`RingReader`]s in other processes map the same file read-only and
+//! follow it at their own pace. The writer never waits for a reader and never learns that one
+//! exists. A reader that falls further behind than the region holds is told exactly which
+//! sequence numbers it did not see ([`Next::Overrun`]) and continues from the present; nothing is
+//! skipped silently and nothing blocks.
+//!
+//! The bytes of a record are opaque here: this crate carries them and cannot read their meaning.
+#![allow(unsafe_code)]
+
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+use std::ptr::NonNull;
+use std::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
+
+use rustix::mm::{mmap, munmap, MapFlags, ProtFlags};
+
+const MAGIC: u64 = u64::from_le_bytes(*b"SEMRING1");
+/// The header occupies the first page; records start on the second.
+const HEADER: usize = 4096;
+/// Record prefix: payload length (`u32`), zero (`u32`), sequence number (`u64`).
+const PREFIX: u64 = 16;
+
+fn invalid(reason: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, reason.to_owned())
+}
+
+fn to_usize(value: u64) -> io::Result<usize> {
+    usize::try_from(value).map_err(|_| invalid("offset exceeds the address space"))
+}
+
+fn to_u64(value: usize) -> u64 {
+    u64::try_from(value).expect("usize fits u64")
+}
+
+fn pad8(len: u64) -> Option<u64> {
+    len.checked_add(7).map(|n| n & !7)
+}
+
+/// A shared mapping of a whole file, unmapped on drop.
+struct Map {
+    base: NonNull<u8>,
+    len: usize,
+}
+
+// The mapping is plain shared bytes. Every access goes through atomics or through copies that
+// the ring's validation makes safe to discard; no reference into it outlives a call.
+unsafe impl Send for Map {}
+
+impl Map {
+    fn of(file: &File, len: usize, writable: bool) -> io::Result<Self> {
+        if len == 0 {
+            return Err(invalid("empty shared region"));
+        }
+        let prot = if writable {
+            ProtFlags::READ | ProtFlags::WRITE
+        } else {
+            ProtFlags::READ
+        };
+        // SAFETY: a fresh shared mapping of `len` bytes of an open file at an address the kernel
+        // chooses; it aliases no Rust object.
+        let ptr = unsafe { mmap(std::ptr::null_mut(), len, prot, MapFlags::SHARED, file, 0) }
+            .map_err(io::Error::from)?;
+        let base = NonNull::new(ptr.cast::<u8>()).ok_or_else(|| invalid("null mapping"))?;
+        Ok(Self { base, len })
+    }
+
+    fn atomic_u64(&self, offset: usize) -> &AtomicU64 {
+        assert!(offset % 8 == 0 && offset + 8 <= self.len);
+        // SAFETY: in bounds and 8-aligned (the mapping is page-aligned). The word is only ever
+        // accessed atomically, by this process and by the others that map the file.
+        unsafe { &*self.base.as_ptr().add(offset).cast::<AtomicU64>() }
+    }
+
+    fn atomic_u32(&self, offset: usize) -> &AtomicU32 {
+        assert!(offset % 4 == 0 && offset + 4 <= self.len);
+        // SAFETY: as `atomic_u64`, for a 4-aligned word.
+        unsafe { &*self.base.as_ptr().add(offset).cast::<AtomicU32>() }
+    }
+
+    /// Copy `out.len()` bytes starting at `offset` in the region. The bytes may be changing
+    /// under a concurrent writer; the caller validates what it copied before it uses it.
+    fn copy_out(&self, offset: usize, out: &mut [u8]) {
+        assert!(offset <= self.len && out.len() <= self.len - offset);
+        // SAFETY: in bounds; `out` is a distinct local buffer. A racing write can only make the
+        // copied bytes meaningless, which the ring's head check detects.
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.base.as_ptr().add(offset), out.as_mut_ptr(), out.len());
+        }
+    }
+
+    fn copy_in(&self, offset: usize, bytes: &[u8]) {
+        assert!(offset <= self.len && bytes.len() <= self.len - offset);
+        // SAFETY: in bounds of a writable mapping this process created; the single writer is
+        // the only one that stores here.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.base.as_ptr().add(offset), bytes.len());
+        }
+    }
+}
+
+impl Drop for Map {
+    fn drop(&mut self) {
+        // SAFETY: the mapping this value created, unmapped exactly once.
+        let _ = unsafe { munmap(self.base.as_ptr().cast(), self.len) };
+    }
+}
+
+// Header words, by byte offset.
+const H_MAGIC: usize = 0;
+const H_CAPACITY: usize = 8;
+const H_WRITER: usize = 16;
+/// Even while (`H_HEAD`, `H_NEXT`) are a consistent pair, odd while the writer changes them.
+const H_LOCK: usize = 24;
+const H_HEAD: usize = 32;
+const H_NEXT: usize = 40;
+/// Bumped on every publication; readers sleep on it.
+const H_WAKE: usize = 48;
+/// The oldest record still whole in the region: its offset and its sequence number, a
+/// consistent pair under the same lock word as (`H_HEAD`, `H_NEXT`).
+const H_TAIL: usize = 56;
+const H_TAIL_SEQ: usize = 64;
+/// How far the writer has written or is about to write. It is stored before the first byte of
+/// a record is written, so the bytes at an offset are a record's own exactly while this is no
+/// more than one region past that offset. A reader checks it after copying, and that check is
+/// what makes a copied record whole: no assumption about how fast either side runs.
+const H_FRONT: usize = 72;
+
+#[cfg(target_os = "linux")]
+fn wake_all(word: &AtomicU32) {
+    use rustix::thread::futex;
+    let _ = futex::wake(word, futex::Flags::empty(), u32::MAX);
+}
+#[cfg(not(target_os = "linux"))]
+fn wake_all(_word: &AtomicU32) {}
+
+#[cfg(target_os = "linux")]
+fn sleep_until_changed(word: &AtomicU32, seen: u32) {
+    use rustix::thread::futex;
+    // Returns at once if the word already differs, and on any wake or signal.
+    let _ = futex::wait(word, futex::Flags::empty(), seen, None);
+}
+#[cfg(not(target_os = "linux"))]
+fn sleep_until_changed(word: &AtomicU32, seen: u32) {
+    while word.load(Ordering::Acquire) == seen {
+        std::thread::yield_now();
+    }
+}
+
+/// The one writer of a ring.
+pub struct RingWriter {
+    map: Map,
+    capacity: u64,
+    head: u64,
+    next: u64,
+    tail: u64,
+    tail_seq: u64,
+}
+
+impl RingWriter {
+    /// Create (or replace) the ring at `path` holding `capacity` bytes of records, whose first
+    /// record will carry sequence number `first`. `writer` identifies this writer's run, so a
+    /// reader attached to an earlier writer's ring can tell that it was replaced.
+    pub fn create(path: &Path, capacity: u64, writer: u64, first: u64) -> io::Result<Self> {
+        if capacity < 4096 || capacity % 8 != 0 {
+            return Err(invalid("ring capacity must be a multiple of 8, at least one page"));
+        }
+        let staging = path.with_extension("ring.new");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&staging)?;
+        let len = to_u64(HEADER)
+            .checked_add(capacity)
+            .ok_or_else(|| invalid("ring size overflow"))?;
+        file.set_len(len)?;
+        let map = Map::of(&file, to_usize(len)?, true)?;
+        map.atomic_u64(H_CAPACITY).store(capacity, Ordering::Release);
+        map.atomic_u64(H_WRITER).store(writer, Ordering::Release);
+        map.atomic_u64(H_LOCK).store(0, Ordering::Release);
+        map.atomic_u64(H_HEAD).store(0, Ordering::Release);
+        map.atomic_u64(H_NEXT).store(first, Ordering::Release);
+        map.atomic_u64(H_TAIL).store(0, Ordering::Release);
+        map.atomic_u64(H_TAIL_SEQ).store(first, Ordering::Release);
+        map.atomic_u64(H_FRONT).store(0, Ordering::Release);
+        map.atomic_u64(H_MAGIC).store(MAGIC, Ordering::Release);
+        // Readers open by name: the complete header is in place before the name exists.
+        std::fs::rename(&staging, path)?;
+        Ok(Self {
+            map,
+            capacity,
+            head: 0,
+            next: first,
+            tail: 0,
+            tail_seq: first,
+        })
+    }
+
+    /// The sequence number the next published record must carry.
+    pub fn next_seq(&self) -> u64 {
+        self.next
+    }
+
+    /// The largest payload one record can carry: the region, less the record's prefix.
+    pub fn max_payload(&self) -> u64 {
+        self.capacity - PREFIX
+    }
+
+    fn write_wrapped(&self, at: u64, bytes: &[u8]) -> io::Result<()> {
+        let start = to_usize(at % self.capacity)?;
+        let room = to_usize(self.capacity)? - start;
+        let first = bytes.len().min(room);
+        self.map.copy_in(HEADER + start, &bytes[..first]);
+        self.map.copy_in(HEADER, &bytes[first..]);
+        Ok(())
+    }
+
+    /// Where the oldest whole record starts once the region has been written up to `head`.
+    fn tail_after(&self, head: u64) -> io::Result<(u64, u64)> {
+        let (mut tail, mut tail_seq) = (self.tail, self.tail_seq);
+        while head - tail > self.capacity {
+            let mut prefix = [0u8; 16];
+            let start = to_usize(tail % self.capacity)?;
+            let room = to_usize(self.capacity)? - start;
+            let first = prefix.len().min(room);
+            let (a, b) = prefix.split_at_mut(first);
+            self.map.copy_out(HEADER + start, a);
+            self.map.copy_out(HEADER, b);
+            let len = u64::from(u32::from_le_bytes(prefix[..4].try_into().expect("four bytes")));
+            let size = PREFIX + pad8(len).ok_or_else(|| invalid("record size overflow"))?;
+            tail += size;
+            tail_seq += 1;
+        }
+        Ok((tail, tail_seq))
+    }
+
+    /// Publish one record. `seq` must be exactly [`Self::next_seq`].
+    pub fn publish(&mut self, seq: u64, payload: &[u8]) -> io::Result<()> {
+        if seq != self.next {
+            return Err(invalid("ring records are published in sequence"));
+        }
+        let len = to_u64(payload.len());
+        if len > self.max_payload() {
+            return Err(invalid("record exceeds the ring"));
+        }
+        let size = PREFIX + pad8(len).ok_or_else(|| invalid("record size overflow"))?;
+        let mut prefix = [0u8; 16];
+        prefix[..4].copy_from_slice(
+            &u32::try_from(len)
+                .map_err(|_| invalid("record length exceeds u32"))?
+                .to_le_bytes(),
+        );
+        prefix[8..].copy_from_slice(&seq.to_le_bytes());
+        let head = self
+            .head
+            .checked_add(size)
+            .ok_or_else(|| invalid("ring offset overflow"))?;
+        let next = seq
+            .checked_add(1)
+            .ok_or_else(|| invalid("sequence overflow"))?;
+        // First say what is about to stop being a record: the front moves to where this record
+        // will end, and the oldest whole record becomes the first one its bytes do not reach.
+        // (Their lengths are read from the region before anything is written over them.)
+        let (tail, tail_seq) = self.tail_after(head)?;
+        let lock = self.map.atomic_u64(H_LOCK);
+        let version = lock.load(Ordering::Relaxed);
+        lock.store(version.wrapping_add(1), Ordering::Release);
+        self.map.atomic_u64(H_TAIL).store(tail, Ordering::Release);
+        self.map.atomic_u64(H_TAIL_SEQ).store(tail_seq, Ordering::Release);
+        lock.store(version.wrapping_add(2), Ordering::Release);
+        self.map.atomic_u64(H_FRONT).store(head, Ordering::SeqCst);
+        // Every byte written below is written after the front is visible to every reader.
+        fence(Ordering::SeqCst);
+        self.write_wrapped(self.head, &prefix)?;
+        self.write_wrapped(self.head + PREFIX, payload)?;
+        // Then say the record exists.
+        lock.store(version.wrapping_add(3), Ordering::Release);
+        self.map.atomic_u64(H_HEAD).store(head, Ordering::Release);
+        self.map.atomic_u64(H_NEXT).store(next, Ordering::Release);
+        lock.store(version.wrapping_add(4), Ordering::Release);
+        self.head = head;
+        self.next = next;
+        self.tail = tail;
+        self.tail_seq = tail_seq;
+        let wake = self.map.atomic_u32(H_WAKE);
+        wake.fetch_add(1, Ordering::Release);
+        wake_all(wake);
+        Ok(())
+    }
+}
+
+/// What a reader found at its cursor.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Next {
+    /// One record, with this sequence number, now in the caller's buffer.
+    Record { seq: u64 },
+    /// The reader has everything published so far.
+    Idle,
+    /// The writer overwrote records before this reader took them: sequence numbers `from` up to
+    /// but not including `to` were not delivered. The cursor is at `to`.
+    Overrun { from: u64, to: u64 },
+}
+
+/// One reader of a ring, in any process.
+pub struct RingReader {
+    map: Map,
+    capacity: u64,
+    writer: u64,
+    pos: u64,
+    expect: u64,
+}
+
+impl RingReader {
+    /// Attach at the oldest record the ring still holds: the first record delivered is that
+    /// one, and [`Self::cut`] says which it is.
+    pub fn open_retained(path: &Path) -> io::Result<Self> {
+        let mut reader = Self::open(path)?;
+        let (tail, tail_seq) = reader.retained();
+        reader.pos = tail;
+        reader.expect = tail_seq;
+        Ok(reader)
+    }
+
+    /// A consistent (`tail`, `tail_seq`) pair.
+    fn retained(&self) -> (u64, u64) {
+        let lock = self.map.atomic_u64(H_LOCK);
+        loop {
+            let before = lock.load(Ordering::Acquire);
+            if before % 2 == 1 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let tail = self.map.atomic_u64(H_TAIL).load(Ordering::Acquire);
+            let tail_seq = self.map.atomic_u64(H_TAIL_SEQ).load(Ordering::Acquire);
+            if lock.load(Ordering::Acquire) == before {
+                return (tail, tail_seq);
+            }
+        }
+    }
+
+    /// Attach at the present: the first record delivered is the next one published.
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let file = OpenOptions::new().read(true).open(path)?;
+        let len = to_usize(file.metadata()?.len())?;
+        if len <= HEADER {
+            return Err(invalid("not a ring"));
+        }
+        let map = Map::of(&file, len, false)?;
+        if map.atomic_u64(H_MAGIC).load(Ordering::Acquire) != MAGIC {
+            return Err(invalid("not a ring"));
+        }
+        let capacity = map.atomic_u64(H_CAPACITY).load(Ordering::Acquire);
+        if to_u64(len - HEADER) != capacity {
+            return Err(invalid("ring size differs from its header"));
+        }
+        let writer = map.atomic_u64(H_WRITER).load(Ordering::Acquire);
+        let mut reader = Self {
+            map,
+            capacity,
+            writer,
+            pos: 0,
+            expect: 0,
+        };
+        let (head, next) = reader.published();
+        reader.pos = head;
+        reader.expect = next;
+        Ok(reader)
+    }
+
+    /// The writer's run identity, as given to [`RingWriter::create`].
+    pub fn writer(&self) -> u64 {
+        self.writer
+    }
+
+    /// The sequence number of the next record this reader will deliver.
+    pub fn cut(&self) -> u64 {
+        self.expect
+    }
+
+    /// The writer's exclusive cut: one past the last sequence number published.
+    pub fn publisher_cut(&self) -> u64 {
+        self.published().1
+    }
+
+    /// A consistent (`head`, `next`) pair.
+    fn published(&self) -> (u64, u64) {
+        let lock = self.map.atomic_u64(H_LOCK);
+        loop {
+            let before = lock.load(Ordering::Acquire);
+            if before % 2 == 1 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let head = self.map.atomic_u64(H_HEAD).load(Ordering::Acquire);
+            let next = self.map.atomic_u64(H_NEXT).load(Ordering::Acquire);
+            if lock.load(Ordering::Acquire) == before {
+                return (head, next);
+            }
+        }
+    }
+
+    fn read_wrapped(&self, at: u64, out: &mut [u8]) -> io::Result<()> {
+        let start = to_usize(at % self.capacity)?;
+        let room = to_usize(self.capacity)? - start;
+        let first = out.len().min(room);
+        let (a, b) = out.split_at_mut(first);
+        self.map.copy_out(HEADER + start, a);
+        self.map.copy_out(HEADER, b);
+        Ok(())
+    }
+
+    fn overrun(&mut self) -> Next {
+        let (head, next) = self.published();
+        let from = self.expect;
+        self.pos = head;
+        self.expect = next;
+        Next::Overrun { from, to: next }
+    }
+
+    /// Whether the bytes from this reader's cursor on are still the records that were there:
+    /// the writer has not written, and is not about to write, more than one region past it.
+    fn intact(&self) -> bool {
+        self.map.atomic_u64(H_FRONT).load(Ordering::SeqCst) - self.pos <= self.capacity
+    }
+
+    /// Take the next record into `buf`, without waiting.
+    pub fn next(&mut self, buf: &mut Vec<u8>) -> io::Result<Next> {
+        let (head, _) = self.published();
+        let behind = head
+            .checked_sub(self.pos)
+            .ok_or_else(|| invalid("ring head moved backwards"))?;
+        if behind == 0 {
+            return Ok(Next::Idle);
+        }
+        if !self.intact() {
+            return Ok(self.overrun());
+        }
+        let mut prefix = [0u8; 16];
+        self.read_wrapped(self.pos, &mut prefix)?;
+        let len = u64::from(u32::from_le_bytes(prefix[..4].try_into().expect("four bytes")));
+        let seq = u64::from_le_bytes(prefix[8..].try_into().expect("eight bytes"));
+        let size = match pad8(len) {
+            Some(padded) if len <= self.capacity - PREFIX => PREFIX + padded,
+            Some(_) | None => 0,
+        };
+        if size != 0 && size <= behind {
+            buf.clear();
+            buf.resize(to_usize(len)?, 0);
+            self.read_wrapped(self.pos + PREFIX, buf)?;
+        }
+        // Only now is it known whether those bytes were the record. The writer moves the front
+        // before it writes a byte, so if the front is still within one region of the cursor
+        // after the copy, nothing copied was written over.
+        fence(Ordering::SeqCst);
+        if !self.intact() {
+            return Ok(self.overrun());
+        }
+        if size == 0 || size > behind {
+            return Err(invalid("malformed ring record"));
+        }
+        if seq != self.expect {
+            return Err(invalid("ring record out of sequence"));
+        }
+        self.pos += size;
+        self.expect = seq
+            .checked_add(1)
+            .ok_or_else(|| invalid("sequence overflow"))?;
+        Ok(Next::Record { seq })
+    }
+
+    /// Take the next record into `buf`, sleeping until one is published.
+    pub fn wait(&mut self, buf: &mut Vec<u8>) -> io::Result<Next> {
+        loop {
+            let seen = self.map.atomic_u32(H_WAKE).load(Ordering::Acquire);
+            match self.next(buf)? {
+                Next::Idle => sleep_until_changed(self.map.atomic_u32(H_WAKE), seen),
+                found @ (Next::Record { .. } | Next::Overrun { .. }) => return Ok(found),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("semarb-shm-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch");
+        dir.join("bus.ring")
+    }
+
+    #[test]
+    fn a_reader_takes_every_record_in_order_across_the_wrap() {
+        let path = scratch("order");
+        let mut writer = RingWriter::create(&path, 4096, 7, 100).expect("create");
+        let mut reader = RingReader::open(&path).expect("open");
+        assert_eq!((reader.writer(), reader.cut()), (7, 100));
+        let mut buf = Vec::new();
+        assert_eq!(reader.next(&mut buf).expect("idle"), Next::Idle);
+        // 600 records of 1..=40 bytes through a 4096-byte region wrap it many times; the reader
+        // stays within one region of the writer by reading as it goes.
+        for i in 0..600u64 {
+            let seq = 100 + i;
+            let payload: Vec<u8> = (0..=(i % 40)).map(|b| u8::try_from((seq + b) % 251).expect("byte")).collect();
+            writer.publish(seq, &payload).expect("publish");
+            assert_eq!(reader.next(&mut buf).expect("record"), Next::Record { seq });
+            assert_eq!(buf, payload);
+        }
+        assert_eq!(reader.next(&mut buf).expect("idle"), Next::Idle);
+        assert_eq!(reader.cut(), 700);
+        assert_eq!(reader.publisher_cut(), 700);
+        assert!(writer.publish(702, b"gap").is_err(), "a skipped sequence number is refused");
+    }
+
+    #[test]
+    fn a_lapped_reader_is_told_exactly_what_it_missed_and_resumes_at_the_present() {
+        let path = scratch("overrun");
+        let mut writer = RingWriter::create(&path, 4096, 1, 0).expect("create");
+        let mut reader = RingReader::open(&path).expect("open");
+        let mut buf = Vec::new();
+        writer.publish(0, &[1; 100]).expect("publish");
+        assert_eq!(reader.next(&mut buf).expect("first"), Next::Record { seq: 0 });
+        // 200 records of 120 bytes each are 24,000 bytes: more than five regions.
+        for seq in 1..=200u64 {
+            writer.publish(seq, &[2; 100]).expect("publish");
+        }
+        assert_eq!(
+            reader.next(&mut buf).expect("overrun"),
+            Next::Overrun { from: 1, to: 201 }
+        );
+        assert_eq!(reader.next(&mut buf).expect("idle"), Next::Idle);
+        writer.publish(201, b"present").expect("publish");
+        assert_eq!(reader.next(&mut buf).expect("present"), Next::Record { seq: 201 });
+        assert_eq!(buf, b"present");
+    }
+
+    #[test]
+    fn a_reader_attached_at_the_oldest_retained_record_takes_everything_the_ring_still_holds() {
+        let path = scratch("retained");
+        let mut writer = RingWriter::create(&path, 4096, 1, 50).expect("create");
+        let mut buf = Vec::new();
+        // Before anything wrapped, the oldest retained record is the ring's first.
+        for seq in 50..53u64 {
+            writer.publish(seq, &seq.to_le_bytes()).expect("publish");
+        }
+        let mut early = RingReader::open_retained(&path).expect("open");
+        assert_eq!(early.cut(), 50);
+        for seq in 50..53u64 {
+            assert_eq!(early.next(&mut buf).expect("record"), Next::Record { seq });
+            assert_eq!(buf, seq.to_le_bytes());
+        }
+        assert_eq!(early.next(&mut buf).expect("idle"), Next::Idle);
+        // 300 more records of 120 bytes (a 16-byte prefix, and 100 bytes padded to 104) wrap
+        // the 4096-byte region many times. Three records of 24 bytes and 300 of 120 end at
+        // byte 36,072; the oldest record still whole starts at the first record boundary at or
+        // after 36,072 - 4,096 = 31,976.
+        for seq in 53..353u64 {
+            writer.publish(seq, &[u8::try_from(seq % 251).expect("byte"); 100]).expect("publish");
+        }
+        let oldest = (31_976u64 - 72).div_ceil(120) + 53;
+        let mut late = RingReader::open_retained(&path).expect("open");
+        assert_eq!(late.cut(), oldest);
+        for seq in oldest..353 {
+            assert_eq!(late.next(&mut buf).expect("record"), Next::Record { seq });
+            assert_eq!(buf, [u8::try_from(seq % 251).expect("byte"); 100]);
+        }
+        assert_eq!(late.next(&mut buf).expect("idle"), Next::Idle);
+        assert_eq!(353 - oldest, 34, "a 4096-byte region holds 34 whole records of 120 bytes");
+    }
+
+    /// The bytes record `seq` carries: a length and a content that both follow from `seq`, so a
+    /// record delivered with any byte of another record in it is seen to be wrong.
+    fn body(seq: u64) -> Vec<u8> {
+        let len = 1 + (seq * 7919) % 3000;
+        (0..len).map(|i| u8::try_from((seq * 31 + i) % 251).expect("byte")).collect()
+    }
+
+    #[test]
+    fn a_reader_the_writer_keeps_lapping_is_never_handed_a_record_that_was_written_over() {
+        // A region that holds one to a few records, a writer that never pauses, and a reader
+        // that is lapped over and over while it is in the middle of copying. Every record it is
+        // handed must be whole, and every record it is not handed must be counted as missed.
+        let path = scratch("torn");
+        let total = 200_000u64;
+        let mut writer = RingWriter::create(&path, 4096, 1, 0).expect("create");
+        let mut reader = RingReader::open(&path).expect("open");
+        let (taken, missed) = std::thread::scope(|scope| {
+            let reading = scope.spawn(move || {
+                let mut buf = Vec::new();
+                let (mut taken, mut missed) = (0u64, 0u64);
+                while reader.cut() < total {
+                    match reader.next(&mut buf).expect("a ring read") {
+                        Next::Record { seq } => {
+                            assert!(buf == body(seq), "record {seq} was handed over torn");
+                            taken += 1;
+                        }
+                        Next::Overrun { from, to } => missed += to - from,
+                        Next::Idle => std::thread::yield_now(),
+                    }
+                }
+                (taken, missed)
+            });
+            for seq in 0..total {
+                writer.publish(seq, &body(seq)).expect("publish");
+            }
+            reading.join().expect("reader thread")
+        });
+        assert_eq!(taken + missed, total);
+        assert!(taken > 0, "the reader took nothing: the control did not exercise a read");
+    }
+
+    #[test]
+    fn a_reader_in_another_thread_sleeps_until_published_and_sees_the_same_bytes() {
+        let path = scratch("wait");
+        let mut writer = RingWriter::create(&path, 1 << 16, 1, 0).expect("create");
+        let mut reader = RingReader::open(&path).expect("open");
+        // The writer here keeps within the ring of the reader by looking at how far the reader
+        // has got, not by guessing how long the reader takes: the property under test is that a
+        // sleeping reader is woken and sees the bytes, and a lapped reader is another test.
+        let taken = std::sync::Arc::new(AtomicU64::new(0));
+        let progress = std::sync::Arc::clone(&taken);
+        let consumer = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut sum = 0u64;
+            let mut seen = 0u64;
+            while seen < 5_000 {
+                match reader.wait(&mut buf).expect("wait") {
+                    Next::Record { seq } => {
+                        assert_eq!(seq, seen);
+                        assert_eq!(buf.len(), usize::try_from(seq % 97).expect("len"));
+                        sum += buf.iter().map(|b| u64::from(*b)).sum::<u64>();
+                        seen += 1;
+                        progress.store(seen, Ordering::Release);
+                    }
+                    Next::Overrun { from, to } => panic!("unexpected overrun {from}..{to}"),
+                    Next::Idle => unreachable!("wait returns a record or an overrun"),
+                }
+            }
+            sum
+        });
+        let mut expected = 0u64;
+        for seq in 0..5_000u64 {
+            let payload = vec![u8::try_from(seq % 200).expect("byte"); usize::try_from(seq % 97).expect("len")];
+            expected += payload.iter().map(|b| u64::from(*b)).sum::<u64>();
+            // A record here is at most 112 bytes, so 256 of them are under half the region.
+            while seq - taken.load(Ordering::Acquire) >= 256 {
+                std::thread::yield_now();
+            }
+            writer.publish(seq, &payload).expect("publish");
+        }
+        assert_eq!(consumer.join().expect("consumer"), expected);
+    }
+}
