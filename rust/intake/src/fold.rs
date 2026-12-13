@@ -1148,18 +1148,16 @@ impl Fold {
                                 _ => &val,
                             };
                             // The decision this intent cites, as the decider linked it.
-                            if let Some(Ok(link)) = val.get("economic_decision").map(|raw| {
-                                serde_json::from_value::<crate::execution::Link>(raw.clone())
+                            if let Some(Ok(cited)) = val.get("decision").map(|raw| {
+                                serde_json::from_value::<crate::execution::Cited>(raw.clone())
                             }) {
-                                if let Ok(leg) = u64::try_from(link.leg) {
-                                    decision = Some(view::DecisionRef {
-                                        tape: link.decision.tape,
-                                        seq: link.decision.seq,
-                                        cut: link.decision.cut,
-                                        sha256: link.decision.sha256,
-                                        leg,
-                                    });
-                                }
+                                decision = Some(view::DecisionRef {
+                                    tape: cited.tape,
+                                    seq: cited.seq,
+                                    cut: cited.cut,
+                                    sha256: cited.sha256,
+                                    leg: cited.leg,
+                                });
                             }
                             if let Ok(wire) =
                                 codec::order_wire::decode_order_wire(origin, body_val, &self.view)

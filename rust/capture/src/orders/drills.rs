@@ -1962,3 +1962,152 @@ fn a_reply_the_decoder_refuses_closes_its_origin_to_new_orders_for_the_run() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// An order request names an order and nothing of the venue's wire. Capture writes the venue's
+/// body from the venue's own terms, prices it, admits it and sends it, and the venue receives
+/// the body those terms state. A cancel names the order by the id it was entered under.
+#[test]
+fn an_order_request_reaches_the_venue_as_the_wire_its_terms_state() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use view::encoding::Encoded;
+
+    let dir = scratch("order-request");
+    let (cfg, listener, server_cfg) = seed(&dir);
+    let stop_file = dir.join("stop");
+    let server_stop = Arc::new(AtomicBool::new(false));
+    let server_stopped = Arc::clone(&server_stop);
+    let (received, at_venue) = mpsc::channel::<(String, String, serde_json::Value)>();
+    let server = thread::spawn(move || {
+        listener.set_nonblocking(true).expect("nb");
+        while !server_stopped.load(Ordering::SeqCst) {
+            let stream = match listener.accept() {
+                Ok((s, _)) => s,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                Err(_) => break,
+            };
+            stream.set_nonblocking(false).expect("blocking");
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let conn = ServerConnection::new(Arc::clone(&server_cfg)).expect("srv conn");
+            let mut tls = StreamOwned::new(conn, stream);
+            while let Some((method, target, body)) = read_request(&mut tls) {
+                let body = match serde_json::from_slice::<serde_json::Value>(&body) {
+                    Ok(body) => body,
+                    Err(_) => serde_json::Value::Null,
+                };
+                let payload = match body["client_order_id"].as_str() {
+                    Some(cid) => format!(
+                        r#"{{"order_id":"ex-{cid}","client_order_id":"{cid}","fill_count":"0.00","remaining_count":"5.00","ts_ms":1796885233179}}"#
+                    ),
+                    None => r#"{"order_id":"ex-typed","reduced_by":"5.00","ts_ms":1796885253069}"#
+                        .to_owned(),
+                };
+                received.send((method, target, body)).expect("venue log");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = tls.write_all(resp.as_bytes());
+                let _ = tls.flush();
+            }
+        }
+    });
+
+    let runner = thread::spawn(move || run(cfg, StopSignal::new()));
+    let runner = await_boundary(&dir.join(SOCKET_NAME), runner);
+    let submitter = Submitter::new(&dir);
+    let send = |request: &view::OrderRequest| {
+        let mut bytes = Vec::new();
+        request.encode(&mut bytes);
+        submitter.send(&bytes)
+    };
+    let decimal = |text: &str| {
+        exact::decimal::read(text.as_bytes(), exact::decimal::Exponents::None).expect("decimal")
+    };
+    let within = || tape::clock::now().monotonic_ns + 5_000_000_000;
+    let enter = |id: &str, code: &[u8]| view::OrderRequest {
+        client_order_id: id.to_owned(),
+        origin: "kalshi".to_owned(),
+        account: None,
+        act: view::Act::Enter {
+            listing: exact::name::Agreement::of(exact::name::Scoped::of(b"kalshi market", code)),
+            intent: view::OrderIntent::BuyLong,
+            quantity: decimal("5"),
+            limit: decimal("0.5"),
+            immediate: false,
+            post_only: false,
+        },
+        deadline_monotonic_ns: within(),
+        decision: None,
+    };
+
+    // The venue receives exactly the body a hand-written wire for this order states.
+    assert_eq!(send(&enter("typed", b"KXKA")).expect("typed"), "http 200");
+    let (method, target, body) = at_venue.recv_timeout(Duration::from_secs(5)).expect("at venue");
+    let by_hand: serde_json::Value =
+        serde_json::from_slice(&command("typed", "3.00", 5_000_000_000)).expect("wire");
+    assert_eq!((method.as_str(), target.as_str()), ("POST", by_hand["target"].as_str().expect("target")));
+    assert_eq!(body, by_hand["body"]);
+
+    // A listing the venue has not declared is not an order, and nothing is sent for it.
+    assert_eq!(
+        send(&enter("undeclared", b"KXNONE")).expect_err("no such listing").to_string(),
+        "submission refused: listing_not_declared"
+    );
+    // A cancel of an id this desk holds no open order under is refused the same way.
+    let cancel = |id: &str, entered: &str| view::OrderRequest {
+        client_order_id: id.to_owned(),
+        origin: "kalshi".to_owned(),
+        account: None,
+        act: view::Act::Cancel { client_order_id: entered.to_owned() },
+        deadline_monotonic_ns: within(),
+        decision: None,
+    };
+    assert_eq!(
+        send(&cancel("cancel-none", "never-entered")).expect_err("no open order").to_string(),
+        "submission refused: cancel_names_no_open_order"
+    );
+    assert!(at_venue.try_recv().is_err());
+    // The order entered above is cancelled by the id it was entered under; the venue is
+    // addressed by the id its own reply gave the order.
+    assert_eq!(send(&cancel("typed-cancel", "typed")).expect("cancel"), "http 200");
+    let (method, target, _) = at_venue.recv_timeout(Duration::from_secs(5)).expect("at venue");
+    assert_eq!(method, "DELETE");
+    assert_eq!(target.rsplit('/').next(), Some("ex-typed"));
+
+    fs::write(&stop_file, b"stop").expect("stop file");
+    let _ = runner.join().expect("runner join").expect("clean exit");
+    server_stop.store(true, Ordering::SeqCst);
+    let _ = server.join();
+
+    // The intent on the tape states what the venue's terms price the body at, and the
+    // recording supports it.
+    let mut reader = TapeReader::open(&dir).expect("reader");
+    let mut priced = None;
+    while let Some(env) = reader.read_next().expect("read") {
+        if let Record::OrderIntent { client_order_id, worst_debit, worst_loss, .. } = env.record {
+            if client_order_id == "typed" {
+                priced = Some((worst_debit, worst_loss));
+            }
+        }
+    }
+    // Five contracts at 0.50 commit 2.50 of principal before any fee, so the bound the terms
+    // give is at least that, and for a claim bought outright the worst loss is the debit.
+    let (debit, loss) = priced.expect("the typed order's intent");
+    assert_eq!(debit, loss);
+    assert!(!matches!(
+        decimal(&debit).compare(&decimal("2.50")),
+        exact::num::Cmp::Less
+    ));
+    assert_eq!(
+        audited(&dir).into_iter().map(|f| (f.client_order_id, f.verdict)).collect::<Vec<_>>(),
+        [
+            ("typed".to_owned(), Verdict::Supported),
+            ("typed-cancel".to_owned(), Verdict::Supported),
+        ]
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

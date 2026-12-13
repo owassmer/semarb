@@ -62,10 +62,11 @@ fn boundary(test: impl FnOnce(&Submitter, &TapeWriter, &StopSignal)) {
 }
 
 fn refuse(client: &Submitter) {
-    let err = client.send(b"{}").expect_err("missing order identity");
+    // Two bytes that are no order request: the socket takes `view::OrderRequest` and nothing else.
+    let err = client.send(b"{}").expect_err("not an order request");
     assert_eq!(
         err.to_string(),
-        "submission refused: missing_client_order_id"
+        "submission refused: malformed_order_request"
     );
 }
 
@@ -170,7 +171,10 @@ fn incomplete_local_frames_neither_block_nor_exchange_bytes() {
         header
             .write_all(&[0, 0, b'{', b'}'])
             .expect("header suffix");
-        for (mut peer, expected) in [(header, "missing_client_order_id"), (body, "invalid_json")] {
+        for (mut peer, expected) in [
+            (header, "malformed_order_request"),
+            (body, "malformed_order_request"),
+        ] {
             peer.set_read_timeout(Some(Duration::from_secs(2)))
                 .expect("timeout");
             let mut prefix = [0; 5];

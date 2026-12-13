@@ -106,8 +106,10 @@ use crate::terms::VenueTermRule;
 use crate::terms::WsAuthMode;
 use crate::terms::WsStreamSpec;
 use crate::terms::WsSubscribeGrammar;
+use crate::transition::Act;
 use crate::transition::DecisionRef;
 use crate::transition::Op;
+use crate::transition::OrderRequest;
 use crate::transition::Transition;
 use exact::amount::Rounding;
 use exact::certificate::UnderlyingDomain;
@@ -826,6 +828,11 @@ record!(Transition { cut, stamp, ops });
 record!(Bulletin { version, product, office, heading, issued, issue_label, seq, text, boundaries });
 record!(Stamp { wall_ns, monotonic_ns });
 record!(DecisionRef { tape, seq, cut, sha256, leg });
+record!(OrderRequest { client_order_id, origin, account, act, deadline_monotonic_ns, decision });
+choice!(Act {
+    0 => Enter { listing, intent, quantity, limit, immediate, post_only },
+    1 => Cancel { client_order_id },
+});
 choice!(Op {
     0 => Advance,
     1 => Apply { event, sequenced, sending_wall_ns },
@@ -1251,5 +1258,42 @@ mod tests {
             ],
         };
         assert!(round(&transition));
+    }
+
+    #[test]
+    fn an_order_request_comes_back_equal_and_a_cut_short_one_is_refused() {
+        let enter = OrderRequest {
+            client_order_id: "first-contact-1".to_owned(),
+            origin: "kalshi".to_owned(),
+            account: None,
+            act: Act::Enter {
+                listing: Agreement::of(Scoped::of(b"kalshi market", b"KXTEST-26")),
+                intent: OrderIntent::BuyLong,
+                quantity: Mag::from_u64(1).difference(&Mag::zero()).to_q(),
+                limit: Q::Of {
+                    sign: Sign::Pos,
+                    size: PosQ::of(PosMag::one(), PosMag::from_u64(100).expect("positive")),
+                },
+                immediate: false,
+                post_only: true,
+            },
+            deadline_monotonic_ns: 77,
+            decision: None,
+        };
+        let cancel = OrderRequest {
+            client_order_id: "first-contact-1-cancel".to_owned(),
+            origin: "kalshi".to_owned(),
+            account: Some("keeper".to_owned()),
+            act: Act::Cancel { client_order_id: "first-contact-1".to_owned() },
+            deadline_monotonic_ns: 78,
+            decision: Some(DecisionRef { tape: [7; 32], seq: 40, cut: 39, sha256: [9; 32], leg: 0 }),
+        };
+        assert!(round(&enter) && round(&cancel));
+        let mut bytes = Vec::new();
+        enter.encode(&mut bytes);
+        bytes.pop();
+        assert!(decode_all::<OrderRequest>(&bytes).is_err());
+        // A venue's JSON body is not an order request.
+        assert!(decode_all::<OrderRequest>(br#"{"client_order_id":"x"}"#).is_err());
     }
 }

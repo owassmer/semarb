@@ -75,6 +75,22 @@ impl Manifest {
     }
 }
 
+/// The decision an order intent cites, as the intent's payload states it: the fields of
+/// [`view::DecisionRef`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Cited {
+    pub tape: [u8; 32],
+    pub seq: u64,
+    pub cut: u64,
+    pub sha256: [u8; 32],
+    pub leg: u64,
+}
+
+/// The order request a decider puts on capture's submission socket, in `view::encoding`'s
+/// bytes, and the act it asks for.
+pub use view::{Act, OrderRequest};
+
 pub const VERIFIER_CHANNEL: &str = "order/verifier";
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]

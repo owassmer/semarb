@@ -21,7 +21,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use codec::ibkr::{place_order_from_wire_json, Request as TwsRequest, TwsMessage};
-use codec::order_wire::{decode_order_wire, OrderQtyWire};
+use codec::order_wire::{
+    decode_order_wire, encode_order_cancellation, encode_order_submission, OrderQtyWire,
+    OutboundCancel, OutboundOrderIntent, TimeInForce,
+};
 use exact::certificate::Verdict;
 use exact::decimal::{read as read_decimal, Exponents};
 use exact::funding::{
@@ -38,7 +41,7 @@ use tape::record::{Direction, DispatchStatus, Record, Seq};
 use tape::store::TapeWriter;
 use tape::submission::{Incoming, PendingSubmission, Progress, Submissions};
 use view::terms::{endpoint_rule_matches, utc_from_wall_ns};
-use view::{EndpointDecision, OrderEndpointConfig, OrderTransport, View};
+use view::{Act, EndpointDecision, OrderEndpointConfig, OrderRequest, OrderTransport, View};
 use wire::credentials::Credentials;
 use wire::http1::HttpConnection;
 use wire::poll::WakeablePoll;
@@ -1077,60 +1080,35 @@ fn production_destination(view: &View, origin: &str, account: &str, host: &str, 
         && field(b"clearing_identity") == Some(law.domain.as_bytes())
 }
 
-/// Admit one order request against the world state.
-///
-/// This is the whole of what an order is held to before its intent is written: the endpoint is
-/// one the venue's terms declare for orders, the origin acts under the word, the declared worst
-/// debit covers what the wire body can cost under the venue's fee and tick terms, the pool's
-/// venue-reported cash net of its open reserves funds it, the displayed depth it would consume
-/// is not already reserved, the deadline has not passed, and the destination is the account's
-/// authenticated production host. It reads `view` and `local` and nothing else, so the same
-/// request at the same cut is admitted or refused the same way wherever it is run.
-pub fn admit(view: &View, req: &Value, local: &Local) -> Result<Admitted, Refusal> {
-    let Some(client_order_id) = req["client_order_id"].as_str().filter(|s| !s.is_empty()) else {
-        return Err(Refusal::reply("missing_client_order_id"));
-    };
-    let Some(origin) = req["origin"].as_str().filter(|s| !s.is_empty()) else {
-        return Err(Refusal::reply("missing_origin"));
-    };
-    let now_utc = utc_from_wall_ns(local.wall_ns);
-    let ep_cfg_opt = view.order_endpoint_config(origin, &now_utc).cloned();
-
-    // The client cannot nominate a destination. Only the declared endpoint
-    // and the operator's pinned deployment configuration can supply a host.
-    let resolved_host = match &local.host {
+/// Where an order of `origin` goes and in which account: the venue's declared order endpoint
+/// now, the host (the deployment's pinned one, else the venue's declared default; a client
+/// names neither), and the account, which for an HTTP venue is the credential's and for a
+/// broker session is the session's managed account, else the one `named`, else the only one
+/// the world state holds for the origin.
+fn destination(
+    view: &View,
+    origin: &str,
+    named: Option<&str>,
+    local: &Local,
+    at: &UtcInstant,
+) -> Result<(Option<OrderEndpointConfig>, String, String), Refusal> {
+    let endpoint = view.order_endpoint_config(origin, at).cloned();
+    let host = match &local.host {
         Some(h) => h.clone(),
-        None => match &ep_cfg_opt {
+        None => match &endpoint {
             Some(c) => c.default_host.clone(),
             None => String::new(),
         },
     };
-
-    // Resolve account ID strictly from local state FIRST (never dialing a socket before local
-    // allowlist, `admits_sell`, funding, and `--word` checks pass!):
-    // - `Http1Tls`: from `Credentials`
-    // - `TwsProto`: from existing `TwsOrderSession` -> `req["body"]["account"]` -> existing `View` account.
-    let account_owned: String = match ep_cfg_opt.as_ref().map(|c| c.transport) {
+    let account = match endpoint.as_ref().map(|c| c.transport) {
         Some(OrderTransport::TwsProto) => {
-            if let Some((session_account, _)) = local.sessions.get(&resolved_host) {
-                if let Some(body_acct) = req
-                    .get("body")
-                    .and_then(|b| b.get("account"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    if body_acct != session_account {
-                        return Err(Refusal::reply("account_mismatch"));
-                    }
+            if let Some((session_account, _)) = local.sessions.get(&host) {
+                if named.is_some_and(|account| account != session_account) {
+                    return Err(Refusal::reply("account_mismatch"));
                 }
                 session_account.clone()
-            } else if let Some(body_acct) = req
-                .get("body")
-                .and_then(|b| b.get("account"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                body_acct.to_owned()
+            } else if let Some(account) = named {
+                account.to_owned()
             } else {
                 let accounts: std::collections::BTreeSet<_> = view
                     .accounts()
@@ -1149,6 +1127,188 @@ pub fn admit(view: &View, req: &Value, local: &Local) -> Result<Admitted, Refusa
         }
         Some(OrderTransport::Http1Tls) | None => local.credential_account.clone(),
     };
+    Ok((endpoint, host, account))
+}
+
+/// The venue wire for an order request, in the form [`admit`] reads: the venue's declared
+/// submit or cancel endpoint, the body its order terms write for this listing, and as the
+/// declared worst debit and loss exactly what those terms price the body at. Nothing in it is
+/// the requester's: a request names an order, and the venue's terms in the world state say
+/// what that order is on the wire and what it can cost.
+pub fn wire_request(view: &View, request: &OrderRequest, local: &Local) -> Result<Value, Refusal> {
+    let at = utc_from_wall_ns(local.wall_ns);
+    let origin = request.origin.as_str();
+    let (_, _, account) = destination(view, origin, request.account.as_deref(), local, &at)?;
+    if request.account.as_ref().is_some_and(|named| *named != account) {
+        return Err(Refusal::reply("account_mismatch"));
+    }
+    let refused = |reason: String| Refusal::recorded(&account, reason);
+    let mut wire = match &request.act {
+        Act::Enter {
+            listing,
+            intent,
+            quantity,
+            limit,
+            immediate,
+            post_only,
+        } => {
+            let Ok(code) = std::str::from_utf8(listing.id().code()) else {
+                return Err(refused("listing_code_is_not_text".to_owned()));
+            };
+            if !view
+                .resolved_listing_by_code(origin, code)
+                .is_some_and(|declared| declared.agreement == *listing)
+            {
+                return Err(refused("listing_not_declared".to_owned()));
+            }
+            let mut order = OutboundOrderIntent {
+                origin: origin.to_owned(),
+                account: account.clone(),
+                client_order_id: request.client_order_id.clone(),
+                listing_code: code.to_owned(),
+                intent: *intent,
+                qty: quantity.clone(),
+                limit_price: limit.clone(),
+                worst_debit: Q::zero(),
+                worst_loss: Q::zero(),
+                time_in_force: if *immediate {
+                    TimeInForce::ImmediateOrCancel
+                } else {
+                    TimeInForce::GoodTillCanceled
+                },
+                post_only: *post_only,
+                deadline_monotonic_ns: request.deadline_monotonic_ns,
+            };
+            // The body is written first, priced by the venue's fee, tick and payout terms, and
+            // then written again stating that price as its bound.
+            let written = |order: &OutboundOrderIntent| -> Result<Value, Refusal> {
+                let bytes = encode_order_submission(view, order, &at).map_err(refused)?;
+                serde_json::from_slice(&bytes).map_err(|err| refused(err.to_string()))
+            };
+            let unpriced = written(&order)?;
+            let (debit, loss) = recompute_wire_order_bounds_at(
+                Some(view),
+                origin,
+                &account,
+                unpriced["method"].as_str().ok_or_else(|| refused("missing_method".to_owned()))?,
+                unpriced["target"].as_str().ok_or_else(|| refused("missing_target".to_owned()))?,
+                unpriced.get("body"),
+                &at,
+            )
+            .map_err(|reason| refused(reason.to_owned()))?;
+            order.worst_debit = debit;
+            order.worst_loss = loss;
+            written(&order)?
+        }
+        Act::Cancel {
+            client_order_id: entered,
+        } => {
+            let key = (origin.to_owned(), account.clone(), entered.clone());
+            let Some(reserve) = view.open_reserves().get(&key) else {
+                return Err(refused("cancel_names_no_open_order".to_owned()));
+            };
+            let Some(order_id) = view.exchange_order_id_for(origin, &account, entered) else {
+                return Err(refused("cancel_order_has_no_venue_id".to_owned()));
+            };
+            encode_order_cancellation(
+                view,
+                &OutboundCancel {
+                    origin,
+                    asset: &reserve.asset,
+                    client_order_id: &request.client_order_id,
+                    original_client_id: entered,
+                    order_id: &order_id,
+                    deadline_monotonic_ns: request.deadline_monotonic_ns,
+                },
+                &at,
+            )
+            .map_err(refused)?
+        }
+    };
+    if let Some(decision) = &request.decision {
+        wire["decision"] = json!({
+            "tape": decision.tape,
+            "seq": decision.seq,
+            "cut": decision.cut,
+            "sha256": decision.sha256,
+            "leg": decision.leg,
+        });
+        wire["evidence_seqs"] = json!([decision.seq]);
+    }
+    Ok(wire)
+}
+
+/// What arrives on the submission socket: an [`OrderRequest`]. This crate's own drills also
+/// send the venue wire a request becomes, to put bodies no request can produce in front of
+/// [`admit`]; no other build reads one.
+enum Asked {
+    Request(Box<OrderRequest>),
+    #[cfg(test)]
+    Wire(Value),
+}
+
+impl Asked {
+    /// The submission, with the order id and origin it names.
+    fn read(payload: &[u8]) -> Result<(Self, String, String), &'static str> {
+        if let Ok(request) = view::encoding::decode_all::<OrderRequest>(payload) {
+            if request.client_order_id.is_empty() {
+                return Err("missing_client_order_id");
+            }
+            if request.origin.is_empty() {
+                return Err("missing_origin");
+            }
+            let (id, origin) = (request.client_order_id.clone(), request.origin.clone());
+            return Ok((Self::Request(Box::new(request)), id, origin));
+        }
+        #[cfg(test)]
+        {
+            let Ok(wire) = serde_json::from_slice::<Value>(payload) else {
+                return Err("invalid_json");
+            };
+            let Some(id) = wire["client_order_id"].as_str().map(str::to_owned) else {
+                return Err("missing_client_order_id");
+            };
+            if id.is_empty() {
+                return Err("empty_client_order_id");
+            }
+            let Some(origin) = wire["origin"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+            else {
+                return Err("missing_origin");
+            };
+            Ok((Self::Wire(wire), id, origin))
+        }
+        #[cfg(not(test))]
+        Err("malformed_order_request")
+    }
+}
+
+/// Admit one order request against the world state.
+///
+/// This is the whole of what an order is held to before its intent is written: the endpoint is
+/// one the venue's terms declare for orders, the origin acts under the word, the declared worst
+/// debit covers what the wire body can cost under the venue's fee and tick terms, the pool's
+/// venue-reported cash net of its open reserves funds it, the displayed depth it would consume
+/// is not already reserved, the deadline has not passed, and the destination is the account's
+/// authenticated production host. It reads `view` and `local` and nothing else, so the same
+/// request at the same cut is admitted or refused the same way wherever it is run.
+pub fn admit(view: &View, req: &Value, local: &Local) -> Result<Admitted, Refusal> {
+    let Some(client_order_id) = req["client_order_id"].as_str().filter(|s| !s.is_empty()) else {
+        return Err(Refusal::reply("missing_client_order_id"));
+    };
+    let Some(origin) = req["origin"].as_str().filter(|s| !s.is_empty()) else {
+        return Err(Refusal::reply("missing_origin"));
+    };
+    let now_utc = utc_from_wall_ns(local.wall_ns);
+    let named = req
+        .get("body")
+        .and_then(|b| b.get("account"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let (ep_cfg_opt, resolved_host, account_owned) =
+        destination(view, origin, named, local, &now_utc)?;
     let account = account_owned.as_str();
     // A malformed duplicate must not append PreSendRefused against another
     // request still awaiting its own first reply (including across restart).
@@ -1410,23 +1570,14 @@ fn handle_order(
     lane: &mut http::Lane,
     inbox: &mut OrderInbox,
 ) {
-    let Ok(request) = serde_json::from_slice::<Value>(&pending.payload).map(Arc::new) else {
-        let _ = pending.reply(false, "invalid_json");
-        return;
+    let (asked, client_order_id, origin) = match Asked::read(&pending.payload) {
+        Ok(read) => read,
+        Err(reason) => {
+            let _ = pending.reply(false, reason);
+            return;
+        }
     };
-    let req: &Value = &request;
-    let Some(client_order_id) = req["client_order_id"].as_str() else {
-        let _ = pending.reply(false, "missing_client_order_id");
-        return;
-    };
-    if client_order_id.is_empty() {
-        let _ = pending.reply(false, "empty_client_order_id");
-        return;
-    }
-    let Some(origin) = req["origin"].as_str().filter(|s| !s.is_empty()) else {
-        let _ = pending.reply(false, "missing_origin");
-        return;
-    };
+    let (client_order_id, origin) = (client_order_id.as_str(), origin.as_str());
     // One reading of the world state, at everything sequenced before this moment, decides the
     // order. It runs on the fold's thread between two receipts; nothing here re-reads the tape.
     let asked_at = (clock::now(), Instant::now());
@@ -1444,10 +1595,18 @@ fn handle_order(
             .collect(),
     };
     let admission = {
-        let (request, local) = (Arc::clone(&request), local.clone());
-        ledger.now(move |view| admit(view, &request, &local))
+        let local = local.clone();
+        ledger.now(move |view| {
+            let wire = match asked {
+                Asked::Request(request) => wire_request(view, &request, &local)?,
+                #[cfg(test)]
+                Asked::Wire(wire) => wire,
+            };
+            let admitted = admit(view, &wire, &local)?;
+            Ok((wire, admitted))
+        })
     };
-    let admitted = match admission {
+    let (request, admitted) = match admission {
         Ok(Ok(admitted)) => admitted,
         Ok(Err(Refusal {
             account: Some(account),
@@ -1484,6 +1643,7 @@ fn handle_order(
         let _ = pending.reply(false, "invalid_deadline");
         return;
     };
+    let req: &Value = &request;
     let Admitted {
         cut: admitted_cut,
         remaining_ns: _,
@@ -1739,8 +1899,8 @@ fn handle_order(
             intent_meta["cancel_order_ids"] = json!(targets);
         }
     }
-    if let Some(decision) = req.get("economic_decision") {
-        intent_meta["economic_decision"] = decision.clone();
+    if let Some(decision) = req.get("decision") {
+        intent_meta["decision"] = decision.clone();
     }
     if let Some(declared) = req.get("post_cancel_encumbrance").filter(|v| !v.is_null()) {
         intent_meta["post_cancel_encumbrance"] = declared.clone();
@@ -1766,9 +1926,9 @@ fn handle_order(
         deadline_monotonic_ns: deadline_mono,
         payload: intent_meta,
     };
-    let append = match req.get("economic_decision") {
-        Some(link) => {
-            let Some(seq) = link["decision"]["seq"].as_u64() else {
+    let append = match req.get("decision") {
+        Some(cited) => {
+            let Some(seq) = cited["seq"].as_u64() else {
                 let _ = pending.reply(false, "invalid_decision_link");
                 return;
             };

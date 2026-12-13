@@ -2456,11 +2456,7 @@ fn order_intent_projects_four_way_intent_wire_digest_and_governing_term_sources_
     // A second order on the same body, this one linked to the decision that produced it.
     let linked = serde_json::to_vec(&serde_json::json!({
         "method": wire["method"], "target": wire["target"], "body": wire["body"],
-        "economic_decision": {
-            "schema": 1,
-            "decision": {"tape": vec![7u8; 32], "seq": 5, "cut": 4, "sha256": vec![9u8; 32]},
-            "basket": vec![3u8; 32], "prefix": "p", "leg": 2
-        }
+        "decision": {"tape": vec![7u8; 32], "seq": 5, "cut": 4, "sha256": vec![9u8; 32], "leg": 2}
     }))
     .unwrap();
     writer

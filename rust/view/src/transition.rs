@@ -31,6 +31,41 @@ pub struct DecisionRef {
     pub leg: u64,
 }
 
+/// An order as its decider asks for it on capture's submission socket: what to do at a venue,
+/// by when, and the decision it comes from. It names no venue path and carries no venue body:
+/// capture writes the venue's wire from the venue's own declared terms, and reserves the worst
+/// debit those terms give it. [`Op::OrderEntered`] publishes the same fields back when the
+/// order's intent is on the tape, joined by `client_order_id`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OrderRequest {
+    pub client_order_id: String,
+    pub origin: String,
+    /// The account to act in, where the origin has more than one this desk acts in.
+    pub account: Option<String>,
+    pub act: Act,
+    pub deadline_monotonic_ns: u64,
+    /// Absent for an order no economic decision produced.
+    pub decision: Option<DecisionRef>,
+}
+
+/// What an [`OrderRequest`] asks the venue to do.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Act {
+    /// Enter a limit order: `quantity` of `listing` at `limit` or better.
+    Enter {
+        listing: Agreement,
+        intent: OrderIntent,
+        quantity: Q,
+        limit: Q,
+        /// What does not fill at once is cancelled.
+        immediate: bool,
+        /// The order may only rest: the venue refuses it if it would take.
+        post_only: bool,
+    },
+    /// Cancel an order this desk entered, named by the id it was entered under.
+    Cancel { client_order_id: String },
+}
+
 /// One call the fold made into [`View`] while taking a receipt.
 // `Apply` is both the largest variant and by far the most frequent (every book change is one),
 // so it stays inline: boxing it would add an allocation to each of them.

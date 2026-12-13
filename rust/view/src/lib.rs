@@ -24,7 +24,7 @@ pub use source::{
     OrderFeeApplication, OrderFeeInputs, PostingInputs, RetainedSourceDocument,
 };
 pub use state::{DepthSide, PreparedBooks};
-pub use transition::{DecisionRef, Op, Transition};
+pub use transition::{Act, DecisionRef, Op, OrderRequest, Transition};
 pub use state::{
     AccountKey, AccountLedger, AccountTermKey, AcquisitionGapSummary, AcquisitionObligation, Book,
     BookKey, ClockTruth, FillRecord, ForecastRecord, Key, LifecycleRecord, Listing,
