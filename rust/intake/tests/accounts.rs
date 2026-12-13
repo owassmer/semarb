@@ -2376,7 +2376,8 @@ fn order_intent_projects_four_way_intent_wire_digest_and_governing_term_sources_
     };
     let mut term_events =
         codec::terms::load_venue_terms_dir(&sources_dir).expect("load venue terms");
-    let archived = codec::accounting::archived_documents(&sources_dir, &term_events);
+    let archived = codec::accounting::archived_documents(&sources_dir, &term_events)
+        .expect("every cited document is archived");
     term_events.extend(archived);
     for ev in &term_events {
         seed_view.apply(0, zero_stamp, ev);

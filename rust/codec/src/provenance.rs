@@ -146,7 +146,7 @@ pub fn load_scoped_bundle(
         });
         bundle.declarations.extend(events);
     }
-    for event in crate::accounting::archived_documents(dir, &bundle.declarations) {
+    for event in crate::accounting::archived_documents(dir, &bundle.declarations)? {
         let Event::SourceServed {
             source,
             body: Some(payload),
@@ -216,6 +216,77 @@ pub fn is_public_source(origin: &str, channel: &str, bytes: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A run records a term together with the documents it cites. The operating tape of
+    /// 2026-12-13 was started on a declarations directory with no evidence beside it and
+    /// recorded every term and none of its documents, so no pool's clearing could bind.
+    #[test]
+    fn a_bundle_is_every_cited_document_or_a_refusal_naming_the_one_missing() {
+        let real = crate::terms::locate_sources_dir().unwrap();
+        let root = std::env::temp_dir().join(format!("sa-cited-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let sources = root.join("sources");
+        fs::create_dir_all(&sources).unwrap();
+        fs::copy(real.join("kalshi.json"), sources.join("kalshi.json")).unwrap();
+        let declared = crate::terms::load_venue_terms_dir(&sources).unwrap();
+        let terms = || {
+            declared.iter().filter_map(|event| {
+                if let Event::VenueTermDeclared(term) = event {
+                    Some(term)
+                } else {
+                    None
+                }
+            })
+        };
+        let cited: std::collections::BTreeSet<String> = terms()
+            .flat_map(|term| term.provenance.iter().map(|citation| citation.file.clone()))
+            .collect();
+        // The first citation read is the first one a loader can find wanting.
+        let (term, one) = terms()
+            .find_map(|term| Some((term.id.clone(), term.provenance.first()?.file.clone())))
+            .unwrap();
+        let path = root.join("evidence").join(&one);
+        let refusal = |detail: String| {
+            DecodeError::new("kalshi", "venue/terms", format!("term {term} cites {one}: {detail}"))
+        };
+        let unread = || match fs::read(&path) {
+            Ok(_) => panic!("{} is there", path.display()),
+            Err(cause) => refusal(format!("{}: {cause}", path.display())),
+        };
+        let refused = || match load_source_bundle(&sources) {
+            Ok(_) => panic!("a bundle was loaded without a document it cites"),
+            Err(refused) => refused,
+        };
+
+        assert_eq!(refused(), unread());
+
+        let evidence = real.parent().unwrap().join("evidence");
+        for file in &cited {
+            let to = root.join("evidence").join(file);
+            fs::create_dir_all(to.parent().unwrap()).unwrap();
+            fs::copy(evidence.join(file), to).unwrap();
+        }
+        let whole = load_source_bundle(&sources).unwrap();
+        for file in &cited {
+            let bytes = fs::read(evidence.join(file)).unwrap();
+            assert!(whole
+                .frames
+                .iter()
+                .any(|frame| frame.origin == DOCUMENT_ORIGIN && frame.payload == bytes));
+        }
+
+        let mut bytes = fs::read(&path).unwrap();
+        bytes.push(b'\n');
+        fs::write(&path, bytes).unwrap();
+        assert_eq!(
+            refused(),
+            refusal(format!("{} is not the cited version", path.display()))
+        );
+
+        fs::remove_file(&path).unwrap();
+        assert_eq!(refused(), unread());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn account_citations_never_enter_public_bundles_or_exports() {
         let dir = crate::terms::locate_sources_dir().unwrap();

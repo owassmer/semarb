@@ -270,35 +270,54 @@ pub fn compile_pending(view: &View) -> Vec<Event> {
     events
 }
 
-/// Retain locally archived governing documents while loading their declarations. Missing files
-/// stay acquisition obligations; bytes with the wrong digest are never retained as support for
-/// the requested version. Text posting terms additionally check their citation anchors when
-/// compiled. Binary governing artifacts retain their original bytes, not a text approximation.
-pub fn archived_documents(sources_dir: &std::path::Path, declarations: &[Event]) -> Vec<Event> {
-    let Some(rows) = sources_dir.parent() else {
-        return Vec::new();
-    };
+/// The governing documents a set of declarations cites, as the original bytes archived beside
+/// them (`<sources_dir>/../evidence/<file>`). A declaration is recorded with every document it
+/// cites or not at all: a cited file that is absent, or whose bytes are not the version cited,
+/// is an error naming the term and the citation, because a term recorded without its document
+/// can never be applied (the clearing domain and conservation read the retained bytes). Text
+/// posting terms additionally check their citation anchors when compiled. Binary governing
+/// artifacts retain their original bytes, not a text approximation.
+pub fn archived_documents(
+    sources_dir: &std::path::Path,
+    declarations: &[Event],
+) -> Result<Vec<Event>, crate::DecodeError> {
     let mut events = Vec::new();
     let mut retained = std::collections::BTreeSet::new();
     for event in declarations {
         let Event::VenueTermDeclared(declaration) = event else {
             continue;
         };
+        let refused = |file: &str, detail: String| {
+            crate::DecodeError::new(
+                declaration.origin.as_str(),
+                "venue/terms",
+                format!("term {} cites {file}: {detail}", declaration.id),
+            )
+        };
         for citation in &declaration.provenance {
+            let rows = sources_dir.parent().ok_or_else(|| {
+                refused(
+                    &citation.file,
+                    format!("{} has no evidence beside it", sources_dir.display()),
+                )
+            })?;
             let path = rows.join("evidence").join(&citation.file);
-            let Ok(bytes) = std::fs::read(path) else {
-                continue;
-            };
+            let bytes = std::fs::read(&path)
+                .map_err(|cause| refused(&citation.file, format!("{}: {cause}", path.display())))?;
             if view::source::sha256_digest(&bytes) != citation.version.digest {
-                continue;
+                return Err(refused(
+                    &citation.file,
+                    format!("{} is not the cited version", path.display()),
+                ));
             }
             if !retained.insert(citation.version_key()) {
                 continue;
             }
             events.push(
-                RetainedSourceDocument::from_bytes(citation.version.source.clone(), bytes).into_event(),
+                RetainedSourceDocument::from_bytes(citation.version.source.clone(), bytes)
+                    .into_event(),
             );
         }
     }
-    events
+    Ok(events)
 }

@@ -93,7 +93,9 @@ fn resolve(
 fn archived_pdf_is_loaded_and_bound_to_the_native_mirror_law() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/sources");
     let mut view = declared_view();
-    for event in codec::accounting::archived_documents(&dir, &declaration_events()) {
+    for event in codec::accounting::archived_documents(&dir, &declaration_events())
+        .expect("every cited document is archived")
+    {
         view.apply(7, stamp(), &event);
     }
     let binding = match resolve(&view) {

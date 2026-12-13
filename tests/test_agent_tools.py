@@ -359,7 +359,18 @@ def test_every_release_file_is_the_one_the_manifest_names():
         refused(root, cmd, b'missing executable: capture')
         repin_release(root, cmd, names + ['../outside'] if (root.parent / 'outside').exists() else names + ['capture'])
         refused(root, cmd, b'foreign or duplicate release entry')
+        # A declaration citing a document the release does not hold is refused, and taken
+        # once the document is in the release under the manifest.
+        (root / 'rows/sources/future.json').write_text(json.dumps({
+            'origin': 'future-feed', 'terms': [
+                {'rule': {'kind': 'feed_manifest', 'rest_host': 'example.test'},
+                 'provenance': [{'doc_key': 'rules', 'sha256': '0' * 64, 'file': 'sources/rules.md'}]}]}))
         repin_release(root, cmd, names)
+        refused(root, cmd, b'cites a document the release does not hold: sources/rules.md')
+        (root / 'rows/evidence/sources').mkdir(parents=True)
+        (root / 'rows/evidence/sources/rules.md').write_text('the rules')
+        refused(root, cmd, b'unpinned release entries')
+        repin_release(root, cmd, names + ['rows/evidence/sources/rules.md'])
         assert launch(root, cmd).returncode == 0
 
 

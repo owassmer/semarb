@@ -640,7 +640,7 @@ impl Fold {
         let stated = Codecs::from_dir(dir)?;
         let mut evs = terms::load_venue_terms_dir(dir)?;
         self.bind_standing(&stated);
-        let mut documents = codec::accounting::archived_documents(dir, &evs);
+        let mut documents = codec::accounting::archived_documents(dir, &evs)?;
         evs.append(&mut documents);
         let n = evs.len();
         let zero_stamp = Stamp {

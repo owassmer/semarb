@@ -211,12 +211,28 @@ def pinned(path, digest):
     return data
 
 
+def cited(declaration):
+    """Every archived file a source declaration's terms cite."""
+    if isinstance(declaration, dict):
+        if isinstance(declaration.get('provenance'), list):
+            for citation in declaration['provenance']:
+                yield citation['file']
+        for value in declaration.values():
+            yield from cited(value)
+    elif isinstance(declaration, list):
+        for value in declaration:
+            yield from cited(value)
+
+
 def verify(release, digest):
     """Every file the manifest names is the file it names, and no source declaration is unnamed.
 
     What a release contains is its manifest's to say. This launcher needs three things of
-    it: an executable capture, itself, and the source declarations under rows/, which decide
-    what capture reads and how, so one the manifest does not name is refused.
+    it: an executable capture, itself, and everything under rows/. The source declarations
+    decide what capture reads and how, and the documents they cite (rows/evidence) are what
+    capture records beside each term, so a file there the manifest does not name is refused
+    and so is a declaration citing a document the release does not hold: capture would refuse
+    it at start anyway, and here the refusal names the release.
     """
     manifest = pinned(release / 'binaries.sha256', digest)
     if Path(__file__).resolve() != release / 'start_capture.py':
@@ -242,6 +258,10 @@ def verify(release, digest):
         pinned(path, sha)
     if not rows <= named:
         raise ValueError(f'unpinned release entries: {sorted(rows - named)}')
+    for path in sorted((release / 'rows' / 'sources').glob('*.json')):
+        for file in cited(json.loads(path.read_bytes())):
+            if f'rows/evidence/{file}' not in named:
+                raise ValueError(f'{path.name} cites a document the release does not hold: {file}')
     if not {'capture', 'start_capture.py'} <= named or not os.access(release / 'capture', os.X_OK):
         raise ValueError('missing executable: capture')
 
