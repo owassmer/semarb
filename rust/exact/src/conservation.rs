@@ -11,6 +11,7 @@
 //! Bellman inequality. The shell records facts and enforces these verdicts; it does not reproduce
 //! these calculations.
 
+pub mod attested;
 pub mod partition;
 
 use alloc::vec::Vec;

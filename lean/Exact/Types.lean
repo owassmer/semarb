@@ -840,6 +840,73 @@ structure unit.UnitSpec where
   denominator : unit.Denominator
   scale : num.PosQ
 
+/-- [exact::conservation::attested::StreamOrder]
+    Source: 'exact/src/conservation/attested.rs', lines 30:0-33:1
+    Visibility: public -/
+structure conservation.attested.StreamOrder where
+  stream : Std.U64
+  sequence : num.Mag
+
+/-- [exact::name::Clock]
+    Source: 'exact/src/name.rs', lines 55:12-57:13; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
+    Visibility: public -/
+structure name.Clock where
+  id : name.Scoped
+
+/-- [exact::instant::Precision]
+    Source: 'exact/src/instant.rs', lines 47:0-49:1
+    Visibility: public -/
+structure instant.Precision where
+  step_ns : num.PosMag
+
+/-- [exact::instant::UtcInstant]
+    Source: 'exact/src/instant.rs', lines 64:0-68:1
+    Visibility: public -/
+structure instant.UtcInstant where
+  clock : name.Clock
+  ticks_ns : num.Int
+  precision : instant.Precision
+
+/-- [exact::conservation::attested::BookedPosting]
+    Source: 'exact/src/conservation/attested.rs', lines 39:0-43:1
+    Visibility: public -/
+structure conservation.attested.BookedPosting where
+  amount : num.Q
+  booked : opt.Opt instant.UtcInstant
+  order : opt.Opt conservation.attested.StreamOrder
+
+/-- [exact::conservation::attested::CashAttestation]
+    Source: 'exact/src/conservation/attested.rs', lines 49:0-53:1
+    Visibility: public -/
+structure conservation.attested.CashAttestation where
+  amount : num.Q
+  as_of : opt.Opt instant.UtcInstant
+  last_included : opt.Opt Std.Usize
+
+/-- [exact::conservation::attested::Placement]
+    Source: 'exact/src/conservation/attested.rs', lines 121:0-128:1
+    Visibility: public -/
+@[discriminant isize]
+inductive conservation.attested.Placement where
+| Included : conservation.attested.Placement
+| Excluded : conservation.attested.Placement
+| Tied : conservation.attested.Placement
+
+/-- [exact::conservation::HistoryCoverage]
+    Source: 'exact/src/conservation.rs', lines 45:0-49:1
+    Visibility: public -/
+structure conservation.HistoryCoverage where
+  stream : Std.U64
+  from_inception : Bool
+  through : Std.U64
+
+/-- [exact::conservation::CoverageRequirement]
+    Source: 'exact/src/conservation.rs', lines 36:0-39:1
+    Visibility: public -/
+structure conservation.CoverageRequirement where
+  stream : Std.U64
+  through : Std.U64
+
 /-- [exact::conservation::partition::Request]
     Source: 'exact/src/conservation/partition.rs', lines 23:0-32:1
     Visibility: public -/
@@ -875,37 +942,22 @@ structure conservation.partition.Window where
   entries : alloc.vec.Vec conservation.partition.Entry
 
 /-- [exact::conservation::Coordinate]
-    Source: 'exact/src/conservation.rs', lines 27:0-30:1
+    Source: 'exact/src/conservation.rs', lines 28:0-31:1
     Visibility: public -/
 @[discriminant isize]
 inductive conservation.Coordinate where
 | Cash : conservation.Coordinate
 | Position : conservation.Coordinate
 
-/-- [exact::conservation::CoverageRequirement]
-    Source: 'exact/src/conservation.rs', lines 35:0-38:1
-    Visibility: public -/
-structure conservation.CoverageRequirement where
-  stream : Std.U64
-  through : Std.U64
-
-/-- [exact::conservation::HistoryCoverage]
-    Source: 'exact/src/conservation.rs', lines 44:0-48:1
-    Visibility: public -/
-structure conservation.HistoryCoverage where
-  stream : Std.U64
-  from_inception : Bool
-  through : Std.U64
-
 /-- [exact::conservation::Occurrence]
-    Source: 'exact/src/conservation.rs', lines 52:0-55:1
+    Source: 'exact/src/conservation.rs', lines 53:0-56:1
     Visibility: public -/
 structure conservation.Occurrence where
   id : Std.U64
   inputs : alloc.vec.Vec num.Q
 
 /-- [exact::conservation::PostingTerm]
-    Source: 'exact/src/conservation.rs', lines 60:0-64:1
+    Source: 'exact/src/conservation.rs', lines 61:0-65:1
     Visibility: public -/
 structure conservation.PostingTerm where
   id : Std.U64
@@ -913,7 +965,7 @@ structure conservation.PostingTerm where
   expression : amount.ScalarExpr Std.Usize
 
 /-- [exact::conservation::TermPosting]
-    Source: 'exact/src/conservation.rs', lines 68:0-72:1
+    Source: 'exact/src/conservation.rs', lines 69:0-73:1
     Visibility: public -/
 structure conservation.TermPosting where
   occurrence_id : Std.U64
@@ -921,7 +973,7 @@ structure conservation.TermPosting where
   amount : num.Q
 
 /-- [exact::conservation::CumulativeFeeTerm]
-    Source: 'exact/src/conservation.rs', lines 78:0-84:1
+    Source: 'exact/src/conservation.rs', lines 79:0-85:1
     Visibility: public -/
 structure conservation.CumulativeFeeTerm where
   id : Std.U64
@@ -939,7 +991,7 @@ structure fees.FillTerm where
   outlay_price : num.Q
 
 /-- [exact::conservation::OrderFeeOccurrence]
-    Source: 'exact/src/conservation.rs', lines 90:0-96:1
+    Source: 'exact/src/conservation.rs', lines 91:0-97:1
     Visibility: public -/
 structure conservation.OrderFeeOccurrence where
   id : Std.U64
@@ -949,20 +1001,20 @@ structure conservation.OrderFeeOccurrence where
   amount : num.Q
 
 /-- [exact::conservation::PostingKey]
-    Source: 'exact/src/conservation.rs', lines 100:0-103:1
+    Source: 'exact/src/conservation.rs', lines 101:0-104:1
     Visibility: public -/
 structure conservation.PostingKey where
   occurrence_id : Std.U64
   term_id : Std.U64
 
 /-- [exact::conservation::PositionChange]
-    Source: 'exact/src/conservation.rs', lines 138:0-140:1
+    Source: 'exact/src/conservation.rs', lines 139:0-141:1
     Visibility: public -/
 structure conservation.PositionChange where
   quantity : num.Q
 
 /-- [exact::conservation::ClaimPosition]
-    Source: 'exact/src/conservation.rs', lines 149:0-152:1
+    Source: 'exact/src/conservation.rs', lines 150:0-153:1
     Visibility: public -/
 structure conservation.ClaimPosition where
   quantity : num.Q
@@ -984,14 +1036,14 @@ structure fees.PriceLevelAccum where
   prev_rounded : num.Q
 
 /-- [exact::conservation::QuotedOccurrence]
-    Source: 'exact/src/conservation.rs', lines 733:0-737:1 -/
+    Source: 'exact/src/conservation.rs', lines 734:0-738:1 -/
 structure conservation.QuotedOccurrence where
   occurrence : conservation.Occurrence
   price_input : Std.Usize
   price : num.Q
 
 /-- [exact::conservation::LiabilityEdge]
-    Source: 'exact/src/conservation.rs', lines 923:0-926:1
+    Source: 'exact/src/conservation.rs', lines 924:0-927:1
     Visibility: public -/
 structure conservation.LiabilityEdge where
   pool : Std.Usize
@@ -1214,26 +1266,6 @@ structure logarithm.LogInterval where
 structure logarithm.DyadicNormalization where
   mantissa : num.PosQ
   exponent : num.Q
-
-/-- [exact::instant::Precision]
-    Source: 'exact/src/instant.rs', lines 47:0-49:1
-    Visibility: public -/
-structure instant.Precision where
-  step_ns : num.PosMag
-
-/-- [exact::name::Clock]
-    Source: 'exact/src/name.rs', lines 55:12-57:13; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
-    Visibility: public -/
-structure name.Clock where
-  id : name.Scoped
-
-/-- [exact::instant::UtcInstant]
-    Source: 'exact/src/instant.rs', lines 64:0-68:1
-    Visibility: public -/
-structure instant.UtcInstant where
-  clock : name.Clock
-  ticks_ns : num.Int
-  precision : instant.Precision
 
 /-- [exact::instant::Date]
     Source: 'exact/src/instant.rs', lines 163:0-167:1

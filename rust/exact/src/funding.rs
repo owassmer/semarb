@@ -1141,6 +1141,23 @@ fn left_over(balance: &Q, covered: &Q) -> Funded {
     }
 }
 
+/// The balance an act is funded from: the lesser of the newest balance the conservation law
+/// established and the keeper's latest statement of it. A later statement that is lower says
+/// something debited the account after the established one; one that is higher is not yet
+/// explained by any posting. Both are the keeper's own statements, and where either is missing
+/// the balance is missing.
+pub fn established_or_lower(established: &Opt<Q>, latest: &Opt<Q>) -> Opt<Q> {
+    match established {
+        Opt::None => Opt::None,
+        Opt::Some { value: held } => match latest {
+            Opt::None => Opt::None,
+            Opt::Some { value: stated } => Opt::Some {
+                value: held.min(stated),
+            },
+        },
+    }
+}
+
 /// The funding law: the keeper's attested balance, every non-negative active reserve, and the
 /// act's non-negative debit — returning a positive MECE `Funded` verdict (zero `Unshown` states).
 pub fn funded(attested: &Opt<Q>, reserves: &[Opt<Q>], debit: &Opt<Q>) -> Funded {
@@ -1706,5 +1723,49 @@ mod tests {
         };
         // principal = 0.50, fee = 1.00, n_fills = 100, slack = 100 * 0.01 = 1.00 -> 2.50
         assert!(binary_order_debit(&off, &Q::one(), &sched, &grid) == some(ratio(250, 100)));
+    }
+}
+
+#[cfg(test)]
+mod established_tests {
+    use super::{established_or_lower, funded, Funded, FundingInvalid};
+    use crate::num::{PosMag, Sign, Q};
+    use crate::opt::Opt;
+
+    fn cents(n: u64) -> Opt<Q> {
+        Opt::Some {
+            value: Q::from_u64_ratio(Sign::Pos, n, PosMag::from_u64(100).expect("not zero")),
+        }
+    }
+
+    /// The latest statement below the established balance binds; above it, the established one
+    /// does; either missing leaves no balance to fund from.
+    #[test]
+    fn the_lesser_of_the_established_and_the_latest_balance_funds() {
+        assert!(established_or_lower(&cents(2500), &cents(2463)) == cents(2463));
+        assert!(established_or_lower(&cents(2463), &cents(2500)) == cents(2463));
+        assert!(established_or_lower(&cents(2500), &Opt::None) == Opt::None);
+        assert!(established_or_lower(&Opt::None, &cents(2500)) == Opt::None);
+        // A fee the venue took after the established balance shows in the latest one, and an
+        // order that would have fit the established balance no longer does.
+        let balance = established_or_lower(&cents(2500), &cents(2490));
+        assert!(matches!(
+            funded(&balance, &[cents(1000)], &cents(1495)),
+            Funded::Short { .. }
+        ));
+        assert!(matches!(
+            funded(&balance, &[cents(1000)], &cents(1490)),
+            Funded::Admits { .. }
+        ));
+        assert!(matches!(
+            funded(
+                &established_or_lower(&Opt::None, &cents(2490)),
+                &[],
+                &cents(1)
+            ),
+            Funded::Invalid {
+                reason: FundingInvalid::BalanceMissing
+            }
+        ));
     }
 }
