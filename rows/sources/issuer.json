@@ -6,7 +6,10 @@
     "https:{url..}": "issuer.digest"
   },
   "public": {
-    "frames": [],
+    "frames": [
+      "http/governing",
+      "https:{url..}"
+    ],
     "envelopes": {}
   },
   "terms": []

@@ -5,7 +5,9 @@
     "https:{url..}": "issuer.document"
   },
   "public": {
-    "frames": [],
+    "frames": [
+      "https:{url..}"
+    ],
     "envelopes": {}
   },
   "terms": []

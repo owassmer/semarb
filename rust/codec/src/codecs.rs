@@ -318,6 +318,11 @@ struct Public {
     /// public when it is one of the envelopes stated here.
     #[serde(default)]
     envelopes: BTreeMap<String, Envelope>,
+    /// Channels that carry documents recorded with a source bundle. A frame of one is public
+    /// when its bytes are a document of this build's public bundle, by digest
+    /// ([`provenance::is_public_source`]).
+    #[serde(default)]
+    bundle: BTreeSet<String>,
 }
 
 /// The public envelopes of one channel, by the frame's encoding.
@@ -389,7 +394,10 @@ impl<'de> Visitor<'de> for &JsonEnvelope {
 
 impl Public {
     /// Whether a frame bound by `grammar` is one this declaration states public.
-    fn admits(&self, grammar: &str, kind: u16, payload: &[u8]) -> bool {
+    fn admits(&self, origin: &str, channel: &str, grammar: &str, kind: u16, payload: &[u8]) -> bool {
+        if self.bundle.contains(grammar) {
+            return bundled(origin, channel, kind, payload);
+        }
         let Some(envelope) = self.envelopes.get(grammar) else {
             return self.frames.contains(grammar);
         };
@@ -409,6 +417,11 @@ impl Public {
             _ => false,
         }
     }
+}
+
+/// Whether a frame is a document of this build's public source bundle, as it was served.
+fn bundled(origin: &str, channel: &str, kind: u16, payload: &[u8]) -> bool {
+    kind == 200 && provenance::is_public_source(origin, channel, payload)
 }
 
 /// The readers one declaration binds for its origin.
@@ -504,7 +517,8 @@ impl Codecs {
     /// that nothing in it is an account's. The run's own declaration decides where it states
     /// what is public; a run recorded before declarations did is read by what this build's
     /// declaration of the same origin states for the same channel grammar. A frame of an origin
-    /// or channel no declaration binds is not public.
+    /// or channel no declaration binds is not public. A declaration itself, under any origin, is
+    /// public when it is one of this build's public bundle.
     pub fn broadcast(
         &self,
         origin: &str,
@@ -512,6 +526,9 @@ impl Codecs {
         kind: u16,
         payload: &[u8],
     ) -> Result<bool, DecodeError> {
+        if channel == DECLARATIONS {
+            return Ok(bundled(origin, channel, kind, payload));
+        }
         let Some(readers) = self.origins.get(origin) else {
             return Ok(false);
         };
@@ -519,14 +536,14 @@ impl Codecs {
             return Ok(false);
         };
         if let Some(public) = &readers.public {
-            return Ok(public.admits(grammar, kind, payload));
+            return Ok(public.admits(origin, channel, grammar, kind, payload));
         }
         let build = declared()?;
         Ok(build
             .origins
             .get(origin)
             .and_then(|stated| stated.public.as_ref())
-            .is_some_and(|public| public.admits(grammar, kind, payload)))
+            .is_some_and(|public| public.admits(origin, channel, grammar, kind, payload)))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -586,7 +603,10 @@ impl Codecs {
         let mut doc =
             serde_json::json!({"schema_version": 1, "origin": origin, "readers": stated, "terms": []});
         if let (Some(public), Some(map)) = (&readers.public, doc.as_object_mut()) {
-            map.insert("public".to_owned(), serde_json::to_value(public).ok()?);
+            let Ok(stated) = serde_json::to_value(public) else {
+                return None;
+            };
+            map.insert("public".to_owned(), stated);
         }
         Some(doc.to_string().into_bytes())
     }
@@ -703,16 +723,19 @@ fn parse_public(stated: Option<&Value>, readers: &Readers) -> Result<Option<Publ
         readers.literal.contains_key(grammar)
             || readers.grammars.iter().any(|(g, _, _)| g == grammar)
     };
-    if let Some(unbound) = public
+    let mut stated = BTreeSet::new();
+    for grammar in public
         .frames
         .iter()
         .chain(public.envelopes.keys())
-        .find(|grammar| !bound(grammar.as_str()))
+        .chain(public.bundle.iter())
     {
-        return Err(format!("public channel {unbound:?} binds no reader"));
-    }
-    if let Some(twice) = public.frames.iter().find(|g| public.envelopes.contains_key(*g)) {
-        return Err(format!("channel {twice:?} is stated public both whole and by envelope"));
+        if !bound(grammar.as_str()) {
+            return Err(format!("public channel {grammar:?} binds no reader"));
+        }
+        if !stated.insert(grammar.as_str()) {
+            return Err(format!("channel {grammar:?} is stated public in more than one way"));
+        }
     }
     Ok(Some(public))
 }
@@ -948,10 +971,51 @@ mod tests {
         let mut again = Codecs::default();
         again.declare(&codecs.declaration("o").expect("bound")).expect("declared");
         assert_eq!(again, codecs);
+        // A declaration is public when it is one of this build's public bundle, and not otherwise.
+        assert!(!codecs.broadcast("o", DECLARATIONS, 200, b"{}").expect("stated"));
         // A channel stated public that binds no reader is a mistake in the declaration.
         assert!(Codecs::default()
             .declare(br#"{"schema_version":1,"origin":"o","readers":{"a":"kalshi.series"},"public":{"frames":["b"]}}"#)
             .is_err());
+        assert!(Codecs::default()
+            .declare(br#"{"schema_version":1,"origin":"o","readers":{"a":"kalshi.series"},"public":{"frames":["a"],"bundle":["a"]}}"#)
+            .is_err());
+    }
+
+    /// A governing document is public exactly when its bytes are a document of the public
+    /// bundle, whatever channel names it; a crawled one is public because nothing signs the
+    /// request that fetched it.
+    #[test]
+    fn governing_documents_are_public_by_the_bundle_or_by_how_they_were_fetched() {
+        let codecs = declared().expect("declarations");
+        let dir = terms::locate_sources_dir().expect("rows/sources");
+        let bundle = provenance::load_scoped_bundle(&dir, |_| false).expect("public bundle");
+        let document = bundle
+            .frames
+            .iter()
+            .find(|frame| frame.origin == provenance::DOCUMENT_ORIGIN)
+            .expect("a bundled document");
+        let public = |payload: &[u8]| {
+            codecs
+                .broadcast(&document.origin, &document.channel, 200, payload)
+                .expect("stated")
+        };
+        assert!(public(&document.payload));
+        assert!(!public(b"not that document"));
+        let terms = bundle
+            .frames
+            .iter()
+            .find(|frame| frame.channel == DECLARATIONS)
+            .expect("a declaration");
+        assert!(codecs.broadcast(&terms.origin, DECLARATIONS, 200, &terms.payload).expect("stated"));
+        assert!(!codecs.broadcast(&terms.origin, DECLARATIONS, 200, b"{}").expect("stated"));
+        for (origin, channel) in [
+            ("issuer", "http/governing"),
+            ("issuer", "https://example.test/rules.pdf"),
+            ("issuer_document", "https://example.test/rules.pdf"),
+        ] {
+            assert!(codecs.broadcast(origin, channel, 200, b"").expect("stated"), "{origin} {channel}");
+        }
     }
 
     /// The manifest states how each endpoint is fetched. A reply to a request that carried no

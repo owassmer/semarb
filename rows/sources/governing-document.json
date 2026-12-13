@@ -7,7 +7,11 @@
   },
   "public": {
     "frames": [],
-    "envelopes": {}
+    "envelopes": {},
+    "bundle": [
+      "archive-manifest/{digest}",
+      "{document}"
+    ]
   },
   "terms": []
 }
