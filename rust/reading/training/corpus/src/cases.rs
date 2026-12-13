@@ -157,7 +157,9 @@ impl Book {
                             "revision",
                             &d.subject.registry,
                             &d.subject.code,
+                            &before.received.tape,
                             &before.received.seq.to_string(),
+                            &d.received.tape,
                             &d.received.seq.to_string(),
                         ]),
                         subject: d.subject.clone(),
@@ -248,6 +250,7 @@ impl Book {
             "case",
             &e.listing.registry,
             &e.listing.code,
+            &e.received.tape,
             &e.received.seq.to_string(),
             &e.label,
             &e.payout,
@@ -270,7 +273,8 @@ impl Book {
         outcome.preliminary = false;
         outcome.received = f.received.clone();
         outcome.frame = f.frame.clone();
-        let case_id = id(&["case", &f.listing.registry, &f.listing.code, &f.received.seq.to_string(), "finalized"]);
+        let case_id =
+            id(&["case", &f.listing.registry, &f.listing.code, &f.received.tape, &f.received.seq.to_string(), "finalized"]);
         self.stats.finalized_cases += 1;
         self.write_case(key, &f.listing, case_id, outcome, shard)
     }
@@ -293,7 +297,7 @@ mod tests {
     }
 
     fn receipt(seq: u64) -> Receipt {
-        Receipt { tape: "t".to_owned(), seq, wall_ns: seq }
+        Receipt { cut_ns: seq, tape: "t".to_owned(), seq, wall_ns: seq }
     }
 
     fn frame() -> Frame {
@@ -361,7 +365,7 @@ mod tests {
         crate::spool::write_items(items, "t", &spool).expect("spool");
         let blobs = root.join("blobs");
         std::fs::create_dir_all(&blobs).expect("blobs");
-        let manifest = crate::build(&spool, &blobs, &shard).expect("build");
+        let manifest = crate::build(&[spool.clone()], &blobs, &shard).expect("build");
         crate::check::check(&shard).expect("the shard holds what it claims");
         let records = crate::KINDS.iter().map(|kind| (*kind, lines(&shard.join(format!("{kind}.jsonl"))))).collect();
         (root, records, manifest)
@@ -412,6 +416,66 @@ mod tests {
         assert!(m["cases"].is_empty());
         assert_eq!(manifest["cases"]["undeclared"], 1);
         assert_eq!(m["texts"].len(), 1, "one edition of the rule, whatever number of versions carry it");
+        std::fs::remove_dir_all(root).expect("clean");
+    }
+
+    fn on(tape: &str, seq: u64, cut_ns: u64) -> Receipt {
+        Receipt { cut_ns, tape: tape.to_owned(), seq, wall_ns: cut_ns }
+    }
+
+    fn moved(mut item: Item, at: Receipt) -> Item {
+        *item.received_mut() = at;
+        item
+    }
+
+    #[test]
+    fn a_listing_declared_on_one_tape_and_determined_on_the_next_is_one_case() {
+        let root = std::env::temp_dir().join(format!("corpus-cases-{}-tapes", std::process::id()));
+        if root.exists() {
+            std::fs::remove_dir_all(&root).expect("clear");
+        }
+        let close = "1797000000000000000";
+        let a = vec![moved(declared("A", close, 1), on("a", 1, 10))];
+        let b = vec![
+            moved(declared("A", close, 1), on("b", 7, 15)),
+            moved(determined("A", "yes", "1", false, 2), on("b", 8, 20)),
+        ];
+        let (spool_a, spool_b) = (root.join("spool-a"), root.join("spool-b"));
+        crate::spool::write_items(&a, "a", &spool_a).expect("spool a");
+        crate::spool::write_items(&b, "b", &spool_b).expect("spool b");
+        let blobs = root.join("blobs");
+        std::fs::create_dir_all(&blobs).expect("blobs");
+        let shard = root.join("shard");
+        let manifest = crate::build(&[spool_b.clone(), spool_a.clone()], &blobs, &shard).expect("build");
+        crate::check::check(&shard).expect("the shard holds what it claims");
+        let cases = lines(&shard.join("cases.jsonl"));
+        assert_eq!(cases.len(), 1, "the declaration on tape a is in force when tape b records the determination");
+        assert_eq!(cases[0]["declared"]["tape"], "a");
+        assert_eq!(cases[0]["usable_from"]["tape"], "b");
+        assert_eq!(cases[0]["usable_from"]["cut_ns"], 20);
+        assert_eq!(manifest["repeats_across_tapes"]["declared"], 1);
+        assert_eq!(manifest["tapes"].as_array().map(Vec::len), Some(2));
+        assert!(lines(&shard.join("revisions.jsonl")).is_empty(), "a repeat on another tape is no amendment");
+        assert!(
+            crate::build(&[spool_a.clone(), spool_a.clone()], &blobs, &root.join("twice")).is_err(),
+            "two spools of one tape"
+        );
+        std::fs::remove_dir_all(root).expect("clean");
+    }
+
+    #[test]
+    fn a_spool_refuses_items_off_its_tape_or_its_cut_clock() {
+        let root = std::env::temp_dir().join(format!("corpus-cases-{}-order", std::process::id()));
+        if root.exists() {
+            std::fs::remove_dir_all(&root).expect("clear");
+        }
+        let close = "1797000000000000000";
+        let back = vec![moved(declared("A", close, 1), on("t", 2, 20)), moved(declared("B", close, 1), on("t", 3, 19))];
+        assert!(crate::spool::write_items(&back, "t", &root.join("back")).is_err(), "the cut clock went back");
+        let early = moved(declared("A", close, 1), Receipt { cut_ns: 5, tape: "t".to_owned(), seq: 1, wall_ns: 6 });
+        assert!(crate::spool::write_items(&[early], "t", &root.join("early")).is_err(), "cut before it was stamped");
+        let other = vec![moved(declared("A", close, 1), on("u", 1, 10))];
+        assert!(crate::spool::write_items(&other, "t", &root.join("other")).is_err(), "an item of another tape");
         std::fs::remove_dir_all(root).expect("clean");
     }
 }

@@ -1,7 +1,9 @@
 //! A shard read back whole and held to what it claims: each file's digest, line and byte count;
 //! each body's digest; each occurrence's address and quote; every reference; every
 //! `rendered_value_equals` re-read from its own quote; every choice's compatible subset, version
-//! order and gradient; and no record usable before what it rests on.
+//! order and gradient; no record usable before what it rests on; and every receipt on a tape the
+//! manifest names, within its span, cut no earlier than it was stamped, with the cut clock never
+//! decreasing along the tape.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
@@ -42,6 +44,54 @@ fn number(v: &Value, key: &str) -> Result<u64, String> {
 
 fn seq(v: &Value, key: &str) -> Result<u64, String> {
     number(field(v, key)?, "seq")
+}
+
+/// A receipt's place in receipt order: the cut clock, the tape, the seq.
+type At = (u64, String, u64);
+
+/// Every receipt the records carry, held to the tapes the manifest names.
+struct Clocks {
+    /// Each tape's first and last seq read.
+    spans: HashMap<String, (u64, u64)>,
+    /// The cut clock at each receipt seen, by tape and seq.
+    seen: BTreeMap<(String, u64), u64>,
+}
+
+impl Clocks {
+    /// The receipt under `key`, held to its tape's span, to being cut no earlier than it was
+    /// stamped, and to one cut clock per receipt; its place in receipt order.
+    fn hold(&mut self, v: &Value, key: &str, fails: &mut Failures) -> Result<At, String> {
+        let r = field(v, key)?;
+        let (cut, tape, at, wall) = (number(r, "cut_ns")?, text(r, "tape")?, number(r, "seq")?, number(r, "wall_ns")?);
+        match self.spans.get(tape) {
+            Some((from, through)) => {
+                if at < *from || at > *through {
+                    fails.add(format!("a receipt at {tape}:{at} outside the tape's span"));
+                }
+            }
+            None => fails.add(format!("a receipt on tape {tape}, which the manifest does not name")),
+        }
+        if cut < wall {
+            fails.add(format!("a receipt at {tape}:{at} cut before it was stamped"));
+        }
+        if self.seen.insert((tape.to_owned(), at), cut).is_some_and(|other| other != cut) {
+            fails.add(format!("two cut clocks at {tape}:{at}"));
+        }
+        Ok((cut, tape.to_owned(), at))
+    }
+
+    /// Hold the cut clock to never decrease along each tape.
+    fn finish(&self, fails: &mut Failures) {
+        let mut previous: Option<(&str, u64)> = None;
+        for ((tape, at), cut) in &self.seen {
+            if let Some((before, before_cut)) = previous {
+                if before == tape.as_str() && *cut < before_cut {
+                    fails.add(format!("the cut clock decreases at {tape}:{at}"));
+                }
+            }
+            previous = Some((tape.as_str(), *cut));
+        }
+    }
 }
 
 fn each(path: &Path, mut f: impl FnMut(&Value) -> Result<(), String>) -> Result<u64, String> {
@@ -118,7 +168,7 @@ fn reread(quote: &str, rendering: &Value, value: &Value) -> Result<(), String> {
 struct HeldText {
     layer: String,
     version: String,
-    usable: u64,
+    usable: At,
 }
 
 /// Read the shard in `dir` back whole; what it holds, or the first failures.
@@ -136,6 +186,17 @@ pub fn check(dir: &Path) -> Result<Value, String> {
         let (sha, lines, bytes) = stream(&dir.join(text(entry, "path")?))?;
         if sha != text(entry, "sha256")? || lines != number(entry, "lines")? || bytes != number(entry, "bytes")? {
             fails.add(format!("{kind}: digest, lines or bytes differ from the manifest"));
+        }
+    }
+    if number(&manifest, "schema")? != u64::from(crate::record::SCHEMA) {
+        fails.add(format!("the manifest's schema is not {}", crate::record::SCHEMA));
+    }
+    let mut clocks = Clocks { spans: HashMap::new(), seen: BTreeMap::new() };
+    for t in field(&manifest, "tapes")?.as_array().ok_or("the manifest's tapes are not a list")? {
+        let tape = text(t, "tape")?;
+        let (from, through) = (seq(t, "from")?, seq(t, "through")?);
+        if through < from || clocks.spans.insert(tape.to_owned(), (from, through)).is_some() {
+            fails.add(format!("tape {tape}: named twice, or its span out of order"));
         }
     }
     let doc = field(&manifest, "schema_doc")?;
@@ -184,7 +245,8 @@ pub fn check(dir: &Path) -> Result<Value, String> {
         if text(v, "extraction")? == align::INLINE && version != layer {
             fails.add(format!("text {id}: an inline version that is not its layer"));
         }
-        let (received, usable) = (seq(v, "received")?, seq(v, "usable_from")?);
+        let received = clocks.hold(v, "received", &mut fails)?;
+        let usable = clocks.hold(v, "usable_from", &mut fails)?;
         if usable < received {
             fails.add(format!("text {id}: usable before it was received"));
         }
@@ -223,18 +285,21 @@ pub fn check(dir: &Path) -> Result<Value, String> {
                 fails.add(format!("document {id}: a verbatim layer that is not its version"));
             }
         }
-        if seq(v, "usable_from")? < seq(v, "received")? {
+        let received = clocks.hold(v, "received", &mut fails)?;
+        if clocks.hold(v, "usable_from", &mut fails)? < received {
             fails.add(format!("document {id}: usable before it was received"));
         }
         documents += 1;
         Ok(())
     })?;
 
-    let mut templates: HashMap<String, (u64, u64)> = HashMap::new();
+    let mut templates: HashMap<String, (u64, At)> = HashMap::new();
     each(&dir.join("templates.jsonl"), |v| {
         let id = text(v, "id")?;
         let slots = count(field(v, "slots")?.as_array().ok_or("slots are not a list")?.len());
-        let (first, usable, through) = (seq(v, "first_received")?, seq(v, "usable_from")?, seq(v, "counted_through")?);
+        let first = clocks.hold(v, "first_received", &mut fails)?;
+        let usable = clocks.hold(v, "usable_from", &mut fails)?;
+        let through = clocks.hold(v, "counted_through", &mut fails)?;
         if usable < first || through < usable {
             fails.add(format!("template {id}: its receipts are out of order"));
         }
@@ -245,11 +310,11 @@ pub fn check(dir: &Path) -> Result<Value, String> {
         Ok(())
     })?;
 
-    let mut occurrences: HashMap<String, (String, u64)> = HashMap::new();
+    let mut occurrences: HashMap<String, (String, At)> = HashMap::new();
     each(&dir.join("occurrences.jsonl"), |v| {
         let id = text(v, "id")?;
         let quote = text(v, "quote")?;
-        let usable = seq(v, "usable_from")?;
+        let usable = clocks.hold(v, "usable_from", &mut fails)?;
         let Some(held) = texts.get(text(v, "text")?) else {
             fails.add(format!("occurrence {id}: its text is not in the shard"));
             return Ok(());
@@ -281,7 +346,12 @@ pub fn check(dir: &Path) -> Result<Value, String> {
         let id = text(v, "id")?;
         let claim = text(v, "claim")?;
         *claims.entry(claim.to_owned()).or_default() += 1;
-        let usable = seq(v, "usable_from")?;
+        let usable = clocks.hold(v, "usable_from", &mut fails)?;
+        for evidence in field(v, "evidence")?.as_array().ok_or("evidence is not a list")? {
+            if evidence.get("received").is_some() {
+                clocks.hold(evidence, "received", &mut fails)?;
+            }
+        }
         let Some((quote, occurrence_usable)) = occurrences.get(text(v, "occurrence")?) else {
             fails.add(format!("proposition {id}: its occurrence is not in the shard"));
             return Ok(());
@@ -308,12 +378,12 @@ pub fn check(dir: &Path) -> Result<Value, String> {
         Ok(())
     })?;
 
-    let mut versions: HashMap<String, (u64, u64)> = HashMap::new();
+    let mut versions: HashMap<String, (u64, At)> = HashMap::new();
     let mut choice_versions: u64 = 0;
     each(&dir.join("choices.jsonl"), |v| {
         let id = text(v, "id")?;
         let version = number(v, "version")?;
-        let usable = seq(v, "usable_from")?;
+        let usable = clocks.hold(v, "usable_from", &mut fails)?;
         match templates.get(text(v, "template")?) {
             Some((slots, template_usable)) => {
                 if number(v, "slot")? >= *slots || usable < *template_usable {
@@ -347,16 +417,16 @@ pub fn check(dir: &Path) -> Result<Value, String> {
         Ok(())
     })?;
 
-    let mut cases: HashMap<String, (String, u64)> = HashMap::new();
+    let mut cases: HashMap<String, (String, At)> = HashMap::new();
     each(&dir.join("cases.jsonl"), |v| {
         let id = text(v, "id")?;
         let listing = field(v, "listing")?;
         let listing = format!("{}\u{1f}{}", text(listing, "registry")?, text(listing, "code")?);
-        let usable = seq(v, "usable_from")?;
-        if usable < seq(v, "declared")? {
+        let usable = clocks.hold(v, "usable_from", &mut fails)?;
+        if usable < clocks.hold(v, "declared", &mut fails)? {
             fails.add(format!("case {id}: usable before its declaration"));
         }
-        if seq(field(v, "outcome")?, "received")? != usable {
+        if clocks.hold(field(v, "outcome")?, "received", &mut fails)? != usable {
             fails.add(format!("case {id}: usable from another receipt than its outcome's"));
         }
         for t in field(v, "texts")?.as_array().ok_or("a case's texts are not a list")? {
@@ -391,7 +461,9 @@ pub fn check(dir: &Path) -> Result<Value, String> {
     let mut revisions: u64 = 0;
     each(&dir.join("revisions.jsonl"), |v| {
         let id = text(v, "id")?;
-        let (before, after, usable) = (seq(v, "before")?, seq(v, "after")?, seq(v, "usable_from")?);
+        let before = clocks.hold(v, "before", &mut fails)?;
+        let after = clocks.hold(v, "after", &mut fails)?;
+        let usable = clocks.hold(v, "usable_from", &mut fails)?;
         if after < before || usable != after {
             fails.add(format!("revision {id}: its receipts are out of order"));
         }
@@ -408,6 +480,7 @@ pub fn check(dir: &Path) -> Result<Value, String> {
         Ok(())
     })?;
 
+    clocks.finish(&mut fails);
     if fails.count > 0 {
         return Err(format!("{} failures; the first: {}", fails.count, fails.first.join(" | ")));
     }

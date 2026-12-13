@@ -1,15 +1,18 @@
-# System One corpus shard, schema 3
+# System One corpus shard, schema 4
 
-A tape is decoded once into a spool (`corpus spool TAPE_DIR TAPE_ID SPOOL_DIR`): every item of
-public evidence in tape order, read only from frames recorded under no account (an account's
-frames never enter the corpus), in `events.jsonl` with its digest in the spool's manifest, and the
-decoder's identity. A declaration version, a determination, a finalization, a served source
-version and a measurement are each an item; an item repeated unchanged is one item. A shard is
-built from a spool (`corpus build SPOOL_DIR OUT_DIR`), which it reads twice, and holds the spool's
-digest. A shard is one directory: nine JSONL files, this `SCHEMA.md`, and `manifest.json`, which
-holds each file's SHA-256, line count and byte count (computed as the bytes were written), the
-generator's identity (the SHA-256 of its binary), the tape, the spool and its decoder, and the
-counts of each channel. Every line is one JSON object tagged by `record`. An id is
+A tape is decoded once into a spool (`corpus spool TAPE_DIR TAPE_ID SPOOL_DIR WORKERS`): every
+item of public evidence in tape order, read only from frames recorded under no account (an
+account's frames never enter the corpus), in `events.jsonl` with its digest in the spool's
+manifest, the first and the last receipt read on the tape (`from`, `through`), and the decoder's
+identity. A declaration version, a determination, a finalization, a served source version and a
+measurement are each an item; an item repeating its subject's last content is one item. A shard is
+built from the spools of the tapes it reads, one per tape (`corpus build BLOB_DIR OUT_DIR
+SPOOL_DIR...`), read as one stream in receipt order, twice, so an item one tape repeats from
+another is one item too. A shard is one directory: nine JSONL files, this `SCHEMA.md`, and
+`manifest.json`, which holds each file's SHA-256, line count and byte count (computed as the bytes
+were written), the generator's identity (the SHA-256 of its binary), `tapes` (each tape read, with
+its first and last receipt), the spools and their decoders, and the counts of each channel. Every
+line is one JSON object tagged by `record`. An id is
 the SHA-256 of the parts that identify the thing, so it names a claim, not a line: the same claim
 in two shards has one id. `corpus check DIR` reads a shard back whole and holds it to all of this.
 
@@ -37,9 +40,17 @@ its address, so subjects that share a body share bytes and no occurrence.
 
 ## Time
 
-`received` is a tape receipt (`tape`, `seq`, `wall_ns`). `usable_from` is the receipt from which a
-record may train: at a cut C (exclusive), use the records with `usable_from.seq < C`. It is the
-receipt of the latest evidence the record uses and of the observation that selected it:
+A receipt is `{cut_ns, tape, seq, wall_ns}`: the frame's place on its tape (`seq`), the recorder's
+stamp (`wall_ns`), and the tape's cut clock (`cut_ns`), the greatest stamp on the tape through
+`seq`. A recorder stamps a frame when it receives it and sequences it afterwards, so stamps and
+`seq` can disagree; the cut clock never decreases along a tape. Receipts are ordered by `cut_ns`,
+then `tape`, then `seq`, which is each tape's own order. `received` is the receipt a record's
+evidence came in. `usable_from` is the receipt from which a record may train: at a cut instant C
+(nanoseconds from the Unix epoch, exclusive), use the records with `usable_from.cut_ns < C`, which
+on every tape is a prefix of it. The manifest's `tapes` give each tape's span, from `from.cut_ns`
+through `through.cut_ns`; a cut says nothing of a tape outside its span, so a prospective cut
+belongs inside the spans. `usable_from` is the receipt of the latest evidence the record uses and
+of the observation that selected it:
 
 - `rendered_value_equals`: the declaration's own receipt.
 - `fills_slot`: the later of its own receipt and its template's second distinct observation.
@@ -71,7 +82,7 @@ whatever number of subjects reference the body.
 
 A choice asks which declared field's value a template's slot writes. `id` is the shared choice
 (template and slot) and is the same in every version; `version` counts from 1. At a cut, use the
-latest version with `usable_from.seq < C` and score the choice once: the observed joint event is
+latest version with `usable_from.cut_ns < C` and score the choice once: the observed joint event is
 that the slot writes one of `compatible`. `candidates` are every field of a comparable kind
 (numbers for a number slot, instants for a date or time) declared on the template's
 observations, and `none`. `compatible` is a strict subset; a version is written only when the
@@ -113,8 +124,8 @@ where stated), `preliminary`, `stated_underlying` (the value the issuer states t
 rests on: its text and, where it is a decimal, its exact value), and the receipt and frame it came
 in. A correction, or a preliminary determination made final, is a new case whose `supersedes`
 names the case it revises: at a cut, use the latest case of a listing usable before it. A
-determination of a listing no public declaration on the tape preceded has no case; the manifest
-counts them as `undeclared`.
+determination of a listing no public declaration on the tapes read preceded has no case; the
+manifest counts them as `undeclared`.
 
 ## Revisions
 

@@ -2,26 +2,43 @@
 //!
 //! `corpus spool` folds a tape and writes every public item (`harvest`) in tape order to
 //! `events.jsonl`, each body a served source carried inline to `blobs/<sha256>`, and
-//! `manifest.json`: the tape, the receipt it was read through, the decoder's identity (the corpus
-//! binary, which links the one codec), the harvest's accounting, and the file's digest. Every
-//! channel reads the spool and none decodes the tape again; a new decoder makes a new spool.
+//! `manifest.json`: the tape, the first and the last receipt read (`from`, `through`), the
+//! decoder's identity (the corpus binary, which links the one codec), the harvest's accounting,
+//! and the file's digest. Every channel reads the spool and none decodes the tape again; a new
+//! decoder makes a new spool. A build reads its spools, one per tape, as one stream in receipt
+//! order (`merged`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::harvest::{self, Item, Stretch, Summary};
+use crate::record::Receipt;
 use crate::{hex, Out};
+
+/// The spool format `write` and `write_items` write and every reader requires.
+pub const FORMAT: u64 = 2;
 
 fn manifest(dir: &Path) -> Result<serde_json::Value, String> {
     let path = dir.join("manifest.json");
     let file = File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    serde_json::from_reader(BufReader::new(file)).map_err(|e| format!("{}: {e}", path.display()))
+    let manifest: serde_json::Value =
+        serde_json::from_reader(BufReader::new(file)).map_err(|e| format!("{}: {e}", path.display()))?;
+    if manifest.get("spool").and_then(serde_json::Value::as_u64) != Some(FORMAT) {
+        return Err(format!("{}: not a spool of format {FORMAT}", path.display()));
+    }
+    Ok(manifest)
+}
+
+/// Whether `next` may follow `previous` on one tape: no earlier on the tape, no earlier on its cut
+/// clock, and cut no earlier than it was stamped.
+fn follows(previous: &Receipt, next: &Receipt) -> bool {
+    next.tape == previous.tape && next.seq >= previous.seq && next.cut_ns >= previous.cut_ns && next.cut_ns >= next.wall_ns
 }
 
 /// One harvested item of one run, with the digests that decide repeats.
@@ -65,10 +82,17 @@ fn write_part(tape_dir: &Path, tape_id: &str, stretch: &Stretch, part: &Path, bl
     Ok(summary)
 }
 
+/// A receipt read in a run folded on its own, put on the whole tape's cut clock: no earlier than
+/// the greatest stamp of the runs before it.
+fn lift(receipt: &mut Receipt, base: u64) {
+    receipt.cut_ns = receipt.cut_ns.max(base);
+}
+
 /// Fold one tape into one spool with `workers` threads. Each run of the tape is folded on its own
-/// from its `Began` record, where its decoders start afresh; the runs are merged in tape order and
-/// an item repeating its subject's last content from an earlier run is a repeat, decided by the
-/// same keys one pass uses, so the spool is the one pass's.
+/// from its `Began` record, where its decoders start afresh; the runs are merged in tape order,
+/// each run's receipts put on the whole tape's cut clock, and an item repeating its subject's last
+/// content from an earlier run is a repeat, decided by the same keys one pass uses, so the spool is
+/// the one pass's.
 pub fn write(tape_dir: &Path, tape_id: &str, out: &Path, workers: usize) -> Result<serde_json::Value, String> {
     let blobs = out.join("blobs");
     let parts = out.join("runs");
@@ -113,14 +137,21 @@ pub fn write(tape_dir: &Path, tape_id: &str, out: &Path, workers: usize) -> Resu
     let mut events = Out::create(out, "events")?;
     let mut summary = Summary::default();
     let mut last: HashMap<String, String> = HashMap::new();
+    let mut base: u64 = 0;
     for (i, result) in results.into_iter().enumerate() {
         let Some(result) = result else { return Err(format!("run {i} was never folded")) };
-        summary.absorb(result?);
+        let mut run = result?;
+        for receipt in [&mut run.from, &mut run.through].into_iter().flatten() {
+            lift(receipt, base);
+        }
+        let next = base.max(run.clock);
+        run.clock = next;
+        summary.absorb(run);
         let part = parts.join(format!("{i:06}.jsonl"));
         let file = File::open(&part).map_err(|e| format!("{}: {e}", part.display()))?;
         for line in BufReader::with_capacity(1 << 20, file).lines() {
             let line = line.map_err(|e| format!("{}: {e}", part.display()))?;
-            let PartLine { subject, content, item } =
+            let PartLine { subject, content, mut item } =
                 serde_json::from_str(&line).map_err(|e| format!("{}: {e}", part.display()))?;
             if last.get(&subject) == Some(&content) {
                 let kind = item.kind();
@@ -130,14 +161,17 @@ pub fn write(tape_dir: &Path, tape_id: &str, out: &Path, workers: usize) -> Resu
                 continue;
             }
             last.insert(subject, content);
+            lift(item.received_mut(), base);
             events.put_line(&item)?;
         }
         std::fs::remove_file(&part).map_err(|e| format!("{}: {e}", part.display()))?;
+        base = next;
     }
     std::fs::remove_dir(&parts).map_err(|e| format!("{}: {e}", parts.display()))?;
     let manifest = serde_json::json!({
-        "spool": 1,
+        "spool": FORMAT,
         "tape": tape_id,
+        "from": summary.from,
         "through": summary.through,
         "runs": began,
         "decoder": decoder,
@@ -153,17 +187,29 @@ pub fn write(tape_dir: &Path, tape_id: &str, out: &Path, workers: usize) -> Resu
 }
 
 /// Write a spool from items another reader produced (an archive's importer, a fixture), in the
-/// order given, which must be the order the items became known.
+/// order given, which must be the order the items became known on that one tape.
 pub fn write_items(items: &[Item], tape_id: &str, out: &Path) -> Result<serde_json::Value, String> {
     std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
     let decoder = crate::generator("corpus")?;
     let mut events = Out::create(out, "events")?;
+    let mut previous: Option<&Receipt> = None;
     for item in items {
+        let at = item.received();
+        let in_order = match previous {
+            Some(p) => follows(p, at),
+            None => at.tape == tape_id && at.cut_ns >= at.wall_ns,
+        };
+        if !in_order {
+            return Err(format!("an item at {}:{} out of order on tape {tape_id}", at.tape, at.seq));
+        }
+        previous = Some(at);
         events.put_line(item)?;
     }
     let manifest = serde_json::json!({
-        "spool": 1,
+        "spool": FORMAT,
         "tape": tape_id,
+        "from": items.first().map(Item::received),
+        "through": items.last().map(Item::received),
         "decoder": decoder,
         "files": { "events": events.close()? },
     });
@@ -175,36 +221,142 @@ pub fn write_items(items: &[Item], tape_id: &str, out: &Path) -> Result<serde_js
     Ok(manifest)
 }
 
-/// Read a spool's items in tape order, and hold its events to the digest its manifest states;
+/// One spool's events, read line by line, each held to follow the one before on the spool's tape,
+/// and all of them to the digest the spool's manifest states.
+struct Lane {
+    path: PathBuf,
+    tape: String,
+    reader: BufReader<File>,
+    hash: Sha256,
+    stated: String,
+    lines: u64,
+    head: Option<Item>,
+    last: Option<Receipt>,
+    done: bool,
+}
+
+impl Lane {
+    fn open(dir: &Path) -> Result<(Lane, serde_json::Value), String> {
+        let manifest = manifest(dir)?;
+        let stated = manifest
+            .get("files")
+            .and_then(|f| f.get("events"))
+            .and_then(|e| e.get("sha256"))
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| format!("{}: the manifest states no digest of its events", dir.display()))?
+            .to_owned();
+        let tape = manifest
+            .get("tape")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| format!("{}: the manifest names no tape", dir.display()))?
+            .to_owned();
+        let path = dir.join("events.jsonl");
+        let file = File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let lane = Lane {
+            path,
+            tape,
+            reader: BufReader::with_capacity(1 << 20, file),
+            hash: Sha256::new(),
+            stated,
+            lines: 0,
+            head: None,
+            last: None,
+            done: false,
+        };
+        Ok((lane, manifest))
+    }
+
+    /// Read the next item into `head`; at the end, hold the bytes read to the stated digest.
+    fn advance(&mut self) -> Result<(), String> {
+        self.head = None;
+        if self.done {
+            return Ok(());
+        }
+        let mut line = String::new();
+        let read = self.reader.read_line(&mut line).map_err(|e| format!("{}: {e}", self.path.display()))?;
+        if read == 0 {
+            self.done = true;
+            if hex(&std::mem::take(&mut self.hash).finalize()) != self.stated {
+                return Err(format!("{}: its bytes differ from the digest its manifest states", self.path.display()));
+            }
+            return Ok(());
+        }
+        self.lines += 1;
+        self.hash.update(line.as_bytes());
+        let item: Item =
+            serde_json::from_str(&line).map_err(|e| format!("{}:{}: {e}", self.path.display(), self.lines))?;
+        let at = item.received();
+        let in_order = match &self.last {
+            Some(previous) => follows(previous, at),
+            None => at.tape == self.tape && at.cut_ns >= at.wall_ns,
+        };
+        if !in_order {
+            return Err(format!("{}:{}: an item out of order on tape {}", self.path.display(), self.lines, self.tape));
+        }
+        self.last = Some(at.clone());
+        self.head = Some(item);
+        Ok(())
+    }
+}
+
+/// What a merged read left aside.
+#[derive(Debug, Default, Serialize)]
+pub struct Merge {
+    /// Items repeating their subject's last content, read from another tape.
+    pub repeats: BTreeMap<&'static str, u64>,
+}
+
+/// Read spools, one per tape, as one stream in receipt order (the cut clock, then the tape, then
+/// `seq`), handing each item to `each` with the index of its spool. An item repeating its
+/// subject's last content, on whichever tape, is a repeat, decided by the keys a harvest uses. The
+/// spools' manifests, in the order given.
+pub fn merged(
+    dirs: &[PathBuf],
+    mut each: impl FnMut(Item, usize) -> Result<(), String>,
+) -> Result<(Vec<serde_json::Value>, Merge), String> {
+    let mut lanes = Vec::with_capacity(dirs.len());
+    let mut manifests = Vec::with_capacity(dirs.len());
+    let mut tapes = HashSet::new();
+    for dir in dirs {
+        let (mut lane, manifest) = Lane::open(dir)?;
+        if !tapes.insert(lane.tape.clone()) {
+            return Err(format!("two spools of tape {}", lane.tape));
+        }
+        lane.advance()?;
+        lanes.push(lane);
+        manifests.push(manifest);
+    }
+    let mut last: HashMap<[u8; 32], [u8; 32]> = HashMap::new();
+    let mut merge = Merge::default();
+    loop {
+        let mut next: Option<usize> = None;
+        for (i, lane) in lanes.iter().enumerate() {
+            let Some(head) = &lane.head else { continue };
+            let earlier = match next.and_then(|j| lanes[j].head.as_ref()) {
+                Some(best) => head.received() < best.received(),
+                None => true,
+            };
+            if earlier {
+                next = Some(i);
+            }
+        }
+        let Some(i) = next else { break };
+        let Some(item) = lanes[i].head.take() else { return Err("a lane chosen with no item".to_owned()) };
+        lanes[i].advance()?;
+        let (subject, content) = harvest::keys(&item)?;
+        if last.get(&subject) == Some(&content) {
+            *merge.repeats.entry(item.kind()).or_default() += 1;
+            continue;
+        }
+        last.insert(subject, content);
+        each(item, i)?;
+    }
+    Ok((manifests, merge))
+}
+
+/// Read one spool's items in tape order, and hold its events to the digest its manifest states;
 /// the manifest.
 pub fn read(dir: &Path, mut each: impl FnMut(Item) -> Result<(), String>) -> Result<serde_json::Value, String> {
-    let manifest = manifest(dir)?;
-    let stated = manifest
-        .get("files")
-        .and_then(|f| f.get("events"))
-        .and_then(|e| e.get("sha256"))
-        .and_then(serde_json::Value::as_str)
-        .ok_or("the spool's manifest states no digest of its events")?
-        .to_owned();
-    let path = dir.join("events.jsonl");
-    let file = File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut reader = BufReader::with_capacity(1 << 20, file);
-    let mut hash = Sha256::new();
-    let mut line = String::new();
-    let mut n: u64 = 0;
-    loop {
-        line.clear();
-        let read = reader.read_line(&mut line).map_err(|e| format!("{}: {e}", path.display()))?;
-        if read == 0 {
-            break;
-        }
-        n += 1;
-        hash.update(line.as_bytes());
-        let item: Item = serde_json::from_str(&line).map_err(|e| format!("{}:{n}: {e}", path.display()))?;
-        each(item)?;
-    }
-    if hex(&hash.finalize()) != stated {
-        return Err(format!("{}: its bytes differ from the digest its manifest states", path.display()));
-    }
-    Ok(manifest)
+    let (manifests, _) = merged(&[dir.to_path_buf()], |item, _| each(item))?;
+    manifests.into_iter().next().ok_or_else(|| format!("{}: no manifest read", dir.display()))
 }

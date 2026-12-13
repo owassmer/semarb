@@ -17,15 +17,28 @@
 use serde::{Deserialize, Serialize};
 
 /// The shard schema these records follow.
-pub const SCHEMA: u32 = 3;
+pub const SCHEMA: u32 = 4;
 
-/// A tape coordinate: known at `seq`, usable from the exclusive cut `seq + 1`. `wall_ns` is the
-/// recorder's receipt stamp.
+/// A receipt on a tape: the frame's place on its tape (`seq`), the recorder's stamp (`wall_ns`),
+/// and the tape's cut clock (`cut_ns`), the greatest stamp on the tape through `seq`. A recorder
+/// stamps a frame when it receives it and sequences it afterwards, so stamps and `seq` can
+/// disagree; the cut clock never decreases along a tape, so the receipts before a cut instant are
+/// a prefix of every tape. Receipts are ordered by `cut_ns`, then `tape`, then `seq`, which is
+/// each tape's own order.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Receipt {
+    pub cut_ns: u64,
     pub tape: String,
     pub seq: u64,
     pub wall_ns: u64,
+}
+
+/// A tape a shard reads, by the first and the last receipt read on it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TapeSpan {
+    pub tape: String,
+    pub from: Receipt,
+    pub through: Receipt,
 }
 
 /// A named thing in a registry: an agreement, a source, a quantity.

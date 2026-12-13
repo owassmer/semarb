@@ -134,9 +134,9 @@ fn names_digest(names: &[Name]) -> [u8; 32] {
     digest(&parts)
 }
 
-/// The later of two receipts on one tape.
+/// The later of two receipts, in receipt order.
 fn later(a: &Receipt, b: &Receipt) -> Receipt {
-    if b.seq > a.seq {
+    if b > a {
         b.clone()
     } else {
         a.clone()
@@ -584,10 +584,10 @@ fn feed(
             slot.was = Some(now);
         }
         if changed && gradient {
-            if at.seq < c.became.seq {
+            if *at < c.became {
                 return Err(format!(
-                    "template {}: a choice would be usable at {} before the second observation at {}",
-                    c.id, at.seq, c.became.seq
+                    "template {}: a choice would be usable at {}:{} before the second observation at {}:{}",
+                    c.id, at.tape, at.seq, c.became.tape, c.became.seq
                 ));
             }
             let index = u32::try_from(k).map_err(|_| "a slot index past 32 bits")?;
@@ -913,7 +913,7 @@ mod tests {
         Declared {
             subject: name("kalshi market", ticker),
             constituting_source: Some(name("kalshi", "rulebook")),
-            received: Receipt { tape: "t".to_owned(), seq, wall_ns: seq },
+            received: Receipt { cut_ns: seq, tape: "t".to_owned(), seq, wall_ns: seq },
             frame: crate::record::Frame { origin: "kalshi".to_owned(), channel: "rest/markets".to_owned() },
             texts: vec![TextParam {
                 parameter: name("term", "rules_primary"),
@@ -969,7 +969,10 @@ mod tests {
         }
         let stats = miner.finish(&mut shard).expect("finish");
         let files = shard.close().expect("close");
-        crate::seal(&dir, files, serde_json::json!({ "tape": "t", "alignment": stats })).expect("seal");
+        let first = declared.first().expect("one declaration or more");
+        let last = declared.last().expect("one declaration or more");
+        let span = serde_json::json!({"tape": "t", "from": first.received, "through": last.received});
+        crate::seal(&dir, files, serde_json::json!({ "tapes": [span], "alignment": stats })).expect("seal");
         crate::check::check(&dir).expect("the shard holds what it claims");
         let records = crate::KINDS.iter().map(|kind| (*kind, lines(&dir.join(format!("{kind}.jsonl"))))).collect();
         (dir, records)

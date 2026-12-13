@@ -15,15 +15,19 @@
 //! - a measurement: a stream tick (`Event::StreamTick`) or an official release with its revision
 //!   (`Event::OfficialRelease`).
 //!
-//! An item repeated unchanged (a page polled again) is one item.
+//! An item repeating its subject's last content (a page polled again) is one item; `keys` decides
+//! it, the same way wherever items are read.
+//!
+//! A receipt carries the tape's cut clock (`Receipt::cut_ns`): the greatest stamp on the tape
+//! through the receipt's `seq`, so it never decreases along the tape.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use exact::instant::UtcInstant;
 use exact::name::Scoped;
-use exact::num::{Int, Mag, Sign, Q};
-use exact::schema::{FixBasis, Leg, Param, ParamValue};
+use exact::num::{Int, Mag, Sign};
+use exact::schema::{FixBasis, Param, ParamValue};
 use exact::unit::{Denominator, UnitSpec};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -32,7 +36,7 @@ use tape::store::TapeReader;
 use view::Event;
 
 use crate::record::{DeclaredField, Dimension, Frame, Name, Receipt, Stated, Unit, Value};
-use crate::{hex, tokens};
+use crate::{digest, hex, tokens};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TextParam {
@@ -141,13 +145,39 @@ impl Item {
             Item::Measured(_) => "measured",
         }
     }
+
+    /// The receipt the item became known at.
+    pub fn received(&self) -> &Receipt {
+        match self {
+            Item::Declared(d) => &d.received,
+            Item::Determined(e) => &e.received,
+            Item::Finalized(f) => &f.received,
+            Item::Served(s) => &s.received,
+            Item::Measured(m) => &m.received,
+        }
+    }
+
+    pub fn received_mut(&mut self) -> &mut Receipt {
+        match self {
+            Item::Declared(d) => &mut d.received,
+            Item::Determined(e) => &mut e.received,
+            Item::Finalized(f) => &mut f.received,
+            Item::Served(s) => &mut s.received,
+            Item::Measured(m) => &mut m.received,
+        }
+    }
 }
 
-/// What a harvest read, and what it left aside.
+/// What a harvest read, and what it left aside. The counts of names and parameters left aside are
+/// per public event decoded, repeats included.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Summary {
     pub records: u64,
+    /// The first record read and the last.
+    pub from: Option<Receipt>,
     pub through: Option<Receipt>,
+    /// The greatest stamp read: the cut clock at `through`.
+    pub clock: u64,
     pub frames: u64,
     /// Frames recorded under an account, read by the fold and by nothing here.
     pub private_frames: u64,
@@ -165,6 +195,7 @@ impl Summary {
     pub fn report(&self) -> serde_json::Value {
         serde_json::json!({
             "tape_records": self.records,
+            "from": self.from,
             "through": self.through,
             "frames": self.frames,
             "private_frames": self.private_frames,
@@ -286,273 +317,43 @@ pub struct Harvested {
     pub body: Option<Vec<u8>>,
 }
 
-/// A SHA-256 fed exact bytes, each part prefixed by its length.
-struct Feed(Sha256);
-
-impl Feed {
-    fn new(tag: &str) -> Self {
-        let mut feed = Feed(Sha256::new());
-        feed.bytes(tag.as_bytes());
-        feed
-    }
-
-    fn bytes(&mut self, b: &[u8]) {
-        self.0.update(b.len().to_le_bytes());
-        self.0.update(b);
-    }
-
-    fn text(&mut self, s: &str) {
-        self.bytes(s.as_bytes());
-    }
-
-    fn scoped(&mut self, s: &Scoped) {
-        self.bytes(s.registry());
-        self.bytes(s.code());
-    }
-
-    fn mag(&mut self, m: &Mag) {
-        self.0.update(m.limb_len().to_le_bytes());
-        for i in 0..m.limb_len() {
-            self.0.update(m.limb_at(i).to_le_bytes());
+/// An item's subject and the digest of its content: what decides that an item repeats its
+/// subject's last content, wherever it was read (a run, a merge of runs, a merge of spools). The
+/// receipt and the frame are not content.
+pub fn keys(item: &Item) -> Result<([u8; 32], [u8; 32]), String> {
+    let subject = match item {
+        Item::Declared(d) => digest(&["declared", &d.subject.registry, &d.subject.code]),
+        Item::Determined(e) => digest(&["determined", &e.listing.registry, &e.listing.code]),
+        Item::Finalized(f) => digest(&["finalized", &f.listing.registry, &f.listing.code]),
+        Item::Served(s) => digest(&["served", &s.source.registry, &s.source.code, &s.digest]),
+        Item::Measured(m) => {
+            let revision = match m.revision {
+                Some(r) => r.to_string(),
+                None => "tick".to_owned(),
+            };
+            let valid_at = match &m.valid_at {
+                Some(at) => at.as_str(),
+                None => "unstated",
+            };
+            digest(&[
+                "measured",
+                &m.party.registry,
+                &m.party.code,
+                &m.quantity.registry,
+                &m.quantity.code,
+                &m.series,
+                &revision,
+                valid_at,
+            ])
         }
+    };
+    let mut value = serde_json::to_value(item).map_err(|e| e.to_string())?;
+    let table = value.as_object_mut().ok_or("an item serializes as a table")?;
+    if table.remove("received").is_none() || table.remove("frame").is_none() {
+        return Err(format!("a {} item without its receipt or its frame", item.kind()));
     }
-
-    fn sign(&mut self, sign: Sign) {
-        self.text(match sign {
-            Sign::Pos => "+",
-            Sign::Neg => "-",
-        });
-    }
-
-    fn q(&mut self, q: &Q) {
-        match q {
-            Q::Zero => self.bytes(b"0"),
-            Q::Of { sign, size } => {
-                self.sign(*sign);
-                self.mag(size.numer().as_mag());
-                self.mag(size.denom().as_mag());
-            }
-        }
-    }
-
-    fn instant(&mut self, at: &UtcInstant) {
-        match at.ticks_ns() {
-            Int::Zero => self.bytes(b"0"),
-            Int::Of { sign, mag } => {
-                self.sign(*sign);
-                self.mag(mag.as_mag());
-            }
-        }
-        self.mag(at.precision().step_ns().as_mag());
-    }
-
-    fn some_instant(&mut self, at: Option<&UtcInstant>) {
-        match at {
-            Some(at) => {
-                self.bytes(b"some");
-                self.instant(at);
-            }
-            None => self.bytes(b"none"),
-        }
-    }
-
-    fn some_text(&mut self, text: Option<&str>) {
-        match text {
-            Some(text) => {
-                self.bytes(b"some");
-                self.bytes(text.as_bytes());
-            }
-            None => self.bytes(b"none"),
-        }
-    }
-
-    fn leg(&mut self, leg: &Leg) {
-        self.scoped(leg.instrument.id());
-        self.sign(leg.sign);
-        self.mag(leg.ratio.numer().as_mag());
-        self.mag(leg.ratio.denom().as_mag());
-    }
-
-    fn params(&mut self, params: &[Param]) {
-        for p in params {
-            self.scoped(p.quantity.id());
-            match &p.value {
-                ParamValue::Scalar { value } => {
-                    self.bytes(b"scalar");
-                    self.q(value);
-                }
-                ParamValue::Instant { value } => {
-                    self.bytes(b"instant");
-                    self.instant(value);
-                }
-                ParamValue::Asset { asset } => {
-                    self.bytes(b"asset");
-                    self.scoped(asset.id());
-                }
-                ParamValue::Quantity { quantity } => {
-                    self.bytes(b"quantity");
-                    self.scoped(quantity.id());
-                }
-                ParamValue::Flag { value } => {
-                    self.bytes(b"flag");
-                    self.text(if *value { "1" } else { "0" });
-                }
-                ParamValue::Legs { items } => {
-                    self.bytes(b"legs");
-                    for leg in items {
-                        self.leg(leg);
-                    }
-                }
-                ParamValue::Agreement { agreement } => {
-                    self.bytes(b"agreement");
-                    self.scoped(agreement.id());
-                }
-                ParamValue::Source { source } => {
-                    self.bytes(b"source");
-                    self.scoped(source.id());
-                }
-                ParamValue::Inline { source, text } => {
-                    self.bytes(b"inline");
-                    self.scoped(source.id());
-                    self.bytes(text.bytes());
-                }
-            }
-        }
-    }
-
-    fn dimension(&mut self, d: &exact::unit::Dimension) {
-        match d {
-            exact::unit::Dimension::Asset { asset } => {
-                self.text("asset");
-                self.scoped(asset.id());
-            }
-            exact::unit::Dimension::Nanoseconds => self.text("nanoseconds"),
-            exact::unit::Dimension::Ratio => self.text("ratio"),
-            exact::unit::Dimension::Probability => self.text("probability"),
-            exact::unit::Dimension::Count => self.text("count"),
-        }
-    }
-
-    fn unit(&mut self, unit: &UnitSpec) {
-        self.dimension(unit.numerator());
-        match unit.denominator() {
-            Denominator::One => self.text("per one"),
-            Denominator::Of { dimension: d } => self.dimension(d),
-        }
-        self.mag(unit.scale().numer().as_mag());
-        self.mag(unit.scale().denom().as_mag());
-    }
-
-    fn done(self) -> [u8; 32] {
-        self.0.finalize().into()
-    }
-}
-
-/// A public event's kind, the identity of its subject, and the digest of its exact content, for
-/// repeats: an event repeating its subject's last content is no new item. None for the events
-/// the corpus does not read.
-fn event_key(event: &Event) -> Option<(&'static str, [u8; 32], [u8; 32])> {
-    if let Event::ListingDeclared { listing, constituting_source, params, legs } = event {
-        let mut subject = Feed::new("declared");
-        subject.scoped(listing.id());
-        let mut content = Feed::new("listing");
-        content.scoped(constituting_source.id());
-        content.params(params);
-        for leg in legs {
-            content.leg(leg);
-        }
-        Some(("declared", subject.done(), content.done()))
-    } else if let Event::AgreementTerms { agreement, params } = event {
-        let mut subject = Feed::new("declared");
-        subject.scoped(agreement.id());
-        let mut content = Feed::new("terms");
-        content.params(params);
-        Some(("declared", subject.done(), content.done()))
-    } else if let Event::Determination { listing, value, unit, basis, label, preliminary, stated_underlying } = event {
-        let mut subject = Feed::new("determined");
-        subject.scoped(listing.id());
-        let mut content = Feed::new("determination");
-        content.q(value);
-        content.unit(unit);
-        content.text(match basis {
-            Some(FixBasis::Nominal) => "nominal",
-            Some(FixBasis::Fallback) => "fallback",
-            Some(FixBasis::Review) => "review",
-            None => "unstated",
-        });
-        content.text(label);
-        content.text(if *preliminary { "preliminary" } else { "final" });
-        match stated_underlying {
-            Some(stated) => {
-                content.bytes(b"stated");
-                content.bytes(stated.text.as_bytes());
-                match &stated.value {
-                    Some(v) => content.q(v),
-                    None => content.bytes(b"no value"),
-                }
-            }
-            None => content.bytes(b"not stated"),
-        }
-        Some(("determined", subject.done(), content.done()))
-    } else if let Event::SettlementFinalized { listing } = event {
-        let mut subject = Feed::new("finalized");
-        subject.scoped(listing.id());
-        Some(("finalized", subject.done(), Feed::new("finalized").done()))
-    } else if let Event::SourceServed {
-        source,
-        digest: version,
-        version_tag,
-        published_at,
-        effective_at,
-        supersedes,
-        body_stored,
-        ..
-    } = event
-    {
-        let mut subject = Feed::new("served");
-        subject.scoped(source.id());
-        subject.bytes(version.bytes());
-        let mut content = Feed::new("version");
-        content.some_text(version_tag.as_deref());
-        content.some_instant(published_at.as_ref());
-        content.some_instant(effective_at.as_ref());
-        match supersedes {
-            Some(prior) => {
-                content.bytes(b"supersedes");
-                content.bytes(prior.bytes());
-            }
-            None => content.bytes(b"supersedes none"),
-        }
-        content.text(if *body_stored { "stored" } else { "not stored" });
-        Some(("served", subject.done(), content.done()))
-    } else if let Event::StreamTick { party, quantity, stream_label, value, unit, valid_at } = event {
-        let mut subject = Feed::new("measured");
-        subject.scoped(party.id());
-        subject.scoped(quantity.id());
-        subject.bytes(stream_label.as_bytes());
-        subject.bytes(b"tick");
-        subject.some_instant(valid_at.as_ref());
-        let mut content = Feed::new("value");
-        content.q(value);
-        content.unit(unit);
-        Some(("measured", subject.done(), content.done()))
-    } else if let Event::OfficialRelease { party, quantity, period, value, unit, revision_seq, published_at, valid_at } =
-        event
-    {
-        let mut subject = Feed::new("measured");
-        subject.scoped(party.id());
-        subject.scoped(quantity.id());
-        subject.bytes(period.as_bytes());
-        subject.bytes(&revision_seq.to_le_bytes());
-        subject.some_instant(valid_at.as_ref());
-        let mut content = Feed::new("value");
-        content.q(value);
-        content.unit(unit);
-        content.some_instant(published_at.as_ref());
-        Some(("measured", subject.done(), content.done()))
-    } else {
-        None
-    }
+    let bytes = serde_json::to_vec(&value).map_err(|e| e.to_string())?;
+    Ok((subject, Sha256::digest(&bytes).into()))
 }
 
 /// One harvested item with the digests that decide repeats: its subject's identity and its exact
@@ -592,19 +393,25 @@ pub fn harvest_stretch(
     mut each: impl FnMut(Keyed) -> Result<(), String>,
 ) -> Result<Summary, String> {
     let mut reader = match stretch.began {
-        Some(began) => TapeReader::open_at_run(tape_dir, tape::record::Seq(began)),
+        Some(began) => TapeReader::open_at_run_with_rolling_limit(tape_dir, tape::record::Seq(began), 0),
         None => TapeReader::open_with_rolling_limit(tape_dir, 0),
     }
     .map_err(|e| format!("open tape: {e}"))?;
     let mut fold = intake::Fold::with_blob_store(reader.blob_store());
     let mut summary = Summary::default();
     let mut last: HashMap<[u8; 32], [u8; 32]> = HashMap::new();
+    let mut clock: u64 = 0;
     while let Some(env) = reader.read_next().map_err(|e| format!("read tape: {e}"))? {
         if stretch.until.is_some_and(|until| env.seq.0 >= until) {
             break;
         }
         summary.records += 1;
-        let received = Receipt { tape: tape_id.to_owned(), seq: env.seq.0, wall_ns: env.stamp.wall_ns };
+        clock = clock.max(env.stamp.wall_ns);
+        let received =
+            Receipt { cut_ns: clock, tape: tape_id.to_owned(), seq: env.seq.0, wall_ns: env.stamp.wall_ns };
+        if summary.from.is_none() {
+            summary.from = Some(received.clone());
+        }
         let framed = if let TapeRecord::Frame { origin, channel, account, .. } = &env.record {
             Some((Frame { origin: origin.clone(), channel: channel.clone() }, account.is_empty()))
         } else {
@@ -622,17 +429,19 @@ pub fn harvest_stretch(
             continue;
         }
         for event in &outcome.events {
-            let Some((kind, subject, content)) = event_key(event) else { continue };
+            let Some(harvested) = read_event(event, &received, &frame, &mut summary) else { continue };
+            let (subject, content) = keys(&harvested.item)?;
+            let kind = harvested.item.kind();
             if last.get(&subject) == Some(&content) {
                 *summary.repeats.entry(kind).or_default() += 1;
                 continue;
             }
-            let Some(harvested) = read_event(event, &received, &frame, &mut summary) else { continue };
             last.insert(subject, content);
             *summary.items.entry(kind).or_default() += 1;
             each(Keyed { subject, content, harvested })?;
         }
     }
+    summary.clock = clock;
     Ok(summary)
 }
 
@@ -649,9 +458,13 @@ impl Summary {
     /// Add another stretch's accounting to this one.
     pub fn absorb(&mut self, other: Summary) {
         self.records += other.records;
+        if self.from.is_none() {
+            self.from = other.from;
+        }
         if other.through.as_ref().map(|r| r.seq) > self.through.as_ref().map(|r| r.seq) {
             self.through = other.through;
         }
+        self.clock = self.clock.max(other.clock);
         self.frames += other.frames;
         self.private_frames += other.private_frames;
         for (k, v) in other.items {

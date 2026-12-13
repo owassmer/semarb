@@ -5,7 +5,8 @@
 //! What no evidence speaks to has no record. `SCHEMA.md` states a shard whole.
 //!
 //! A tape is decoded once into a spool of its public evidence (`spool`, `harvest`); a shard is
-//! built from a spool. Channels, each a natural experiment the world runs:
+//! built from the spools of every tape it reads, as one stream in receipt order. Channels, each a
+//! natural experiment the world runs:
 //! - outcomes (`cases`): every public determination is a worked example, joined to the declaration
 //!   in force when the issuer determined it;
 //! - amendments (`cases`): every change between two versions of a declaration;
@@ -28,13 +29,13 @@ pub mod values;
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::harvest::{Declared, Item};
-use crate::record::{Page, SourceVersion, Subject, Text};
+use crate::record::{Page, SourceVersion, Subject, TapeSpan, Text};
 
 /// The schema a shard follows, written into every shard beside its manifest.
 pub const SCHEMA_DOC: &str = include_str!("../SCHEMA.md");
@@ -288,16 +289,32 @@ pub struct Read {
     pub measured: u64,
 }
 
-/// Build one shard from one spool, reading the served versions' bytes from the spool or from the
-/// content-addressed blob store at `blob_root`. The spool is read twice: the first pass finds each
-/// template's second distinct observation and the listings with a public determination; the
-/// second writes the records.
-pub fn build(spool_dir: &Path, blob_root: &Path, out: &Path) -> Result<serde_json::Value, String> {
+/// A spool's tape, from the first receipt read on it to the last.
+fn span(manifest: &serde_json::Value) -> Result<TapeSpan, String> {
+    let part = |key: &str| -> Result<serde_json::Value, String> {
+        manifest.get(key).cloned().ok_or_else(|| format!("a spool's manifest without {key}"))
+    };
+    Ok(TapeSpan {
+        tape: serde_json::from_value(part("tape")?).map_err(|e| format!("a spool's tape: {e}"))?,
+        from: serde_json::from_value(part("from")?).map_err(|e| format!("a spool's first receipt: {e}"))?,
+        through: serde_json::from_value(part("through")?).map_err(|e| format!("a spool's last receipt: {e}"))?,
+    })
+}
+
+/// Build one shard from the spools of the tapes it reads, one per tape, reading the served
+/// versions' bytes from their spool or from the content-addressed blob store at `blob_root`. The
+/// spools are read as one stream in receipt order, twice: the first pass finds each template's
+/// second distinct observation and the listings with a public determination; the second writes
+/// the records.
+pub fn build(spools: &[PathBuf], blob_root: &Path, out: &Path) -> Result<serde_json::Value, String> {
+    if spools.is_empty() {
+        return Err("a build reads one spool or more".to_owned());
+    }
     std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
     let generator = generator("corpus")?;
     let mut census = align::Census::default();
     let mut determined = cases::Census::default();
-    let spool = spool::read(spool_dir, |item| {
+    let (manifests, _) = spool::merged(spools, |item, _| {
         match &item {
             Item::Declared(d) => census.add(d),
             Item::Determined(e) => determined.add(e),
@@ -310,8 +327,7 @@ pub fn build(spool_dir: &Path, blob_root: &Path, out: &Path) -> Result<serde_jso
     let mut book = cases::Book::new(generator.clone(), determined);
     let mut read = Read::default();
     let mut documents = documents::Stats::default();
-    let spool_blobs = spool_dir.join("blobs");
-    spool::read(spool_dir, |item| match item {
+    let (_, merge) = spool::merged(spools, |item, lane| match item {
         Item::Declared(d) => {
             read.declared += 1;
             let ids = declare_texts(&d, &mut shard)?;
@@ -328,6 +344,7 @@ pub fn build(spool_dir: &Path, blob_root: &Path, out: &Path) -> Result<serde_jso
         }
         Item::Served(s) => {
             read.served += 1;
+            let spool_blobs = spools.get(lane).ok_or("an item of no spool")?.join("blobs");
             documents::read(&s, &spool_blobs, blob_root, &mut shard, &mut documents)
         }
         Item::Measured(_) => {
@@ -338,17 +355,24 @@ pub fn build(spool_dir: &Path, blob_root: &Path, out: &Path) -> Result<serde_jso
     let alignment = miner.finish(&mut shard)?;
     let outcomes = book.finish();
     let files = shard.close()?;
+    let mut tapes = Vec::with_capacity(manifests.len());
+    let mut sources = Vec::with_capacity(manifests.len());
+    for (manifest, dir) in manifests.iter().zip(spools) {
+        tapes.push(span(manifest)?);
+        sources.push(serde_json::json!({
+            "path": dir.display().to_string(),
+            "tape": manifest.get("tape"),
+            "decoder": manifest.get("decoder"),
+            "events": manifest.get("files").and_then(|f| f.get("events")),
+        }));
+    }
     seal(
         out,
         files,
         serde_json::json!({
-            "tape": spool.get("tape"),
-            "through": spool.get("through"),
-            "spool": {
-                "path": spool_dir.display().to_string(),
-                "decoder": spool.get("decoder"),
-                "events": spool.get("files").and_then(|f| f.get("events")),
-            },
+            "tapes": tapes,
+            "spools": sources,
+            "repeats_across_tapes": merge.repeats,
             "generator": generator,
             "read": read,
             "blob_root": blob_root.display().to_string(),

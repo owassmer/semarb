@@ -175,14 +175,14 @@ mod tests {
             body_len: Some(crate::count(body.len())),
             body_stored: false,
             inline_body: Some(sha.clone()),
-            received: Receipt { tape: "t".to_owned(), seq: 4, wall_ns: 4 },
+            received: Receipt { cut_ns: 4, tape: "t".to_owned(), seq: 4, wall_ns: 4 },
             frame: Frame { origin: "kalshi".to_owned(), channel: "http/governing_root".to_owned() },
         };
         crate::spool::write_items(&[Item::Served(served)], "t", &spool).expect("spool");
         std::fs::create_dir_all(spool.join("blobs")).expect("spool blobs");
         std::fs::write(spool.join("blobs").join(&sha), body).expect("body");
         let shard = root.join("shard");
-        let manifest = crate::build(&spool, &blobs, &shard).expect("build");
+        let manifest = crate::build(&[spool.clone()], &blobs, &shard).expect("build");
         crate::check::check(&shard).expect("the shard holds what it claims");
         let documents: Vec<serde_json::Value> = std::fs::read_to_string(shard.join("documents.jsonl"))
             .expect("read")
