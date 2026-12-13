@@ -2421,7 +2421,7 @@ pub fn decode_venue_terms(bytes: &[u8]) -> Result<Vec<Event>, DecodeError> {
         }
         let mut provenance = Vec::with_capacity(prov_arr.len());
         for c in prov_arr {
-            let doc_key = c.get("doc_key").and_then(Value::as_str).ok_or_else(|| {
+            let doc_key = c.get("doc_key").and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or_else(|| {
                 DecodeError::new(
                     origin,
                     "venue/terms",
@@ -2479,8 +2479,10 @@ pub fn decode_venue_terms(bytes: &[u8]) -> Result<Vec<Event>, DecodeError> {
             };
             provenance.push(TermCitation {
                 cells,
-                doc_key: doc_key.to_owned(),
-                sha256: parse_hex_digest(origin, "provenance.sha256", sha_str)?,
+                version: crate::provenance::document_version(
+                    doc_key,
+                    parse_hex_digest(origin, "provenance.sha256", sha_str)?,
+                ),
                 file: file.to_owned(),
                 from: from.to_owned(),
                 through: through.to_owned(),

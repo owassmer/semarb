@@ -192,11 +192,7 @@ impl<'a> SourceText<'a> {
         &self,
         citation: &view::TermCitation,
     ) -> Result<[PassageText; 2], Fault> {
-        let version = self.original.version();
-        if version.digest != citation.sha256
-            || version.source.id().registry() != b"governing-document"
-            || version.source.id().code() != citation.doc_key.as_bytes()
-        {
+        if self.original.version() != &citation.version {
             return Err(Fault::Span(DocumentError::Version));
         }
         if let Layers::Workbook(cells) = &self.layers {
@@ -547,9 +543,7 @@ fn publication_endpoints_are_compiler_passages() {
                 if bytes.get(..5) != Some(b"%PDF-") {
                     continue;
                 }
-                let doc =
-                    Document::field(b"governing-document", c.doc_key.as_bytes(), bytes.into())
-                        .unwrap();
+                let doc = Document::of(c.version.clone(), bytes.into()).unwrap();
                 let source = SourceText::read(&doc).unwrap();
                 let [first, last] = source.quoted_passages(&c).expect("declared endpoints");
                 assert!(source
@@ -569,7 +563,16 @@ fn publication_endpoints_are_compiler_passages() {
                 *layer = text_digest("changed page");
                 assert!(source.text_at(&stale).is_err());
                 let mut foreign = c.clone();
-                foreign.sha256 = text_digest("another version");
+                foreign.version.source = exact::name::Source::of(exact::name::Scoped::of(
+                    b"different-authority", c.version.source.id().code(),
+                ));
+                assert!(source.quoted_passages(&foreign).is_err());
+                let other = Document::of(foreign.version.clone(), doc.bytes().into()).unwrap();
+                let parallel = SourceText::read(&other).unwrap();
+                assert!(parallel.quoted_passages(&foreign).is_ok());
+                assert!(parallel.quoted_passages(&c).is_err());
+                let mut foreign = c.clone();
+                foreign.version.digest = text_digest("another version");
                 assert!(source.quoted_passages(&foreign).is_err());
                 let mut changed = c;
                 changed.from.push_str(" + 1");
@@ -604,8 +607,7 @@ fn issuer_workbook_keeps_the_column_and_both_compressed_members() {
     let mut checked = Vec::new();
     for c in citations.iter().filter(|c| c.cells.is_some()) {
         let bytes = std::fs::read(root.join("evidence").join(&c.file)).unwrap();
-        let doc =
-            Document::field(b"governing-document", c.doc_key.as_bytes(), bytes.into()).unwrap();
+        let doc = Document::of(c.version.clone(), bytes.into()).unwrap();
         let compiled = SourceText::read(&doc).unwrap();
         let [first, last] = compiled.quoted_passages(c).unwrap();
         for (passage, quote) in [(&first, &c.from), (&last, &c.through)] {
@@ -639,8 +641,8 @@ fn issuer_workbook_keeps_the_column_and_both_compressed_members() {
         wrong.cells.as_mut().unwrap().through = "E5".to_owned();
         assert!(compiled.quoted_passages(&wrong).is_err());
         let changed = Document::field(
-            b"governing-document",
-            c.doc_key.as_bytes(),
+            c.version.source.id().registry(),
+            c.version.source.id().code(),
             doc.bytes()[..doc.bytes().len() / 2].into(),
         )
         .unwrap();

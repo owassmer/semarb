@@ -289,21 +289,14 @@ pub fn archived_documents(sources_dir: &std::path::Path, declarations: &[Event])
             let Ok(bytes) = std::fs::read(path) else {
                 continue;
             };
-            if view::source::sha256_digest(&bytes) != citation.sha256 {
+            if view::source::sha256_digest(&bytes) != citation.version.digest {
                 continue;
             }
-            if !retained.insert((citation.doc_key.clone(), citation.sha256.bytes().to_vec())) {
+            if !retained.insert(citation.version_key()) {
                 continue;
             }
             events.push(
-                RetainedSourceDocument::from_bytes(
-                    Source::of(Scoped::of(
-                        b"governing-document",
-                        citation.doc_key.as_bytes(),
-                    )),
-                    bytes,
-                )
-                .into_event(),
+                RetainedSourceDocument::from_bytes(citation.version.source.clone(), bytes).into_event(),
             );
         }
     }

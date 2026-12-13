@@ -12,6 +12,24 @@ use crate::DecodeError;
 
 pub const DOCUMENT_ORIGIN: &str = "governing-document";
 
+/// Bundle citations name documents in the same namespace as the publisher's frames.
+pub(crate) fn document_version(key: &str, digest: exact::schema::Digest) -> exact::schema::SourceVersion {
+    use exact::name::{Scoped, Source};
+    exact::schema::SourceVersion {
+        source: Source::of(Scoped::of(DOCUMENT_ORIGIN.as_bytes(), key.as_bytes())),
+        digest,
+    }
+}
+
+/// The bundle wire format carries the registry once, on the frame. A
+/// different source with the same local code has no representation there.
+pub(crate) fn document_key(source: &exact::name::Source) -> Result<&str, String> {
+    if source.id().registry() != DOCUMENT_ORIGIN.as_bytes() || source.id().code().is_empty() {
+        return Err("source is not a named bundle document".into());
+    }
+    std::str::from_utf8(source.id().code()).map_err(|e| format!("document identity is not UTF-8: {e}"))
+}
+
 pub struct SourceFrame {
     pub origin: String,
     pub channel: String,
@@ -44,7 +62,7 @@ fn issuer_citation(c: &view::TermCitation) -> bool {
         && Path::new(file)
             .file_stem()
             .and_then(|f| f.to_str())
-            .is_some_and(|s| s.as_bytes() == c.sha256.lower_hex())
+            .is_some_and(|s| s.as_bytes() == c.version.digest.lower_hex())
 }
 
 /// Select keeper evidence only for the corresponding private account feeds.
@@ -133,13 +151,7 @@ pub fn load_scoped_bundle(
                 "archive loader returned a document without original bytes".to_owned(),
             ));
         };
-        if source.id().registry() != DOCUMENT_ORIGIN.as_bytes() {
-            return Err(error(
-                "archive loader returned another source namespace".to_owned(),
-            ));
-        }
-        let channel = String::from_utf8(source.id().code().to_vec())
-            .map_err(|e| error(format!("document identity is not UTF-8: {e}")))?;
+        let channel = document_key(&source).map_err(error)?.to_owned();
         bundle.frames.push(SourceFrame {
             origin: DOCUMENT_ORIGIN.to_owned(),
             channel,

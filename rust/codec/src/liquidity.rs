@@ -152,14 +152,18 @@ pub fn mirror_term_identity(term: &VenueTermRecord) -> Result<Value, String> {
     let VenueTermRule::SharedBookMirror(rule) = &term.rule else {
         return Err("reservation_term_is_not_book_mirror".to_owned());
     };
+    let provenance = term.provenance.iter().map(|p| {
+        let key = crate::provenance::document_key(&p.version.source)?;
+        Ok(json!({"doc_key":key,"sha256":p.version.digest.bytes(),
+            "file":p.file,"from":p.from,"through":p.through}))
+    }).collect::<Result<Vec<_>, String>>()?;
     Ok(json!({"origin":term.origin,"id":term.id,
         "effective_from":term.effective_from.as_ref().map(|t|exact_number(&t.ticks_ns().to_q())),
         "effective_until":term.effective_until.as_ref().map(|t|exact_number(&t.ticks_ns().to_q())),
         "scope":{"role":term.scope.role.map(|r|format!("{r:?}")),
             "conditions":term.scope.when.iter().map(|c|json!({"term":c.term,"values":c.values})).collect::<Vec<_>>()},
         "rule":{"canonical_suffix":rule.canonical_suffix,"mirror_suffix":rule.mirror_suffix,"full_payout":exact_number(&rule.full_payout)},
-        "provenance":term.provenance.iter().map(|p|json!({"doc_key":p.doc_key,"sha256":p.sha256.bytes(),
-            "file":p.file,"from":p.from,"through":p.through})).collect::<Vec<_>>() }))
+        "provenance":provenance }))
 }
 
 pub fn encode_reservation(reservation: &RecordedLiquidityReservation) -> Result<Value, String> {

@@ -13,7 +13,7 @@ use exact::fees::FeeSchedule;
 use exact::instant::{Precision, UtcInstant};
 use exact::name::{Asset, Clock, Scoped};
 use exact::num::{Cmp, Int, Mag, PosMag, PosQ, Sign, Q};
-use exact::schema::{Digest, ParamValue};
+use exact::schema::{ParamValue, SourceVersion};
 
 use crate::state::Listing;
 
@@ -30,14 +30,26 @@ pub enum TermRole {
 /// Verbatim provenance anchor binding a venue term to an archived primary source document.
 #[derive(Clone, PartialEq, Eq)]
 pub struct TermCitation {
-    pub doc_key: String,
-    pub sha256: Digest,
+    pub version: SourceVersion,
     pub file: String,
     pub from: String,
     pub through: String,
     /// Required for a workbook: prose recurs across several product
     /// columns on a single sheet, sometimes against different numbers.
     pub cells: Option<CellRange>,
+}
+
+impl TermCitation {
+    /// Lossless identity of the document version, independent of the passage.
+    pub fn version_key(&self) -> (crate::Key, Vec<u8>) {
+        (crate::scoped_key(self.version.source.id()), self.version.digest.bytes().to_vec())
+    }
+
+    /// Bundle document codes originate in JSON strings. Only for display;
+    /// lookup and equality always use the full scoped version.
+    pub fn document_label(&self) -> std::borrow::Cow<'_, str> {
+        String::from_utf8_lossy(self.version.source.id().code())
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]

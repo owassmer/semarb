@@ -36,7 +36,7 @@ use view::{scoped_key, View};
 /// One immutable source job regardless of the number of cited endpoints.
 /// Only the registered addresses and one compiler input are outstanding;
 /// queued work refers to the retained publication, never another byte copy.
-type CitationKey = (String, Vec<u8>, String, String, Option<view::terms::CellRange>);
+type CitationKey = (view::Key, Vec<u8>, String, String, Option<view::terms::CellRange>);
 type Results = std::collections::BTreeMap<CitationKey, Result<Value, String>>;
 type Requests = std::collections::BTreeMap<CitationKey, view::TermCitation>;
 // Cache only positive immutable endpoint proofs. The view still has to
@@ -85,7 +85,7 @@ pub(super) fn current_contract(view:&View,term:&view::VenueTermRecord)->Result<(
     if term.provenance.is_empty(){return Err("contract has no citations".into());}
     let mut jobs=std::collections::BTreeMap::new();
     for c in &term.provenance {
-        let r=view.term_publication(c).ok_or_else(||format!("unbound contract publication {}/{}",term.id,c.doc_key))?;
+        let r=view.term_publication(c).ok_or_else(||format!("unbound contract publication {}/{}",term.id,c.document_label()))?;
         let key=Publications::key(c);
         if LOCATED.read().map_err(|_|"contract citation cache")?.contains(&key){continue;}
         let bytes=r.body.as_ref().ok_or("missing contract publication bytes")?.bytes();
@@ -95,7 +95,7 @@ pub(super) fn current_contract(view:&View,term:&view::VenueTermRecord)->Result<(
     }
     for job in jobs.into_values(){
         for ((name,_,from,through,_),result) in job.compile(){
-            result.map_err(|e|format!("contract {} {name} {from:?}..{through:?}: {e}",term.id))?;
+            result.map_err(|e|format!("contract {} {name:?} {from:?}..{through:?}: {e}",term.id))?;
         }
     }
     Ok(())
@@ -140,7 +140,7 @@ impl Compiler {
 #[derive(Default)]
 pub(crate) struct Publications {
     addresses: Arc<Results>,
-    queued: std::collections::BTreeMap<(String, Vec<u8>), Requests>,
+    queued: std::collections::BTreeMap<(view::Key, Vec<u8>), Requests>,
     active: std::collections::BTreeSet<CitationKey>,
     compiler: Option<Compiler>,
 }
@@ -152,9 +152,10 @@ impl Publications {
         self.addresses = Arc::clone(&source.addresses);
     }
     fn key(c: &view::TermCitation) -> CitationKey {
+        let (source, digest) = c.version_key();
         (
-            c.doc_key.clone(),
-            c.sha256.bytes().to_vec(),
+            source,
+            digest,
             c.from.clone(),
             c.through.clone(),
             c.cells.clone(),
@@ -180,11 +181,8 @@ impl Publications {
                 }
             }
             if let view::Event::SourceServed { source, digest, .. } = ev {
-                if source.id().registry() != b"governing-document" {
-                    continue;
-                }
                 for c in view.venue_terms().values().flat_map(|t| &t.provenance) {
-                    if c.doc_key.as_bytes() == source.id().code() && c.sha256 == *digest {
+                    if c.version.source == *source && c.version.digest == *digest {
                         register(c);
                     }
                 }
@@ -264,7 +262,7 @@ impl Publications {
                 let mut spans = Vec::new();
                 for c in &term.provenance {
                     let revision = view.term_publication(c).ok_or_else(|| {
-                        format!("unbound publication {origin}/{id}/{}", c.doc_key)
+                        format!("unbound publication {origin}/{id}/{}", c.document_label())
                     })?;
                     let pair = self
                         .addresses
@@ -272,7 +270,7 @@ impl Publications {
                         .ok_or("no compiled citation")?
                         .as_ref()
                         .map_err(|e| {
-                            format!("unresolved citation {origin}/{id}/{}: {e}", c.doc_key)
+                            format!("unresolved citation {origin}/{id}/{}: {e}", c.document_label())
                         })?;
                     spans.push(json!([revision.observed_cut, pair]));
                 }

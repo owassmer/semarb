@@ -719,8 +719,8 @@ fn rule_sources(view: &View, origin: &str, ids: &[String]) -> Vec<Value> {
         .map(|term| json!({"id":term.id,"origin":term.origin,
             "from":term.effective_from.as_ref().map(|t|integer(t.ticks_ns())),
             "until":term.effective_until.as_ref().map(|t|integer(t.ticks_ns())),
-            "citations":term.provenance.iter().map(|p|json!({"source":p.doc_key,
-                "sha256":p.sha256.bytes(),"from":p.from,"through":p.through})).collect::<Vec<_>>()
+            "citations":term.provenance.iter().map(|p|json!({"source":p.document_label(),"registry":p.version.source.id().registry(),
+                "sha256":p.version.digest.bytes(),"from":p.from,"through":p.through})).collect::<Vec<_>>()
         })).collect()
 }
 

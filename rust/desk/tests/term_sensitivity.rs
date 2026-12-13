@@ -1662,22 +1662,21 @@ fn replay_posting_formula(
             continue;
         }
         for citation in declaration.provenance {
-            let source_key = (citation.doc_key.clone(), citation.sha256.bytes().to_vec());
+            let source_key = citation.version_key();
             if !retained.insert(source_key) {
                 continue;
             }
             let bytes =
                 fs::read(evidence_dir().join(&citation.file)).expect("retained publisher document");
-            assert!(view::source::sha256_digest(&bytes) == citation.sha256);
-            let registry: &[u8] = match source_identity {
-                PostingSourceIdentity::NamedPublisher => b"governing-document",
+            assert!(view::source::sha256_digest(&bytes) == citation.version.digest);
+            let source = match source_identity {
+                PostingSourceIdentity::NamedPublisher => citation.version.source,
                 PostingSourceIdentity::Missing => continue,
-                PostingSourceIdentity::UnrelatedPublisher => b"unrelated-test-publisher",
+                PostingSourceIdentity::UnrelatedPublisher => Source::of(Scoped::of(
+                    b"unrelated-test-publisher", citation.version.source.id().code(),
+                )),
             };
-            let document = view::RetainedSourceDocument::from_bytes(
-                Source::of(Scoped::of(registry, citation.doc_key.as_bytes())),
-                bytes,
-            );
+            let document = view::RetainedSourceDocument::from_bytes(source, bytes);
             fold.view_mut().apply(0, stamp(0), &document.into_event());
         }
     }
@@ -2393,7 +2392,7 @@ fn native_term_controls(kalshi: &[u8], ibkr: &[u8]) -> BTreeSet<String> {
         let term = fold.view().venue_terms()[&("ibkr".to_owned(), id.to_owned())].clone();
         let citation = &term.provenance[0];
         let document = view::RetainedSourceDocument::from_bytes(
-            Source::of(Scoped::of(b"governing-document", citation.doc_key.as_bytes())),
+            citation.version.source.clone(),
             fs::read(evidence_dir().join(&citation.file)).unwrap(),
         );
         fold.view_mut().apply(0, stamp(0), &document.into_event());
@@ -4053,11 +4052,11 @@ fn all_venue_terms_verify_provenance_and_pass_term_by_term_mutation_sensitivity(
             for ev in decls {
                 let Event::VenueTermDeclared(term) = ev else { unreachable!() };
                 for c in term.provenance {
-                    if !retained.insert((c.doc_key.clone(),c.sha256.bytes().to_vec())) { continue; }
+                    if !retained.insert(c.version_key()) { continue; }
                     let doc = view::RetainedSourceDocument::from_bytes(
-                        Source::of(Scoped::of(b"governing-document",c.doc_key.as_bytes())),
+                        c.version.source.clone(),
                         fs::read(evidence_dir().join(c.file)).unwrap());
-                    assert!(doc.version().digest == c.sha256);
+                    assert!(doc.version() == &c.version);
                     fold.view_mut().apply(0,stamp(0),&doc.into_event());
                 }
             }

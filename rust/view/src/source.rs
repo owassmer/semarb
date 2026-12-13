@@ -808,21 +808,18 @@ impl crate::View {
             return None;
         }
         for citation in &declaration.provenance {
-            if citation.doc_key.is_empty() {
+            let source = &citation.version.source;
+            if source.id().registry().is_empty() || source.id().code().is_empty() {
                 return None;
             }
-            let source = Source::of(exact::name::Scoped::of(
-                b"governing-document",
-                citation.doc_key.as_bytes(),
-            ));
             // A historical posting can cite an earlier revision of its named publisher
             // document. Identical bytes under an unrelated source never supply that identity.
             let version = self
-                .source_lineage(&source)?
+                .source_lineage(source)?
                 .revisions
                 .iter()
                 .find_map(|revision| {
-                    if revision.version.digest != citation.sha256 {
+                    if revision.version != citation.version {
                         return None;
                     }
                     let body = revision.body.as_ref()?;

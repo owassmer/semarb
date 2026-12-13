@@ -5475,12 +5475,11 @@ impl View {
     /// Only the current original bytes and publication identity. The reading
     /// compiler, not the keeper fold, addresses passages inside a document.
     pub fn term_publication(&self, citation: &crate::TermCitation) -> Option<&SourceRevision> {
-        let source = Source::of(Scoped::of(b"governing-document", citation.doc_key.as_bytes()));
-        let lineage = self.source_lineage(&source)?;
+        let lineage = self.source_lineage(&citation.version.source)?;
         if lineage.has_conflict() {
             return None;
         }
-        lineage.active().filter(|r| r.version.digest == citation.sha256 && r.has_body())
+        lineage.active().filter(|r| r.version == citation.version && r.has_body())
     }
 
     /// Record all current original versions used by the WAL, including every
@@ -5799,10 +5798,11 @@ impl View {
         }
         if record.provenance.is_empty()
             || record.provenance.iter().any(|citation| {
-                citation.doc_key.is_empty()
+                citation.version.source.id().registry().is_empty()
+                    || citation.version.source.id().code().is_empty()
                     || citation.from.is_empty()
                     || citation.through.is_empty()
-                    || citation.sha256.bytes().iter().all(|byte| *byte == 0)
+                    || citation.version.digest.bytes().iter().all(|byte| *byte == 0)
             })
         {
             return Err(MirrorResolutionError::MissingProvenance {
@@ -5815,38 +5815,34 @@ impl View {
             // the same bytes. A citation string alone never establishes shared capacity.
             // For binary artifacts this binds the actual publisher bytes to the declared law;
             // proving the natural-language interpretation is a separate compiler obligation.
-            let source = Source::of(Scoped::of(
-                b"governing-document",
-                citation.doc_key.as_bytes(),
-            ));
-            let Some(lineage) = self.source_lineage(&source) else {
+            let Some(lineage) = self.source_lineage(&citation.version.source) else {
                 return Err(MirrorResolutionError::MissingRetainedSource {
                     term_id: record.id.clone(),
-                    doc_key: citation.doc_key.clone(),
+                    doc_key: citation.document_label().into_owned(),
                 });
             };
             if lineage.has_conflict() {
                 return Err(MirrorResolutionError::ConflictingSource {
                     term_id: record.id.clone(),
-                    doc_key: citation.doc_key.clone(),
+                    doc_key: citation.document_label().into_owned(),
                 });
             }
             let Some(revision) = lineage.active() else {
                 return Err(MirrorResolutionError::MissingRetainedSource {
                     term_id: record.id.clone(),
-                    doc_key: citation.doc_key.clone(),
+                    doc_key: citation.document_label().into_owned(),
                 });
             };
-            if revision.version.digest != citation.sha256 {
+            if revision.version != citation.version {
                 return Err(MirrorResolutionError::SupersededSource {
                     term_id: record.id.clone(),
-                    doc_key: citation.doc_key.clone(),
+                    doc_key: citation.document_label().into_owned(),
                 });
             }
             if revision.body.is_none() {
                 return Err(MirrorResolutionError::MissingRetainedSource {
                     term_id: record.id.clone(),
-                    doc_key: citation.doc_key.clone(),
+                    doc_key: citation.document_label().into_owned(),
                 });
             }
             push_unique_record(&mut records, revision.record.clone());

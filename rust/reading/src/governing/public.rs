@@ -51,12 +51,7 @@ impl Dependencies {
         sources.insert(scoped_key(book.listing.constituting_source.id()));
         // Index the citation even while the source is absent. Its arrival
         // can establish a field that prevented the previous reading.
-        sources.extend(book.contract_citations().map(|citation| {
-            (
-                b"governing-document".to_vec(),
-                citation.doc_key.as_bytes().to_vec(),
-            )
-        }));
+        sources.extend(book.contract_citations().map(|c| scoped_key(c.version.source.id())));
         let mut parents = BTreeSet::new();
         for p in &book.listing.params {
             if let ParamValue::Agreement { agreement } = &p.value {

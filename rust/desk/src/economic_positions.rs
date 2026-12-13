@@ -120,7 +120,7 @@ fn declaration_identity(declaration: &VenueTermRecord) -> Value {
         "effective_from":declaration.effective_from.as_ref().map(|at|integer(at.ticks_ns())),
         "effective_until":declaration.effective_until.as_ref().map(|at|integer(at.ticks_ns())),
         "citations":declaration.provenance.iter().map(|citation|json!({
-            "document":citation.doc_key,"sha256":String::from_utf8(citation.sha256.lower_hex()).expect("hex is UTF-8"),
+            "document":citation.document_label(),"registry":citation.version.source.id().registry(),"sha256":String::from_utf8(citation.version.digest.lower_hex()).expect("hex is UTF-8"),
             "from":citation.from,"through":citation.through})).collect::<Vec<_>>()})
 }
 
@@ -535,8 +535,7 @@ fn compile_claim(
                 // matching document digest on its own does not establish a claim's value.
                 if !contract.provenance.iter().any(|contract_source| {
                     declaration.provenance.iter().any(|principal_source| {
-                        contract_source.doc_key == principal_source.doc_key
-                            && contract_source.sha256 == principal_source.sha256
+                        contract_source.version == principal_source.version
                     })
                 }) {
                     return Err(
@@ -671,7 +670,6 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
-    use exact::name::{Scoped, Source};
     use intake::Fold;
     use tape::record::{Direction, Envelope, Record, Seq};
     use view::{Event, RetainedSourceDocument, Stamp};
@@ -699,7 +697,7 @@ mod tests {
                 continue;
             }
             for citation in term.provenance {
-                if !retained.insert((citation.doc_key.clone(), citation.sha256.bytes().to_vec())) {
+                if !retained.insert(citation.version_key()) {
                     continue;
                 }
                 let body = fs::read(
@@ -709,13 +707,10 @@ mod tests {
                 )
                 .expect("retained governing bytes");
                 let document = RetainedSourceDocument::from_bytes(
-                    Source::of(Scoped::of(
-                        b"governing-document",
-                        citation.doc_key.as_bytes(),
-                    )),
+                    citation.version.source.clone(),
                     body,
                 );
-                assert!(document.version().digest == citation.sha256);
+                assert!(document.version() == &citation.version);
                 fold.view_mut().apply(0, stamp, &document.into_event());
             }
         }

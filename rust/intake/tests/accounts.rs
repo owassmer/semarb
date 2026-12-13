@@ -475,7 +475,7 @@ fn assert_order_fee_binding_controls(
         term: "listing_code".to_owned(),
         values: vec![String::from_utf8_lossy(inputs.listing.id().code()).into_owned()],
     });
-    unretained.provenance[0].sha256 = view::source::sha256_digest(b"unretained fee source");
+    unretained.provenance[0].version.digest = view::source::sha256_digest(b"unretained fee source");
     let mut unsupported = view.clone();
     unsupported.apply(view.cut_u64(), stamp, &Event::VenueTermDeclared(unretained));
     assert!(matches!(
@@ -2074,7 +2074,7 @@ fn shared_book_mirror_deduplicates_only_when_licensed_by_source_rule_and_preserv
     );
     let mirror = buy_no.mirror.as_ref().expect("explicit inverse-book law");
     assert_eq!(mirror.term.id, "ibkr.forecastex_shared_book_mirror");
-    assert_eq!(mirror.term.provenance[0].doc_key, "forecastex_rulebook_pdf");
+    assert_eq!(mirror.term.provenance[0].version.source.id().code(), b"forecastex_rulebook_pdf");
     assert!(buy_no.records.contains(&exact::num::Mag::from_u64(4)));
     assert!(buy_no.records.contains(&exact::num::Mag::from_u64(5)));
     // The second positional TWS callback is an incremental source dependency, not a new

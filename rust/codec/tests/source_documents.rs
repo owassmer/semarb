@@ -158,10 +158,7 @@ fn posting_law_requires_its_named_document_and_can_retain_a_historical_revision(
         .into_event(),
     );
     assert!(view.retained_governing_source(&declaration).is_none());
-    let source = Source::of(Scoped::of(
-        b"governing-document",
-        declaration.provenance[0].doc_key.as_bytes(),
-    ));
+    let source = declaration.provenance[0].version.source.clone();
     let original = RetainedSourceDocument::from_bytes(source.clone(), bytes.to_vec());
     let version = original.version().clone();
     view.apply(2, stamp, &original.into_event());

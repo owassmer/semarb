@@ -1043,11 +1043,13 @@ mod tests {
             effective_until: None,
             provenance: vec![TermCitation {
                 cells: None,
-                doc_key: "forecastex_rulebook_pdf".to_owned(),
-                sha256: Digest::from_lower_hex(
-                    b"0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a",
-                )
-                .expect("source digest"),
+                version: exact::schema::SourceVersion {
+                    source: Source::of(Scoped::of(b"governing-document", b"forecastex_rulebook_pdf")),
+                    digest: Digest::from_lower_hex(
+                        b"0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a",
+                    )
+                    .expect("source digest"),
+                },
                 file:
                     "sources/0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a.pdf"
                         .to_owned(),
@@ -1095,7 +1097,7 @@ mod tests {
             Source::of(Scoped::of(b"governing-document", b"forecastex_rulebook_pdf")),
             include_bytes!("../../../rows/evidence/sources/0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a.pdf").to_vec(),
         );
-        assert!(document.version().digest == mirror().provenance[0].sha256);
+        assert!(document.version() == &mirror().provenance[0].version);
         view.apply(0, stamp(0), &document.into_event());
     }
 

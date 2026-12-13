@@ -34,6 +34,24 @@ fn declaration_events() -> Vec<Event> {
         .expect("archived declarations")
 }
 
+#[test]
+fn mirror_identity_requires_the_declared_source_namespace() {
+    let mut term = declaration_events()
+        .into_iter()
+        .find_map(|event| {
+            let Event::VenueTermDeclared(term) = event else { return None };
+            matches!(term.rule, VenueTermRule::SharedBookMirror(_)).then_some(term)
+        })
+        .expect("cited mirror");
+    let identity = codec::liquidity::mirror_term_identity(&term).unwrap();
+    let c = &mut term.provenance[0];
+    assert_eq!(identity["provenance"][0]["doc_key"], c.document_label().as_ref());
+    let body = RetainedSourceDocument::from_bytes(c.version.source.clone(), DOCUMENT.to_vec());
+    assert!(body.version() == &c.version);
+    c.version.source = Source::of(Scoped::of(b"another-authority", c.version.source.id().code()));
+    assert!(codec::liquidity::mirror_term_identity(&term).is_err());
+}
+
 fn declared_view() -> View {
     let mut view = View::new();
     view.apply(

@@ -238,7 +238,7 @@ impl SourceTables {
             "scope":{"role":binding.term.scope.role.map(|r|format!("{r:?}")),"when":binding.term.scope.when.iter().map(|w|json!({"term":w.term,"values":w.values})).collect::<Vec<_>>()},
             "canonical_suffix":rule.canonical_suffix,"mirror_suffix":rule.mirror_suffix,"full_payout":qs(&rule.full_payout),
             "records":records,
-            "citations":binding.term.provenance.iter().map(|p|json!({"source":p.doc_key,"digest":p.sha256.bytes(),"from":p.from,"through":p.through})).collect::<Vec<_>>()});
+            "citations":binding.term.provenance.iter().map(|p|json!({"source":p.document_label(),"registry":p.version.source.id().registry(),"digest":p.version.digest.bytes(),"from":p.from,"through":p.through})).collect::<Vec<_>>()});
         let key = value.to_string();
         match self.mirrors.get(&key) {
             Some(&id) => id,
@@ -741,7 +741,7 @@ mod tests {
                     && term
                         .provenance
                         .iter()
-                        .any(|citation| citation.doc_key == "forecastex_rulebook_pdf")
+                        .any(|citation| citation.version.source.id().code() == b"forecastex_rulebook_pdf")
             })
             .expect("actual inverse matching rule")
             .clone();
@@ -803,10 +803,10 @@ mod tests {
         let decoded: Value = serde_json::from_slice(&canonical).expect("independent JSON reader");
         let citation = &decoded[0]["rule"]["citations"][0];
         assert!(citation.get("file").is_none());
-        assert_eq!(citation["source"], original.provenance[0].doc_key);
+        assert_eq!(citation["source"], original.provenance[0].document_label().as_ref());
         assert_eq!(
             citation["digest"],
-            json!(original.provenance[0].sha256.bytes())
+            json!(original.provenance[0].version.digest.bytes())
         );
         assert_eq!(citation["from"], original.provenance[0].from);
         assert_eq!(citation["through"], original.provenance[0].through);
@@ -821,12 +821,14 @@ mod tests {
             assert_eq!(encode(&relocated), canonical);
         }
         let mut wrong_source = original.clone();
-        wrong_source.provenance[0].doc_key = "unrelated-publisher-document".to_owned();
+        wrong_source.provenance[0].version.source = Source::of(Scoped::of(
+            b"other registry", original.provenance[0].version.source.id().code(),
+        ));
         assert!(binding(&wrong_source, false).is_err());
         let mut wrong_digest = original.clone();
-        let mut digest = wrong_digest.provenance[0].sha256.bytes().to_vec();
+        let mut digest = wrong_digest.provenance[0].version.digest.bytes().to_vec();
         digest[0] ^= 1;
-        wrong_digest.provenance[0].sha256 =
+        wrong_digest.provenance[0].version.digest =
             exact::schema::Digest::from_bytes(&digest).expect("different full digest");
         assert!(binding(&wrong_digest, false).is_err());
         assert!(binding(&original, true).is_err());
