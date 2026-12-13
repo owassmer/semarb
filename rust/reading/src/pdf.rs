@@ -1,6 +1,8 @@
 //! Positioned PDF text. Keep every glyph's text range and transform alongside the text layer
 //! from the same page walk. A page failure fails the walk, not just the suffix after the page.
 
+pub mod geometry;
+
 use std::cell::RefCell;
 use std::fmt::{self, Write};
 use std::ops::Range;

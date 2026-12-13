@@ -161,6 +161,17 @@ impl<'a> SourceText<'a> {
         }
     }
 
+    /// Geometrically reconstructed XY-cut reading order for a PDF page (1-based), returning
+    /// column count, scanned-page flag, and two-route disagreement vs content-stream order.
+    pub fn geometric_page(&self, number: usize) -> Option<crate::pdf::geometry::GeometricPage> {
+        match &self.layers {
+            Layers::Verbatim(_) | Layers::Workbook(_) => None,
+            Layers::Pdf(pages) => pages
+                .get(number.checked_sub(1)?)
+                .map(|page| crate::pdf::geometry::reconstruct_page(&page.text, &page.layout)),
+        }
+    }
+
     pub fn cite(&self, page: usize, bytes: Range<usize>) -> Result<PassageText, DocumentError> {
         let text = self.page(page).ok_or(DocumentError::Span)?;
         text.get(bytes.clone()).ok_or(DocumentError::Span)?;
@@ -564,7 +575,8 @@ fn publication_endpoints_are_compiler_passages() {
                 assert!(source.text_at(&stale).is_err());
                 let mut foreign = c.clone();
                 foreign.version.source = exact::name::Source::of(exact::name::Scoped::of(
-                    b"different-authority", c.version.source.id().code(),
+                    b"different-authority",
+                    c.version.source.id().code(),
                 ));
                 assert!(source.quoted_passages(&foreign).is_err());
                 let other = Document::of(foreign.version.clone(), doc.bytes().into()).unwrap();

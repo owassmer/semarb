@@ -65,6 +65,19 @@ impl Document {
         })
     }
 
+    /// Construct a [`Document`] directly from a [`view::RetainedSourceDocument`] whose
+    /// private constructor already bound `version.digest == sha256(bytes)` at intake.
+    /// Avoids re-hashing tens of megabytes of immutable governing documents on every
+    /// `Corpus::from_view` call while preserving exact cryptographic digest binding.
+    pub fn from_retained(retained: &view::RetainedSourceDocument) -> Self {
+        Document {
+            version: retained.version().clone(),
+            bytes: Arc::from(retained.bytes()),
+            boundaries: Arc::default(),
+            sections: Arc::default(),
+        }
+    }
+
     pub fn version(&self) -> &SourceVersion {
         &self.version
     }
@@ -454,14 +467,17 @@ impl Corpus {
     pub fn from_view(view: &View) -> Self {
         let mut corpus = Self::default();
         for lineage in view.source_lineages().values() {
-            if let Some(active) = lineage.revisions.get(lineage.active_index) {
-                if let Some(ref bytes) = active.body {
-                    if let Ok(doc) = Document::of(active.version.clone(), Arc::from(bytes.bytes()))
-                    {
-                        let _ = corpus.receive(doc);
-                    }
-                }
-            }
+            let Some(active) = lineage.revisions.get(lineage.active_index) else {
+                continue;
+            };
+            let Some(retained) = active
+                .body
+                .as_ref()
+                .filter(|doc| doc.version() == &active.version)
+            else {
+                continue;
+            };
+            let _ = corpus.receive(Document::from_retained(retained));
         }
         corpus
     }
@@ -481,8 +497,18 @@ impl Corpus {
             let Some(active) = lineage.revisions.get(lineage.active_index) else {
                 continue;
             };
-            let bytes: Arc<[u8]> = if let Some(ref inline) = active.body {
-                Arc::from(inline.bytes())
+            let doc = if let Some(ref inline) = active.body {
+                if active.body_len.is_some_and(|length| {
+                    !matches!(u64::try_from(inline.bytes().len()), Ok(actual) if actual == length)
+                }) {
+                    return Err(
+                        "document byte length differs from its recorded source header".to_owned(),
+                    );
+                }
+                if inline.version() != &active.version {
+                    return Err("retained document version differs from active revision".to_owned());
+                }
+                Document::from_retained(inline)
             } else if active.body_stored {
                 let raw = active.version.digest.bytes();
                 if raw.len() != 32 {
@@ -491,19 +517,19 @@ impl Corpus {
                 let mut arr = [0u8; 32];
                 arr.copy_from_slice(raw);
                 let loaded = load_blob(&arr).map_err(|err| format!("blob load failed: {err}"))?;
-                Arc::from(loaded)
+                let bytes: Arc<[u8]> = Arc::from(loaded);
+                if active.body_len.is_some_and(
+                    |length| !matches!(u64::try_from(bytes.len()), Ok(actual) if actual == length),
+                ) {
+                    return Err(
+                        "document byte length differs from its recorded source header".to_owned(),
+                    );
+                }
+                Document::of(active.version.clone(), bytes)
+                    .map_err(|err| format!("document digest verification failed: {err}"))?
             } else {
                 continue;
             };
-            if active.body_len.is_some_and(
-                |length| !matches!(u64::try_from(bytes.len()), Ok(actual) if actual == length),
-            ) {
-                return Err(
-                    "document byte length differs from its recorded source header".to_owned(),
-                );
-            }
-            let doc = Document::of(active.version.clone(), bytes)
-                .map_err(|err| format!("document digest verification failed: {err}"))?;
             let _ = corpus.receive(doc);
         }
         Ok(corpus)
