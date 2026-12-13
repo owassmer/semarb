@@ -32,6 +32,10 @@ pub struct Intervention {
     pub immediate: bool,
     pub post_only: bool,
     pub basis: Basis,
+    /// The chance this order was issued with, one in this many: 1 for an order issued with
+    /// certainty (the desk's own, the best limit of its side), and the stated draw for a
+    /// counterfactual limit behind it. Within its family a trial weighs in proportion to it.
+    pub one_in: u64,
 }
 /// These are measurement coordinates, not lists of instruments, possible
 /// outcomes, or probabilities. Horizon is a covariate, not a separate model.

@@ -2,7 +2,7 @@ use super::{
     network::{floats, World},
     value, Estimate, History, Lineage, Measure, Native, Observation, Processor, Query, Target,
 };
-use crate::number::{float_of_usize, index_of};
+use crate::number::{float_of, float_of_usize, index_of};
 use burn::{
     module::Module,
     optim::{AdamConfig, GradientsParams, ModuleOptimizer},
@@ -389,9 +389,13 @@ impl Trainer {
             let mut task = Vec::new();
             for q in &queries {
                 let t = std::mem::discriminant(&q.measure);
-                // One observation at one cut and delay has many action
-                // siblings. Each family gets one unit of mass; finer price
-                // grids do not promote the shared observation to more trials.
+                // One observation at one cut and delay has many action siblings; finer price
+                // grids do not promote it to more trials ([`trial_weights`]). A read with no
+                // order is not sampled: it is issued with certainty.
+                let one_in = match &q.action {
+                    Some(a) => a.one_in,
+                    None => 1,
+                };
                 let scope = (
                     q.observation.cut,
                     &q.observation.origin,
@@ -399,20 +403,14 @@ impl Trainer {
                     q.horizon_ns,
                     q.action.as_ref().map(|a| a.basis),
                 );
-                *groups
-                    .entry(t)
-                    .or_insert_with(std::collections::BTreeMap::new)
-                    .entry(scope)
-                    .or_insert(0usize) += 1;
-                task.push((t, scope));
+                task.push((t, scope, one_in));
             }
+            let weights = trial_weights(&task, &mut groups)?;
             let mut scalar = vec![0.; n];
             let mut bounded = vec![0.; n];
             let mut partial = vec![0.; n];
             let mut bins = vec![0.; 3 * n];
-            for (i, (k, scope)) in task.iter().enumerate() {
-                let family = &groups[k];
-                let weight = 1. / float_of_usize(family.len()) / float_of_usize(family[scope]);
+            for (i, weight) in weights.into_iter().enumerate() {
                 if let Some(j) = fill[i] {
                     bins[3 * i + j] = weight;
                     if j == 1 {
@@ -552,9 +550,59 @@ impl Trainer {
     }
 }
 
+/// The weight of each trial in a minibatch. Each kind of read gets one unit of mass, split
+/// equally across its families (one observation at one cut, delay and basis), and within a
+/// family a trial weighs as the inverse of the chance it was issued with, normalized over the
+/// family (the Hajek estimator): a limit drawn one in k stands for k limits, and a family issued
+/// whole is split equally. `families` holds, per kind, the summed chances of each family.
+fn trial_weights<K, S>(
+    tasks: &[(K, S, u64)],
+    families: &mut std::collections::HashMap<K, BTreeMap<S, u64>>,
+) -> Result<Vec<f32>, String>
+where
+    K: std::hash::Hash + Eq + Copy,
+    S: Ord + Copy,
+{
+    for (kind, scope, one_in) in tasks {
+        if *one_in == 0 {
+            return Err("a trial issued with no chance".into());
+        }
+        let family = families.entry(*kind).or_default().entry(*scope).or_insert(0u64);
+        *family = family.checked_add(*one_in).ok_or("family weight overflow")?;
+    }
+    tasks
+        .iter()
+        .map(|(kind, scope, one_in)| {
+            let kind_families = families.get(kind).ok_or("kind registered above")?;
+            let family = kind_families.get(scope).ok_or("family registered above")?;
+            Ok(float_of(*one_in) / float_of(*family) / float_of_usize(kind_families.len()))
+        })
+        .collect()
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A family issued whole is split equally; a drawn limit weighs as the inverse of its
+    /// chance against the certain one beside it; every kind of read keeps one unit of mass
+    /// whatever its families' sizes; an order issued with no chance is refused.
+    #[test]
+    fn a_trial_weighs_as_the_inverse_of_its_chance_within_its_family() {
+        // Kind 0, family A issued whole (three certain trials); family B the touch and one
+        // limit drawn one in six. Kind 1, one family of one read.
+        let tasks = [(0u8, 'A', 1u64), (0, 'A', 1), (0, 'A', 1), (0, 'B', 1), (0, 'B', 6), (1, 'C', 1)];
+        let mut families = std::collections::HashMap::new();
+        let w = trial_weights(&tasks, &mut families).expect("weights");
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-6;
+        assert!(close(w[0], 1. / 3. / 2.) && close(w[1], w[0]) && close(w[2], w[0]));
+        assert!(close(w[3], 1. / 7. / 2.));
+        assert!(close(w[4], 6. / 7. / 2.));
+        assert!(close(w[5], 1.));
+        assert!(close(w[..5].iter().sum::<f32>(), 1.));
+        assert_eq!(families.len(), 2);
+        let mut fresh = std::collections::HashMap::new();
+        assert!(trial_weights(&[(0u8, 'A', 0u64)], &mut fresh).is_err());
+    }
 
     /// Differentiable `ln_gamma_pos` and `student_t_nll` must match exact analytical values
     /// and finite-difference gradients across both infinite-variance (`nu <= 2`) and finite-variance

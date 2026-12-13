@@ -33,6 +33,7 @@ impl Experiment {
                 immediate: a.mode.immediate(),
                 post_only: a.mode.post_only,
                 basis,
+                one_in: a.one_in,
             }),
         }
     }
