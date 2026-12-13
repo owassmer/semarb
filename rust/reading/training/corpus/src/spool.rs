@@ -19,9 +19,10 @@ use sha2::{Digest, Sha256};
 
 use crate::harvest::{self, Item, Stretch, Summary};
 use crate::record::Receipt;
-use crate::{hex, Out};
+use crate::{hex, Out, Sha};
 
 /// The spool format `write` and `write_items` write and every reader requires.
+// classified(wire_fact): the spool format this module writes, stated in SCHEMA.md
 pub const FORMAT: u64 = 2;
 
 fn manifest(dir: &Path) -> Result<serde_json::Value, String> {
@@ -162,7 +163,7 @@ pub fn write(
         summary.absorb(run);
         let part = parts.join(format!("{i:06}.jsonl"));
         let file = File::open(&part).map_err(|e| format!("{}: {e}", part.display()))?;
-        for line in BufReader::with_capacity(1 << 20, file).lines() {
+        for line in BufReader::new(file).lines() {
             let line = line.map_err(|e| format!("{}: {e}", part.display()))?;
             let PartLine { subject, content, mut item } =
                 serde_json::from_str(&line).map_err(|e| format!("{}: {e}", part.display()))?;
@@ -269,7 +270,7 @@ impl Lane {
         let lane = Lane {
             path,
             tape,
-            reader: BufReader::with_capacity(1 << 20, file),
+            reader: BufReader::new(file),
             hash: Sha256::new(),
             stated,
             lines: 0,
@@ -340,7 +341,7 @@ pub fn merged(
         lanes.push(lane);
         manifests.push(manifest);
     }
-    let mut last: HashMap<[u8; 32], [u8; 32]> = HashMap::new();
+    let mut last: HashMap<Sha, Sha> = HashMap::new();
     let mut merge = Merge::default();
     loop {
         let mut next: Option<usize> = None;

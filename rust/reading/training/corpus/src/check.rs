@@ -294,7 +294,7 @@ impl Checker {
         let mut fails = Failures::default();
         let files = field(manifest, "files")?.as_object().ok_or("the manifest's files are not a table")?;
         for kind in crate::KINDS {
-            let entry = files.get(kind).ok_or_else(|| format!("the manifest names no {kind} file"))?;
+            let entry = files.get(*kind).ok_or_else(|| format!("the manifest names no {kind} file"))?;
             let (sha, lines, bytes) = stream(&dir.join(text(entry, "path")?))?;
             if sha != text(entry, "sha256")? || lines != number(entry, "lines")? || bytes != number(entry, "bytes")? {
                 fails.add("file digest", format!("{kind}: digest, lines or bytes differ from the manifest"));

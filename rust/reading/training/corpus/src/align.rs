@@ -270,7 +270,7 @@ struct Candidate {
     forward: HashMap<String, (String, String)>,
     backward: HashMap<String, (String, String)>,
     one_to_one: bool,
-    refuting: Vec<[String; 2]>,
+    refuting: Vec<(String, String)>,
     refuting_count: u64,
 }
 
@@ -340,7 +340,7 @@ impl Candidate {
             self.one_to_one = false;
             self.refuting_count += 1;
             if self.refuting.len() < KEEP {
-                self.refuting.push([other, filler.occurrence.clone()]);
+                self.refuting.push((other, filler.occurrence.clone()));
             }
         }
     }

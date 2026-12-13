@@ -39,7 +39,7 @@ use tape::store::TapeReader;
 use view::Event;
 
 use crate::record::{DeclaredField, Dimension, Frame, Name, Receipt, Stated, Unit, Value};
-use crate::{digest, hex, tokens};
+use crate::{digest, hex, tokens, Sha};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TextParam {
@@ -324,7 +324,7 @@ pub struct Harvested {
 /// An item's subject and the digest of its content: what decides that an item repeats its
 /// subject's last content, wherever it was read (a run, a merge of runs, a merge of spools). The
 /// receipt and the frame are not content.
-pub fn keys(item: &Item) -> Result<([u8; 32], [u8; 32]), String> {
+pub fn keys(item: &Item) -> Result<(Sha, Sha), String> {
     let subject = match item {
         Item::Declared(d) => {
             digest(&["declared", &d.subject.registry, &d.subject.code, &d.frame.origin, &d.frame.grammar])
@@ -365,8 +365,8 @@ pub fn keys(item: &Item) -> Result<([u8; 32], [u8; 32]), String> {
 /// One harvested item with the digests that decide repeats: its subject's identity and its exact
 /// content. A merge of runs uses them to decide repeats across runs exactly as one pass would.
 pub struct Keyed {
-    pub subject: [u8; 32],
-    pub content: [u8; 32],
+    pub subject: Sha,
+    pub content: Sha,
     pub harvested: Harvested,
 }
 
@@ -408,7 +408,7 @@ pub fn harvest_stretch(
     reader.set_blob_dir(blob_dir.to_path_buf());
     let mut fold = intake::Fold::with_blob_store(reader.blob_store());
     let mut summary = Summary::default();
-    let mut last: HashMap<[u8; 32], [u8; 32]> = HashMap::new();
+    let mut last: HashMap<Sha, Sha> = HashMap::new();
     let mut clock: u64 = 0;
     while let Some(env) = reader.read_next().map_err(|e| format!("read tape: {e}"))? {
         if stretch.until.is_some_and(|until| env.seq.0 >= until) {

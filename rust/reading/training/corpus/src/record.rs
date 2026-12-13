@@ -17,6 +17,7 @@
 use serde::{Deserialize, Serialize};
 
 /// The shard schema these records follow.
+// classified(wire_fact): the shard schema these records serialize, stated in SCHEMA.md
 pub const SCHEMA: u32 = 4;
 
 /// A receipt on a tape: the frame's place on its tape (`seq`), the recorder's stamp (`wall_ns`),
@@ -245,7 +246,7 @@ pub struct Support {
     pub deviation_count: u64,
     /// The first ten pairs of occurrences whose written-to-declared or declared-to-written
     /// mapping conflicts, and how many observations conflict.
-    pub refuting_pairs: Vec<[String; 2]>,
+    pub refuting_pairs: Vec<(String, String)>,
     pub refuting_pair_count: u64,
 }
 

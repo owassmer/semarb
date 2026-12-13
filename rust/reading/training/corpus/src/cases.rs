@@ -24,13 +24,13 @@ use crate::record::{
     Case, DeclaredField, FieldChange, Families, Generator, Name, Outcome, Receipt, Revision, StatedBy, TextChange,
     Value,
 };
-use crate::{id, statement_key, subject_key, Shard};
+use crate::{id, statement_key, subject_key, Shard, Sha};
 
 /// The first pass: the listings with a public determination, whose declarations in force the
 /// second pass holds.
 #[derive(Default)]
 pub struct Census {
-    determined: HashSet<[u8; 32]>,
+    determined: HashSet<Sha>,
 }
 
 impl Census {
@@ -108,11 +108,11 @@ pub struct Book {
     generator: Generator,
     census: Census,
     /// Each determined listing's statements in force, by source.
-    in_force: HashMap<[u8; 32], BTreeMap<StatedBy, InForce>>,
+    in_force: HashMap<Sha, BTreeMap<StatedBy, InForce>>,
     /// The last case of each listing, by the source whose statement it was.
-    cases: HashMap<[u8; 32], BTreeMap<StatedBy, LastCase>>,
+    cases: HashMap<Sha, BTreeMap<StatedBy, LastCase>>,
     /// The last version of each source's statements of each subject.
-    versions: HashMap<[u8; 32], Version>,
+    versions: HashMap<Sha, Version>,
     stats: Stats,
 }
 
@@ -272,7 +272,7 @@ impl Book {
 
     /// Drop what the book holds under a key no later item names: a source's last version of a
     /// subject, or a listing's statements in force and its last cases.
-    pub fn retire(&mut self, key: &[u8; 32]) {
+    pub fn retire(&mut self, key: &Sha) {
         self.versions.remove(key);
         self.in_force.remove(key);
         self.cases.remove(key);
@@ -427,7 +427,7 @@ mod tests {
         crate::spool::write_items(items, "t", &spool).expect("spool");
         let blobs = root.join("blobs");
         std::fs::create_dir_all(&blobs).expect("blobs");
-        let manifest = crate::build(&[spool.clone()], &blobs, &shard).expect("build");
+        let manifest = crate::build(std::slice::from_ref(&spool), &blobs, &shard).expect("build");
         crate::check::check(&shard).expect("the shard holds what it claims");
         let records = crate::KINDS.iter().map(|kind| (*kind, lines(&shard.join(format!("{kind}.jsonl"))))).collect();
         (root, records, manifest)

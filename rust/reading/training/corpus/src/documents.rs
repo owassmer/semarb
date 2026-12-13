@@ -186,7 +186,7 @@ mod tests {
         std::fs::create_dir_all(spool.join("blobs")).expect("spool blobs");
         std::fs::write(spool.join("blobs").join(&sha), body).expect("body");
         let shard = root.join("shard");
-        let manifest = crate::build(&[spool.clone()], &blobs, &shard).expect("build");
+        let manifest = crate::build(std::slice::from_ref(&spool), &blobs, &shard).expect("build");
         crate::check::check(&shard).expect("the shard holds what it claims");
         let documents: Vec<serde_json::Value> = std::fs::read_to_string(shard.join("documents.jsonl"))
             .expect("read")

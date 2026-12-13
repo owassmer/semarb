@@ -37,19 +37,22 @@ use sha2::{Digest, Sha256};
 use crate::harvest::{Declared, Item};
 use crate::record::{Name, Page, SourceVersion, StatedBy, Subject, TapeSpan, Text};
 
+/// A SHA-256: every id, digest and key the corpus computes.
+// classified(wire_fact): a SHA-256 digest is 32 bytes (FIPS 180-4)
+pub type Sha = [u8; 32];
+
 /// The schema a shard follows, written into every shard beside its manifest.
 pub const SCHEMA_DOC: &str = include_str!("../SCHEMA.md");
 
 /// A shard's files, each `<kind>.jsonl`.
-pub const KINDS: [&str; 9] =
-    ["bodies", "texts", "documents", "occurrences", "propositions", "templates", "choices", "cases", "revisions"];
+pub const KINDS: &[&str] = &["bodies", "texts", "documents", "occurrences", "propositions", "templates", "choices", "cases", "revisions"];
 
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// SHA-256 of the parts, each prefixed by its length.
-pub fn digest(parts: &[&str]) -> [u8; 32] {
+pub fn digest(parts: &[&str]) -> Sha {
     let mut h = Sha256::new();
     for p in parts {
         h.update(p.len().to_le_bytes());
@@ -63,12 +66,12 @@ pub fn id(parts: &[&str]) -> String {
 }
 
 /// The key of a subject (a listing or an agreement), which scopes every record about it.
-pub fn subject_key(subject: &Name) -> [u8; 32] {
+pub fn subject_key(subject: &Name) -> Sha {
     digest(&["subject", &subject.registry, &subject.code])
 }
 
 /// The key of one source's statements of one subject.
-pub fn statement_key(subject: &Name, by: &StatedBy) -> [u8; 32] {
+pub fn statement_key(subject: &Name, by: &StatedBy) -> Sha {
     digest(&["statement", &subject.registry, &subject.code, &by.origin, &by.grammar])
 }
 
@@ -150,8 +153,8 @@ pub struct Shard {
     pub choices: Out,
     pub cases: Out,
     pub revisions: Out,
-    shared: HashSet<[u8; 32]>,
-    scoped: HashMap<[u8; 32], HashSet<[u8; 32]>>,
+    shared: HashSet<Sha>,
+    scoped: HashMap<Sha, HashSet<Sha>>,
 }
 
 impl Shard {
@@ -177,12 +180,12 @@ impl Shard {
     }
 
     /// Whether the record of this kind and id about the subject `scope` is yet to be written.
-    fn first_in(&mut self, scope: &[u8; 32], kind: &str, record_id: &str) -> bool {
+    fn first_in(&mut self, scope: &Sha, kind: &str, record_id: &str) -> bool {
         self.scoped.entry(*scope).or_default().insert(digest(&[kind, record_id]))
     }
 
     /// Forget what was written about a subject that no later item states.
-    pub fn retire(&mut self, scope: &[u8; 32]) {
+    pub fn retire(&mut self, scope: &Sha) {
         self.scoped.remove(scope);
     }
 
@@ -198,7 +201,7 @@ impl Shard {
     }
 
     /// Write a text of the subject `scope`, and its body, once.
-    pub fn text(&mut self, text: &Text, body: &str, scope: &[u8; 32]) -> Result<(), String> {
+    pub fn text(&mut self, text: &Text, body: &str, scope: &Sha) -> Result<(), String> {
         let layer = match text.pages.first() {
             Some(page) => page.layer.clone(),
             None => return Err(format!("text {} has no page", text.id)),
@@ -218,14 +221,14 @@ impl Shard {
         Ok(())
     }
 
-    pub fn occurrence(&mut self, occurrence: &record::Occurrence, scope: &[u8; 32]) -> Result<(), String> {
+    pub fn occurrence(&mut self, occurrence: &record::Occurrence, scope: &Sha) -> Result<(), String> {
         if self.first_in(scope, "occurrence", &occurrence.id) {
             self.occurrences.put("occurrence", occurrence)?;
         }
         Ok(())
     }
 
-    pub fn proposition(&mut self, proposition: &record::Proposition, scope: &[u8; 32]) -> Result<(), String> {
+    pub fn proposition(&mut self, proposition: &record::Proposition, scope: &Sha) -> Result<(), String> {
         if self.first_in(scope, "proposition", &proposition.id) {
             self.propositions.put("proposition", proposition)?;
         }
@@ -344,7 +347,7 @@ pub fn build(spools: &[PathBuf], blob_root: &Path, out: &Path) -> Result<serde_j
     let mut determined = cases::Census::default();
     // The ordinal in the merged stream of the last item of each subject, of each source's
     // statements of it, and of each template: the second pass drops each one's state there.
-    let mut ends: HashMap<[u8; 32], u64> = HashMap::new();
+    let mut ends: HashMap<Sha, u64> = HashMap::new();
     let mut ordinal: u64 = 0;
     let (manifests, _) = spool::merged(spools, |item, _| {
         match &item {
@@ -367,7 +370,7 @@ pub fn build(spools: &[PathBuf], blob_root: &Path, out: &Path) -> Result<serde_j
         ordinal += 1;
         Ok(())
     })?;
-    let mut ending: HashMap<u64, Vec<[u8; 32]>> = HashMap::new();
+    let mut ending: HashMap<u64, Vec<Sha>> = HashMap::new();
     for (key, at) in ends {
         ending.entry(at).or_default().push(key);
     }
