@@ -1409,6 +1409,9 @@ impl Listing {
 pub struct View {
     cut: u64,
     session_start: u64,
+    /// For each entity, the digest of the last declaration recorded for it
+    /// ([`Event::declares`]).
+    declared: BTreeMap<Vec<u8>, [u8; 32]>,
     /// Latest physical decision sequence and its exclusive valuation cut.
     decision_receipt: Option<(u64, u64)>,
     last_stamp: Option<Stamp>,
@@ -1518,6 +1521,12 @@ impl View {
 
     pub fn cut_u64(&self) -> u64 {
         self.cut
+    }
+
+    /// The digest of the last declaration recorded for `entity` ([`Event::declares`]): whether
+    /// a declaration would say anything this state has not already been told.
+    pub fn last_declared(&self, entity: &[u8]) -> Option<&[u8; 32]> {
+        self.declared.get(entity)
     }
 
     pub fn record_decision_receipt(&mut self, seq: u64, valuation: u64) {
@@ -1678,6 +1687,9 @@ impl View {
         let fresh_cut = cut >= self.cut && cut != u64::MAX;
         self.advance_clock(cut, stamp);
         let rec_mag = Mag::from_u64(cut);
+        if let Some((entity, digest)) = event.declares() {
+            self.declared.insert(entity, digest);
+        }
 
         match event {
             Event::ListingDeclared {

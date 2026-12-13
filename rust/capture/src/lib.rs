@@ -259,11 +259,12 @@ fn current_exe_sha256() -> [u8; 32] {
 pub struct AsyncTapeSink {
     writer: Arc<TapeWriter>,
     latency: Arc<latency::LatencyRegistry>,
+    ledger: applier::Ledger,
     stop: StopSignal,
 }
 impl AsyncTapeSink {
-    pub fn spawn(writer:Arc<TapeWriter>,latency:Arc<latency::LatencyRegistry>,stop:StopSignal)->Result<(Arc<Self>, JoinHandle<()>),String>{
-        let sink=Arc::new(Self{writer,latency,stop});
+    pub fn spawn(writer:Arc<TapeWriter>,latency:Arc<latency::LatencyRegistry>,ledger:applier::Ledger,stop:StopSignal)->Result<(Arc<Self>, JoinHandle<()>),String>{
+        let sink=Arc::new(Self{writer,latency,ledger,stop});
         let weak=Arc::downgrade(&sink);
         // Also propagate asynchronous archive failures during a quiet market.
         let monitor=thread::Builder::new().name("archive-health".into()).spawn(move||{
@@ -275,6 +276,20 @@ impl AsyncTapeSink {
             }
         }).map_err(|e|e.to_string())?;
         Ok((sink,monitor))
+    }
+    /// Whether a page of a catalog endpoint says anything the one world state has not already
+    /// been told, as of everything sequenced before this call. The state answers, so the answer
+    /// is the same after a restart, and nothing here remembers pages. A page that cannot be
+    /// judged (it is not all declarations, or the fold has ended) is news.
+    pub(crate) fn page_is_news(&self,origin:&str,channel:&str,account:&str,stream_id:u64,body:&[u8])->bool {
+        let Some(declared)=feeds::page_declarations(origin,channel,account,stream_id,body) else {return true;};
+        let told=self.ledger.now(move |view| {
+            declared.iter().all(|(entity,digest)| view.last_declared(entity)==Some(digest))
+        });
+        match told {
+            Ok(all)=>!all,
+            Err(applier::Ended)=>true,
+        }
     }
     pub fn enqueue(&self, stamp:clock::Stamp,record:Record,class:StorageClass)->bool {
         let series=if let Record::Frame{origin,direction:Direction::In,..}=&record {
@@ -409,8 +424,6 @@ fn run_with_verifier(
             return Err(reason);
         }
     };
-    // The order boundary reads the world state through this; until it does, nothing here does.
-    drop(ledger);
 
     // Record the run boundary with executable digest and monotonic clock identity.
     if let Err(err) = writer.append_durable(Record::Began {
@@ -426,6 +439,7 @@ fn run_with_verifier(
     let (tape_sink, sink_handle) = AsyncTapeSink::spawn(
         Arc::clone(&writer),
         Arc::clone(&latency_registry),
+        ledger.clone(),
         stop.clone(),
     )?;
     let stream_alloc = Arc::new(AtomicU64::new(writer.stream_id_base()));
@@ -1300,6 +1314,12 @@ fn run_with_verifier(
                 stop.trigger("stop_file");
                 break;
             }
+        }
+        // How far the disk is behind the sequencer, in the time between the stamps of the last
+        // receipt sequenced and the last written: sampled here on each pass, reported with the
+        // other series. A slow disk shows as this series growing, never as a refused receipt.
+        if let Some(lag) = writer.archive_lag() {
+            latency_registry.record_ns("tape", "sequence_to_archive", lag.ns);
         }
         if last_latency_emit.elapsed() >= Duration::from_secs(60) {
             last_latency_emit = Instant::now();

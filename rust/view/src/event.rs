@@ -687,6 +687,58 @@ pub enum Event {
     },
 }
 
+impl Event {
+    /// The entity whose standing declaration this event is, and a digest of everything the
+    /// event says: `None` for an event that is not a declaration (a book, a print, an account
+    /// fact). Two events with the same entity and digest say the same thing, so recording the
+    /// second adds nothing. The digest is over the event's whole byte form, which states every
+    /// field, so a field added to a declaration changes its digest without anyone remembering
+    /// to include it.
+    pub fn declares(&self) -> Option<(Vec<u8>, [u8; 32])> {
+        use crate::encoding::Encoded;
+        use sha2::Digest as _;
+        let (kind, id) = match self {
+            Event::ListingDeclared { listing, .. } => (b'L', listing.id()),
+            Event::AgreementTerms { agreement, .. } => (b'A', agreement.id()),
+            Event::Determination { listing, .. } => (b'D', listing.id()),
+            Event::LifecycleSignal { target, .. } => (b'S', target.id()),
+            Event::VenueTermDeclared(_)
+            | Event::AccountTerms { .. }
+            | Event::AccountLifecycle { .. }
+            | Event::BookSnapshot { .. }
+            | Event::BookUpdates { .. }
+            | Event::TradePrint { .. }
+            | Event::RfqSignal { .. }
+            | Event::SettlementFinalized { .. }
+            | Event::StreamTick { .. }
+            | Event::OfficialRelease { .. }
+            | Event::ClockReading { .. }
+            | Event::BalanceAttested { .. }
+            | Event::PositionAttested { .. }
+            | Event::CashPosting { .. }
+            | Event::HistoryWindow { .. }
+            | Event::OrderState { .. }
+            | Event::Fill { .. }
+            | Event::SourceServed { .. }
+            | Event::AccountSourceServed { .. }
+            | Event::SourceUnavailable { .. }
+            | Event::Maintenance { .. }
+            | Event::WordStated { .. }
+            | Event::OrderSubmitted { .. }
+            | Event::OrderDispatched { .. }
+            | Event::AccountEvidence { .. }
+            | Event::PositionEvidence { .. }
+            | Event::ForecastIssued { .. } => return None,
+        };
+        let mut entity = vec![kind];
+        id.encode(&mut entity);
+        let mut said = Vec::new();
+        self.encode(&mut said);
+        Some((entity, sha2::Sha256::digest(&said).into()))
+    }
+}
+
+
 /// Ordered byte key for indexing `exact::name::Scoped` identifiers in `BTreeMap`s.
 pub fn scoped_key(id: &Scoped) -> (Vec<u8>, Vec<u8>) {
     (id.registry().to_vec(), id.code().to_vec())
