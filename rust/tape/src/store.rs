@@ -858,7 +858,6 @@ struct Inner {
     open_market_runs: SeqRuns,
     closed_market_runs: BTreeMap<u64, SeqRuns>,
     retention: RetentionState,
-    subscribers: Vec<mpsc::SyncSender<Envelope>>,
     compactor_tx: Option<mpsc::Sender<CompactJob>>,
     compactor_handle: Option<thread::JoinHandle<()>>,
     compactor_stop: Arc<AtomicBool>,
@@ -976,7 +975,6 @@ impl TapeWriter {
             open_market_runs: SeqRuns::new(),
             closed_market_runs: recov.closed_market_runs,
             retention: recov.retention,
-            subscribers: Vec::new(),
             compactor_tx: None,
             compactor_handle: None,
             compactor_stop: Arc::clone(&compactor_stop),
@@ -1154,15 +1152,6 @@ impl TapeWriter {
         guard.dir.clone()
     }
 
-    /// Subscribe in ascending sequence order. A full channel disconnects rather than
-    /// skipping a record: resume on tape at the next expected sequence.
-    pub fn subscribe(&self, capacity: usize) -> mpsc::Receiver<Envelope> {
-        let (tx, rx) = mpsc::sync_channel(capacity);
-        let mut guard = self.inner.lock().expect("tape mutex poisoned");
-        guard.subscribers.push(tx);
-        rx
-    }
-
     /// Append a record to the permanent unpruned ledger store (fail-closed default).
     pub fn append(&self, record: Record) -> io::Result<Envelope> {
         self.append_with_class(record, StorageClass::Permanent)
@@ -1222,7 +1211,6 @@ impl TapeWriter {
 
         let max_segment_bytes = guard.config.max_segment_bytes;
         let rolling_max_bytes = guard.config.rolling_max_bytes();
-        let mut pending = Vec::new();
         let count = batch.len();
         let mut rows = batch.into_iter().peekable();
         while let Some((stamp, record, class)) = rows.next() {
@@ -1286,22 +1274,8 @@ impl TapeWriter {
                     return Err(err);
                 }
             }
-            if !guard.subscribers.is_empty() {
-                pending.push(env);
-                if end_run || rotate {
-                    for published in pending.drain(..) {
-                        Self::notify(&mut guard, &published);
-                    }
-                }
-            }
         }
         Ok(count)
-    }
-
-    fn notify(guard: &mut Inner, env: &Envelope) {
-        guard
-            .subscribers
-            .retain(|sub| sub.try_send(env.clone()).is_ok());
     }
 
     /// Append a permanent record inside its own `xxHash64`-checksummed zstd frame with causal
@@ -1621,8 +1595,6 @@ impl TapeWriter {
                 return Err(err);
             }
         }
-
-        Self::notify(&mut guard, &env);
 
         Ok(env)
     }
@@ -2024,13 +1996,11 @@ impl TapeWriter {
             guard.durable_watermark = Some(env.seq);
             guard.open_ledger_runs.insert_seq(env.seq);
             Self::seal_ledger_receipt_locked(&mut guard, closed_idx, receipt)?;
-            Self::notify(&mut guard, &env);
         }
         if let Some(rw) = guard.retention_writer.take() {
             rw.finish()?;
         }
         guard.closed = true;
-        guard.subscribers.clear();
         if let Some(f)=&mut front { f.committed(&env)?; f.finish(); }
         guard.lock = None;
         Ok(env.seq)
@@ -3258,7 +3228,6 @@ mod tests {
         };
         let writer = TapeWriter::open(&dir, config).expect("open tape");
         let mut reader = TapeReader::open(&dir).expect("live reader");
-        let sub = writer.subscribe(32);
 
         writer
             .append(Record::Began {
@@ -3349,7 +3318,6 @@ mod tests {
 
         assert!(!list_ledger_segments(&dir).expect("ledger").is_empty());
         assert!(!list_segments(&dir).expect("market").is_empty());
-        assert!(sub.try_recv().is_ok());
 
         let mut remaining = 0usize;
         while let Some(env) = reader.read_next().expect("tail read") {
@@ -3553,7 +3521,6 @@ mod tests {
             blob_dir: None,
         };
         let writer = TapeWriter::open(&dir, config.clone()).expect("open");
-        let live_rx = writer.subscribe(64);
 
         // Seq 0: permanent Began.
         let e0 = writer
@@ -3588,10 +3555,10 @@ mod tests {
             )
             .expect("intent");
         // Seq 4 & 5: two more rolling segments, so seg_00000000 and seg_00000001 are closed.
-        let _e4 = writer
+        let e4 = writer
             .append_with_class(rolling_frame("seg1-a", 18_000), StorageClass::Rolling)
             .expect("seg1");
-        let _e5 = writer
+        let e5 = writer
             .append_with_class(rolling_frame("seg2-a", 18_000), StorageClass::Rolling)
             .expect("seg2");
 
@@ -3614,12 +3581,6 @@ mod tests {
         assert!(dir.join("seg_00000002.zst").exists());
         writer.close("done").expect("close");
 
-        let mut live_envs = Vec::new();
-        while let Ok(env) = live_rx.try_recv() {
-            live_envs.push(env);
-        }
-        assert_eq!(live_envs.len(), 7); // 0..=6 (Stopped at 6)
-
         // seg_00000000 and seg_00000001 are gone locally and whole in the archive.
         assert!(!dir.join("seg_00000000.zst").exists());
         assert!(arch.join("seg_00000000.zst").exists());
@@ -3640,14 +3601,16 @@ mod tests {
         assert!(local_reader.retention_summary().pruned_segments >= 2);
         assert_eq!(local_reader.retention_summary().pruned_seq_count, 2); // seq 2 and seq 4
 
-        // Archival replay rehydrates ALL 7 envelopes byte-identically to live_envs!
+        // Archival replay rehydrates all 7 envelopes: the six the writer returned as it wrote
+        // them, the two pruned ones included, and the run's Stopped.
         let mut arch_reader = TapeReader::open_with_archive(&dir, &arch).expect("arch reader");
         let mut arch_envs = Vec::new();
         while let Some(env) = arch_reader.read_next().expect("arch read") {
             arch_envs.push(env);
         }
-        assert_eq!(arch_envs, live_envs);
-        assert_eq!(arch_envs[2], e2_unpinned);
+        assert_eq!(arch_envs.len(), 7);
+        assert_eq!(arch_envs[..6], [e0, e1_pinned, e2_unpinned, e3_intent, e4, e5]);
+        assert!(matches!(arch_envs[6].record, Record::Stopped { .. }));
 
         // Negative control 1: unreceipted deletion of surviving rolling segment MUST fail closed!
         let surviving = list_segments(&dir).expect("surviving");
@@ -3806,32 +3769,6 @@ mod tests {
     }
 
     #[test]
-    fn publication_stops_at_subscriber_overrun_but_tape_remains_complete() {
-        use StorageClass::{Permanent, Rolling};
-        let dir = fresh_dir("subscriber-overrun");
-        let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("open");
-        let sub = writer.subscribe(1);
-        writer
-            .append_batch_stamped(vec![
-                (now(), recorded_frame(Rolling), Rolling),
-                (now(), recorded_frame(Permanent), Permanent),
-            ])
-            .expect("mixed");
-        let first = sub.recv().expect("first");
-        let third = writer.append(recorded_frame(Permanent)).expect("third");
-        assert_eq!(sub.try_recv(), Err(mpsc::TryRecvError::Disconnected));
-        let mut live = TapeReader::open(&dir).expect("reader");
-        assert_eq!(live.read_next().expect("first"), Some(first));
-        assert_eq!(
-            live.read_next().expect("second").expect("present").seq,
-            Seq(1)
-        );
-        assert_eq!(live.read_next().expect("third"), Some(third));
-        writer.close("done").expect("close");
-        fs::remove_dir_all(dir).expect("remove");
-    }
-
-    #[test]
     fn publication_never_overtakes_another_store_during_rotation() {
         use StorageClass::{Permanent as P, Rolling as R};
         let dir = fresh_dir("rotation-prefix");
@@ -3854,17 +3791,19 @@ mod tests {
                 record: record.clone(),
             })
             .collect();
-        let subscriber = writer.subscribe(batch.len());
         thread::scope(|s| {
             let append = s.spawn(|| writer.append_batch_stamped(batch).expect("append"));
+            // A reader of the files, following the writer while it rotates both stores, is
+            // handed every record once and in sequence: never a later record of one store
+            // ahead of an earlier record of the other.
             for env in &expected {
-                assert_eq!(
-                    &subscriber
-                        .recv_timeout(Duration::from_secs(10))
-                        .expect("notification"),
-                    env
-                );
-                assert_eq!(live.read_next().expect("live").as_ref(), Some(env));
+                let next = loop {
+                    match live.read_next().expect("live") {
+                        Some(next) => break next,
+                        None => thread::yield_now(),
+                    }
+                };
+                assert_eq!(&next, env);
             }
             assert_eq!(append.join().expect("writer"), expected.len());
         });
