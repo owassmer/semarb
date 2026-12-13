@@ -347,7 +347,7 @@ fn every_declared_record_and_message_cites_a_passage_of_an_archived_document() {
         if path.extension().is_none_or(|x| x != "json") {
             continue;
         }
-        let doc: Value = serde_json::from_slice(&std::fs::read(&path).expect("read")).expect("json");
+        let doc: Value = serde_json::from_slice(&std::fs::read(path).expect("read")).expect("json");
         let stated = ["records", "messages"]
             .iter()
             .filter_map(|key| doc.get(*key).and_then(Value::as_object))
@@ -426,8 +426,8 @@ fn what_a_record_holds_is_kept_as_written_or_refused_never_guessed() {
             })
             .expect("an event")
     };
-    assert_eq!(event_of(b"T"), b"E");
-    assert_eq!(event_of(b"U"), b"E2");
+    assert_eq!(event_of(b"T".as_slice()), b"E");
+    assert_eq!(event_of(b"U".as_slice()), b"E2");
 }
 
 /// The terms the build's declarations state are the terms its checkout's rows/sources state,
@@ -435,7 +435,7 @@ fn what_a_record_holds_is_kept_as_written_or_refused_never_guessed() {
 #[test]
 fn the_declared_terms_are_the_checkouts_declarations() {
     let dir = codec::terms::locate_sources_dir().expect("rows/sources");
-    let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
         .expect("listing")
         .map(|entry| entry.expect("entry").path())
         .filter(|path| path.extension().is_some_and(|x| x == "json"))
