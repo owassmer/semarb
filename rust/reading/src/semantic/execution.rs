@@ -155,7 +155,7 @@ pub fn derive_supervision(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::combination::authority::Day;
+    use crate::calendar::Day;
     use crate::corpus::Document;
     use crate::formula::{Clock, Flow, FlowKey as Key, Requirement, ValueExpr};
     use crate::quantity::quantity;

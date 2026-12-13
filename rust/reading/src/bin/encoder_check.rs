@@ -27,8 +27,10 @@ use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
 /// The largest absolute difference allowed between a state and the reference's.
+// classified(measured_machine): float32 reference encoder parity tolerance
 const MAX_ABSOLUTE: f64 = 1e-3;
 /// The least cosine allowed between a token's state and the reference's.
+// classified(measured_machine): float32 reference encoder cosine parity tolerance
 const MIN_COSINE: f64 = 0.999_99;
 
 enum Check<'a> {
@@ -334,6 +336,7 @@ fn run(
         let ours = bucket(r).map_err(|e| e.to_string())?;
         if i64::from(ours) != *theirs {
             differing += 1;
+            // classified(measured_machine): bound per-position diagnostic stdout printout
             if differing <= 5 {
                 println!("bucket({r}): ours {ours}, the reference's {theirs}");
             }

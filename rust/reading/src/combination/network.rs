@@ -114,7 +114,7 @@ impl Instance {
     pub fn governing<'h>(
         &self,
         mandates: &'h History<Mandate>,
-        issued_on: super::authority::Day,
+        issued_on: crate::calendar::Day,
         cut: Cut,
     ) -> Result<Vec<&'h Revision<Mandate>>, String> {
         if self.program.excludes_issue_on(issued_on)? {
@@ -138,7 +138,7 @@ impl Instance {
         &'a self,
         mandates: &'a History<Mandate>,
         history: &'a History,
-        issued_on: super::authority::Day,
+        issued_on: crate::calendar::Day,
         cut: Cut,
         rule: CorrectionBasis,
     ) -> Result<Vec<Support<'a>>, String> {

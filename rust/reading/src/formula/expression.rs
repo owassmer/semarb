@@ -1,8 +1,6 @@
 //! Type-directed interpretation of a grounded derivation. Signed returns and
 //! non-unit amounts go into ScalarExpr, not through a [0,1] probability port.
 //! A guard that is false licenses no payment and does not imply its converse.
-use super::{Derivation, Forest};
-use crate::source_text::PassageText;
 use exact::{
     amount::{Inputs, ScalarExpr as Expr},
     num::{PosMag, Sign, Q},
@@ -303,89 +301,4 @@ pub(super) fn apply(code: &[String], children: &[Statement]) -> Result<Statement
         return Err("unaccounted operand".into());
     }
     stack.pop().ok_or_else(|| "missing result".into())
-}
-impl Forest<'_> {
-    /// Select once per packed node. A competing derivation cannot silently
-    /// take the place of a missing operand, or switch between uses.
-    pub fn lower(
-        &self,
-        root: usize,
-        assignment: &BTreeMap<usize, usize>,
-    ) -> Result<(Statement, Vec<PassageText>), String> {
-        let mut values = BTreeMap::<usize, Statement>::new();
-        let mut evidence = Vec::new();
-        let mut work = vec![(root, false)];
-        while let Some((i, reduce)) = work.pop() {
-            if values.contains_key(&i) {
-                continue;
-            }
-            let node = self.entries.get(i).ok_or("foreign constituent")?;
-            let choices: Vec<_> = if let Some(&id) = assignment.get(&i) {
-                vec![node
-                    .alternatives
-                    .iter()
-                    .nth(id)
-                    .ok_or("nonexistent reading")?]
-            } else {
-                node.alternatives.iter().collect()
-            };
-            if !reduce {
-                work.push((i, true));
-                for d in choices {
-                    if let Derivation::Apply(_, args) = d {
-                        work.extend(args.iter().rev().map(|j| (*j, false)));
-                    }
-                }
-                continue;
-            }
-            let mut result = None;
-            for d in choices {
-                let term = match d {
-                    Derivation::Literal => {
-                        let raw = self
-                            .source
-                            .text_at(&self.cite(i)?)
-                            .map_err(|e| e.to_string())?;
-                        Statement::Value(constant(
-                            super::quantity(raw).ok_or("invalid numeric operand")?,
-                        ))
-                    }
-                    Derivation::Relative(k) => {
-                        let r = &self.relative[*k];
-                        evidence.push(
-                            self.source
-                                .cite(self.page, r.site.clone())
-                                .map_err(|e| e.to_string())?,
-                        );
-                        evidence.push(
-                            self.source
-                                .cite(self.page, r.label.clone())
-                                .map_err(|e| e.to_string())?,
-                        );
-                        match &r.literal {
-                            Some(x) => apply(&r.code, &[Statement::Value(constant(x.clone()))])?,
-                            None => apply(&r.code, &[])?,
-                        }
-                    }
-                    Derivation::Apply(p, args) => {
-                        let xs: Vec<_> = args.iter().map(|j| values[j].clone()).collect();
-                        apply(&self.grammar.productions[*p].action, &xs)?
-                    }
-                };
-                if result.as_ref().is_some_and(|old| old != &term) {
-                    return Err(format!(
-                        "competing readings at node {i} {}: {}",
-                        node.key.kind,
-                        self.source
-                            .text_at(&self.cite(i)?)
-                            .map_err(|e| e.to_string())?
-                    ));
-                }
-                result = Some(term);
-            }
-            evidence.push(self.cite(i)?);
-            values.insert(i, result.ok_or("empty derivation")?);
-        }
-        Ok((values.remove(&root).ok_or("missing root")?, evidence))
-    }
 }

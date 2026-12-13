@@ -4,6 +4,32 @@ use exact::instant::{civil, Date, Offset, Time, TimeOfDay};
 use exact::num::{Int, Mag, Q};
 use std::collections::BTreeMap;
 
+/// A civil date on its source calendar. No UTC conversion until the zone,
+/// precision and any business-day calendar are supplied by that source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Day {
+    year: u64,
+    month: u64,
+    day: u64,
+}
+
+impl Day {
+    pub fn new(year: u64, month: u64, day: u64) -> Result<Self, String> {
+        // Validate Gregorian fields; do not assign an instant to a civil day.
+        let ymd = Date {
+            year: Mag::from_u64(year),
+            month: Mag::from_u64(month),
+            day: Mag::from_u64(day),
+        };
+        civil(&ymd, &Time::StartOfDay, &Offset::Universal).ok_or("invalid calendar day")?;
+        Ok(Self { year, month, day })
+    }
+
+    pub fn fields(self) -> [u64; 3] {
+        [self.year, self.month, self.day]
+    }
+}
+
 #[derive(Default)]
 pub struct Calendar {
     pub months: BTreeMap<String, u64>,

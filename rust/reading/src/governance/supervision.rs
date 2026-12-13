@@ -4,9 +4,8 @@
 //! not an output vocabulary. A source receipt must precede every use of it.
 use super::Reader;
 use crate::{
-    prefill::address,
     processor::Processor,
-    source_text::{PassageText, SourceText},
+    source_text::{address, PassageText, SourceText},
 };
 use burn::prelude::*;
 use burn::tensor::{Int, TensorData};
@@ -111,13 +110,7 @@ impl Batch {
         let cite = source
             .cite(page, bytes.clone())
             .map_err(|e| e.to_string())?;
-        let id: Site = Sha256::digest(
-            address(&cite)
-                .map_err(|e| e.to_string())?
-                .to_string()
-                .as_bytes(),
-        )
-        .into();
+        let id: Site = Sha256::digest(address(&cite)?.to_string().as_bytes()).into();
         if let Some(prior) = self.mentions.get_mut(&id) {
             if prior.cite != cite {
                 return Err("aliased occurrence".into());

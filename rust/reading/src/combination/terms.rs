@@ -146,9 +146,18 @@ pub enum Qualification {
     Activation(String),
 }
 
+/// A cited calendar date on a governing document with optional semantic role (e.g. `not_before`).
+#[derive(Clone)]
+pub struct Dated {
+    pub site: PassageText,
+    pub date: PassageText,
+    pub day: crate::calendar::Day,
+    pub role: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct Plan {
-    pub dates: Vec<super::authority::Dated>,
+    pub dates: Vec<Dated>,
     pub root: exact::schema::SourceVersion,
     /// Two independent anchors: acceptance of pre-expiration corrections
     /// and exclusion of post-expiration ones. Neither settles exact equality.
@@ -164,7 +173,7 @@ pub struct Plan {
 }
 
 pub struct Program {
-    pub dates: Vec<super::authority::Dated>,
+    pub dates: Vec<Dated>,
     pub root: exact::schema::SourceVersion,
     pub correction_cut: Option<(PassageText, PassageText)>,
     pub circuit: Circuit,
@@ -183,15 +192,11 @@ impl Program {
     /// Negative test only: a stated lower bound disqualifies earlier issue
     /// dates. Passing cannot establish a mandate. Compare on the stated
     /// calendar, not the date of an arbitrary UTC rendering of the receipt.
-    pub fn excludes_issue_on(&self, day: super::authority::Day) -> Result<bool, String> {
+    pub fn excludes_issue_on(&self, day: crate::calendar::Day) -> Result<bool, String> {
         let mut excluded = false;
         for event in &self.dates {
-            let mut roles = event.roles();
-            let first = roles.next();
-            if roles.next().is_some() {
-                return Err("competing date roles".into());
-            }
-            excluded |= first == Some("not_before") && day < event.day;
+            // classified(wire_fact): canonical calendar lower-bound role label
+            excluded |= event.role.as_deref() == Some("not_before") && day < event.day;
         }
         Ok(excluded)
     }
@@ -330,6 +335,7 @@ impl Plan {
         }
         let allowed = match self.population {
             Population::OrderedPair => p.arity == 2 && p.misses.is_none(),
+            // classified(wire_fact): multi-leg combination requires at least two legs
             Population::Every => p.arity >= 2 && p.misses.is_none_or(|m| m == 0),
             Population::ProperRank => p.misses.is_some_and(|m| m > 0),
             Population::General => true,

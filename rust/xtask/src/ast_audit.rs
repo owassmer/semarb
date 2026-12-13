@@ -137,9 +137,7 @@ pub fn owner_of(rel_path: &str) -> &'static str {
     if path_starts_with_segments(rel_path, "rust/codec/") {
         return "ukdah";
     }
-    if path_starts_with_segments(rel_path, "rust/reading/")
-        || path_starts_with_segments(rel_path, "rust/judge/")
-    {
+    if path_starts_with_segments(rel_path, "rust/reading/") {
         return "marohu";
     }
     if path_starts_with_segments(rel_path, "rust/latent/")

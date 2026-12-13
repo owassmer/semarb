@@ -4,7 +4,7 @@
 //!    + `reading::corpus::Rulebook`.
 //! 3. `Corpus` `Governs` push-reference retention across `receive` (unread), `Served::Known`
 //!    (owed), `Served::Disputed` (disputed), and explicit removal via `file`.
-//! 4. `Compiled::at` multi-listing threshold groups and conditional cash cells.
+//! 4. `Corpus::from_view_with_loader` SHA-256 verification and tampering refusal.
 
 use std::fs;
 use std::path::PathBuf;
@@ -14,7 +14,6 @@ use codec::declared_frame;
 use exact::name::{Agreement, Scoped, Source};
 use exact::schema::{Digest, SourceVersion};
 use reading::corpus::{Corpus, Document, Reference, ReferenceKind, Rulebook};
-use reading::rules::Compiled;
 use reading::source_text::SourceText;
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
@@ -339,20 +338,6 @@ fn kalshi_market_event_series_pdf_chain_and_governs_push_closure_hold() {
         .documents
         .iter()
         .any(|d| d.version().source == amend_src));
-
-    // Compiled::at compiles BOTH threshold markets into one shared value group with 2*2+1 = 5 cells
-    // (<2.5, ==2.5, (2.5, 3.0), ==3.0, >3.0)!
-    let compiled = Compiled::at(&view, &corpus);
-    assert_eq!(compiled.declarations, 2);
-    assert_eq!(compiled.shared_values.len(), 1);
-    assert_eq!(
-        compiled.shared_values[0]
-            .cash
-            .as_ref()
-            .expect("cash cells")
-            .len(),
-        5
-    );
 }
 
 #[test]

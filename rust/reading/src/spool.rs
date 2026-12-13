@@ -159,10 +159,11 @@ impl SpoolIndex {
 
 impl SpoolWriter<'_> {
     /// Record one projected event into the spool ONLY when the caller's canonical
-    /// public-frame classifier (`rows/public_frames.json`) classified the source frame
-    /// as public (`public_frame == true`). Never infer visibility from socket credentials
-    /// or `Frame.account.is_empty()` — authenticated sessions record public catalogs under
-    /// an account while private portfolio frames can also emit `Event::Determination`.
+    /// declared-reader visibility classifier (backed by `rows/sources`) classified the
+    /// source frame as public (`public_frame == true`). Never infer visibility from socket
+    /// credentials or `Frame.account.is_empty()` — authenticated sessions record public
+    /// catalogs under an account while private frames can also arrive with empty `account`
+    /// or emit `Event::Determination`.
     pub fn record(
         &mut self,
         cut: u64,
@@ -331,7 +332,7 @@ mod tests {
         }
 
         // Adversarial control: a non-public frame (`public_frame == false`, e.g. a private
-        // portfolio settlement classified by `rows/public_frames.json`) must never enter the spool.
+        // portfolio settlement classified by declared reader visibility) must never enter the spool.
         let mut private_spool = SpoolIndex::create(&scratch_path("private-gate"))?;
         {
             let mut w = private_spool.writer()?;

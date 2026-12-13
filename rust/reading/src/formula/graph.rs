@@ -3,11 +3,10 @@
 //! security occupy different cells. Do not sum competing interpretations.
 use super::{
     expression::{le, truth},
-    schedule::Provision,
     separate::witness,
     Bindings, Statement, ValueExpr,
 };
-use crate::{combination::authority::Day, source_text::PassageText};
+use crate::{calendar::Day, source_text::PassageText};
 use exact::{amount::ScalarExpr as E, num::Q};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -31,26 +30,6 @@ pub struct Flow {
     pub when: ValueExpr,
     pub amount: ValueExpr,
     pub evidence: Vec<PassageText>,
-}
-impl Flow {
-    pub fn from_award(key: Key, p: Provision) -> Result<Self, String> {
-        let Statement::Award { when, amount } = p.expression else {
-            return Err("flow requires a guarded consequence".into());
-        };
-        if p.evidence.is_empty()
-            || key.asset.0.is_empty()
-            || key.asset.1.is_empty()
-            || key.obligation.is_empty()
-        {
-            return Err("unaddressed obligation or asset".into());
-        }
-        Ok(Self {
-            key,
-            when,
-            amount,
-            evidence: p.evidence,
-        })
-    }
 }
 /// Every required consequence needs a positive basis, independently of the
 /// set of clauses the reader happened to find. Alternatives can settle in

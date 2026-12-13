@@ -17,6 +17,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 /// How many bytes are read from the file at a time.
+// classified(measured_machine): 1 MiB sequential I/O buffer for safetensors digest verification
 const BLOCK: usize = 1 << 20;
 
 /// Why a file is not read as tensors, or a tensor is not the one asked for.

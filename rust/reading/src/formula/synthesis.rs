@@ -292,7 +292,8 @@ impl Solutions {
         }
         let mut keys = keys.to_vec();
         keys.sort();
-        if keys.windows(2).any(|pair| pair[0] == pair[1]) {
+        let mut unique_keys = BTreeSet::new();
+        if keys.iter().any(|k| !unique_keys.insert(k)) {
             return Err("duplicate output port".into());
         }
         if trials.iter().enumerate().any(|(i, t)| {
@@ -389,6 +390,7 @@ pub fn rank_questions(
                 groups.push(a)
             }
         }
+        // classified(wire_fact): a distinguishing history requires at least two distinct outcomes
         if groups.len() < 2 {
             return Ok(());
         }

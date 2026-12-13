@@ -96,7 +96,10 @@ fn between(lo: Option<(Q, bool)>, hi: Option<(Q, bool)>) -> Option<Q> {
         (Some((a, s)), Some((b, t))) => match a.compare(&b) {
             Cmp::Equal if !s && !t => Some(a),
             Cmp::Equal | Cmp::Greater => None,
-            Cmp::Less => Some(a.add(&b).mul(&super::quantity("1/2").expect("one half"))),
+            Cmp::Less => Some(
+                a.add(&b)
+                    .mul(&crate::quantity::quantity("1/2").expect("one half")),
+            ),
         },
     }
 }

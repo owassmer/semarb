@@ -112,6 +112,7 @@ fn field<'a>(listing: &'a Listing, name: &[u8]) -> Result<Option<&'a ParamValue>
         .iter()
         .filter(|p| {
             let id = p.quantity.id();
+            // classified(wire_fact): canonical exact::schema::Param registry for declared venue term fields
             id.registry() == b"term" && id.code() == name
         })
         .map(|p| &p.value);

@@ -80,7 +80,6 @@ const ALLOWED_WORKSPACE_EDGES: &[(&str, &str)] = &[
     ("intake", "exact"),
     ("intake", "tape"),
     ("intake", "view"),
-    ("judge", "reading"),
     ("latent", "exact"),
     ("latent", "reading"),
     ("latent", "view"),
@@ -744,8 +743,8 @@ const FORBIDDEN_NETWORK_CRATES: &[&str] = &[
     "rustls",
 ];
 
-/// Workspace crates that must remain strictly network/socket-free (only `wire`, `capture`,
-/// `judge` may touch sockets/TLS/HTTP).
+/// Workspace crates that must remain strictly network/socket-free (only `wire` and `capture`
+/// may touch sockets/TLS/HTTP).
 const NON_NETWORK_CRATES: &[&str] = &[
     "exact", "proposer", "view", "desk", "latent", "reading", "codec", "intake", "tape",
     "corpus",
@@ -1074,7 +1073,7 @@ fn required_acceptance_tests(item_id: &str) -> &'static [(&'static str, &'static
         "C3" => &[("capture", "acceptance_c3_drill")],
         "D1" => &[("reading", "acceptance_d1")],
         "D2" => &[("reading", "acceptance_d2")],
-        "D3" => &[("reading", "acceptance_d3"), ("judge", "acceptance_d3")],
+        "D3" => &[("reading", "acceptance_d3")],
         "D4" => &[("reading", "acceptance_d4")],
         "E1" => &[("latent", "acceptance_e1")],
         "E2" => &[("latent", "acceptance_e2")],
@@ -1101,7 +1100,6 @@ fn check_roadmap_item_gate(
             Ok(out) if out.status.success() => {
                 if let Ok(val) = serde_json::from_slice::<Value>(&out.stdout) {
                     let mut has_proposer = false;
-                    let mut has_judge = false;
                     let mut reading_default_features = false;
                     if let Some(pkgs) = val["packages"].as_array() {
                         for pkg in pkgs {
@@ -1111,7 +1109,6 @@ fn check_roadmap_item_gate(
                                         if d["kind"].is_null() {
                                             match d["name"].as_str() {
                                                 Some("proposer") => has_proposer = true,
-                                                Some("judge") => has_judge = true,
                                                 Some("reading") => {
                                                     reading_default_features =
                                                         d["uses_default_features"].as_bool()
@@ -1127,9 +1124,6 @@ fn check_roadmap_item_gate(
                     }
                     if !has_proposer {
                         unmet.push("desk missing normal dependency on `proposer`".to_owned());
-                    }
-                    if !has_judge {
-                        unmet.push("desk missing normal dependency on `judge`".to_owned());
                     }
                     if !reading_default_features {
                         unmet.push(

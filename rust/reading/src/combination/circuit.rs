@@ -322,6 +322,7 @@ impl Builder {
     /// merge on arbitrary length: compare across the largest power of two
     /// strictly smaller than n, then merge both halves without padding.
     pub fn order(&mut self, values: &mut [Slot], descending: bool) -> Result<(), String> {
+        // classified(wire_fact): sorting network base case (0 or 1 element is already ordered)
         if values.len() < 2 {
             if let Some(&i) = values.first() {
                 self.require(i, Sort::Scalar)?;
@@ -334,6 +335,7 @@ impl Builder {
         self.merge(values, descending)
     }
     fn merge(&mut self, x: &mut [Slot], down: bool) -> Result<(), String> {
+        // classified(wire_fact): bitonic merge base case (0 or 1 element requires no comparator)
         if x.len() < 2 {
             return Ok(());
         }

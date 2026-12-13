@@ -158,14 +158,10 @@ impl<T: Statement> History<T> {
             old.seq = old.seq.min(record.seq);
             return Ok(());
         }
-        let id = crate::prefill::address(&record.evidence)
-            .map_err(|e| e.to_string())?
-            .to_string();
+        let id = crate::source_text::address(&record.evidence)?.to_string();
         let mut pos = 0;
         for prior in &*entries {
-            let key = crate::prefill::address(&prior.evidence)
-                .map_err(|e| e.to_string())?
-                .to_string();
+            let key = crate::source_text::address(&prior.evidence)?.to_string();
             if key >= id {
                 break;
             }

@@ -13,7 +13,7 @@ use std::sync::{Arc, OnceLock};
 
 use exact::name::{Agreement, Source};
 use exact::num::{Cmp, Mag};
-use exact::schema::{ByteSpan, Citation, Digest, ParamValue, Passage, SourceVersion};
+use exact::schema::{ByteSpan, Digest, ParamValue, Passage, SourceVersion};
 use sha2::{Digest as _, Sha256};
 use view::{Listing, SourceResolution, View};
 
@@ -42,7 +42,6 @@ pub struct Document {
     version: SourceVersion,
     bytes: Arc<[u8]>,
     sections: Arc<OnceLock<Result<Vec<Section>, Fault>>>,
-    pub(crate) boundaries: Arc<OnceLock<Result<Vec<crate::governing::BoundaryRule>, String>>>,
 }
 
 impl Document {
@@ -60,7 +59,6 @@ impl Document {
         Ok(Document {
             version,
             bytes,
-            boundaries: Arc::default(),
             sections: Arc::default(),
         })
     }
@@ -73,7 +71,6 @@ impl Document {
         Document {
             version: retained.version().clone(),
             bytes: Arc::from(retained.bytes()),
-            boundaries: Arc::default(),
             sections: Arc::default(),
         }
     }
@@ -95,7 +92,6 @@ impl Document {
                 digest,
             },
             bytes: Arc::from(bytes),
-            boundaries: Arc::default(),
             sections: Arc::default(),
         })
     }
@@ -272,26 +268,6 @@ impl Closure<'_> {
 
     pub fn bytes_at(&self, passage: &Passage) -> Result<&[u8], DocumentError> {
         self.document(&passage.version)?.bytes_at(passage)
-    }
-
-    pub(crate) fn passage_of(&self, citation: &Citation) -> Result<Passage, DocumentError> {
-        let document = self
-            .documents
-            .iter()
-            .find(|document| {
-                let version = document.version();
-                let name = version.source.id();
-                citation.source.registry.is(name.registry())
-                    && citation.source.code.is(name.code())
-                    && citation.version == version.digest
-            })
-            .ok_or(DocumentError::Version)?;
-        let passage = Passage {
-            version: document.version().clone(),
-            span: citation.span.clone(),
-        };
-        document.bytes_at(&passage)?;
-        Ok(passage)
     }
 }
 

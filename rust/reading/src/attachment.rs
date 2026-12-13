@@ -16,6 +16,7 @@ use crate::processor::{self, Prepared, Processor, Word};
 use crate::safetensors::Tensors;
 use crate::source_text::{self, PassageText, SourceText};
 
+// classified(wire_fact): published GLiNER2.5 directional attachment head width (2 * DeBERTa HIDDEN)
 const DIRECTIONAL: usize = 2 * HIDDEN;
 
 #[derive(Debug)]

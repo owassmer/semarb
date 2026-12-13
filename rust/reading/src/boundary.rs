@@ -16,11 +16,17 @@ use crate::encoder::{Encoder, EncoderError, Linear, Loader, Norm, HIDDEN, MAX_LE
 use crate::processor::Prepared;
 use crate::safetensors::{TensorFileError, Tensors};
 
+// classified(wire_fact): published GLiNER2.5 span-boundary head hidden width (config.json)
 const WIDTH: usize = 128;
+// classified(wire_fact): published GLiNER2.5 span-boundary attention heads (config.json)
 const HEADS: usize = 4;
+// classified(wire_fact): published GLiNER2.5 span-boundary local attention window (config.json)
 const WINDOW: usize = 128;
+// classified(wire_fact): published GLiNER2.5 span-boundary content projection width (config.json)
 const CONTENT: usize = 64;
+// classified(wire_fact): published GLiNER2.5 span-boundary FFN expansion width (2 * WIDTH)
 const EXPANDED: usize = 2 * WIDTH;
+// classified(wire_fact): published GLiNER2.5 span-boundary LayerNorm epsilon (config.json)
 const EPSILON: f32 = 1e-5;
 
 fn float_count(value: usize) -> f32 {

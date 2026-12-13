@@ -74,6 +74,63 @@ impl From<Passage> for PassageText {
     }
 }
 
+fn compact_offset(at: &Mag) -> Result<u64, String> {
+    match at {
+        Mag::Small { value } => Ok(*value),
+        Mag::Wide { .. } => Err("a source address exceeds the archive's coordinate width".into()),
+    }
+}
+
+/// Canonical JSON address of an immutable cited passage (source scope, version digest,
+/// byte span, and extracted PDF/workbook layer coordinates).
+pub fn address(passage: &PassageText) -> Result<serde_json::Value, String> {
+    let original = passage.original();
+    let id = original.version.source.id();
+    let original = serde_json::json!([
+        id.registry(),
+        id.code(),
+        original.version.digest.bytes(),
+        compact_offset(original.span.start())?,
+        compact_offset(original.span.stop())?
+    ]);
+    Ok(match passage {
+        PassageText::Verbatim(_) => original,
+        PassageText::Cell {
+            page,
+            address,
+            layer,
+            bytes,
+            ..
+        } => {
+            let worksheet = &address.worksheet;
+            let shared = address
+                .shared
+                .as_ref()
+                .map(|(p, index)| {
+                    serde_json::json!([p.name, p.compressed.start, p.compressed.end, index])
+                });
+            serde_json::json!([
+                original,
+                page,
+                layer.bytes(),
+                bytes.start,
+                bytes.end,
+                address.sheet.as_ref(),
+                address.coordinate,
+                [
+                    worksheet.name,
+                    worksheet.compressed.start,
+                    worksheet.compressed.end
+                ],
+                shared
+            ])
+        }
+        PassageText::Pdf {
+            page, layer, bytes, ..
+        } => serde_json::json!([original, page, layer.bytes(), bytes.start, bytes.end]),
+    })
+}
+
 enum Layers<'a> {
     Verbatim(&'a str),
     Pdf(Vec<Page>),
