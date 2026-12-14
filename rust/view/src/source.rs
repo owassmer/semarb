@@ -123,7 +123,12 @@ pub struct OrderFeeInputs {
     pub role: crate::TermRole,
     pub context: Vec<(String, String)>,
     pub quantity: Q,
+    /// The price of the contract's YES side at the fill, which a quadratic fee formula reads.
     pub yes_price: Q,
+    /// The price per unit paid or received on the side the fill traded, as the venue states it:
+    /// the fill's own price, which its principal posting multiplies by the quantity, and the
+    /// outlay a per-trade rounding or fee accumulator rounds.
+    pub outlay_price: Q,
     pub cumulative_quantity: Option<Q>,
     pub cumulative_fee: Option<Q>,
     pub effective_at: Option<UtcInstant>,
@@ -1163,7 +1168,7 @@ impl crate::View {
                 || fill.intent != intent
                 || fill.listing != inputs.listing
                 || fill.qty != inputs.quantity
-                || fill.price != inputs.yes_price
+                || fill.price != inputs.outlay_price
                 || posting.amount != fill.fee.neg()
                 || posting.effective_at != inputs.effective_at
             {
@@ -1191,7 +1196,7 @@ impl crate::View {
                 fill: FillTerm {
                     qty: inputs.quantity.clone(),
                     yes_price: inputs.yes_price.clone(),
-                    outlay_price: inputs.yes_price.clone(),
+                    outlay_price: inputs.outlay_price.clone(),
                 },
                 cumulative_quantity: cumulative_quantity.clone(),
                 cumulative_fee: inputs

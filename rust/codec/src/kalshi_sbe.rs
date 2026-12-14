@@ -741,7 +741,8 @@ pub(crate) fn decode_delivery(
                 None
             };
             // What the fee is a function of, for the declared Kalshi fee formula and fold: the
-            // order, whether the fill took liquidity (isTaker), the count and the yes price.
+            // order, whether the fill took liquidity (isTaker), the count, the yes price, and the
+            // price of the purchased side (the fill's price, the outlay the accumulator rounds).
             let role = match is_taker {
                 0 => view::TermRole::Maker,
                 1 => view::TermRole::Taker,
@@ -761,6 +762,7 @@ pub(crate) fn decode_delivery(
                     context: Vec::new(),
                     quantity: qty.clone(),
                     yes_price,
+                    outlay_price: price.clone(),
                     cumulative_quantity: None,
                     cumulative_fee: None,
                     effective_at: effective_at.clone(),

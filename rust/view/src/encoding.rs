@@ -1049,7 +1049,7 @@ choice!(Denominator {
 });
 record!(WalletLeg { order_id, listing, side, price, commission });
 record!(PostingInputs { occurrence_id, record_id, posting_id, kind, listing, inputs, effective_at, order_id });
-record!(OrderFeeInputs { occurrence_id, record_id, posting_id, order_id, listing, role, context, quantity, yes_price, cumulative_quantity, cumulative_fee, effective_at });
+record!(OrderFeeInputs { occurrence_id, record_id, posting_id, order_id, listing, role, context, quantity, yes_price, outlay_price, cumulative_quantity, cumulative_fee, effective_at });
 record!(OccurrenceSource { source, record_id, first_received_cut });
 record!(CoverageRequirement { stream, through });
 record!(HistoryCoverage { stream, from_inception, through });

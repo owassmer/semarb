@@ -802,7 +802,7 @@ fn decode_fills(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>,
             effective_at: effective_at.clone(),
             order: None,
         });
-        if let Some(inputs) = fee_inputs(channel, &account, fill_id, order_id, ticker, &qty, f, &effective_at)? {
+        if let Some(inputs) = fee_inputs(channel, &account, fill_id, order_id, ticker, &qty, &price, f, &effective_at)? {
             events.push(inputs);
         }
         events.push(Event::CashPosting {
@@ -834,10 +834,12 @@ fn decode_fills(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>,
 
 /// What a fill states that its fee is a function of, for the fee formula and fold the
 /// declarations name (kalshi.*_fee_quadratic, kalshi.order_fee_fold): the order, whether the
-/// fill took liquidity (is_taker), the count, and the yes price (Fill: is_taker,
-/// yes_price_dollars, count_fp). A fill that does not state whether it took liquidity, or its yes
-/// price, states no inputs; its fee then stands as the venue states it. Kalshi states no running
-/// totals of an order's fills, so none is given.
+/// fill took liquidity (is_taker), the count, the yes price, and the price of the side it
+/// acquired (Fill: is_taker, count_fp, yes_price_dollars, and yes_price_dollars or
+/// no_price_dollars by the side, `price` here), which is the outlay the fee accumulator rounds. A
+/// fill that does not state whether it took liquidity, or its yes price, states no inputs; its
+/// fee then stands as the venue states it. Kalshi states no running totals of an order's fills,
+/// so none is given.
 #[allow(clippy::too_many_arguments)]
 fn fee_inputs(
     channel: &str,
@@ -846,6 +848,7 @@ fn fee_inputs(
     order_id: &str,
     ticker: &str,
     quantity: &Q,
+    price: &Q,
     fill: &Value,
     effective_at: &Option<exact::instant::UtcInstant>,
 ) -> Result<Option<Event>, DecodeError> {
@@ -870,6 +873,7 @@ fn fee_inputs(
             context: Vec::new(),
             quantity: quantity.clone(),
             yes_price,
+            outlay_price: price.clone(),
             cumulative_quantity: None,
             cumulative_fee: None,
             effective_at: effective_at.clone(),
@@ -2576,7 +2580,7 @@ fn decode_ws(
             let mut events = Vec::new();
             if m.get("fee_cost").is_some_and(|v| !v.is_null()) {
                 if let Some(inputs) =
-                    fee_inputs(channel, &account, fill_id, order_id, ticker, &qty, m, &effective_at)?
+                    fee_inputs(channel, &account, fill_id, order_id, ticker, &qty, &price, m, &effective_at)?
                 {
                     events.push(inputs);
                 }

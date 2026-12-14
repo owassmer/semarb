@@ -436,7 +436,10 @@ fn decode_activities(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                             role: TermRole::Taker,
                             context,
                             quantity: qty.clone(),
+                            // PMUS states one price per execution (trade.price), the one its
+                            // fill and principal posting carry, on every intent.
                             yes_price: price.clone(),
+                            outlay_price: price.clone(),
                             cumulative_quantity,
                             cumulative_fee,
                             effective_at: effective_at.clone(),
