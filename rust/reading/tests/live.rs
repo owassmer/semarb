@@ -771,3 +771,108 @@ fn an_hours_markets_read_the_fixing_their_recorded_value_reproduces_from_the_rel
         .iter()
         .all(|c| c.observation_term.is_none()));
 }
+
+/// Whether two lowerings state the same claims and the same factors, whatever their order.
+fn same_relation(a: &LoweredJointRelation, b: &LoweredJointRelation) -> Result<(), String> {
+    use reading::semantic::egraph::{JointFactor, LoweredClaim};
+    let claim = |x: &LoweredClaim, y: &LoweredClaim| {
+        x.claim == y.claim
+            && x.clause == y.clause
+            && x.edge == y.edge
+            && x.construction == y.construction
+            && x.basis == y.basis
+            && x.observation == y.observation
+            && x.fixed == y.fixed
+            && x.slots == y.slots
+            && x.programs == y.programs
+            && match (&x.observation_term, &y.observation_term) {
+                (Some(p), Some(q)) => p.fixing == q.fixing && p.basis == q.basis,
+                (None, None) => true,
+                (Some(_), None) | (None, Some(_)) => false,
+            }
+    };
+    let factor = |x: &JointFactor, y: &JointFactor| {
+        x.declared_by == y.declared_by
+            && x.claims == y.claims
+            && x.observation == y.observation
+            && x.allowed == y.allowed
+            && x.authorities == y.authorities
+    };
+    if a.claims.len() != b.claims.len() {
+        return Err(format!("{} claims against {}", a.claims.len(), b.claims.len()));
+    }
+    for x in &a.claims {
+        if !b.claims.iter().any(|y| claim(x, y)) {
+            return Err(format!("claim {} differs", x.claim.code));
+        }
+    }
+    for (what, xs, ys) in [
+        ("certified", &a.factors, &b.factors),
+        ("credal", &a.credal_factors, &b.credal_factors),
+    ] {
+        if xs.len() != ys.len() {
+            return Err(format!("{} {what} factors against {}", xs.len(), ys.len()));
+        }
+        for x in xs {
+            if !ys.iter().any(|y| factor(x, y)) {
+                return Err(format!("a {what} factor over {} claims differs", x.claims.len()));
+            }
+        }
+    }
+    if a.unlowered.len() != b.unlowered.len() {
+        return Err(format!("{} unlowered against {}", a.unlowered.len(), b.unlowered.len()));
+    }
+    if a.coordinate_classes != b.coordinate_classes {
+        return Err("the coordinate classes differ".into());
+    }
+    Ok(())
+}
+
+/// The fold's changes, taken after every frame and laid over one kept relation, give at every
+/// frame the relation a whole lowering gives there. The real KXHIGHNY reply is served seven
+/// markets to a frame (its 120 markets in the venue's order, so a day's six arrive across
+/// frames, constructions gain coordinates and programs as they go, and every earlier claim's
+/// factors are restated or left alone as the frame requires), then the real combinations reply
+/// with its declared factors. At each of the frames the kept relation equals the whole one:
+/// same claims, same factors in `Γ` and in `K`, same classes. A take right after a take names
+/// no clause, and a relation that misses a frame's changes is not the whole one.
+#[test]
+fn the_changes_taken_after_each_frame_keep_a_relation_equal_to_the_whole_lowering() {
+    let reply: Value = serde_json::from_str(REPLY).expect("the reply");
+    let markets = reply["markets"].as_array().expect("markets");
+    let (mut view, mut one) = folded_on(&[]);
+    let mut kept = one.lowered().expect("lowered");
+    one.take_changed().expect("the declarations' changes");
+    let mut frames = 0;
+    let mut restated = 0;
+    let mut step = |view: &mut view::Folded, one: &mut SystemOne, kept: &mut LoweredJointRelation, body: Vec<u8>| {
+        frame(view, one, "kalshi", "rest/markets", &body);
+        let (scope, changed) = one.take_changed().expect("the frame's changes");
+        restated += changed.claims.len();
+        kept.replace(&scope, changed);
+        one.state_current(kept);
+        let whole = one.lowered().expect("lowered");
+        same_relation(kept, &whole).expect("the kept relation is the whole lowering");
+        let (again, nothing) = one.take_changed().expect("no change");
+        assert!(again.is_empty() && nothing.claims.is_empty());
+        frames += 1;
+    };
+    for chunk in markets.chunks(7) {
+        let body = serde_json::to_vec(&json!({ "markets": chunk, "cursor": "" })).expect("a frame");
+        step(&mut view, &mut one, &mut kept, body);
+    }
+    // Adversarial: a relation that misses one frame's changes is not the whole lowering.
+    let stale = one.lowered().expect("lowered");
+    step(&mut view, &mut one, &mut kept, COMBINATIONS.as_bytes().to_vec());
+    assert!(same_relation(&stale, &one.lowered().expect("lowered")).is_err());
+    eprintln!(
+        "{frames} frames, {restated} claims restated in all, {} claims and {} + {} factors at the end",
+        kept.claims.len(),
+        kept.factors.len(),
+        kept.credal_factors.len()
+    );
+    assert_eq!(frames, 19);
+    assert!(kept.claims.len() >= 120);
+    assert!(!kept.credal_factors.is_empty());
+    assert!(kept.factors.iter().any(|f| f.declared_by.is_some()));
+}

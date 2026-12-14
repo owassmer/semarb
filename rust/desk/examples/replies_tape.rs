@@ -1,13 +1,15 @@
 //! Write a tape from a venue's recorded replies: the venue's declarations as a recorder writes
 //! them at the head of a run, then, where a recorded tape is named, every frame that tape holds
-//! of that origin on the channels named (the series a venue relays, as recorded), then each reply
+//! on the channels named (the series a venue relays, as recorded), then each reply
 //! file of a directory as one frame on its channel, in file-name order. For replaying a venue's
 //! own served history (its settled-market pages) through the desk's fold and Z*'s training step,
 //! with no account record in it.
 //!
-//! `replies_tape <tape> <origin> <channel> <replies dir> [<recorded tape> <channel>[@<hex>]...]` prints
-//! the first reply's record and the last record. With a recorded tape and no channel it writes
-//! nothing and prints how many frames of the origin that tape holds on each channel.
+//! `replies_tape <tape> <origin> <channel> <replies dir> [<recorded tape> <origin>:<channel>[@<hex>]...]`
+//! prints the first reply's record and the last record. With a recorded tape and no channel it
+//! writes nothing and prints how many frames that tape holds of each origin on each channel. A
+//! frame that refers to a body in the recorded tape's blob store (a governing document) is
+//! copied as the reference it is: fold the written tape with that store.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -69,15 +71,15 @@ fn main() -> Result<(), String> {
             else {
                 continue;
             };
-            if from != origin {
-                continue;
-            }
-            *held.entry(on.clone()).or_default() += 1;
+            *held.entry(format!("{from}:{on}")).or_default() += 1;
             // A channel is named alone, or with the bytes its frames begin with, in hex after
             // an `@`: one message template of a socket that carries many.
+            // Each is named `<origin>:<channel>`: a governing document is its issuer's frame,
+            // not the venue's.
+            let here = format!("{from}:{on}");
             let taken = relayed.iter().any(|named| match named.split_once('@') {
                 Some((channel, prefix)) => {
-                    channel == on
+                    channel == here
                         && payload
                             .iter()
                             .map(|b| format!("{b:02x}"))
@@ -85,7 +87,7 @@ fn main() -> Result<(), String> {
                             .collect::<String>()
                             == *prefix
                 }
-                None => *named == on,
+                None => *named == here,
             });
             if taken {
                 frames.push((stream_id, from, on, kind, payload));

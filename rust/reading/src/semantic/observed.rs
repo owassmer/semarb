@@ -480,9 +480,10 @@ impl Observed {
 
     /// A listing's determination stated a number, written with `decimals` places: a trial of
     /// every window of its group, counted once for the group the listing is in.
-    pub fn determined(&mut self, claim: &ClaimKey, value: &Q, decimals: u32) {
+    /// Says whether the one term its group reads changed, so its listings are stated again.
+    pub fn determined(&mut self, claim: &ClaimKey, value: &Q, decimals: u32) -> bool {
         let Some(stated) = self.listings.get(claim) else {
-            return;
+            return false;
         };
         let key = self.group_key(stated);
         // Counted already in this group with this value: nothing new. Counted elsewhere, or with
@@ -496,12 +497,12 @@ impl Observed {
                     .is_some_and(|(v, d)| v == value && *d == decimals)
         });
         match counted {
-            Some(true) => return,
+            Some(true) => return false,
             Some(false) => self.retract(claim),
             None => {}
         }
         let Some(stated) = self.listings.get(claim) else {
-            return;
+            return false;
         };
         let pool = stated.pool.clone();
         let own = self.groups.get(&key).and_then(|g| g.reads.clone());
@@ -523,7 +524,27 @@ impl Observed {
             group.tried.insert(claim.clone(), (value.clone(), decimals));
         }
         self.trialed.insert(claim.clone(), key.clone());
+        let before = self.groups.get(&key).and_then(|g| g.reads.clone());
         self.refresh(&key);
+        before != self.groups.get(&key).and_then(|g| g.reads.clone())
+    }
+
+    /// The fixing a listing's own group reads, as a name equal exactly where two listings'
+    /// fixings are (series, window, rounding and the instant the window ends at), with the
+    /// trials the group's term was held to. None for a listing read only among its issuer's.
+    pub fn own_fixing(&self, claim: &ClaimKey) -> Option<(String, u64)> {
+        let stated = self.listings.get(claim)?;
+        let group = self.groups.get(&self.group_key(stated))?;
+        let (series, (shape, places)) = group.reads.as_ref()?;
+        let (_, _, end_ms) = stated.instants.iter().find(|(n, _, _)| *n == shape.end)?;
+        let publisher = String::from_utf8_lossy(&series.publisher).into_owned();
+        Some((
+            format!(
+                "{publisher} {} | {} s {:?} | {places:?} | ends {end_ms}",
+                series.id, shape.seconds, shape.closure
+            ),
+            group.trials(series, shape),
+        ))
     }
 
     /// Take a listing's trial out of the group it was counted in: the group's windows are

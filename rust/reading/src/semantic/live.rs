@@ -198,6 +198,8 @@ struct Read {
     text: String,
     /// Its declared texts, each under its parameter's name, in parameter order.
     texts: Vec<(String, Arc<str>)>,
+    /// The layer's name: the digest of its text, taken once.
+    layer: String,
     /// Every number it declares, by parameter.
     scalars: Vec<(String, Q)>,
     /// Every numeral its governing text writes, and where.
@@ -218,7 +220,7 @@ type Written = (String, Q, Range<usize>);
 
 impl Read {
     fn layer(&self) -> String {
-        digest(self.text.as_bytes())
+        self.layer.clone()
     }
 
     fn family(&self) -> (String, Vec<(String, String)>) {
@@ -423,6 +425,7 @@ fn read(listing: &Listing) -> Result<Read, Unread> {
         pool: format!("{source_registry} {source_code}"),
         terms,
         parents,
+        layer: digest(text.as_bytes()),
         text,
         texts: texts
             .into_iter()
@@ -1016,8 +1019,16 @@ impl SystemOne {
     /// The hypergraph lowered into the exact-core seam.
     pub fn lowered(&self) -> Result<LoweredJointRelation, String> {
         let mut lowered = self.graph.lower_joint_relation(&[], &Bindings::new())?;
-        // A tick-zero kind's counts move with every settlement of a listing read under it. Each
-        // reading carries the counts it was last stated with; the relation states the current.
+        self.state_current(&mut lowered);
+        Ok(lowered)
+    }
+
+    /// State on a lowering what the fold keeps beside the graph: each tick-zero kind's counts as
+    /// they stand (they move with every settlement of a listing read under the kind, and each
+    /// reading carries the counts it was last stated with), and each claim's fixing. A relation
+    /// kept up to date by [`Self::take_changed`] has these current on what each take restated;
+    /// this states them on all of it.
+    pub fn state_current(&self, lowered: &mut LoweredJointRelation) {
         let current = |authority: &mut WallAuthority| {
             if let WallAuthority::Inferred {
                 kind,
@@ -1047,7 +1058,18 @@ impl SystemOne {
         for claim in &mut lowered.claims {
             claim.observation_term = self.observed.term(&claim.claim, &self.version);
         }
-        Ok(lowered)
+    }
+
+    /// What changed in the lowered relation since the last take: the clauses whose lowering may
+    /// differ, and their lowering now. [`LoweredJointRelation::replace`] brings a relation
+    /// [`Self::lowered`] gave up to date with it, so a consumer pays for what a transition
+    /// changed and not for every claim. A tick-zero kind's counts are stated as they stand at
+    /// the take, on the claims and factors it restates.
+    pub fn take_changed(&mut self) -> Result<(BTreeSet<ClauseId>, LoweredJointRelation), String> {
+        let scope = self.graph.take_changed();
+        let mut changed = self.graph.lower_changed(&scope)?;
+        self.state_current(&mut changed);
+        Ok((scope, changed))
     }
 
     /// The fixing a listing pays on, where the fold reads one, whether or not it is read as a

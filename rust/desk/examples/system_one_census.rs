@@ -40,7 +40,15 @@ fn main() -> Result<(), String> {
     // The tape record by record, as the decider meets it: each record's events applied to the
     // view, then folded into System One. A series a venue relays reaches the fold this way only.
     let mut reader = TapeReader::open(Path::new(&path)).map_err(|e| e.to_string())?;
-    let mut desk = Intake::with_blob_store(reader.blob_store());
+    // A tape cut from a recorded one refers to bodies the recorded tape's blob store holds: a
+    // second argument names that tape.
+    let blobs = match std::env::args_os().nth(2) {
+        Some(source) => TapeReader::open(Path::new(&source))
+            .map_err(|e| e.to_string())?
+            .blob_store(),
+        None => reader.blob_store(),
+    };
+    let mut desk = Intake::with_blob_store(blobs);
     let mut one = SystemOne::new("system-one census")?;
     let mut fold_seconds = 0.0;
     let mut decode_errors = BTreeMap::<String, usize>::new();
@@ -225,6 +233,18 @@ fn main() -> Result<(), String> {
             })
             .collect()
     };
+    // Credal factors that rest on listings reproducing one fixing, by how many claims they
+    // couple: the structure the observation term adds across constructions.
+    let mut on_one_fixing = BTreeMap::<usize, usize>::new();
+    for f in &lowered.credal_factors {
+        let rests = f.authorities.iter().any(|a| match a {
+            WallAuthority::Inferred { kind, .. } => kind.split("reproduce one fixing").count() > 1,
+            WallAuthority::VenueEnforced { .. } | WallAuthority::Compiled { .. } => false,
+        });
+        if rests {
+            *on_one_fixing.entry(f.claims.len()).or_default() += 1;
+        }
+    }
     let census = one.census();
     println!(
         "{}",
@@ -274,6 +294,7 @@ fn main() -> Result<(), String> {
                 "certified_classes_by_size": classes,
                 "certified": factors_json(&lowered.factors),
                 "credal": factors_json(&lowered.credal_factors),
+                "credal_on_one_fixing_by_claims": on_one_fixing,
                 "unlowered": unlowered,
             },
             "declared_programs": { "by_outcome": declared, "discrepancies": declared_violations },

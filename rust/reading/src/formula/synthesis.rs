@@ -421,8 +421,39 @@ pub struct VersionSpace {
     keys: Vec<FlowKey>,
     working: Vec<Trial>,
     seen: Vec<Trial>,
+    /// What each history seen paid, by the history's bytes: a trial with a history already seen
+    /// is known in the time of a lookup.
+    paid: BTreeMap<Vec<u8>, Awards>,
     graphs: Vec<Graph>,
     unexplained: Option<String>,
+}
+
+/// A history as bytes that are equal exactly where the histories are: each name with its length,
+/// then its value's sign and the limbs of its numerator and denominator, each with their count.
+fn history_key(history: &Bindings) -> Vec<u8> {
+    let mut out = Vec::new();
+    let count = |n: usize| u64::try_from(n).expect("a length fits 64 bits").to_le_bytes();
+    for (name, value) in history {
+        out.extend(count(name.len()));
+        out.extend(name.as_bytes());
+        match value {
+            Q::Zero => out.push(0),
+            Q::Of { sign, size } => {
+                out.push(match sign {
+                    Sign::Pos => 1,
+                    // classified(wire_fact): the third of a sign's three tags
+                    Sign::Neg => 2,
+                });
+                for mag in [size.numer().as_mag(), size.denom().as_mag()] {
+                    out.extend(count(mag.limb_len()));
+                    for i in 0..mag.limb_len() {
+                        out.extend(mag.limb_at(i).to_le_bytes());
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 impl VersionSpace {
@@ -435,6 +466,7 @@ impl VersionSpace {
             keys,
             working: vec![],
             seen: vec![],
+            paid: BTreeMap::new(),
             graphs: vec![],
             unexplained: None,
         })
@@ -501,15 +533,13 @@ impl VersionSpace {
         if trial.awards.keys().any(|k| !self.keys.contains(k)) {
             return Err("foreign execution label".into());
         }
-        if self
-            .seen
-            .iter()
-            .any(|t| t.history == trial.history && t.awards != trial.awards)
-        {
+        let key = history_key(&trial.history);
+        if self.paid.get(&key).is_some_and(|awards| *awards != trial.awards) {
             let why = "two trials with one history paid differently".to_owned();
             self.unexplained = Some(why.clone());
             return Ok(Narrowing::Unexplained(why));
         }
+        self.paid.insert(key, trial.awards.clone());
         if self.seen.is_empty() {
             self.working.push(trial.clone());
             self.seen.push(trial);

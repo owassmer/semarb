@@ -700,6 +700,9 @@ pub struct LoweredClaim {
 /// its bound is stated from.
 #[derive(Clone)]
 pub struct JointFactor {
+    /// The clause that declares it, for a factor a declaration states over claims; none for a
+    /// factor the claims on one observation yield, which their own clauses state together.
+    pub declared_by: Option<ClauseId>,
     pub claims: Vec<ClaimKey>,
     /// The certified class the claims' programs read, where the factor rests on one observation.
     pub observation: Option<CoordSpan>,
@@ -744,6 +747,44 @@ pub struct LoweredJointRelation {
 }
 
 impl LoweredJointRelation {
+    /// Bring a whole lowering up to date with the lowering of the clauses that changed since it
+    /// was made ([`CredalEGraph::take_changed`], [`CredalEGraph::lower_changed`]): everything it
+    /// held of those clauses goes, and what they state now takes its place. The order of its
+    /// lists is not kept.
+    pub fn replace(&mut self, scope: &BTreeSet<ClauseId>, changed: LoweredJointRelation) {
+        let layers: BTreeSet<&str> = scope.iter().map(|c| c.layer.as_str()).collect();
+        let gone: BTreeSet<ClaimKey> = self
+            .claims
+            .iter()
+            .filter(|c| scope.contains(&c.clause))
+            .map(|c| c.claim.clone())
+            .collect();
+        let now: BTreeSet<&ClaimKey> = changed.claims.iter().map(|c| &c.claim).collect();
+        // A declared factor is its declaring clause's; any other is stated by its claims' clauses,
+        // which change together.
+        let touches = |f: &JointFactor| match &f.declared_by {
+            Some(clause) => scope.contains(clause),
+            None => f.claims.iter().any(|c| gone.contains(c) || now.contains(c)),
+        };
+        self.factors.retain(|f| !touches(f));
+        self.credal_factors.retain(|f| !touches(f));
+        self.claims.retain(|c| !scope.contains(&c.clause));
+        self.walls.retain(|w| !scope.contains(&w.clause));
+        self.credal_walls.retain(|w| !scope.contains(&w.clause));
+        self.normative_programs.retain(|(clause, _, _)| !scope.contains(clause));
+        self.unlowered.retain(|(span, _)| !layers.contains(span.layer.as_str()));
+        self.coordinate_classes
+            .retain(|_, members| !members.iter().any(|m| layers.contains(m.layer.as_str())));
+        self.claims.extend(changed.claims);
+        self.factors.extend(changed.factors);
+        self.credal_factors.extend(changed.credal_factors);
+        self.walls.extend(changed.walls);
+        self.credal_walls.extend(changed.credal_walls);
+        self.normative_programs.extend(changed.normative_programs);
+        self.unlowered.extend(changed.unlowered);
+        self.coordinate_classes.extend(changed.coordinate_classes);
+    }
+
     /// Each claim and the port it pays on: the certified class of its observation, named by the
     /// span that represents it. Claims named by one port read one observation.
     pub fn ports(&self) -> Vec<(ClaimKey, String)> {
@@ -1051,6 +1092,10 @@ pub struct CredalEGraph {
     /// The rows the last lowering found for each set of claims, by the clauses that state them
     /// as they stood: a set whose clauses have not changed since is not searched again.
     lowered_rows: std::cell::RefCell<BTreeMap<RowsKey, Result<Allowed, Unlowered>>>,
+    /// Since the last [`Self::take_changed`]: the clauses whose edges changed, and every span of
+    /// the components those changes touched, before and after.
+    changed_clauses: BTreeSet<ClauseId>,
+    changed_spans: BTreeSet<CoordSpan>,
 }
 
 /// The claims of one factor, in order, each with its clause and that clause's revision.
@@ -1735,7 +1780,33 @@ impl CredalEGraph {
         }
         let all: BTreeSet<CoordSpan> = spans_after.union(&spans_before).cloned().collect();
         self.reclass(&all, &unifications);
+        for (clause, _, _) in &changed {
+            self.changed_clauses.insert(clause.clone());
+        }
+        self.changed_spans.extend(all);
         Ok(())
+    }
+
+    /// Every clause whose lowering may differ from what it was at the last take: those whose
+    /// edges changed, and those with an edge on any span of a component a change touched. A
+    /// factor lies inside one component, so every factor that changed is among these clauses'
+    /// and no factor of theirs reaches a clause outside them. A clause among them that the graph
+    /// no longer holds was withdrawn.
+    pub fn take_changed(&mut self) -> BTreeSet<ClauseId> {
+        let mut clauses = std::mem::take(&mut self.changed_clauses);
+        for span in std::mem::take(&mut self.changed_spans) {
+            for (clause, _) in self.touching.get(&span).into_iter().flatten() {
+                clauses.insert(clause.clone());
+            }
+        }
+        clauses
+    }
+
+    /// The lowering of `scope`'s clauses alone, as [`Self::lower_joint_relation`] states them
+    /// with no outer domain or binding: for a scope [`Self::take_changed`] gave, exactly the
+    /// part of the whole lowering those clauses state.
+    pub fn lower_changed(&self, scope: &BTreeSet<ClauseId>) -> Result<LoweredJointRelation, String> {
+        self.lower(&[], &Bindings::new(), Some(scope))
     }
 
     /// Fork the hypergraph for a read-time query hypothesis strictly at `Stratum::QueryHypothesis`,
@@ -1822,13 +1893,30 @@ impl CredalEGraph {
         domain: &[ValueExpr],
         fixed: &Bindings,
     ) -> Result<LoweredJointRelation, String> {
+        self.lower(domain, fixed, None)
+    }
+
+    fn lower(
+        &self,
+        domain: &[ValueExpr],
+        fixed: &Bindings,
+        scope: Option<&BTreeSet<ClauseId>>,
+    ) -> Result<LoweredJointRelation, String> {
         let classes = &self.venue;
+        // The clauses lowered: all of them, or a scope's.
+        let stated: Vec<(&ClauseId, &Vec<HyperEdge>)> = match scope {
+            None => self.clauses.iter().collect(),
+            Some(scope) => scope
+                .iter()
+                .filter_map(|c| self.clauses.get_key_value(c))
+                .collect(),
+        };
         // What the factual record says each span writes, and how each class was formed.
         let mut written: BTreeMap<&CoordSpan, &Q> = BTreeMap::new();
         let mut formed: BTreeMap<CoordSpan, Vec<WallAuthority>> = BTreeMap::new();
         let mut inferred: Vec<(CoordSpan, CoordSpan, WallAuthority)> = Vec::new();
-        for edges in self.clauses.values() {
-            for edge in edges {
+        for (_, edges) in &stated {
+            for edge in edges.iter() {
                 match &edge.kind {
                     HyperEdgeKind::FactualObservation { coord, value } => {
                         if edge.stratum != Stratum::FactualRecord {
@@ -1863,7 +1951,21 @@ impl CredalEGraph {
             }
         }
         let mut out = LoweredJointRelation {
-            coordinate_classes: classes.classes(),
+            coordinate_classes: match scope {
+                None => classes.classes(),
+                // The classes of the spans the scope's clauses touch.
+                Some(_) => {
+                    let mut within = BTreeMap::<CoordSpan, BTreeSet<CoordSpan>>::new();
+                    for (_, edges) in &stated {
+                        for edge in edges.iter() {
+                            for span in edge.touched_coords() {
+                                within.entry(classes.find(span)).or_default().insert(span.clone());
+                            }
+                        }
+                    }
+                    within
+                }
+            },
             claims: Vec::new(),
             factors: Vec::new(),
             credal_factors: Vec::new(),
@@ -1872,8 +1974,9 @@ impl CredalEGraph {
             normative_programs: Vec::new(),
             unlowered: Vec::new(),
         };
-        for (clause, edges) in &self.clauses {
-            for edge in edges {
+        for (clause, edges) in &stated {
+            let clause = *clause;
+            for edge in edges.iter() {
                 match &edge.kind {
                     HyperEdgeKind::SemanticWall {
                         coords,
@@ -1943,6 +2046,7 @@ impl CredalEGraph {
                         authority,
                     } => {
                         let factor = JointFactor {
+                            declared_by: Some(clause.clone()),
                             claims: claims.clone(),
                             observation: None,
                             allowed: allowed.clone(),
@@ -2001,12 +2105,20 @@ impl CredalEGraph {
         // last lowering keeps the rows found then; the rest are searched, and only this
         // lowering's sets are kept.
         let keep = domain.is_empty() && fixed.is_empty();
-        let before = if keep {
+        let mut before = if keep {
             std::mem::take(&mut *self.lowered_rows.borrow_mut())
         } else {
             BTreeMap::new()
         };
+        // A scope's lowering replaces only what its own clauses state: every other set is kept.
         let mut kept: BTreeMap<RowsKey, Result<Allowed, Unlowered>> = BTreeMap::new();
+        if let Some(scope) = scope {
+            let (inside, outside) = std::mem::take(&mut before)
+                .into_iter()
+                .partition(|(key, _)| key.iter().any(|(clause, _, _)| scope.contains(clause)));
+            before = inside;
+            kept = outside;
+        }
         let mut rows_of = |claims: &[LoweredClaim], members: &[usize]| -> Result<Result<Allowed, Unlowered>, String> {
             if !keep {
                 return factor_over(claims, members);
@@ -2046,6 +2158,7 @@ impl CredalEGraph {
             match rows_of(&out.claims, members)? {
                 Ok(allowed) => {
                     let factor = JointFactor {
+                        declared_by: None,
                         claims: members.iter().map(|&i| out.claims[i].claim.clone()).collect(),
                         observation: Some(root.clone()),
                         allowed,
@@ -2085,6 +2198,7 @@ impl CredalEGraph {
             let authorities = bases(&idx, joined_by);
             match rows_of(&out.claims, &idx)? {
                 Ok(allowed) => out.credal_factors.push(JointFactor {
+                    declared_by: None,
                     claims: idx.iter().map(|&i| out.claims[i].claim.clone()).collect(),
                     observation: None,
                     allowed,
