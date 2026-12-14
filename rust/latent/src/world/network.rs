@@ -1,4 +1,6 @@
-use super::history::{F, TOUCH};
+use super::history::{Neighbor, F, TOUCH};
+use super::memory::Recall;
+use crate::subject::SUBJECT_KINDS;
 use super::{Award, Estimate, Measure, Native, Observation, Query, MEASURES, QUERY};
 use crate::number::{count, count_of, float_of_usize, index_of, rational};
 use burn::{
@@ -7,7 +9,7 @@ use burn::{
     prelude::*,
     tensor::{
         activation::{gelu, sigmoid, softmax},
-        TensorData,
+        IndexingUpdateOp, TensorData,
     },
 };
 use exact::num::Mag;
@@ -24,6 +26,10 @@ pub struct Architecture {
     pub heads: usize,
     pub blocks: usize,
     pub scales: usize,
+    /// How many subjects recall finds for one observation, beside its declared links.
+    pub neighbors: usize,
+    /// Width of the recall key and query (`NEIGHBORHOOD.md`).
+    pub recall: usize,
 }
 impl Architecture {
     pub fn check(self) -> Result<(), String> {
@@ -31,6 +37,7 @@ impl Architecture {
             || self.blocks == 0
             || self.width == 0
             || self.scales == 0
+            || self.recall == 0
             || !self.width.is_multiple_of(self.heads)
             || self
                 .width
@@ -50,9 +57,15 @@ impl Default for Architecture {
             heads: 8,
             blocks: 4,
             scales: 3,
+            neighbors: 64,
+            recall: 32,
         }
     }
 }
+/// A neighbour's context beside its features: how long since it moved, and whether the listing's
+/// declaration links it.
+// classified(measured_machine): a neighbour's context is its age and its declared-link flag
+const NEIGHBOR_CONTEXT: usize = 2;
 pub(super) fn softplus<const D: usize>(x: Tensor<D>) -> Tensor<D> {
     x.clone().clamp_min(0.) + x.abs().neg().exp().log1p()
 }
@@ -129,6 +142,72 @@ impl Block {
                 .forward(gelu(self.expand.forward(self.second.forward(y))))
     }
 }
+/// Cross-attention from a row's own tokens to the tokens of the subjects bearing on it
+/// (`NEIGHBORHOOD.md`). Each row attends only to its own neighbours, and the learned recall score of
+/// each neighbour against the row enters the logits, which is what trains the recall maps.
+#[derive(Module, Debug)]
+struct Cross {
+    heads: usize,
+    q: Linear,
+    k: Linear,
+    v: Linear,
+    out: Linear,
+    rows: LayerNorm,
+    neighbors: LayerNorm,
+    second: LayerNorm,
+    expand: Linear,
+    contract: Linear,
+}
+impl Cross {
+    fn new(d: &Device, a: Architecture) -> Self {
+        let width = a.width;
+        let projection = || linear(width, width, d);
+        Self {
+            heads: a.heads,
+            q: projection(),
+            k: projection(),
+            v: projection(),
+            out: projection(),
+            rows: norm(width, d),
+            neighbors: norm(width, d),
+            second: norm(width, d),
+            expand: linear(width, width * 4, d),
+            contract: linear(width * 4, width, d),
+        }
+    }
+    /// `x`: the rows' tokens `[n, t, width]`; `m`: each row's neighbour tokens `[n, slots, width]`;
+    /// `bias`: each slot's recall score against its row, and minus infinity for an empty slot.
+    fn forward(&self, x: Tensor<3>, m: Tensor<3>, bias: Tensor<2>) -> Tensor<3> {
+        let [n, t, width] = x.dims();
+        let slots = m.dims()[1];
+        let dim = width / self.heads;
+        let zx = self.rows.forward(x.clone());
+        let zm = self.neighbors.forward(m);
+        let q = self
+            .q
+            .forward(zx)
+            .reshape([n, t, self.heads, dim])
+            .swap_dims(1, 2);
+        let split = |p: &Linear| {
+            p.forward(zm.clone())
+                .reshape([n, slots, self.heads, dim])
+                .swap_dims(1, 2)
+        };
+        let scores = q
+            .matmul(split(&self.k).swap_dims(2, 3))
+            .div_scalar(float_of_usize(dim).sqrt())
+            + bias.reshape([n, 1, 1, slots]);
+        let context = softmax(scores, 3)
+            .matmul(split(&self.v))
+            .swap_dims(1, 2)
+            .reshape([n, t, width]);
+        let y = x + self.out.forward(context);
+        y.clone()
+            + self
+                .contract
+                .forward(gelu(self.expand.forward(self.second.forward(y))))
+    }
+}
 #[derive(Module, Debug)]
 pub(super) struct World {
     pub reader: Reader,
@@ -141,6 +220,15 @@ pub(super) struct World {
     /// (`nu = softplus(tail_df[m] + ctx) + eps > 0`), with no finite-variance floor.
     tail_df: Param<Tensor<1>>,
     channels: Vec<Linear>,
+    /// Per subject kind: its learned embedding, its own projection of a neighbour's features, and its
+    /// recall key map; the row's recall query map; the null neighbour every row may attend to.
+    neighbor_kind: Param<Tensor<2>>,
+    neighbor_features: Vec<Linear>,
+    neighbor_context: Linear,
+    null_neighbor: Param<Tensor<2>>,
+    recall_key: Vec<Linear>,
+    recall_query: Linear,
+    cross: Cross,
     touch: Linear,
     blocks: Vec<Block>,
     norm: LayerNorm,
@@ -169,7 +257,14 @@ impl World {
             text: linear(HIDDEN, width, d),
             log_rates,
             tail_df,
-            channels: (0..4 + a.scales).map(|_| linear(F, width, d)).collect(),
+            channels: (0..3 + a.scales).map(|_| linear(F, width, d)).collect(),
+            neighbor_kind: Param::from_tensor(Tensor::zeros([SUBJECT_KINDS, width], d)),
+            neighbor_features: (0..SUBJECT_KINDS).map(|_| linear(F, width, d)).collect(),
+            neighbor_context: linear(NEIGHBOR_CONTEXT, width, d),
+            null_neighbor: Param::from_tensor(Tensor::zeros([1, width], d)),
+            recall_key: (0..SUBJECT_KINDS).map(|_| linear(F, a.recall, d)).collect(),
+            recall_query: linear(F, a.recall, d),
+            cross: Cross::new(d, a),
             touch: linear(TOUCH, width, d),
             blocks: (0..a.blocks).map(|_| Block::new(d, a)).collect(),
             norm: norm(width, d),
@@ -294,6 +389,126 @@ impl World {
     }
     /// Keyed structural, learned-filter, book and text tokens. All public heads
     /// share this representation; intervention inputs enter later.
+    /// Each row's neighbour tokens `[n, slots, width]` and their recall scores `[n, slots]`. Slot 0
+    /// of every row is the null neighbour (score 0), the row's neighbours follow, and a row with
+    /// fewer than the most has empty slots scored minus infinity.
+    fn neighborhood(&self, rows: &[&Observation]) -> Result<(Tensor<3>, Tensor<2>), String> {
+        let device = self.device();
+        let width = self.text.weight.val().dims()[1];
+        let dims = self.recall_query.weight.val().dims()[1];
+        let n = rows.len();
+        let all: Vec<(usize, &Neighbor)> = rows
+            .iter()
+            .enumerate()
+            .flat_map(|(i, o)| o.neighbors.iter().map(move |m| (i, m)))
+            .collect();
+        let slots = 1 + rows.iter().map(|o| o.neighbors.len()).fold(0, usize::max);
+        // Positions in the stacked rows [null, empty, neighbour 0, neighbour 1, ...].
+        let mut place = Vec::with_capacity(n * slots);
+        let mut empty = Vec::with_capacity(n * slots);
+        // classified(measured_machine): the stacked rows begin with the null and the empty token
+        let mut next = 2;
+        for o in rows {
+            place.push(0);
+            empty.push(false);
+            for slot in 1..slots {
+                if slot <= o.neighbors.len() {
+                    place.push(next);
+                    next += 1;
+                    empty.push(false);
+                } else {
+                    place.push(1);
+                    empty.push(true);
+                }
+            }
+        }
+        let place = Tensor::<1, Int>::from_data(
+            TensorData::new(place.into_iter().map(index_of).collect(), [n * slots]),
+            &device,
+        );
+        let unseen = Tensor::<2>::from_data(
+            TensorData::new(
+                empty
+                    .iter()
+                    .map(|e| if *e { f32::NEG_INFINITY } else { 0. })
+                    .collect(),
+                [n, slots],
+            ),
+            &device,
+        );
+        let zero = Tensor::<2>::zeros([1, width], &device);
+        if all.is_empty() {
+            let stacked = Tensor::cat(vec![self.null_neighbor.val(), zero], 0);
+            let tokens = stacked.select(0, place).reshape([n, slots, width]);
+            return Ok((tokens, unseen));
+        }
+        let count = all.len();
+        let features = matrix(all.iter().map(|(_, m)| m.latest), &device);
+        let mut projected = Tensor::<2>::zeros([count, width], &device);
+        let mut keys = Tensor::<2>::zeros([count, dims], &device);
+        for kind in 0..SUBJECT_KINDS {
+            let at: Vec<i64> = all
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, m))| m.kind == kind)
+                .map(|(j, _)| index_of(j))
+                .collect();
+            if at.is_empty() {
+                continue;
+            }
+            let len = at.len();
+            let at = Tensor::<1, Int>::from_data(TensorData::new(at, [len]), &device);
+            let own = features.clone().select(0, at.clone());
+            projected = projected.select_assign(
+                0,
+                at.clone(),
+                self.neighbor_features[kind].forward(own.clone()),
+                IndexingUpdateOp::Assign,
+            );
+            keys = keys.select_assign(0, at, self.recall_key[kind].forward(own), IndexingUpdateOp::Assign);
+        }
+        let kinds = Tensor::<1, Int>::from_data(
+            TensorData::new(all.iter().map(|(_, m)| index_of(m.kind)).collect(), [count]),
+            &device,
+        );
+        let context = matrix(
+            all.iter().map(|(_, m)| [m.age, f32::from(m.declared)]),
+            &device,
+        );
+        let tokens = projected
+            + self.neighbor_kind.val().select(0, kinds)
+            + self.neighbor_context.forward(context);
+        let queries = self
+            .recall_query
+            .forward(matrix(rows.iter().map(|o| *o.latest), &device));
+        let owner = Tensor::<1, Int>::from_data(
+            TensorData::new(all.iter().map(|(i, _)| index_of(*i)).collect(), [count]),
+            &device,
+        );
+        let scores = (queries.select(0, owner) * keys)
+            .sum_dim(1)
+            .div_scalar(float_of_usize(dims).sqrt());
+        let stacked = Tensor::cat(vec![self.null_neighbor.val(), zero, tokens], 0);
+        let tokens = stacked.select(0, place.clone()).reshape([n, slots, width]);
+        // classified(measured_machine): the null and the empty token score zero before any mask
+        let scored = Tensor::cat(vec![Tensor::<2>::zeros([2, 1], &device), scores], 0)
+            .select(0, place)
+            .reshape([n, slots]);
+        Ok((tokens, scored + unseen))
+    }
+    /// The recall maps as they stand, for the history's memory (`NEIGHBORHOOD.md`).
+    pub fn recall(&self, neighbors: usize) -> Result<Recall, String> {
+        let map = |l: &Linear| -> Result<(Vec<f32>, Vec<f32>), String> {
+            let bias = l.bias.as_ref().ok_or("recall map without a bias")?;
+            Ok((floats(l.weight.val())?, floats(bias.val())?))
+        };
+        Recall::new(
+            neighbors,
+            self.recall_query.weight.val().dims()[1],
+            self.recall_key.iter().map(map).collect::<Result<_, _>>()?,
+            map(&self.recall_query)?,
+        )
+    }
     pub fn state(&self, rows: &[&Observation]) -> Result<Tensor<2>, String> {
         if rows.is_empty() {
             return Err("empty state batch".into());
@@ -309,11 +524,10 @@ impl World {
             return Err("observation filter scale count mismatch".into());
         }
         let rates = softplus(self.log_rates.val()).add_scalar(f32::EPSILON);
-        let mut tokens = Vec::with_capacity(6 + scales);
+        let mut tokens = Vec::with_capacity(5 + scales);
         tokens.push(self.channels[0].forward(matrix(rows.iter().map(|o| *o.latest), &device)));
-        tokens.push(self.channels[1].forward(matrix(rows.iter().map(|o| *o.related), &device)));
-        tokens.push(self.channels[2].forward(matrix(rows.iter().map(|o| *o.declaration), &device)));
-        tokens.push(self.channels[3].forward(matrix(rows.iter().map(|o| *o.variance), &device)));
+        tokens.push(self.channels[1].forward(matrix(rows.iter().map(|o| *o.declaration), &device)));
+        tokens.push(self.channels[2].forward(matrix(rows.iter().map(|o| *o.variance), &device)));
         // RTRL differentiable continuous-time filter transport:
         // s_diff(lambda) = s_cut + (ds/dlambda)_cut * (lambda - lambda_cut).
         for k in 0..scales {
@@ -325,7 +539,7 @@ impl World {
             );
             let r_now = rates.clone().narrow(0, k, 1).unsqueeze::<2>();
             let s_diff = s_cut + g_cut * (r_now - r_cut);
-            tokens.push(self.channels[4 + k].forward(s_diff));
+            tokens.push(self.channels[3 + k].forward(s_diff));
         }
         tokens.push(
             self.touch
@@ -335,6 +549,8 @@ impl World {
         let width = self.text.weight.val().dims()[1];
         let n_tokens = tokens.len();
         let mut z = Tensor::cat(tokens, 1).reshape([n, n_tokens, width]);
+        let (neighbors, bias) = self.neighborhood(rows)?;
+        z = self.cross.forward(z, neighbors, bias);
         for block in &self.blocks {
             z = block.forward(z);
         }

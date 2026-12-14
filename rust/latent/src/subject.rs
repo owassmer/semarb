@@ -27,7 +27,22 @@ pub enum Subject {
     Desk,
 }
 
+/// How many kinds of subject there are: each has its own learned embedding, feature projection
+/// and recall key map.
+pub const SUBJECT_KINDS: usize = Subject::Desk.kind() + 1;
+
 impl Subject {
+    /// Which kind of subject this is, by variant, never by any name it carries.
+    pub const fn kind(&self) -> usize {
+        match self {
+            Subject::Agreement(_) => 0,
+            Subject::Intervention(_) => 1,
+            Subject::Source(_) => 2,
+            Subject::Reported { .. } => 3,
+            Subject::Desk => 4,
+        }
+    }
+
     /// Every subject that one canonical `view::Event` moves.
     pub fn of_event(event: &Event) -> Vec<Subject> {
         match event {

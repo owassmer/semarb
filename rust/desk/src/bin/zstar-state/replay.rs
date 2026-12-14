@@ -9,8 +9,8 @@ use latent::world::{Basis, Intervention};
 mod actions;
 use exact::name::Agreement;
 use latent::world::{
-    device, value, Estimate, Example, History, Measure, Observation, Processor, Query, Target,
-    Trainer,
+    device, value, Estimate, Example, History, Learned, Measure, Observation, Processor, Query,
+    Target, Trainer,
 };
 use reading::{
     archive::Prior,
@@ -66,7 +66,7 @@ enum Engine {
     Direct(Box<Trainer>),
     Pipeline {
         tx: Option<SyncSender<(u64, Vec<Example>)>>,
-        rx_rates: Receiver<Vec<f32>>,
+        rx_learned: Receiver<Learned>,
         in_flight: usize,
         handle: Option<WorkerHandle>,
     },
@@ -216,7 +216,7 @@ impl Run {
             &mut self.engine,
             Engine::Pipeline {
                 tx: None,
-                rx_rates: rx_dummy,
+                rx_learned: rx_dummy,
                 in_flight: 0,
                 handle: None,
             },
@@ -227,15 +227,15 @@ impl Run {
             }
             Engine::Pipeline {
                 tx,
-                rx_rates,
+                rx_learned,
                 handle,
                 ..
             } => {
                 drop(tx);
                 let wait_start = std::time::Instant::now();
-                let mut latest_rates = None;
-                for rates in rx_rates {
-                    latest_rates = Some(rates);
+                let mut latest = None;
+                for learned in rx_learned {
+                    latest = Some(learned);
                 }
                 let joined = handle
                     .ok_or("missing training worker handle")?
@@ -243,8 +243,8 @@ impl Run {
                     .map_err(|_| "training worker panicked".to_owned())?;
                 self.report.gpu_wait_ns += wait_start.elapsed().as_nanos();
                 let (model, totals) = joined?;
-                if let Some(rates) = latest_rates {
-                    self.history.set_rates(rates)?;
+                if let Some(learned) = latest {
+                    self.history.set_learned(learned)?;
                 }
                 self.merge_totals(totals);
                 self.engine = Engine::Direct(model);
@@ -257,21 +257,21 @@ impl Run {
             return Ok(());
         }
         let batch = std::mem::take(&mut self.queue);
-        let mut updated_rates = None;
+        let mut updated = None;
         let mut failed_send = false;
         match &mut self.engine {
             Engine::Pipeline {
                 tx,
-                rx_rates,
+                rx_learned,
                 in_flight,
                 ..
             } => {
                 let wait_start = std::time::Instant::now();
                 if *in_flight > 0 {
-                    match rx_rates.recv() {
-                        Ok(rates) => {
+                    match rx_learned.recv() {
+                        Ok(learned) => {
                             *in_flight -= 1;
-                            updated_rates = Some(rates);
+                            updated = Some(learned);
                         }
                         Err(_) => {
                             failed_send = true;
@@ -298,17 +298,17 @@ impl Run {
                     &batch,
                     &mut totals,
                 )?;
-                let rates = model.decay_rates()?;
+                let learned = model.learned()?;
                 self.merge_totals(totals);
-                updated_rates = Some(rates);
+                updated = Some(learned);
             }
         }
         if failed_send {
             self.drain_pipeline()?;
             return Err("training worker exited unexpectedly".into());
         }
-        if let Some(rates) = updated_rates {
-            self.history.set_rates(rates)?;
+        if let Some(learned) = updated {
+            self.history.set_learned(learned)?;
         }
         Ok(())
     }
@@ -428,7 +428,7 @@ impl Run {
         }
         self.next_print.clear();
         self.snapshots.clear();
-        self.history.reset(seq);
+        self.history.reset(seq)?;
         // The official fixing can still be independently established by a later
         // authoritative publication. Never bridge a path-dependent price or fill.
         Ok(())
@@ -729,15 +729,15 @@ pub(super) fn run(options: Options) -> Result<(), String> {
     };
     let previous = model.lineage().through;
     let previous_prefix = model.lineage().prefix;
-    let initial_rates = model.decay_rates()?;
-    report.learned_timescales_s = initial_rates.iter().map(|r| 1.0 / *r).collect();
+    let initial = model.learned()?;
+    report.learned_timescales_s = initial.rates.iter().map(|r| 1.0 / *r).collect();
     report.learned_tail_df = model.tail_df_base()?;
     let processor = Processor::load(&options.reader).map_err(|e| e.to_string())?;
     let engine = if options.through.is_some() {
         let inspect = options.inspect;
         let rate = options.rate;
         let (tx, rx) = mpsc::sync_channel::<(u64, Vec<Example>)>(1);
-        let (tx_rates, rx_rates) = mpsc::channel::<Vec<f32>>();
+        let (tx_learned, rx_learned) = mpsc::channel::<Learned>();
         let mut worker_model = Box::new(model);
         let handle = thread::spawn(move || -> Result<(Box<Trainer>, WorkerTotals), String> {
             let mut totals = WorkerTotals::default();
@@ -750,8 +750,8 @@ pub(super) fn run(options: Options) -> Result<(), String> {
                     &batch,
                     &mut totals,
                 )?;
-                let rates = worker_model.decay_rates()?;
-                if tx_rates.send(rates).is_err() {
+                let learned = worker_model.learned()?;
+                if tx_learned.send(learned).is_err() {
                     break;
                 }
             }
@@ -759,7 +759,7 @@ pub(super) fn run(options: Options) -> Result<(), String> {
         });
         Engine::Pipeline {
             tx: Some(tx),
-            rx_rates,
+            rx_learned,
             in_flight: 0,
             handle: Some(handle),
         }
@@ -787,7 +787,7 @@ pub(super) fn run(options: Options) -> Result<(), String> {
         None => Compiler::default(),
     };
     let history = History::with_blobs(
-        initial_rates,
+        initial,
         move |digest| blobs.get_verified(digest).map_err(|e| e.to_string()),
         prior,
     )?;

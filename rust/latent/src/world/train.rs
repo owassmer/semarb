@@ -121,8 +121,15 @@ impl Trainer {
     pub fn tail_df_base(&self) -> Result<Vec<f32>, String> {
         self.net.tail_df_base()
     }
+    /// What the history computes with that these weights have learned (`NEIGHBORHOOD.md`).
+    pub fn learned(&self) -> Result<super::Learned, String> {
+        Ok(super::Learned {
+            rates: self.decay_rates()?,
+            recall: self.net.recall(self.lineage.architecture.neighbors)?,
+        })
+    }
     pub fn history(&self) -> Result<History, String> {
-        History::with_rates(self.decay_rates()?)
+        History::with_learned(self.learned()?)
     }
     fn validate_cut(&self, cut: u64) -> Result<(), String> {
         if self.lineage.through.is_none_or(|trained| trained >= cut) {

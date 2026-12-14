@@ -4,7 +4,7 @@
 //! by the order of unrelated events in a batch.
 use crate::{
     encode,
-    number::{count_of, float_of, float_of_usize, integer, rational, since},
+    number::{count, count_of, float_of, float_of_usize, integer, rational, since},
     Subject,
 };
 use exact::{
@@ -18,6 +18,7 @@ use reading::{
     processor::Processor,
     source_text::{PassageText, SourceText},
 };
+use super::memory::Recall;
 use sha2::{Digest as _, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -38,7 +39,7 @@ pub fn value(q: &Q) -> Result<f32, String> {
 }
 const CHANNELS: usize = encode::SETS; // bid, offer, terms, legs. Source bytes go through the Reader.
 pub(super) const F: usize = encode::KINDS + encode::WIDTH + CHANNELS * (1 + encode::MEMBER);
-type Features = [f32; F];
+pub(super) type Features = [f32; F];
 fn vector(row: encode::Encoded) -> Features {
     let mut x = [0.; F];
     x[row.kind.index()] = 1.;
@@ -78,7 +79,19 @@ fn vector(row: encode::Encoded) -> Features {
     x
 }
 
+/// What the history computes with that the model learns: the filters' decay rates and the recall
+/// maps (`NEIGHBORHOOD.md`). Both come from one checkpoint's weights, together.
+#[derive(Clone)]
+pub struct Learned {
+    pub rates: Vec<f32>,
+    pub recall: Recall,
+}
+
 struct Track {
+    /// [`Subject::kind`] of the subject tracked.
+    kind: usize,
+    /// When it was first tracked, in the order of first tracking: ties in recall go to the earlier.
+    order: u64,
     wall: u64,
     latest: Features,
     mean: Features,
@@ -96,6 +109,8 @@ pub struct History {
     stamp: Option<Stamp>,
     next: u64,
     tracks: BTreeMap<Vec<u8>, Track>,
+    tracked: u64,
+    memory: super::memory::Memory,
     last_scale: BTreeMap<Key, f32>,
     reported_by_quantity: BTreeMap<Key, BTreeSet<Vec<u8>>>,
     sources: BTreeMap<[u8; 32], Weak<Vec<u32>>>,
@@ -127,7 +142,8 @@ pub struct Observation {
     /// Last positive wire quote or print observed for this listing before or at this cut.
     pub reference_scale: Option<f32>,
     pub(super) latest: Arc<Features>,
-    pub(super) related: Arc<Features>,
+    /// Every subject bearing on this observation, each its own token (`NEIGHBORHOOD.md`).
+    pub(super) neighbors: Arc<Vec<Neighbor>>,
     pub(super) declaration: Arc<Features>,
     pub(super) variance: Arc<Features>,
     pub(super) filtered: Arc<Vec<Features>>,
@@ -135,6 +151,17 @@ pub struct Observation {
     pub(super) filter_rates: Arc<Vec<f32>>,
     pub(super) own: Arc<Features>,
     pub(super) touch: [f32; TOUCH],
+}
+/// One subject bearing on an observation, as it stood at the observation's cut.
+#[derive(Clone)]
+pub(super) struct Neighbor {
+    /// [`Subject::kind`]: the network embeds it and projects the features through its own map.
+    pub(super) kind: usize,
+    /// Whether the listing's own declaration links it, or recall found it.
+    pub(super) declared: bool,
+    pub(super) latest: Features,
+    /// How long before the observation the subject last moved, as [`count`] of nanoseconds.
+    pub(super) age: f32,
 }
 // classified(measured_machine): fixed book-touch feature vector width (36 slots in History::observe)
 pub(super) const TOUCH: usize = 36;
@@ -174,25 +201,23 @@ fn total_qty<'a>(levels: impl Iterator<Item = &'a BookLevel>) -> Q {
     sum
 }
 impl History {
-    pub fn with_rates(rates: Vec<f32>) -> Result<Self, String> {
-        Self::check_rates(&rates)?;
-        Ok(Self {
-            rates,
-            ..Self::default()
-        })
+    pub fn with_learned(learned: Learned) -> Result<Self, String> {
+        let mut history = Self::default();
+        history.set_learned(learned)?;
+        Ok(history)
     }
     pub fn with_blobs(
-        rates: Vec<f32>,
+        learned: Learned,
         load: impl Fn(&[u8; 32]) -> Result<Vec<u8>, String> + Send + 'static,
         prior: Option<Arc<Prior>>,
     ) -> Result<Self, String> {
-        Self::check_rates(&rates)?;
-        Ok(Self {
+        let mut history = Self {
             loader: Some(Box::new(load)),
             prior,
-            rates,
             ..Self::default()
-        })
+        };
+        history.set_learned(learned)?;
+        Ok(history)
     }
     fn check_rates(rates: &[f32]) -> Result<(), String> {
         if rates.is_empty() || rates.iter().any(|r| !r.is_finite() || *r <= 0.0) {
@@ -200,30 +225,48 @@ impl History {
         }
         Ok(())
     }
-    /// Update the positive continuous-time decay rates (in s^-1) from the model's
-    /// learned `log_rates` parameter after an optimizer step.
-    pub fn set_rates(&mut self, rates: Vec<f32>) -> Result<(), String> {
+    /// Take what the model has learned that the history computes with, after every optimizer step
+    /// and at every start: the positive continuous-time decay rates (in s^-1) from its `log_rates`,
+    /// and its recall maps, under which every tracked subject is rekeyed.
+    pub fn set_learned(&mut self, learned: Learned) -> Result<(), String> {
+        let Learned { rates, recall } = learned;
         if !self.rates.is_empty() && rates.len() != self.rates.len() {
             return Err("filter scale count changed".into());
         }
         Self::check_rates(&rates)?;
         self.rates = rates;
-        Ok(())
+        self.set_recall(recall)
     }
     pub fn next(&self) -> u64 {
         self.next
     }
-    pub fn reset(&mut self, next: u64) {
+    pub fn reset(&mut self, next: u64) -> Result<(), String> {
         let loader = self.loader.take();
         let prior = self.prior.take();
         let rates = std::mem::take(&mut self.rates);
+        let maps = self.memory.maps().cloned();
         *self = Self {
             next,
             loader,
             prior,
             rates,
             ..Self::default()
+        };
+        if let Some(maps) = maps {
+            self.memory.refresh(maps, std::iter::empty())?;
         }
+        Ok(())
+    }
+    /// Rekey every tracked subject under `recall`, in the order the subjects were first tracked.
+    fn set_recall(&mut self, recall: Recall) -> Result<(), String> {
+        let mut tracked: Vec<(&Vec<u8>, &Track)> = self.tracks.iter().collect();
+        tracked.sort_by_key(|(_, t)| t.order);
+        self.memory.refresh(
+            recall,
+            tracked
+                .into_iter()
+                .map(|(key, t)| (key.as_slice(), t.kind, &t.latest)),
+        )
     }
     pub fn advance(&mut self, view: &View, transition: &Transition) -> Result<(), String> {
         use burn::tensor::ElementConversion;
@@ -292,9 +335,19 @@ impl History {
                         }
                     }
                 }
+                let order = match old {
+                    Some(prev) => prev.order,
+                    None => {
+                        self.tracked += 1;
+                        self.tracked
+                    }
+                };
+                self.memory.update(&key, subject.kind(), &latest)?;
                 self.tracks.insert(
                     key,
                     Track {
+                        kind: subject.kind(),
+                        order,
                         wall: stamp.wall_ns,
                         latest,
                         mean,
@@ -500,7 +553,7 @@ impl History {
             filtered = t.filtered.clone();
             filtered_grad = t.filtered_grad.clone();
         }
-        let mut related_vec = [0.; F];
+        let mut declared: Vec<Vec<u8>> = Vec::new();
         let mut declaration = [0.; F];
         let own = match self
             .tracks
@@ -543,20 +596,7 @@ impl History {
             }
             related.sort();
             related.dedup();
-            let mut n = 0;
-            for k in related {
-                if let Some(t) = self.tracks.get(&k) {
-                    n += 1;
-                    for (x, v) in related_vec.iter_mut().zip(t.latest) {
-                        *x += v;
-                    }
-                }
-            }
-            if n > 0 {
-                for x in &mut related_vec {
-                    *x /= float_of_usize(n)
-                }
-            }
+            declared = related;
             declaration = vector(
                 encode::declaration(
                     &book.listing.params,
@@ -646,6 +686,36 @@ impl History {
         touch[22] = phase.sin();
         touch[23] = phase.cos();
         let reference_scale = self.last_scale.get(&listing_key).copied();
+        // The listing's declared links, each its own token, then what recall finds among every
+        // tracked subject; never the listing itself or the desk's own orders on it.
+        let own_subjects = [
+            Subject::Agreement(listing.clone()).key(),
+            Subject::Intervention(listing.clone()).key(),
+        ];
+        let neighbor = |key: &[u8], declared: bool| {
+            self.tracks.get(key).map(|t| Neighbor {
+                kind: t.kind,
+                declared,
+                latest: t.latest,
+                age: count(&Mag::from_u64(at.wall_ns.saturating_sub(t.wall))),
+            })
+        };
+        let mut neighbors: Vec<Neighbor> = declared
+            .iter()
+            .filter(|key| !own_subjects.contains(key))
+            .filter_map(|key| neighbor(key, true))
+            .collect();
+        let exclude: Vec<&[u8]> = declared
+            .iter()
+            .chain(own_subjects.iter())
+            .map(Vec::as_slice)
+            .collect();
+        neighbors.extend(
+            self.memory
+                .recall(&latest, &exclude)
+                .into_iter()
+                .filter_map(|key| neighbor(key, false)),
+        );
         Ok(Observation {
             cut,
             at,
@@ -661,7 +731,7 @@ impl History {
             settlement_scale: None,
             reference_scale,
             latest: Arc::new(latest),
-            related: Arc::new(related_vec),
+            neighbors: Arc::new(neighbors),
             declaration: Arc::new(declaration),
             variance: Arc::new(variance),
             filtered: Arc::new(filtered),
@@ -699,7 +769,11 @@ mod tests {
             (19_200_000_000, 42),
         ];
         let run = |lam: f32| -> (Features, Features) {
-            let mut h = History::with_rates(vec![lam]).expect("rates");
+            let mut h = History::with_learned(Learned {
+                rates: vec![lam],
+                recall: Recall::unkeyed(),
+            })
+            .expect("rates");
             let mut view = View::new();
             for (seq, &(wall_ns, price)) in steps.iter().enumerate() {
                 let cut = u64::try_from(seq).expect("seq");

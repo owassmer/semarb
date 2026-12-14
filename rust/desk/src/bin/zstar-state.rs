@@ -150,6 +150,8 @@ impl Options {
             ("--heads", &mut options.architecture.heads),
             ("--layers", &mut options.architecture.blocks),
             ("--scales", &mut options.architecture.scales),
+            ("--neighbors", &mut options.architecture.neighbors),
+            ("--recall", &mut options.architecture.recall),
         ] {
             if let Some(s) = fields.remove(flag) {
                 if options.through.is_none() || options.resume.is_some() {

@@ -26,7 +26,7 @@ fn domain() -> Native {
         settlement_scale: None,
         reference_scale: None,
         latest: Arc::new([0.; super::super::history::F]),
-        related: Arc::new([0.; super::super::history::F]),
+        neighbors: Arc::new(Vec::new()),
         declaration: Arc::new([0.; super::super::history::F]),
         variance: Arc::new([0.; super::super::history::F]),
         filtered: Arc::new(vec![[0.; super::super::history::F]; 3]),

@@ -12,7 +12,9 @@ use intake::{
     bus::{Applied, Followed, Follower, Receipt, Replica},
     Fold as Intake,
 };
-use latent::world::{device, value, History, Measure, Observation, Processor, Query, Trainer};
+use latent::world::{
+    device, value, History, Learned, Measure, Observation, Processor, Query, Trainer,
+};
 use reading::{
     archive::Prior,
     outcome::{Compiler, Law},
@@ -131,14 +133,14 @@ fn record_prints(history: &mut History, transition: &view::Transition) -> Result
 pub(super) fn rebuild_through(
     tape: &Path,
     target_cut: u64,
-    rates: Vec<f32>,
+    learned: Learned,
     prior: Option<Arc<Prior>>,
 ) -> Result<(Replica, History), String> {
     let mut reader = TapeReader::open(tape).map_err(|e| format!("open tape: {e}"))?;
     let blobs = reader.blob_store();
     let loader_blobs = blobs.clone();
     let mut history = History::with_blobs(
-        rates,
+        learned,
         move |digest| loader_blobs.get_verified(digest).map_err(|e| e.to_string()),
         prior,
     )?;
@@ -156,7 +158,7 @@ pub(super) fn rebuild_through(
         if matches!(env.record, Record::Began { .. } | Record::Stopped { .. })
             || seq > history.next()
         {
-            history.reset(seq);
+            history.reset(seq)?;
         }
         let outcome = fold.take(&env);
         history.advance(fold.view(), &outcome.transition)?;
@@ -169,7 +171,7 @@ pub(super) fn rebuild_through(
         ));
     }
     if history.next() != target_cut {
-        history.reset(target_cut);
+        history.reset(target_cut)?;
     }
     let view = std::mem::replace(fold.view_mut(), View::new());
     Ok((Replica::of(view, Some(blobs), target_cut), history))
@@ -180,7 +182,7 @@ pub(super) struct BusTracker {
     tape: PathBuf,
     follower: Follower,
     history: History,
-    rates: Vec<f32>,
+    learned: Learned,
     prior: Option<Arc<Prior>>,
     pub gaps: u64,
     pub resyncs: u64,
@@ -190,14 +192,14 @@ impl BusTracker {
     pub(super) fn attach(
         tape: PathBuf,
         ring: &Path,
-        rates: Vec<f32>,
+        learned: Learned,
         prior: Option<Arc<Prior>>,
     ) -> Result<Self, String> {
         let reader = TapeReader::open(&tape).map_err(|e| format!("open tape: {e}"))?;
         let blobs = reader.blob_store();
         let loader_blobs = blobs.clone();
         let history = History::with_blobs(
-            rates.clone(),
+            learned.clone(),
             move |digest| loader_blobs.get_verified(digest).map_err(|e| e.to_string()),
             prior.clone(),
         )?;
@@ -206,7 +208,7 @@ impl BusTracker {
         let mut resyncs = 0u64;
         let start = follower.resumes_at();
         let history = if start > 0 {
-            let (replica, rebuilt) = rebuild_through(&tape, start, rates.clone(), prior.clone())?;
+            let (replica, rebuilt) = rebuild_through(&tape, start, learned.clone(), prior.clone())?;
             follower.resume(replica);
             resyncs += 1;
             rebuilt
@@ -217,7 +219,7 @@ impl BusTracker {
             tape,
             follower,
             history,
-            rates,
+            learned,
             prior,
             gaps: 0,
             resyncs,
@@ -255,7 +257,7 @@ impl BusTracker {
                     Receipt::Began { .. } | Receipt::Stopped { .. }
                 ) || cut > self.history.next()
                 {
-                    self.history.reset(cut);
+                    self.history.reset(cut)?;
                 }
                 self.history
                     .advance(self.follower.view(), &applied.outcome.transition)?;
@@ -268,7 +270,7 @@ impl BusTracker {
                 let (replica, rebuilt) = rebuild_through(
                     &self.tape,
                     target,
-                    self.rates.clone(),
+                    self.learned.clone(),
                     self.prior.clone(),
                 )?;
                 self.follower.resume(replica);
@@ -588,21 +590,21 @@ pub(super) fn run(options: FollowOptions) -> Result<(), String> {
     if trainer.lineage().prior != prior_digest {
         return Err("checkpoint prior archive differs from requested --prior".into());
     }
-    let rates = trainer.decay_rates()?;
+    let learned = trainer.learned()?;
     let dfs = trainer.tail_df_base()?;
     let processor = Processor::load(&options.reader).map_err(|e| e.to_string())?;
     let compiler = match &prior {
         Some(p) => Compiler::historical(Arc::clone(p)),
         None => Compiler::default(),
     };
-    let tracker = BusTracker::attach(options.tape.clone(), &options.ring, rates.clone(), prior)?;
+    let tracker = BusTracker::attach(options.tape.clone(), &options.ring, learned.clone(), prior)?;
     let writer = BufWriter::new(create_file(&options.reads)?);
     let report = FollowReport {
         writer: tracker.writer(),
         trained_through,
         checkpoint_sha256,
         prior_sha256: prior_digest,
-        learned_timescales_s: rates.iter().map(|r| 1.0 / *r).collect(),
+        learned_timescales_s: learned.rates.iter().map(|r| 1.0 / *r).collect(),
         learned_tail_df: dfs,
         ..FollowReport::default()
     };

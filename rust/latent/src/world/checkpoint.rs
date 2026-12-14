@@ -8,7 +8,7 @@ use std::{
     io::{Read, Write},
     path::Path,
 };
-const HEADER: &[u8] = b"semarb world 4\n";
+const HEADER: &[u8] = b"semarb world 5\n";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Lineage {
     pub architecture: super::Architecture,
@@ -102,6 +102,8 @@ impl Trainer {
                 &self.lineage.architecture.heads.to_le_bytes(),
                 &self.lineage.architecture.blocks.to_le_bytes(),
                 &self.lineage.architecture.scales.to_le_bytes(),
+                &self.lineage.architecture.neighbors.to_le_bytes(),
+                &self.lineage.architecture.recall.to_le_bytes(),
                 &self.lineage.tokenizer,
                 &self.lineage.config,
                 &self.lineage.initial,
@@ -158,6 +160,8 @@ impl Trainer {
             heads: usize::from_le_bytes(read(&mut f, &mut h)?),
             blocks: usize::from_le_bytes(read(&mut f, &mut h)?),
             scales: usize::from_le_bytes(read(&mut f, &mut h)?),
+            neighbors: usize::from_le_bytes(read(&mut f, &mut h)?),
+            recall: usize::from_le_bytes(read(&mut f, &mut h)?),
         };
         let mut trainer = Self::new(reader, device, architecture)?;
         for expected in [

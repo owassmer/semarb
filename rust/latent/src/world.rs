@@ -4,6 +4,7 @@
 mod checkpoint;
 pub mod decision;
 mod history;
+mod memory;
 mod network;
 mod train;
 use crate::number::{count, rational};
@@ -11,7 +12,8 @@ use burn::prelude::*;
 pub use checkpoint::Lineage;
 use exact::num::{Mag, Q};
 use exact::schema::Side;
-pub use history::{value, History, Observation, Text};
+pub use history::{value, History, Learned, Observation, Text};
+pub use memory::Recall;
 pub use network::Architecture;
 pub use reading::processor::Processor;
 use std::sync::Arc;
@@ -349,7 +351,7 @@ mod tests {
             settlement_scale: payout_limit,
             reference_scale: None,
             latest: Arc::new([0.; F]),
-            related: Arc::new([0.; F]),
+            neighbors: Arc::new(Vec::new()),
             declaration: Arc::new([0.; F]),
             variance: Arc::new([0.; F]),
             filtered: Arc::new(Vec::new()),
