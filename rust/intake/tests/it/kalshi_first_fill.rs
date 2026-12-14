@@ -10,10 +10,13 @@
 //! from the tape's ledgers through cut 13,000,000: every record that is not a venue frame, every
 //! Coinbase frame, the capture.s own and the time authority.s, Kalshi.s account channels, and the catalog pages
 //! that name the traded market or its series.
+use std::collections::BTreeSet;
+
 use exact::certificate::Verdict;
 use exact::num::{PosMag, Sign, Q};
 use intake::Fold;
 use tape::record::{decode_body, Envelope, Record, Seq};
+use view::View;
 
 /// Where the records are kept in the private store (`SEMARB_PRIVATE_EVIDENCE`).
 const RECORDS: &str = "tape-20261214T0615Z-cb-kalshi/records.bin";
@@ -39,18 +42,120 @@ fn records() -> Vec<Envelope> {
     envelopes
 }
 
+#[derive(PartialEq, Eq)]
+struct CashSig {
+    postings: usize,
+    statements: usize,
+    fills: usize,
+    orders: usize,
+    claims: usize,
+    posting_terms: usize,
+    posting_inputs: usize,
+    order_fee_inputs: usize,
+    execution_postings: usize,
+    separate_commissions: usize,
+    conflicts: usize,
+    law_derived: u64,
+    claims_derived: u64,
+}
+
+#[derive(PartialEq, Eq)]
+struct PosSig {
+    positions: usize,
+    postings: usize,
+    snapshots: usize,
+    inputs: usize,
+    terms: usize,
+    inventory_cut: Option<u64>,
+    law_derived: u64,
+}
+
+#[derive(PartialEq, Eq)]
+struct LawSignature {
+    open_reserves: usize,
+    clocks: u64,
+    has_word: bool,
+    cash: Vec<CashSig>,
+    pos: Vec<PosSig>,
+}
+
+fn law_signature(view: &View, clocks: u64) -> LawSignature {
+    let cash = view
+        .accounts()
+        .values()
+        .map(|l| CashSig {
+            postings: l.postings.len(),
+            statements: l.cash_attestations.len(),
+            fills: l.fills.len(),
+            orders: l.orders.len(),
+            claims: l.settlement_claims.len(),
+            posting_terms: l.posting_terms.len(),
+            posting_inputs: l.posting_inputs.len(),
+            order_fee_inputs: l.order_fee_inputs.len(),
+            execution_postings: l.execution_postings.len(),
+            separate_commissions: l.separate_commissions.len(),
+            conflicts: l.conflicts.len(),
+            law_derived: l.law.derived,
+            claims_derived: l.claims.derived,
+        })
+        .collect();
+    let pos = view
+        .accounts()
+        .values()
+        .map(|l| (&l.origin, &l.account))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter_map(|(o, a)| view.account_positions(o, a))
+        .map(|p| PosSig {
+            positions: p.positions.len(),
+            postings: p.positions.values().map(|pos| pos.postings.len()).sum(),
+            snapshots: p.snapshots.len(),
+            inputs: p.posting_inputs.len(),
+            terms: p.posting_terms.len(),
+            inventory_cut: p.inventory_cut,
+            law_derived: p.law.derived,
+        })
+        .collect();
+    LawSignature {
+        open_reserves: view.open_reserves().len(),
+        clocks,
+        has_word: view.word().is_some(),
+        cash,
+        pos,
+    }
+}
+
+fn step_checked(fold: &mut Fold, records: &[Envelope], clocks: &mut u64, prev_sig: &mut LawSignature) {
+    for envelope in records {
+        let outcome = fold.take(envelope);
+        for event in &outcome.events {
+            if matches!(event, view::Event::ClockReading { .. }) {
+                *clocks += 1;
+            }
+        }
+        let sig = law_signature(fold.view(), *clocks);
+        if sig != *prev_sig {
+            if let Err(behind) = fold.view().check_laws() {
+                panic!("at record {}: {behind}", envelope.seq.0);
+            }
+            *prev_sig = sig;
+        } else if let Err(behind) = fold.view().check_laws_current() {
+            panic!("at record {}: {behind}", envelope.seq.0);
+        }
+    }
+    if let Err(behind) = fold.view().check_laws() {
+        panic!("at end: {behind}");
+    }
+}
+
 #[test]
 fn the_first_kalshi_fill_is_explained_by_its_principal_and_fee_and_the_pool_stays_established() {
     let mut fold = Fold::declared().expect("checked-in declarations");
     fold.load_default_venue_terms()
         .expect("published declarations and their documents");
-    for envelope in &records() {
-        let _ = fold.take(envelope);
-        // The law's stepped state is the law over each ledger, after every record.
-        if let Err(behind) = fold.view().check_laws() {
-            panic!("at record {}: {behind}", envelope.seq.0);
-        }
-    }
+    let mut clocks = 0u64;
+    let mut prev_sig = law_signature(fold.view(), clocks);
+    step_checked(&mut fold, &records(), &mut clocks, &mut prev_sig);
     let view = fold.view();
     let (ledger, fill) = view
         .accounts()
@@ -74,6 +179,10 @@ fn the_first_kalshi_fill_is_explained_by_its_principal_and_fee_and_the_pool_stay
         view.check_pool_conservation("kalshi", &ledger.account, &ledger.asset),
         Verdict::Established { .. }
     ));
+    // As the tape recorded it, with no early page, positions are established and nothing was ever
+    // left unexplained on this account.
+    assert!(positions_established(&fold));
+    assert!(view.never_explained().is_empty());
 }
 
 /// The client id the desk entered the taking order under.
@@ -99,19 +208,6 @@ fn replace(bytes: &mut [u8], from: &[u8], to: &[u8]) -> usize {
         }
     }
     count
-}
-
-fn fold(records: &[Envelope]) -> Fold {
-    let mut fold = Fold::declared().expect("checked-in declarations");
-    fold.load_default_venue_terms()
-        .expect("published declarations and their documents");
-    for envelope in records {
-        let _ = fold.take(envelope);
-        if let Err(behind) = fold.view().check_laws() {
-            panic!("at record {}: {behind}", envelope.seq.0);
-        }
-    }
-    fold
 }
 
 fn positions_established(fold: &Fold) -> bool {
@@ -206,12 +302,12 @@ fn with_an_early_page(alter: impl Fn(&mut Vec<u8>)) -> Vec<Envelope> {
     records
 }
 
-fn through_the_fill(records: &[Envelope]) -> Vec<Envelope> {
-    records
+fn split_at_page(records: &[Envelope]) -> (&[Envelope], &[Envelope]) {
+    let idx = records
         .iter()
-        .filter(|envelope| envelope.seq.0 < PAGE_AFTER_FILL)
-        .cloned()
-        .collect()
+        .position(|envelope| envelope.seq.0 >= PAGE_AFTER_FILL)
+        .expect("the positions page after the fill");
+    records.split_at(idx)
 }
 
 #[test]
@@ -221,23 +317,25 @@ fn an_inventory_served_ahead_of_the_fills_posting_is_pending_until_the_next_one(
     // posting then arrives, and the page as the tape recorded it, received after the posting,
     // is the opening's inventory plus that posting.
     let records = with_an_early_page(|_| {});
-    let pending = fold(&through_the_fill(&records));
+    let (before, after) = split_at_page(&records);
+    let mut fold = Fold::declared().expect("checked-in declarations");
+    fold.load_default_venue_terms()
+        .expect("published declarations and their documents");
+    let mut clocks = 0u64;
+    let mut prev_sig = law_signature(fold.view(), clocks);
+    step_checked(&mut fold, before, &mut clocks, &mut prev_sig);
     assert!(
-        !positions_established(&pending),
+        !positions_established(&fold),
         "an inventory ahead of its posting leaves the positions pending"
     );
-    let resolved = fold(&records);
+    step_checked(&mut fold, after, &mut clocks, &mut prev_sig);
     assert!(
-        positions_established(&resolved),
+        positions_established(&fold),
         "the next inventory is the opening's plus the posting received before it"
     );
     // The early inventory was the opening's plus the postings received while it stood: the
     // venue stated nothing the postings never explained.
-    assert!(resolved.view().never_explained().is_empty());
-    // As the tape recorded it, with no early page, nothing was ever pending on this account.
-    let recorded = fold(&self::records());
-    assert!(positions_established(&recorded));
-    assert!(recorded.view().never_explained().is_empty());
+    assert!(fold.view().never_explained().is_empty());
 }
 
 #[test]
@@ -264,10 +362,17 @@ fn an_inventory_no_posting_ever_explains_stays_named_once_a_later_one_is_explain
         })
         .map(|intent| records[intent + 2].seq.0)
         .expect("the early page");
-    assert!(!positions_established(&fold(&through_the_fill(&records))));
-    let resolved = fold(&records);
-    assert!(positions_established(&resolved));
-    let never = resolved.view().never_explained();
+    let (before, after) = split_at_page(&records);
+    let mut fold = Fold::declared().expect("checked-in declarations");
+    fold.load_default_venue_terms()
+        .expect("published declarations and their documents");
+    let mut clocks = 0u64;
+    let mut prev_sig = law_signature(fold.view(), clocks);
+    step_checked(&mut fold, before, &mut clocks, &mut prev_sig);
+    assert!(!positions_established(&fold));
+    step_checked(&mut fold, after, &mut clocks, &mut prev_sig);
+    assert!(positions_established(&fold));
+    let never = fold.view().never_explained();
     assert!(
         never
             .iter()

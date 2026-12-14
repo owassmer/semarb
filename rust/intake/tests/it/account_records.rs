@@ -147,12 +147,100 @@ fn assert_step_costs_bounded(
     }
 }
 
+#[derive(PartialEq, Eq)]
+struct CashSig {
+    postings: usize,
+    statements: usize,
+    fills: usize,
+    orders: usize,
+    claims: usize,
+    posting_terms: usize,
+    posting_inputs: usize,
+    order_fee_inputs: usize,
+    execution_postings: usize,
+    separate_commissions: usize,
+    conflicts: usize,
+    law_derived: u64,
+    claims_derived: u64,
+}
+
+#[derive(PartialEq, Eq)]
+struct PosSig {
+    positions: usize,
+    postings: usize,
+    snapshots: usize,
+    inputs: usize,
+    terms: usize,
+    inventory_cut: Option<u64>,
+    law_derived: u64,
+}
+
+#[derive(PartialEq, Eq)]
+struct LawSignature {
+    open_reserves: usize,
+    clocks: u64,
+    has_word: bool,
+    cash: Vec<CashSig>,
+    pos: Vec<PosSig>,
+}
+
+/// Snapshot of every record count and state version read by `CashLaw`, `PositionLaw`, and
+/// `Claims`. Whenever an envelope leaves this signature identical, `check_laws_current()` checks
+/// O(1) currency without re-deriving unchanged ledgers; every envelope that mutates any account,
+/// position, order, clock, or word runs full step-vs-derive `check_laws()`.
+fn law_signature(view: &View, clocks: u64) -> LawSignature {
+    let cash = view
+        .accounts()
+        .values()
+        .map(|l| CashSig {
+            postings: l.postings.len(),
+            statements: l.cash_attestations.len(),
+            fills: l.fills.len(),
+            orders: l.orders.len(),
+            claims: l.settlement_claims.len(),
+            posting_terms: l.posting_terms.len(),
+            posting_inputs: l.posting_inputs.len(),
+            order_fee_inputs: l.order_fee_inputs.len(),
+            execution_postings: l.execution_postings.len(),
+            separate_commissions: l.separate_commissions.len(),
+            conflicts: l.conflicts.len(),
+            law_derived: l.law.derived,
+            claims_derived: l.claims.derived,
+        })
+        .collect();
+    let pos = view
+        .accounts()
+        .values()
+        .map(|l| (&l.origin, &l.account))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter_map(|(o, a)| view.account_positions(o, a))
+        .map(|p| PosSig {
+            positions: p.positions.len(),
+            postings: p.positions.values().map(|pos| pos.postings.len()).sum(),
+            snapshots: p.snapshots.len(),
+            inputs: p.posting_inputs.len(),
+            terms: p.posting_terms.len(),
+            inventory_cut: p.inventory_cut,
+            law_derived: p.law.derived,
+        })
+        .collect();
+    LawSignature {
+        open_reserves: view.open_reserves().len(),
+        clocks,
+        has_word: view.word().is_some(),
+        cash,
+        pos,
+    }
+}
+
 fn fold_checked(name: &str) -> (Fold, u64) {
     let records = load_records(name);
     let mut clocks = 0u64;
     let mut fold = Fold::declared().expect("checked-in declarations");
     fold.load_default_venue_terms()
         .expect("published declarations and their documents");
+    let mut prev_sig = law_signature(fold.view(), clocks);
     for envelope in &records {
         let outcome = fold.take(envelope);
         for event in &outcome.events {
@@ -160,9 +248,18 @@ fn fold_checked(name: &str) -> (Fold, u64) {
                 clocks += 1;
             }
         }
-        if let Err(behind) = fold.view().check_laws() {
+        let sig = law_signature(fold.view(), clocks);
+        if sig != prev_sig {
+            if let Err(behind) = fold.view().check_laws() {
+                panic!("{name} at record {}: {behind}", envelope.seq.0);
+            }
+            prev_sig = sig;
+        } else if let Err(behind) = fold.view().check_laws_current() {
             panic!("{name} at record {}: {behind}", envelope.seq.0);
         }
+    }
+    if let Err(behind) = fold.view().check_laws() {
+        panic!("{name} at end: {behind}");
     }
     let never: Vec<(String, Option<String>, u64)> = fold
         .view()
@@ -192,6 +289,7 @@ fn pmus_0536z_resting_order_and_redelivered_history_step_without_deriving() {
     let mut clocks = 0u64;
     let mut clocks_before_order = 0u64;
     let mut before_order: Option<(u64, u64, u64)> = None;
+    let mut prev_sig = law_signature(fold.view(), clocks);
     for envelope in &records {
         // Record stepped-law derivation counts right before the resting PMUS order at 40,353,575
         // so we assert bounded cost specifically across the 15-page post-order redelivery burst
@@ -217,9 +315,18 @@ fn pmus_0536z_resting_order_and_redelivered_history_step_without_deriving() {
                 clocks += 1;
             }
         }
-        if let Err(behind) = fold.view().check_laws() {
+        let sig = law_signature(fold.view(), clocks);
+        if sig != prev_sig {
+            if let Err(behind) = fold.view().check_laws() {
+                panic!("{PMUS_RESTING_WEDGE} at record {}: {behind}", envelope.seq.0);
+            }
+            prev_sig = sig;
+        } else if let Err(behind) = fold.view().check_laws_current() {
             panic!("{PMUS_RESTING_WEDGE} at record {}: {behind}", envelope.seq.0);
         }
+    }
+    if let Err(behind) = fold.view().check_laws() {
+        panic!("{PMUS_RESTING_WEDGE} at end: {behind}");
     }
     let view = fold.view();
     assert!(view.never_explained().is_empty());
