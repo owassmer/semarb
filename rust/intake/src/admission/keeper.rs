@@ -2,7 +2,6 @@
 //! of collateral are distinct facts. Report each physical witness, including
 //! when an already verified statement does not reach the current balance.
 use exact::certificate::Verdict;
-use exact::name::Asset;
 use serde_json::{json, Value};
 use view::{state::KeeperCoverage, AccountLedger, View};
 
@@ -50,149 +49,12 @@ impl<'a> Evidence<'a> {
     }
 }
 
-/// Unit-scoped status for the ordinary selector. Counts, never account
-/// names, balances, stamps or document addresses. Admission repeats the
-/// same check at each custody cut; this is not a cached permission.
-#[derive(Default, serde::Serialize)]
-pub struct KeeperCounts {
-    pools: usize,
-    eligible: usize,
-    production: usize,
-    total_covered: usize,
-    available_covered: usize,
-    inventory_covered: usize,
-    holds_covered: usize,
-    conserved: usize,
-}
-pub struct FundingEvidence(std::collections::BTreeMap<view::Key, KeeperCounts>);
-impl FundingEvidence {
-    pub fn at(view: &View) -> Self {
-        let mut units = std::collections::BTreeMap::<_, KeeperCounts>::new();
-        for ledger in view.accounts().values() {
-            let e = Evidence::at(view, ledger, view.cut_u64());
-            let production = super::production(view, ledger);
-            let conserved = conserved(view, ledger);
-            let totals = units
-                .entry(view::scoped_key(ledger.asset.id()))
-                .or_default();
-            totals.pools += 1;
-            totals.production += usize::from(production.is_ok());
-            totals.conserved += usize::from(conserved);
-            totals.eligible += usize::from(check(view, ledger, view.cut_u64()).is_ok());
-            totals.total_covered += usize::from(e.coverage.total.is_some());
-            totals.available_covered += usize::from(e.coverage.available.is_some());
-            totals.inventory_covered += usize::from(e.coverage.inventory.is_some());
-            totals.holds_covered +=
-                usize::from(ledger.attested_hold.is_none() || e.coverage.hold.is_some());
-        }
-        Self(units)
-    }
-    pub fn counts(&self, domain: &crate::forecast::NativeDomain) -> KeeperCounts {
-        let mut out = KeeperCounts::default();
-        for (asset, k) in &self.0 {
-            if domain.factors.iter().any(|f| &f.asset == asset) {
-                out.pools += k.pools;
-                out.eligible += k.eligible;
-                out.production += k.production;
-                out.conserved += k.conserved;
-                out.total_covered += k.total_covered;
-                out.available_covered += k.available_covered;
-                out.inventory_covered += k.inventory_covered;
-                out.holds_covered += k.holds_covered;
-            }
-        }
-        out
-    }
-}
 fn conserved(view: &View, ledger: &AccountLedger) -> bool {
     matches!(
         view.check_account_conservation(&ledger.origin, &ledger.account),
         Verdict::Established { .. }
     )
 }
-pub(super) struct Component<'a> {
-    pub root: &'a AccountLedger,
-    pub members: Vec<&'a AccountLedger>,
-}
-
-pub(super) fn check<'a>(
-    view: &'a View,
-    ledger: &'a AccountLedger,
-    cut: u64,
-) -> Result<Component<'a>, String> {
-    if let Some(why) = Evidence::at(view, ledger, cut).required().next() {
-        return Err(format!("native keeper requires {why}"));
-    }
-    let members = view.funding_component(&ledger.origin, &ledger.account, &ledger.asset)?;
-    for member in &members {
-        super::production(view, member)?;
-    }
-    Ok(Component {
-        root: ledger,
-        members,
-    })
-}
-
-pub(super) fn components<'a>(view: &'a View, asset: &Asset) -> Result<Vec<Component<'a>>, String> {
-    let mut basis = Vec::new();
-    for ledger in view.accounts().values().filter(|l| l.asset == *asset) {
-        if let Ok(component) = check(view, ledger, view.cut_u64()) {
-            basis.push(component);
-        }
-    }
-    if basis.is_empty() {
-        return Err("no covered production pool for this unit".into());
-    }
-    Ok(basis)
-}
-
-/// The common cash basis for the action and its hold comparator. Account
-/// conservation includes the keeper's other units and its complete inventory.
-/// An incomplete account cannot contribute cash. Its existing commitments
-/// still participate in the independent, desk-wide allocation check.
-pub fn funding_basis<'a>(view: &'a View, asset: &Asset) -> Result<Vec<&'a AccountLedger>, String> {
-    Ok(components(view, asset)?
-        .into_iter()
-        .map(|c| c.root)
-        .collect())
-}
-
-/// Bind both sides of the comparison to the same physical keeper reports.
-/// A member disappearing on a later cut is as material as a new member.
-pub fn funding_basis_sha256(view: &View, asset: &Asset) -> Result<[u8; 32], String> {
-    fingerprint(view, asset, &components(view, asset)?)
-}
-
-pub(super) fn fingerprint(
-    view: &View,
-    asset: &Asset,
-    basis: &[Component<'_>],
-) -> Result<[u8; 32], String> {
-    let mut rows = Vec::with_capacity(basis.len());
-    for component in basis {
-        let mut members = Vec::new();
-        for member in &component.members {
-            let coverage = view.keeper_coverage(&member.origin, &member.account, &member.asset);
-            members.push((
-                &member.origin,
-                &member.account,
-                view::scoped_key(member.asset.id()),
-                coverage.total,
-                coverage.available,
-                coverage.hold,
-                coverage.net_liquidation,
-                coverage.inventory,
-                view.opening(member),
-                &member.recourse,
-            ));
-        }
-        rows.push((&component.root.origin, &component.root.account, members));
-    }
-    let bytes = serde_json::to_vec(&("funding-basis-v3", view::scoped_key(asset.id()), rows))
-        .map_err(|e| e.to_string())?;
-    Ok(tape::blob::sha256_bytes(&bytes))
-}
-
 fn delivery(w: &view::state::keeper::Window) -> Value {
     json!({"began":w.began,"run":w.run_id,"stream":w.stream,"roster":w.roster.seq,"request":w.request.seq,"request_id":w.id,"end":w.end.seq,"wall_ns":[w.request.stamp.wall_ns,w.end.stamp.wall_ns],"monotonic_ns":[w.request.stamp.monotonic_ns,w.end.stamp.monotonic_ns]})
 }
@@ -280,7 +142,11 @@ pub fn keeper_receipt(view: &View, ledger: &AccountLedger) -> Value {
             "from_ns":span.from_ns, "through_ns":span.through_ns})
         });
     json!({"cut":evidence.cut,"production":production,"conserved":conserved,
-        "funding_check":check(view, ledger, evidence.cut).map(|c| c.members.len()),
+        "funding_check":match view.check_funded(&ledger.origin, &ledger.account, &ledger.asset, &exact::num::Q::zero()) {
+            exact::funding::Funded::Admits { .. } => "admits",
+            exact::funding::Funded::Short { .. } => "short",
+            exact::funding::Funded::Invalid { .. } => "invalid",
+        },
         "reported_not_coverage":{"summary":summary,"positions":position,"executions":executions,"hypotheticals":previews,"conditional_fill_fees":conditional,
             "physical_quote_and_base_receipts":view.physical_delivery(ledger)},
         "history":{"custody":view.custody_start(&ledger.origin).map(|(cut, _)| cut),"opening":view.opening(ledger),"empty_execution_inquiries":activity},
