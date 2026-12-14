@@ -454,12 +454,20 @@ fn cancel_endpoint<'a>(
     cfg: &'a view::OrderEndpointConfig,
     order_id: &str,
 ) -> Result<(&'a str, String, Value), String> {
-    if order_id.is_empty()
-        || matches!(order_id, "." | "..")
-        || !order_id
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b'~'))
-    {
+    // Over HTTP the id becomes a segment of the request's path, so it must be one. Over a broker
+    // session it only rides in the target, which the gate reads back up to its first `/`, and
+    // the cancel goes by the address the session gave the order (an IBKR identity is
+    // `perm:<id>` or `api:<client>:<id>`).
+    let addressable = match cfg.transport {
+        view::OrderTransport::Http1Tls => {
+            !matches!(order_id, "." | "..")
+                && order_id
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b'~'))
+        }
+        view::OrderTransport::TwsProto => !order_id.bytes().any(|c| c == b'/'),
+    };
+    if order_id.is_empty() || !addressable {
         return Err("order ID cannot be encoded as a single path segment".into());
     }
     let submit = cfg
@@ -1058,6 +1066,43 @@ pub fn decode_order_wire(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn order_protocol(transport: view::OrderTransport, submit: (&str, &str), cancel: (&str, &str)) -> view::OrderEndpointConfig {
+        let rule = |(method, path): (&str, &str), is_cancel| view::OrderEndpointRule {
+            method: method.to_owned(),
+            path: path.to_owned(),
+            is_cancel,
+            allowed_query_keys: Vec::new(),
+        };
+        view::OrderEndpointConfig {
+            transport,
+            default_host: "venue.example".to_owned(),
+            ack_channel: None,
+            idempotency_body_keys: Vec::new(),
+            endpoints: vec![rule(submit, false), rule(cancel, true)],
+        }
+    }
+
+    #[test]
+    fn a_broker_session_cancels_by_its_own_order_identity_and_a_path_only_by_a_segment() {
+        // IBKR's session names an order perm:<id> or api:<client>:<id>; the cancel's target
+        // carries it to the gate, which reads it back up to the first `/`.
+        let tws = order_protocol(view::OrderTransport::TwsProto, ("TWS", "PlaceOrder"), ("TWS", "CancelOrder/{id}"));
+        for id in ["perm:1234567", "api:8720:1"] {
+            let (method, target, body) = cancel_endpoint(&tws, id).expect("a broker identity cancels");
+            assert_eq!((method, target.as_str(), body), ("TWS", format!("CancelOrder/{id}").as_str(), Value::Null));
+        }
+        for refused in ["", "perm:1/2"] {
+            assert!(cancel_endpoint(&tws, refused).is_err(), "{refused:?} cannot be read back");
+        }
+        // Over HTTP the id is a segment of the request path, so a colon or a slash is refused.
+        let http = order_protocol(view::OrderTransport::Http1Tls, ("POST", "/orders"), ("DELETE", "/orders/{id}"));
+        let (method, target, _) = cancel_endpoint(&http, "abc-123").expect("a path segment cancels");
+        assert_eq!((method, target.as_str()), ("DELETE", "/orders/abc-123"));
+        for refused in ["perm:1", "a/b", "..", ""] {
+            assert!(cancel_endpoint(&http, refused).is_err(), "{refused:?} is no path segment");
+        }
+    }
     use exact::name::{Agreement, Quantity, Scoped, Source};
     use exact::schema::Param;
     use std::path::Path;

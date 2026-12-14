@@ -275,7 +275,7 @@ enum Staged {
     /// this run rather than the tape holding it from before.
     Receipt {
         env: Arc<Envelope>,
-        sessioned: Sessioned,
+        sessioned: Box<Sessioned>,
         live: bool,
     },
     /// A read was asked: the fold collects it.
@@ -328,7 +328,7 @@ fn follow(
                     sessioned,
                     live,
                 }) => {
-                    let step = match publisher.take_sessioned(&env, sessioned) {
+                    let step = match publisher.take_sessioned(&env, *sessioned) {
                         Ok(step) => step,
                         Err(err) => break Err(format!("publish {:?}: {err}", env.seq)),
                     };
@@ -389,7 +389,7 @@ fn read_ahead(
         let Some((env, pending, live)) = window.pop_front() else {
             break;
         };
-        let sessioned = session.take(&env, false, pending.wait());
+        let sessioned = Box::new(session.take(&env, false, pending.wait()));
         if staged.send(Staged::Receipt { env, sessioned, live }).is_err() {
             return Ok(());
         }
@@ -414,7 +414,7 @@ fn read_ahead(
             }
         }
         if let Some((env, pending, live)) = window.pop_front() {
-            let sessioned = session.take(&env, false, pending.wait());
+            let sessioned = Box::new(session.take(&env, false, pending.wait()));
             if staged.send(Staged::Receipt { env, sessioned, live }).is_err() {
                 return Ok(());
             }
