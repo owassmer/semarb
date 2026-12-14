@@ -418,6 +418,73 @@ def parse_nextest_log(log_path: Path) -> dict[str, Any]:
     }
 
 
+# Every Cargo target the runner's jobs build in. The pre-warm's own (/fast/ci-prewarm) is repaired
+# by the pre-warm, under its lock.
+CI_TARGET_DIRS = ("ci-release", "ci-release-test", "ci-test", "ci-clippy", "ci-formal")
+# Directories of a Cargo target that hold no unit fingerprints, so the scan never walks them.
+_NOT_UNITS = {"out", "deps", "incremental", "examples", ".fingerprint", "cargo-timings", "doc", "tmp", "lib", "package"}
+
+
+def _newest_mtime_ns(directory: Path) -> int:
+    """The newest mtime of the files directly in `directory`: where rustc writes a unit's outputs
+    and Cargo its fingerprint (a build script's own tree below `out/` is not walked)."""
+    newest = 0
+    try:
+        entries = list(os.scandir(directory))
+    except OSError:
+        return 0
+    for entry in entries:
+        try:
+            if entry.is_file(follow_symlinks=False):
+                newest = max(newest, entry.stat(follow_symlinks=False).st_mtime_ns)
+        except OSError:
+            continue
+    return newest
+
+
+def torn_units(target_root: Path) -> list[Path]:
+    """Units of a Cargo target whose compile was killed between writing its outputs and its
+    fingerprint: an output newer than every file of the unit's fingerprint.
+
+    Cargo writes a unit's fingerprint after its outputs. A compile killed in between (a lane
+    stopped because another went red, an OOM kill, a reboot) leaves new outputs beside the old
+    fingerprint, such as a new .rmeta beside the old .rlib. A later tree whose sources match that
+    fingerprint takes the unit as fresh, and its dependents fail: E0464, two candidates for one
+    crate (exact, 07:14Z on 14 Dec, after 56b1c7f9's gate was stopped at 7 s while compiling it).
+    """
+    torn: list[Path] = []
+    if not target_root.is_dir():
+        return torn
+    for dirpath, dirnames, _filenames in os.walk(target_root):
+        here = Path(dirpath)
+        if "fingerprint" in dirnames and "out" in dirnames:
+            fingerprint = _newest_mtime_ns(here / "fingerprint")
+            if _newest_mtime_ns(here / "out") > fingerprint:
+                torn.append(here)
+            dirnames[:] = []
+            continue
+        dirnames[:] = [d for d in dirnames if d not in _NOT_UNITS]
+    return torn
+
+
+REPAIRS_LOG = CI_ROOT / "repairs.jsonl"
+
+
+def repair_torn_units(target_roots: list[Path]) -> list[str]:
+    """Remove every torn unit (`torn_units`) of these targets, so Cargo builds it again, and log
+    each. Run when no build is writing them: by the runner before each job, under its lock."""
+    removed: list[str] = []
+    for root in target_roots:
+        for unit in torn_units(root):
+            shutil.rmtree(unit, ignore_errors=True)
+            removed.append(str(unit))
+    if removed:
+        REPAIRS_LOG.parent.mkdir(parents=True, exist_ok=True)
+        with REPAIRS_LOG.open("a", encoding="utf-8") as log:
+            log.write(json.dumps({"at_utc": utc_now(), "removed": removed}, sort_keys=True) + "\n")
+    return removed
+
+
 def stop_sccache_server(path_env: str) -> None:
     """Stop the sccache server, so that a job's server never outlives the job.
 
@@ -826,6 +893,9 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
     t_total = monotonic_ms()
     log_dir = LOGS_ROOT / sha[:12] / mode
     log_dir.mkdir(parents=True, exist_ok=True)
+    # A compile an earlier gate's stop killed (a batch's bisection runs several gates in a row)
+    # must not reach this one's tree as fresh.
+    repaired = repair_torn_units([FAST_ROOT / name for name in CI_TARGET_DIRS])
 
     checkout = checkout_commit(sha, log_dir)
     if not checkout.get("ok"):
@@ -904,6 +974,7 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
                 "load_start": load_start,
                 "load_end": Path("/proc/loadavg").read_text(encoding="utf-8").strip() if Path("/proc/loadavg").is_file() else "",
                 "checkout_ms": checkout["elapsed_ms"],
+                "repaired_torn_units": repaired,
                 "lake_build": checkout.get("lake_build", {}),
                 "published_bins": published_bins,
                 "lanes": gate_lanes,
@@ -1204,6 +1275,7 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
             "load_start": load_start,
             "load_end": Path("/proc/loadavg").read_text(encoding="utf-8").strip() if Path("/proc/loadavg").is_file() else "",
             "checkout_ms": checkout["elapsed_ms"],
+            "repaired_torn_units": repaired,
             "lake_build": checkout.get("lake_build", {}),
             "lanes": lanes,
             **{k: v for k, v in outcome.items() if k != "exit_code"},
@@ -1999,6 +2071,7 @@ def prewarm_one(job: dict[str, Any], tip: str) -> dict[str, Any]:
         atomic_write_json(record_path, record)
         return record
     ensure_ssd_work_and_ram_lake(PREWARM_WT)
+    repair_torn_units([PREWARM_TARGET])
     lake_build = select_lake_build_dir(PREWARM_WT, FAST_LAKE_BUILDS)
     path_env = build_tool_path()
     _, rustflags = base_rustflags(PREWARM_WT, path_env)

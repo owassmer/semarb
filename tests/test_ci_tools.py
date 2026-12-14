@@ -1179,3 +1179,53 @@ def test_a_submission_is_filed_under_the_branch_it_submits_not_the_one_checked_o
     assert ci.detect_submitter(repo, first[:12]) == "detached@semarb-liesma"
     runner = _load("ci_runner")
     assert runner.branch_of({"submitted_by": ci.detect_submitter(repo, first)}) == ""
+
+
+def test_a_unit_whose_compile_was_killed_between_its_outputs_and_its_fingerprint_is_rebuilt(
+    tmp_path: Path, monkeypatch
+) -> None:
+    runner = _load("ci_runner")
+    monkeypatch.setattr(runner, "REPAIRS_LOG", tmp_path / "repairs.jsonl")
+    target = tmp_path / "ci-release"
+    t0 = 1_797_000_000_000_000_000
+
+    def unit(rel: str, fingerprint_ns: int, outputs: dict) -> Path:
+        u = target / rel
+        (u / "fingerprint").mkdir(parents=True)
+        (u / "out").mkdir()
+        for name in ("dep-lib-exact", "lib-exact", "lib-exact.json"):
+            f = u / "fingerprint" / name
+            f.write_text("fp", encoding="utf-8")
+            os.utime(f, ns=(fingerprint_ns, fingerprint_ns))
+        for name, ns in outputs.items():
+            f = u / "out" / name
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text("out", encoding="utf-8")
+            os.utime(f, ns=(ns, ns))
+        return u
+
+    s = 1_000_000_000
+    # A compile stopped after rustc wrote the new .rmeta and before the .rlib and the fingerprint:
+    # the shape 56b1c7f9's stopped gate left for exact on 14 Dec, 07:12Z.
+    torn = unit("xtask-cache/gate-test/release/build/exact/cb9ba3aa4edadae2", t0, {
+        "libexact-cb9ba3aa4edadae2.rlib": t0 - 60 * s,
+        "libexact-cb9ba3aa4edadae2.rmeta": t0 + 20 * s,
+    })
+    # A completed compile: Cargo wrote the fingerprint after the outputs.
+    whole = unit("release/build/exact/1111111111111111", t0 + 5 * s, {
+        "libexact-1111111111111111.rmeta": t0,
+        "libexact-1111111111111111.rlib": t0 + 3 * s,
+    })
+    # A build script's own tree below out/ (written by the script, before its fingerprint too,
+    # but at any depth) is not a unit output.
+    script = unit("release/build/aws-lc-sys/2222222222222222", t0, {"include/openssl/aes.h": t0 + 99 * s})
+    # Directories that hold no units are not walked.
+    (target / "release" / "deps" / "x" / "fingerprint").mkdir(parents=True)
+    (target / "release" / "deps" / "x" / "out").mkdir()
+
+    assert runner.torn_units(target) == [torn]
+    assert runner.repair_torn_units([target, tmp_path / "absent"]) == [str(torn)]
+    assert not torn.exists() and whole.is_dir() and script.is_dir()
+    logged = [json.loads(line) for line in (tmp_path / "repairs.jsonl").read_text().splitlines()]
+    assert logged[0]["removed"] == [str(torn)]
+    assert runner.repair_torn_units([target]) == []
