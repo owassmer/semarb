@@ -54,6 +54,11 @@ ACTIVE_JOB = CI_ROOT / "active.json"
 # The runner's own sccache server, apart from the default port (4226) that builds run by hand on
 # gate-1 share: stopping it never interrupts someone else's compile, and theirs never serves CI.
 CI_SCCACHE_PORT = "4227"
+# The reader model reading's model tests run (GLiNER2.5, model.safetensors sha256 7274094d...):
+# CI's own read-only copy, named by that digest, with SHA256SUMS for all three files. Copied from
+# /work/libertas/checkpoint and checked against gs://semarb-desk-1211-tapes/scratch/system-one/
+# gliner2.5-7274094d/. Without it those tests fail by design, as with SEMARB_PRIVATE_EVIDENCE.
+CI_TEST_READER = FAST_ROOT / "ci-models" / "gliner2.5-7274094de2e0"
 
 
 def utc_now() -> str:
@@ -124,6 +129,7 @@ def base_env(
     env["RUSTFLAGS"] = rustflags
     env["TMPDIR"] = str(tmp_dir)
     env["SEMARB_PRIVATE_EVIDENCE"] = str(Path.home() / "private-evidence")
+    env["SEMARB_TEST_READER"] = str(CI_TEST_READER)
     env["SEMARB_LEAN_THREADS"] = str(lean_threads if lean_threads is not None else min(cpus, 16))
     env["SCCACHE_SERVER_PORT"] = CI_SCCACHE_PORT
     # Freshness by content, not mtime. The runner moves one checkout between commits, so a file
