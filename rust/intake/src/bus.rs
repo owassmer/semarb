@@ -1334,7 +1334,8 @@ impl Replica {
                 | Op::BindEntry { .. }
                 | Op::RetireKeeperStream { .. }
                 | Op::KeeperDelivery(_)
-                | Op::HistoryRevision { .. } => {}
+                | Op::HistoryRevision { .. }
+                | Op::PinListing { .. } => {}
             }
         }
         self.next = *cut + 1;

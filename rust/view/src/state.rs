@@ -288,7 +288,7 @@ fn invert_canonical_code(code: &str, rule: &SharedBookMirrorRule) -> Option<Stri
 
 
 /// Official payout determination / settlement fix for a listing.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PayoutFix {
     pub listing: Agreement,
     pub value: Q,
@@ -1730,6 +1730,182 @@ impl View {
             .into_iter()
             .map(|(reg, code)| Agreement::of(Scoped::of(&reg, &code)))
             .collect()
+    }
+
+    /// Extract a complete, self-contained [`crate::custody::PinListing`] for `(origin, listing)`
+    /// from this view (used by Plane 3's catalog service and custody tests so zero translation
+    /// glue exists between Plane 3 and Plane 1). Returns `None` if `listing` is not declared.
+    pub fn extract_pin_listing(
+        &self,
+        origin: &str,
+        listing: &Agreement,
+        catalog_chain: [u8; 32],
+    ) -> Option<crate::custody::PinListing> {
+        let root_key = scoped_key(listing.id());
+        let raw = self.listings.get(&root_key)?;
+        let constituting_source = Source::of(self.names.scoped(raw.constituting_source));
+        let params: Vec<Param> = raw.params.iter().map(|p| self.names.param(p)).collect();
+        let legs: Vec<Leg> = raw.legs.iter().map(|l| self.names.leg(l)).collect();
+
+        // Walk the full transitive parent chain via FIFO BFS (same order as `Self::inherit`).
+        let mut agreements: Vec<(Agreement, Vec<Param>)> = Vec::new();
+        let mut seen_agreements: BTreeSet<Key> = BTreeSet::new();
+        let mut queue: VecDeque<Key> = VecDeque::new();
+        // Include same-agreement terms if any exist in `self.agreements`.
+        if let Some(entry) = self.agreements.get(&root_key) {
+            let own_params: Vec<Param> = entry.params.iter().map(|p| self.names.param(p)).collect();
+            for p in &own_params {
+                if let ParamValue::Agreement { agreement } = &p.value {
+                    queue.push_back(scoped_key(agreement.id()));
+                }
+            }
+            seen_agreements.insert(root_key.clone());
+            agreements.push((listing.clone(), own_params));
+        }
+        for p in &params {
+            if let ParamValue::Agreement { agreement } = &p.value {
+                queue.push_back(scoped_key(agreement.id()));
+            }
+        }
+        while let Some(pk) = queue.pop_front() {
+            if !seen_agreements.insert(pk.clone()) {
+                continue;
+            }
+            let parent_ag = Agreement::of(Scoped::of(&pk.0, &pk.1));
+            if let Some(entry) = self.agreements.get(&pk) {
+                let p_params: Vec<Param> =
+                    entry.params.iter().map(|p| self.names.param(p)).collect();
+                for p in &p_params {
+                    if let ParamValue::Agreement { agreement } = &p.value {
+                        queue.push_back(scoped_key(agreement.id()));
+                    }
+                }
+                agreements.push((parent_ag, p_params));
+            } else if let Some(parent_listing) = self.listings.get(&pk) {
+                let p_params: Vec<Param> = parent_listing
+                    .params
+                    .iter()
+                    .map(|p| self.names.param(p))
+                    .collect();
+                for p in &p_params {
+                    if let ParamValue::Agreement { agreement } = &p.value {
+                        queue.push_back(scoped_key(agreement.id()));
+                    }
+                }
+                agreements.push((parent_ag, p_params));
+            }
+        }
+
+        // Collect all cited governing sources that have active retained bytes.
+        let mut cited_source_keys: BTreeSet<Key> = BTreeSet::new();
+        cited_source_keys.insert(scoped_key(constituting_source.id()));
+        for p in params
+            .iter()
+            .chain(agreements.iter().flat_map(|(_, ps)| ps.iter()))
+        {
+            if let ParamValue::Source { source } = &p.value {
+                cited_source_keys.insert(scoped_key(source.id()));
+            }
+        }
+        let mut sources = Vec::new();
+        for sk in cited_source_keys {
+            let Some(lineage) = self.source_lineages.get(&sk) else {
+                continue;
+            };
+            let Some(rev) = lineage.revisions.get(lineage.active_index) else {
+                continue;
+            };
+            let Some(doc) = &rev.body else {
+                continue;
+            };
+            sources.push(crate::custody::PinnedSource {
+                source: rev.version.source.clone(),
+                digest: rev.version.digest.clone(),
+                content_type: rev.content_type.clone(),
+                version_tag: rev.version_tag.clone(),
+                published_at: rev.published_at.clone(),
+                effective_at: rev.effective_at.clone(),
+                body: doc.bytes().to_vec(),
+            });
+        }
+
+        let lifecycle = self
+            .lifecycle_signals
+            .get(&root_key)
+            .and_then(|records| records.last().cloned());
+        let payout_fix = self.payout_fixes.get(&root_key).cloned();
+        let settlement_finalized = payout_fix.as_ref().is_some_and(|f| !f.preliminary);
+
+        Some(crate::custody::PinListing {
+            origin: origin.to_owned(),
+            listing: listing.clone(),
+            constituting_source,
+            params,
+            legs,
+            agreements,
+            sources,
+            lifecycle,
+            payout_fix,
+            settlement_finalized,
+            catalog_cut: self.cut_u64(),
+            catalog_chain,
+        })
+    }
+
+    /// Check whether applying `pin` to this view conflicts with any already-held declaration,
+    /// parent agreement parameter, or final determination.
+    ///
+    /// Exact restatements and additive/monotone lifecycle or determination re-pins pass (`Ok(())`);
+    /// conflicting restatements of `constituting_source`, `legs`, existing parameters, or final
+    /// determinations fail closed.
+    pub fn check_pin_conflicts(
+        &self,
+        pin: &crate::custody::PinListing,
+    ) -> Result<(), &'static str> {
+        let root_key = scoped_key(pin.listing.id());
+        if let Some(existing) = self.listings.get(&root_key) {
+            let existing_src = Source::of(self.names.scoped(existing.constituting_source));
+            if existing_src != pin.constituting_source {
+                return Err("pin_listing_conflicting_constituting_source");
+            }
+            let existing_legs: Vec<Leg> =
+                existing.legs.iter().map(|l| self.names.leg(l)).collect();
+            if !existing_legs.is_empty() && !pin.legs.is_empty() && existing_legs != pin.legs {
+                return Err("pin_listing_conflicting_legs");
+            }
+            for incoming in &pin.params {
+                for current in &existing.params {
+                    let cur = self.names.param(current);
+                    if cur.quantity == incoming.quantity && cur.value != incoming.value {
+                        return Err("pin_listing_conflicting_listing_param");
+                    }
+                }
+            }
+        }
+        for (agreement, incoming_params) in &pin.agreements {
+            let key = scoped_key(agreement.id());
+            if let Some(existing) = self.agreements.get(&key) {
+                for incoming in incoming_params {
+                    for current in &existing.params {
+                        let cur = self.names.param(current);
+                        if cur.quantity == incoming.quantity && cur.value != incoming.value {
+                            return Err("pin_listing_conflicting_agreement_param");
+                        }
+                    }
+                }
+            }
+        }
+        if let (Some(existing_pf), Some(incoming_pf)) =
+            (self.payout_fixes.get(&root_key), &pin.payout_fix)
+        {
+            if !existing_pf.preliminary
+                && !incoming_pf.preliminary
+                && (existing_pf.value != incoming_pf.value || existing_pf.unit != incoming_pf.unit)
+            {
+                return Err("pin_listing_conflicting_final_payout_fix");
+            }
+        }
+        Ok(())
     }
 
     /// Every `(origin, listing)` referenced by our accounts, positions, fills, orders, settlement

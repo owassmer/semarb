@@ -172,7 +172,8 @@ impl Cells {
                 | Op::BindEntry { .. }
                 | Op::RetireKeeperStream { .. }
                 | Op::KeeperDelivery(_)
-                | Op::HistoryRevision { .. } => {}
+                | Op::HistoryRevision { .. }
+                | Op::PinListing { .. } => {}
             }
         }
     }

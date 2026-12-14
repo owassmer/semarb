@@ -166,6 +166,10 @@ pub enum Op {
         id: String,
         sources: Vec<SourceVersion>,
     },
+    /// `View::pin_listing`: pin `agreement` (a listing or its parent agreement) so Plane 1
+    /// Custody keeps its declaration, terms, lifecycle, determination, and settlement across both
+    /// live folds and step replicas.
+    PinListing { agreement: Agreement },
 }
 
 impl Op {
@@ -185,7 +189,8 @@ impl Op {
             | Op::BindEntry { .. }
             | Op::RetireKeeperStream { .. }
             | Op::KeeperDelivery(_)
-            | Op::HistoryRevision { .. } => None,
+            | Op::HistoryRevision { .. }
+            | Op::PinListing { .. } => None,
         }
     }
 
@@ -211,7 +216,8 @@ impl Op {
             | Op::BindEntry { .. }
             | Op::RetireKeeperStream { .. }
             | Op::KeeperDelivery(_)
-            | Op::HistoryRevision { .. } => false,
+            | Op::HistoryRevision { .. }
+            | Op::PinListing { .. } => false,
         }
     }
 }
@@ -278,6 +284,10 @@ impl View {
             Op::KeeperDelivery(delivery) => self.record_keeper_delivery(delivery.clone()),
             Op::HistoryRevision { stream, id, sources } => {
                 self.record_history_revision(stream.clone(), id.clone(), sources.clone())
+            }
+            Op::PinListing { agreement } => {
+                self.advance(cut, stamp);
+                self.pin_listing(agreement);
             }
         }
     }

@@ -10,7 +10,8 @@
     "keeper/designation": "capture.keeper_designation",
     "order/verifier": "capture.order_verifier",
     "order/transport": "capture.order_transport",
-    "order/entry-receipt": "capture.order_entry_receipt"
+    "order/entry-receipt": "capture.order_entry_receipt",
+    "custody/pin-listing": "capture.custody_pin_listing"
   },
   "planes": {
     "frames": {
@@ -20,7 +21,8 @@
       "keeper/designation": "custody",
       "order/verifier": "custody",
       "order/transport": "custody",
-      "order/entry-receipt": "custody"
+      "order/entry-receipt": "custody",
+      "custody/pin-listing": ["custody", "catalog"]
     },
     "named": {
       "session/environment": {"origin": "origin", "channel": "channel"},

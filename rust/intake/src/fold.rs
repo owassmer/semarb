@@ -552,6 +552,7 @@ impl Session {
                         CaptureRecord::OrderTransport
                             | CaptureRecord::OrderVerifier
                             | CaptureRecord::OrderEntryReceipt
+                            | CaptureRecord::CustodyPinListing
                             | CaptureRecord::RuntimeLatency
                             | CaptureRecord::KeeperDesignation
                             | CaptureRecord::SessionEnvironment
@@ -1591,6 +1592,30 @@ impl Fold {
                                         advance(&mut self.folded.view, &mut self.ops, cut, stamp);
                                     }
                                     events.push(event);
+                                }
+                                Err(reason) => {
+                                    advance(&mut self.folded.view, &mut self.ops, cut, stamp);
+                                    stats.errors += 1;
+                                    decode_error = Some(DecodeError::new(origin, channel, reason));
+                                }
+                            }
+                        } else if own == Some(CaptureRecord::CustodyPinListing) {
+                            match crate::pin::accept(&mut self.folded, &mut self.ops, env) {
+                                Ok(mut pinned) => {
+                                    let compiled =
+                                        codec::accounting::compile_pending(&self.folded.view);
+                                    for event in &compiled {
+                                        if keep(event)
+                                            && (!self.folded.view.is_custody_only()
+                                                || self.folded.view.keeps_in_custody(event))
+                                        {
+                                            apply(&mut self.folded, &mut self.ops, cut, stamp, event);
+                                        }
+                                    }
+                                    pinned.extend(compiled);
+                                    stats.events +=
+                                        u64::try_from(pinned.len()).expect("len fits u64");
+                                    events.extend(pinned);
                                 }
                                 Err(reason) => {
                                     advance(&mut self.folded.view, &mut self.ops, cut, stamp);

@@ -69,6 +69,8 @@ pub enum CaptureRecord {
     OrderTransport,
     /// The entry receipt binding an order's reply to its intent.
     OrderEntryReceipt,
+    /// A durable Plane 1 Custody listing pin (`capture:custody/pin-listing`).
+    CustodyPinListing,
 }
 
 impl CaptureRecord {
@@ -83,6 +85,7 @@ impl CaptureRecord {
             "order_verifier" => Self::OrderVerifier,
             "order_transport" => Self::OrderTransport,
             "order_entry_receipt" => Self::OrderEntryReceipt,
+            "custody_pin_listing" => Self::CustodyPinListing,
             _ => return None,
         })
     }
@@ -98,6 +101,7 @@ impl CaptureRecord {
             Self::OrderVerifier => "order_verifier",
             Self::OrderTransport => "order_transport",
             Self::OrderEntryReceipt => "order_entry_receipt",
+            Self::CustodyPinListing => "custody_pin_listing",
         }
     }
 }

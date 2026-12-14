@@ -886,7 +886,8 @@ impl Market {
             | Op::BindEntry { .. }
             | Op::RetireKeeperStream { .. }
             | Op::KeeperDelivery(_)
-            | Op::HistoryRevision { .. } => {}
+            | Op::HistoryRevision { .. }
+            | Op::PinListing { .. } => {}
         }
     }
 
@@ -1460,7 +1461,8 @@ impl Folded {
             | Op::BindEntry { .. }
             | Op::RetireKeeperStream { .. }
             | Op::KeeperDelivery(_)
-            | Op::HistoryRevision { .. } => return self.view.apply_op(cut, stamp, op),
+            | Op::HistoryRevision { .. }
+            | Op::PinListing { .. } => return self.view.apply_op(cut, stamp, op),
         }
         let view = &self.view;
         self.market.apply_op(cut, stamp, op, |origin| view.origin_state(origin));

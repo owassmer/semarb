@@ -450,7 +450,7 @@ fn coinbase_cde_custody_mode_matches_full_fold_bounds_while_dropping_other_produ
     let req = OrderRequest {
         client_order_id: "cde-custody-buy-1".to_owned(),
         origin: "coinbase".to_owned(),
-        account: Some(fcm_account),
+        account: Some(fcm_account.clone()),
         act: Act::Enter {
             listing: cde_listing.clone(),
             intent: OrderIntent::BuyLong,
@@ -478,4 +478,43 @@ fn coinbase_cde_custody_mode_matches_full_fold_bounds_while_dropping_other_produ
         full.view().current_utc() == custody.view().current_utc(),
         "stamp parity at {last_wall}"
     );
+
+    // Also verify durable `capture:custody/pin-listing` on a zero-catalog cold custody fold
+    // produces byte-identical `wire_request` and exact `admit` bounds as the full catalog fold!
+    let cde_pin = full
+        .view()
+        .extract_pin_listing("coinbase", &cde_listing, [0x11u8; 32])
+        .expect("extract CDE PinListing");
+    let mut pin_custody = Fold::declared_custody().expect("declared_custody");
+    pin_custody
+        .load_default_venue_terms()
+        .expect("default venue terms");
+    let mut max_seq = 0u64;
+    let mut last_ts = tape::clock::Stamp { wall_ns: 0, monotonic_ns: 0 };
+    for env in &records {
+        max_seq = max_seq.max(env.seq.0);
+        last_ts = env.stamp;
+        let is_catalog = matches!(
+            &env.record,
+            tape::record::Record::Frame { origin, channel, .. }
+                if origin == "coinbase" && (channel == "rest/products" || channel == "rest/product_book")
+        );
+        if !is_catalog {
+            let _ = pin_custody.take(env);
+        }
+    }
+    let pin_out = pin_custody.take(&tape::record::Envelope {
+        seq: tape::record::Seq(max_seq + 1),
+        stamp: last_ts,
+        record: intake::pin::encode_record(&cde_pin),
+    });
+    assert!(pin_out.decode_error.is_none());
+    seed_fee_tier(&mut pin_custody, &fcm_account, stamp, "0.001", "0.00095");
+    let wire_pin = wire_request(pin_custody.folded(), &req, &local).expect("pin wire_request");
+    assert_eq!(wire_full, wire_pin);
+    let admit_pin = admit(pin_custody.folded(), &wire_pin, &local).expect("pin admit");
+    assert_eq!(admit_full.account, admit_pin.account);
+    assert!(admit_full.effective_debit == admit_pin.effective_debit);
+    assert!(admit_full.worst_debit == admit_pin.worst_debit);
+    assert!(admit_full.worst_loss == admit_pin.worst_loss);
 }

@@ -16,6 +16,7 @@ pub mod guards;
 pub mod ops;
 pub mod forecast;
 pub mod liquidity;
+pub mod pin;
 pub mod predecode;
 mod history;
 pub mod wallets;

@@ -1432,7 +1432,8 @@ impl Fold {
             | Op::LiquidityReservation { .. }
             | Op::BindEntry { .. }
             | Op::RetireKeeperStream { .. }
-            | Op::HistoryRevision { .. } => {}
+            | Op::HistoryRevision { .. }
+            | Op::PinListing { .. } => {}
             Op::KeeperDelivery(_) => {
                 self.global_terms_epoch += 1;
             }

@@ -209,7 +209,8 @@ fn touched(view: &View, transition: &Transition) -> Touched {
             | Op::RetireStreamBooks { .. }
             | Op::RetireSessionBooks
             | Op::Observation(..)
-            | Op::DecisionReceipt { .. } => continue,
+            | Op::DecisionReceipt { .. }
+            | Op::PinListing { .. } => continue,
         };
         accounts.insert((named.0.clone(), named.1.clone()));
     }

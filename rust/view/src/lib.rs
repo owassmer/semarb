@@ -5,6 +5,7 @@
 //! ordered issuer revision lineages, multi-asset windowed account ledgers, determinations,
 //! orthogonal streams/official releases/lifecycle signals/clock truths, and `--word` reserves.
 
+pub mod custody;
 pub mod market;
 pub mod encoding;
 pub mod event;
@@ -16,6 +17,7 @@ pub mod state;
 pub mod terms;
 pub mod transition;
 
+pub use custody::{CatalogReply, CatalogRequest, PinListing, PinnedSource, PIN_LISTING_CHANNEL};
 pub use event::{
     scoped_key, AccountFact, CustodyScope, DispatchOutcome, Event, LevelOp, LevelUpdate,
     LifecycleKind, OrderIntent, PositionFact, PostingOrder, RfqAction, RfqDetails,
