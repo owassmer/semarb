@@ -1,37 +1,37 @@
 {
   "locked_document": "docs/ACCEPTANCE.md",
-  "frozen_from_commit": "owen-lock-2026-12-13-custody-funding",
-  "full_document_sha256": "c4513bf3dbf76887f4eb8fb685b7ba4cf2bda4ee30c0b69dea9d6bdd8a8fc9da",
+  "frozen_from_commit": "owen-lock-2026-12-14-trading-inception",
+  "full_document_sha256": "7ca7877f2ed3b0e87cf926f6c6d6dbea49c87f62f91dce8043c225e437153b40",
   "locked_sections": [
     {
       "id": "HEADER",
       "section_marker": "# SemArb Acceptance Outcomes",
       "title": "Scope & Governance",
-      "body_sha256": "e755eac3449d37968d4bc5fb2c059a051e29c7261bc083a7d8ab0bf4cf9187f9"
+      "body_sha256": "26a19fde2898ba456e532f1a5f4c3939ce3c205eebe365b3a2cf96d380b54bb3"
     },
     {
       "id": "META_LAW",
       "section_marker": "## Universal Meta-Law & Standing Invariants",
       "title": "Universal Meta-Law & Standing Invariants (Binding on Every Stage)",
-      "body_sha256": "ff49932989692f97f57add3960f08eefe66f73855e52e5b7c68b239749f9ebcc"
+      "body_sha256": "ef4cb7598f09655846555349af9b3c4d525b91037d8af30f68ed9ba00c5ec57a"
     },
     {
       "id": "FOUNDATION_0A",
       "section_marker": "## Foundation — Stage 0 & Stage A Standing Outcomes",
       "title": "Foundation — Stage 0 & Stage A Standing Outcomes",
-      "body_sha256": "8b5a77297e835dd78663e68401f462e1b44c26ac8c214b53e7201687e405f0b8"
+      "body_sha256": "1db88cbd1851db5b0f4707903316a53a715ad7c11c9004814de88de44ffe6d6c"
     },
     {
       "id": "B1",
       "section_marker": "### B1.",
       "title": "B1. Complete Live Full-Universe Venue, Clearing, Observable-World & Primary-Source Coverage",
-      "body_sha256": "1b7d544d31f0e8e690ae2fd593880e6c7b40b59522ac82097f2e7191fb6aafb5"
+      "body_sha256": "d7ab42d756ab4a9dcf16f2e18912f6f69fabe7e3d04cec538a44f8b18fda58f9"
     },
     {
       "id": "B2",
       "section_marker": "### B2.",
       "title": "B2. Exact Real-Time Full-History-from-Inception Cash, Position & Order Reconciliation",
-      "body_sha256": "bfa17c1a5c73b35311f1aebabe0c4cc0bc5e519157a49f56739a9a21a28d2a12"
+      "body_sha256": "9e41bd86ea99eb652caacab22d81a094ae9cf4d2e532a6ec5e0a297dfd9d44d7"
     },
     {
       "id": "B3",
@@ -43,25 +43,25 @@
       "id": "C1",
       "section_marker": "### C1.",
       "title": "C1. Single Pure #![no_std] Exact Verifier & Complete Path-Wise Funding/Solvency Admission",
-      "body_sha256": "6d67b932b316913883be50924b866951ae77bdc7263bb541ab6a7920e585e8c1"
+      "body_sha256": "eeba6f110f7f3d7547ed93bcc23d50b326f876dd0bdaf75e6dac0c2552d594fe"
     },
     {
       "id": "C2",
       "section_marker": "### C2.",
       "title": "C2. Unified Whole-Universe Event-Driven Decision Engine Across All Venues, Claims & Act Kinds",
-      "body_sha256": "81e798dcad3c8b01915f665ffaf8162cdd9635be1b25956e3281ba6939febf3e"
+      "body_sha256": "0d830f6d094937d2b0402f5ee55c51189e6f508d7ca70940e6d1bbc047db5f9d"
     },
     {
       "id": "C3",
       "section_marker": "### C3.",
       "title": "C3. Live Full-Universe Shadow Measurement, Fault-Injection & Live-Venue Drills, and Authorized Live Launch",
-      "body_sha256": "a5f5d818bea595f3559c558c46cb0369afdbf62ad904aba2caa0ee79159164d3"
+      "body_sha256": "11458292406c02d97a74003ddab6026c1862651c52aea2ac2842950701d1349a"
     },
     {
       "id": "D1",
       "section_marker": "### D1.",
       "title": "D1. Full-Corpus Bidirectional Pull–Push Closure, Exact Provenance & Logarithmic-Time Routing",
-      "body_sha256": "22e40efc4712a15171f68670fa89aa747de3f633344575ed874cb2fd8f0d99fd"
+      "body_sha256": "95e98e1f91360a9caa948a6d36e839d689792a06f6a05eae235de59826798545"
     },
     {
       "id": "D2",
@@ -73,19 +73,19 @@
       "id": "D3",
       "section_marker": "### D3.",
       "title": "D3. Canonical Zero-Decode Partitions, Provenance-Stratified Credal E-Graph & Exact-Core Lowering",
-      "body_sha256": "a80fb861f4cb3b1d2bc7a0db3f06ae289201352734d610a8254b095dfcd4b926"
+      "body_sha256": "d61ac82dbaadc2a7aebfa176a6e7e35f1cd6eeb6387102fd480feb00af1061aa"
     },
     {
       "id": "D4",
       "section_marker": "### D4.",
       "title": "D4. 100%-Universe Settlement Validation, Empirical Wall Soundness & Immediate Semantic Repricing",
-      "body_sha256": "304a657ba0afc690cacade423cfb79c3dffe5a519ac94b27a43f8a3bf603d34f"
+      "body_sha256": "f1afcea55be2c36b271c714b82ba1ff2f1f36cc57fc4a2aea2fa8776387d800a"
     },
     {
       "id": "E1",
       "section_marker": "### E1.",
       "title": "E1. Equivariant, Causally Isolated, Value-Equivalent Joint World Representation (Z*)",
-      "body_sha256": "6cd8b5bf1169c4f7e607f75d6129ae0087ede2bef59d40298c115504759a3f8b"
+      "body_sha256": "15911a120283778741103b9fce8d95e74dac82349712b2a3031ef19411f25864"
     },
     {
       "id": "E2",
@@ -97,13 +97,13 @@
       "id": "E3",
       "section_marker": "### E3.",
       "title": "E3. Strictly Prospective Live Issuance, Anytime-Valid Calibration & Continuous Out-of-Sample Compounding",
-      "body_sha256": "daf6cb79547726c3c4d7e28f9eb417a390fdd9fc1444c74eda1fc7d4c562ba4a"
+      "body_sha256": "6749ea6965723788f52004ff7034cd1e728e52f97631b659a0a5e141dfd104b8"
     },
     {
       "id": "F1",
       "section_marker": "### F1.",
       "title": "F1. Complete Lean 4 Refinement Closure Across All Capital- & State-Bearing Code & World Ontology",
-      "body_sha256": "06835a25d9e3d372f4b5e8b409a55cd5e408cfcddb5fbc00ad5ec0a0b91cc760"
+      "body_sha256": "f252aaa2d53d1555a2fd3cfc4500a73ba397f7a4ffe5fc64c0d3dccdcad1e676"
     },
     {
       "id": "F2",

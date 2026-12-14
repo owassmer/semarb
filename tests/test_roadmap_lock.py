@@ -22,7 +22,7 @@ ACCEPTANCE_PATH = REPO_ROOT / "docs" / "ACCEPTANCE.md"
 ROADMAP_PATH = REPO_ROOT / "docs" / "ROADMAP.md"
 LOCK_PATH = REPO_ROOT / "docs" / "roadmap.lock.json"
 
-PINNED_LOCK_SHA256 = "284b3e1e788663f8a0697afca6cbf4072a0473ad2f9b2395075ff6f5a318268e"
+PINNED_LOCK_SHA256 = "8f1dfc9a03520511dcac508e62acb6e229dce5db2d3b520c01565355b38a5cc6"
 
 TRACK_ITEM_IDS: tuple[str, ...] = (
     "B1",
@@ -255,8 +255,8 @@ def test_acceptance_matches_frozen_lock_and_checkbox_gates() -> None:
 
 def test_negative_control_rejects_narrowing_acceptance_text() -> None:
     tampered = ACCEPTANCE_PATH.read_text().replace(
-        "Full history from inception is the universal real-time standard",
-        "Witnessed opening is acceptable",
+        "Exact conservation from trading inception is the universal real-time standard",
+        "Reconciliation from a later opening is acceptable",
     )
     assert tampered != ACCEPTANCE_PATH.read_text()
     violations = verify_acceptance_and_roadmap_lock(
