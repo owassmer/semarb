@@ -31,7 +31,7 @@ use std::thread::{self, JoinHandle};
 use intake::bus::{Publication, Published, Publisher, Receipt};
 use intake::guards::{GuardBook, GuardBreach};
 use intake::lane::MarketLane;
-use tape::shm::cells::CellsWriter;
+use tape::shm::cells::{CellsWriter, SeriesWriter};
 use intake::ops::{self, Counted, Store};
 use intake::predecode::{Pending, Pool};
 use intake::{Fold, Session, Sessioned};
@@ -170,6 +170,9 @@ const CELL_BOOKS: u32 = 262_144;
 // classified(estimated_band): levels a cell keeps a side; PMUS's reward walks reach a few hundred stub levels, deeper ones are flagged as overflowing
 /// How many levels a side a book's cell keeps; a deeper side is flagged as overflowing.
 const CELL_DEPTH: u16 = 256;
+// classified(estimated_band): series a tape's series file holds; the published indices, reference rates and settling series number in the hundreds
+/// How many published series a tape's series file holds.
+const CELL_SERIES: u32 = 65_536;
 
 /// The world state the fold holds, for a reader on another thread of this process.
 #[derive(Clone)]
@@ -498,10 +501,12 @@ pub fn spawn(
     let cells = match bus {
         Some(bus) => {
             let path = bus.ring.with_extension("cells");
-            Some(
-                CellsWriter::create(&path, CELL_BOOKS, CELL_DEPTH, run_id)
-                    .map_err(|err| format!("create book cells {}: {err}", path.display()))?,
-            )
+            let books = CellsWriter::create(&path, CELL_BOOKS, CELL_DEPTH, run_id)
+                .map_err(|err| format!("create book cells {}: {err}", path.display()))?;
+            let path = bus.ring.with_extension("series");
+            let series = SeriesWriter::create(&path, CELL_SERIES, run_id)
+                .map_err(|err| format!("create series cells {}: {err}", path.display()))?;
+            Some((books, series))
         }
         None => None,
     };
@@ -614,7 +619,7 @@ fn follow(
     store: Option<mpsc::Sender<ToStore>>,
     marks: Option<Marks>,
     guards: Arc<GuardBook>,
-    cells: Option<CellsWriter>,
+    cells: Option<(CellsWriter, SeriesWriter)>,
 ) -> Result<(), String> {
     let note = |env: &Envelope, refused: Option<&codec::DecodeError>| {
         if refused.is_some() || matches!(env.record, Record::Began { .. }) {
@@ -639,8 +644,8 @@ fn follow(
     let from = Seq(publisher.taken());
     let lane = publisher.hand_market_to_lane();
     lane.guard_with(guards);
-    if let Some(cells) = cells {
-        lane.publish_cells(cells, CELL_DEPTH);
+    if let Some((books, series)) = cells {
+        lane.publish_cells(books, series, CELL_DEPTH);
     }
     let mut publication = publisher.publication();
     let to_lane = publication.local();

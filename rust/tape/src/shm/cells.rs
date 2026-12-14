@@ -470,3 +470,233 @@ mod tests {
         let _ = std::fs::remove_file(&file);
     }
 }
+
+// Series cells: the latest value of each published series (an index, a reference rate, a
+// price a venue publishes as a series), one slot per series, under the same seqlock.
+// classified(wire_fact): a series file's magic, "SMBSERI1" read as a little-endian word
+const SERIES_MAGIC: u64 = u64::from_le_bytes(*b"SMBSERI1");
+// classified(wire_fact): slot word offset of a series' value
+const V_VALUE: usize = 8;
+// classified(wire_fact): slot word offset of the value's scale and the slot's flags
+const V_SCALE: usize = 16;
+// classified(wire_fact): slot word offset of the publisher's own time for the value
+const V_VALID: usize = 24;
+// classified(wire_fact): slot word offset of the receipt that carried the value
+const V_RECEIPT: usize = 32;
+// classified(wire_fact): slot word offset of the receipt's stamp
+const V_STAMP: usize = 40;
+// classified(wire_fact): a series slot's length in bytes
+const SERIES_SLOT: usize = 64;
+
+// classified(wire_fact): flag bit, the publisher states no time for the value
+/// The publisher states no time for the value; the slot's valid time is 0 and means nothing.
+pub const NO_VALID_TIME: u8 = 16;
+
+/// One series' latest value as its writer publishes it: `value` times 10^-`scale`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SeriesValue {
+    pub value: i64,
+    pub scale: u8,
+    pub flags: u8,
+    pub valid_ns: u64,
+    pub receipt: u64,
+    pub stamp_ns: u64,
+    /// The slot's sequence when a reader copied it.
+    pub seq: u64,
+}
+
+fn series_bytes(capacity: usize) -> Option<usize> {
+    HEADER.checked_add(capacity.checked_mul(NAME)?)?.checked_add(capacity.checked_mul(SERIES_SLOT)?)
+}
+
+fn series_name(party: (&[u8], &[u8]), quantity: (&[u8], &[u8])) -> Vec<u8> {
+    let mut name = Vec::with_capacity(party.0.len() + party.1.len() + quantity.0.len() + quantity.1.len() + 3);
+    for (i, part) in [party.0, party.1, quantity.0, quantity.1].into_iter().enumerate() {
+        if i > 0 {
+            name.push(0);
+        }
+        name.extend_from_slice(part);
+    }
+    name
+}
+
+fn series_slot_at(capacity: usize, slot: usize) -> usize {
+    HEADER + capacity * NAME + slot * SERIES_SLOT
+}
+
+/// The one writer of a capture's series cells.
+pub struct SeriesWriter {
+    map: Map,
+    _file: File,
+    capacity: usize,
+    slots: HashMap<Vec<u8>, u32>,
+}
+
+impl SeriesWriter {
+    /// A new series file at `path` with room for `capacity` series, for the writer's run `run`.
+    pub fn create(path: &Path, capacity: u32, run: u64) -> io::Result<Self> {
+        let capacity = usize::try_from(capacity).map_err(|_| invalid("capacity"))?;
+        if capacity == 0 {
+            return Err(invalid("a series file holds at least one series"));
+        }
+        let len = series_bytes(capacity).ok_or_else(|| invalid("series region size overflows"))?;
+        let file = OpenOptions::new().read(true).write(true).create(true).truncate(true).mode(0o644).open(path)?;
+        file.set_len(to_u64(len))?;
+        let map = Map::of(&file, len, true)?;
+        map.atomic_u64(H_CAPACITY).store(to_u64(capacity), Ordering::Relaxed);
+        map.atomic_u64(H_SLOTS).store(0, Ordering::Relaxed);
+        map.atomic_u64(H_RUN).store(run, Ordering::Relaxed);
+        map.atomic_u64(H_MAGIC).store(SERIES_MAGIC, Ordering::Release);
+        Ok(Self { map, _file: file, capacity, slots: HashMap::new() })
+    }
+
+    /// The slot of a series, by its party's and its quantity's registry and code: the same slot
+    /// for the file's life, published to readers the first time the series is named.
+    pub fn slot(&mut self, party: (&[u8], &[u8]), quantity: (&[u8], &[u8])) -> io::Result<u32> {
+        let name = series_name(party, quantity);
+        if let Some(slot) = self.slots.get(&name) {
+            return Ok(*slot);
+        }
+        if name.len() + 8 > NAME {
+            return Err(invalid("a series' name is longer than a cell keeps"));
+        }
+        let next = self.slots.len();
+        if next >= self.capacity {
+            return Err(invalid("the series file holds no more series"));
+        }
+        let at = HEADER + next * NAME;
+        self.map.copy_in(at + 8, &name);
+        self.map.atomic_u64(at).store(to_u64(name.len()), Ordering::Relaxed);
+        let slot = u32::try_from(next).map_err(|_| invalid("slot number"))?;
+        self.slots.insert(name, slot);
+        self.map.atomic_u64(H_SLOTS).store(to_u64(next + 1), Ordering::Release);
+        Ok(slot)
+    }
+
+    /// Publish `value` as the latest of `slot`'s series.
+    pub fn write(&self, slot: u32, value: &SeriesValue) {
+        let slot = usize::try_from(slot).expect("u32 fits usize");
+        assert!(slot < self.capacity, "a slot this file has");
+        let base = series_slot_at(self.capacity, slot);
+        let seq = self.map.atomic_u64(base + S_SEQ);
+        let at = seq.load(Ordering::Relaxed);
+        seq.store(at.wrapping_add(1), Ordering::Relaxed);
+        fence(Ordering::Release);
+        let word = |offset: usize, word: u64| self.map.atomic_u64(base + offset).store(word, Ordering::Relaxed);
+        word(V_VALUE, value.value.cast_unsigned());
+        word(V_SCALE, u64::from_le_bytes([value.scale, value.flags, 0, 0, 0, 0, 0, 0]));
+        word(V_VALID, value.valid_ns);
+        word(V_RECEIPT, value.receipt);
+        word(V_STAMP, value.stamp_ns);
+        seq.store(at.wrapping_add(2), Ordering::Release);
+    }
+}
+
+/// A reader of a capture's series cells, in any process.
+pub struct SeriesReader {
+    map: Map,
+    _file: File,
+    capacity: usize,
+    run: u64,
+    known: usize,
+    slots: HashMap<Vec<u8>, u32>,
+}
+
+impl SeriesReader {
+    /// Map the series file at `path` for reading.
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let file = File::open(path)?;
+        let len = usize::try_from(file.metadata()?.len()).map_err(|_| invalid("series file size"))?;
+        let map = Map::of(&file, len, false)?;
+        if map.atomic_u64(H_MAGIC).load(Ordering::Acquire) != SERIES_MAGIC {
+            return Err(invalid("not a series file"));
+        }
+        let capacity = usize::try_from(map.atomic_u64(H_CAPACITY).load(Ordering::Relaxed)).map_err(|_| invalid("capacity"))?;
+        if series_bytes(capacity) != Some(len) {
+            return Err(invalid("the series file's size is not its header's"));
+        }
+        let run = map.atomic_u64(H_RUN).load(Ordering::Relaxed);
+        Ok(Self { map, _file: file, capacity, run, known: 0, slots: HashMap::new() })
+    }
+
+    /// The writer's run the file was created for.
+    pub fn run(&self) -> u64 {
+        self.run
+    }
+
+    /// The slot of a series, once its writer has named it.
+    pub fn slot(&mut self, party: (&[u8], &[u8]), quantity: (&[u8], &[u8])) -> Option<u32> {
+        let name = series_name(party, quantity);
+        if let Some(slot) = self.slots.get(&name) {
+            return Some(*slot);
+        }
+        let published = usize::try_from(self.map.atomic_u64(H_SLOTS).load(Ordering::Acquire)).expect("slot count fits usize");
+        while self.known < published.min(self.capacity) {
+            let at = HEADER + self.known * NAME;
+            let len = usize::try_from(self.map.atomic_u64(at).load(Ordering::Relaxed)).expect("name length fits usize");
+            let mut stated = vec![0; len.min(NAME - 8)];
+            self.map.copy_out(at + 8, &mut stated);
+            self.slots.insert(stated, u32::try_from(self.known).expect("slot number fits u32"));
+            self.known += 1;
+        }
+        self.slots.get(&name).copied()
+    }
+
+    /// Copy `slot`'s latest value into `out`, consistent as of one publication. `false` when the
+    /// writer has not published the slot yet.
+    pub fn read(&self, slot: u32, out: &mut SeriesValue) -> bool {
+        let slot = usize::try_from(slot).expect("u32 fits usize");
+        assert!(slot < self.capacity, "a slot this file has");
+        let base = series_slot_at(self.capacity, slot);
+        let seq = self.map.atomic_u64(base + S_SEQ);
+        let word = |offset: usize| self.map.atomic_u64(base + offset).load(Ordering::Relaxed);
+        loop {
+            let before = seq.load(Ordering::Acquire);
+            if before == 0 {
+                return false;
+            }
+            if before & 1 == 1 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let scale = word(V_SCALE).to_le_bytes();
+            out.value = word(V_VALUE).cast_signed();
+            out.scale = scale[0];
+            out.flags = scale[1];
+            out.valid_ns = word(V_VALID);
+            out.receipt = word(V_RECEIPT);
+            out.stamp_ns = word(V_STAMP);
+            fence(Ordering::Acquire);
+            if seq.load(Ordering::Relaxed) == before {
+                out.seq = before;
+                return true;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod series_tests {
+    use super::*;
+
+    #[test]
+    fn a_series_value_is_read_in_another_mapping_by_its_party_and_quantity() {
+        let file = std::env::temp_dir().join(format!("semarb-series-test-{}", std::process::id()));
+        let mut writer = SeriesWriter::create(&file, 4, 9).expect("create");
+        let brti = writer.slot((b"party", b"cf benchmarks"), (b"quantity", b"BRTI")).expect("slot");
+        let eth = writer.slot((b"party", b"cf benchmarks"), (b"quantity", b"ETHUSD_RTI")).expect("slot");
+        assert_eq!((brti, eth), (0, 1));
+        let mut reader = SeriesReader::open(&file).expect("open");
+        assert_eq!(reader.run(), 9);
+        let slot = reader.slot((b"party", b"cf benchmarks"), (b"quantity", b"BRTI")).expect("named");
+        let mut out = SeriesValue::default();
+        assert!(!reader.read(slot, &mut out), "an unpublished series reads as nothing");
+        let value = SeriesValue { value: 10_123_456, scale: 2, flags: 0, valid_ns: 7, receipt: 42, stamp_ns: 43, seq: 0 };
+        writer.write(brti, &value);
+        assert!(reader.read(slot, &mut out));
+        assert_eq!(out, SeriesValue { seq: 2, ..value });
+        assert!(reader.slot((b"party", b"cf benchmarks"), (b"quantity", b"NONE")).is_none());
+        assert!(CellsReader::open(&file).is_err(), "a series file is no book cells file");
+        let _ = std::fs::remove_file(&file);
+    }
+}

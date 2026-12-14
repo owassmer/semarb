@@ -91,6 +91,14 @@ fn scale_for(q: &Q, from: u8) -> Option<u8> {
     (from..=FINEST).find(|scale| at_scale(q, *scale).is_some())
 }
 
+/// `q` as a whole number of the coarsest decimal units that hold it exactly in 64 bits, with
+/// those units' scale (`q` is the number times 10^-scale): the form a shared-memory cell carries.
+/// `None` where `q` is no such decimal.
+pub fn decimal_units(q: &Q) -> Option<(i64, u8)> {
+    let scale = scale_for(q, 0)?;
+    Some((at_scale(q, scale)?, scale))
+}
+
 /// A whole number of 10^-`scale` as the exact rational it stands for.
 fn q_at(units: i64, scale: u8) -> Q {
     let sign = if units < 0 { Sign::Neg } else { Sign::Pos };

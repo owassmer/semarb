@@ -347,8 +347,8 @@ if first is not None and former is not None and former != tape and (former / 'op
 # The former tape's ring and book cells live in shared memory, which a closed tape only holds.
 former_shm = []
 if first is not None and former is not None and former != tape and former_env.get('SEMARB_RING'):
-    for kept in (Path(former_env['SEMARB_RING']), Path(former_env['SEMARB_RING']).with_suffix('.cells')):
-        if kept.exists() and kept != Path(ring) and kept != Path(ring).with_suffix('.cells'):
+    for kept in (Path(former_env['SEMARB_RING']), Path(former_env['SEMARB_RING']).with_suffix('.cells'), Path(former_env['SEMARB_RING']).with_suffix('.series')):
+        if kept.exists() and kept not in (Path(ring), Path(ring).with_suffix('.cells'), Path(ring).with_suffix('.series')):
             kept.unlink()
             former_shm.append(str(kept))
 print(json.dumps({'tape': str(tape), 'first_envelope': first, 'bus': bus, 'word': word, 'refusal': refusal,

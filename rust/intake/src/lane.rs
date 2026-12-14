@@ -11,7 +11,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
 use view::encoding::Encoded;
-use tape::shm::cells::{CellBook, CellsWriter, NOT_INTEGER, NO_BOOK, NO_SEQUENCE};
+use exact::instant::UtcInstant;
+use exact::name::{Party, Quantity};
+use exact::num::{Int, Mag, Sign, Q};
+use tape::shm::cells::{CellBook, CellsWriter, SeriesValue, SeriesWriter, NOT_INTEGER, NO_BOOK, NO_SEQUENCE, NO_VALID_TIME};
 use exact::name::Agreement;
 use view::{Event, Folded, Lane, Market, Op, Transition, View};
 
@@ -32,6 +35,8 @@ pub struct MarketLane {
 /// retirement or a halt of an origin reaches every one), and buffers reused for every write.
 struct Cells {
     writer: CellsWriter,
+    /// Each published series' latest value.
+    series: SeriesWriter,
     by_origin: HashMap<String, Vec<(Agreement, u32)>>,
     published: usize,
     depth: usize,
@@ -95,6 +100,37 @@ impl Cells {
         );
     }
 
+    /// Publish a series' value as the step at `cut` stated it.
+    fn tick(&mut self, party: &Party, quantity: &Quantity, value: &Q, valid_at: Option<&UtcInstant>, cut: u64, stamp_ns: u64) {
+        let (party, quantity) = (party.id(), quantity.id());
+        let slot = match self.series.slot((party.registry(), party.code()), (quantity.registry(), quantity.code())) {
+            Ok(slot) => slot,
+            Err(why) => {
+                if !self.refused {
+                    eprintln!("capture: series cells: {:?} has no cell: {why}", String::from_utf8_lossy(quantity.code()));
+                    self.refused = true;
+                }
+                return;
+            }
+        };
+        let (units, scale, exact) = match view::decimal_units(value) {
+            Some((units, scale)) => (units, scale, 0),
+            None => (0, 0, NOT_INTEGER),
+        };
+        let (valid_ns, timed) = match valid_at.map(UtcInstant::ticks_ns) {
+            Some(Int::Zero) => (0, 0),
+            Some(Int::Of { sign: Sign::Pos, mag }) => match mag.as_mag() {
+                Mag::Small { value } => (*value, 0),
+                Mag::Wide { .. } => (0, NO_VALID_TIME),
+            },
+            Some(Int::Of { sign: Sign::Neg, .. }) | None => (0, NO_VALID_TIME),
+        };
+        self.series.write(
+            slot,
+            &SeriesValue { value: units, scale, flags: exact | timed, valid_ns, receipt: cut, stamp_ns, seq: 0 },
+        );
+    }
+
     /// Publish every book of `origin` (or of every origin), after a step that retired or halted
     /// them.
     fn origin(&mut self, market: &Market, origin: Option<&str>, cut: u64, stamp_ns: u64) {
@@ -118,6 +154,8 @@ impl Cells {
                 Op::Apply { event, .. } => {
                     if let Event::BookSnapshot { origin, listing, .. } | Event::BookUpdates { origin, listing, .. } = event {
                         self.book(market, origin, listing, cut, stamp_ns);
+                    } else if let Event::StreamTick { party, quantity, value, valid_at, .. } = event {
+                        self.tick(party, quantity, value, valid_at.as_ref(), cut, stamp_ns);
                     } else if let Event::Maintenance { origin, active: true } = event {
                         self.origin(market, Some(origin.as_str()), cut, stamp_ns);
                     }
@@ -167,9 +205,10 @@ impl MarketLane {
     /// Publish every book this lane changes, from the next step on, into `writer`'s cells of
     /// `depth` levels a side, where the guards, the quoter and decide read them in shared memory.
     /// Set once.
-    pub fn publish_cells(&self, writer: CellsWriter, depth: u16) {
+    pub fn publish_cells(&self, writer: CellsWriter, series: SeriesWriter, depth: u16) {
         let cells = Cells {
             writer,
+            series,
             by_origin: HashMap::new(),
             published: 0,
             depth: usize::from(depth),
@@ -288,7 +327,12 @@ mod tests {
     fn every_book_the_lane_changes_is_in_its_cell_as_the_market_holds_it() {
         let file = std::env::temp_dir().join(format!("semarb-lane-cells-{}", std::process::id()));
         let lane = MarketLane::new(Market::default(), &View::default(), 0);
-        lane.publish_cells(CellsWriter::create(&file, 8, 2, 1).expect("cells"), 2);
+        let series_file = file.with_extension("series");
+        lane.publish_cells(
+            CellsWriter::create(&file, 8, 2, 1).expect("cells"),
+            SeriesWriter::create(&series_file, 4, 1).expect("series"),
+            2,
+        );
         let (a, b) = (
             Agreement::of(Scoped::of(b"kalshi market", b"A")),
             Agreement::of(Scoped::of(b"kalshi market", b"B")),
@@ -310,6 +354,31 @@ mod tests {
             assert!(reader.read(slot, &mut out));
             assert_eq!((out.flags & NO_BOOK, out.receipt, out.bids.len()), (NO_BOOK, 7, 0));
         }
+        // A published series' value is in its cell, as decimal units at its own scale.
+        let brti = Op::Apply {
+            event: Event::StreamTick {
+                party: exact::name::Party::of(Scoped::of(b"party", b"cf benchmarks")),
+                quantity: exact::name::Quantity::of(Scoped::of(b"quantity", b"BRTI")),
+                stream_label: "BRTI".to_owned(),
+                value: Q::from_u64_ratio(exact::num::Sign::Pos, 10_123_456, exact::num::PosMag::from_u64(100).expect("nonzero")),
+                unit: exact::unit::UnitSpec::of(
+                    exact::unit::Dimension::Asset { asset: exact::name::Asset::of(Scoped::of(b"asset", b"USD")) },
+                    exact::unit::Denominator::One,
+                    exact::num::PosQ::one(),
+                ),
+                valid_at: None,
+            },
+            sequenced: false,
+            sending_wall_ns: None,
+        };
+        lane.apply(&step(8, vec![brti]));
+        let mut series = tape::shm::cells::SeriesReader::open(&series_file).expect("series reader");
+        let slot = series.slot((b"party", b"cf benchmarks"), (b"quantity", b"BRTI")).expect("BRTI has a cell");
+        let mut value = SeriesValue::default();
+        assert!(series.read(slot, &mut value));
+        assert_eq!((value.value, value.scale, value.receipt, value.stamp_ns), (10_123_456, 2, 8, 8_000));
+        assert_eq!(value.flags, NO_VALID_TIME, "the publisher stated no time");
         let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_file(&series_file);
     }
 }
