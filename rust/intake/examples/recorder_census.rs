@@ -13,6 +13,12 @@
 //! same way. The manifest speaks for the channels whose frames are kept only in rolling market
 //! segments, which this census does not read.
 //!
+//! `recorder_census declarations LEDGER_FILE` reads every source declaration the file records with
+//! the grammar this build reads: `began` for each run, then for each declaration its sequence
+//! number and origin, whether its terms are `read` (with how many) or `refused` (with why), and
+//! whether its readers are `bound` or `refused`. A declaration this build refuses was written in the
+//! grammar of the release that recorded it, and says which grammar change the tape predates.
+//!
 //! `recorder_census table OUT [--spellings FILE] TAPE_ID=DIR...` reads those listings, one per ledger
 //! file and named so that they sort in tape order, attributes every line to the recorder binary
 //! whose run it falls in, and writes OUT. It writes nothing while any frame or manifest channel is
@@ -167,6 +173,43 @@ fn file(path: &Path) -> Result<()> {
     match last {
         Some(seq) => println!("end\t{records}\t{seq}"),
         None => println!("end\t0\t-"),
+    }
+    Ok(())
+}
+
+fn declarations(path: &Path) -> Result<()> {
+    let mut reader = SegmentReader::open(path)?;
+    while let Some(env) = reader.next_envelope()? {
+        match &env.record {
+            Record::Began { binary_sha256, .. } => {
+                println!("began\t{}\t{}", env.seq.0, hex(binary_sha256));
+            }
+            Record::Frame {
+                origin,
+                channel,
+                payload,
+                ..
+            } => {
+                if channel != DECLARATIONS {
+                    continue;
+                }
+                let terms = match codec::terms::decode_venue_terms(payload) {
+                    Ok(events) => format!("read\t{}", events.len()),
+                    Err(refusal) => format!("refused\t{}", refusal.detail),
+                };
+                let readers = match Codecs::default().declare(payload) {
+                    Ok(()) => "bound".to_owned(),
+                    Err(refusal) => format!("refused {}", refusal.detail),
+                };
+                println!("declared\t{}\t{origin}\t{terms}\t{readers}", env.seq.0);
+            }
+            Record::OrderIntent { .. }
+            | Record::OrderOutcome { .. }
+            | Record::Forecast { .. }
+            | Record::EconomicDecision { .. }
+            | Record::Word { .. }
+            | Record::Stopped { .. } => {}
+        }
     }
     Ok(())
 }
@@ -338,10 +381,11 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.as_slice() {
         [mode, path] if mode == "file" => file(Path::new(path)),
+        [mode, path] if mode == "declarations" => declarations(Path::new(path)),
         [mode, out, flag, file, tapes @ ..] if mode == "table" && flag == "--spellings" && !tapes.is_empty() => {
             table(Path::new(out), tapes, &spellings(Path::new(file))?)
         }
         [mode, out, tapes @ ..] if mode == "table" && !tapes.is_empty() => table(Path::new(out), tapes, &BTreeMap::new()),
-        _ => Err("usage: recorder_census file LEDGER_FILE | table OUT [--spellings FILE] TAPE_ID=DIR...".into()),
+        _ => Err("usage: recorder_census file LEDGER_FILE | declarations LEDGER_FILE | table OUT [--spellings FILE] TAPE_ID=DIR...".into()),
     }
 }
