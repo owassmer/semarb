@@ -18,11 +18,12 @@ Replaces tar+scp+rm-rf syncs and 8 private full builds with one git-backed seria
   python3 .agents/tools/ci.py --status [ref]           # read cached verdict or queue status
   python3 .agents/tools/ci.py build <name> [--example] [-p pkg] [ref]
                                                        # build a cached release binary into gate-1:/work/ci/bins/<sha>/<name>
-
-Every submission also pushes this repository's integration/one-state (fast-forward only). The
-runner drops a queued branch job whose changes are already in it, keeps only the newest queued job
-per branch and mode, and reports a dropped job with exit status 3 and the reason.
   python3 .agents/tools/ci.py sync <name>              # git-sync commit to gate-1:/work/src/<name> (zero mtime wipe)
+
+Every call fast-forwards this repository's integration/one-state to gate-1's, and every submission
+pushes it (fast-forward only). The runner drops a queued branch job whose changes are already in
+it, keeps only the newest queued job per branch and mode, and reports a dropped job with exit
+status 3 and the reason.
 """
 
 from __future__ import annotations
