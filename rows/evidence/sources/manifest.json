@@ -2,8 +2,8 @@
   "schema_version": 2,
   "generated_utc": "2026-12-07T22:15:55+00:00",
   "note": "Every file in sources/ is the exact whole issuer document as fetched, named by its SHA-256 digest. Cited passages in rows.json are [byte_start, byte_end) spans of these exact bytes.",
-  "document_count": 393,
-  "total_bytes": 22169457,
+  "document_count": 395,
+  "total_bytes": 22310643,
   "documents": [
     {
       "doc_key": "forecastex_cfbtc",
@@ -7450,6 +7450,30 @@
       "http_or_ftp_status": 200,
       "content_type": "text/markdown; charset=utf-8",
       "bytes": 5815
+    },
+    {
+      "doc_key": "bls_empsit_summary_table_b",
+      "sha256": "062b39b4d7a89c59bdb1566eea1e731fd4c14aaf3c7983ae1165225d801b5c5b",
+      "file": "062b39b4d7a89c59bdb1566eea1e731fd4c14aaf3c7983ae1165225d801b5c5b.htm",
+      "origin": "ibkr",
+      "issuer": "U.S. Bureau of Labor Statistics",
+      "url": "https://www.bls.gov/news.release/empsit.b.htm",
+      "fetched_utc": "2026-12-14T04:22:40+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/html",
+      "bytes": 75237
+    },
+    {
+      "doc_key": "bls_ces0000000001",
+      "sha256": "08cb9a9e591fde72783781104d771720161c026b42dc5f29f7681039803353bb",
+      "file": "08cb9a9e591fde72783781104d771720161c026b42dc5f29f7681039803353bb.htm",
+      "origin": "ibkr",
+      "issuer": "U.S. Bureau of Labor Statistics",
+      "url": "https://data.bls.gov/timeseries/CES0000000001",
+      "fetched_utc": "2026-12-14T04:23:12+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/html;charset=ISO-8859-1",
+      "bytes": 65949
     }
   ]
 }

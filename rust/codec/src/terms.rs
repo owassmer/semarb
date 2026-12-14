@@ -22,7 +22,7 @@ use view::{
     WsSubscribeGrammar,
 };
 
-use crate::num::{parse_q_value, parse_rfc3339};
+use crate::num::{parse_q_str, parse_q_value, parse_rfc3339};
 use crate::DecodeError;
 
 fn parse_hex_digest(origin: &str, field: &str, hex: &str) -> Result<Digest, DecodeError> {
@@ -171,6 +171,209 @@ fn parse_scope(origin: &str, v: &Value) -> Result<TermScope, DecodeError> {
     Ok(TermScope { role, when })
 }
 
+/// One citation of a declared passage: the document by its key and digest, its archived file,
+/// the first and last text of the passage, and for a workbook the cells it spans.
+fn citation(origin: &str, id: &str, c: &Value) -> Result<TermCitation, DecodeError> {
+    let doc_key = c.get("doc_key").and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or_else(|| {
+        DecodeError::new(
+            origin,
+            "venue/terms",
+            format!("{id}: citation missing doc_key"),
+        )
+    })?;
+    let sha_str = c.get("sha256").and_then(Value::as_str).ok_or_else(|| {
+        DecodeError::new(
+            origin,
+            "venue/terms",
+            format!("{id}: citation missing sha256"),
+        )
+    })?;
+    let file = c.get("file").and_then(Value::as_str).ok_or_else(|| {
+        DecodeError::new(
+            origin,
+            "venue/terms",
+            format!("{id}: citation missing file"),
+        )
+    })?;
+    let from = c.get("from").and_then(Value::as_str).ok_or_else(|| {
+        DecodeError::new(
+            origin,
+            "venue/terms",
+            format!("{id}: citation missing from"),
+        )
+    })?;
+    let through = c.get("through").and_then(Value::as_str).ok_or_else(|| {
+        DecodeError::new(
+            origin,
+            "venue/terms",
+            format!("{id}: citation missing through"),
+        )
+    })?;
+    if from.is_empty() || through.is_empty() {
+        return Err(DecodeError::new(
+            origin,
+            "venue/terms",
+            format!("{id}: citation from/through must be non-empty"),
+        ));
+    }
+    let cells = if let Some(cells) = c.get("cells") {
+        let cell = |name: &str| cells.get(name)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| DecodeError::new(origin, "venue/terms", format!("{id}: invalid cell {name}")));
+        Some(view::terms::CellRange {
+            sheet: cell("sheet")?,
+            from: cell("from")?,
+            through: cell("through")?,
+        })
+    } else {
+        None
+    };
+    Ok(TermCitation {
+        cells,
+        version: crate::provenance::document_version(
+            doc_key,
+            parse_hex_digest(origin, "provenance.sha256", sha_str)?,
+        ),
+        file: file.to_owned(),
+        from: from.to_owned(),
+        through: through.to_owned(),
+    })
+}
+
+/// What a measured award pays on, as a declaration states it: the publisher's series, then each
+/// operator the governing text applies to it, in order, each with its parameters and the passages
+/// that state it (ukdah #2436; view::terms::ObservationTerm).
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ObservationDecl {
+    source: SeriesDecl,
+    operators: Vec<OperatorDecl>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SeriesDecl {
+    publisher: String,
+    series: String,
+    provenance: Vec<Value>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OperatorDecl {
+    op: String,
+    params: std::collections::BTreeMap<String, Value>,
+    provenance: Vec<Value>,
+}
+
+/// A name the observation form takes from a registry: printable, not empty, no outer space.
+fn observation_name(text: &str) -> bool {
+    !text.is_empty() && text.trim() == text && !text.chars().any(char::is_control)
+}
+
+/// One parameter of a declared operator, each in the one canonical form its kind has, so that two
+/// declarations of the same observation are equal term for term: {"decimal": "0.2"} a number (a
+/// duration is a number of seconds, named so by its parameter), {"name": "simple_mean"} a name in
+/// the registry of observation values, {"date": "2026-12-14"} a calendar date, {"instant":
+/// "2026-12-14T21:00:00Z"} an instant in UTC, and {"from_listing": "expiration date"} the listing's
+/// own parameter of that name, filled for each listing.
+fn observation_bound(origin: &str, stated: &Value) -> Result<view::terms::Bound, DecodeError> {
+    use exact::name::{Quantity, Scoped};
+    use exact::schema::ParamValue;
+    use view::terms::Bound;
+    let invalid = |why: &str| {
+        DecodeError::new(origin, "venue/terms", format!("observation parameter {stated}: {why}"))
+    };
+    let (form, text) = stated
+        .as_object()
+        .filter(|map| map.len() == 1)
+        .and_then(|map| map.iter().next())
+        .and_then(|(form, text)| text.as_str().map(|text| (form.as_str(), text)))
+        .ok_or_else(|| invalid("one form and its text"))?;
+    if !observation_name(text) {
+        return Err(invalid("not a name"));
+    }
+    Ok(match form {
+        "from_listing" => Bound::FromListing((b"term".to_vec(), text.as_bytes().to_vec())),
+        "decimal" => Bound::Value(ParamValue::Scalar {
+            value: parse_q_str(origin, "venue/terms", "observation.decimal", text)?,
+        }),
+        "name" => Bound::Value(ParamValue::Quantity {
+            quantity: Quantity::of(Scoped::of(b"observation value", text.as_bytes())),
+        }),
+        "date" => {
+            let digits = |range: std::ops::Range<usize>| {
+                text.get(range).is_some_and(|part| part.bytes().all(|b| b.is_ascii_digit()))
+            };
+            if text.len() != 10
+                || !digits(0..4)
+                || text.as_bytes()[4] != b'-'
+                || !digits(5..7)
+                || text.as_bytes()[7] != b'-'
+                || !digits(8..10)
+            {
+                return Err(invalid("a calendar date is YYYY-MM-DD"));
+            }
+            Bound::Value(ParamValue::Quantity {
+                quantity: Quantity::of(Scoped::of(b"calendar date", text.as_bytes())),
+            })
+        }
+        "instant" => Bound::Value(ParamValue::Instant {
+            value: parse_rfc3339(origin, text).ok_or_else(|| invalid("not an RFC 3339 instant"))?,
+        }),
+        _ => return Err(invalid("no such form")),
+    })
+}
+
+fn observation(
+    origin: &str,
+    stated: &ObservationDecl,
+) -> Result<view::terms::ObservationTerm, DecodeError> {
+    let label = "contract_spec.measured.observation";
+    let cited = |list: &[Value]| -> Result<Vec<TermCitation>, DecodeError> {
+        if list.is_empty() {
+            return Err(DecodeError::new(origin, "venue/terms", format!("{label}: cites no passage")));
+        }
+        list.iter().map(|c| citation(origin, label, c)).collect()
+    };
+    let named = |text: &str| -> Result<(), DecodeError> {
+        if observation_name(text) {
+            Ok(())
+        } else {
+            Err(DecodeError::new(origin, "venue/terms", format!("{label}: {text:?} is not a name")))
+        }
+    };
+    named(&stated.source.publisher)?;
+    named(&stated.source.series)?;
+    let mut operators = Vec::with_capacity(stated.operators.len());
+    for op in &stated.operators {
+        named(&op.op)?;
+        let mut params = std::collections::BTreeMap::new();
+        for (name, value) in &op.params {
+            named(name)?;
+            params.insert(
+                (b"parameter".to_vec(), name.as_bytes().to_vec()),
+                observation_bound(origin, value)?,
+            );
+        }
+        operators.push(view::terms::DeclaredOperator {
+            op: (b"operator".to_vec(), op.op.as_bytes().to_vec()),
+            params,
+            provenance: cited(&op.provenance)?,
+        });
+    }
+    Ok(view::terms::ObservationTerm {
+        series: view::terms::PublishedSeries {
+            publisher: (b"publisher".to_vec(), stated.source.publisher.as_bytes().to_vec()),
+            id: stated.source.series.clone(),
+        },
+        provenance: cited(&stated.source.provenance)?,
+        operators,
+    })
+}
+
 fn measurement(origin: &str, v: &Value) -> Result<Box<view::terms::MeasurementRule>, DecodeError> {
     use exact::payout::measured::Shape;
     use view::terms::MeasurementRule;
@@ -178,7 +381,7 @@ fn measurement(origin: &str, v: &Value) -> Result<Box<view::terms::MeasurementRu
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Measurement {
-        reference: String,
+        observation: ObservationDecl,
         unit_registry: String,
         domain: String,
         scale: Value,
@@ -194,7 +397,8 @@ fn measurement(origin: &str, v: &Value) -> Result<Box<view::terms::MeasurementRu
 
     let invalid = || DecodeError::new(origin, "venue/terms", "invalid measured award");
     let m: Measurement = serde_json::from_value(v.clone()).map_err(|_| invalid())?;
-    if [&m.reference, &m.unit_registry].iter().any(|s| {
+    let observation = observation(origin, &m.observation)?;
+    if [&m.unit_registry].iter().any(|s| {
         s.is_empty() || s.trim() != s.as_str() || s.chars().any(char::is_control)
     }) {
         return Err(invalid());
@@ -216,7 +420,7 @@ fn measurement(origin: &str, v: &Value) -> Result<Box<view::terms::MeasurementRu
         None => None,
     };
     Ok(Box::new(MeasurementRule {
-        reference: m.reference,
+        observation,
         unit_registry: m.unit_registry,
         domain: match m.domain.as_str() {
             "rational" => exact::certificate::UnderlyingDomain::FullLine,
@@ -2456,72 +2660,7 @@ pub fn decode_venue_terms(bytes: &[u8]) -> Result<Vec<Event>, DecodeError> {
         }
         let mut provenance = Vec::with_capacity(prov_arr.len());
         for c in prov_arr {
-            let doc_key = c.get("doc_key").and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or_else(|| {
-                DecodeError::new(
-                    origin,
-                    "venue/terms",
-                    format!("{id}: citation missing doc_key"),
-                )
-            })?;
-            let sha_str = c.get("sha256").and_then(Value::as_str).ok_or_else(|| {
-                DecodeError::new(
-                    origin,
-                    "venue/terms",
-                    format!("{id}: citation missing sha256"),
-                )
-            })?;
-            let file = c.get("file").and_then(Value::as_str).ok_or_else(|| {
-                DecodeError::new(
-                    origin,
-                    "venue/terms",
-                    format!("{id}: citation missing file"),
-                )
-            })?;
-            let from = c.get("from").and_then(Value::as_str).ok_or_else(|| {
-                DecodeError::new(
-                    origin,
-                    "venue/terms",
-                    format!("{id}: citation missing from"),
-                )
-            })?;
-            let through = c.get("through").and_then(Value::as_str).ok_or_else(|| {
-                DecodeError::new(
-                    origin,
-                    "venue/terms",
-                    format!("{id}: citation missing through"),
-                )
-            })?;
-            if from.is_empty() || through.is_empty() {
-                return Err(DecodeError::new(
-                    origin,
-                    "venue/terms",
-                    format!("{id}: citation from/through must be non-empty"),
-                ));
-            }
-            let cells = if let Some(cells) = c.get("cells") {
-                let cell = |name: &str| cells.get(name)
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .ok_or_else(|| DecodeError::new(origin, "venue/terms", format!("{id}: invalid cell {name}")));
-                Some(view::terms::CellRange {
-                    sheet: cell("sheet")?,
-                    from: cell("from")?,
-                    through: cell("through")?,
-                })
-            } else {
-                None
-            };
-            provenance.push(TermCitation {
-                cells,
-                version: crate::provenance::document_version(
-                    doc_key,
-                    parse_hex_digest(origin, "provenance.sha256", sha_str)?,
-                ),
-                file: file.to_owned(),
-                from: from.to_owned(),
-                through: through.to_owned(),
-            });
+            provenance.push(citation(origin, id, c)?);
         }
         let why = t
             .get("why")

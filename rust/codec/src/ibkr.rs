@@ -3005,6 +3005,25 @@ fn decode_tws(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>
                     value: ParamValue::Instant { value },
                 });
             }
+            // The contract's expiration date as the contract states it: the date of
+            // lastTradeDateOrContractMonth (YYYYMMDD, then its time and zone), in the exchange's
+            // own calendar. An observation taken on that date (an index's official close, the
+            // release a figure is published in) is bound to this, not to a route's trading time.
+            if let Some(date) = contract
+                .last_trade_date_or_contract_month
+                .as_deref()
+                .map(str::trim)
+                .and_then(|text| text.get(..8))
+                .filter(|date| date.bytes().all(|b| b.is_ascii_digit()))
+            {
+                let iso = format!("{}-{}-{}", &date[..4], &date[4..6], &date[6..8]);
+                params.push(Param {
+                    quantity: term_quantity("expiration date"),
+                    value: ParamValue::Quantity {
+                        quantity: Quantity::of(Scoped::of(b"calendar date", iso.as_bytes())),
+                    },
+                });
+            }
             for (field, text) in [
                 ("under_symbol", details.under_symbol.as_deref()),
                 ("under_sec_type", details.under_sec_type.as_deref()),
