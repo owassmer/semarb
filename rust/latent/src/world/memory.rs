@@ -326,7 +326,7 @@ impl Memory {
         let mut best: BinaryHeap<Reverse<(Score, Reverse<usize>)>> = BinaryHeap::new();
         for &row in candidates {
             let subject = &self.subjects[row];
-            if exclude.iter().any(|x| *x == subject.as_slice()) {
+            if exclude.contains(&subject.as_slice()) {
                 continue;
             }
             let key = (0..dims).map(|d| self.state[row * dims + d] + self.text[row * dims + d]);

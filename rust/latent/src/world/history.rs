@@ -823,31 +823,42 @@ impl History {
         let own_subject = Subject::Agreement(listing.clone());
         let statements = self.statements(view, &own_subject, processor)?;
         let memory = &self.memory;
-        let neighbor = |key: &[u8], declared: bool| {
-            self.tracks.get(key).map(|t| Neighbor {
+        // A subject the history has no track of has no state to attend to.
+        let neighbor = |key: &[u8], declared: bool| -> Result<Option<Neighbor>, String> {
+            let Some(t) = self.tracks.get(key) else {
+                return Ok(None);
+            };
+            let since = at
+                .wall_ns
+                .checked_sub(t.wall)
+                .ok_or("a neighbour moved after the observation")?;
+            Ok(Some(Neighbor {
                 kind: t.kind,
                 code: memory.code(key).copied(),
                 declared,
                 latest: t.latest,
-                age: count(&Mag::from_u64(at.wall_ns.saturating_sub(t.wall))),
-            })
+                age: count(&Mag::from_u64(since)),
+            }))
         };
-        let mut neighbors: Vec<Neighbor> = declared
-            .iter()
-            .filter(|key| !own_subjects.contains(key))
-            .filter_map(|key| neighbor(key, true))
-            .collect();
+        let mut neighbors: Vec<Neighbor> = Vec::new();
+        for key in declared.iter().filter(|key| !own_subjects.contains(key)) {
+            if let Some(n) = neighbor(key, true)? {
+                neighbors.push(n);
+            }
+        }
         let exclude: Vec<&[u8]> = declared
             .iter()
             .chain(own_subjects.iter())
             .map(Vec::as_slice)
             .collect();
-        neighbors.extend(
-            self.memory
-                .recall(&latest, self.memory.code(&own_subject.key()), &exclude)
-                .into_iter()
-                .filter_map(|key| neighbor(key, false)),
-        );
+        for key in self
+            .memory
+            .recall(&latest, self.memory.code(&own_subject.key()), &exclude)
+        {
+            if let Some(n) = neighbor(key, false)? {
+                neighbors.push(n);
+            }
+        }
         Ok(Observation {
             cut,
             at,
