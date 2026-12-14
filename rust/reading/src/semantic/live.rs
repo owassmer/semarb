@@ -1070,6 +1070,12 @@ impl SystemOne {
         }
     }
 
+    /// Record every change of the lowered relation from now on, for a consumer that takes them
+    /// from its first transition; otherwise they are recorded from the first take.
+    pub fn track_changes(&mut self) {
+        self.graph.track_changes();
+    }
+
     /// What changed in the lowered relation since the last take: the clauses whose lowering may
     /// differ, and their lowering now. [`LoweredJointRelation::replace`] brings a relation
     /// [`Self::lowered`] gave up to date with it, so a consumer pays for what a transition

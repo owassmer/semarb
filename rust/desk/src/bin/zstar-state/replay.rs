@@ -1148,7 +1148,12 @@ pub(super) fn run(options: Options) -> Result<(), String> {
         fixing: BTreeMap::new(),
         listing_read: BTreeMap::new(),
         fixed: BTreeSet::new(),
-        one: SystemOne::new("system one fold")?,
+        one: {
+            // Its factors become joint labels as they change, from the first transition on.
+            let mut one = SystemOne::new("system one fold")?;
+            one.track_changes();
+            one
+        },
         waiting: Vec::new(),
         declared_by: BTreeMap::new(),
         natives: BTreeMap::new(),

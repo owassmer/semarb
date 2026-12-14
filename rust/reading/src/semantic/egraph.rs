@@ -1136,6 +1136,9 @@ pub struct CredalEGraph {
     /// the components those changes touched, before and after.
     changed_clauses: BTreeSet<ClauseId>,
     changed_spans: BTreeSet<CoordSpan>,
+    /// Whether anyone takes the changes: recorded only from the first take on, so a graph whose
+    /// changes nobody takes keeps no second copy of what they touched.
+    tracking: bool,
 }
 
 /// The claims of one factor, in order, each with its clause and that clause's revision.
@@ -1823,11 +1826,18 @@ impl CredalEGraph {
         }
         let all: BTreeSet<CoordSpan> = spans_after.union(&spans_before).cloned().collect();
         self.reclass(&all, &unifications);
-        for (clause, _) in &changed {
-            self.changed_clauses.insert(clause.clone());
+        if self.tracking {
+            for (clause, _) in &changed {
+                self.changed_clauses.insert(clause.clone());
+            }
+            self.changed_spans.extend(all);
         }
-        self.changed_spans.extend(all);
         Ok(())
+    }
+
+    /// Record every change from now on, for a consumer that takes them from the first delta.
+    pub fn track_changes(&mut self) {
+        self.tracking = true;
     }
 
     /// Every clause whose lowering may differ from what it was at the last take: those whose
@@ -1835,7 +1845,12 @@ impl CredalEGraph {
     /// factor lies inside one component, so every factor that changed is among these clauses'
     /// and no factor of theirs reaches a clause outside them. A clause among them that the graph
     /// no longer holds was withdrawn.
+    ///
+    /// Changes are recorded from the first take on (or from [`Self::track_changes`]): a consumer
+    /// lowers the whole relation, takes once, and from then on every take names what changed
+    /// since the one before.
     pub fn take_changed(&mut self) -> BTreeSet<ClauseId> {
+        self.tracking = true;
         let mut clauses = std::mem::take(&mut self.changed_clauses);
         for span in std::mem::take(&mut self.changed_spans) {
             for (clause, _) in self.touching.get(&span).into_iter().flatten() {
