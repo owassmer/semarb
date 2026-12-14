@@ -228,12 +228,6 @@
       "rule": "unclassified_number"
     },
     {
-      "count": 1,
-      "file": "rust/codec/src/loopback_fixture.rs",
-      "owner": "ukdah",
-      "rule": "name_proxy"
-    },
-    {
       "count": 4,
       "file": "rust/codec/src/num.rs",
       "owner": "ukdah",

@@ -137,9 +137,6 @@ fn loopback_sources() -> PathBuf {
     .clone()
 }
 
-/// Constructed issuer evidence for the loopback custodian. Production codec builds do not
-/// include this channel. The bank instruction, posted amount and complete position inventory are
-/// separately represented so each can fail independently.
 /// The word that begins custody of the drill's origin, written before anything the venue states
 /// for the drill account, as a trading tape's first start writes it: its trading inception
 /// (ACCEPTANCE B2).
@@ -149,44 +146,62 @@ fn seed_custody(writer: &TapeWriter) {
             said: "Drill custody begins".to_owned(),
             at: "2026-12-11T03:00:00Z".to_owned(),
             given_in: "drill".to_owned(),
-            acting: vec!["kalshi".to_owned()],
+            acting: DRILL_ORIGINS.iter().map(|origin| (*origin).to_owned()).collect(),
             withdrawn_bound: None,
         })
         .expect("seed the word");
 }
 
-fn seed_conserved_drill_account(writer: &TapeWriter, balance_payload: &[u8], amount: &str) {
-    writer
-        .append(Record::Frame {
-            stream_id: 1,
-            origin: "loopback-test-issuer".to_owned(),
-            channel: "complete-account".to_owned(),
-            account: "drill-key".to_owned(),
-            direction: tape::record::Direction::In,
-            kind: 200,
-            payload: serde_json::to_vec(&json!({
-                "origin": "kalshi", "account": "drill-key", "complete_position_inventory": [],
-                "payment_instruction": { "id": "loopback-initial-transfer", "amount": amount },
-                "cash_posting": amount,
-                "payment_term": "A completed transfer credits its signed instructed amount."
-            }))
-            .expect("fixture JSON"),
-        })
-        .expect("seed constructed conservation evidence");
-    // The statement's transfer arrives after the first balance and states no booking instant, so
-    // nothing places it relative to that balance; the account opens at the venue's next
-    // statement, which it precedes.
-    writer
-        .append(Record::Frame {
-            stream_id: 1,
-            origin: "kalshi".to_owned(),
-            channel: "rest/balance".to_owned(),
-            account: "drill-key".to_owned(),
-            direction: tape::record::Direction::In,
-            kind: 200,
-            payload: balance_payload.to_vec(),
-        })
-        .expect("seed the opening balance");
+/// The origins the drill's word names as acting, and so the ones whose sources its session
+/// records, as capture records the sources of the origins it holds credentials for.
+const DRILL_ORIGINS: [&str; 1] = ["kalshi"];
+
+/// What a session records for the drill account after custody begins, as capture records it
+/// for a real Kalshi account, read by Kalshi's declared readers: the source bundle a run writes at
+/// its head (Kalshi's declaration and the documents it cites, so the walk's governing sources are
+/// retained), the walk of Kalshi's declared position inventory (`rest/positions`, its request and
+/// its one page, the last, stating no positions), and the balance. The account opens at that
+/// statement with its whole inventory stated.
+fn seed_drill_account(writer: &TapeWriter, balance_payload: &[u8]) {
+    let bundle = codec::provenance::load_scoped_bundle(&loopback_sources(), |origin| DRILL_ORIGINS.contains(&origin))
+        .expect("the drill's source bundle");
+    for source in bundle.frames {
+        writer
+            .append(Record::Frame {
+                stream_id: 0,
+                origin: source.origin,
+                channel: source.channel,
+                account: String::new(),
+                direction: tape::record::Direction::In,
+                kind: 200,
+                payload: source.payload,
+            })
+            .expect("seed the source bundle");
+    }
+    let base_path = "/trade-api/v2/portfolio/positions?settlement_status=all";
+    let request = json!({
+        "schema": 1, "origin": "kalshi", "channel": "rest/positions",
+        "target": format!("{base_path}&limit=200"), "base_path": base_path,
+        "cursor": null, "cursor_param": "cursor", "limit": 200,
+        "walk_id": "drill-key:positions", "page": 1
+    });
+    for (origin, channel, direction, kind, payload) in [
+        ("capture", "history/request", tape::record::Direction::Out, 1, serde_json::to_vec(&request).expect("request JSON")),
+        ("kalshi", "rest/positions", tape::record::Direction::In, 200, br#"{"market_positions":[],"event_positions":[],"cursor":""}"#.to_vec()),
+        ("kalshi", "rest/balance", tape::record::Direction::In, 200, balance_payload.to_vec()),
+    ] {
+        writer
+            .append(Record::Frame {
+                stream_id: 1,
+                origin: origin.to_owned(),
+                channel: channel.to_owned(),
+                account: "drill-key".to_owned(),
+                direction,
+                kind,
+                payload,
+            })
+            .expect("seed the drill account's session");
+    }
 }
 
 fn seed_drill_book(writer: &TapeWriter, ticker: &str) {
@@ -270,7 +285,7 @@ fn custodian_replays_prior_reserves_enforces_allowlist_and_closes_cleanly() {
     // order is funded; the recovered reserve is read back from the tape at the end.
     {
         let w = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("seed open");
-        intake::fixture::declare(&w, &["kalshi", "loopback-test-issuer"]);
+        intake::declarations::declare(&w, &["kalshi"]);
         w.append_durable(Record::Word {
             said: "Prior run".to_owned(),
             at: "2026-12-09T21:00:00Z".to_owned(),
@@ -663,7 +678,7 @@ fn loopback_order_boundary_fault_injection_drill() {
     // funding admission and zero-fallback listing lookup pass cleanly.
     {
         let w = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("seed open");
-        intake::fixture::declare(&w, &["kalshi", "loopback-test-issuer"]);
+        intake::declarations::declare(&w, &["kalshi"]);
         let balance_payload = br#"{"balance":5000,"balance_dollars":"50.0000"}"#.to_vec();
         seed_custody(&w);
         w.append(Record::Frame {
@@ -676,7 +691,7 @@ fn loopback_order_boundary_fault_injection_drill() {
                 payload: balance_payload.clone(),
             })
             .expect("seed balance");
-        seed_conserved_drill_account(&w, &balance_payload, "50.0000");
+        seed_drill_account(&w, &balance_payload);
         w.append(Record::Frame {
             stream_id: 1,
             origin: "kalshi".to_owned(),
@@ -1254,7 +1269,7 @@ fn loopback_order_boundary_fault_injection_drill() {
     //    `--word` MUST reject the stale zero-fill status and preserve the filled worst-loss ($8.00)!
     {
         let w = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("append fill open");
-        intake::fixture::declare(&w, &["kalshi", "loopback-test-issuer"]);
+        intake::declarations::declare(&w, &["kalshi"]);
         w.append(Record::Frame {
             stream_id: 2,
             origin: "kalshi".to_owned(),
@@ -1391,7 +1406,7 @@ fn seed_with(
 
     {
         let writer = TapeWriter::open(dir, TapeConfig::unbounded()).expect("seed tape");
-        intake::fixture::declare(&writer, &["kalshi", "loopback-test-issuer"]);
+        intake::declarations::declare(&writer, &["kalshi"]);
         let sources_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../rows/sources");
         let kalshi_terms = fs::read(sources_dir.join("kalshi.json")).expect("read kalshi.json");
         let balance_payload = br#"{"balance":10000,"portfolio_value":0}"#.to_vec();
@@ -1418,7 +1433,7 @@ fn seed_with(
                 payload: balance_payload.clone(),
             })
             .expect("seed balance");
-        seed_conserved_drill_account(&writer, &balance_payload, "100");
+        seed_drill_account(&writer, &balance_payload);
         writer
             .append(Record::Frame {
                 stream_id: 1,

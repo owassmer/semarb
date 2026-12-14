@@ -932,7 +932,7 @@ mod keeper_projection_tests {
             .as_nanos();
         let dir = std::env::temp_dir().join(format!("semarb-keeper-only-{nanos}"));
         let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("create tape");
-        intake::fixture::declare(&writer, &["issuer", "kalshi"]);
+        intake::declarations::declare(&writer, &["issuer", "kalshi"]);
         // 1. Authenticated Kalshi balance & fills + public MVE lifecycle chatter & book snapshot.
         writer
             .append(Record::Frame {
@@ -1028,7 +1028,7 @@ mod keeper_projection_tests {
         let writer = TapeWriter::open(&dir,TapeConfig::unbounded()).unwrap();
         let begin = |run_id| Record::Began {run_id, monotonic_clock: "test".into(), binary_sha256: [1;32]};
         let balance = || Record::Frame {stream_id:1,origin:"kalshi".into(), channel:"rest/balance".into(), account:"acct-1".into(), direction:Direction::In,kind:0,payload:br#"{"balance":1234,"portfolio_value":0}"#.to_vec()};
-        for record in [begin(1), Record::Word { said:"test".into(), at:"test".into(),given_in:"test".into(),acting:vec!["kalshi".into(),"other".into()], withdrawn_bound: None }, intake::fixture::readers("kalshi"), balance(),begin(2),intake::fixture::readers("kalshi"),balance()] {
+        for record in [begin(1), Record::Word { said:"test".into(), at:"test".into(),given_in:"test".into(),acting:vec!["kalshi".into(),"other".into()], withdrawn_bound: None }, intake::declarations::readers("kalshi"), balance(),begin(2),intake::declarations::readers("kalshi"),balance()] {
             writer.append(record).unwrap();
         }
         writer.close("done").unwrap();
@@ -1065,7 +1065,7 @@ mod keeper_projection_tests {
                 tape::clock::now().monotonic_ns
             ));
             let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).unwrap();
-            intake::fixture::declare(&writer, &["polymarket-us"]);
+            intake::declarations::declare(&writer, &["polymarket-us"]);
             for i in 0..pages.len() {
                 let index = if reverse { pages.len() - 1 - i } else { i };
                 writer

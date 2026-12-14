@@ -216,7 +216,7 @@ fn a_read_of_the_one_state_runs_when_the_fold_has_reached_its_cut_and_not_before
         .expect("began");
     // The run declares how its own records are read before it writes one, as capture does.
     writer
-        .append_durable(intake::fixture::readers("capture"))
+        .append_durable(intake::declarations::readers("capture"))
         .expect("declaration");
 
     // Everything sequenced so far is two records: a read of now sees exactly them.

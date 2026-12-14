@@ -16,8 +16,6 @@ pub mod kalshi_margin_sbe;
 pub mod kalshi_sbe;
 pub mod liquidity;
 pub mod message;
-#[cfg(feature = "test-fixtures")]
-mod loopback_fixture;
 pub mod num;
 pub mod order_wire;
 pub mod pmus;
@@ -31,8 +29,6 @@ use std::sync::Arc;
 
 use view::Event;
 
-#[cfg(feature = "test-fixtures")]
-pub use codecs::LOOPBACK_DECLARATION;
 pub use codecs::{declared, declared_frame, CaptureRecord, Codecs, Reader, DECLARATIONS};
 
 /// Frame `kind` value marking the final page of a complete cursor-to-EOF history traversal

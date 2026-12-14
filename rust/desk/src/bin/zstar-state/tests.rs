@@ -24,7 +24,7 @@ fn recording(path: &Path, with_terms: bool) -> Result<u64, Box<dyn std::error::E
     let first_wall = rows[0]["receipt"]["recorded"].as_u64().unwrap();
     let mut offset = 0u64;
     if with_terms {
-        intake::fixture::declare(&w, &["kalshi", "governing-document"]);
+        intake::declarations::declare(&w, &["kalshi", "governing-document"]);
         offset += 2;
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
@@ -58,7 +58,7 @@ fn recording(path: &Path, with_terms: bool) -> Result<u64, Box<dyn std::error::E
         offset += u64::try_from(batch.len()).unwrap();
         w.append_batch_stamped(batch)?;
     } else {
-        intake::fixture::declare(&w, &["kalshi"]);
+        intake::declarations::declare(&w, &["kalshi"]);
         offset += 1;
     }
     for row in rows {

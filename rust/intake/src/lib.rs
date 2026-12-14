@@ -4,8 +4,7 @@
 //! equivalence across every record.
 
 pub mod admission;
-#[cfg(feature = "test-fixtures")]
-pub mod fixture;
+pub mod declarations;
 pub mod book_lane;
 pub mod bus;
 pub mod clearing;

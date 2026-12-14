@@ -24,7 +24,6 @@ tape = { path = "../tape" }
 view = { path = "../view" }
 
 [dev-dependencies]
-intake = { path = "../intake", features = ["test-fixtures"] }
 evidence = { path = "../evidence" }
 
 [lints]

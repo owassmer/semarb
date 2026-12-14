@@ -48,11 +48,6 @@ pub(crate) use embedded::SOURCES;
 /// The archive manifest beside the documents this build's declarations cite, compiled in.
 pub(crate) use embedded::ARCHIVE_MANIFEST;
 
-/// The declaration a custody loopback drill records ahead of its constructed issuer statement.
-/// Absent from normal builds, with the reader it names.
-#[cfg(feature = "test-fixtures")]
-pub const LOOPBACK_DECLARATION: &str = r#"{"schema_version":1,"origin":"loopback-test-issuer","readers":{"complete-account":"loopback.statement"},"terms":[]}"#;
-
 /// A record a recorder writes about its own run, under its own origin. `intake::Fold` reads
 /// these itself; none of them is a venue's or a publisher's statement, so the codec draws no
 /// domain event from one.
@@ -140,9 +135,6 @@ pub enum Reader {
     /// A message a source declaration states the layout of, read by the reader `build.rs`
     /// writes from that statement ([`message`]).
     Declared(message::Message),
-    /// Explicitly constructed issuer evidence for custody loopback drills.
-    #[cfg(feature = "test-fixtures")]
-    Loopback,
 }
 
 impl Reader {
@@ -179,8 +171,6 @@ impl Reader {
                 "issuer.digest" => Self::IssuerDigest,
                 "issuer.document" => Self::IssuerDocument,
                 "bundle.document" => Self::BundleDocument,
-                #[cfg(feature = "test-fixtures")]
-                "loopback.statement" => Self::Loopback,
                 _ => return None,
             },
         })
@@ -207,8 +197,6 @@ impl Reader {
             Self::BundleDocument => "bundle.document".into(),
             Self::Capture(r) => format!("capture.{}", r.name()),
             Self::Declared(m) => m.name().to_owned(),
-            #[cfg(feature = "test-fixtures")]
-            Self::Loopback => "loopback.statement".into(),
         }
     }
 
@@ -743,8 +731,6 @@ impl Codecs {
                 let frame = message::Frame { origin, channel, account };
                 message::read(m, frame, payload).map(|stated| stated.events)
             }
-            #[cfg(feature = "test-fixtures")]
-            Reader::Loopback => crate::loopback_fixture::decode(channel, payload),
         }?;
         Ok(crate::with_account_sources(
             origin, channel, account, payload, events,
