@@ -21,7 +21,9 @@
 //! that holds a replica of the publisher's state on a thread of its own, so neither the publisher
 //! nor the store's writer encodes the state or waits while it is encoded.
 //!
-//! A store states the forms of everything it holds ([`forms`]) in its `forms` file, written
+//! [`Steps`] reads a tape's published steps back from its store, at disk speed and without
+//! decoding the tape: what a reader of history (System One's fold, Z*, decide) folds instead of the
+//! tape. A store states the forms of everything it holds ([`forms`]) in its `forms` file, written
 //! when the store is made. A reader of another build reads a store whose forms its own read
 //! ([`view::encoding::Forms::reads`]), so history written by one release is read by the next
 //! without decoding the tape again, and a store written in forms it does not read is refused
@@ -57,7 +59,7 @@ use tape::store::{DEFAULT_ROLLING_SEGMENT_BYTES, DEFAULT_SEGMENT_BYTES};
 use view::encoding::{decode_all, Encoded, Forms, Input, Malformed};
 use view::Op;
 
-use crate::bus::{snapshot_of, Publisher, Published, Receipt, Replica, Step};
+use crate::bus::{snapshot_of, Applied, Diverged, Publisher, Published, Receipt, Replica, Step};
 use crate::fold::{ChannelStats, Count};
 
 /// The directory of a tape's stores, one per build.
@@ -916,6 +918,198 @@ impl Checkpointer {
         }
         let snapshot = snapshot_of(cut + 1, &self.chain, self.replica.view(), carried);
         sealed.write(&snapshot).map_err(|err| format!("checkpoint at {cut}: {err}"))
+    }
+}
+
+/// The receipt of the last whole record of the store `dir`'s ledger stream: one less than the
+/// receipts it holds. `None` for a store that holds none.
+fn stored_end(dir: &Path) -> io::Result<Option<u64>> {
+    let mut records = Records::open_from(dir, "ledger", u64::MAX)?;
+    let mut last = None;
+    while let Some((bytes, _)) = records.next_record()? {
+        last = Some(ledger_cut(&bytes).map_err(|err| invalid(format!("a ledger record: {err}")))?);
+    }
+    Ok(last)
+}
+
+/// Why reading a store's steps into a replica stopped.
+#[derive(Debug)]
+pub enum StepsError {
+    Io(io::Error),
+    /// The replica could not apply the step at `cut`.
+    Diverged { cut: u64, diverged: Diverged },
+}
+
+impl std::fmt::Display for StepsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StepsError::Io(err) => write!(f, "reading the store: {err}"),
+            StepsError::Diverged { cut, diverged } => write!(f, "applying the step at {cut}: {diverged:?}"),
+        }
+    }
+}
+
+impl std::error::Error for StepsError {}
+
+impl From<io::Error> for StepsError {
+    fn from(err: io::Error) -> Self {
+        StepsError::Io(err)
+    }
+}
+
+/// A tape's steps as [`Steps::open`] finds them.
+pub struct Found {
+    /// From the store it reads, if any.
+    pub steps: Option<Steps>,
+    /// Every store passed over, with why.
+    pub passed: Vec<(PathBuf, String)>,
+}
+
+/// The published steps of one tape, read back from its store in order from its first receipt:
+/// each receipt's step whole, its ledger and market ops in their places, with the publisher's
+/// chain through it. Each step's bytes are linked into the publisher's chain as the publisher
+/// linked them, so a step read is the step published; reading stops at the first that is not, or
+/// at a record that is not whole or whose link does not hold, and says why ([`Self::ended`]).
+pub struct Steps {
+    dir: PathBuf,
+    ledger: LedgerReader,
+    market: MarketReader,
+    /// The next market record, read ahead of the ledger record it belongs to.
+    pending: Option<MarketEntry>,
+    market_done: bool,
+    /// The publisher's chain through the last step read.
+    chain: [u8; 32],
+    bytes: Vec<u8>,
+    ended: Option<String>,
+}
+
+impl Steps {
+    /// The steps of the store `dir`, which must be written in forms this build reads.
+    pub fn open_store(dir: &Path) -> io::Result<Steps> {
+        Ok(Steps {
+            dir: dir.to_path_buf(),
+            ledger: LedgerReader::open(dir)?,
+            market: MarketReader::open(dir)?,
+            pending: None,
+            market_done: false,
+            chain: [0; 32],
+            bytes: Vec::new(),
+            ended: None,
+        })
+    }
+
+    /// The steps of `tape_dir` from its store that holds the most receipts among those written in
+    /// forms this build reads (a tape has one store for each build that folded it); `None` when it
+    /// has none. Each store passed over comes back beside it, with why.
+    pub fn open(tape_dir: &Path) -> io::Result<Found> {
+        let own = forms();
+        let mut passed = Vec::new();
+        let mut best: Option<(u64, PathBuf)> = None;
+        for (dir, stated) in stores(tape_dir)? {
+            let Some(stated) = stated else {
+                passed.push((dir, "it states no forms".to_owned()));
+                continue;
+            };
+            if let Err(why) = own.reads(&stated) {
+                passed.push((dir, format!("it is written in forms this build does not read: {why}")));
+                continue;
+            }
+            let Some(end) = stored_end(&dir)? else {
+                passed.push((dir, "it holds no receipt".to_owned()));
+                continue;
+            };
+            match &best {
+                Some((longest, _)) if *longest >= end => passed.push((dir, format!("another store holds more receipts than its {}", end + 1))),
+                Some(_) | None => {
+                    if let Some((longest, shorter)) = best.replace((end, dir)) {
+                        passed.push((shorter, format!("another store holds more receipts than its {}", longest + 1)));
+                    }
+                }
+            }
+        }
+        let steps = match best {
+            Some((_, dir)) => Some(Steps::open_store(&dir)?),
+            None => None,
+        };
+        Ok(Found { steps, passed })
+    }
+
+    /// The store being read.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Why reading stopped before the store's end, if it did.
+    pub fn ended(&self) -> Option<&str> {
+        self.ended.as_deref()
+    }
+
+    fn stop(&mut self, why: String) -> io::Result<Option<Published>> {
+        self.ended = Some(why);
+        Ok(None)
+    }
+
+    /// The next published step, with the publisher's chain through it; `None` at the store's
+    /// end or where reading stopped ([`Self::ended`]).
+    pub fn next_step(&mut self) -> io::Result<Option<Published>> {
+        if self.ended.is_some() {
+            return Ok(None);
+        }
+        let Some((entry, _)) = self.ledger.next_entry()? else {
+            if let Some(why) = self.ledger.ended() {
+                let why = format!("the ledger stream: {why}");
+                return self.stop(why);
+            }
+            return Ok(None);
+        };
+        let cut = entry.step.transition.cut;
+        if self.pending.is_none() && !self.market_done {
+            match self.market.next_entry()? {
+                Some((market, _)) => self.pending = Some(market),
+                None => {
+                    self.market_done = true;
+                    if let Some(why) = self.market.ended() {
+                        let why = format!("the market stream: {why}");
+                        return self.stop(why);
+                    }
+                }
+            }
+        }
+        let market = match self.pending.take() {
+            Some(market) if market.cut == cut => Some(market.ops),
+            Some(market) if market.cut < cut => {
+                let why = format!("a market record at {} with no ledger record", market.cut);
+                return self.stop(why);
+            }
+            Some(market) => {
+                self.pending = Some(market);
+                None
+            }
+            None => None,
+        };
+        let Entry { mut step, places, chain, count: _ } = entry;
+        step.transition.ops = match merge(&places, std::mem::take(&mut step.transition.ops), market) {
+            Ok(ops) => ops,
+            Err(why) => return self.stop(format!("the record at {cut}: {why}")),
+        };
+        self.bytes.clear();
+        step.encode(&mut self.bytes);
+        let linked = link(&self.chain, &self.bytes);
+        if linked != chain {
+            return self.stop(format!("the step at {cut} is not the one the publisher published there"));
+        }
+        self.chain = chain;
+        Ok(Some(Published { step, chain }))
+    }
+
+    /// The next published step applied to `replica`, as a follower of the ring applies it.
+    pub fn next_applied(&mut self, replica: &mut Replica) -> Result<Option<Applied>, StepsError> {
+        let Some(Published { step, chain }) = self.next_step()? else { return Ok(None) };
+        let cut = step.cut();
+        let outcome = replica
+            .apply(&step)
+            .map_err(|diverged| StepsError::Diverged { cut, diverged })?;
+        Ok(Some(Applied { receipt: step.receipt, outcome, chain }))
     }
 }
 

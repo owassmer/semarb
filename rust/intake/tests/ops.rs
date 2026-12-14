@@ -18,7 +18,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use intake::bus::{Publisher, Replica, Step};
-use intake::ops::{restore, store_dir, Checkpointer, Counted, LedgerReader, MarketReader, Store};
+use intake::ops::{restore, store_dir, Checkpointer, Counted, LedgerReader, Steps, Store};
 use intake::Fold;
 use tape::record::{Envelope, Record};
 
@@ -100,39 +100,16 @@ fn restart(records: &[Envelope], chains: &[[u8; 32]], tape: &Path) -> Restarted 
     }
 }
 
-/// Every step the ledger stream of `tape`'s store holds, in order, merged with the market
-/// stream's ops in their places; the stream must be read to its end.
+/// Every step the store of `tape` holds, in order, read back through [`Steps`]: it must be read to
+/// its end.
 fn stored_steps(tape: &Path) -> Vec<(Step, [u8; 32])> {
-    let dir = store_dir(tape, &BUILD);
-    let mut ledger = LedgerReader::open(&dir).expect("ledger");
-    let mut market = MarketReader::open(&dir).expect("market");
-    let mut pending_market = market.next_entry().expect("market record");
-    let mut steps = Vec::new();
-    while let Some((entry, _)) = ledger.next_entry().expect("ledger record") {
-        let total = entry.places.len()
-            + match &pending_market {
-                Some((market_entry, _)) if market_entry.cut == entry.step.transition.cut => market_entry.ops.len(),
-                Some(_) | None => 0,
-            };
-        let mut ops: Vec<Option<view::Op>> = (0..total).map(|_| None).collect();
-        for (place, op) in entry.places.iter().zip(&entry.step.transition.ops) {
-            ops[usize::try_from(*place).expect("a place")] = Some(op.clone());
-        }
-        if let Some((market_entry, _)) = &pending_market {
-            if market_entry.cut == entry.step.transition.cut {
-                for (place, op) in &market_entry.ops {
-                    ops[usize::try_from(*place).expect("a place")] = Some(op.clone());
-                }
-                pending_market = market.next_entry().expect("market record");
-            }
-        }
-        let mut whole = entry.step.clone();
-        whole.transition.ops = ops.into_iter().map(|op| op.expect("every place filled")).collect();
-        steps.push((whole, entry.chain));
+    let mut steps = Steps::open_store(&store_dir(tape, &BUILD)).expect("open the store's steps");
+    let mut read = Vec::new();
+    while let Some(published) = steps.next_step().expect("read a step") {
+        read.push((published.step, published.chain));
     }
-    assert_eq!(ledger.ended(), None, "the ledger stream of {} stopped early", tape.display());
-    assert!(pending_market.is_none(), "a market record past the ledger's end");
-    steps
+    assert_eq!(steps.ended(), None, "the steps of {} stopped early", tape.display());
+    read
 }
 
 /// The store of `tape` holds the straight fold's steps and chains, every one, in order.
@@ -311,6 +288,41 @@ fn a_torn_store_is_repaired_and_one_in_other_forms_or_corrupted_is_refused() {
         found.sort();
         found
     };
+
+    // The tape's steps, read from the store of the two in forms this build reads: the other,
+    // written by a build whose Op had a variant this one lacks, is passed over and says why.
+    let other_build = store_dir(tape, &[8; 32]);
+    fs::create_dir_all(&other_build).expect("another build's store");
+    for entry in fs::read_dir(&dir).expect("store dir") {
+        let path = entry.expect("entry").path();
+        if path.is_file() {
+            fs::copy(&path, other_build.join(path.file_name().expect("a name"))).expect("copy");
+        }
+    }
+    let mut other = intake::ops::forms();
+    if let Some(view::encoding::Stated::Choice { variants }) = other.named.get_mut(std::any::type_name::<view::Op>()) {
+        variants.insert(250, ("Unknown".to_owned(), Vec::new()));
+    }
+    let mut bytes = Vec::new();
+    view::encoding::Encoded::encode(&other, &mut bytes);
+    fs::write(other_build.join("forms"), &bytes).expect("write other forms");
+    let found = Steps::open(tape).expect("open the tape's steps");
+    let passed = found.passed;
+    let mut steps = found.steps.expect("a store this build reads");
+    assert_eq!(steps.dir(), dir.as_path());
+    assert!(
+        passed.len() == 1
+            && passed[0].0 == other_build
+            && passed[0].1.split_whitespace().any(|word| word == "250"),
+        "the store in other forms was not passed over by name: {passed:?}"
+    );
+    let mut read = 0usize;
+    while let Some(published) = steps.next_step().expect("read a step") {
+        assert!(published.step == folded.steps[read] && published.chain == folded.chains[read], "the step read at {read}");
+        read += 1;
+    }
+    assert!(read == total && steps.ended().is_none(), "read {read} of {total} steps: {:?}", steps.ended());
+    fs::remove_dir_all(&other_build).expect("remove the other store");
 
     // A crash that tears the store's last record: the store reopens at its last whole record,
     // and a publisher continuing from there leaves the straight fold's store.
