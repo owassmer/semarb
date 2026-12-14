@@ -1037,7 +1037,9 @@ impl Tally {
                 return Err(format!("observation head: {reason}"));
             }
         }
-        self.panel.routes_mut().observe(env, step)?;
+        self.panel
+            .routes_mut()
+            .observe(&intake::bus::Receipt::of(&env.record), step)?;
         let items = self.panel.step(view, &step.transition)?;
         for item in &items {
             self.fills.observe(item, self.panel.routes_mut());

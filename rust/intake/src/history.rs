@@ -285,14 +285,16 @@ impl HistoryCompiler {
 
     /// Requests name their actual unfiltered path and cursor. The source declaration and the
     /// feed grammar both have to agree; a terminal response by itself cannot start a walk.
+    /// A request read whole is also stated as a witness ([`crate::fold::RequestWitness`]): what
+    /// it asked of whom and where its reply arrives, from which a reader times it.
     pub fn request(
         &mut self,
         env: &Envelope,
         own: Option<codec::CaptureRecord>,
         view: &View,
-    ) -> Result<Vec<Event>, DecodeError> {
+    ) -> Result<(Vec<Event>, Option<crate::fold::RequestWitness>), DecodeError> {
         if own != Some(codec::CaptureRecord::HistoryRequest) {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
         let Record::Frame {
             stream_id,
@@ -328,6 +330,12 @@ impl HistoryCompiler {
         };
         let native_origin = text("origin")?;
         let native_channel = text("channel")?;
+        let witness = crate::fold::RequestWitness {
+            stream_id: *stream_id,
+            origin: native_origin.to_owned(),
+            account: account.clone(),
+            channel: native_channel.to_owned(),
+        };
         let path = text("base_path")?;
         let target = text("target")?;
         let walk_id = text("walk_id")?;
@@ -373,7 +381,7 @@ impl HistoryCompiler {
         // A walk of a stream no cash-history declaration names is an ordinary traversal: no
         // completion can rest on it, and nothing here tracks it.
         if naming.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Some(witness)));
         }
         let declarations: Vec<_> = naming
             .into_iter()
@@ -455,7 +463,7 @@ impl HistoryCompiler {
             }
             // A single-document endpoint states its history in one reply, which `response`
             // binds as a statement; there is no walk to follow.
-            PaginationSpec::Single => return Ok(Vec::new()),
+            PaginationSpec::Single => return Ok((Vec::new(), Some(witness))),
             PaginationSpec::Offset { .. } | PaginationSpec::PageToken { .. } => {
                 return Err(error(&format!(
                     "{native_channel} is declared with a pagination the walk tracker does not \
@@ -560,7 +568,7 @@ impl HistoryCompiler {
                 position_inventory,
             },
         );
-        Ok(vec![doc.into_account_event(native_origin, account)])
+        Ok((vec![doc.into_account_event(native_origin, account)], Some(witness)))
     }
 
     pub fn response(

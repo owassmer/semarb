@@ -1061,6 +1061,7 @@ fn on_request_sampling_and_scaling_controls() {
     let lat_wall = t.stamp.wall_ns + 1;
     let latency_payload = serde_json::json!({
         "schema": 2,
+        "series": [],
         "routes": [{
             "origin": "coinbase",
             "endpoint": "orders",
@@ -1097,7 +1098,9 @@ fn on_request_sampling_and_scaling_controls() {
     };
     let lat_out = f.take(&lat_env);
     let t = lat_out.transition.clone();
-    routes.observe(&lat_env, &lat_out).unwrap();
+    routes
+        .observe(&intake::bus::Receipt::of(&lat_env.record), &lat_out)
+        .unwrap();
     assert_eq!(routes.arrival_ns("coinbase", t.cut), Some(5));
     let mut every = Fold::new(vec![20, 100], routes.clone()).unwrap();
     assert!(every

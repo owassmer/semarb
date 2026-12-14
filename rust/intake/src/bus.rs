@@ -36,7 +36,7 @@ use view::release::Bulletin;
 use view::{Event, Folded, Op, Transition, View};
 
 use crate::book_lane::Prepared;
-use crate::fold::{apply_recorded, Fold, FoldOutcome, LatencyRow, Route};
+use crate::fold::{apply_recorded, Fold, FoldOutcome, LatencyRow, RequestWitness, Route};
 use crate::{ReportablePrint, TradeDelivery};
 
 /// What the record was: everything of it but the bytes it carried. A frame is named by its
@@ -136,6 +136,9 @@ pub struct Step {
     /// Whether the receipt is an inbound frame its venue sends alike to everyone who asks, as the
     /// one process that held its bytes judged it, so no follower re-decides it.
     pub public: bool,
+    /// The account-history request the receipt states capture sent, as the history compiler read
+    /// it: what a follower times a request's reply from, with no bytes of the request in hand.
+    pub requests: Vec<RequestWitness>,
 }
 
 impl Step {
@@ -153,6 +156,7 @@ impl Step {
             forecast_receipt,
             latency,
             routes,
+            requests,
             stated_by,
             public,
         } = outcome;
@@ -168,6 +172,7 @@ impl Step {
             forecast_receipt,
             stated_by,
             public,
+            requests,
         }
     }
 
@@ -382,6 +387,46 @@ impl Encoded for LatencyRow {
     }
 }
 
+impl Encoded for RequestWitness {
+    fn encode(&self, out: &mut Vec<u8>) {
+        let RequestWitness {
+            stream_id,
+            origin,
+            account,
+            channel,
+        } = self;
+        stream_id.encode(out);
+        origin.encode(out);
+        account.encode(out);
+        channel.encode(out);
+    }
+
+    fn decode(input: &mut Input<'_>) -> Result<Self, Malformed> {
+        Ok(RequestWitness {
+            stream_id: Encoded::decode(input)?,
+            origin: Encoded::decode(input)?,
+            account: Encoded::decode(input)?,
+            channel: Encoded::decode(input)?,
+        })
+    }
+
+    fn form(form: &mut Form) {
+        // Every field is stated below: one added stops the build here.
+        let _ = |witness: RequestWitness| {
+            let RequestWitness { stream_id: _, origin: _, account: _, channel: _ } = witness;
+        };
+        form.record(
+            std::any::type_name::<Self>(),
+            vec![
+                ("stream_id", field(|w: RequestWitness| w.stream_id)),
+                ("origin", field(|w: RequestWitness| w.origin)),
+                ("account", field(|w: RequestWitness| w.account)),
+                ("channel", field(|w: RequestWitness| w.channel)),
+            ],
+        );
+    }
+}
+
 impl Encoded for Route {
     fn encode(&self, out: &mut Vec<u8>) {
         match self {
@@ -423,6 +468,36 @@ impl Encoded for Route {
                 flushed.encode(out);
                 receive_ns.encode(out);
             }
+            Route::ReportedOrder {
+                origin,
+                endpoint,
+                client_order_id,
+                send_ns,
+                receive_ns,
+                send_wall_ns,
+                receive_wall_ns,
+                venue_wall_ns,
+                field,
+                precision_ns,
+                offset_ns,
+                uncertainty_ns,
+                venue_error_ns,
+            } => {
+                out.push(2);
+                origin.encode(out);
+                endpoint.encode(out);
+                client_order_id.encode(out);
+                send_ns.encode(out);
+                receive_ns.encode(out);
+                send_wall_ns.encode(out);
+                receive_wall_ns.encode(out);
+                venue_wall_ns.encode(out);
+                field.encode(out);
+                precision_ns.encode(out);
+                offset_ns.encode(out);
+                uncertainty_ns.encode(out);
+                venue_error_ns.encode(out);
+            }
         }
     }
 
@@ -447,13 +522,28 @@ impl Encoded for Route {
                 flushed: Encoded::decode(input)?,
                 receive_ns: Encoded::decode(input)?,
             }),
+            2 => Ok(Route::ReportedOrder {
+                origin: Encoded::decode(input)?,
+                endpoint: Encoded::decode(input)?,
+                client_order_id: Encoded::decode(input)?,
+                send_ns: Encoded::decode(input)?,
+                receive_ns: Encoded::decode(input)?,
+                send_wall_ns: Encoded::decode(input)?,
+                receive_wall_ns: Encoded::decode(input)?,
+                venue_wall_ns: Encoded::decode(input)?,
+                field: Encoded::decode(input)?,
+                precision_ns: Encoded::decode(input)?,
+                offset_ns: Encoded::decode(input)?,
+                uncertainty_ns: Encoded::decode(input)?,
+                venue_error_ns: Encoded::decode(input)?,
+            }),
             _ => Err(Malformed { reading: "Route" }),
         }
     }
 
     fn form(form: &mut Form) {
         let _ = |route: Route| match route {
-            Route::TcpRoundTrip { .. } | Route::OrderRoundTrip { .. } => {}
+            Route::TcpRoundTrip { .. } | Route::OrderRoundTrip { .. } | Route::ReportedOrder { .. } => {}
         };
         form.choice(
             std::any::type_name::<Self>(),
@@ -477,6 +567,21 @@ impl Encoded for Route {
                     ("flushed", variant_field(|r: Route| if let Route::OrderRoundTrip { flushed, .. } = r { Some(flushed) } else { None })),
                     ("receive_ns", variant_field(|r: Route| if let Route::OrderRoundTrip { receive_ns, .. } = r { Some(receive_ns) } else { None })),
                 ]),
+                (2, "ReportedOrder", vec![
+                    ("origin", variant_field(|r: Route| if let Route::ReportedOrder { origin, .. } = r { Some(origin) } else { None })),
+                    ("endpoint", variant_field(|r: Route| if let Route::ReportedOrder { endpoint, .. } = r { Some(endpoint) } else { None })),
+                    ("client_order_id", variant_field(|r: Route| if let Route::ReportedOrder { client_order_id, .. } = r { Some(client_order_id) } else { None })),
+                    ("send_ns", variant_field(|r: Route| if let Route::ReportedOrder { send_ns, .. } = r { Some(send_ns) } else { None })),
+                    ("receive_ns", variant_field(|r: Route| if let Route::ReportedOrder { receive_ns, .. } = r { Some(receive_ns) } else { None })),
+                    ("send_wall_ns", variant_field(|r: Route| if let Route::ReportedOrder { send_wall_ns, .. } = r { Some(send_wall_ns) } else { None })),
+                    ("receive_wall_ns", variant_field(|r: Route| if let Route::ReportedOrder { receive_wall_ns, .. } = r { Some(receive_wall_ns) } else { None })),
+                    ("venue_wall_ns", variant_field(|r: Route| if let Route::ReportedOrder { venue_wall_ns, .. } = r { Some(venue_wall_ns) } else { None })),
+                    ("field", variant_field(|r: Route| if let Route::ReportedOrder { field, .. } = r { Some(field) } else { None })),
+                    ("precision_ns", variant_field(|r: Route| if let Route::ReportedOrder { precision_ns, .. } = r { Some(precision_ns) } else { None })),
+                    ("offset_ns", variant_field(|r: Route| if let Route::ReportedOrder { offset_ns, .. } = r { Some(offset_ns) } else { None })),
+                    ("uncertainty_ns", variant_field(|r: Route| if let Route::ReportedOrder { uncertainty_ns, .. } = r { Some(uncertainty_ns) } else { None })),
+                    ("venue_error_ns", variant_field(|r: Route| if let Route::ReportedOrder { venue_error_ns, .. } = r { Some(venue_error_ns) } else { None })),
+                ]),
             ],
         );
     }
@@ -496,6 +601,7 @@ impl Encoded for Step {
             forecast_receipt,
             stated_by,
             public,
+            requests,
         } = self;
         receipt.encode(out);
         transition.encode(out);
@@ -556,6 +662,7 @@ impl Encoded for Step {
             reader.encode(out);
         }
         public.encode(out);
+        requests.encode(out);
     }
 
     fn decode(input: &mut Input<'_>) -> Result<Self, Malformed> {
@@ -606,6 +713,7 @@ impl Encoded for Step {
             None
         };
         let public = Encoded::decode(input)?;
+        let requests = Encoded::decode(input)?;
         Ok(Step {
             receipt,
             transition,
@@ -618,6 +726,7 @@ impl Encoded for Step {
             forecast_receipt,
             stated_by,
             public,
+            requests,
         })
     }
 
@@ -637,6 +746,7 @@ impl Encoded for Step {
                 forecast_receipt: _,
                 stated_by,
                 public: _,
+                requests: _,
             } = step;
             if let Some(TradeDelivery { stream: _, sid: _, sequence: _, event_wall_ns: _, sending_wall_ns: _, resolution_ns: _ }) = trade {}
             if let Some(ReportablePrint { stream: _, request: _, event_wall_ns: _, resolution_ns: _ }) = reportable {}
@@ -709,6 +819,7 @@ impl Encoded for Step {
                 ("forecast_receipt", field(|s: Step| s.forecast_receipt)),
                 ("stated_by", stated_by),
                 ("public", field(|s: Step| s.public)),
+                ("requests", field(|s: Step| s.requests)),
             ],
         );
     }
@@ -1218,6 +1329,7 @@ impl Replica {
             forecast_receipt: step.forecast_receipt,
             latency: step.latency.clone(),
             routes: step.routes.clone(),
+            requests: step.requests.clone(),
             stated_by: step.stated_by.clone(),
             public: step.public,
         })

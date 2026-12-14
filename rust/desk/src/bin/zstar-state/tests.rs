@@ -87,7 +87,26 @@ fn recording(path: &Path, with_terms: bool) -> Result<u64, Box<dyn std::error::E
         )])?;
     }
     w.close("completed")?;
+    stored(path)?;
     Ok(offset)
+}
+
+/// The tape's ops store, written as capture or ops_archive writes one: every record folded once,
+/// and each step published and stored. The label pass reads the tape's steps from it.
+#[cfg(test)]
+fn stored(tape: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let mut reader = TapeReader::open(tape)?;
+    let mut publisher = Publisher::new(Intake::with_blob_store(reader.blob_store()));
+    let mut store = intake::ops::Store::open(tape, &[0x5a; 32], true)?;
+    while let Some(env) = reader.read_next()? {
+        let published = publisher.take(&env)?;
+        store.append(
+            &published,
+            intake::ops::Counted::of(publisher.fold().count(), &published.step.receipt),
+        )?;
+    }
+    store.flush()?;
+    Ok(())
 }
 #[cfg(test)]
 fn options(root: &Path, reader: &Path, run: &str, offset: u64) -> Options {
@@ -151,6 +170,7 @@ fn a_declaration_this_build_cannot_read_stops_the_run() -> Result<(), Box<dyn st
         StorageClass::Permanent,
     )])?;
     w.close("completed")?;
+    stored(&root.join("tape"))?;
     let mut write = options(&root, &reader, "rows", 0);
     write.reads = None;
     write.checkpoint = PathBuf::new();
