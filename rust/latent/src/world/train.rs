@@ -15,6 +15,7 @@ use burn::{
 use exact::num::Cmp;
 use reading::governance::{supervision, Reader};
 use reading::semantic::live::{Lesson, Weigh};
+use reading::semantic::model::count_f64;
 use std::{
     collections::BTreeMap,
     path::Path,
@@ -704,11 +705,29 @@ impl Trainer {
     }
 }
 
+/// One task's figures over a batch of lessons ([`Trainer::lesson_scores`]), each lesson read
+/// with the weights as they stand. A lesson counts where its evidence found some alternative
+/// incompatible, which is where the training objective takes it.
+#[derive(Default)]
+pub struct LessonScore {
+    /// The lessons scored.
+    pub lessons: usize,
+    /// Their summed negative log mass on the readings each lesson found compatible: the training
+    /// objective's own loss of them.
+    pub nll: f64,
+    /// Their summed ln(n/k), for n alternatives of which k are compatible: the score of a reader
+    /// that weighs every alternative alike, against which `nll` is read.
+    pub uniform: f64,
+    /// Each lesson's energy spread, its largest alternative energy less its smallest: how far
+    /// apart the reader holds the alternatives at all. A spread of s weighs no alternative more
+    /// than e^s times another.
+    pub spreads: Vec<f32>,
+}
+
 impl Trainer {
-    /// Each task's mean negative log mass the trained reader puts on the readings each lesson
-    /// found compatible, with its count: a prospective score of lessons whose texts were all
-    /// stated after the weights' training cut.
-    pub fn lesson_scores(&self, lessons: &[Arc<Lesson>]) -> Result<BTreeMap<String, (usize, f32)>, String> {
+    /// Each task's figures over `lessons` ([`LessonScore`]): a prospective score of lessons whose
+    /// texts were all stated after the weights' training cut.
+    pub fn lesson_scores(&self, lessons: &[Arc<Lesson>]) -> Result<BTreeMap<String, LessonScore>, String> {
         let mut bodies = BTreeMap::<String, String>::new();
         let mut choices = Vec::with_capacity(lessons.len());
         for lesson in lessons {
@@ -721,12 +740,56 @@ impl Trainer {
             choices.push(lesson.choice.clone());
         }
         let model = self.net.valid();
-        let mut out = BTreeMap::new();
-        for (task, loss) in model
+        let mut counted = Vec::with_capacity(choices.len());
+        let mut losses = Vec::with_capacity(choices.len());
+        let mut energies = Vec::with_capacity(choices.len());
+        for scored in model
             .semantic
-            .choice_losses(&model.reader, &self.processor, &bodies, &choices)?
+            .choice_scores(&model.reader, &self.processor, &bodies, &choices)?
         {
-            out.insert(task, (loss.observed, floats(loss.sum)?[0]));
+            let Some(loss) = scored.loss else {
+                continue;
+            };
+            losses.push(loss);
+            energies.push(scored.energies);
+            counted.push((scored.task, scored.compatible));
+        }
+        let mut out = BTreeMap::<String, LessonScore>::new();
+        if counted.is_empty() {
+            return Ok(out);
+        }
+        // Read back once per batch: every lesson's loss, then every lesson's energies end to end.
+        let losses = floats(Tensor::cat(losses, 0))?;
+        let energies = floats(Tensor::cat(energies, 0))?;
+        if losses.len() != counted.len() {
+            return Err("a lesson's loss is not one number".into());
+        }
+        let mut at = 0usize;
+        for ((task, compatible), loss) in counted.into_iter().zip(losses) {
+            let end = at
+                .checked_add(compatible.len())
+                .ok_or("an energy index past usize")?;
+            let own = energies.get(at..end).ok_or("fewer energies than alternatives")?;
+            at = end;
+            let (Some(high), Some(low)) = (
+                own.iter().copied().reduce(f32::max),
+                own.iter().copied().reduce(f32::min),
+            ) else {
+                return Err("a scored lesson with no alternative".into());
+            };
+            if !loss.is_finite() || !high.is_finite() || !low.is_finite() {
+                return Err(format!("task `{task}`: a lesson's loss or energies are not finite"));
+            }
+            let alternatives = count_f64(compatible.len())?;
+            let fitting = count_f64(compatible.iter().filter(|c| **c).count())?;
+            let entry = out.entry(task).or_default();
+            entry.lessons += 1;
+            entry.nll += f64::from(loss);
+            entry.uniform += (alternatives / fitting).ln();
+            entry.spreads.push(high - low);
+        }
+        if at != energies.len() {
+            return Err("more energies than the lessons' alternatives".into());
         }
         Ok(out)
     }

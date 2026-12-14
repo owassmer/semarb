@@ -20,7 +20,7 @@ pub use memory::{Recall, RecallCensus};
 pub use network::{Architecture, Coder};
 pub use reading::processor::Processor;
 use std::sync::Arc;
-pub use train::{Example, Rates, Trainer, TrainingStats};
+pub use train::{Example, LessonScore, Rates, Trainer, TrainingStats};
 pub mod tick;
 
 /// A quoted price, exactly, and the venue's step at it: a read of a price is a law over the

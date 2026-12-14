@@ -750,11 +750,7 @@ impl Run {
             });
         } else if self.report.trained_through.is_some_and(|c| evidence > c) {
             let scores = self.trainer()?.lesson_scores(std::slice::from_ref(&lesson))?;
-            for (task, (n, sum)) in scores {
-                let entry = self.report.lesson_nll.entry(task).or_insert((0, 0.));
-                entry.0 += u64::try_from(n).map_err(|_| "lesson count")?;
-                entry.1 += f64::from(sum);
-            }
+            self.report.add_lessons(scores)?;
         } else {
             self.report.lessons_in_training_evidence += 1;
         }

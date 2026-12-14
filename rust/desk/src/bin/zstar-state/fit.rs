@@ -331,8 +331,8 @@ pub(super) fn run(options: FitOptions) -> Result<(), String> {
             "training_loss_last": report.training_loss_last,
             "grad_norm_max": report.grad_norm_max,
             "scored_rows": report.predictions,
-            "held_out_before_training": { "lesson_nll": before.lesson_nll, "scored_rows": before.predictions, "test": before.test },
-            "held_out_after_training": { "lesson_nll": report.lesson_nll, "scored_rows": report.predictions, "test": report.test },
+            "held_out_before_training": { "lesson_nll": before.lesson_nll, "lesson_uniform": before.lesson_uniform, "lesson_spread": before.lesson_spread, "scored_rows": before.predictions, "test": before.test },
+            "held_out_after_training": { "lesson_nll": report.lesson_nll, "lesson_uniform": report.lesson_uniform, "lesson_spread": report.lesson_spread, "scored_rows": report.predictions, "test": report.test },
             "observed_before_the_cut_and_labelled_after": report.overlap_with_training,
             "checkpoint_sha256": report.checkpoint_sha256,
         })
@@ -426,11 +426,7 @@ fn score_held_out(
             }
         }
         for batch in lessons.chunks(options.batch) {
-            for (task, (n, sum)) in trainer.lesson_scores(batch)? {
-                let entry = report.lesson_nll.entry(task).or_insert((0, 0.));
-                entry.0 += u64::try_from(n).map_err(|_| "lesson count")?;
-                entry.1 += f64::from(sum);
-            }
+            report.add_lessons(trainer.lesson_scores(batch)?)?;
         }
     }
     Ok(())

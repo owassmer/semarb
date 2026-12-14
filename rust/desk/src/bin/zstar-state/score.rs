@@ -1,10 +1,53 @@
 //! The denominator belongs to a question at its actual evidence cut. Score
 //! only reads made before the observation; give paired errors on identical
 //! populations, rather than comparing a selective baseline to the full model.
-use latent::world::{tick, Cell, Estimate, Measure, Query};
+use latent::world::{tick, Cell, Estimate, LessonScore, Measure, Query};
 use sha2::{Digest, Sha256};
 use serde::Serialize;
 use std::collections::BTreeMap;
+
+/// The energy spreads of one task's scored lessons: each lesson's largest alternative energy less
+/// its smallest, so how far apart the reader holds its alternatives at all. A spread of s lets the
+/// reader weigh no alternative more than e^s times another, so lessons whose spread is near zero
+/// are read near uniformly whatever the training made of their compatible alternatives.
+#[derive(Default, Serialize)]
+pub struct Spread {
+    /// Lessons by the decade their spread falls in, in nats: below 1e-4, then [1e-4, 1e-3),
+    /// [1e-3, 1e-2), [1e-2, 0.1), [0.1, 1), [1, 10), and 10 or more.
+    // classified(objective_output): one count per decade of the spread, seven decades in all
+    pub decades: [u64; 7],
+    /// The spread at the 0th, 10th, 50th, 90th and 100th percentile of the lessons.
+    // classified(objective_output): five percentiles
+    pub percentiles: [f32; 5],
+    #[serde(skip)]
+    spreads: Vec<f32>,
+}
+impl Spread {
+    fn add(&mut self, spreads: &[f32]) -> Result<(), String> {
+        // classified(objective_output): the decade edges of a spread, in nats
+        const EDGES: [f32; 6] = [1e-4, 1e-3, 1e-2, 1e-1, 1., 10.];
+        // classified(objective_output): the reported percentiles, in tenths of the lessons
+        const TENTHS: [usize; 5] = [0, 1, 5, 9, 10];
+        for s in spreads {
+            if !s.is_finite() || *s < 0. {
+                return Err("a lesson's spread is not finite and non-negative".into());
+            }
+            let decade = EDGES.iter().take_while(|edge| *s >= **edge).count();
+            *self.decades.get_mut(decade).ok_or("a spread past the last decade")? += 1;
+            self.spreads.push(*s);
+        }
+        self.spreads.sort_by(f32::total_cmp);
+        let Some(last) = self.spreads.len().checked_sub(1) else {
+            return Ok(());
+        };
+        for (slot, tenths) in self.percentiles.iter_mut().zip(TENTHS) {
+            // classified(objective_output): a percentile's place, in tenths of the lessons
+            let at = last.checked_mul(tenths).ok_or("a percentile index past usize")? / 10;
+            *slot = *self.spreads.get(at).ok_or("a percentile past the last lesson")?;
+        }
+        Ok(())
+    }
+}
 #[derive(Default, Serialize)]
 pub struct Pair {
     n: u64,
@@ -54,6 +97,12 @@ pub struct Report {
     /// Each task's prospective lesson score: lessons scored and their summed negative log mass
     /// on the readings each settlement found compatible.
     pub lesson_nll: BTreeMap<String, (u64, f64)>,
+    /// Each task's uniform reference over the same lessons: their count and summed ln(n/k), what
+    /// a reader weighing each lesson's n alternatives alike puts on its k compatible ones. A
+    /// lesson score below it is what the weights know beyond chance.
+    pub lesson_uniform: BTreeMap<String, (u64, f64)>,
+    /// Each task's lesson energy spreads over the same lessons ([`Spread`]).
+    pub lesson_spread: BTreeMap<String, Spread>,
     /// Lessons settled inside the evidence the checkpoint was trained on, so not prospective.
     pub lessons_in_training_evidence: u64,
     /// System One's census at the end of the run.
@@ -143,6 +192,21 @@ pub fn label(q: &Query) -> String {
     name
 }
 impl Report {
+    /// Add a batch's lesson figures ([`latent::world::Trainer::lesson_scores`]) to the task's
+    /// score, uniform reference and spreads.
+    pub fn add_lessons(&mut self, scores: BTreeMap<String, LessonScore>) -> Result<(), String> {
+        for (task, score) in scores {
+            let lessons = u64::try_from(score.lessons).map_err(|_| "lesson count")?;
+            let nll = self.lesson_nll.entry(task.clone()).or_insert((0, 0.));
+            nll.0 += lessons;
+            nll.1 += score.nll;
+            let uniform = self.lesson_uniform.entry(task.clone()).or_insert((0, 0.));
+            uniform.0 += lessons;
+            uniform.1 += score.uniform;
+            self.lesson_spread.entry(task).or_default().add(&score.spreads)?;
+        }
+        Ok(())
+    }
     pub fn score(
         &mut self,
         q: &Query,

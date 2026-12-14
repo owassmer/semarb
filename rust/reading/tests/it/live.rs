@@ -632,6 +632,139 @@ fn the_folds_lessons_train_the_reader_and_its_heads() -> Result<(), String> {
     Ok(())
 }
 
+/// What fit reports of a lesson, on every lesson the fold drew from the real KXHIGHNY settlements:
+/// each choice's score is the training objective's loss of it, the uniform reference ln(n/k) is
+/// that objective at equal energies, and a lesson's energy spread is the log ratio of the most to
+/// the least the reader weighs any of its alternatives. A lesson whose two alternatives are the
+/// same edges is held exactly alike: spread 0 and loss ln 2, whatever the weights.
+#[cfg(feature = "encoder")]
+#[test]
+fn a_lessons_score_reference_and_spread_are_its_objective_read_three_ways() -> Result<(), String> {
+    use burn::prelude::*;
+    use reading::governance::supervision::event_loss;
+    use reading::processor::Processor;
+    use reading::semantic::graph::GraphChoice;
+    use reading::semantic::model::SemanticGraph;
+
+    let checkpoint = std::path::PathBuf::from(
+        std::env::var_os("SEMARB_TEST_READER")
+            .ok_or("SEMARB_TEST_READER names the verified GLiNER2.5 checkpoint directory")?,
+    );
+    let (_, mut one) = folded(REPLY.as_bytes());
+    let lessons = one.take_lessons();
+    let mut bodies = BTreeMap::<String, String>::new();
+    for lesson in &lessons {
+        for (layer, text) in &lesson.bodies {
+            bodies.insert(layer.clone(), text.clone());
+        }
+    }
+    let choices: Vec<GraphChoice> = lessons.iter().map(|l| l.choice.clone()).collect();
+    let device = Device::flex();
+    let processor = Processor::load(&checkpoint).map_err(|e| e.to_string())?;
+    let model = SemanticGraph::load(&checkpoint, device.clone())?;
+    let read = |t: Tensor<1>| -> Result<Vec<f32>, String> {
+        t.try_into_vec_as::<f32>().map_err(|e| format!("{e:?}"))
+    };
+    let first = |values: Vec<f32>| -> Result<f32, String> {
+        values.first().copied().ok_or_else(|| "an empty tensor".to_owned())
+    };
+    let count = |n: usize| -> Result<f64, String> {
+        Ok(f64::from(u32::try_from(n).map_err(|_| "a count past 32 bits")?))
+    };
+
+    let scores = model.heads.choice_scores(&model.reader, &processor, &bodies, &choices)?;
+    assert_eq!(scores.len(), choices.len());
+    let mut by_task = BTreeMap::<String, f64>::new();
+    let mut spreads = Vec::new();
+    for (at, (scored, choice)) in scores.into_iter().zip(&choices).enumerate() {
+        assert_eq!(scored.task, choice.task);
+        assert_eq!(scored.compatible, choice.compatible);
+        let energies = read(scored.energies)?;
+        assert_eq!(energies.len(), choice.alternatives.len(), "{}", choice.id);
+        let loss = first(read(scored.loss.ok_or("a fold lesson has an incompatible alternative")?)?)?;
+        *by_task.entry(choice.task.clone()).or_default() += f64::from(loss);
+
+        // The score, read again in f64 from the energies: -ln of the compatible softmax mass.
+        let peak = energies.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut whole = 0.;
+        let mut fitting = 0.;
+        for (e, c) in energies.iter().zip(&choice.compatible) {
+            let mass = f64::from(e - peak).exp();
+            whole += mass;
+            if *c {
+                fitting += mass;
+            }
+        }
+        let nll = (whole / fitting).ln();
+        assert!((f64::from(loss) - nll).abs() <= 1e-4 * nll.max(1.), "{}: {loss} against {nll}", choice.id);
+
+        // The uniform reference is the objective at equal energies.
+        let n = choice.compatible.len();
+        let k = choice.compatible.iter().filter(|c| **c).count();
+        let flat = event_loss(Tensor::<1>::zeros([n], &device), &choice.compatible)?
+            .ok_or("the objective takes a lesson with an incompatible alternative")?;
+        let reference = (count(n)? / count(k)?).ln();
+        let flat = f64::from(first(read(flat)?)?);
+        assert!((flat - reference).abs() <= 1e-5, "{}: {flat} against ln({n}/{k})", choice.id);
+
+        // The spread, read again from the reader's own weighing of the alternatives.
+        let high = energies.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let low = energies.iter().copied().fold(f32::INFINITY, f32::min);
+        let spread = high - low;
+        spreads.push(spread);
+        // classified(measured_machine): three lessons re-weighed, each a full forward on CPU
+        if at < 3 {
+            let weighed = model.heads.weigh(&model.reader, &processor, &bodies, &choice.alternatives)?;
+            let most = weighed.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let least = weighed.iter().copied().fold(f32::INFINITY, f32::min);
+            let ratio = (f64::from(most) / f64::from(least)).ln();
+            assert!((ratio - f64::from(spread)).abs() <= 1e-3, "{}: ln ratio {ratio} against spread {spread}", choice.id);
+        }
+    }
+    // Summed by task, the scores are what training takes.
+    for (task, loss) in model.heads.choice_losses(&model.reader, &processor, &bodies, &choices)? {
+        let summed = f64::from(first(read(loss.sum)?)?);
+        let scored = by_task.remove(&task).ok_or("a trained task the scores lack")?;
+        assert!((summed - scored).abs() <= 1e-3 * summed.max(1.), "{task}: {summed} against {scored}");
+    }
+    assert!(by_task.is_empty(), "scored tasks training does not take: {by_task:?}");
+
+    // Adversarial: one lesson's first alternative twice, the first compatible. The two are the same
+    // edges, so no weights can tell them apart.
+    let original = choices.first().ok_or("a lesson")?;
+    let twice = GraphChoice {
+        id: format!("{} twice", original.id),
+        task: original.task.clone(),
+        alternatives: vec![original.alternatives.first().ok_or("an alternative")?.clone(); 2],
+        compatible: vec![true, false],
+    };
+    let mut doubled = model.heads.choice_scores(&model.reader, &processor, &bodies, &[twice])?;
+    let doubled = doubled.pop().ok_or("the doubled lesson scored")?;
+    let energies = read(doubled.energies)?;
+    assert!(energies.len() == 2 && energies.first() == energies.last(), "{energies:?}");
+    let loss = first(read(doubled.loss.ok_or("an incompatible alternative")?)?)?;
+    assert!((f64::from(loss) - std::f64::consts::LN_2).abs() <= 1e-6, "{loss}");
+
+    spreads.sort_by(f32::total_cmp);
+    let at = |tenths: usize| {
+        spreads
+            .len()
+            .checked_sub(1)
+            .and_then(|last| spreads.get(last * tenths / 10))
+            .copied()
+    };
+    eprintln!(
+        "{} lessons at init: spread p0 {:?} p10 {:?} p50 {:?} p90 {:?} p100 {:?}",
+        spreads.len(),
+        at(0),
+        at(1),
+        at(5),
+        at(9),
+        at(10)
+    );
+    Ok(())
+}
+
 const COMBINATIONS: &str = include_str!("../fixtures/kalshi_combinations_reply.json");
 
 /// Two settled Kalshi combinations with their settled legs, every field as the venue served them

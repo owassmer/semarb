@@ -314,6 +314,20 @@ impl SemanticStep {
     }
 }
 
+/// One graph choice as the reader scores it ([`SemanticHeads::choice_scores`]).
+pub struct ChoiceScore {
+    /// The task the choice teaches.
+    pub task: String,
+    /// Each alternative's energy, in the choice's order: the softmax over them is the reader's
+    /// distribution over the alternatives.
+    pub energies: Tensor<1>,
+    /// Which alternatives the evidence found compatible.
+    pub compatible: Vec<bool>,
+    /// The negative log mass the energies put on the compatible alternatives, as the training
+    /// objective takes it; none where every alternative is compatible, which teaches nothing.
+    pub loss: Option<Tensor<1>>,
+}
+
 /// Trainable open-vocabulary compositional heads paired with the shared `Reader` backbone.
 ///
 /// Kept as one grouped submodule so differential learning rates (`GradientsParams::from_module`)
@@ -649,6 +663,41 @@ impl SemanticHeads {
         bodies: &dyn Bodies,
         choices: &[GraphChoice],
     ) -> Result<BTreeMap<String, Loss>, String> {
+        let mut losses = BTreeMap::<String, Loss>::new();
+        for scored in self.choice_scores(reader, processor, bodies, choices)? {
+            let Some(item_loss) = scored.loss else {
+                continue;
+            };
+            match losses.get_mut(&scored.task) {
+                Some(acc) => {
+                    acc.sum = acc.sum.clone() + item_loss;
+                    acc.observed += 1;
+                }
+                None => {
+                    losses.insert(
+                        scored.task,
+                        Loss {
+                            sum: item_loss,
+                            observed: 1,
+                        },
+                    );
+                }
+            }
+        }
+        Ok(losses)
+    }
+
+    /// Every choice as the reader scores it, in order: each alternative's energy, which of them
+    /// the evidence found compatible, and the loss the training objective takes of the choice
+    /// (none where every alternative is compatible). [`Self::choice_losses`] is the sum of these
+    /// losses by task, so a choice is scored and trained on by one computation.
+    pub fn choice_scores(
+        &self,
+        reader: &Reader,
+        processor: &Processor,
+        bodies: &dyn Bodies,
+        choices: &[GraphChoice],
+    ) -> Result<Vec<ChoiceScore>, String> {
         let spans = self.span_vectors(
             reader,
             processor,
@@ -663,12 +712,12 @@ impl SemanticHeads {
             &mut descriptors,
         )?;
         let mut composed = BTreeMap::new();
-        let mut losses = BTreeMap::<String, Loss>::new();
+        let mut scores = Vec::with_capacity(choices.len());
         for gc in choices {
             if gc.alternatives.len() != gc.compatible.len() || gc.alternatives.is_empty() {
                 return Err(format!("invalid graph choice `{}`", gc.id));
             }
-            let logits = self.alternative_scores(
+            let energies = self.alternative_scores(
                 reader,
                 processor,
                 &spans,
@@ -676,25 +725,15 @@ impl SemanticHeads {
                 &mut descriptors,
                 &mut composed,
             )?;
-            if let Some(item_loss) = event_loss(logits, &gc.compatible)? {
-                match losses.get_mut(&gc.task) {
-                    Some(acc) => {
-                        acc.sum = acc.sum.clone() + item_loss;
-                        acc.observed += 1;
-                    }
-                    None => {
-                        losses.insert(
-                            gc.task.clone(),
-                            Loss {
-                                sum: item_loss,
-                                observed: 1,
-                            },
-                        );
-                    }
-                }
-            }
+            let loss = event_loss(energies.clone(), &gc.compatible)?;
+            scores.push(ChoiceScore {
+                task: gc.task.clone(),
+                energies,
+                compatible: gc.compatible.clone(),
+                loss,
+            });
         }
-        Ok(losses)
+        Ok(scores)
     }
 }
 
