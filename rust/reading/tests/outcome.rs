@@ -222,7 +222,7 @@ fn option_report_and_multiplier_belong_to_the_same_declared_series() -> Result<(
         let x = &m.normal.piece.start_knot;
         let amount = |z: &Q| law.measured(Side::Buy, &q("2"), &m.fixing, z);
         let mut foreign = m.fixing.clone();
-        foreign.reference.push('!');
+        foreign.series.id.push('!');
         assert!(law.measured(Side::Buy, &Q::one(), &foreign, x).is_err());
         if row["event"] == true {
             assert!(amount(x)? == q("2"));

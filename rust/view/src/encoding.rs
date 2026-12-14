@@ -83,7 +83,7 @@ use crate::terms::NtpServerSpec;
 use crate::terms::KeyQuery;
 use crate::terms::KeyRows;
 use crate::terms::LifecycleQuery;
-use crate::terms::MeasurementRule;
+use crate::terms::{Bound, DeclaredOperator, MeasurementRule, ObservationTerm, PublishedSeries};
 use crate::terms::OrderEndpointConfig;
 use crate::terms::OrderEndpointRule;
 use crate::terms::OrderFeeFoldSpec;
@@ -1112,7 +1112,14 @@ choice!(RebateTiming {
     1 => AtFill,
 });
 record!(ExchangeRule { base, fee, quote_increment });
-record!(MeasurementRule { reference, unit_registry, domain, scale, shape, payment_business_days, delayed, determination });
+record!(MeasurementRule { observation, unit_registry, domain, scale, shape, payment_business_days, delayed, determination });
+record!(ObservationTerm { series, provenance, operators });
+record!(PublishedSeries { publisher, id });
+record!(DeclaredOperator { op, params, provenance });
+choice!(Bound {
+    0 => Value(f0),
+    1 => FromListing(f0),
+});
 choice!(OrderTransport {
     0 => Http1Tls,
     1 => TwsProto,

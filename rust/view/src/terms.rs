@@ -178,10 +178,11 @@ pub struct ContractSpecRule {
 
 /// An issuer's observation, the unit of the native strike, the conversion
 /// applied to the publication and the payment attached to either side of
-/// that strike. The observation date comes from the individual series.
+/// that strike.
 #[derive(Clone, PartialEq, Eq)]
 pub struct MeasurementRule {
-    pub reference: String,
+    /// What the award pays on, as the governing text states it; each listing fills its bindings.
+    pub observation: ObservationTerm,
     pub unit_registry: String,
     pub domain: exact::certificate::UnderlyingDomain,
     pub scale: PosQ,
@@ -194,13 +195,105 @@ pub struct MeasurementRule {
     pub determination: Option<(Q, Q)>,
 }
 
-/// A single settlement variable. Distinct series on one underlier can
-/// share it only at the same fixing under the same governing rule.
+/// A publisher's series: the published source an observation is taken from.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PublishedSeries {
+    /// The publisher, by its name in the registry of publishers.
+    pub publisher: crate::Key,
+    /// The publisher's own identifier of the series.
+    pub id: String,
+}
+
+/// What a declared operator parameter holds: a value the declaration states, or the listing
+/// parameter that states it for each listing (a listing's observation instant, its reference
+/// month).
+#[derive(Clone, PartialEq, Eq)]
+pub enum Bound {
+    Value(ParamValue),
+    FromListing(crate::Key),
+}
+
+/// One thing the governing text applies to the series (a window, a statistic over it, a
+/// difference over a lag, a vintage, a rounding, a unit, the result at the end of regulation
+/// time, ...), by its name in the registry of operators, with its parameters by their names and
+/// the passages that state it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DeclaredOperator {
+    pub op: crate::Key,
+    pub params: BTreeMap<crate::Key, Bound>,
+    pub provenance: Vec<TermCitation>,
+}
+
+/// The observation a measured award pays on, as declared: the series, then each operator the
+/// governing text applies to it, in order.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ObservationTerm {
+    pub series: PublishedSeries,
+    /// The passages that name the series.
+    pub provenance: Vec<TermCitation>,
+    pub operators: Vec<DeclaredOperator>,
+}
+
+/// One operator with every parameter filled, each in the canonical form its reader states it
+/// in (an instant in UTC, a duration as a number of seconds, a unit by its dimension).
+#[derive(Clone, PartialEq, Eq)]
+pub struct Operator {
+    pub op: crate::Key,
+    pub params: BTreeMap<crate::Key, ParamValue>,
+}
+
+/// The observation a measured award pays on, filled for one listing: the series and each
+/// operator applied to it, in order. Two claims, on one venue or on several, pay on one
+/// observation exactly when their fixings are equal. Citations are not part of it, so two
+/// venues citing their own texts for the same operator share it, and a difference in any
+/// operator or parameter makes two observations.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Fixing {
-    pub reference: String,
-    pub unit: crate::Key,
-    pub close: UtcInstant,
+    pub series: PublishedSeries,
+    pub operators: Vec<Operator>,
+}
+
+impl ObservationTerm {
+    /// The fixing for `listing`: each binding filled from the parameter the listing states. A
+    /// binding the listing does not state, or states twice differently, refuses the fixing.
+    pub fn fix(&self, listing: &Listing) -> Result<Fixing, &'static str> {
+        let operators = self
+            .operators
+            .iter()
+            .map(|declared| {
+                let params = declared
+                    .params
+                    .iter()
+                    .map(|(name, bound)| {
+                        let value = match bound {
+                            Bound::Value(value) => value.clone(),
+                            Bound::FromListing(parameter) => {
+                                let mut stated = listing.params.iter().filter(|p| {
+                                    let id = p.quantity.id();
+                                    id.registry() == parameter.0.as_slice()
+                                        && id.code() == parameter.1.as_slice()
+                                });
+                                let first = stated.next().ok_or("unstated_observation_binding")?;
+                                if stated.any(|p| p.value != first.value) {
+                                    return Err("conflicting_observation_binding");
+                                }
+                                first.value.clone()
+                            }
+                        };
+                        Ok((name.clone(), value))
+                    })
+                    .collect::<Result<BTreeMap<_, _>, _>>()?;
+                Ok(Operator {
+                    op: declared.op.clone(),
+                    params,
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Fixing {
+            series: self.series.clone(),
+            operators,
+        })
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -308,9 +401,9 @@ impl ContractSpecRule {
         if scalar(b"contract_size")? != &size.to_q() || scalar(b"price_magnifier")? != &Q::one() {
             return Err("conflicting_measurement_scale");
         }
-        let crate::ScheduledTradingClose::Declared(close) = listing.scheduled_trading_close() else {
-            return Err("ambiguous_measurement_series");
-        };
+        // The listing's instant, period or vintage enters through the observation's bindings,
+        // where its governing text states it; a trading close is not the observation.
+        let fixing = rule.observation.fix(listing)?;
         let normal = rule.shape.bind(scalar(b"strike")?, &rule.scale, size);
         let bound = |leg| check_multi_basis_payoff_infimum(&[joint_basis(rule.domain, std::slice::from_ref(leg))]);
         if !matches!(bound(&normal),
@@ -334,7 +427,7 @@ impl ContractSpecRule {
             return Err("inconsistent_measurement_range");
         }
         Ok(Some(Box::new(MeasuredAward {
-            fixing: Fixing { reference: rule.reference.clone(), unit, close },
+            fixing,
             domain: rule.domain,
             upper: full,
             normal,
@@ -1464,4 +1557,104 @@ pub fn utc_instant_from_ns_i64(ns: i64) -> UtcInstant {
         ticks,
         Precision::of(PosMag::one()),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use exact::name::{Agreement, Quantity, Source};
+    use exact::schema::{Digest, Param};
+
+    fn key(registry: &str, code: &str) -> crate::Key {
+        (registry.as_bytes().to_vec(), code.as_bytes().to_vec())
+    }
+
+    fn listing(params: Vec<(&str, ParamValue)>) -> Listing {
+        Listing {
+            agreement: Agreement::of(Scoped::of(b"test market", b"listing")),
+            constituting_source: Source::of(Scoped::of(b"test source", b"rulebook")),
+            params: params
+                .into_iter()
+                .map(|(code, value)| Param {
+                    quantity: Quantity::of(Scoped::of(b"term", code.as_bytes())),
+                    value,
+                })
+                .collect(),
+            legs: vec![],
+            records: vec![],
+            obligations: vec![],
+        }
+    }
+
+    fn citation(document: &[u8], passage: &str) -> TermCitation {
+        TermCitation {
+            version: SourceVersion {
+                source: Source::of(Scoped::of(b"governing-document", document)),
+                // classified(wire_fact): a SHA-256 digest is 32 bytes
+                digest: Digest::from_bytes(&[0; 32]).expect("32 bytes"),
+            },
+            file: String::from_utf8_lossy(document).into_owned(),
+            from: passage.to_owned(),
+            through: passage.to_owned(),
+            cells: None,
+        }
+    }
+
+    /// A venue's term for a statistic over a window ending at the listing's own instant, citing
+    /// `document`.
+    fn term(document: &[u8], statistic: &str) -> ObservationTerm {
+        ObservationTerm {
+            series: PublishedSeries {
+                publisher: key("publisher", "cfbenchmarks"),
+                id: "BRTI".to_owned(),
+            },
+            provenance: vec![citation(document, "CF Benchmarks' Bitcoin Real-Time Index")],
+            operators: vec![
+                DeclaredOperator {
+                    op: key("operator", "window"),
+                    params: BTreeMap::from([
+                        (key("parameter", "end"), Bound::FromListing(key("term", "observed_at"))),
+                        (
+                            key("parameter", "seconds"),
+                            Bound::Value(ParamValue::Scalar { value: Q::one() }),
+                        ),
+                    ]),
+                    provenance: vec![citation(document, "the sixty seconds before")],
+                },
+                DeclaredOperator {
+                    op: key("operator", statistic),
+                    params: BTreeMap::new(),
+                    provenance: vec![citation(document, statistic)],
+                },
+            ],
+        }
+    }
+
+    /// One observation is one fixing whoever states it; a different operator or a different
+    /// listing instant is a different observation; and a binding the listing leaves unstated,
+    /// or states twice differently, is refused rather than filled.
+    #[test]
+    fn a_fixing_is_its_term_filled_for_the_listing() {
+        let at = |ns| ParamValue::Instant { value: utc_from_wall_ns(ns) };
+        let first = listing(vec![("observed_at", at(1))]);
+        let later = listing(vec![("observed_at", at(u64::MAX))]);
+        let mean = term(b"kalshi-rulebook", "mean");
+        let fixed = mean.fix(&first).expect("bound");
+        // Another venue's text for the same observation, cited to its own passages.
+        assert!(term(b"pmus-rulebook", "mean").fix(&first) == Ok(fixed.clone()));
+        // The same series and window, another statistic: another observation.
+        assert!(term(b"pmus-rulebook", "trimmed_mean").fix(&first).expect("bound") != fixed);
+        // The same term at another instant: another observation.
+        assert!(mean.fix(&later).expect("bound") != fixed);
+        assert!(matches!(
+            mean.fix(&listing(vec![])),
+            Err("unstated_observation_binding")
+        ));
+        assert!(matches!(
+            mean.fix(&listing(vec![("observed_at", at(1)), ("observed_at", at(u64::MAX))])),
+            Err("conflicting_observation_binding")
+        ));
+        // Stated twice alike is stated once.
+        assert!(mean.fix(&listing(vec![("observed_at", at(1)), ("observed_at", at(1))])) == Ok(fixed));
+    }
 }
