@@ -1264,10 +1264,6 @@ def test_every_verdict_names_the_quarantine_the_tree_states() -> None:
     stated = runner.quarantine(ROOT)
     config = tomllib.loads((ROOT / "rust" / ".config" / "nextest.toml").read_text(encoding="utf-8"))
     assert stated == config["profile"]["default"].get("default-filter", "")
-    # Each quarantined test is named exactly, by its binary, with its owner beside it.
-    text = (ROOT / "rust" / ".config" / "nextest.toml").read_text(encoding="utf-8")
-    for name in ("the_folds_lessons_train_the_reader_and_its_heads", "tests::settlement_lessons_train_the_reader_in_the_one_step"):
-        assert f"test(={name})" in stated
-        assert f"{name.split('::')[-1]}" in text.split("default-filter")[0]
-    assert "Owner bharani" in text
+    # No test is quarantined: the two lesson tests left it with their fix (4d8bd373).
+    assert stated == ""
     assert runner.quarantine(ROOT / "absent") == ""

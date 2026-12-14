@@ -9,15 +9,3 @@
 # reading's differential-LR training test, 120 s under load on 11bcd8b8's gate at 06:13Z, after
 # its own landing's gate had passed it, so a correct change was turned away.
 slow-timeout = { period = "30s", terminate-after = 10 }
-
-# Quarantine: tests that pass and fail on one tree, so a verdict on them certifies nothing.
-# Each is skipped by its binary and exact name until its owner lands a version that decides the
-# same way every run; the CI runner copies this filter into every verdict, so the skip is seen.
-# Decided by liesma (integrator), room #2661, 14 Dec 2026.
-# - reading::live the_folds_lessons_train_the_reader_and_its_heads. Owner bharani. On integration
-#   23b3c437 alone, same reader and box, one run passed (lesson loss 0.81080437 -> 0.8107468) and
-#   the next failed (0.8109538 -> 0.8162268) at live.rs:443 (room #2660).
-# - desk::bin/zstar-state tests::settlement_lessons_train_the_reader_in_the_one_step. Owner
-#   bharani. Passed on fc33a91f's gate, failed on b0e9bd3d's ("lesson loss 0.40550956 ->
-#   0.40576327", tests.rs:529), a change that touches neither (room #2644, #2658).
-default-filter = "not (binary_id(reading::live) & test(=the_folds_lessons_train_the_reader_and_its_heads)) & not (binary_id(desk::bin/zstar-state) & test(=tests::settlement_lessons_train_the_reader_in_the_one_step))"
