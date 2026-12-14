@@ -44,11 +44,13 @@ use super::{
 use crate::markout::bound::{bound, bound_q};
 use chrono::{DateTime, LocalResult, TimeZone};
 use exact::{
+    amount::Rounding,
     instant::UtcInstant,
     num::{Cmp, Int, Mag, PosMag, PosQ, Sign, Q},
     schema::{BookLevel, Param, ParamValue, Side},
 };
 use intake::order_wire::format_ratio;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use view::{
     scoped_key, Event, Folded, Key, Op, PeriodEnd, PeriodStart, RestingRewardSpec, VenueTermRule,
@@ -648,6 +650,157 @@ fn is_tail_price(price: &Q, tick: &PosQ) -> bool {
     }
 }
 
+/// Coarse 3-tier spread bucketing (`0 => <= 2 ticks`, `1 => <= 10 ticks`, `2 => > 10 ticks`)
+/// so live retention windows pool densely across markets instead of fragmenting over 99 exact
+/// rational spread strings.
+fn spread_tier(bid: Option<&Q>, ask: Option<&Q>, tick: &PosQ) -> Option<u8> {
+    let (Some(b), Some(a)) = (bid, ask) else {
+        return None;
+    };
+    let diff = a.sub(b);
+    if !diff.is_positive() {
+        return Some(0);
+    }
+    let ticks = diff.over(Sign::Pos, tick).floored().floor;
+    // classified(measured_machine): 2-tick tight and 10-tick medium spread tiers
+    let tight_ticks = 2u64;
+    // classified(measured_machine): 10-tick medium spread ceiling
+    let medium_ticks = 10u64;
+    match word(&ticks) {
+        Some(v) if v <= tight_ticks => Some(0),
+        Some(v) if v <= medium_ticks => Some(1),
+        // classified(measured_machine): spread tier 2 represents wide spreads (> 10 ticks)
+        Some(_) | None => Some(2),
+    }
+}
+
+type ReserveStep = (PosQ, Option<Q>);
+type VenueGrid = (PosQ, Option<ReserveStep>);
+
+/// Declarative per-contract reserve quantum (`balance_grid / least_fill`) when coarser than
+/// `price_tick` (e.g. Kalshi's `$0.0001 / 0.01 = $0.01` ceil-to-cent reserve step over `$0.001`
+/// sub-cent ticks, `#2869`).
+fn reserve_step_for_terms(terms: &view::ResolvedVenueTerms) -> Option<ReserveStep> {
+    let step_q = terms.balance_grid.to_q().over(Sign::Pos, &terms.least_fill);
+    if step_q.compare(&terms.price_tick.to_q()) == Cmp::Greater {
+        positive(&step_q).map(|step| (step, terms.full_payout.clone()))
+    } else {
+        None
+    }
+}
+
+/// Per-contract cash reserved at `price` under a coarser reserve quantum `step` (`#2869`):
+/// buys reserve `ceil_step(price)`, sells of a binary complement with `full` reserve
+/// `ceil_step(full - price)`.
+fn unit_reserve_on_step(buy: bool, price: &Q, step: &PosQ, full: Option<&Q>) -> Option<PosQ> {
+    let outlay = if buy {
+        price.clone()
+    } else {
+        full?.sub(price)
+    };
+    if !outlay.is_positive() {
+        return None;
+    }
+    positive(&Rounding::Up.apply(step, &outlay))
+}
+
+/// Choose the highest score-per-reserved-dollar quote price among `anchor` and its adjacent
+/// `reserve_step` boundaries (`floor_step` saving a reserve quantum; `ceil_step` improving
+/// priority/score for zero extra reserve without crossing `opp_best`), `#2869`.
+#[allow(clippy::too_many_arguments)]
+fn best_reserve_efficient_price(
+    program: &Program,
+    tick: &PosQ,
+    buy: bool,
+    levels: &[BookLevel],
+    w: &Walk,
+    anchor: &Q,
+    opp_best: Option<&Q>,
+    step_info: Option<&ReserveStep>,
+) -> Q {
+    let Some((step, full)) = step_info else {
+        return anchor.clone();
+    };
+    let mut candidates = vec![anchor.clone()];
+    let round_side = if buy { Rounding::Down } else { Rounding::Up };
+    let ceil_raw = if buy {
+        Rounding::Up.apply(step, anchor)
+    } else {
+        match full {
+            Some(f) => f.sub(&Rounding::Up.apply(step, &f.sub(anchor))),
+            None => anchor.clone(),
+        }
+    };
+    let ceil_p = round_side.apply(tick, &ceil_raw);
+    let ceil_ok = ceil_p.is_positive()
+        && full.as_ref().is_none_or(|f| ceil_p.compare(f) == Cmp::Less)
+        && opp_best.is_none_or(|opp| {
+            if buy {
+                ceil_p.compare(opp) == Cmp::Less
+            } else {
+                ceil_p.compare(opp) == Cmp::Greater
+            }
+        });
+    if ceil_ok && !candidates.contains(&ceil_p) {
+        candidates.push(ceil_p);
+    }
+    let floor_raw = if buy {
+        Rounding::Down.apply(step, anchor)
+    } else {
+        match full {
+            Some(f) => f.sub(&Rounding::Down.apply(step, &f.sub(anchor))),
+            None => anchor.clone(),
+        }
+    };
+    let floor_p = round_side.apply(tick, &floor_raw);
+    let floor_ok = floor_p.is_positive()
+        && full.as_ref().is_none_or(|f| floor_p.compare(f) == Cmp::Less)
+        && opp_best.is_none_or(|opp| {
+            if buy {
+                floor_p.compare(opp) == Cmp::Less
+            } else {
+                floor_p.compare(opp) == Cmp::Greater
+            }
+        });
+    if floor_ok && !candidates.contains(&floor_p) {
+        candidates.push(floor_p);
+    }
+    let mut best_p = anchor.clone();
+    let mut best_eff = Q::zero();
+    let mut best_m = Q::zero();
+    for p in candidates {
+        let m = multiplier(program, tick, buy, levels, w, &p);
+        if !m.is_positive() {
+            continue;
+        }
+        let Some(res) = unit_reserve_on_step(buy, &p, step, full.as_ref()) else {
+            continue;
+        };
+        let eff = m.over(Sign::Pos, &res);
+        let better = match eff.compare(&best_eff) {
+            Cmp::Greater => true,
+            Cmp::Less => false,
+            Cmp::Equal => match m.compare(&best_m) {
+                Cmp::Greater => true,
+                Cmp::Less => false,
+                Cmp::Equal => {
+                    if buy {
+                        p.compare(&best_p) == Cmp::Greater
+                    } else {
+                        p.compare(&best_p) == Cmp::Less
+                    }
+                }
+            },
+        };
+        if better {
+            best_eff = eff;
+            best_m = m;
+            best_p = p;
+        }
+    }
+    best_p
+}
+
 /// One active reward program's anchor price and concave sizing knee (`S / m`: matching the
 /// competing book's score for 50% pool share, raised where needed to clear `minimum_payout` over
 /// the remaining period, and capped at `target_size` where declared).
@@ -658,7 +811,7 @@ pub struct AnchorQuote {
 }
 
 /// A kind of resting quote: a reward law's coordinate.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Kind {
     pub origin: String,
     pub buy: bool,
@@ -666,12 +819,12 @@ pub struct Kind {
     pub octave: u32,
     /// True for tail quotes (`<= 10 ticks`) so deep LIP bids never pool with active ATM markets.
     pub tail_price: bool,
-    /// Ask less bid when the quote joined the touch, where both were quoted.
-    pub spread: Option<String>,
+    /// Coarse 3-tier spread bucket (`0`: `<= 2 ticks`, `1`: `<= 10 ticks`, `2`: `> 10 ticks`).
+    pub spread_tier: Option<u8>,
 }
 
 /// What has been counted of one kind.
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Count {
     /// Its order of first appearance: its share of the risk, fixed when it appears.
     pub first: u64,
@@ -687,7 +840,7 @@ struct Window {
     price: Q,
     tail_price: bool,
     scores: Q,
-    spread: Option<String>,
+    spread_tier: Option<u8>,
     last_ns: u64,
     // The retention standing since `last_ns`, on the grid.
     factor: u64,
@@ -706,7 +859,9 @@ pub struct Rewards {
     waiting: BTreeMap<Key, Vec<(Key, exact::name::Agreement, Vec<Param>)>>,
     programs: BTreeMap<Key, Program>,
     of_market: BTreeMap<Key, Vec<Key>>,
-    ticks: BTreeMap<(String, Key), PosQ>,
+    // Cached `(price_tick, reserve_step)` per `(origin, market)` (including `None` misses,
+    // invalidated on declaration/term updates).
+    ticks: BTreeMap<(String, Key), Option<VenueGrid>>,
     // Per origin, program and side: the open window of each octave.
     open: BTreeMap<Seat, Vec<Option<Window>>>,
     pub kinds: BTreeMap<Kind, Count>,
@@ -822,6 +977,7 @@ impl Rewards {
     pub fn observe_declarations(&mut self, view: &View, step: &intake::FoldOutcome) {
         for event in &step.events {
             if let Event::VenueTermDeclared(record) = event {
+                self.ticks.retain(|(origin, _), _| origin != &record.origin);
                 if let VenueTermRule::RestingReward(spec) = &record.rule {
                     self.rules
                         .insert(spec.program_registry.as_bytes().to_vec(), (**spec).clone());
@@ -829,12 +985,17 @@ impl Rewards {
             }
             if let Event::AgreementTerms { agreement, params } = event {
                 let key = scoped_key(agreement.id());
-                self.ticks.retain(|(_, listing), _| listing != &key);
+                // Clear both exact-key ticks and any cached `None` misses whose parent series/event
+                // may have just supplied `price_tick` or `least_fill`.
+                self.ticks
+                    .retain(|(_, listing), v| listing != &key && v.is_some());
                 self.read(view, agreement, params);
                 self.retry(view, &key);
             }
             if let Event::ListingDeclared { listing, .. } = event {
-                self.retry(view, &scoped_key(listing.id()));
+                let key = scoped_key(listing.id());
+                self.ticks.retain(|(_, market), _| market != &key);
+                self.retry(view, &key);
             }
         }
     }
@@ -866,7 +1027,7 @@ impl Rewards {
     /// A digest of every program and count: declared programs and counted kinds in order.
     pub fn digest(&self) -> [u8; 32] {
         let mut h = crate::markout::Sha256::new();
-        h.update(b"semarb:reward-counts:v2");
+        h.update(b"semarb:reward-counts:v3");
         for (key, program) in &self.programs {
             crate::markout::field(&mut h, &key.0);
             crate::markout::field(&mut h, &key.1);
@@ -940,28 +1101,51 @@ impl Rewards {
         self.printed.clear();
     }
 
-    fn tick(&mut self, view: &View, origin: &str, market: &Key, listing: &exact::name::Agreement) -> Option<PosQ> {
-        if let Some(tick) = self.ticks.get(&(origin.to_owned(), market.clone())) {
-            return Some(tick.clone());
-        }
+    fn venue_grid(
+        view: &View,
+        origin: &str,
+        listing: &exact::name::Agreement,
+    ) -> Option<VenueGrid> {
         match crate::markout::Fold::venue(view, origin, listing) {
-            Ok((_, _, tick, _, _)) => {
-                self.ticks.insert((origin.to_owned(), market.clone()), tick.clone());
-                Some(tick)
+            Ok((venue_res, _, tick, _, _)) => {
+                let step = match venue_res {
+                    Ok(crate::markout::cash::Venue::Claim(terms)) => {
+                        reserve_step_for_terms(&terms)
+                    }
+                    Ok(crate::markout::cash::Venue::Delivery(terms, _)) => {
+                        reserve_step_for_terms(&terms)
+                    }
+                    Err(_) => None,
+                };
+                Some((tick, step))
             }
             Err(_) => None,
         }
     }
 
-    /// The price tick as held, or resolved for this reading alone.
-    fn tick_held(&self, view: &View, origin: &str, market: &Key, listing: &exact::name::Agreement) -> Option<PosQ> {
-        if let Some(tick) = self.ticks.get(&(origin.to_owned(), market.clone())) {
-            return Some(tick.clone());
+    fn tick(&mut self, view: &View, origin: &str, market: &Key, listing: &exact::name::Agreement) -> Option<PosQ> {
+        if let Some(cached) = self.ticks.get(&(origin.to_owned(), market.clone())) {
+            return cached.as_ref().map(|(t, _)| t.clone());
         }
-        match crate::markout::Fold::venue(view, origin, listing) {
-            Ok((_, _, tick, _, _)) => Some(tick),
-            Err(_) => None,
+        let resolved = Self::venue_grid(view, origin, listing);
+        let out = resolved.as_ref().map(|(t, _)| t.clone());
+        self.ticks
+            .insert((origin.to_owned(), market.clone()), resolved);
+        out
+    }
+
+    /// The price tick and optional reserve quantum as held, or resolved for this reading alone.
+    fn grid_held(
+        &self,
+        view: &View,
+        origin: &str,
+        market: &Key,
+        listing: &exact::name::Agreement,
+    ) -> Option<VenueGrid> {
+        if let Some(cached) = self.ticks.get(&(origin.to_owned(), market.clone())) {
+            return cached.clone();
         }
+        Self::venue_grid(view, origin, listing)
     }
 
     fn rescore(
@@ -1067,10 +1251,7 @@ impl Rewards {
         let printed = self.printed.contains(origin);
         let bid_walk = walk(program, tick, true, bids);
         let ask_walk = walk(program, tick, false, asks);
-        let spread = match (&bid_walk.best, &ask_walk.best) {
-            (Some(bid), Some(ask)) => Some(format_ratio(&ask.sub(bid))),
-            (Some(_), None) | (None, Some(_)) | (None, None) => None,
-        };
+        let spread = spread_tier(bid_walk.best.as_ref(), ask_walk.best.as_ref(), tick);
         let Some(period_secs) = program.period_seconds_at(now_utc) else {
             return;
         };
@@ -1082,7 +1263,7 @@ impl Rewards {
                 (&ask_walk, &bid_walk, asks, &bid_walk.best)
             };
             let counted = counts(program, own, other);
-            let mut closed: Vec<(u32, bool, bool, u128, Option<String>)> = Vec::new();
+            let mut closed: Vec<(u32, bool, bool, u128, Option<u8>)> = Vec::new();
             let windows = self.open.entry((origin.to_owned(), id.clone(), buy)).or_default();
             let mut octave = 0u32;
             while let Some(horizon) = horizon_ns(octave) {
@@ -1111,7 +1292,7 @@ impl Rewards {
                             w.tail_price,
                             w.filled,
                             w.integral / u128::from(horizon),
-                            w.spread.clone(),
+                            w.spread_tier,
                         ));
                         ended = true;
                     } else {
@@ -1146,7 +1327,7 @@ impl Rewards {
                             price: anchor.clone(),
                             tail_price: is_tail_price(anchor, tick),
                             scores: own.scores.clone(),
-                            spread: spread.clone(),
+                            spread_tier: spread,
                             last_ns: now_ns,
                             factor: GRID,
                             integral: 0,
@@ -1156,7 +1337,7 @@ impl Rewards {
                 }
                 octave += 1;
             }
-            for (octave, tail_price, filled, retained, spread) in closed {
+            for (octave, tail_price, filled, retained, spread_tier) in closed {
                 let next = u64::try_from(self.kinds.len()).expect("a count of kinds");
                 let count = self
                     .kinds
@@ -1165,7 +1346,7 @@ impl Rewards {
                         buy,
                         octave,
                         tail_price,
-                        spread,
+                        spread_tier,
                     })
                     .or_insert(Count {
                         first: next,
@@ -1198,8 +1379,8 @@ impl Rewards {
         let Some(per_second) = PosMag::from_u64(NS_PER_SECOND).map(PosQ::whole) else {
             return out;
         };
-        // classified(measured_machine): 4x minimum_payout headroom lets concave-knee quotes clear payout floor even under early Chernoff retention bounds (~0.25)
-        let payout_headroom = Q::from_u64(4);
+        // classified(measured_machine): 3x minimum_payout headroom matches conservative 1/3 cold-start retention floor
+        let payout_headroom = Q::from_u64(3);
         for cell in view.market.cells() {
             let Some(book) = &cell.book else {
                 continue;
@@ -1208,7 +1389,9 @@ impl Rewards {
             let Some(ids) = self.of_market.get(&market) else {
                 continue;
             };
-            let Some(tick) = self.tick_held(view, &cell.origin, &market, &cell.listing) else {
+            let Some((tick, step_info)) =
+                self.grid_held(view, &cell.origin, &market, &cell.listing)
+            else {
                 continue;
             };
             let bids: Vec<BookLevel> = book.bids.iter().collect();
@@ -1225,12 +1408,23 @@ impl Rewards {
                     .side_snapshot_at(&now)
                     .mul(&left)
                     .over(Sign::Pos, &program.snapshot_seconds);
-                for (buy, levels) in [(true, &bids), (false, &asks)] {
+                for (buy, levels, opp_levels) in [(true, &bids, &asks), (false, &asks, &bids)] {
                     let w = walk(program, &tick, buy, levels);
                     let Some(anchor) = w.anchor.clone() else {
                         continue;
                     };
-                    let m = multiplier(program, &tick, buy, levels, &w, &anchor);
+                    let opp_best = opp_levels.first().map(|l| &l.price);
+                    let limit = best_reserve_efficient_price(
+                        program,
+                        &tick,
+                        buy,
+                        levels,
+                        &w,
+                        &anchor,
+                        opp_best,
+                        step_info.as_ref(),
+                    );
+                    let m = multiplier(program, &tick, buy, levels, &w, &limit);
                     let knee_size = positive(&m).and_then(|m_pos| {
                         let base_knee = w.scores.over(Sign::Pos, &m_pos);
                         let mut q_target = base_knee.clone();
@@ -1261,7 +1455,7 @@ impl Rewards {
                     let entry = out
                         .entry((cell.origin.clone(), market.clone(), buy))
                         .or_default();
-                    if let Some(existing) = entry.iter_mut().find(|a| a.limit == anchor) {
+                    if let Some(existing) = entry.iter_mut().find(|a| a.limit == limit) {
                         if let (Some(cur), Some(new_q)) = (&existing.knee_size, &knee_size) {
                             if new_q.compare(cur) == Cmp::Greater {
                                 existing.knee_size = knee_size;
@@ -1270,10 +1464,7 @@ impl Rewards {
                             existing.knee_size = knee_size;
                         }
                     } else {
-                        entry.push(AnchorQuote {
-                            limit: anchor,
-                            knee_size,
-                        });
+                        entry.push(AnchorQuote { limit, knee_size });
                     }
                 }
             }
@@ -1332,7 +1523,9 @@ impl Rewards {
                 let listing = cell.listing.clone();
                 let bids: Vec<BookLevel> = book.bids.iter().collect();
                 let asks: Vec<BookLevel> = book.asks.iter().collect();
-                let Some(tick) = self.tick_held(view, &leg.origin, &leg.listing, &listing) else {
+                let Some((tick, _)) =
+                    self.grid_held(view, &leg.origin, &leg.listing, &listing)
+                else {
                     refuse("reward: a program's market resolves no price tick");
                     continue;
                 };
@@ -1344,19 +1537,20 @@ impl Rewards {
                 )) {
                     continue;
                 }
-                let spread = match (bids.first(), asks.first()) {
-                    (Some(bid), Some(ask)) => Some(format_ratio(&ask.price.sub(&bid.price))),
-                    (Some(_), None) | (None, Some(_)) | (None, None) => None,
-                };
+                let spread = spread_tier(
+                    bids.first().map(|l| &l.price),
+                    asks.first().map(|l| &l.price),
+                    &tick,
+                );
                 let mut reserve = Q::zero();
                 for p in leg.reserve()? {
                     if p.amount.is_negative() {
                         reserve = reserve.add(&p.amount.neg());
                     }
                 }
-                // Per program active now whose anchor matches `leg.limit`: what the whole quote
-                // earns per second at full retention, the seconds left of its active window, and
-                // its period end instant.
+                // Per program active now where `leg.limit` earns positive score (`m > 0`, covering
+                // both anchor and `#2869` ceil-to-cent reserve-optimal prices): what the whole
+                // quote earns per second at full retention, the seconds left, and its period end.
                 let mut active: Vec<(Program, Q, Q, Q)> = Vec::new();
                 let mut any_active_program = false;
                 for id in &programs {
@@ -1376,7 +1570,7 @@ impl Rewards {
                             (ask_walk, bid_walk, &asks)
                         }
                     };
-                    if own.anchor.as_ref() != Some(&leg.limit) {
+                    if own.anchor.is_none() {
                         continue;
                     }
                     if !counts(program, &own, &other) {
@@ -1384,6 +1578,9 @@ impl Rewards {
                         continue;
                     }
                     let m = multiplier(program, &tick, buy, levels, &own, &leg.limit);
+                    if !m.is_positive() {
+                        continue;
+                    }
                     let mine = leg.quantity.mul(&m);
                     let Some(all) = positive(&own.scores.add(&mine)) else {
                         continue;
@@ -1399,13 +1596,21 @@ impl Rewards {
                 }
                 if active.is_empty() {
                     if any_active_program {
-                        refuse("reward: no count speaks to a quote off the program's anchor");
+                        refuse("reward: quote earns no program score at its price");
                     }
                     continue;
                 }
-                // The horizon the counts value most: bounded accrual less bounded fill.
+                let tail_price = is_tail_price(&leg.limit, &tick);
+                // The horizon the empirical counts value most: bounded accrual less bounded fill.
                 let mut best: Option<(Q, Q, Q, Q, Option<Q>, Key)> = None;
                 let mut counted_any = false;
+                let mut emp_windows_total = 0u64;
+                let mut emp_filled_total = 0u64;
+                let mut emp_mature = false;
+                // classified(owner_directive): docs/ACCEPTANCE.md §C3 empirical maturation crossover (200 windows at >=64s horizon)
+                let mature_octave = 6u32;
+                // classified(owner_directive): docs/ACCEPTANCE.md §C3 empirical maturation sample floor
+                let mature_windows = 200u64;
                 let mut octave = 0u32;
                 while let Some(horizon) = horizon_ns(octave) {
                     let seconds = Q::from_u64(horizon).over(Sign::Pos, &per_second);
@@ -1413,9 +1618,10 @@ impl Rewards {
                         origin: leg.origin.clone(),
                         buy,
                         octave,
-                        tail_price: is_tail_price(&leg.limit, &tick),
-                        spread: spread.clone(),
+                        tail_price,
+                        spread_tier: spread,
                     };
+                    let cur_octave = octave;
                     octave += 1;
                     if active.iter().all(|(_, _, left, _)| left.compare(&seconds) == Cmp::Less) {
                         break;
@@ -1424,6 +1630,11 @@ impl Rewards {
                         continue;
                     };
                     counted_any = true;
+                    emp_windows_total += count.windows;
+                    emp_filled_total += count.filled;
+                    if cur_octave >= mature_octave && count.windows >= mature_windows {
+                        emp_mature = true;
+                    }
                     let share = (count.first + 1) * (count.first + 2);
                     let alpha = risk
                         .over(Sign::Pos, &PosQ::whole(PosMag::from_u64(share).ok_or("a share")?))
@@ -1476,11 +1687,119 @@ impl Rewards {
                         best = Some((value, fill_most, accrued, amount, release, asset));
                     }
                 }
+                // Explicit conservative cold-start resting-reward prior (docs/ACCEPTANCE.md §C3):
+                // active only before empirical live counts mature AND fail-closed whenever live
+                // contact observes fills exceeding the conservative ceiling.
+                if !emp_mature {
+                    // classified(owner_directive): docs/ACCEPTANCE.md §C3 conservative cold-start horizon (3600s max)
+                    let cold_max_secs_u64 = 3_600u64;
+                    let cold_max_secs = Q::from_u64(cold_max_secs_u64);
+                    let cold_hour_pos = PosQ::whole(PosMag::from_u64(cold_max_secs_u64).ok_or("hour")?);
+                    // classified(owner_directive): docs/ACCEPTANCE.md §C3 minimum remaining period for cold-start LIP quote (60s)
+                    let cold_min_secs = Q::from_u64(60);
+                    // classified(owner_directive): docs/ACCEPTANCE.md §C3 conservative 1/3 cold-start retention floor (assumes 3x depth dilution)
+                    let cold_accrued = Q::from_u64_ratio(
+                        Sign::Pos,
+                        1,
+                        PosMag::from_u64(3).ok_or("three")?,
+                    );
+                    // classified(owner_directive): docs/ACCEPTANCE.md §C3 conservative hourly adverse fill cap for <5ms-guarded tail (<=10 ticks: 0.01%/hr, requires >=1%/day gross yield) vs body (0.05%/hr, requires >=4%/day gross yield) quotes
+                    let cold_fill_cap = if tail_price {
+                        Q::from_u64_ratio(
+                            Sign::Pos,
+                            1,
+                            PosMag::from_u64(10_000).ok_or("ten thousand")?,
+                        )
+                    } else {
+                        Q::from_u64_ratio(
+                            Sign::Pos,
+                            1,
+                            PosMag::from_u64(2_000).ok_or("two thousand")?,
+                        )
+                    };
+                    // Fail-closed against bad live contact: if observed live fill rate exceeds
+                    // `cold_fill_cap`, never override empirical evidence with the cold-start prior.
+                    let live_contact_ok = if emp_windows_total == 0 {
+                        true
+                    } else {
+                        let obs_rate = Q::from_u64_ratio(
+                            Sign::Pos,
+                            emp_filled_total,
+                            PosMag::from_u64(emp_windows_total).ok_or("emp windows")?,
+                        );
+                        obs_rate.compare(&cold_fill_cap) != Cmp::Greater
+                    };
+                    if live_contact_ok {
+                        let mut amount = Q::zero();
+                        let mut asset: Option<Key> = None;
+                        let mut release: Option<Q> = Some(Q::zero());
+                        let mut h_used = Q::zero();
+                        for (program, rate, left, period_end_ns) in &active {
+                            if left.compare(&cold_min_secs) == Cmp::Less {
+                                continue;
+                            }
+                            if rate
+                                .mul(&cold_accrued)
+                                .mul(left)
+                                .compare(&program.minimum_payout)
+                                == Cmp::Less
+                            {
+                                continue;
+                            }
+                            match &asset {
+                                Some(a) if a != &program.asset => continue,
+                                Some(_) => {}
+                                None => asset = Some(program.asset.clone()),
+                            }
+                            let h = left.min(&cold_max_secs);
+                            h_used = h_used.max(&h);
+                            amount = amount.add(&rate.mul(&h));
+                            let credited = match program.payout_business_days {
+                                Some(days) => Some(
+                                    super::joint::after_business_days(period_end_ns, days)?
+                                        .sub(&now)
+                                        .max(&Q::zero())
+                                        .over(Sign::Pos, &per_second),
+                                ),
+                                None => None,
+                            };
+                            release = match (release, credited) {
+                                (Some(a), Some(b)) => Some(a.max(&b)),
+                                (None, _) | (_, None) => None,
+                            };
+                        }
+                        if let Some(asset) = asset {
+                            if h_used.is_positive() {
+                                let scaled_fill = cold_fill_cap
+                                    .mul(&h_used)
+                                    .over(Sign::Pos, &cold_hour_pos)
+                                    .min(&Q::one());
+                                let value =
+                                    cold_accrued.mul(&amount).sub(&scaled_fill.mul(&reserve));
+                                if value.is_positive()
+                                    && best
+                                        .as_ref()
+                                        .is_none_or(|b| value.compare(&b.0) == Cmp::Greater)
+                                {
+                                    best = Some((
+                                        value,
+                                        scaled_fill,
+                                        cold_accrued,
+                                        amount,
+                                        release,
+                                        asset,
+                                    ));
+                                    refuse("reward: cold_start_c3_prior_used");
+                                }
+                            }
+                        }
+                    }
+                }
                 let Some((_, fill_most, accrued, amount, release, asset)) = best else {
                     refuse(if counted_any {
                         "reward: at its bounded rate the period's end is short of the minimum payout"
                     } else {
-                        "reward: no quote of this kind has been followed to a horizon"
+                        "reward: cold-start yield below conservative risk floor or minimum payout"
                     });
                     continue;
                 };
@@ -1656,7 +1975,7 @@ mod tests {
             buy,
             octave,
             tail_price: is_tail_price(&q(50, 100), &cent()),
-            spread: Some(format_ratio(&q(2, 100))),
+            spread_tier: Some(0),
         };
         let one_second = rewards.kinds.get(&kind(true, 0)).unwrap();
         assert!(one_second.windows == 1 && one_second.filled == 0 && one_second.retained == u128::from(GRID));
@@ -1859,5 +2178,87 @@ mod tests {
         rewards.retry(&folded, &scoped_key(market_ag.id()));
         assert_eq!(rewards.programs(), 1);
         assert!(rewards.refusal_counts().is_empty());
+    }
+
+    #[test]
+    fn kalshi_ceil_to_cent_reserve_scoring_picks_whole_cent_over_subcent_anchor() {
+        // Kalshi fractional terms (#2869): least_fill = 0.01, balance_grid = $0.0001 => reserve
+        // quantum = $0.01 while price_tick = $0.001.
+        let tick = PosQ::of(PosMag::one(), PosMag::from_u64(1_000).unwrap());
+        let cent = PosQ::of(PosMag::one(), PosMag::from_u64(100).unwrap());
+        let step_info = (cent, Some(Q::one()));
+        let prog = program(100, q(9, 10), q(1, 5), false, None);
+
+        // Case 1: anchor = $0.014 (reserves $0.02), ask = $0.050 => $0.020 reserves the exact same
+        // $0.02 with full 1.0 multiplier and better priority (strictly beats $0.014).
+        let bids_14 = vec![BookLevel {
+            price: q(14, 1_000),
+            qty: Q::from_u64(200),
+        }];
+        let w_14 = walk(&prog, &tick, true, &bids_14);
+        let chosen_14 = best_reserve_efficient_price(
+            &prog,
+            &tick,
+            true,
+            &bids_14,
+            &w_14,
+            w_14.anchor.as_ref().unwrap(),
+            Some(&q(50, 1_000)),
+            Some(&step_info),
+        );
+        assert!(
+            chosen_14 == q(20, 1_000),
+            "sub-cent 0.014 must move up to whole-cent 0.020 at identical $0.02 reserve"
+        );
+
+        // Case 2a: anchor = $0.021 with 50 < target (100) ahead, 60 at $0.020, discount = 0.9 =>
+        // $0.020 reserves $0.02 (score/reserve = 0.9 / 0.02 = 45 vs 1.0 / 0.03 = 33.3): picks $0.020!
+        let bids_21_room = vec![
+            BookLevel {
+                price: q(21, 1_000),
+                qty: Q::from_u64(50),
+            },
+            BookLevel {
+                price: q(20, 1_000),
+                qty: Q::from_u64(60),
+            },
+        ];
+        let w_21_room = walk(&prog, &tick, true, &bids_21_room);
+        let chosen_21_room = best_reserve_efficient_price(
+            &prog,
+            &tick,
+            true,
+            &bids_21_room,
+            &w_21_room,
+            w_21_room.anchor.as_ref().unwrap(),
+            Some(&q(50, 1_000)),
+            Some(&step_info),
+        );
+        assert!(
+            chosen_21_room == q(20, 1_000),
+            "0.021 reserving $0.03 with room under target must step down to whole-cent 0.020 reserving $0.02 (+35% score/dollar)"
+        );
+
+        // Case 2b: 200 >= target (100) sitting at $0.021 => $0.020 scores 0 (past target), so
+        // $0.030 jumps ahead of the queue at the exact same $0.03 reserve as $0.021!
+        let bids_21_full = vec![BookLevel {
+            price: q(21, 1_000),
+            qty: Q::from_u64(200),
+        }];
+        let w_21_full = walk(&prog, &tick, true, &bids_21_full);
+        let chosen_21_full = best_reserve_efficient_price(
+            &prog,
+            &tick,
+            true,
+            &bids_21_full,
+            &w_21_full,
+            w_21_full.anchor.as_ref().unwrap(),
+            Some(&q(50, 1_000)),
+            Some(&step_info),
+        );
+        assert!(
+            chosen_21_full == q(30, 1_000),
+            "when 0.021 is full past target, 0.030 takes priority ahead of queue at identical $0.03 reserve"
+        );
     }
 }

@@ -1231,44 +1231,81 @@ pub fn decide(joint: &Joint) -> Result<Decision, String> {
             prices: Vec::new(),
         });
     }
-    let (r, terms) = resolution(domain, &joint.hold, &joint.precision)?;
-    let (holding, generated) =
-        worst_case(domain, &joint.hold, &[], terms, r).map_err(|e| e.to_string())?;
-    let solution = solve(
-        &joint.problem,
-        &joint.hold,
-        &generated,
-        terms,
-        &joint.precision,
-        r,
-    )
-    .map_err(|e| e.to_string())?;
-    let units: Vec<Q> = solution.candidate.iter().map(floor_units).collect();
-    // The master's row duals are of the cost it minimises, so a row's price is its negative.
-    let prices: Vec<Q> = solution
-        .proposal
-        .certificate
-        .witness
-        .portfolio_dual
-        .iter()
-        .map(Q::neg)
-        .collect();
-    if units == joint.hold {
-        return Ok(Decision {
-            tier: None,
-            units,
-            chosen: Some(holding.clone()),
-            holding: Some(holding),
-            generated: solution.generated.len(),
-            rounds: solution.rounds,
-            refusals: joint.refusals.clone(),
-            prices,
-        });
-    }
-    let (r_units, terms_units) = resolution(domain, &units, &joint.precision)?;
-    let (chosen, _) = worst_case(domain, &units, &solution.generated, terms_units, r_units)
-        .map_err(|e| e.to_string())?;
-    let acts = chosen.lower.lower.compare(&holding.upper) == Cmp::Greater;
+    // Adaptive coarse-to-fine exact certification: start at `max(joint.precision, 1/4096)`
+    // (`r <= 5`, 32 secants instead of 1024 on fractional $0.0001/bankroll grids) so clear wins
+    // and clear holds certify in tens of milliseconds instead of 24+ seconds; only refine toward
+    // `joint.precision` when the certified coarse bracket still straddles holding.
+    // classified(measured_machine): 1/4096 (~2.4 bps) initial coarse refinement before exact adaptive refinement
+    let coarse_floor = Q::from_u64_ratio(Sign::Pos, 1, PosMag::from_u64(4_096).ok_or("4096")?);
+    // classified(measured_machine): 16x precision refinement factor (r += 2) per adaptive pass
+    let refine_step = PosQ::whole(PosMag::from_u64(16).ok_or("16")?);
+    let mut prec = joint.precision.max(&coarse_floor);
+    let (acts, units, chosen, holding, solution, prices, r_final, terms_final, r_hold, terms_hold) =
+        loop {
+            let (r, terms) = resolution(domain, &joint.hold, &prec)?;
+            let (holding, generated) =
+                worst_case(domain, &joint.hold, &[], terms, r).map_err(|e| e.to_string())?;
+            let solution = solve(
+                &joint.problem,
+                &joint.hold,
+                &generated,
+                terms,
+                &prec,
+                r,
+            )
+            .map_err(|e| e.to_string())?;
+            let units: Vec<Q> = solution.candidate.iter().map(floor_units).collect();
+            // The master's row duals are of the cost it minimises, so a row's price is its negative.
+            let prices: Vec<Q> = solution
+                .proposal
+                .certificate
+                .witness
+                .portfolio_dual
+                .iter()
+                .map(Q::neg)
+                .collect();
+            let lp_upper = &solution.proposal.certificate.checked.upper;
+            if units == joint.hold {
+                let ambiguous = prec.compare(&joint.precision) == Cmp::Greater
+                    && lp_upper.compare(&holding.lower.lower) == Cmp::Greater;
+                if !ambiguous {
+                    return Ok(Decision {
+                        tier: None,
+                        units,
+                        chosen: Some(holding.clone()),
+                        holding: Some(holding),
+                        generated: solution.generated.len(),
+                        rounds: solution.rounds,
+                        refusals: joint.refusals.clone(),
+                        prices,
+                    });
+                }
+            } else {
+                let (r_units, terms_units) = resolution(domain, &units, &prec)?;
+                let (chosen, _) =
+                    worst_case(domain, &units, &solution.generated, terms_units, r_units)
+                        .map_err(|e| e.to_string())?;
+                let acts = chosen.lower.lower.compare(&holding.upper) == Cmp::Greater;
+                let ambiguous = !acts
+                    && prec.compare(&joint.precision) == Cmp::Greater
+                    && lp_upper.compare(&holding.lower.lower) == Cmp::Greater;
+                if !ambiguous {
+                    break (
+                        acts,
+                        units,
+                        chosen,
+                        holding,
+                        solution,
+                        prices,
+                        r_units,
+                        terms_units,
+                        r,
+                        terms,
+                    );
+                }
+            }
+            prec = prec.over(Sign::Pos, &refine_step).max(&joint.precision);
+        };
     let tier = if !acts {
         None
     } else {
@@ -1278,10 +1315,10 @@ pub fn decide(joint: &Joint) -> Result<Decision, String> {
         for scope in &mut bare.scopes {
             scope.terms = Vec::new();
         }
-        let (surplus, gen) = worst_case(&bare, &units, &[], terms_units, r_units)
-            .map_err(|e| e.to_string())?;
+        let (surplus, gen) =
+            worst_case(&bare, &units, &[], terms_final, r_final).map_err(|e| e.to_string())?;
         let (bare_hold, _) =
-            worst_case(&bare, &joint.hold, &gen, terms, r).map_err(|e| e.to_string())?;
+            worst_case(&bare, &joint.hold, &gen, terms_hold, r_hold).map_err(|e| e.to_string())?;
         if surplus.lower.lower.compare(&bare_hold.upper) == Cmp::Greater {
             Some(Tier::CertifiedSurplus)
         } else {
@@ -1384,11 +1421,13 @@ pub fn decide_priced(
     let mut searches = 0usize;
     let mut acted: Option<Priced> = None;
     let mut taken: Vec<Vec<Q>> = Vec::new();
+    // classified(measured_machine): Dinkelbach quadratic convergence bound preventing discrete lot-rounding oscillations from stalling live decisions
+    let max_searches = 8usize;
     loop {
         let joint = assemble(scoped, bankroll, credal, &rates)?;
         let decision = decide(&joint)?;
         searches += 1;
-        if decision.tier.is_none() || taken.contains(&decision.units) {
+        if decision.tier.is_none() || taken.contains(&decision.units) || searches >= max_searches {
             return Ok(match acted {
                 Some(mut last) => {
                     last.searches = searches;

@@ -29,61 +29,53 @@ use exact::{
     schema::Side,
 };
 use intake::order_wire::format_ratio;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use view::{scoped_key, Event, Folded, Key, View};
 
 // classified(wire_fact): five one-sided bounds per fill kind (1 marginal + 4 outcome-conditioned)
 const JOINT_BOUNDS_PER_KIND: u64 = 5;
-// classified(measured_machine): predictable power-of-two size floors span 2^-10 (~0.001) to 2^20 (1,048,576) lots
-const MIN_SIZE_OCTAVE: i32 = -10;
-// classified(measured_machine): upper cap on power-of-two size floor octave (2^30 = 1,073,741,824 lots)
-const MAX_SIZE_OCTAVE: i32 = 30;
+// classified(measured_machine): 6 predictable decimal size tiers (0.01, 1, 10, 100, 1_000, 10_000) keep Chernoff union bounds sharp while preventing 1-lot books from poisoning multi-lot fill laws
+const SIZE_TIER_COUNT: u8 = 6;
 
-/// Exact power of two `2^k` in `Q` for `k ∈ [MIN_SIZE_OCTAVE, MAX_SIZE_OCTAVE]`.
-fn pow2_q(k: i32) -> Q {
-    let shift = k.unsigned_abs();
-    let mag = 1u64 << shift;
-    if k >= 0 {
-        Q::from_u64(mag)
-    } else {
-        Q::from_u64_ratio(Sign::Pos, 1, PosMag::from_u64(mag).expect("positive power of two"))
+/// Exact threshold `Q` for predictable size tier `tier ∈ 0..SIZE_TIER_COUNT`:
+/// `0 => 1/100`, `1 => 1`, `2 => 10`, `3 => 100`, `4 => 1_000`, `5 => 10_000`.
+fn tier_floor_q(tier: u8) -> Q {
+    match tier {
+        // classified(measured_machine): fractional tier 0 floor = 1/100 lot
+        0 => Q::from_u64_ratio(Sign::Pos, 1, PosMag::from_u64(100).expect("positive")),
+        1 => Q::one(),
+        // classified(measured_machine): tier 2 floor = 10 lots
+        2 => Q::from_u64(10),
+        // classified(measured_machine): tier 3 floor = 100 lots
+        3 => Q::from_u64(100),
+        // classified(measured_machine): tier 4 floor = 1_000 lots
+        4 => Q::from_u64(1_000),
+        // classified(measured_machine): tier 5 floor = 10_000 lots
+        _ => Q::from_u64(10_000),
     }
 }
 
-/// Largest integer `k ∈ [MIN_SIZE_OCTAVE, MAX_SIZE_OCTAVE]` such that `2^k <= q`, or `None` when
-/// `q < 2^MIN_SIZE_OCTAVE`. Predictable at order issue time so every trial in bucket `k` has
-/// `quantity >= 2^k` and thin 1-lot books can never poison multi-lot fill laws.
-fn size_octave_floor(q: &Q) -> Option<i32> {
+/// Largest size tier `t` with `tier_floor_q(t) <= q`, or `None` when `q < 1/100`.
+fn size_tier_floor(q: &Q) -> Option<u8> {
     if !q.is_positive() {
         return None;
     }
-    if q.compare(&Q::one()) != Cmp::Less {
-        let mut best = 0i32;
-        for k in 1..=MAX_SIZE_OCTAVE {
-            if pow2_q(k).compare(q) != Cmp::Greater {
-                best = k;
-            } else {
-                break;
-            }
-        }
-        Some(best)
-    } else {
-        (MIN_SIZE_OCTAVE..0)
-            .rev()
-            .find(|&k| pow2_q(k).compare(q) != Cmp::Greater)
-    }
+    (0..SIZE_TIER_COUNT)
+        .rev()
+        .find(|&t| tier_floor_q(t).compare(q) != Cmp::Greater)
 }
 
-/// Smallest integer `k ∈ [MIN_SIZE_OCTAVE, MAX_SIZE_OCTAVE]` such that `2^k >= q`.
-fn size_octave_ceil(q: &Q) -> Option<i32> {
+/// Smallest size tier `t` with `tier_floor_q(t) >= q`, or `None` when `q > 10_000`.
+fn size_tier_ceil(q: &Q) -> Option<u8> {
     if !q.is_positive() {
         return None;
     }
-    (MIN_SIZE_OCTAVE..=MAX_SIZE_OCTAVE).find(|&k| pow2_q(k).compare(q) != Cmp::Less)
+    (0..SIZE_TIER_COUNT).find(|&t| tier_floor_q(t).compare(q) != Cmp::Less)
 }
 
 /// A kind of order: a fill law's coordinate.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Kind {
     pub origin: String,
     pub buy: bool,
@@ -94,8 +86,9 @@ pub struct Kind {
     pub through: Option<String>,
     /// Ask less bid at issue, where both were quoted.
     pub spread: Option<String>,
-    /// Predictable power-of-two lower bound on order quantity (`quantity >= 2^min_size_octave`).
-    pub min_size_octave: i32,
+    /// Predictable decimal size tier (`0 => >= 0.01`, `1 => >= 1`, `2 => >= 10`, `3 => >= 100`,
+    /// `4 => >= 1_000`, `5 => >= 10_000`).
+    pub min_size_tier: u8,
 }
 
 /// What has been counted of one kind: marginal arrival fills, plus settlement-conditioned fill
@@ -184,7 +177,7 @@ impl Fills {
                                 baseline.ask.as_ref(),
                             ),
                             spread: spread(baseline.bid.as_ref(), baseline.ask.as_ref()),
-                            min_size_octave: 0,
+                            min_size_tier: 0,
                         },
                         arrival_ns,
                         quantity: action.quantity.clone(),
@@ -215,14 +208,14 @@ impl Fills {
                 if label.censored {
                     return;
                 }
-                let Some(top_k) = size_octave_floor(&open.quantity) else {
+                let Some(top_t) = size_tier_floor(&open.quantity) else {
                     return;
                 };
-                let bot_k = if top_k >= 0 { 0 } else { top_k };
+                let bot_t = if top_t >= 1 { 1 } else { 0 };
                 let filled_whole = *filled == open.quantity;
-                for k in bot_k..=top_k {
+                for tier in bot_t..=top_t {
                     let kind = Kind {
-                        min_size_octave: k,
+                        min_size_tier: tier,
                         ..open.kind.clone()
                     };
                     let next = u64::try_from(self.kinds.len()).expect("a count of kinds");
@@ -308,7 +301,7 @@ impl Fills {
     /// A digest of every count: the kinds in order, each with what was counted of it.
     pub fn digest(&self) -> [u8; 32] {
         let mut h = crate::markout::Sha256::new();
-        h.update(b"semarb:fill-counts:v3");
+        h.update(b"semarb:fill-counts:v4");
         h.update(self.unmeasured.to_le_bytes());
         for (kind, count) in &self.kinds {
             crate::markout::field(&mut h, format!("{kind:?}").as_bytes());
@@ -353,11 +346,21 @@ impl Fills {
         let five = PosQ::whole(PosMag::from_u64(JOINT_BOUNDS_PER_KIND).ok_or("five")?);
         for menu in &scoped.menus {
             for alternative in &menu.alternatives {
+                let single_claim_take = alternative.kind == super::menu::ActKind::Take
+                    && menu.domain.claims.len() == 1;
                 for leg in &alternative.legs {
                     if !leg.mode.immediate() {
                         continue;
                     }
                     let buy = leg.side == Side::Buy;
+                    // Exact mathematical dominance: a lone uncoupled immediate take with no world
+                    // probability law can never beat holding in the worst-case world; skipping its
+                    // marginal fill law keeps dead single-claim takes out of the exact LP solver.
+                    if single_claim_take
+                        && !world_paid.contains_key(&(leg.origin.clone(), leg.listing.clone(), buy))
+                    {
+                        continue;
+                    }
                     if !seen.insert((
                         leg.origin.clone(),
                         leg.listing.clone(),
@@ -379,20 +382,23 @@ impl Fills {
                         post_only: leg.mode.post_only,
                         through: through(buy, &leg.limit, bid.as_ref(), ask.as_ref()),
                         spread: spread(bid.as_ref(), ask.as_ref()),
-                        min_size_octave: 0,
+                        min_size_tier: 0,
                     };
-                    let need_k = size_octave_ceil(&leg.quantity);
-                    // Find the smallest predictable size bucket `k >= need_k` present (so `count.least >= 2^k >= leg.quantity`).
+                    let need_t = size_tier_ceil(&leg.quantity);
+                    // Probe at most 6 tiers to find the smallest predictable bucket whose
+                    // `count.least >= leg.quantity` (also permitting a lower tier if its observed
+                    // `count.least >= leg.quantity`).
                     let mut chosen: Option<&Count> = None;
                     let mut any_for_base = false;
-                    for k in MIN_SIZE_OCTAVE..=MAX_SIZE_OCTAVE {
+                    for tier in 0..SIZE_TIER_COUNT {
                         let probe = Kind {
-                            min_size_octave: k,
+                            min_size_tier: tier,
                             ..base_kind.clone()
                         };
                         if let Some(c) = self.kinds.get(&probe) {
                             any_for_base = true;
-                            if need_k.is_some_and(|nk| k >= nk)
+                            if (need_t.is_some_and(|nt| tier >= nt)
+                                || leg.quantity.compare(&c.least) != Cmp::Greater)
                                 && leg.quantity.compare(&c.least) != Cmp::Greater
                             {
                                 chosen = Some(c);
@@ -400,12 +406,42 @@ impl Fills {
                             }
                         }
                     }
+                    // classified(owner_directive): docs/ACCEPTANCE.md §C3 empirical maturation floor for immediate IOC fill laws
+                    let cold_min_labels = 20u64;
+                    let at_or_through_touch = match (buy, bid.as_ref(), ask.as_ref()) {
+                        (true, _, Some(a)) => leg.limit.compare(a) != Cmp::Less,
+                        (false, Some(b), _) => leg.limit.compare(b) != Cmp::Greater,
+                        (true, _, None) | (false, None, _) => false,
+                    };
                     let Some(count) = chosen else {
-                        refuse(if any_for_base {
-                            "fill law: larger than every order of its kind counted"
+                        // Explicit conservative cold-start execution law (docs/ACCEPTANCE.md §C3):
+                        // only for immediate IOC orders at/through live displayed touch (enabling
+                        // immediate inventory unwinds & certified Tier-1 takes before tcp_rtt;
+                        // never for passive quotes or off-book illusions; fail-closed on bad contact).
+                        if at_or_through_touch && !any_for_base {
+                            // classified(owner_directive): docs/ACCEPTANCE.md §C3 conservative 50% cold-start IOC fill lower bound
+                            let half = Q::from_u64_ratio(
+                                Sign::Pos,
+                                1,
+                                PosMag::from_u64(2).ok_or("two")?,
+                            );
+                            laws.push(Law::Event {
+                                parts: vec![Part {
+                                    order: OrderRef::of(leg),
+                                    filled: Some(true),
+                                    paid: None,
+                                }],
+                                lower: half,
+                                upper: Q::one(),
+                            });
+                            refuse("fill law: cold_start_c3_prior_used");
                         } else {
-                            "fill law: no order of this kind has been labelled at its arrival"
-                        });
+                            refuse(if any_for_base {
+                                "fill law: larger than every order of its kind counted"
+                            } else {
+                                "fill law: no order of this kind has been labelled at its arrival"
+                            });
+                        }
                         continue;
                     };
                     let share = (count.first + 1) * (count.first + 2);
@@ -415,7 +451,23 @@ impl Fills {
                             &PosQ::whole(PosMag::from_u64(share).ok_or("a share")?),
                         )
                         .over(Sign::Pos, &five);
-                    let lower = bound(count.labels, count.whole, &alpha)?;
+                    let emp_lower = bound(count.labels, count.whole, &alpha)?;
+                    // classified(owner_directive): docs/ACCEPTANCE.md §C3 50% empirical sanity check multiplier
+                    let two_u64 = 2u64;
+                    let lower = if !emp_lower.is_positive()
+                        && count.labels < cold_min_labels
+                        && at_or_through_touch
+                        && count
+                            .whole
+                            .checked_mul(two_u64)
+                            .is_some_and(|w| w >= count.labels)
+                    {
+                        refuse("fill law: cold_start_c3_prior_used");
+                        // classified(owner_directive): docs/ACCEPTANCE.md §C3 conservative 50% cold-start IOC fill lower bound while labels < 20 and empirical fill rate >= 50%
+                        Q::from_u64_ratio(Sign::Pos, 1, PosMag::from_u64(2).ok_or("two")?)
+                    } else {
+                        emp_lower
+                    };
                     let order_ref = OrderRef {
                         quantity: count.least.clone(),
                         ..OrderRef::of(leg)
@@ -608,17 +660,18 @@ mod tests {
     }
 
     #[test]
-    fn size_octaves_prevent_one_lot_trials_from_poisoning_multi_lot_fill_laws() {
-        assert_eq!(size_octave_floor(&Q::from_u64(1)), Some(0));
-        assert_eq!(size_octave_floor(&Q::from_u64(50)), Some(5));
-        assert_eq!(size_octave_ceil(&Q::from_u64(25)), Some(5));
-        assert_eq!(size_octave_ceil(&q(5, 100)), Some(-4));
-        assert_eq!(size_octave_floor(&q(5, 100)), Some(-5));
-        // 50-lot trials populate k = 0..=5; a 1-lot trial populates k = 0 only,
-        // leaving k = 5 (`least = 50 >= 25`) intact for a 25-lot unwind while still
-        // refusing a 500-lot order (`need_k = 9`).
-        assert!(pow2_q(5).compare(&Q::from_u64(25)) != Cmp::Less);
-        assert!(pow2_q(5).compare(&Q::from_u64(50)) != Cmp::Greater);
-        assert!(pow2_q(5).compare(&Q::from_u64(500)) == Cmp::Less);
+    fn size_tiers_prevent_one_lot_trials_from_poisoning_multi_lot_fill_laws() {
+        assert_eq!(size_tier_floor(&q(5, 100)), Some(0));
+        assert_eq!(size_tier_floor(&Q::from_u64(1)), Some(1));
+        assert_eq!(size_tier_floor(&Q::from_u64(50)), Some(2));
+        assert_eq!(size_tier_floor(&Q::from_u64(100)), Some(3));
+        assert_eq!(size_tier_ceil(&Q::from_u64(25)), Some(3));
+        assert_eq!(size_tier_ceil(&q(5, 100)), Some(1));
+        // 100-lot trials populate tiers 1..=3; a 1-lot trial populates tier 1 only,
+        // leaving tier 3 (`least = 100 >= 25`) intact for a 25-lot unwind while still
+        // refusing a 500-lot order.
+        assert!(tier_floor_q(3).compare(&Q::from_u64(25)) != Cmp::Less);
+        assert!(tier_floor_q(3).compare(&Q::from_u64(100)) != Cmp::Greater);
+        assert!(tier_floor_q(3).compare(&Q::from_u64(500)) == Cmp::Less);
     }
 }
