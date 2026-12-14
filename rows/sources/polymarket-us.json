@@ -675,6 +675,17 @@
             "phase_offset": 0
           },
           {
+            "channel": "rest/incentive_earnings",
+            "path": "/v1/incentives/earnings",
+            "host_kind": "primary",
+            "require_auth": true,
+            "auth_only": true,
+            "priority": "history_backfill",
+            "pagination": { "kind": "single" },
+            "every_n_cycles": 10,
+            "phase_offset": 0
+          },
+          {
             "channel": "rest/incentives",
             "path": "/v1/incentives?page_size=100&statuses=active&instrument_states=INSTRUMENT_STATE_OPEN",
             "host_kind": "public",
@@ -685,17 +696,6 @@
             "every_n_cycles": 10,
             "phase_offset": 0,
             "dedup_unchanged": true
-          },
-          {
-            "channel": "rest/incentive_earnings",
-            "path": "/v1/incentives/earnings",
-            "host_kind": "primary",
-            "require_auth": true,
-            "auth_only": true,
-            "priority": "history_backfill",
-            "pagination": { "kind": "single" },
-            "every_n_cycles": 10,
-            "phase_offset": 0
           },
           {
             "channel": "rest/events_closed",

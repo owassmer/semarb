@@ -1764,35 +1764,6 @@
             "dedup_unchanged": false
           },
           {
-            "channel": "rest/lifecycle_multivariate_events",
-            "path": "/trade-api/v2/events/multivariate?with_nested_markets=true",
-            "host_kind": "primary",
-            "require_auth": false,
-            "auth_only": false,
-            "priority": "live_discovery",
-            "key_query": {
-              "parameter": "tickers",
-              "batch_size": 50,
-              "inputs": [],
-              "lifecycle": {
-                "message": "multivariate_market_lifecycle",
-                "parent": "event"
-              }
-            },
-            "pagination": {
-              "kind": "cursor",
-              "cursor_param": "cursor",
-              "cursor_field": "cursor",
-              "limit": 200,
-              "full_walk_once": false,
-              "stamp_genesis": false
-            },
-            "every_n_cycles": 1,
-            "phase_offset": 0,
-            "extract_governing_urls": true,
-            "dedup_unchanged": false
-          },
-          {
             "channel": "rest/markets",
             "path": "/trade-api/v2/markets",
             "host_kind": "primary",
@@ -1831,6 +1802,35 @@
             "extract_governing_urls": true,
             "dedup_unchanged": true,
             "extract_symbols": { "kind": "nested_event_markets", "events_field": "events", "markets_field": "markets", "symbol_field": "ticker" }
+          },
+          {
+            "channel": "rest/lifecycle_multivariate_events",
+            "path": "/trade-api/v2/events/multivariate?with_nested_markets=true",
+            "host_kind": "primary",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "live_discovery",
+            "key_query": {
+              "parameter": "tickers",
+              "batch_size": 50,
+              "inputs": [],
+              "lifecycle": {
+                "message": "multivariate_market_lifecycle",
+                "parent": "event"
+              }
+            },
+            "pagination": {
+              "kind": "cursor",
+              "cursor_param": "cursor",
+              "cursor_field": "cursor",
+              "limit": 200,
+              "full_walk_once": false,
+              "stamp_genesis": false
+            },
+            "every_n_cycles": 1,
+            "phase_offset": 0,
+            "extract_governing_urls": true,
+            "dedup_unchanged": false
           },
           {
             "channel": "rest/subaccount_transfers",
