@@ -1648,6 +1648,7 @@ def run_land_batch(jobs: list[dict[str, Any]]) -> dict[str, dict[str, Any] | Non
             "submitted_utc": job.get("submitted_utc", ""),
             "started_utc": started_utc,
             "attempt": int(job.get("attempt", 1)),
+            "next": is_next_land(job),
             "batch": batch,
             **verdict,
             "finished_utc": utc_now(),
@@ -1794,7 +1795,11 @@ def run_land_job(job: dict[str, Any]) -> dict[str, Any] | None:
 def land_batch_from(head_path: Path, head: dict[str, Any]) -> list[tuple[Path, dict[str, Any]]]:
     """The land jobs to take together: the one the runner picked, then those after it in queue
     order, up to LAND_BATCH_MAX, stopping at the first job of another mode at the same priority
-    so nothing is landed out of its turn. Held jobs stay where they are."""
+    so nothing is landed out of its turn. Held jobs stay where they are. A `--next` land gates
+    alone, and is never taken into another batch: the tip it leaves is integration and that
+    change, and nothing else."""
+    if is_next_land(head):
+        return [(head_path, head)]
     order = []
     for path, data in _read_queue():
         if held_by(data) is not None:
@@ -1812,7 +1817,7 @@ def land_batch_from(head_path: Path, head: dict[str, Any]) -> list[tuple[Path, d
             continue
         if verdict_mode_key(data) != LAND_MODE or int(data.get("priority", 1)) != int(head.get("priority", 0)):
             break
-        if str(data.get("sha", "")) in seen:
+        if str(data.get("sha", "")) in seen or is_next_land(data):
             continue
         seen.add(str(data.get("sha", "")))
         batch.append((path, data))
@@ -1989,12 +1994,24 @@ def enqueue_job(job_payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def is_next_land(data: dict[str, Any]) -> bool:
+    """A land job sent with `--next`: the release lane (see queue_rank and land_batch_from)."""
+    return verdict_mode_key(data) == LAND_MODE and bool(data.get("next"))
+
+
 def queue_rank(data: dict[str, Any]) -> tuple[int, int]:
-    """Where a job stands: a build first, whatever priority it was sent with, then every other
-    job by its priority (0 integration and lands, 1 builds as sent, 2 branches). A build is about
-    a minute of compile that moves no ref, and a read of a real tape waits on its binary; ranked
-    behind lands, three builds waited 75-85 minutes on 14 Dec while every new land entered ahead
-    of them (room #2622)."""
+    """Where a job stands: a land sent with `--next` first, then a build, whatever priority it was
+    sent with, then every other job by its priority (0 integration and lands, 1 builds as sent,
+    2 branches).
+
+    `--next` is the release lane: a change the live desk is waiting for, which the integrator
+    sends to gate alone and ahead of everything queued (twice on 14 Dec a release stack waited
+    behind ordinary batches until the queue was held by hand: avior's at 17:27Z, liesma's at
+    18:41Z, room #2755). It waits only for the job already running. A build is about a minute of compile that moves no ref, and a
+    read of a real tape waits on its binary; ranked behind lands, three builds waited 75-85 minutes
+    on 14 Dec while every new land entered ahead of them (room #2622)."""
+    if is_next_land(data):
+        return (-2, 0)
     if data.get("mode") == "build-bin":
         return (-1, 0)
     return (int(data.get("priority", 1)), 1)
@@ -2353,6 +2370,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_enqueue.add_argument("--ref", default="")
     p_enqueue.add_argument("--by", default="")
+    p_enqueue.add_argument(
+        "--next",
+        action="store_true",
+        help="With --mode land: the release lane. Gate this change alone, ahead of every queued job",
+    )
 
     p_status = sub.add_parser("status", help="Inspect verdict/queue state for a SHA")
     p_status.add_argument("sha")
@@ -2397,6 +2419,7 @@ def main(argv: list[str] | None = None) -> int:
             "force": args.force,
             "all_lanes": args.all_lanes,
             "merge": bool(args.merge and args.mode == "release-gate"),
+            "next": bool(args.next and args.mode == LAND_MODE),
             "ref": args.ref,
             "submitted_by": args.by,
             "submitted_utc": utc_now(),
@@ -2423,6 +2446,7 @@ def main(argv: list[str] | None = None) -> int:
                     "sha": str(data.get("sha", "")),
                     "mode": verdict_mode_key(data),
                     "branch": branch_of(data),
+                    "next": is_next_land(data),
                     "submitted_utc": data.get("submitted_utc", ""),
                     "held": hold,
                 }

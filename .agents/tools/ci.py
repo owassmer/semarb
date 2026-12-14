@@ -10,6 +10,8 @@ Replaces tar+scp+rm-rf syncs and 8 private full builds with one git-backed seria
   python3 .agents/tools/ci.py --all-lanes              # run every lane to its end (default: a red lane stops the others)
   python3 .agents/tools/ci.py --land                   # land HEAD: replay it onto integration/one-state, run the
                                                        # release gate on the result, and move integration to it on green
+  python3 .agents/tools/ci.py --land --next            # the release lane (integrator): gate HEAD alone, ahead of every
+                                                       # queued job, after only the job already running
   python3 .agents/tools/ci.py queue                    # the queue in the order the runner takes it, with holds
   python3 .agents/tools/ci.py hold <commit|branch> --reason ...   # stop its land jobs at the queue (integrator)
   python3 .agents/tools/ci.py unhold <commit|branch>
@@ -474,6 +476,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Land this commit: replay it onto integration/one-state, run the release gate, move integration on green",
     )
+    parser.add_argument(
+        "--next",
+        action="store_true",
+        help="With --land: the release lane. Gate this commit alone, ahead of every queued job (the integrator's call)",
+    )
     parser.add_argument("--reason", default="", help="With 'hold': why")
     parser.add_argument(
         "--merge",
@@ -499,6 +506,9 @@ def main(argv: list[str] | None = None) -> int:
     repo = Path(git_out(["rev-parse", "--show-toplevel"], Path.cwd()))
     if args.land and (args.wip or args.release or args.release_gate or args.merge):
         print("--land takes a commit as it is: no --wip, --release, --release-gate or --merge", file=sys.stderr)
+        return 2
+    if args.next and not args.land:
+        print("--next goes with --land: it puts a land job in the release lane", file=sys.stderr)
         return 2
     if args.merge and not args.release_gate:
         print("--merge goes with --release-gate: the merge queue takes a candidate on its release gate", file=sys.stderr)
@@ -593,6 +603,7 @@ def main(argv: list[str] | None = None) -> int:
         (" --force" if args.force else "")
         + (" --all-lanes" if args.all_lanes else "")
         + (" --merge" if args.merge else "")
+        + (" --next" if args.next else "")
     )
     extra_build = ""
     if is_build:

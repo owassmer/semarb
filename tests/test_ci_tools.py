@@ -1011,6 +1011,60 @@ def test_a_hold_stops_land_jobs_at_the_queue_and_a_branchs_newer_land_job_replac
     assert sorted(json.loads(p.read_text(encoding="utf-8"))["sha"][0] for p in qdir.glob("*.json")) == ["b", "c", "d"]
 
 
+def test_the_release_lane_gates_alone_ahead_of_every_queued_job(tmp_path: Path, monkeypatch) -> None:
+    w = _land_world(tmp_path, monkeypatch)
+    runner = w["runner"]
+    qdir = tmp_path / "queue"
+    monkeypatch.setattr(runner, "spawn_prewarm", lambda: None)
+    for name, job in (
+        ("0-1-a", {"sha": "a" * 40, "mode": "land", "priority": 0, "submitted_by": "work/a@wt", "submitted_utc": "2026-12-14T18:00:00Z"}),
+        ("0-2-b", {"sha": "b" * 40, "mode": "land", "priority": 0, "submitted_by": "work/b@wt", "submitted_utc": "2026-12-14T18:00:01Z"}),
+        ("1-3-build", {"sha": "c" * 40, "mode": "build-bin", "bin_kind": "example", "bin_name": "pools", "priority": 1, "submitted_utc": "2026-12-14T18:00:02Z"}),
+    ):
+        runner.atomic_write_json(qdir / f"{name}.json", job)
+    # The integrator sends her release stack last, through the runner's own command line.
+    assert runner.main(["enqueue", "d" * 40, "--mode", "land", "--priority", "0", "--next", "--by", "work/liesma-lanes@lanes"]) == 0
+    assert runner.main(["enqueue", "e" * 40, "--mode", "release", "--priority", "2", "--next", "--by", "work/e@wt"]) == 0
+    queued = {json.loads(p.read_text(encoding="utf-8"))["sha"][0]: json.loads(p.read_text(encoding="utf-8")) for p in qdir.glob("*.json")}
+    assert queued["d"]["next"] is True and queued["e"]["next"] is False  # the lane is for land jobs only
+
+    # It goes first, ahead of the earlier lands and the build, and its batch is itself alone.
+    head_path, head = runner.pick_next_job()
+    assert head["sha"] == "d" * 40
+    assert [d["sha"][0] for _, d in runner.land_batch_from(head_path, head)] == ["d"]
+    # Taken from an ordinary head, it is never part of that batch either.
+    a_path = next(p for p in qdir.glob("*.json") if json.loads(p.read_text(encoding="utf-8"))["sha"][0] == "a")
+    a_job = json.loads(a_path.read_text(encoding="utf-8"))
+    assert [d["sha"][0] for _, d in runner.land_batch_from(a_path, a_job)] == ["a", "b"]
+
+    # A hold stops it like any land, and the queue lists the lane.
+    runner.set_hold("work/liesma-lanes", "liesma", "not yet")
+    assert runner.pick_next_job()[1]["sha"] == "c" * 40
+    runner.clear_hold("work/liesma-lanes")
+    head_path.unlink()
+    assert runner.pick_next_job()[1]["sha"] == "c" * 40
+
+
+def test_a_release_lane_change_lands_alone_and_its_verdict_says_so(tmp_path: Path, monkeypatch) -> None:
+    w = _land_world(tmp_path, monkeypatch)
+    runner, mirror = w["runner"], w["mirror"]
+    release = _branch(w, "work/liesma-lanes", {"lanes.txt": "release\n"})
+    gates: list[str] = []
+    monkeypatch.setattr(runner, "run_ci_job", _fake_gate(runner, mirror, gates))
+    job = {**_land_jobs(release)[0], "next": True}
+    out = runner.run_land_batch([job])
+    assert out[release]["status"] == "PASS" and out[release]["next"] is True and out[release]["batch"] == [release]
+    assert runner.integration_tip() == out[release]["landed_as"] and gates == [out[release]["landed_as"]]
+    assert int(_git(mirror, "rev-list", "--count", f"{w['tip']}..{runner.integration_tip()}")) == 1
+
+
+def test_ci_py_takes_next_only_with_land(tmp_path: Path, capsys) -> None:
+    ci = _load("ci")
+    assert ci.main(["--next"]) == 2
+    assert "--next goes with --land" in capsys.readouterr().err
+    assert ci.main(["--release-gate", "--next"]) == 2
+
+
 def test_a_per_commit_check_runs_on_the_change_as_it_would_land(tmp_path: Path, monkeypatch) -> None:
     w = _land_world(tmp_path, monkeypatch)
     runner, src, mirror = w["runner"], w["src"], w["mirror"]
