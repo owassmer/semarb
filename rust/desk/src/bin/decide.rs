@@ -2179,7 +2179,7 @@ mod tests {
             account: "pmus-test".into(),
             direction: Direction::In,
             kind: 200,
-            payload: br#"{"balances":[{"currency":"USD","currentBalance":"155.45","buyingPower":"155.45"}]}"#.to_vec(),
+            payload: br#"{"balances":[{"currency":"USD","currentBalance":"155.45","buyingPower":"155.45","marginRequirement":"0"}]}"#.to_vec(),
         })?;
         append_and_publish(Record::Frame {
             stream_id: 1,

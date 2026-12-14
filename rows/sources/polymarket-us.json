@@ -54,12 +54,27 @@
     "balance": {
       "declares": "balance",
       "provenance": [
-        {"doc_key": "pmus_portfolio_overview", "sha256": "57d60cb36c51139f35f25f49c96719003debfe10998617a3b653452ec002d138", "file": "sources/57d60cb36c51139f35f25f49c96719003debfe10998617a3b653452ec002d138.md", "from": "## Account Balances", "through": "            - marginRequirement"},
+        {"doc_key": "pmus_portfolio_overview", "sha256": "57d60cb36c51139f35f25f49c96719003debfe10998617a3b653452ec002d138", "file": "sources/57d60cb36c51139f35f25f49c96719003debfe10998617a3b653452ec002d138.md", "from": "## Account Balances", "through": "            - marginRequirement"}
+      ],
+      "slots": {
+        "asset": {"at": "$.currency", "as": "asset"},
+        "total_cash": {"difference": ["$.currentBalance", "$.marginRequirement"], "as": "decimal"},
+        "available": {"at": "$.buyingPower", "as": "decimal"},
+        "hold": {"at": "$.openOrders", "as": "decimal"},
+        "net_liquidation": "none",
+        "as_of": {"at": "$.lastUpdated", "as": "rfc3339"},
+        "includes": "none"
+      },
+      "fields": []
+    },
+    "balance_snapshot": {
+      "declares": "balance",
+      "provenance": [
         {"doc_key": "pmus_ws_private", "sha256": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46", "file": "sources/4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46.md", "from": "### Balance Snapshot Response", "through": "### Balance Update Response"}
       ],
       "slots": {
         "asset": {"at": "$.currency", "as": "asset"},
-        "total_cash": {"at": "$.currentBalance", "as": "decimal"},
+        "total_cash": "none",
         "available": {"at": "$.buyingPower", "as": "decimal"},
         "hold": {"at": "$.openOrders", "as": "decimal"},
         "net_liquidation": "none",
@@ -123,7 +138,7 @@
       ],
       "slots": {
         "asset": {"at": "$.afterBalance.currency", "as": "asset"},
-        "total_cash": {"at": "$.afterBalance.currentBalance", "as": "decimal"},
+        "total_cash": "none",
         "available": {"at": "$.afterBalance.buyingPower", "as": "decimal"},
         "hold": {"at": "$.afterBalance.openOrders", "as": "decimal"},
         "net_liquidation": "none",
@@ -158,7 +173,7 @@
       ],
       "places": [
         {"each": "$.balances[*]", "record": "balance"},
-        {"each": "$.accountBalancesSnapshot.balances[*]", "record": "balance"},
+        {"each": "$.accountBalancesSnapshot.balances[*]", "record": "balance_snapshot"},
         {"each": "$.accountBalancesUpdate.balanceChange", "record": "balance_change"}
       ]
     }

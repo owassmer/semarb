@@ -194,8 +194,9 @@ struct Shape {
     /// The slot of the declared event this place fills, how its token encodes the value, and
     /// its rank among the places the slot is declared the first of (0 for a slot of one place).
     slot: Option<(String, Encoding, usize)>,
-    /// The decimal slots this place's token is an addend of, each with its place in the sum.
-    addends: Vec<(String, usize, Encoding)>,
+    /// The decimal slots this place's token is a term of, each with its place in the sum/difference
+    /// and whether it is negated (`true` for subtrahends of `difference`).
+    addends: Vec<(String, usize, Encoding, bool)>,
     /// The record's conditions this place's token decides: each by its index and the values
     /// the declaration lists for it.
     conditions: Vec<(usize, Vec<String>)>,
@@ -665,7 +666,10 @@ fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Recor
                     Some(Value::String(none)) if none == "none" => {}
                     Some(Value::Object(declared)) => {
                         for key in declared.keys() {
-                            if !matches!(key.as_str(), "at" | "value" | "sum" | "first_of" | "as" | "map") {
+                            if !matches!(
+                                key.as_str(),
+                                "at" | "value" | "sum" | "difference" | "first_of" | "as" | "map"
+                            ) {
                                 return Err(within(&format!("unknown member {key:?}")));
                             }
                         }
@@ -702,14 +706,47 @@ fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Recor
                             if *slot_type != SlotType::Decimal
                                 || declared.get("at").is_some()
                                 || declared.get("value").is_some()
+                                || declared.get("difference").is_some()
+                                || declared.get("first_of").is_some()
                             {
                                 return Err(within("only a decimal slot is a sum, and of paths alone"));
                             }
                             for (index, addend) in addends.iter().enumerate() {
                                 let at = path(addend.as_str().ok_or(within("a path is text"))?)?;
-                                shape.at(&at).addends.push(((*slot).to_owned(), index, encoding.clone()));
+                                shape
+                                    .at(&at)
+                                    .addends
+                                    .push(((*slot).to_owned(), index, encoding.clone(), false));
                             }
                             sums.push(((*slot).to_owned(), addends.len()));
+                            continue;
+                        }
+                        if let Some(terms) = declared.get("difference") {
+                            // A decimal the venue states as the first figure less the remaining figures
+                            // (e.g. PMUS collateralized cash = currentBalance - marginRequirement).
+                            let terms = terms
+                                .as_array()
+                                .filter(|terms| terms.len() > 1)
+                                .ok_or(within("a difference is a list of two or more paths"))?;
+                            if *slot_type != SlotType::Decimal
+                                || declared.get("at").is_some()
+                                || declared.get("value").is_some()
+                                || declared.get("first_of").is_some()
+                            {
+                                return Err(within(
+                                    "only a decimal slot is a difference, and of paths alone",
+                                ));
+                            }
+                            for (index, term) in terms.iter().enumerate() {
+                                let at = path(term.as_str().ok_or(within("a path is text"))?)?;
+                                shape.at(&at).addends.push((
+                                    (*slot).to_owned(),
+                                    index,
+                                    encoding.clone(),
+                                    index > 0,
+                                ));
+                            }
+                            sums.push(((*slot).to_owned(), terms.len()));
                             continue;
                         }
                         if let Some(places) = declared.get("first_of") {
@@ -1061,24 +1098,45 @@ fn read_shape(
         let values = values.iter().map(|value| lit(value)).collect::<Vec<_>>().join(", ");
         let _ = writeln!(out, "{pad}st.condition({index}, {var}, &[{values}]);");
     }
-    for (slot, index, encoding) in &shape.addends {
-        let read = match encoding {
-            Encoding::Cents => "addend_cents",
-            // record() admits a sum only of decimals; every other encoding reads as one.
-            Encoding::Decimal
-            | Encoding::Flag
-            | Encoding::Rfc3339
-            | Encoding::Iso8601
-            | Encoding::UnixSeconds
-            | Encoding::UnixMillis
-            | Encoding::Asset
-            | Encoding::Name
-            | Encoding::Tree
-            | Encoding::Denomination(_)
-            | Encoding::Text(_)
-            | Encoding::Agreement(_)
-            | Encoding::Quantity(_)
-            | Encoding::Source(_) => "addend_decimal",
+    for (slot, index, encoding, negate) in &shape.addends {
+        let read = match (encoding, *negate) {
+            (Encoding::Cents, false) => "addend_cents",
+            (Encoding::Cents, true) => "subtrahend_cents",
+            // record() admits a sum/difference only of decimals; every other encoding reads as one.
+            (
+                Encoding::Decimal
+                | Encoding::Flag
+                | Encoding::Rfc3339
+                | Encoding::Iso8601
+                | Encoding::UnixSeconds
+                | Encoding::UnixMillis
+                | Encoding::Asset
+                | Encoding::Name
+                | Encoding::Tree
+                | Encoding::Denomination(_)
+                | Encoding::Text(_)
+                | Encoding::Agreement(_)
+                | Encoding::Quantity(_)
+                | Encoding::Source(_),
+                false,
+            ) => "addend_decimal",
+            (
+                Encoding::Decimal
+                | Encoding::Flag
+                | Encoding::Rfc3339
+                | Encoding::Iso8601
+                | Encoding::UnixSeconds
+                | Encoding::UnixMillis
+                | Encoding::Asset
+                | Encoding::Name
+                | Encoding::Tree
+                | Encoding::Denomination(_)
+                | Encoding::Text(_)
+                | Encoding::Agreement(_)
+                | Encoding::Quantity(_)
+                | Encoding::Source(_),
+                true,
+            ) => "subtrahend_decimal",
         };
         let _ = writeln!(out, "{pad}st.{read}({}, {index}, {var})?;", lit(slot));
     }
