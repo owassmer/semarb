@@ -4741,6 +4741,35 @@ impl View {
         Ok(())
     }
 
+    /// O(1) check that every cash, position, and claims stepped state is current with its ledger
+    /// (not stale and every record counter matches). Faster than [`Self::check_laws`] on envelopes
+    /// whose ledgers did not change.
+    pub fn check_laws_current(&self) -> Result<(), String> {
+        for ledger in self.accounts.values() {
+            let (custody, clock) = self.law_basis(&ledger.origin);
+            let name = || {
+                format!(
+                    "{} {}",
+                    ledger.origin,
+                    String::from_utf8_lossy(ledger.asset.id().code())
+                )
+            };
+            if !ledger.law.current(ledger, custody, clock) {
+                return Err(format!("{}: the stepped state is behind its ledger", name()));
+            }
+            if !ledger.claims.current(ledger) {
+                return Err(format!("{}: the stepped claims are behind their ledger", name()));
+            }
+        }
+        for ((origin, _), ledger) in &self.account_positions {
+            let (custody, clock) = self.law_basis(origin);
+            if !ledger.law.current(ledger, custody, clock) {
+                return Err(format!("{origin}: the stepped positions state is behind its ledger"));
+            }
+        }
+        Ok(())
+    }
+
     /// Every stepped state of the conservation law, cash and positions, is the law over its
     /// ledger ([`Self::check_cash_laws`], [`Self::check_position_laws`]), and every stepped
     /// partition of cash by claim is the partition over its ledger ([`Self::check_claims`]).
@@ -5633,10 +5662,30 @@ impl View {
             } => return true,
         };
         let scope = Agreement::of(Scoped::of(b"shard", idx_str.as_bytes()));
-        match self.account_term_scalar(origin, account, &scope, b"shard_balance") {
-            Some(bal) => !matches!(bal.compare(needed), Cmp::Less),
-            None => true,
-        }
+        let Some(bal) = self.account_term_scalar(origin, account, &scope, b"shard_balance") else {
+            return true;
+        };
+        // Venue shard balances (e.g. Kalshi `balance_breakdown`) are gross of resting orders, so
+        // every folded open reserve on this shard (or with an unresolvable shard, fail closed)
+        // must be deducted alongside the candidate + pending overlay `needed`.
+        let held = self
+            .open_reserves
+            .values()
+            .filter(|r| r.origin == origin && r.account == account && r.worst_debit.is_positive())
+            .filter(|r| {
+                let Some(listing) = r.listing.as_ref() else {
+                    return true;
+                };
+                let Ok(code) = std::str::from_utf8(listing.id().code()) else {
+                    return true;
+                };
+                match self.listing_param_scalar(origin, code, b"exchange_index") {
+                    Some(other) => other == ex_q,
+                    None => true,
+                }
+            })
+            .fold(Q::zero(), |sum, r| sum.add(&r.worst_debit));
+        !matches!(bal.compare(&held.add(needed)), Cmp::Less)
     }
 
     /// Closing a posting reserve need not extinguish the filled contract loss.
@@ -8234,6 +8283,81 @@ mod tests {
         );
         assert!(view.check_shard_funded("kalshi", "acct-a", "KXEV-PRIV-1", &Q::from_u64(10)));
         assert!(!view.check_shard_funded("kalshi", "acct-a", "KXEV-PRIV-1", &Q::from_u64(11)));
+
+        // Folded open reserves on shard 2 deduct from shard 2's gross balance; a reserve on shard 0
+        // does not reduce shard 2; a reserve with no listing fails closed on every shard.
+        let shard0_listing = mkt("KXEV-SHARD-0");
+        view.apply(
+            20,
+            stamp(20),
+            &Event::ListingDeclared {
+                listing: shard0_listing.clone(),
+                constituting_source: Source::of(Scoped::of(b"kalshi", b"rulebook")),
+                params: vec![Param {
+                    quantity: Quantity::of(Scoped::of(b"term", b"exchange_index")),
+                    value: ParamValue::Scalar { value: Q::zero() },
+                }],
+                legs: Vec::new(),
+            },
+        );
+        view.apply(
+            21,
+            stamp(21),
+            &Event::OrderSubmitted {
+                client_order_id: "s2-rest".to_owned(),
+                origin: "kalshi".to_owned(),
+                account: "acct-a".to_owned(),
+                asset: usd(),
+                worst_debit: Q::from_u64(6),
+                worst_loss: Q::from_u64(6),
+                order_intent: Some(OrderIntent::BuyLong),
+                listing: Some(market_ag.clone()),
+                body_sha256: None,
+                body_bytes: 0,
+                governing_term_sources: Vec::new(),
+            },
+        );
+        assert!(view.check_shard_funded("kalshi", "acct-a", "KXEV-PRIV-1", &Q::from_u64(4)));
+        assert!(!view.check_shard_funded("kalshi", "acct-a", "KXEV-PRIV-1", &Q::from_u64(5)));
+
+        view.apply(
+            22,
+            stamp(22),
+            &Event::OrderSubmitted {
+                client_order_id: "s0-rest".to_owned(),
+                origin: "kalshi".to_owned(),
+                account: "acct-a".to_owned(),
+                asset: usd(),
+                worst_debit: Q::from_u64(8),
+                worst_loss: Q::from_u64(8),
+                order_intent: Some(OrderIntent::BuyLong),
+                listing: Some(shard0_listing),
+                body_sha256: None,
+                body_bytes: 0,
+                governing_term_sources: Vec::new(),
+            },
+        );
+        assert!(view.check_shard_funded("kalshi", "acct-a", "KXEV-PRIV-1", &Q::from_u64(4)));
+
+        view.apply(
+            23,
+            stamp(23),
+            &Event::OrderSubmitted {
+                client_order_id: "unknown-shard".to_owned(),
+                origin: "kalshi".to_owned(),
+                account: "acct-a".to_owned(),
+                asset: usd(),
+                worst_debit: Q::from_u64(2),
+                worst_loss: Q::from_u64(2),
+                order_intent: Some(OrderIntent::BuyLong),
+                listing: None,
+                body_sha256: None,
+                body_bytes: 0,
+                governing_term_sources: Vec::new(),
+            },
+        );
+        assert!(view.check_shard_funded("kalshi", "acct-a", "KXEV-PRIV-1", &Q::from_u64(2)));
+        assert!(!view.check_shard_funded("kalshi", "acct-a", "KXEV-PRIV-1", &Q::from_u64(3)));
     }
 
     #[test]
