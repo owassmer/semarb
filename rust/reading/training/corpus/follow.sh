@@ -72,10 +72,16 @@ tapes() {
 
 # Copy a tape's sealed ledgers to staging (seeded once from what the tape's directory holds), and
 # link the contiguous run of them from the first into the tape's directory, so a reader never
-# meets a gap or a ledger still being copied.
+# meets a gap or a ledger still being copied. A finished tape whose directory already holds every
+# ledger the bucket lists is not compared again.
 copy_ledgers() {
-  id=$1; url=$2
+  id=$1; url=$2; finished=$3
   mkdir -p "$WORK/tapes/$id"
+  if [ "$finished" = finished ]; then
+    listed=$(gcloud storage ls "$url/ledger_*.zst" 2>/dev/null | grep -c '/ledger_')
+    held=$(ls "$WORK/tapes/$id" | grep -c '^ledger_[0-9]*[.]zst$')
+    [ "$listed" -gt 0 ] && [ "$held" -eq "$listed" ] && return
+  fi
   if [ ! -d "$WORK/staging/$id" ]; then
     mkdir -p "$WORK/staging/$id"
     for f in "$WORK/tapes/$id"/ledger_*.zst; do [ -f "$f" ] && ln "$f" "$WORK/staging/$id/"; done
@@ -185,8 +191,13 @@ while :; do
       if [ -f "$WORK/spools/$id/manifest.json" ] && ! running "$WORK/run/$id.follow.pid" && ! live "$url"; then
         continue
       fi
-      copy_ledgers "$id" "$url"
-      if live "$url"; then follower "$id"; else finish "$id" "$WORK/tapes/$id"; fi
+      if live "$url"; then
+        copy_ledgers "$id" "$url" live
+        follower "$id"
+      else
+        copy_ledgers "$id" "$url" finished
+        finish "$id" "$WORK/tapes/$id"
+      fi
     elif gcloud storage ls "$url/seg_*.zst" > /dev/null 2>&1; then
       copy_segments "$id" "$url"
       finish "$id" "$WORK/tapes/$id"
