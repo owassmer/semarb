@@ -564,13 +564,9 @@ impl crate::View {
         let context = build_term_context(&code, None, &[]);
         let select = |role, accepts: fn(&VenueTermRule) -> bool| {
             let mut terms = self
-                .venue_terms()
-                .values()
+                .structural_venue_terms_for(&ledger.origin)
                 .filter_map(|term| {
-                    if term.origin != ledger.origin
-                        || !is_term_active_at(term, at)
-                        || !accepts(&term.rule)
-                    {
+                    if !is_term_active_at(term, at) || !accepts(&term.rule) {
                         return None;
                     }
                     Some((scope_specificity(&term.scope, role, &context)?, term))
@@ -1034,8 +1030,8 @@ impl crate::View {
         let code = String::from_utf8_lossy(posting.listing.id().code());
         let context = build_term_context(&code, listing.as_ref(), &[]);
         let mut candidates = Vec::new();
-        for ((term_origin, _), declaration) in self.venue_terms() {
-            if term_origin != origin || !is_term_active_at(declaration, at) {
+        for declaration in self.structural_venue_terms_for(origin) {
+            if !is_term_active_at(declaration, at) {
                 continue;
             }
             let crate::VenueTermRule::PostingFormula(formula) = &declaration.rule else {
@@ -1184,11 +1180,8 @@ impl crate::View {
         }
         let select = |role, applies: fn(&VenueTermRule) -> bool| {
             let mut candidates = Vec::new();
-            for ((term_origin, _), declaration) in self.venue_terms() {
-                if term_origin != origin
-                    || !is_term_active_at(declaration, at)
-                    || !applies(&declaration.rule)
-                {
+            for declaration in self.structural_venue_terms_for(origin) {
+                if !is_term_active_at(declaration, at) || !applies(&declaration.rule) {
                     continue;
                 }
                 if declaration.scope.role == role

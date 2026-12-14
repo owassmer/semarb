@@ -1458,6 +1458,10 @@ pub struct View {
     /// Source-attributed, effective-dated venue terms loaded from `rows/sources/*.json` or tape,
     /// keyed by `(origin, term_id)`.
     venue_terms: BTreeMap<(String, String), VenueTermRecord>,
+    /// Index of non-`RestingReward` keys in `venue_terms`, grouped by `origin`, so hot-path
+    /// contract, fee, mirror, endpoint, and conservation lookups skip tens of thousands of
+    /// `RestingReward` incentive periods with zero per-lookup allocation.
+    structural_venue_terms: BTreeMap<String, BTreeSet<(String, String)>>,
     venue_term_records: BTreeMap<(String, String), Vec<Mag>>,
     liquidity_reservations: BTreeMap<ReserveKey, crate::liquidity::RecordedLiquidityReservation>,
     liquidity_reservation_conflicts: BTreeSet<ReserveKey>,
@@ -1573,6 +1577,24 @@ impl View {
 
     pub fn venue_terms(&self) -> &BTreeMap<(String, String), VenueTermRecord> {
         &self.venue_terms
+    }
+
+    /// Structural (non-`RestingReward`) venue terms declared for `origin`, in canonical ID order.
+    pub fn structural_venue_terms_for<'a>(
+        &'a self,
+        origin: &str,
+    ) -> impl Iterator<Item = &'a VenueTermRecord> + 'a {
+        self.structural_venue_terms
+            .get(origin)
+            .into_iter()
+            .flat_map(|keys| keys.iter().filter_map(|key| self.venue_terms.get(key)))
+    }
+
+    /// All structural (non-`RestingReward`) venue terms across every origin, in canonical order.
+    pub fn all_structural_venue_terms(&self) -> impl Iterator<Item = &VenueTermRecord> {
+        self.structural_venue_terms
+            .values()
+            .flat_map(|keys| keys.iter().filter_map(|key| self.venue_terms.get(key)))
     }
 
     pub fn venue_term_records(&self, origin: &str, term_id: &str) -> &[Mag] {
@@ -1820,14 +1842,26 @@ impl View {
                     });
             }
             Event::VenueTermDeclared(record) => {
+                let key = (record.origin.clone(), record.id.clone());
                 push_unique_record(
-                    self.venue_term_records
-                        .entry((record.origin.clone(), record.id.clone()))
-                        .or_default(),
+                    self.venue_term_records.entry(key.clone()).or_default(),
                     rec_mag.clone(),
                 );
-                self.venue_terms
-                    .insert((record.origin.clone(), record.id.clone()), record.clone());
+                let is_reward = matches!(record.rule, VenueTermRule::RestingReward(_));
+                self.venue_terms.insert(key.clone(), record.clone());
+                if is_reward {
+                    if let Some(keys) = self.structural_venue_terms.get_mut(&record.origin) {
+                        keys.remove(&key);
+                        if keys.is_empty() {
+                            self.structural_venue_terms.remove(&record.origin);
+                        }
+                    }
+                } else {
+                    self.structural_venue_terms
+                        .entry(record.origin.clone())
+                        .or_default()
+                        .insert(key);
+                }
             }
             // The market's events reach only the market: Folded applies each op to its side.
             Event::BookSnapshot { .. }
@@ -2745,11 +2779,11 @@ impl View {
     ) -> Result<Option<(&VenueTermRecord, &ContractSpecRule)>, &'static str> {
         let mut best = None;
         let mut tied = false;
-        for ((origin, _), term) in &self.venue_terms {
+        for term in self.all_structural_venue_terms() {
             let VenueTermRule::ContractSpec(spec) = &term.rule else {
                 continue;
             };
-            if !listing.belongs_to(origin) || !is_term_active_at(term, at) {
+            if !listing.belongs_to(&term.origin) || !is_term_active_at(term, at) {
                 continue;
             }
             let Some(score) = scope_specificity(&term.scope, None, context) else {
@@ -2800,8 +2834,7 @@ impl View {
         context: &BTreeMap<String, String>,
         at: &UtcInstant,
     ) -> Vec<&VenueTermRecord> {
-        self.venue_terms
-            .values()
+        self.all_structural_venue_terms()
             .filter(|term| {
                 matches!(term.rule, VenueTermRule::TradingClose { .. })
                     && listing.belongs_to(&term.origin)
@@ -5964,8 +5997,8 @@ impl View {
         origin: &str,
         at: &UtcInstant,
     ) -> Option<&OrderEndpointConfig> {
-        for ((term_origin, _), rec) in &self.venue_terms {
-            if term_origin != origin || !is_term_active_at(rec, at) {
+        for rec in self.structural_venue_terms_for(origin) {
+            if !is_term_active_at(rec, at) {
                 continue;
             }
             if let VenueTermRule::OrderEndpoints(cfg) = &rec.rule {
@@ -5977,8 +6010,8 @@ impl View {
 
     /// Return the active declarative [`RateQuotaSpec`] published for `origin` at `at`.
     pub fn rate_quota(&self, origin: &str, at: &UtcInstant) -> Option<RateQuotaSpec> {
-        for ((term_origin, _), rec) in &self.venue_terms {
-            if term_origin != origin || !is_term_active_at(rec, at) {
+        for rec in self.structural_venue_terms_for(origin) {
+            if !is_term_active_at(rec, at) {
                 continue;
             }
             if let VenueTermRule::RateQuota(spec) = &rec.rule {
@@ -5990,8 +6023,8 @@ impl View {
 
     /// Return the active declarative [`CashHistorySpec`] published for `origin` at `at`.
     pub fn cash_history_spec(&self, origin: &str, at: &UtcInstant) -> Option<&CashHistorySpec> {
-        let mut active = self.venue_terms.values().filter_map(|rec| {
-            if rec.origin == origin && is_term_active_at(rec, at) {
+        let mut active = self.structural_venue_terms_for(origin).filter_map(|rec| {
+            if is_term_active_at(rec, at) {
                 if let VenueTermRule::CashHistoryStreams(spec) = &rec.rule {
                     return Some(spec);
                 }
@@ -6052,20 +6085,22 @@ impl View {
         origin: &str,
         at: &UtcInstant,
     ) -> Option<(&VenueTermRecord, &CapitalEnvironmentSpec)> {
-        let mut active = self.venue_terms.iter().filter_map(|((o, _), rec)| {
-            if o==origin && is_term_active_at(rec,at) {
-                if let VenueTermRule::CapitalEnvironment(spec)=&rec.rule {return Some((rec,spec));}
+        let mut active = self.structural_venue_terms_for(origin).filter_map(|rec| {
+            if is_term_active_at(rec, at) {
+                if let VenueTermRule::CapitalEnvironment(spec) = &rec.rule {
+                    return Some((rec, spec));
+                }
             }
             None
         });
-        let only=active.next()?;
+        let only = active.next()?;
         active.next().is_none().then_some(only)
     }
 
     /// Return the active declarative [`FeedManifestSpec`] published for `origin` at `at`.
     pub fn feed_manifest(&self, origin: &str, at: &UtcInstant) -> Option<&FeedManifestSpec> {
-        for ((term_origin, _), rec) in &self.venue_terms {
-            if term_origin != origin || !is_term_active_at(rec, at) {
+        for rec in self.structural_venue_terms_for(origin) {
+            if !is_term_active_at(rec, at) {
                 continue;
             }
             if let VenueTermRule::FeedManifest(spec) = &rec.rule {
@@ -6119,8 +6154,8 @@ impl View {
         let ctx = build_term_context(code, resolved_listing.as_ref(), &[]);
         let mut score: Option<usize> = None;
         let mut matches: Vec<(&VenueTermRecord, String)> = Vec::new();
-        for ((term_origin, _), record) in &self.venue_terms {
-            if term_origin != origin || !is_term_active_at(record, at) {
+        for record in self.structural_venue_terms_for(origin) {
+            if !is_term_active_at(record, at) {
                 continue;
             }
             let VenueTermRule::SharedBookMirror(rule) = &record.rule else {
@@ -6304,8 +6339,8 @@ impl View {
         target: &str,
         at: &UtcInstant,
     ) -> EndpointDecision {
-        for ((term_origin, _), rec) in &self.venue_terms {
-            if term_origin != origin || !is_term_active_at(rec, at) {
+        for rec in self.structural_venue_terms_for(origin) {
+            if !is_term_active_at(rec, at) {
                 continue;
             }
             if let VenueTermRule::OrderEndpoints(cfg) = &rec.rule {
@@ -6334,8 +6369,8 @@ impl View {
         let ctx = build_term_context("", None, extra_tags);
         let mut best: Option<(usize, String, RebateSpec)> = None;
         let mut tied = false;
-        for ((term_origin, _), rec) in &self.venue_terms {
-            if term_origin != origin || !is_term_active_at(rec, at) {
+        for rec in self.structural_venue_terms_for(origin) {
+            if !is_term_active_at(rec, at) {
                 continue;
             }
             let VenueTermRule::Rebate(ref spec) = rec.rule else {
@@ -6460,8 +6495,8 @@ impl View {
         let mut taker_rebate: Option<(usize, String, RebateSpec)> = None;
         let mut rebate_tied = false;
 
-        for ((term_origin, _), rec) in &self.venue_terms {
-            if term_origin != origin || !is_term_active_at(rec, at) {
+        for rec in self.structural_venue_terms_for(origin) {
+            if !is_term_active_at(rec, at) {
                 continue;
             }
             match &rec.rule {
@@ -8657,6 +8692,97 @@ mod tests {
         // The statement over every account is refuted by the one.
         assert_eq!(view.check_own_fills(), contradiction);
     }
+
+    #[test]
+    fn structural_venue_terms_index_excludes_resting_rewards_and_tracks_restatements() {
+        use crate::terms::{RateQuotaSpec, RestingRewardSpec, TermScope};
+
+        let mut view = crate::Folded::default();
+        let reward_rule = || {
+            VenueTermRule::RestingReward(Box::new(RestingRewardSpec {
+                program_registry: "program".to_owned(),
+                applies: ("kind".to_owned(), "lip".to_owned()),
+                market: "market".to_owned(),
+                asset: "USD".to_owned(),
+                reward: ("reward".to_owned(), PosQ::one()),
+                start: "start".to_owned(),
+                end: "end".to_owned(),
+                period_kind: None,
+                period_ends: Vec::new(),
+                period_starts: Vec::new(),
+                event_start: None,
+                target_size: "target".to_owned(),
+                discount_factor: ("discount".to_owned(), PosQ::one()),
+                max_spread: None,
+                max_reward_per_account: None,
+                snapshot_seconds: PosQ::one(),
+                anchor_share_of_target: None,
+                both_sides: true,
+                side_share: None,
+                minimum_payout: PosQ::one(),
+                credited_within_business_days: None,
+            }))
+        };
+        let quota_rule = VenueTermRule::RateQuota(RateQuotaSpec {
+            permits_per_sec: 25,
+            burst: 25,
+            cancel_reserve: 5,
+        });
+        let make_term = |origin: &str, id: &str, rule: VenueTermRule| VenueTermRecord {
+            id: id.to_owned(),
+            origin: origin.to_owned(),
+            effective_from: None,
+            effective_until: None,
+            provenance: Vec::new(),
+            why: String::new(),
+            scope: TermScope {
+                role: None,
+                when: Vec::new(),
+            },
+            rule,
+        };
+
+        // Insert 1 structural term and 500 RestingReward terms on the same origin.
+        view.apply(
+            1,
+            stamp(1),
+            &Event::VenueTermDeclared(make_term("kalshi", "quota", quota_rule.clone())),
+        );
+        for i in 0..500u64 {
+            view.apply(
+                2 + i,
+                stamp(2 + i),
+                &Event::VenueTermDeclared(make_term(
+                    "kalshi",
+                    &format!("lip-{i}"),
+                    reward_rule(),
+                )),
+            );
+        }
+        assert_eq!(view.venue_terms().len(), 501);
+        assert_eq!(view.structural_venue_terms_for("kalshi").count(), 1);
+        assert_eq!(view.all_structural_venue_terms().count(), 1);
+        let at = utc_from_wall_ns(10);
+        assert!(view.rate_quota("kalshi", &at).is_some());
+
+        // Restating a structural term ID as a RestingReward removes it from the structural index,
+        // and restating it back restores it cleanly.
+        view.apply(
+            600,
+            stamp(600),
+            &Event::VenueTermDeclared(make_term("kalshi", "quota", reward_rule())),
+        );
+        assert_eq!(view.structural_venue_terms_for("kalshi").count(), 0);
+        assert!(view.rate_quota("kalshi", &at).is_none());
+
+        view.apply(
+            601,
+            stamp(601),
+            &Event::VenueTermDeclared(make_term("kalshi", "quota", quota_rule)),
+        );
+        assert_eq!(view.structural_venue_terms_for("kalshi").count(), 1);
+        assert!(view.rate_quota("kalshi", &at).is_some());
+    }
 }
 
 // ---- The byte form of this module's state (`view::encoding`), which the fold's snapshot is
@@ -8691,4 +8817,4 @@ crate::encoding::record!(WordState { acting, started_cut, custody });
 crate::encoding::record!(Reserve { client_order_id, origin, account, asset, worst_debit, original_debit, worst_loss, order_intent, listing, body_sha256, body_bytes, governing_term_sources, dispatch_status, terminal_filled_cut });
 crate::encoding::record!(OrderPostingClosure { asset, posting_ids, remaining_debit });
 crate::encoding::record!(ForecastRecord { cut, model_training_cut, listing, probabilities, stamp });
-crate::encoding::record!(View { cut, session_start, declared, decision_receipt, last_stamp, names, listings, listing_codes, agreements, account_terms, keeper_reports, account_lifecycles, venue_terms, venue_term_records, liquidity_reservations, liquidity_reservation_conflicts, liquidity_dispatches, origin_epoch, maintenance_active, payout_fixes, official_releases, observations, lifecycle_signals, clock_truths, accounts, account_positions, source_lineages, account_evidence_lineages, word, open_reserves, order_posting_closures, recoveries, order_id_to_client, order_addresses, released_zero_fill_reserves, committed_filled_loss, forecasts, history_revisions, account_changes });
+crate::encoding::record!(View { cut, session_start, declared, decision_receipt, last_stamp, names, listings, listing_codes, agreements, account_terms, keeper_reports, account_lifecycles, venue_terms, structural_venue_terms, venue_term_records, liquidity_reservations, liquidity_reservation_conflicts, liquidity_dispatches, origin_epoch, maintenance_active, payout_fixes, official_releases, observations, lifecycle_signals, clock_truths, accounts, account_positions, source_lineages, account_evidence_lineages, word, open_reserves, order_posting_closures, recoveries, order_id_to_client, order_addresses, released_zero_fill_reserves, committed_filled_loss, forecasts, history_revisions, account_changes });

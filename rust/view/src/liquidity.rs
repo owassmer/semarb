@@ -443,8 +443,7 @@ impl LiquidityInventory {
         // A mirror can create a route even when no native book was received. Without a
         // declared mirror rule every possible route must have its own full book.
         let mirror_origins: BTreeSet<&str> = view
-            .venue_terms()
-            .values()
+            .all_structural_venue_terms()
             .filter(|term| matches!(term.rule, VenueTermRule::SharedBookMirror(_)))
             .map(|term| term.origin.as_str())
             .collect();
@@ -455,7 +454,10 @@ impl LiquidityInventory {
                 .iter()
                 .filter(|cell| cell.book.is_some())
                 .map(|cell| cell.origin.clone())
-                .chain(view.venue_terms().keys().map(|(o, _)| o.clone()))
+                .chain(
+                    view.all_structural_venue_terms()
+                        .map(|term| term.origin.clone()),
+                )
                 .collect(),
         };
         let mut resources: BTreeMap<NativeRouteKey, PendingResource> = BTreeMap::new();
