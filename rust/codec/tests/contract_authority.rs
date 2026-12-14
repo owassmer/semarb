@@ -265,12 +265,20 @@ fn ordinary_expiration_and_earlier_actual_closure_are_both_retained() {
     ));
 }
 
+/// The lifecycle messages state a market's schedule, bands, rules and strike, and its event's
+/// series. They state no market type, so the binary settlement term, which the market type
+/// selects, comes into force when the catalogue states it. Here that is a catalogue record
+/// for the recorded market stating its market_type, as GET /markets states it.
 #[test]
 fn lifecycle_declaration_supplies_the_same_economic_inputs_as_the_catalogue() {
     let mut view = View::new();
     publish(&mut view, "kalshi");
+    let mut ticker = String::new();
     for file in ["lifecycle_event_lifecycle", "lifecycle_created"] {
         let frame = payload(&format!("kalshi/{file}.json"));
+        if let Some(market) = frame["msg"]["market_ticker"].as_str() {
+            ticker = market.to_owned();
+        }
         ingest(
             &mut view,
             "kalshi",
@@ -278,6 +286,8 @@ fn lifecycle_declaration_supplies_the_same_economic_inputs_as_the_catalogue() {
             &serde_json::to_vec(&frame).unwrap(),
         );
     }
+    let catalogue = serde_json::json!({"market": {"ticker": ticker, "market_type": "binary"}});
+    ingest(&mut view, "kalshi", "rest/markets", &serde_json::to_vec(&catalogue).unwrap());
     let listing = view.resolved_listings().next().unwrap();
     let (_, spec) = view.public_spec(&listing).unwrap().unwrap();
     assert!(spec.full_payout == Some(exact::num::Q::one()));

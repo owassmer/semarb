@@ -73,6 +73,12 @@ enum Encoding {
     Asset,
     /// A name as the token writes it: a string's text, or a number as written.
     Name,
+    /// A value of any shape, kept as its tokens say under the declared name: each leaf under its
+    /// path from it.
+    Tree,
+    /// The asset a figure is in, by its code, stated by the figure's token being there: the unit
+    /// the venue's schema gives that field.
+    Denomination(String),
     /// The text of a source in this registry, named by the record's subject.
     Text(String),
     Agreement(String),
@@ -90,6 +96,7 @@ fn encoding(stated: &Value) -> Result<Encoding, String> {
             "unix_millis" => Ok(Encoding::UnixMillis),
             "asset" => Ok(Encoding::Asset),
             "name" => Ok(Encoding::Name),
+            "tree" => Ok(Encoding::Tree),
             _ => Err(format!("unknown encoding {name:?}")),
         };
     }
@@ -103,6 +110,7 @@ fn encoding(stated: &Value) -> Result<Encoding, String> {
         Some(("agreement", registry)) => Ok(Encoding::Agreement(registry.to_owned())),
         Some(("quantity", registry)) => Ok(Encoding::Quantity(registry.to_owned())),
         Some(("source", registry)) => Ok(Encoding::Source(registry.to_owned())),
+        Some(("denomination", code)) => Ok(Encoding::Denomination(code.to_owned())),
         Some(_) | None => Err(format!("unknown encoding {stated}")),
     }
 }
@@ -151,13 +159,84 @@ fn field(stated: &Value) -> Result<(Vec<Step>, Field), String> {
 struct Shape {
     members: BTreeMap<String, Shape>,
     each: Option<Box<Shape>>,
-    field: Option<Field>,
+    /// The parameters this place's token states; one token can state several, as a figure and
+    /// the unit its schema gives it.
+    fields: Vec<Field>,
     /// The slot of the declared event this place fills, and how its token encodes the value.
     slot: Option<(String, Encoding)>,
     /// The decimal slots this place's token is an addend of, each with its place in the sum.
     addends: Vec<(String, usize)>,
+    /// The parameters this place's tokens are reduced into, across the arrays on the way.
+    reductions: Vec<String>,
+    /// The slots of events attached to the record that this place's token fills.
+    attached: Vec<(String, String, Attached)>,
     withheld: bool,
 }
+
+/// How a token fills a slot of an event attached to a record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Attached {
+    /// Read as the token encodes it.
+    Read(Encoding),
+    /// The token's text names one of the slot's values by a declared table; a token the table
+    /// does not name fills nothing.
+    Map(Vec<(String, String)>),
+    /// A value as the venue writes it, with the decimal it writes where it writes one.
+    Stated,
+}
+
+/// The kind of value a slot of an attached event holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AttachedType {
+    Decimal,
+    Instant,
+    Name,
+    Stated,
+    /// One of these named values, by a declared table over the token's text.
+    Map(&'static [&'static str]),
+    /// One of these named values, stated by the declaration.
+    Constant(&'static [&'static str]),
+}
+
+/// The events a record of a listing can state beside it, each with its slots and whether the
+/// event is stated without that slot filled. Every slot is stated in the declaration, as a path,
+/// a table, a constant, or "none" where the event can be stated without it.
+/// One slot of an attached event: its name, its kind of value, and whether the event is stated
+/// only with it filled.
+type AttachedSlot = (&'static str, AttachedType, bool);
+
+const ATTACHED: &[(&str, &[AttachedSlot])] = &[
+    (
+        "lifecycle",
+        &[
+            (
+                "kind",
+                AttachedType::Map(&[
+                    "created",
+                    "activated",
+                    "halted",
+                    "resumed",
+                    "closed",
+                    "finalized",
+                    "corporate_action",
+                ]),
+                true,
+            ),
+            ("detail", AttachedType::Name, false),
+            ("effective_at", AttachedType::Instant, false),
+        ],
+    ),
+    (
+        "determination",
+        &[
+            ("value", AttachedType::Decimal, true),
+            ("preliminary", AttachedType::Map(&["true", "false"]), true),
+            ("label", AttachedType::Name, false),
+            ("stated_underlying", AttachedType::Stated, false),
+            ("unit", AttachedType::Constant(&["usd_per_contract"]), true),
+        ],
+    ),
+];
 
 /// The kind of value a slot of a typed event holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,6 +263,8 @@ impl SlotType {
                 | Encoding::UnixMillis
                 | Encoding::Asset
                 | Encoding::Name
+                | Encoding::Tree
+                | Encoding::Denomination(_)
                 | Encoding::Text(_)
                 | Encoding::Agreement(_)
                 | Encoding::Quantity(_)
@@ -220,11 +301,19 @@ impl Shape {
         node
     }
 
-    /// A place is one thing: typed, a slot, withheld, an object of declared members, or an array.
+    /// A place is one thing: a leaf that is read, withheld, an object of declared members, or
+    /// an array. A leaf is a field or a slot (never both), and may also be an addend of a sum,
+    /// reduced into a parameter, or fill slots of attached events.
     fn check(&self, place: &str) -> Result<(), String> {
-        // An addend of a sum may also fill a slot of its own; it is never also a field.
-        let ways = usize::from(self.field.is_some())
-            + usize::from(self.slot.is_some() || !self.addends.is_empty())
+        if !self.fields.is_empty() && (self.slot.is_some() || !self.addends.is_empty()) {
+            return Err(format!("{place} is both a field and a slot"));
+        }
+        let leaf = !self.fields.is_empty()
+            || self.slot.is_some()
+            || !self.addends.is_empty()
+            || !self.reductions.is_empty()
+            || !self.attached.is_empty();
+        let ways = usize::from(leaf)
             + usize::from(self.withheld)
             + usize::from(!self.members.is_empty())
             + usize::from(self.each.is_some());
@@ -267,6 +356,8 @@ struct Record {
     /// event has none.
     subject: Option<(String, String)>,
     shape: Shape,
+    /// Slots of attached events the declaration states, by event, slot and value.
+    attached_constants: Vec<(String, String, String)>,
 }
 
 /// A declaration's citation of the passages that define what it states: each a document by
@@ -328,6 +419,7 @@ fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Recor
                 | "constituting_source"
                 | "whole"
                 | "slots"
+                | "events"
                 | "provenance"
                 | "fields"
                 | "withheld"
@@ -465,12 +557,120 @@ fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Recor
         }
     };
     for stated in map.get("fields").and_then(Value::as_array).ok_or("no fields")? {
+        let within = |why: &str| format!("field {stated}: {why}");
+        if let Some(reduce) = stated.get("reduce") {
+            // The coarsest of the values at a place under arrays: the step every one of them
+            // divides, held to that when read.
+            let at = path(stated.get("at").and_then(Value::as_str).ok_or(within("no path"))?)?;
+            let states = stated.get("states").and_then(Value::as_str).ok_or(within("states no name"))?;
+            if reduce.as_str() != Some("coarsest")
+                || stated.get("as").and_then(Value::as_str) != Some("decimal")
+                || !at.iter().any(|step| match step {
+                    Step::Each => true,
+                    Step::Member(_) => false,
+                })
+            {
+                return Err(within("a reduction is \"coarsest\" of decimals under an array"));
+            }
+            shape.at(&at).reductions.push(states.to_owned());
+            continue;
+        }
         let (at, field) = field(stated)?;
         let node = shape.at(&at);
-        if node.field.is_some() {
+        if node.fields.iter().any(|known| known.states == field.states) {
             return Err(format!("a field is declared twice: {stated}"));
         }
-        node.field = Some(field);
+        node.fields.push(field);
+    }
+    let mut attached_constants = Vec::new();
+    if let Some(events) = map.get("events") {
+        let events = events.as_object().ok_or("events is not a map")?;
+        if !matches!(declares, Declares::Listing { .. }) {
+            return Err("only a listing states attached events".into());
+        }
+        for (event, slots) in events {
+            let (_, table) = ATTACHED
+                .iter()
+                .find(|(name, _)| name == event)
+                .ok_or(format!("no attached event {event:?}"))?;
+            let slots = slots.as_object().ok_or(format!("{event}: slots are not a map"))?;
+            if let Some(unknown) = slots.keys().find(|slot| !table.iter().any(|(name, _, _)| name == slot)) {
+                return Err(format!("{event} has no slot {unknown:?}"));
+            }
+            for (slot, kind, required) in *table {
+                let within = |why: &str| format!("{event}.{slot}: {why}");
+                let stated = slots.get(*slot).ok_or(within("not stated"))?;
+                if stated.as_str() == Some("none") {
+                    if *required {
+                        return Err(within("the event is not stated without it"));
+                    }
+                    continue;
+                }
+                let stated = stated.as_object().ok_or(within("not a slot statement"))?;
+                for key in stated.keys() {
+                    if !matches!(key.as_str(), "at" | "as" | "map" | "value") {
+                        return Err(within(&format!("unknown member {key:?}")));
+                    }
+                }
+                let at = match stated.get("at") {
+                    Some(at) => Some(path(at.as_str().ok_or(within("a path is text"))?)?),
+                    None => None,
+                };
+                let how = match (kind, at.as_ref(), stated.get("as"), stated.get("map"), stated.get("value")) {
+                    (AttachedType::Constant(values), None, None, None, Some(Value::String(value))) => {
+                        if !values.contains(&value.as_str()) {
+                            return Err(within(&format!("no value {value:?}")));
+                        }
+                        attached_constants.push((event.clone(), (*slot).to_owned(), value.clone()));
+                        continue;
+                    }
+                    (AttachedType::Map(values), Some(_), None, Some(Value::Object(table)), None) => {
+                        let mut pairs = Vec::new();
+                        for (token, value) in table {
+                            let value = value.as_str().ok_or(within("a table names values by text"))?;
+                            if !values.contains(&value) {
+                                return Err(within(&format!("no value {value:?}")));
+                            }
+                            pairs.push((token.clone(), value.to_owned()));
+                        }
+                        Attached::Map(pairs)
+                    }
+                    (AttachedType::Stated, Some(_), Some(Value::String(stated)), None, None) if stated == "stated" => {
+                        Attached::Stated
+                    }
+                    (AttachedType::Decimal | AttachedType::Instant | AttachedType::Name, Some(_), Some(encoded), None, None) => {
+                        let encoding = encoding(encoded).map_err(|why| within(&why))?;
+                        let reads = matches!(
+                            (kind, &encoding),
+                            (AttachedType::Decimal, Encoding::Decimal)
+                                | (
+                                    AttachedType::Instant,
+                                    Encoding::Rfc3339 | Encoding::UnixSeconds | Encoding::UnixMillis
+                                )
+                                | (AttachedType::Name, Encoding::Name)
+                        );
+                        if !reads {
+                            return Err(within("its encoding does not give the slot's kind of value"));
+                        }
+                        Attached::Read(encoding)
+                    }
+                    (
+                        AttachedType::Decimal
+                        | AttachedType::Instant
+                        | AttachedType::Name
+                        | AttachedType::Stated
+                        | AttachedType::Map(_)
+                        | AttachedType::Constant(_),
+                        _,
+                        _,
+                        _,
+                        _,
+                    ) => return Err(within("not stated the way this slot is")),
+                };
+                let at = at.ok_or(within("no path"))?;
+                shape.at(&at).attached.push((event.clone(), (*slot).to_owned(), how));
+            }
+        }
     }
     if let Some(withheld) = map.get("withheld") {
         for stated in withheld.as_array().ok_or("withheld is not a list")? {
@@ -486,6 +686,7 @@ fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Recor
         declares,
         subject,
         shape,
+        attached_constants,
     })
 }
 
@@ -525,6 +726,8 @@ fn read_field(out: &mut String, pad: &str, field: &Field, name: &str, var: &str)
         Encoding::Asset => format!("st.asset({name}, {var});"),
         // field() refuses a field encoded as a name; were one to reach here, the build stops.
         Encoding::Name => "compile_error!(\"a field is not encoded as a name\");".to_owned(),
+        Encoding::Tree => format!("st.unlisted({name}, {var});"),
+        Encoding::Denomination(code) => format!("st.denomination({name}, {}, {var});", lit(code)),
         Encoding::Text(registry) => format!("st.text({name}, {}, {var});", lit(registry)),
         Encoding::Agreement(registry) => {
             format!("st.agreement({name}, {}, {var});", lit(registry))
@@ -558,15 +761,53 @@ fn read_shape(
     if shape.withheld {
         return;
     }
-    if let Some(field) = &shape.field {
-        let name = name_expr(field.states.as_deref(), place, indices);
-        read_field(out, &pad, field, &name, var);
-        return;
-    }
     for (slot, index) in &shape.addends {
         let _ = writeln!(out, "{pad}st.addend_decimal({}, {index}, {var})?;", lit(slot));
     }
-    if !shape.addends.is_empty() && shape.slot.is_none() {
+    for states in &shape.reductions {
+        let _ = writeln!(out, "{pad}st.reduce_coarsest({}, {var})?;", lit(states));
+    }
+    for (event, slot, how) in &shape.attached {
+        let (event, slot) = (lit(event), lit(slot));
+        let line = match how {
+            Attached::Read(Encoding::Decimal) => format!("st.event_decimal({event}, {slot}, {var})?;"),
+            Attached::Read(Encoding::Rfc3339) => format!("st.event_rfc3339({event}, {slot}, {var})?;"),
+            Attached::Read(Encoding::UnixSeconds) => {
+                format!("st.event_unix_seconds({event}, {slot}, {var})?;")
+            }
+            Attached::Read(Encoding::UnixMillis) => {
+                format!("st.event_unix_millis({event}, {slot}, {var})?;")
+            }
+            Attached::Read(Encoding::Name) => format!("st.event_name({event}, {slot}, {var})?;"),
+            Attached::Stated => format!("st.event_stated({event}, {slot}, {var});"),
+            Attached::Map(pairs) => {
+                let table = pairs
+                    .iter()
+                    .map(|(token, value)| format!("({}, {})", lit(token), lit(value)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("st.event_mapped({event}, {slot}, {var}, &[{table}]);")
+            }
+            // record() admits only the encodings an attached slot's kind reads; were another
+            // to reach here, the build stops.
+            Attached::Read(
+                Encoding::Flag
+                | Encoding::Asset
+                | Encoding::Tree
+                | Encoding::Denomination(_)
+                | Encoding::Text(_)
+                | Encoding::Agreement(_)
+                | Encoding::Quantity(_)
+                | Encoding::Source(_),
+            ) => "compile_error!(\"an attached slot is not read from this encoding\");".to_owned(),
+        };
+        let _ = writeln!(out, "{pad}{line}");
+    }
+    if !shape.fields.is_empty() {
+        for field in &shape.fields {
+            let name = name_expr(field.states.as_deref(), place, indices);
+            read_field(out, &pad, field, &name, var);
+        }
         return;
     }
     if let Some((slot, encoding)) = &shape.slot {
@@ -580,6 +821,8 @@ fn read_shape(
             // record() admits only the encodings a slot's kind reads; were another to reach
             // here, the build stops.
             Encoding::Flag
+            | Encoding::Tree
+            | Encoding::Denomination(_)
             | Encoding::Text(_)
             | Encoding::Agreement(_)
             | Encoding::Quantity(_)
@@ -589,6 +832,10 @@ fn read_shape(
             }
         };
         let _ = writeln!(out, "{pad}st.{read}({}, {var})?;", lit(slot));
+        return;
+    }
+    if shape.members.is_empty() && shape.each.is_none() {
+        // A leaf read only as an addend, a reduction or an attached slot.
         return;
     }
     let here = name_expr(None, place, indices);
@@ -694,6 +941,9 @@ fn write_record(out: &mut String, record: &Record) {
         for (slot, addends) in sums {
             let _ = writeln!(out, "    st.sum_of({}, {addends});", lit(slot));
         }
+    }
+    for (event, slot, value) in &record.attached_constants {
+        let _ = writeln!(out, "    st.event_constant({}, {}, {});", lit(event), lit(slot), lit(value));
     }
     read_shape(out, 1, &record.shape, "r", &[], 0);
     let _ = writeln!(out, "    Ok(st)");

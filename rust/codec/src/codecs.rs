@@ -930,7 +930,9 @@ mod tests {
             .expect("declared");
         assert_eq!(
             codecs.reader("kalshi-archive", "rest/markets").expect("bound").0,
-            Reader::Kalshi(kalshi::Reader::MarketsOrEvents)
+            Reader::Declared(
+                message::Message::named("kalshi.markets_or_events").expect("declared message")
+            )
         );
         let (reader, city) = codecs.reader("kalshi-archive", "rest/weather/miami").expect("bound");
         assert_eq!((reader, city), (Reader::Kalshi(kalshi::Reader::WeatherIndex), Some("miami")));

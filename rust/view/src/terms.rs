@@ -1026,8 +1026,8 @@ pub fn scope_specificity(
     Some(scope.when.len())
 }
 
-/// Build the exact matching context from a resolved listing's symbolic `Quantity` parameters plus
-/// explicit caller/order tags and `listing_code`.
+/// Build the exact matching context from a resolved listing's symbolic parameters (quantities and
+/// flags) plus explicit caller/order tags and `listing_code`.
 pub fn build_term_context(
     listing_code: &str,
     listing: Option<&Listing>,
@@ -1037,11 +1037,22 @@ pub fn build_term_context(
     ctx.insert("listing_code".to_owned(), listing_code.to_owned());
     if let Some(l) = listing {
         for p in &l.params {
-            if let ParamValue::Quantity { quantity } = &p.value {
-                let k = String::from_utf8_lossy(p.quantity.id().code()).into_owned();
-                let v = String::from_utf8_lossy(quantity.id().code()).into_owned();
-                ctx.insert(k, v);
-            }
+            // A listing's symbolic values are the ones a term's scope can name: a quantity by its
+            // code, and a flag as true or false.
+            let value = match &p.value {
+                ParamValue::Quantity { quantity } => {
+                    String::from_utf8_lossy(quantity.id().code()).into_owned()
+                }
+                ParamValue::Flag { value } => value.to_string(),
+                ParamValue::Scalar { .. }
+                | ParamValue::Instant { .. }
+                | ParamValue::Asset { .. }
+                | ParamValue::Legs { .. }
+                | ParamValue::Agreement { .. }
+                | ParamValue::Source { .. }
+                | ParamValue::Inline { .. } => continue,
+            };
+            ctx.insert(String::from_utf8_lossy(p.quantity.id().code()).into_owned(), value);
         }
     }
     for (k, v) in extra_tags {

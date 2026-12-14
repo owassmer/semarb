@@ -19,10 +19,10 @@ pub mod scan;
 
 use exact::instant::UtcInstant;
 use exact::name::{Agreement, Asset, Quantity, Scoped, Source};
-use exact::num::Q;
+use exact::num::{Cmp, Part, Q, Sign};
 use exact::schema::{Param, ParamValue};
 use exact::text::Text;
-use view::Event;
+use view::{Event, LifecycleKind, StatedValue};
 
 use crate::num;
 use crate::DecodeError;
@@ -64,6 +64,32 @@ pub struct Cited {
 /// The addends of a decimal slot stated as a sum: each as the record states it, in the order
 /// the declaration lists them, with the token it was read from.
 type Addends = Vec<Option<(Q, Span)>>;
+
+/// The value one slot of an event attached to a listing holds.
+#[derive(Clone, PartialEq, Eq)]
+enum AttachedValue {
+    Decimal(Q),
+    Instant(UtcInstant),
+    Name(String),
+    /// One of the slot's values by its declared name: from a table over a token, or stated by
+    /// the declaration.
+    Named(&'static str),
+    Stated(StatedValue),
+}
+
+/// The lifecycle kind a declaration names.
+fn lifecycle_kind(name: &str) -> Option<LifecycleKind> {
+    Some(match name {
+        "created" => LifecycleKind::Created,
+        "activated" => LifecycleKind::Activated,
+        "halted" => LifecycleKind::Halted,
+        "resumed" => LifecycleKind::Resumed,
+        "closed" => LifecycleKind::Closed,
+        "finalized" => LifecycleKind::Finalized,
+        "corporate_action" => LifecycleKind::CorporateAction,
+        _ => return None,
+    })
+}
 
 /// The value one slot of a typed event holds.
 #[derive(Clone, PartialEq, Eq)]
@@ -120,6 +146,10 @@ pub struct Statement<'f> {
     slots: Vec<(&'static str, SlotValue, Option<Span>)>,
     /// The decimal slots the record states as a sum of fields.
     sums: Vec<(&'static str, Addends)>,
+    /// The values each reduced parameter is the coarsest of, with their tokens.
+    reductions: Vec<(&'static str, Vec<(Q, Span)>)>,
+    /// The slots of events attached to a listing, as the record fills them.
+    attached: Vec<(&'static str, &'static str, AttachedValue, Option<Span>)>,
 }
 
 impl<'f> Statement<'f> {
@@ -148,6 +178,8 @@ impl<'f> Statement<'f> {
             spans: Vec::new(),
             slots: Vec::new(),
             sums: Vec::new(),
+            reductions: Vec::new(),
+            attached: Vec::new(),
         })
     }
 
@@ -163,7 +195,344 @@ impl<'f> Statement<'f> {
             spans: Vec::new(),
             slots: Vec::new(),
             sums: Vec::new(),
+            reductions: Vec::new(),
+            attached: Vec::new(),
         }
+    }
+
+    /// The asset a figure is in, stated by the figure's token being there: the unit the venue's
+    /// schema gives the field. A null or empty token states no figure and no unit.
+    pub fn denomination(&mut self, name: &str, code: &str, value: Value<'_>) {
+        let stated = match value.kind() {
+            Kind::Number => true,
+            Kind::String => stated_text(value).is_some(),
+            Kind::Null | Kind::Object | Kind::Array | Kind::Flag(_) => false,
+        };
+        if stated {
+            self.push(name, ParamValue::Asset { asset: num::asset(code) }, value);
+        }
+    }
+
+    /// One of the values reduced into `name`, a positive decimal.
+    pub fn reduce_coarsest(&mut self, name: &'static str, value: Value<'_>) -> Result<(), DecodeError> {
+        if value.is_null() {
+            return Ok(());
+        }
+        let q = decimal(value)
+            .filter(Q::is_positive)
+            .ok_or_else(|| self.refused(format!("states a value of {name} as {}", value.written())))?;
+        match self.reductions.iter_mut().find(|(reduced, _)| *reduced == name) {
+            Some((_, values)) => values.push((q, value.span())),
+            None => self.reductions.push((name, vec![(q, value.span())])),
+        }
+        Ok(())
+    }
+
+    /// Each reduction as the parameter it states: the coarsest of its values, which every one of
+    /// them divides, citing every token it was read from. Values of which no one is a multiple
+    /// of all the others state no common step, and the record is refused.
+    fn reduce(&mut self) -> Result<(), DecodeError> {
+        for (name, values) in std::mem::take(&mut self.reductions) {
+            let mut coarsest: Option<&Q> = None;
+            for (q, _) in &values {
+                coarsest = match coarsest {
+                    Some(c) if !matches!(q.compare(c), Cmp::Greater) => Some(c),
+                    Some(_) | None => Some(q),
+                };
+            }
+            let Some(coarsest) = coarsest.cloned() else {
+                continue;
+            };
+            for (q, _) in &values {
+                let divides = match q {
+                    Q::Of { sign: Sign::Pos, size } => {
+                        matches!(coarsest.over(Sign::Pos, size).floored().part, Part::Whole)
+                    }
+                    Q::Of { sign: Sign::Neg, .. } | Q::Zero => false,
+                };
+                if !divides {
+                    return Err(self.refused(format!(
+                        "states values of {name} of which none is a multiple of all the others"
+                    )));
+                }
+            }
+            self.params.push(Param { quantity: term(name), value: ParamValue::Scalar { value: coarsest } });
+            self.spans.push(values.iter().map(|(_, at)| *at).collect());
+        }
+        Ok(())
+    }
+
+    fn attach(&mut self, event: &'static str, slot: &'static str, value: AttachedValue, at: Option<Span>) {
+        self.attached.push((event, slot, value, at));
+    }
+
+    /// A slot of an attached event, read as a decimal. A null fills nothing.
+    pub fn event_decimal(
+        &mut self,
+        event: &'static str,
+        slot: &'static str,
+        value: Value<'_>,
+    ) -> Result<(), DecodeError> {
+        if value.is_null() {
+            return Ok(());
+        }
+        let q = decimal(value)
+            .ok_or_else(|| self.refused(format!("states {event} {slot} as {}", value.written())))?;
+        self.attach(event, slot, AttachedValue::Decimal(q), Some(value.span()));
+        Ok(())
+    }
+
+    fn event_instant(
+        &mut self,
+        event: &'static str,
+        slot: &'static str,
+        value: Value<'_>,
+        read: Option<UtcInstant>,
+    ) -> Result<(), DecodeError> {
+        if value.is_null() {
+            return Ok(());
+        }
+        let instant =
+            read.ok_or_else(|| self.refused(format!("states {event} {slot} as {}", value.written())))?;
+        self.attach(event, slot, AttachedValue::Instant(instant), Some(value.span()));
+        Ok(())
+    }
+
+    /// A slot of an attached event, read as an RFC 3339 instant on the venue's clock.
+    pub fn event_rfc3339(
+        &mut self,
+        event: &'static str,
+        slot: &'static str,
+        value: Value<'_>,
+    ) -> Result<(), DecodeError> {
+        let read = stated_text(value).and_then(|text| num::parse_rfc3339(self.venue, &text));
+        self.event_instant(event, slot, value, read)
+    }
+
+    /// A slot of an attached event, read as whole seconds since the Unix epoch.
+    pub fn event_unix_seconds(
+        &mut self,
+        event: &'static str,
+        slot: &'static str,
+        value: Value<'_>,
+    ) -> Result<(), DecodeError> {
+        let read = match value.number().map(str::parse::<i64>) {
+            Some(Ok(seconds)) => Some(num::unix_secs_instant(self.venue, seconds)),
+            Some(Err(_)) | None => None,
+        };
+        self.event_instant(event, slot, value, read)
+    }
+
+    /// A slot of an attached event, read as whole milliseconds since the Unix epoch.
+    pub fn event_unix_millis(
+        &mut self,
+        event: &'static str,
+        slot: &'static str,
+        value: Value<'_>,
+    ) -> Result<(), DecodeError> {
+        let read = match value.number().map(str::parse::<i64>) {
+            Some(Ok(millis)) => Some(num::unix_millis_instant(self.venue, millis)),
+            Some(Err(_)) | None => None,
+        };
+        self.event_instant(event, slot, value, read)
+    }
+
+    /// A slot of an attached event, read as a name: a string's text, or a number as written.
+    pub fn event_name(
+        &mut self,
+        event: &'static str,
+        slot: &'static str,
+        value: Value<'_>,
+    ) -> Result<(), DecodeError> {
+        let name = match value.kind() {
+            Kind::Null => return Ok(()),
+            Kind::Number => value.written().to_owned(),
+            Kind::String => match stated_text(value) {
+                Some(text) => text.into_owned(),
+                None => return Ok(()),
+            },
+            Kind::Object | Kind::Array | Kind::Flag(_) => {
+                return Err(self.refused(format!("states {event} {slot} as {}", value.written())))
+            }
+        };
+        self.attach(event, slot, AttachedValue::Name(name), Some(value.span()));
+        Ok(())
+    }
+
+    /// A slot of an attached event that holds a value as the venue writes it, with the decimal
+    /// it writes where it writes one. An empty text states nothing.
+    pub fn event_stated(&mut self, event: &'static str, slot: &'static str, value: Value<'_>) {
+        let text = match value.kind() {
+            Kind::String => match value.text() {
+                Some(text) => text.into_owned(),
+                None => return,
+            },
+            Kind::Number => value.written().to_owned(),
+            Kind::Null | Kind::Object | Kind::Array | Kind::Flag(_) => return,
+        };
+        let written = text.trim();
+        if written.is_empty() {
+            return;
+        }
+        let stated = StatedValue { value: num::read_q(written.as_bytes()), text };
+        self.attach(event, slot, AttachedValue::Stated(stated), Some(value.span()));
+    }
+
+    /// A slot of an attached event that a declared table names by the token's text, whole. A
+    /// token the table does not name fills nothing.
+    pub fn event_mapped(
+        &mut self,
+        event: &'static str,
+        slot: &'static str,
+        value: Value<'_>,
+        table: &[(&str, &'static str)],
+    ) {
+        let Some(text) = value.text() else {
+            return;
+        };
+        if let Some((_, named)) = table.iter().find(|(token, _)| *token == &*text) {
+            self.attach(event, slot, AttachedValue::Named(named), Some(value.span()));
+        }
+    }
+
+    /// A slot of an attached event the declaration states.
+    pub fn event_constant(&mut self, event: &'static str, slot: &'static str, value: &'static str) {
+        self.attach(event, slot, AttachedValue::Named(value), None);
+    }
+
+    fn take_attached(&mut self, event: &str, slot: &str) -> Option<AttachedValue> {
+        let at = self.attached.iter().position(|(e, s, _, _)| *e == event && *s == slot)?;
+        Some(self.attached.remove(at).2)
+    }
+
+    fn attached_cited(&self, event: &str) -> Cited {
+        Cited {
+            origin: self.frame.origin.to_owned(),
+            channel: self.frame.channel.to_owned(),
+            venue: self.venue,
+            spans: Vec::new(),
+            slots: self
+                .attached
+                .iter()
+                .filter(|(e, _, _, _)| *e == event)
+                .filter_map(|(_, slot, _, at)| at.map(|at| (*slot, at)))
+                .collect(),
+        }
+    }
+
+    /// The lifecycle signal a listing's record states beside it, where its kind is stated.
+    fn lifecycle(&mut self, listing: &Agreement, out: &mut Stated) -> Result<(), DecodeError> {
+        let cited = self.attached_cited("lifecycle");
+        let kind = match self.take_attached("lifecycle", "kind") {
+            None => return Ok(()),
+            Some(AttachedValue::Named(name)) => lifecycle_kind(name)
+                .ok_or_else(|| self.refused(format!("names no lifecycle kind {name:?}")))?,
+            Some(
+                AttachedValue::Decimal(_)
+                | AttachedValue::Instant(_)
+                | AttachedValue::Name(_)
+                | AttachedValue::Stated(_),
+            ) => return Err(self.refused("fills a lifecycle kind with another kind of value".into())),
+        };
+        let detail = match self.take_attached("lifecycle", "detail") {
+            Some(AttachedValue::Name(text)) => text,
+            None => String::new(),
+            Some(
+                AttachedValue::Decimal(_)
+                | AttachedValue::Instant(_)
+                | AttachedValue::Named(_)
+                | AttachedValue::Stated(_),
+            ) => return Err(self.refused("fills a lifecycle detail with another kind of value".into())),
+        };
+        let effective_at = match self.take_attached("lifecycle", "effective_at") {
+            Some(AttachedValue::Instant(instant)) => Some(instant),
+            None => None,
+            Some(
+                AttachedValue::Decimal(_)
+                | AttachedValue::Name(_)
+                | AttachedValue::Named(_)
+                | AttachedValue::Stated(_),
+            ) => return Err(self.refused("fills a lifecycle instant with another kind of value".into())),
+        };
+        out.cited.push(cited);
+        out.events.push(Event::LifecycleSignal {
+            origin: self.venue.to_owned(),
+            target: listing.clone(),
+            kind,
+            detail,
+            effective_at,
+        });
+        Ok(())
+    }
+
+    /// The determination a listing's record states beside it, where it states both the value
+    /// and whether it is preliminary.
+    fn determination(&mut self, listing: &Agreement, out: &mut Stated) -> Result<(), DecodeError> {
+        let cited = self.attached_cited("determination");
+        let value = match self.take_attached("determination", "value") {
+            None => return Ok(()),
+            Some(AttachedValue::Decimal(q)) => q,
+            Some(
+                AttachedValue::Instant(_)
+                | AttachedValue::Name(_)
+                | AttachedValue::Named(_)
+                | AttachedValue::Stated(_),
+            ) => return Err(self.refused("fills a determination with another kind of value".into())),
+        };
+        let preliminary = match self.take_attached("determination", "preliminary") {
+            None => return Ok(()),
+            Some(AttachedValue::Named("true")) => true,
+            Some(AttachedValue::Named("false")) => false,
+            Some(
+                AttachedValue::Named(_)
+                | AttachedValue::Decimal(_)
+                | AttachedValue::Instant(_)
+                | AttachedValue::Name(_)
+                | AttachedValue::Stated(_),
+            ) => return Err(self.refused("states whether a determination is preliminary otherwise".into())),
+        };
+        let unit = match self.take_attached("determination", "unit") {
+            Some(AttachedValue::Named("usd_per_contract")) => num::usd_per_contract(),
+            None
+            | Some(
+                AttachedValue::Named(_)
+                | AttachedValue::Decimal(_)
+                | AttachedValue::Instant(_)
+                | AttachedValue::Name(_)
+                | AttachedValue::Stated(_),
+            ) => return Err(self.refused("states a determination in no unit it names".into())),
+        };
+        let label = match self.take_attached("determination", "label") {
+            Some(AttachedValue::Name(text)) => text,
+            None => String::new(),
+            Some(
+                AttachedValue::Decimal(_)
+                | AttachedValue::Instant(_)
+                | AttachedValue::Named(_)
+                | AttachedValue::Stated(_),
+            ) => return Err(self.refused("fills a determination label with another kind of value".into())),
+        };
+        let stated_underlying = match self.take_attached("determination", "stated_underlying") {
+            Some(AttachedValue::Stated(stated)) => Some(stated),
+            None => None,
+            Some(
+                AttachedValue::Decimal(_)
+                | AttachedValue::Instant(_)
+                | AttachedValue::Name(_)
+                | AttachedValue::Named(_),
+            ) => return Err(self.refused("fills a stated underlying with another kind of value".into())),
+        };
+        out.cited.push(cited);
+        out.events.push(Event::Determination {
+            listing: listing.clone(),
+            value,
+            unit,
+            basis: None,
+            label,
+            preliminary,
+            stated_underlying,
+        });
+        Ok(())
     }
 
     /// A decimal slot the declaration states as the sum of `addends` fields of the record.
@@ -522,19 +891,22 @@ impl<'f> Statement<'f> {
     /// End the statement as the declaration of a listing constituted by the source `code` of
     /// `registry`.
     pub fn listing(mut self, registry: &str, code: &str, out: &mut Stated) -> Result<(), DecodeError> {
+        self.reduce()?;
         let listing = self.subject()?;
         out.cited.push(self.cited());
         out.events.push(Event::ListingDeclared {
-            listing,
+            listing: listing.clone(),
             constituting_source: Source::of(Scoped::of(registry.as_bytes(), code.as_bytes())),
-            params: self.params,
+            params: std::mem::take(&mut self.params),
             legs: Vec::new(),
         });
-        Ok(())
+        self.lifecycle(&listing, out)?;
+        self.determination(&listing, out)
     }
 
     /// End the statement as terms of an agreement that listings are under.
     pub fn agreement_terms(mut self, out: &mut Stated) -> Result<(), DecodeError> {
+        self.reduce()?;
         let agreement = self.subject()?;
         out.cited.push(self.cited());
         out.events.push(Event::AgreementTerms { agreement, params: self.params });
@@ -545,6 +917,7 @@ impl<'f> Statement<'f> {
     /// `whole` where the record is the venue's whole statement of that scope, so that a
     /// quantity it no longer states is withdrawn.
     pub fn account_terms(mut self, whole: bool, out: &mut Stated) -> Result<(), DecodeError> {
+        self.reduce()?;
         let scope = self.subject()?;
         out.cited.push(self.cited());
         out.events.push(Event::AccountTerms {
@@ -560,6 +933,7 @@ impl<'f> Statement<'f> {
     /// End the statement as an attestation of the frame's account's balance in one asset, from
     /// the slots the record filled. A balance names its asset.
     pub fn balance(mut self, out: &mut Stated) -> Result<(), DecodeError> {
+        self.reduce()?;
         let cited = self.cited();
         let asset = match self.take("asset") {
             Some(SlotValue::Asset(asset)) => asset,

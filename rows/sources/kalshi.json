@@ -133,6 +133,20 @@
       "provenance": [
         {"doc_key": "kalshi_openapi", "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3", "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml", "from": "    Market:", "through": "x-omitempty: false"}
       ],
+      "events": {
+        "lifecycle": {
+          "kind": {"at": "$.status", "map": {"finalized": "finalized", "settled": "finalized", "closed": "closed", "halted": "halted", "paused": "halted"}},
+          "detail": {"at": "$.result", "as": "name"},
+          "effective_at": {"at": "$.settlement_ts", "as": "rfc3339"}
+        },
+        "determination": {
+          "value": {"at": "$.settlement_value_dollars", "as": "decimal"},
+          "preliminary": {"at": "$.status", "map": {"determined": "true", "finalized": "false", "settled": "false"}},
+          "label": {"at": "$.result", "as": "name"},
+          "stated_underlying": {"at": "$.expiration_value", "as": "stated"},
+          "unit": {"value": "usd_per_contract"}
+        }
+      },
       "fields": [
         {"at": "$.event_ticker", "states": "event", "as": {"agreement": "kalshi event"}},
         {"at": "$.exchange_index", "states": "exchange_index", "as": "decimal"},
@@ -142,6 +156,7 @@
         {"at": "$.floor_strike", "states": "floor strike", "as": "decimal"},
         {"at": "$.cap_strike", "states": "cap strike", "as": "decimal"},
         {"at": "$.notional_value_dollars", "states": "notional value", "as": "decimal"},
+        {"at": "$.notional_value_dollars", "states": "quote_currency", "as": {"denomination": "USD"}},
         {"at": "$.price_ranges[*].start", "states": "price range start", "as": "decimal"},
         {"at": "$.price_ranges[*].end", "states": "price range end", "as": "decimal"},
         {"at": "$.price_ranges[*].step", "states": "price range step", "as": "decimal"},
@@ -152,6 +167,7 @@
         {"at": "$.response_price_units", "states": "response_price_units", "as": {"quantity": "kalshi response_price_units"}},
         {"at": "$.tick_size", "states": "tick_size", "as": "decimal"},
         {"at": "$.mve_collection_ticker", "states": "mve_collection_ticker", "as": {"agreement": "kalshi mve_collection"}},
+        {"at": "$.allowed_leg_misses", "states": "allowed_leg_misses", "as": "decimal"},
         {"at": "$.mve_selected_legs[*].event_ticker", "states": "leg event", "as": {"agreement": "kalshi event"}},
         {"at": "$.mve_selected_legs[*].market_ticker", "states": "leg market", "as": {"agreement": "kalshi market"}},
         {"at": "$.mve_selected_legs[*].side", "states": "leg side", "as": {"quantity": "kalshi side"}},
@@ -174,26 +190,27 @@
         {"at": "$.no_sub_title", "states": "no_sub_title", "as": {"text": "kalshi no_sub_title"}},
         {"at": "$.early_close_condition", "states": "early_close_condition", "as": {"text": "kalshi early_close_condition"}},
         {"at": "$.functional_strike", "states": "functional_strike", "as": {"text": "kalshi functional_strike"}},
-        {"at": "$.primary_participant_key", "states": "primary_participant_key", "as": {"text": "kalshi primary_participant_key"}}
+        {"at": "$.primary_participant_key", "states": "primary_participant_key", "as": {"text": "kalshi primary_participant_key"}},
+        {"at": "$.price_ranges[*].step", "states": "price_tick", "as": "decimal", "reduce": "coarsest"}
       ],
       "withheld": [
-        "$.status", "$.result", "$.settlement_value", "$.settlement_value_dollars",
-        "$.settlement_ts", "$.expiration_value", "$.yes_bid", "$.yes_ask",
-        "$.yes_bid_dollars", "$.yes_ask_dollars", "$.yes_bid_size", "$.yes_ask_size",
-        "$.yes_bid_size_fp", "$.yes_ask_size_fp", "$.no_bid", "$.no_ask",
-        "$.no_bid_dollars", "$.no_ask_dollars", "$.no_bid_size", "$.no_ask_size",
-        "$.no_bid_size_fp", "$.no_ask_size_fp", "$.last_price", "$.last_price_dollars",
-        "$.previous_price", "$.previous_price_dollars", "$.previous_yes_bid", "$.previous_yes_bid_dollars",
-        "$.previous_yes_ask", "$.previous_yes_ask_dollars", "$.volume", "$.volume_fp",
-        "$.volume_24h", "$.volume_24h_fp", "$.open_interest", "$.open_interest_fp",
-        "$.liquidity", "$.liquidity_dollars", "$.updated_time", "$.mve_selected_legs[*].yes_settlement_value_dollars"
+        "$.settlement_value", "$.yes_bid", "$.yes_ask", "$.yes_bid_dollars",
+        "$.yes_ask_dollars", "$.yes_bid_size", "$.yes_ask_size", "$.yes_bid_size_fp",
+        "$.yes_ask_size_fp", "$.no_bid", "$.no_ask", "$.no_bid_dollars",
+        "$.no_ask_dollars", "$.no_bid_size", "$.no_ask_size", "$.no_bid_size_fp",
+        "$.no_ask_size_fp", "$.last_price", "$.last_price_dollars", "$.previous_price",
+        "$.previous_price_dollars", "$.previous_yes_bid", "$.previous_yes_bid_dollars", "$.previous_yes_ask",
+        "$.previous_yes_ask_dollars", "$.volume", "$.volume_fp", "$.volume_24h",
+        "$.volume_24h_fp", "$.open_interest", "$.open_interest_fp", "$.liquidity",
+        "$.liquidity_dollars", "$.updated_time", "$.mve_selected_legs[*].yes_settlement_value_dollars"
       ]
     },
     "event": {
       "declares": "agreement",
       "subject": {"at": "$.event_ticker", "registry": "kalshi event"},
       "provenance": [
-        {"doc_key": "kalshi_openapi", "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3", "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml", "from": "    EventData:", "through": "x-omitempty: false"}
+        {"doc_key": "kalshi_openapi", "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3", "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml", "from": "    EventData:", "through": "x-omitempty: false"},
+        {"doc_key": "kalshi_asyncapi", "sha256": "0e23f347fb50a477a6a4efe8eeac8640caa8a02a89bc2a15f677b8c59647ba39", "file": "sources/0e23f347fb50a477a6a4efe8eeac8640caa8a02a89bc2a15f677b8c59647ba39.yaml", "from": "    eventLifecyclePayload:", "through": "$ref: '#/components/schemas/sendingTimestampMs'"}
       ],
       "fields": [
         {"at": "$.series_ticker", "states": "series", "as": {"agreement": "kalshi series"}},
@@ -204,6 +221,40 @@
       ],
       "withheld": [
         "$.markets"
+      ]
+    },
+    "lifecycle_market": {
+      "declares": "listing",
+      "subject": {"at": "$.market_ticker", "registry": "kalshi market"},
+      "constituting_source": {"registry": "kalshi source", "code": "kalshi_rulebook"},
+      "provenance": [
+        {"doc_key": "kalshi_asyncapi", "sha256": "0e23f347fb50a477a6a4efe8eeac8640caa8a02a89bc2a15f677b8c59647ba39", "file": "sources/0e23f347fb50a477a6a4efe8eeac8640caa8a02a89bc2a15f677b8c59647ba39.yaml", "from": "    marketLifecycleV2Payload:", "through": "$ref: '#/components/schemas/sendingTimestampMs'"},
+        {"doc_key": "kalshi_asyncapi", "sha256": "0e23f347fb50a477a6a4efe8eeac8640caa8a02a89bc2a15f677b8c59647ba39", "file": "sources/0e23f347fb50a477a6a4efe8eeac8640caa8a02a89bc2a15f677b8c59647ba39.yaml", "from": "    lifecycleAdditionalMetadata:", "through": "custom_strike:\n          type: object"}
+      ],
+      "fields": [
+        {"at": "$.exchange_index", "states": "exchange_index", "as": "decimal"},
+        {"at": "$.open_ts", "states": "open_time", "as": "unix_seconds"},
+        {"at": "$.close_ts", "states": "close time", "as": "unix_seconds"},
+        {"at": "$.price_level_structure", "states": "price_level_structure", "as": {"quantity": "kalshi price_level_structure"}},
+        {"at": "$.price_ranges[*].start", "states": "price range start", "as": "decimal"},
+        {"at": "$.price_ranges[*].end", "states": "price range end", "as": "decimal"},
+        {"at": "$.price_ranges[*].step", "states": "price range step", "as": "decimal"},
+        {"at": "$.price_ranges[*].step", "states": "price_tick", "as": "decimal", "reduce": "coarsest"},
+        {"at": "$.additional_metadata.title", "states": "title", "as": {"text": "kalshi title"}},
+        {"at": "$.additional_metadata.yes_sub_title", "states": "yes_sub_title", "as": {"text": "kalshi yes_sub_title"}},
+        {"at": "$.additional_metadata.no_sub_title", "states": "no_sub_title", "as": {"text": "kalshi no_sub_title"}},
+        {"at": "$.additional_metadata.rules_primary", "states": "primary rules", "as": {"text": "kalshi rules_primary"}},
+        {"at": "$.additional_metadata.rules_secondary", "states": "secondary rules", "as": {"text": "kalshi rules_secondary"}},
+        {"at": "$.additional_metadata.can_close_early", "states": "can_close_early", "as": "flag"},
+        {"at": "$.additional_metadata.event_ticker", "states": "event", "as": {"agreement": "kalshi event"}},
+        {"at": "$.additional_metadata.expected_expiration_ts", "states": "expected_expiration_time", "as": "unix_seconds", "absent": 0},
+        {"at": "$.additional_metadata.strike_type", "states": "strike type", "as": {"quantity": "kalshi strike type"}},
+        {"at": "$.additional_metadata.floor_strike", "states": "floor strike", "as": "decimal"},
+        {"at": "$.additional_metadata.cap_strike", "states": "cap strike", "as": "decimal"},
+        {"at": "$.additional_metadata.custom_strike", "states": "custom_strike", "as": "tree"}
+      ],
+      "withheld": [
+        "$.event_type"
       ]
     },
     "archived_position": {
@@ -241,7 +292,7 @@
     }
   },
   "messages": {
-    "kalshi.catalog_page": {
+    "kalshi.markets_or_events": {
       "provenance": [
         {"doc_key": "kalshi_openapi", "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3", "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml", "from": "    GetMarketsResponse:", "through": "type: string"},
         {"doc_key": "kalshi_openapi", "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3", "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml", "from": "    GetMarketResponse:", "through": "$ref: '#/components/schemas/Market'"},
@@ -263,6 +314,23 @@
       "places": [
         {"each": "$.market_positions[*]", "record": "archived_position"},
         {"each": "$.event_positions[*]", "record": "archived_event_position"}
+      ]
+    },
+    "kalshi.market_lifecycle": {
+      "provenance": [
+        {"doc_key": "kalshi_asyncapi", "sha256": "0e23f347fb50a477a6a4efe8eeac8640caa8a02a89bc2a15f677b8c59647ba39", "file": "sources/0e23f347fb50a477a6a4efe8eeac8640caa8a02a89bc2a15f677b8c59647ba39.yaml", "from": "    marketLifecycleV2Payload:", "through": "$ref: '#/components/schemas/sendingTimestampMs'"},
+        {"doc_key": "kalshi_asyncapi", "sha256": "0e23f347fb50a477a6a4efe8eeac8640caa8a02a89bc2a15f677b8c59647ba39", "file": "sources/0e23f347fb50a477a6a4efe8eeac8640caa8a02a89bc2a15f677b8c59647ba39.yaml", "from": "    lifecycleAdditionalMetadata:", "through": "custom_strike:\n          type: object"}
+      ],
+      "places": [
+        {"each": "$.msg", "record": "lifecycle_market"}
+      ]
+    },
+    "kalshi.event_lifecycle": {
+      "provenance": [
+        {"doc_key": "kalshi_asyncapi", "sha256": "0e23f347fb50a477a6a4efe8eeac8640caa8a02a89bc2a15f677b8c59647ba39", "file": "sources/0e23f347fb50a477a6a4efe8eeac8640caa8a02a89bc2a15f677b8c59647ba39.yaml", "from": "    eventLifecyclePayload:", "through": "$ref: '#/components/schemas/sendingTimestampMs'"}
+      ],
+      "places": [
+        {"each": "$.msg", "record": "event"}
       ]
     }
   },
@@ -521,6 +589,36 @@
       }
     },
     {
+      "id": "kalshi.least_fill_whole_contracts",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "kalshi_perps_openapi",
+          "sha256": "133baf419a293529ed03ac48f42b950c7be8f44b3e4cd31be5e58d71d44c2eab",
+          "file": "sources/133baf419a293529ed03ac48f42b950c7be8f44b3e4cd31be5e58d71d44c2eab.yaml",
+          "from": "Fixed-point contract count string (2 decimals",
+          "through": "A market whose `fractional_trading_enabled` is false trades whole contracts only."
+        }
+      ],
+      "why": "Kalshi's fixed-point contract count states that a market whose fractional_trading_enabled is false trades whole contracts only, and rejects a fractional count there with invalid_order_size.",
+      "scope": {
+        "role": null,
+        "when": [
+          {
+            "term": "fractional_trading_enabled",
+            "in": [
+              "false"
+            ]
+          }
+        ]
+      },
+      "rule": {
+        "kind": "least_fill",
+        "quantum": "1"
+      }
+    },
+    {
       "id": "kalshi.contract_spec",
       "effective_from": null,
       "effective_until": null,
@@ -568,14 +666,14 @@
           "through": "these relationships always hold:"
         }
       ],
-      "why": "The exchange specifies a combined settlement value of one dollar for the two sides of a binary contract.",
+      "why": "The exchange specifies a combined settlement value of one dollar for the two sides of a binary contract, which every market whose market_type is binary is.",
       "scope": {
         "role": null,
         "when": [
           {
-            "term": "payoff sides",
+            "term": "market type",
             "in": [
-              "yes_no"
+              "binary"
             ]
           }
         ]

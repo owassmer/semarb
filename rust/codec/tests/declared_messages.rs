@@ -132,56 +132,153 @@ fn catalog_page() -> Vec<u8> {
 const FRAME: Frame<'static> = Frame { origin: "kalshi", channel: "rest/markets", account: "" };
 
 fn page_message() -> Message {
-    Message::named("kalshi.catalog_page").expect("declared in rows/sources/kalshi.json")
+    Message::named("kalshi.markets_or_events").expect("declared in rows/sources/kalshi.json")
 }
 
-/// What the hand-written reader computes and a record does not state: the least step over the
-/// price bands, the least fill it types from a flag, the payout and currency it copies from
-/// the notional, the sides it infers from two subtitles; and the legs it keeps as one text.
-const NOT_STATED_BY_THE_RECORD: [&str; 6] = [
-    "price_tick",
-    "least_fill",
-    "full_payout",
-    "quote_currency",
-    "payoff sides",
-    "mve_selected_legs",
-];
-
-/// On a recorded page of Kalshi markets the reader `build.rs` writes from the declaration
-/// states every parameter the hand-written reader states, value for value, apart from the
-/// ones that reader computes. A member of `custom_strike` is stated under the same name; its
-/// text is a source named by the path, where the hand reader named it another way.
-#[test]
-fn the_declared_kalshi_market_states_what_the_hand_reader_states() {
-    let payload = catalog_page();
-    let hand = codec::declared_frame("kalshi", "rest/markets", "", 1, &payload).expect("hand");
-    let stated = message::read(page_message(), FRAME, &payload).expect("declared");
-    let (hand, declared) = (listings(&hand), listings(&stated.events));
-    assert!(!hand.is_empty());
-    assert_eq!(hand.len(), declared.len());
-    let mut compared = 0usize;
-    for (ticker, hand_params) in &hand {
-        let ticker_text = String::from_utf8_lossy(ticker);
-        let params = declared.get(ticker).expect("the same listing");
-        for param in hand_params {
-            let name = name(param);
-            if NOT_STATED_BY_THE_RECORD.contains(&name.as_str()) {
-                continue;
-            }
-            if name.split('.').next() == Some("custom_strike") {
-                assert!(params.iter().any(|p| p.quantity == param.quantity), "{ticker_text} {name}");
-                continue;
-            }
-            assert!(params.contains(param), "{ticker_text}: {name} differs or is missing");
-            compared += 1;
-        }
-        // What the record states and the hand reader folded away or left as one text.
-        for stated in ["leg market[0]", "leg event[0]", "leg side[0]", "price range step[1]"] {
-            assert!(params.iter().any(|p| name(p) == stated), "{ticker_text} {stated}");
-        }
-        assert!(params.iter().all(|p| !NOT_STATED_BY_THE_RECORD.contains(&name(p).as_str())));
+/// The coarsest of the steps a market's price bands state, which every band's step divides.
+fn coarsest_step(market: &Value) -> Option<exact::num::Q> {
+    let mut coarsest: Option<exact::num::Q> = None;
+    for band in market["price_ranges"].as_array()? {
+        let step = codec::num::read_q(band["step"].as_str()?.as_bytes())?;
+        coarsest = match coarsest {
+            Some(c) if !matches!(step.compare(&c), exact::num::Cmp::Greater) => Some(c),
+            Some(_) | None => Some(step),
+        };
     }
-    assert!(compared > hand.len());
+    coarsest
+}
+
+/// Every Kalshi catalog channel is read by the declared message, and on the recorded catalog
+/// page each market states what its page states plus the rules its declaration names: the tick
+/// is the coarsest step of its own bands, the notional's FixedPointDollars type states USD, and
+/// each selected leg is its own event, market and side. Nothing the page does not state is
+/// stated: no least fill, no payout copied from the notional, no payoff sides, no leg list as
+/// one text.
+#[test]
+fn the_kalshi_catalog_is_read_by_its_declaration() {
+    let codecs = codec::declared().expect("declarations");
+    for channel in ["rest/markets", "rest/events", "rest/events_settled", "rest/historical_markets"] {
+        let (reader, _) = codecs.reader("kalshi", channel).expect("bound");
+        assert_eq!(reader.name(), "kalshi.markets_or_events", "{channel}");
+    }
+    let payload = catalog_page();
+    let page: Value = serde_json::from_slice(&payload).expect("json");
+    let stated = message::read(page_message(), FRAME, &payload).expect("declared");
+    let declared = listings(&stated.events);
+    let markets = page["markets"].as_array().expect("markets");
+    assert_eq!(declared.len(), markets.len());
+    for market in markets {
+        let ticker = market["ticker"].as_str().expect("ticker");
+        let params = declared.get(ticker.as_bytes()).expect("the market's listing");
+        let scalar = |code: &str| {
+            params.iter().find_map(|p| match &p.value {
+                ParamValue::Scalar { value } if name(p) == code => Some(value.clone()),
+                ParamValue::Scalar { .. }
+                | ParamValue::Instant { .. }
+                | ParamValue::Asset { .. }
+                | ParamValue::Quantity { .. }
+                | ParamValue::Flag { .. }
+                | ParamValue::Legs { .. }
+                | ParamValue::Agreement { .. }
+                | ParamValue::Source { .. }
+                | ParamValue::Inline { .. } => None,
+            })
+        };
+        assert!(coarsest_step(market).is_some_and(|step| scalar("price_tick") == Some(step)), "{ticker}");
+        let notional = codec::num::read_q(market["notional_value_dollars"].as_str().expect("notional").as_bytes());
+        assert!(scalar("notional value") == notional, "{ticker}");
+        assert!(params.iter().any(|p| name(p) == "quote_currency"
+            && matches!(&p.value, ParamValue::Asset { asset } if *asset == codec::num::usd_asset())));
+        let legs = match market["mve_selected_legs"].as_array() {
+            Some(legs) => legs.len(),
+            None => 0,
+        };
+        for index in 0..legs {
+            for role in ["leg event", "leg market", "leg side"] {
+                let stated = format!("{role}[{index}]");
+                assert!(params.iter().any(|p| name(p) == stated), "{ticker} {stated}");
+            }
+        }
+        for unstated in ["least_fill", "full_payout", "payoff sides", "mve_selected_legs"] {
+            assert!(params.iter().all(|p| name(p) != unstated), "{ticker} {unstated}");
+        }
+    }
+}
+
+/// A market's page states its lifecycle and its determination from its own status, result
+/// and settlement fields, by the declared tables: a determined market is a preliminary
+/// determination and no lifecycle signal, a finalized one both, a closed one a closed signal
+/// only. A status the tables do not name states neither.
+#[test]
+fn a_market_page_states_its_lifecycle_and_determination_by_declared_tables() {
+    let page = |status: &str| {
+        format!(r#"{{"markets":[{{"ticker":"KX-T","market_type":"binary","status":"{status}","result":"yes","settlement_value_dollars":"1.0000","settlement_ts":"2026-12-11T03:16:02Z","expiration_value":"0.1682450"}}]}}"#)
+    };
+    let read = |status: &str| message::read(page_message(), FRAME, page(status).as_bytes()).expect("read");
+    let kinds = |stated: &Stated| -> Vec<&'static str> {
+        stated
+            .events
+            .iter()
+            .map(|event| {
+                if let Event::ListingDeclared { .. } = event {
+                    "listing"
+                } else if let Event::LifecycleSignal { .. } = event {
+                    "lifecycle"
+                } else if let Event::Determination { .. } = event {
+                    "determination"
+                } else {
+                    "other"
+                }
+            })
+            .collect()
+    };
+    let determined = read("determined");
+    assert_eq!(kinds(&determined), ["listing", "determination"]);
+    let Event::Determination { value, preliminary, label, stated_underlying, unit, .. } = &determined.events[1] else {
+        panic!("a determination");
+    };
+    assert!(*preliminary && label == "yes" && *value == exact::num::Q::one());
+    assert!(*unit == codec::num::usd_per_contract());
+    assert!(stated_underlying.as_ref().is_some_and(|stated| stated.text == "0.1682450"
+        && stated.value == codec::num::read_q(b"0.168245")));
+    let finalized = read("finalized");
+    assert_eq!(kinds(&finalized), ["listing", "lifecycle", "determination"]);
+    let Event::LifecycleSignal { kind, detail, effective_at, .. } = &finalized.events[1] else {
+        panic!("a lifecycle signal");
+    };
+    assert!(*kind == view::LifecycleKind::Finalized && detail == "yes");
+    assert!(*effective_at == codec::num::parse_rfc3339("kalshi", "2026-12-11T03:16:02Z"));
+    assert!(matches!(&finalized.events[2], Event::Determination { preliminary: false, .. }));
+    assert_eq!(kinds(&read("closed")), ["listing", "lifecycle"]);
+    assert_eq!(kinds(&read("active")), ["listing"]);
+    // Every event is cited beside the listing it states.
+    assert_eq!(finalized.events.len(), finalized.cited.len());
+}
+
+/// A market's WebSocket lifecycle declaration is read by its own declared record: the
+/// recorded created message states the market's schedule, bands, rules and strike under the same
+/// names the catalog page uses, and the event's lifecycle message states its series.
+#[test]
+fn a_kalshi_lifecycle_message_is_read_by_its_declaration() {
+    let created = recorded_payload("kalshi/lifecycle_created.json");
+    let events = codec::declared_frame("kalshi", "ws/v2", "", 1, &created).expect("created");
+    let [Event::ListingDeclared { params, .. }] = events.as_slice() else {
+        panic!("one listing declaration");
+    };
+    for stated in ["title", "primary rules", "secondary rules", "floor strike", "event", "close time", "custom_strike.basketball_team"] {
+        assert!(params.iter().any(|p| name(p) == stated), "{stated}");
+    }
+    let doc: Value = serde_json::from_slice(&created).expect("json");
+    if let Some(step) = coarsest_step(&doc["msg"]) {
+        assert!(params.iter().any(|p| name(p) == "price_tick"
+            && matches!(&p.value, ParamValue::Scalar { value } if *value == step)));
+    }
+    let event = recorded_payload("kalshi/lifecycle_event_lifecycle.json");
+    let events = codec::declared_frame("kalshi", "ws/v2", "", 1, &event).expect("event");
+    let [Event::AgreementTerms { params, .. }] = events.as_slice() else {
+        panic!("one event's terms");
+    };
+    assert!(params.iter().any(|p| name(p) == "series"));
 }
 
 /// The parameters an event states, where it states its terms as parameters.
@@ -208,11 +305,25 @@ fn each_parameter_cites_its_own_token(payload: &[u8], stated: &Stated, frame: Fr
         let params = stated_params(event).expect("a declared record states parameters");
         assert_eq!(params.len(), citation.spans.len());
         for (param, spans) in params.iter().zip(&citation.spans) {
+            let at = name(param);
+            if let [_, _, ..] = spans.as_slice() {
+                // A reduction cites every value it is the coarsest of.
+                let mut coarsest: Option<exact::num::Q> = None;
+                for (start, stop) in spans {
+                    let step = codec::num::read_q(&payload[*start..*stop]).expect("a decimal token");
+                    coarsest = match coarsest {
+                        Some(c) if !matches!(step.compare(&c), exact::num::Cmp::Greater) => Some(c),
+                        Some(_) | None => Some(step),
+                    };
+                }
+                assert!(matches!(&param.value, ParamValue::Scalar { value } if Some(value) == coarsest.as_ref()), "{at}");
+                cited += 1;
+                continue;
+            }
             let [(start, stop)] = spans.as_slice() else {
-                panic!("{} is read from one token", name(param));
+                panic!("{at} is read from one token");
             };
             let token = &payload[*start..*stop];
-            let at = name(param);
             match &param.value {
                 ParamValue::Scalar { value } => {
                     assert!(codec::num::read_q(token).as_ref() == Some(value), "{at}");
@@ -233,9 +344,9 @@ fn each_parameter_cites_its_own_token(payload: &[u8], stated: &Stated, frame: Fr
                     }
                 }
                 ParamValue::Instant { .. } => assert!(!token.is_empty(), "{at}"),
-                ParamValue::Asset { .. } | ParamValue::Legs { .. } => {
-                    panic!("{at}: no field declared here is an asset or a leg list")
-                }
+                // A denomination is stated by the figure its schema types; it cites that figure.
+                ParamValue::Asset { .. } => assert!(codec::num::read_q(token).is_some(), "{at}"),
+                ParamValue::Legs { .. } => panic!("{at}: no field declared here is a leg list"),
             }
             cited += 1;
         }
