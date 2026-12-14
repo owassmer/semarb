@@ -1,17 +1,21 @@
 //! Write a tape from a venue's recorded replies: the venue's declarations as a recorder writes
-//! them at the head of a run, then each reply file of a directory as one frame on its channel,
-//! in file-name order. For replaying a venue's own served history (its settled-market pages)
-//! through the desk's fold and Z*'s training step.
+//! them at the head of a run, then, where a recorded tape is named, every frame that tape holds
+//! of that origin on the channels named (the series a venue relays, as recorded), then each reply
+//! file of a directory as one frame on its channel, in file-name order. For replaying a venue's
+//! own served history (its settled-market pages) through the desk's fold and Z*'s training step,
+//! with no account record in it.
 //!
-//! `replies_tape <tape> <origin> <channel> <replies dir>` prints the first reply's record and
-//! the last record.
+//! `replies_tape <tape> <origin> <channel> <replies dir> [<recorded tape> <channel>[@<hex>]...]` prints
+//! the first reply's record and the last record. With a recorded tape and no channel it writes
+//! nothing and prints how many frames of the origin that tape holds on each channel.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use tape::clock::Stamp;
 use tape::record::{Direction, Record};
 use tape::retention::StorageClass;
-use tape::store::{TapeConfig, TapeWriter};
+use tape::store::{TapeConfig, TapeReader, TapeWriter};
 
 fn main() -> Result<(), String> {
     let mut args = std::env::args_os().skip(1);
@@ -20,16 +24,78 @@ fn main() -> Result<(), String> {
     let origin = next("an origin")?.into_string().map_err(|_| "origin")?;
     let channel = next("a channel")?.into_string().map_err(|_| "channel")?;
     let replies = next("a replies directory")?;
+    let recorded = args.next();
+    let relayed: Vec<String> = args
+        .map(|a| a.into_string().map_err(|_| "a relayed channel".to_owned()))
+        .collect::<Result<_, _>>()?;
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .join("rows/sources");
     let bundle = intake::provenance::load_scoped_bundle(&dir, |o| o == origin)
         .map_err(|e| format!("the declarations: {e}"))?;
-    let mut frames: Vec<(String, String, Vec<u8>)> = bundle
+    // classified(wire_fact): the frame kind a recorder writes an HTTP reply's body under
+    const REPLY: u16 = 200;
+    // classified(wire_fact): a byte is two hex digits
+    const HEX_PER_BYTE: usize = 2;
+    // Each frame: its stream, origin, channel, kind and payload.
+    let mut frames: Vec<(u64, String, String, u16, Vec<u8>)> = bundle
         .frames
         .into_iter()
-        .map(|f| (f.origin, f.channel, f.payload))
+        .map(|f| (1, f.origin, f.channel, REPLY, f.payload))
         .collect();
+    let declared = frames.len();
+    if let Some(recorded) = &recorded {
+        let mut reader = TapeReader::open(Path::new(recorded)).map_err(|e| e.to_string())?;
+        let mut held = BTreeMap::<String, u64>::new();
+        loop {
+            // A recorded tape that ends in a tear is read up to it, and the tear is named.
+            let env = match reader.read_next() {
+                Ok(Some(env)) => env,
+                Ok(None) => break,
+                Err(why) => {
+                    eprintln!("the recorded tape is read up to: {why}");
+                    break;
+                }
+            };
+            let Record::Frame {
+                stream_id,
+                origin: from,
+                channel: on,
+                direction: Direction::In,
+                kind,
+                payload,
+                ..
+            } = env.record
+            else {
+                continue;
+            };
+            if from != origin {
+                continue;
+            }
+            *held.entry(on.clone()).or_default() += 1;
+            // A channel is named alone, or with the bytes its frames begin with, in hex after
+            // an `@`: one message template of a socket that carries many.
+            let taken = relayed.iter().any(|named| match named.split_once('@') {
+                Some((channel, prefix)) => {
+                    channel == on
+                        && payload
+                            .iter()
+                            .map(|b| format!("{b:02x}"))
+                            .take(prefix.len().div_ceil(HEX_PER_BYTE))
+                            .collect::<String>()
+                            == *prefix
+                }
+                None => *named == on,
+            });
+            if taken {
+                frames.push((stream_id, from, on, kind, payload));
+            }
+        }
+        if relayed.is_empty() {
+            println!("{held:?}");
+            return Ok(());
+        }
+    }
     let first = frames.len();
     let mut files: Vec<_> = std::fs::read_dir(&replies)
         .map_err(|e| e.to_string())?
@@ -41,11 +107,11 @@ fn main() -> Result<(), String> {
     files.sort();
     for path in files {
         let payload = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        frames.push((origin.clone(), channel.clone(), payload));
+        frames.push((1, origin.clone(), channel.clone(), REPLY, payload));
     }
     let w = TapeWriter::open(Path::new(&tape), TapeConfig::unbounded()).map_err(|e| e.to_string())?;
     let mut last = 0u64;
-    for (i, (origin, channel, payload)) in frames.into_iter().enumerate() {
+    for (i, (stream_id, origin, channel, kind, payload)) in frames.into_iter().enumerate() {
         let t = u64::try_from(i).map_err(|_| "a record count")? + 1;
         w.append_batch_stamped(vec![(
             Stamp {
@@ -53,12 +119,12 @@ fn main() -> Result<(), String> {
                 monotonic_ns: t,
             },
             Record::Frame {
-                stream_id: 1,
+                stream_id,
                 origin,
                 channel,
                 account: String::new(),
                 direction: Direction::In,
-                kind: 200,
+                kind,
                 payload,
             },
             StorageClass::Permanent,
@@ -67,6 +133,9 @@ fn main() -> Result<(), String> {
         last = t;
     }
     w.close("completed").map_err(|e| e.to_string())?;
-    println!("first reply at record {first}, {last} frames written");
+    println!(
+        "{declared} declarations, {} relayed frames, first reply at record {first}, {last} frames written",
+        first - declared
+    );
     Ok(())
 }

@@ -1,14 +1,15 @@
-//! System One's fold over a whole tape, read-only: every listing read from its declaration, every
+//! System One's fold over a whole tape, read-only, record by record: every listing read from its declaration, every
 //! construction's programs compiled from the determinations the tape records, the hypergraph
 //! lowered, and every joint factor held to the determinations of its claims (`ACCEPTANCE.md` D4).
 //! No order, keeper or account record is read.
-use desk::Desk;
+use intake::Fold as Intake;
 use exact::unit::{Denominator, Dimension};
 use reading::semantic::egraph::{ClaimKey, JointFactor, Unlowered, WallAuthority};
 use reading::semantic::live::SystemOne;
 use reading::semantic::relation::check_factors;
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, path::Path};
+use tape::store::TapeReader;
 
 // classified(objective_output): how many violations a report names whole; the count is always whole
 const EXAMPLES: usize = 20;
@@ -36,15 +37,83 @@ fn factors_json(factors: &[JointFactor]) -> Value {
 
 fn main() -> Result<(), String> {
     let path = std::env::args_os().nth(1).ok_or("expected tape path")?;
-    let mut desk =
-        Desk::open_with_rolling_limit(Path::new(&path), 0).map_err(|e| e.to_string())?;
-    desk.catch_up().map_err(|e| e.to_string())?;
+    // The tape record by record, as the decider meets it: each record's events applied to the
+    // view, then folded into System One. A series a venue relays reaches the fold this way only.
+    let mut reader = TapeReader::open(Path::new(&path)).map_err(|e| e.to_string())?;
+    let mut desk = Intake::with_blob_store(reader.blob_store());
+    let mut one = SystemOne::new("system-one census")?;
+    let mut fold_seconds = 0.0;
+    let mut decode_errors = BTreeMap::<String, usize>::new();
+    while let Some(env) = reader.read_next().map_err(|e| e.to_string())? {
+        let out = desk.take(&env);
+        if let Some(error) = &out.decode_error {
+            *decode_errors
+                .entry(format!("{}:{}", error.origin, error.channel))
+                .or_default() += 1;
+        }
+        let started = std::time::Instant::now();
+        one.apply_transition(desk.view(), out.transition.events())?;
+        fold_seconds += started.elapsed().as_secs_f64();
+    }
     let view = desk.view();
     let listings = view.resolved_listings().len();
-    let started = std::time::Instant::now();
-    let mut one = SystemOne::new("system-one census")?;
-    one.read_view(view)?;
-    let fold_seconds = started.elapsed().as_secs_f64();
+    // Each claim's fixing, by the term it reads and what establishes it.
+    let mut terms = BTreeMap::<String, usize>::new();
+    for listing in view.resolved_listings() {
+        let claim = ClaimKey {
+            registry: utf8(listing.agreement.id().registry())?,
+            code: utf8(listing.agreement.id().code())?,
+        };
+        let Some(term) = one.observation_term(&claim) else {
+            *terms.entry("none".into()).or_default() += 1;
+            continue;
+        };
+        let term = &term;
+        let mut said = term.fixing.series.id.clone();
+        for op in &term.fixing.operators {
+            said.push_str(&format!(" | {}", utf8(&op.op.1)?));
+            for (name, value) in &op.params {
+                let stated = match value {
+                    exact::schema::ParamValue::Scalar { value } => {
+                        reading::semantic::determination::number_text(value)
+                    }
+                    exact::schema::ParamValue::Quantity { quantity } => utf8(quantity.id().code())?,
+                    exact::schema::ParamValue::Instant { .. } => "<its instant>".to_owned(),
+                    exact::schema::ParamValue::Asset { .. }
+                    | exact::schema::ParamValue::Flag { .. }
+                    | exact::schema::ParamValue::Legs { .. }
+                    | exact::schema::ParamValue::Agreement { .. }
+                    | exact::schema::ParamValue::Source { .. }
+                    | exact::schema::ParamValue::Inline { .. } => "<other>".to_owned(),
+                };
+                said.push_str(&format!(" {}={stated}", utf8(&name.1)?));
+            }
+        }
+        let basis = match &term.basis {
+            Some(WallAuthority::Inferred { kind, .. }) => {
+                kind.split(" of ").next().map(str::to_owned).ok_or("a kind")?
+            }
+            Some(WallAuthority::VenueEnforced { .. } | WallAuthority::Compiled { .. }) => "certified".to_owned(),
+            None => "tick zero, no settled listing yet".to_owned(),
+        };
+        *terms.entry(format!("{said} [{basis}]")).or_default() += 1;
+    }
+    let observed = one.census().observed;
+    let observation = json!({
+        "series": observed.series,
+        "values": observed.values,
+        "groups": observed.groups,
+        "explained": observed.explained,
+        "ambiguous": observed.ambiguous,
+        "refuted": observed.refuted,
+        "untested": observed.untested,
+        "determinations": observed.determinations,
+        "unheld_determinations": observed.unheld_determinations,
+        "tick_zero_settled": observed.tick_zero_settled,
+        "listings_by_term": terms,
+    });
+    // Stated before the hypergraph is lowered, which is the longer step.
+    eprintln!("{}", json!({ "fold_seconds": fold_seconds, "observation": observation }));
     let started = std::time::Instant::now();
     let lowered = one.lowered()?;
     let mut by_size: Vec<(usize, &str)> = one.constructions().map(|(name, n)| (n, name)).collect();
@@ -197,6 +266,8 @@ fn main() -> Result<(), String> {
                 "unexplained": census.unexplained,
                 "refuted_kinds": census.refuted_kinds,
             },
+            "decode_errors": decode_errors,
+            "observation": observation,
             "lowered": {
                 "claims": lowered.claims.len(),
                 "certified_classes_by_size": classes,

@@ -28,6 +28,7 @@ pub mod graph;
 pub mod index;
 pub mod intervention;
 pub mod live;
+pub mod observed;
 #[cfg(feature = "encoder")]
 pub mod model;
 pub mod relation;

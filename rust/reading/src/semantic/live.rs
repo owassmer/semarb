@@ -67,6 +67,7 @@ use crate::semantic::egraph::{
 };
 use crate::semantic::execution::{derive_supervision, CandidateInterpretation, ObservedHistory};
 use crate::semantic::graph::{ByteSpan, GraphChoice, TypedEdge};
+use crate::semantic::observed::{Observed, ObservedCensus};
 use crate::source_text::{PassageText, SourceText};
 
 /// An agreement a listing is declared under, by registry and code.
@@ -734,6 +735,8 @@ pub struct LiveCensus {
     pub unexplained: usize,
     /// Kinds of agreement (per issuer) refuted by a settled pair stating two values.
     pub refuted_kinds: usize,
+    /// The search for each listing's fixing: the series tracked and what its groups' trials left.
+    pub observed: ObservedCensus,
 }
 
 /// System One's fold: the hypergraph of every listing's reading, kept current per receipt.
@@ -801,6 +804,9 @@ pub struct SystemOne {
     taught_records: BTreeSet<(ClaimKey, Record)>,
     /// While a transition's events fold together: the clauses to restate once at its end.
     deferred: Option<BTreeSet<ClauseId>>,
+    /// The published series the tape carries, and the fixing each listing's recorded values
+    /// reproduce.
+    observed: Observed,
 }
 
 /// What a family's listings declare: each number's first value, and which numbers differ.
@@ -850,6 +856,7 @@ impl SystemOne {
             taught: BTreeMap::new(),
             taught_records: BTreeSet::new(),
             deferred: None,
+            observed: Observed::default(),
         })
     }
 
@@ -908,7 +915,16 @@ impl SystemOne {
                 current(authority);
             }
         }
+        for claim in &mut lowered.claims {
+            claim.observation_term = self.observed.term(&claim.claim, &self.version);
+        }
         Ok(lowered)
+    }
+
+    /// The fixing a listing pays on, where the fold reads one, whether or not it is read as a
+    /// program: what [`Self::lowered`] states on its claim.
+    pub fn observation_term(&self, claim: &ClaimKey) -> Option<crate::semantic::observed::ReadFixing> {
+        self.observed.term(claim, &self.version)
     }
 
     /// Fold every event of one transition, already applied to `view`, and restate each clause
@@ -937,6 +953,10 @@ impl SystemOne {
 
     /// Fold one receipt's event, already applied to `view`.
     pub fn apply(&mut self, view: &View, event: &Event) -> Result<(), String> {
+        if let Event::StreamTick { .. } = event {
+            self.observed.tick(event);
+            return Ok(());
+        }
         if let Event::ListingDeclared { listing, .. } = event {
             return self.declared(view, listing);
         }
@@ -1301,6 +1321,7 @@ impl SystemOne {
             }
         }
         if fresh.is_none() {
+            self.observed.withdrawn(claim);
             self.reading_kind.remove(claim);
             self.without_candidates.remove(claim);
             self.at_tick_zero.remove(claim);
@@ -1308,6 +1329,16 @@ impl SystemOne {
         if let Some((read, written)) = fresh {
             self.unread.remove(claim);
             let construction = read.construction(&written);
+            if let Some(listing) = view.listing(agreement) {
+                self.observed.listed(
+                    claim,
+                    &read.pool,
+                    &construction,
+                    &read.text,
+                    &read.numerals,
+                    &listing,
+                );
+            }
             self.pools
                 .entry(read.pool.clone())
                 .or_default()
@@ -1509,6 +1540,17 @@ impl SystemOne {
         }
         if let Some(l) = self.listings.get_mut(&claim) {
             l.determined = Some((fix.record.clone(), new_trial.clone(), stated.clone()));
+        }
+        // Its determination is a trial of every observation term of its group: the value the
+        // venue states, and the decimal places it writes it with.
+        if let Some(value) = fix.stated_underlying.as_ref().and_then(|s| s.value.as_ref()) {
+            let places = match stated.rsplit_once('.') {
+                Some((_, fraction)) => fraction.len(),
+                None => 0,
+            };
+            if let Ok(places) = u32::try_from(places) {
+                self.observed.determined(&claim, value, places);
+            }
         }
         // D4 on the declared path: the listing's declared program must pay what the venue paid.
         // One that does not is contradicted, and its construction is read by no declared program
@@ -1935,6 +1977,8 @@ impl SystemOne {
             later.extend(clauses.iter().cloned());
             return Ok(());
         }
+        // Every clause's edges, then one delta: the graph walks each component they touch once.
+        let mut deltas = Vec::with_capacity(clauses.len());
         for clause in clauses {
             let members: Vec<ClaimKey> = self
                 .by_clause
@@ -1947,9 +1991,9 @@ impl SystemOne {
             for claim in members {
                 self.edges_of(&claim, &mut edges)?;
             }
-            self.graph.apply_clause_delta(clause.clone(), edges)?;
+            deltas.push((clause.clone(), edges));
         }
-        Ok(())
+        self.graph.apply_clause_deltas(deltas)
     }
 
     fn edges_of(&mut self, claim: &ClaimKey, edges: &mut Vec<HyperEdge>) -> Result<(), String> {
@@ -2244,6 +2288,7 @@ impl SystemOne {
         for why in self.undeclared.values() {
             *c.undeclared.entry(why.clone()).or_default() += 1;
         }
+        c.observed = self.observed.census();
         c
     }
 }

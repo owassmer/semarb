@@ -511,3 +511,178 @@ fn a_combination_is_a_certified_function_of_the_legs_it_declares() {
     let refused = check_factors(&lowered.factors, &wrong);
     assert_eq!((refused.checked, refused.violations.len()), (2, 1));
 }
+
+/// Every value CF Benchmarks' 23 real-time indices took at each whole second from 05:58:58Z to
+/// 06:00:01Z on 14 December 2026, as Kalshi relayed them on its `cfbenchmarks_value` channel and
+/// tape 0536Z recorded them: `[index, milliseconds, value]`, the values as the decimal strings
+/// Kalshi sent.
+const RELAYED: &str = include_str!("fixtures/kalshi_relayed_cf_benchmarks_values.json");
+
+/// A relayed value as the fold meets it once Kalshi's declaration names the channel's publisher:
+/// the publisher's own statement of its series (`codec::relay`).
+fn relayed(index: &str, ms: u64, value: &str) -> view::Event {
+    use exact::instant::{Precision, UtcInstant};
+    use exact::name::{Asset, Clock, Party, Quantity, Scoped};
+    use exact::num::{Int, Mag, PosMag, PosQ, Sign};
+    use exact::unit::{Denominator, Dimension, UnitSpec};
+    view::Event::StreamTick {
+        party: Party::of(Scoped::of(b"publisher", b"cf benchmarks")),
+        quantity: Quantity::of(Scoped::of(b"cf benchmarks", index.as_bytes())),
+        stream_label: index.to_owned(),
+        value: reading::quantity::quantity(value).expect("a decimal"),
+        unit: UnitSpec::of(
+            Dimension::Asset {
+                asset: Asset::of(Scoped::of(b"asset", b"USD")),
+            },
+            Denominator::One,
+            PosQ::one(),
+        ),
+        valid_at: Some(UtcInstant::on(
+            Clock::of(Scoped::of(b"clock", b"cfbenchmarks")),
+            Int::of(Sign::Pos, Mag::from_u128(u128::from(ms) * 1_000_000)),
+            Precision::of(PosMag::from_u64(1_000_000).expect("positive")),
+        )),
+    }
+}
+
+/// The hour's ladder, with its governing documents, and the relayed values folded before its
+/// event reply, each value changed by `change` first.
+fn ladder_on_ticks(fixture: &Value, change: impl Fn(&str, u64, &str) -> String) -> SystemOne {
+    let series = serde_json::to_vec(&fixture["series"]).expect("the series reply");
+    let event = serde_json::to_vec(&fixture["events_settled"]).expect("the event reply");
+    let (mut view, mut one) = folded_on(&[("rest/series", &series)]);
+    for (url, body) in GOVERNING {
+        frame(&mut view, &mut one, "issuer", "http/governing", &governing_record(url, body));
+    }
+    let ticks: Vec<(String, u64, String)> = serde_json::from_str(RELAYED).expect("the relayed values");
+    let events: Vec<view::Event> = ticks
+        .iter()
+        .map(|(index, ms, value)| relayed(index, *ms, &change(index, *ms, value)))
+        .collect();
+    one.apply_transition(&view, &events).expect("the fold takes the ticks");
+    frame(&mut view, &mut one, "kalshi", "rest/events_settled", &event);
+    one
+}
+
+/// The 188 markets of the real KXBTCD hour closing at 06:00Z each state the value they settled
+/// on, 47432.19, and their text writes "(BRTI)", "sixty seconds" in words and "60 RTI prices" in
+/// its secondary rules. With the values Kalshi relayed of all 23 indices folded first, the fold
+/// names the one series whose identifier the text writes, searches every window ending at an
+/// instant the markets declare and as long as a whole number their text writes, and holds each to
+/// the stated value: one term is left. It is the mean of BRTI over the 60 seconds
+/// `[close - 60 s, close)`, rounded to the two places the value is written with, and each
+/// market's fixing is that term at its own close. The same mean computed here from the fixture
+/// rounds to the stated value.
+#[test]
+fn an_hours_markets_read_the_fixing_their_recorded_value_reproduces_from_the_relayed_series() {
+    use exact::num::{PosMag, PosQ, Sign};
+    use exact::schema::ParamValue;
+    let fixture: Value = serde_json::from_str(LADDER).expect("the fixture");
+    let one = ladder_on_ticks(&fixture, |_, _, value| value.to_owned());
+    let census = one.census();
+    eprintln!("{:?}", census.observed);
+    assert_eq!(census.observed.series, 23);
+    assert_eq!(census.observed.values, 1472);
+    assert_eq!(census.observed.groups, 1);
+    assert_eq!(census.observed.explained, 1);
+    assert_eq!(census.observed.determinations, 188);
+    assert_eq!(census.observed.unheld_determinations, 0);
+    // The second market folded is of a group no trial had reached yet (its strike had just made
+    // the family's strike a coordinate): it was read at tick zero as its issuer's one term, and
+    // its own stated value reproduced it.
+    assert_eq!(
+        census.observed.tick_zero_settled,
+        BTreeMap::from([("kalshi source kalshi_rulebook".to_owned(), (1, 0))])
+    );
+    let lowered = one.lowered().expect("lowered");
+    assert_eq!(lowered.claims.len(), 188);
+    let key = |registry: &[u8], code: &[u8]| (registry.to_vec(), code.to_vec());
+    // 2026-12-14T06:00:00Z.
+    let close_ms = 1_797_228_000_000u64;
+    for claim in &lowered.claims {
+        let term = claim.observation_term.as_ref().expect("a fixing");
+        assert!(term.fixing.series.publisher == key(b"publisher", b"cf benchmarks"));
+        assert_eq!(term.fixing.series.id, "BRTI");
+        assert_eq!(term.fixing.operators.len(), 2);
+        let mean = &term.fixing.operators[0];
+        assert!(mean.op == key(b"operator", b"trailing_mean"));
+        let ParamValue::Instant { value: end } = &mean.params[&key(b"parameter", b"end")] else {
+            panic!("a window end that is no instant");
+        };
+        assert!(
+            end.ticks_ns().to_q()
+                == Q::from_u64(close_ms).mul(&Q::from_u64(1_000_000))
+        );
+        assert!(
+            mean.params[&key(b"parameter", b"seconds")] == ParamValue::Scalar { value: Q::from_u64(60) }
+        );
+        let ParamValue::Quantity { quantity } = &mean.params[&key(b"parameter", b"interval")] else {
+            panic!("a closure that is no name");
+        };
+        assert_eq!(quantity.id().code(), b"start_closed_end_open");
+        let round = &term.fixing.operators[1];
+        assert!(round.op == key(b"operator", b"round"));
+        assert!(
+            round.params[&key(b"parameter", b"places")] == ParamValue::Scalar { value: Q::from_u64(2) }
+        );
+        match term.basis.as_ref().expect("counts") {
+            WallAuthority::Inferred {
+                pairs,
+                disagreements,
+                ..
+            } => assert_eq!((*pairs, *disagreements), (188, 0)),
+            WallAuthority::VenueEnforced { .. } | WallAuthority::Compiled { .. } => {
+                panic!("a term induced from recorded values is credal")
+            }
+        }
+    }
+    // The same mean, from the fixture's own values: it rounds to what every market states.
+    let ticks: Vec<(String, u64, String)> = serde_json::from_str(RELAYED).expect("the relayed values");
+    let window: Vec<Q> = ticks
+        .iter()
+        .filter(|(index, ms, _)| index == "BRTI" && *ms >= close_ms - 60_000 && *ms < close_ms)
+        .map(|(_, _, value)| reading::quantity::quantity(value).expect("a decimal"))
+        .collect();
+    assert_eq!(window.len(), 60);
+    let sum = window.iter().fold(Q::zero(), |acc, v| acc.add(v));
+    let mean = sum.over(Sign::Pos, &PosQ::whole(PosMag::from_u64(60).expect("positive")));
+    let cents = mean.mul(&Q::from_u64(100)).floored();
+    let stated = reading::quantity::quantity(
+        markets(&fixture)[0]["expiration_value"].as_str().expect("the stated value"),
+    )
+    .expect("a decimal");
+    let low = cents.floor.to_q().over(Sign::Pos, &PosQ::whole(PosMag::from_u64(100).expect("positive")));
+    assert!(matches!(cents.part, exact::num::Part::UnderHalf | exact::num::Part::Whole));
+    assert!(low == stated);
+
+    // Adversarial: one second of BRTI inside the window relayed a dollar higher. The mean moves
+    // by a sixtieth of a dollar, past the stated value's rounding, so no window reproduces what
+    // the markets state and none of them reads a fixing.
+    let one = ladder_on_ticks(&fixture, |index, ms, value| {
+        if index == "BRTI" && ms == close_ms - 30_000 {
+            let moved = reading::quantity::quantity(value).expect("a decimal").add(&Q::one());
+            reading::semantic::determination::number_text(&moved)
+        } else {
+            value.to_owned()
+        }
+    });
+    let census = one.census();
+    eprintln!("{:?}", census.observed);
+    assert_eq!(census.observed.explained, 0);
+    assert!(one
+        .lowered()
+        .expect("lowered")
+        .claims
+        .iter()
+        .all(|c| c.observation_term.is_none()));
+
+    // Adversarial: no series on the tape. Nothing is tracked, so nothing is read.
+    let (_, one) = ladder(&fixture);
+    assert_eq!(one.census().observed.series, 0);
+    assert!(one
+        .lowered()
+        .expect("lowered")
+        .claims
+        .iter()
+        .all(|c| c.observation_term.is_none()));
+}

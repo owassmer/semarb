@@ -1,0 +1,774 @@
+//! The observation a listing pays on, as a fixing (`view::terms::Fixing`): a published series and
+//! the operators applied to it, searched over what the listing itself states and held to every
+//! value its venue recorded a determination resting on (`ACCEPTANCE.md` D4).
+//!
+//! - A **series** is a publisher's, tracked from the tape: every value its publisher states of it
+//!   at a whole second (a relayed value is its publisher's by key, `codec::relay`). A listing
+//!   **names** a series where its governing text writes exactly one tracked series' identifier as
+//!   a whole token.
+//! - A **window** is a trailing mean of a series: its end, one of the instants the listing
+//!   declares, by parameter; its length, one of the whole numbers the listing's text writes, in
+//!   seconds; and which of its two ends it holds. A term is a window and the places its mean is
+//!   rounded to, to the nearest, or no rounding.
+//! - Listings are held together as a **group**: one construction, and the series its texts name
+//!   (or, where they name none, the words of its text with every numeral taken out). Each
+//!   determination of a group's listing that states a number is a trial of every window of the
+//!   group: where the fold holds every second of the window, the mean is computed exactly from
+//!   the publisher's values, and a window no rounding of whose mean gives the stated value is
+//!   refuted. Rounding places are those some stated value of the group writes. A group whose
+//!   trials leave one term reads it; its listings' fixings are that term at each listing's own
+//!   instant.
+//! - A listing of a group no trial has reached reads, at tick zero, the one term its issuer's
+//!   groups read that its own declaration binds (it declares the instant, its text writes the
+//!   length, it names a series), counted on the listings so read that have since settled.
+//!
+//! Everything here is induced from recorded values, so every term is credal, stated with its
+//! counts. A term states the window the venue's values reproduce; what a venue does where the
+//! series has no value in the window is in no term here.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use exact::instant::UtcInstant;
+use exact::name::{Quantity, Scoped};
+use exact::num::{Int, Part, PosMag, PosQ, Q, Sign};
+use exact::schema::ParamValue;
+use view::terms::{Fixing, Operator, PublishedSeries};
+use view::{scoped_key, Event, Listing};
+
+use crate::semantic::egraph::{ClaimKey, WallAuthority};
+
+/// The registry a publisher's key is in, as a fixing and a relayed tick both name it.
+const PUBLISHER: &[u8] = b"publisher";
+
+/// Which of a window's two ends are in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Closure {
+    /// `[T - L, T)`.
+    StartClosedEndOpen,
+    /// `(T - L, T]`.
+    StartOpenEndClosed,
+}
+
+impl Closure {
+    fn code(self) -> &'static [u8] {
+        match self {
+            Closure::StartClosedEndOpen => b"start_closed_end_open",
+            Closure::StartOpenEndClosed => b"start_open_end_closed",
+        }
+    }
+}
+
+/// A published series: its publisher's code in the registry of publishers, and the publisher's
+/// own identifier of it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Series {
+    pub publisher: Vec<u8>,
+    pub id: String,
+}
+
+/// A trailing mean's shape: the listing parameter stating its end, its length and its closure.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Shape {
+    pub end: String,
+    pub seconds: u64,
+    pub closure: Closure,
+}
+
+/// A term: a window's shape and the places its mean is rounded to.
+type Term = (Shape, Option<u32>);
+
+/// A window at one listing's instant: `None` where the listing declares no such instant, and
+/// its mean where the fold holds every second of it.
+type Tried = ((Series, Shape), Option<Option<Q>>);
+
+/// A listing's fixing as System One reads it, and what establishes it: `None` where it is read
+/// among its issuer's terms and no listing so read has settled yet.
+#[derive(Clone)]
+pub struct ReadFixing {
+    pub fixing: Fixing,
+    pub basis: Option<WallAuthority>,
+}
+
+/// What a listing states that a term can bind.
+struct Stated {
+    pool: String,
+    construction: String,
+    /// The instants it declares, by parameter, each once: one declared twice differently is none.
+    instants: Vec<(String, UtcInstant, i64)>,
+    /// The whole numbers its text writes.
+    wholes: BTreeSet<u64>,
+    /// Its text's tokens of letters, digits and underscores.
+    tokens: BTreeSet<String>,
+    /// Its text with every numeral taken out.
+    words: String,
+}
+
+/// One window of a group under trial: the distinct (mean, stated value) pairs it was held to.
+#[derive(Default)]
+struct Held {
+    pairs: Vec<(Q, Q)>,
+    trials: u64,
+}
+
+#[derive(Default)]
+struct Group {
+    pool: String,
+    /// Every window not refuted, once the group's first trial has stated them.
+    windows: Option<BTreeMap<(Series, Shape), Held>>,
+    /// The decimal places its stated values write.
+    decimals: BTreeSet<u32>,
+    determinations: u64,
+    /// Determinations no window of it could be held to: the fold holds no whole window.
+    unheld: u64,
+    /// The one term its trials leave, as last computed.
+    reads: Option<(Series, Term)>,
+    /// Each listing whose determination is counted in it: the value stated and its places.
+    tried: BTreeMap<ClaimKey, (Q, u32)>,
+}
+
+/// How many groups the search has left in each state.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ObservedCensus {
+    /// Series tracked, and the values held of them.
+    pub series: usize,
+    pub values: usize,
+    pub groups: usize,
+    /// Groups whose trials leave one term.
+    pub explained: usize,
+    /// Groups whose trials leave two terms or more.
+    pub ambiguous: usize,
+    /// Groups every window of which a trial refuted.
+    pub refuted: usize,
+    /// Groups no determination of which could be held to a whole window.
+    pub untested: usize,
+    pub determinations: u64,
+    pub unheld_determinations: u64,
+    /// For each issuer: settled listings read at tick zero among its terms and held to their
+    /// value, and how many of them it did not reproduce.
+    pub tick_zero_settled: BTreeMap<String, (u64, u64)>,
+}
+
+/// The search's state.
+#[derive(Default)]
+pub struct Observed {
+    paths: BTreeMap<Series, BTreeMap<i64, Q>>,
+    /// The publishers of each series identifier tracked.
+    ids: BTreeMap<String, BTreeSet<Vec<u8>>>,
+    listings: BTreeMap<ClaimKey, Stated>,
+    groups: BTreeMap<String, Group>,
+    /// For each issuer, each term its groups read and how many of them read it.
+    pool_terms: BTreeMap<String, BTreeMap<Term, usize>>,
+    tick_zero: BTreeMap<String, (u64, u64)>,
+    /// The group each listing's determination is counted in.
+    trialed: BTreeMap<ClaimKey, String>,
+}
+
+// classified(wire_fact): nanoseconds in a millisecond
+const NS_PER_MS: i128 = 1_000_000;
+// classified(wire_fact): milliseconds in a second
+const MS_PER_S: i64 = 1000;
+
+fn int_i128(i: &Int) -> Option<i128> {
+    match i {
+        Int::Zero => Some(0),
+        Int::Of { sign, mag } => {
+            let m = mag.as_mag();
+            // classified(wire_fact): an i128 holds two 64-bit limbs
+            if m.limb_len() > 2 {
+                return None;
+            }
+            // classified(wire_fact): a limb is 64 bits
+            let v = u128::from(m.limb_at(0)) | (u128::from(m.limb_at(1)) << 64);
+            let v = match i128::try_from(v) {
+                Ok(v) => v,
+                Err(_) => return None,
+            };
+            Some(match sign {
+                Sign::Pos => v,
+                Sign::Neg => -v,
+            })
+        }
+    }
+}
+
+/// An instant in milliseconds of the UTC clock, rounded down.
+fn instant_ms(at: &UtcInstant) -> Option<i64> {
+    let ns = int_i128(at.ticks_ns())?;
+    let Ok(ms) = i64::try_from(ns.div_euclid(NS_PER_MS)) else {
+        return None;
+    };
+    Some(ms)
+}
+
+/// A positive whole number that fits 64 bits.
+fn whole(q: &Q) -> Option<u64> {
+    let floored = q.floored();
+    if floored.part != Part::Whole {
+        return None;
+    }
+    let n = int_i128(&floored.floor)?;
+    if n <= 0 {
+        return None;
+    }
+    let Ok(n) = u64::try_from(n) else {
+        return None;
+    };
+    Some(n)
+}
+
+fn ten_pow(places: u32) -> PosQ {
+    let mut m = PosMag::one();
+    for _ in 0..places {
+        // classified(wire_fact): decimal places are powers of ten
+        if let Some(ten) = PosMag::from_u64(10) {
+            m = m.mul(&ten);
+        }
+    }
+    PosQ::whole(m)
+}
+
+/// Whether `stated` is `mean` rounded to the nearest at `places`, at a tie either neighbour; with
+/// no places, whether it is the mean.
+fn rounds_to(mean: &Q, stated: &Q, places: Option<u32>) -> bool {
+    let Some(places) = places else {
+        return mean == stated;
+    };
+    let unit = ten_pow(places);
+    let floored = mean.mul(&unit.to_q()).floored();
+    let low = floored.floor.to_q().over(Sign::Pos, &unit);
+    let high = floored.floor.to_q().add(&Q::one()).over(Sign::Pos, &unit);
+    match floored.part {
+        Part::Whole | Part::UnderHalf => *stated == low,
+        Part::OverHalf => *stated == high,
+        Part::Half => *stated == low || *stated == high,
+    }
+}
+
+/// The first and last whole seconds of a window, in milliseconds of the UTC clock, and how many
+/// whole seconds lie between them, ends included.
+fn window(end_ms: i64, seconds: u64, closure: Closure) -> Option<(i64, i64, u64)> {
+    let length = match i64::try_from(seconds) {
+        Ok(s) => s.checked_mul(MS_PER_S)?,
+        Err(_) => return None,
+    };
+    let start = end_ms.checked_sub(length)?;
+    let (lo, hi) = match closure {
+        Closure::StartClosedEndOpen => (start, end_ms - 1),
+        Closure::StartOpenEndClosed => (start + 1, end_ms),
+    };
+    let first = (lo.div_euclid(MS_PER_S) + i64::from(lo.rem_euclid(MS_PER_S) != 0)) * MS_PER_S;
+    let last = hi.div_euclid(MS_PER_S) * MS_PER_S;
+    if last < first {
+        return None;
+    }
+    let Ok(count) = u64::try_from((last - first) / MS_PER_S + 1) else {
+        return None;
+    };
+    Some((first, last, count))
+}
+
+impl Group {
+    /// Every term its trials leave: a window held to a trial at least, with each rounding every
+    /// pair it was held to agrees with.
+    fn survivors(&self) -> Vec<(Series, Term)> {
+        let mut out = Vec::new();
+        for ((series, shape), held) in self.windows.iter().flatten() {
+            if held.trials == 0 {
+                continue;
+            }
+            let places = std::iter::once(None).chain(self.decimals.iter().map(|d| Some(*d)));
+            for p in places {
+                if held.pairs.iter().all(|(mean, stated)| rounds_to(mean, stated, p)) {
+                    out.push((series.clone(), (shape.clone(), p)));
+                }
+            }
+        }
+        out
+    }
+
+    fn trials(&self, series: &Series, shape: &Shape) -> u64 {
+        match self.windows.as_ref().and_then(|w| w.get(&(series.clone(), shape.clone()))) {
+            Some(held) => held.trials,
+            None => 0,
+        }
+    }
+}
+
+impl Observed {
+    /// Take a tick: a publisher's own value of its series, at a whole second, extends the
+    /// series' path. The first value stated of a second is the one kept.
+    pub fn tick(&mut self, event: &Event) {
+        let Event::StreamTick {
+            party,
+            quantity,
+            value,
+            valid_at: Some(at),
+            ..
+        } = event
+        else {
+            return;
+        };
+        let (registry, publisher) = scoped_key(party.id());
+        if registry != PUBLISHER || publisher != quantity.id().registry() {
+            return;
+        }
+        let Some(ns) = int_i128(at.ticks_ns()) else {
+            return;
+        };
+        let Ok(id) = String::from_utf8(quantity.id().code().to_vec()) else {
+            return;
+        };
+        let Ok(ms) = i64::try_from(ns.div_euclid(NS_PER_MS)) else {
+            return;
+        };
+        if ns.rem_euclid(NS_PER_MS) != 0 || ms.rem_euclid(MS_PER_S) != 0 {
+            return;
+        }
+        self.ids.entry(id.clone()).or_default().insert(publisher.clone());
+        self.paths
+            .entry(Series { publisher, id })
+            .or_default()
+            .entry(ms)
+            .or_insert_with(|| value.clone());
+    }
+
+    /// A listing declared or amended: what it states that a term can bind.
+    pub fn listed(
+        &mut self,
+        claim: &ClaimKey,
+        pool: &str,
+        construction: &str,
+        text: &str,
+        numerals: &[(Q, std::ops::Range<usize>)],
+        listing: &Listing,
+    ) {
+        let mut instants: Vec<(String, UtcInstant, i64)> = Vec::new();
+        let mut conflicting: BTreeSet<String> = BTreeSet::new();
+        for p in &listing.params {
+            let ParamValue::Instant { value } = &p.value else {
+                continue;
+            };
+            let Ok(name) = String::from_utf8(p.quantity.id().code().to_vec()) else {
+                continue;
+            };
+            let Some(ms) = instant_ms(value) else {
+                continue;
+            };
+            match instants.iter().find(|(n, _, _)| *n == name) {
+                Some((_, _, held)) => {
+                    if *held != ms {
+                        conflicting.insert(name);
+                    }
+                }
+                None => instants.push((name, value.clone(), ms)),
+            }
+        }
+        instants.retain(|(name, _, _)| !conflicting.iter().any(|c| c == name));
+        let mut words = String::new();
+        let mut at = 0;
+        for (_, span) in numerals {
+            if span.start < at {
+                continue;
+            }
+            if let Some(between) = text.get(at..span.start) {
+                words.push_str(between);
+            }
+            words.push('\u{0}');
+            at = span.end;
+        }
+        if let Some(rest) = text.get(at..) {
+            words.push_str(rest);
+        }
+        let tokens = text
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let stated = Stated {
+            pool: pool.to_owned(),
+            construction: construction.to_owned(),
+            instants,
+            wholes: numerals.iter().filter_map(|(q, _)| whole(q)).collect(),
+            tokens,
+            words,
+        };
+        // A listing read into another group takes its trial with it: out of the one it was
+        // counted in here, and in again when its determination is next folded.
+        let key = self.group_key(&stated);
+        let moved = self.trialed.get(claim).is_some_and(|k| *k != key);
+        self.listings.insert(claim.clone(), stated);
+        if moved {
+            self.retract(claim);
+        }
+    }
+
+    pub fn withdrawn(&mut self, claim: &ClaimKey) {
+        self.listings.remove(claim);
+        self.retract(claim);
+    }
+
+    /// The one tracked series whose identifier the listing's text writes.
+    fn named(&self, stated: &Stated) -> Option<Series> {
+        let mut found: Option<Series> = None;
+        for token in &stated.tokens {
+            for publisher in self.ids.get(token).into_iter().flatten() {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(Series {
+                    publisher: publisher.clone(),
+                    id: token.clone(),
+                });
+            }
+        }
+        found
+    }
+
+    fn group_key(&self, stated: &Stated) -> String {
+        match self.named(stated) {
+            Some(series) => format!("{}\u{0}series {}", stated.construction, series.id),
+            None => format!("{}\u{0}words {}", stated.construction, stated.words),
+        }
+    }
+
+    /// The exact mean of a series over a window, where the fold holds every second of it. A
+    /// window longer than the series' whole path is not held, and costs nothing to say so.
+    fn mean(&self, series: &Series, end_ms: i64, shape: &Shape) -> Option<Q> {
+        let path = self.paths.get(series)?;
+        let (first, last, count) = window(end_ms, shape.seconds, shape.closure)?;
+        let Ok(held) = u64::try_from(path.len()) else {
+            return None;
+        };
+        if count > held {
+            return None;
+        }
+        // Every value held is at a whole second, so the window is whole where as many values
+        // lie in it as it has seconds.
+        let mut sum = Q::zero();
+        let mut found = 0u64;
+        for (_, value) in path.range(first..=last) {
+            sum = sum.add(value);
+            found += 1;
+        }
+        if found != count {
+            return None;
+        }
+        Some(sum.over(Sign::Pos, &PosQ::whole(PosMag::from_u64(count)?)))
+    }
+
+    /// The one term of its issuer's groups that the listing's own declaration binds, with the
+    /// series it names.
+    fn among_its_issuers(&self, stated: &Stated) -> Option<(Series, Term)> {
+        let series = self.named(stated)?;
+        let mut bound = self
+            .pool_terms
+            .get(&stated.pool)
+            .into_iter()
+            .flatten()
+            .filter(|((shape, _), n)| {
+                **n > 0
+                    && stated.instants.iter().any(|(name, _, _)| *name == shape.end)
+                    && stated.wholes.iter().any(|w| *w == shape.seconds)
+            })
+            .map(|(term, _)| term.clone());
+        let first = bound.next()?;
+        if bound.next().is_some() {
+            return None;
+        }
+        Some((series, first))
+    }
+
+    /// A listing's determination stated a number, written with `decimals` places: a trial of
+    /// every window of its group, counted once for the group the listing is in.
+    pub fn determined(&mut self, claim: &ClaimKey, value: &Q, decimals: u32) {
+        let Some(stated) = self.listings.get(claim) else {
+            return;
+        };
+        let key = self.group_key(stated);
+        // Counted already in this group with this value: nothing new. Counted elsewhere, or with
+        // a value since revised: taken out and tried again.
+        let counted = self.trialed.get(claim).map(|k| {
+            *k == key
+                && self
+                    .groups
+                    .get(k)
+                    .and_then(|g| g.tried.get(claim))
+                    .is_some_and(|(v, d)| v == value && *d == decimals)
+        });
+        match counted {
+            Some(true) => return,
+            Some(false) => self.retract(claim),
+            None => {}
+        }
+        let Some(stated) = self.listings.get(claim) else {
+            return;
+        };
+        let pool = stated.pool.clone();
+        let own = self.groups.get(&key).and_then(|g| g.reads.clone());
+        // Read at tick zero just before this settlement: held to it, and counted.
+        if own.is_none() {
+            if let Some((series, (shape, places))) = self.among_its_issuers(stated) {
+                let end = stated.instants.iter().find(|(n, _, _)| *n == shape.end).map(|(_, _, ms)| *ms);
+                if let Some(mean) = end.and_then(|ms| self.mean(&series, ms, &shape)) {
+                    let entry = self.tick_zero.entry(pool).or_insert((0, 0));
+                    entry.0 += 1;
+                    if !rounds_to(&mean, value, places) {
+                        entry.1 += 1;
+                    }
+                }
+            }
+        }
+        self.trial(&key, claim, value, decimals);
+        if let Some(group) = self.groups.get_mut(&key) {
+            group.tried.insert(claim.clone(), (value.clone(), decimals));
+        }
+        self.trialed.insert(claim.clone(), key.clone());
+        self.refresh(&key);
+    }
+
+    /// Take a listing's trial out of the group it was counted in: the group's windows are
+    /// searched again from its other listings' trials, and a group left with none is gone.
+    fn retract(&mut self, claim: &ClaimKey) {
+        let Some(key) = self.trialed.remove(claim) else {
+            return;
+        };
+        let Some(group) = self.groups.get_mut(&key) else {
+            return;
+        };
+        group.tried.remove(claim);
+        let rest = std::mem::take(&mut group.tried);
+        group.windows = None;
+        group.decimals.clear();
+        group.determinations = 0;
+        group.unheld = 0;
+        for (other, (value, decimals)) in &rest {
+            self.trial(&key, other, value, *decimals);
+        }
+        let empty = rest.is_empty();
+        if let Some(group) = self.groups.get_mut(&key) {
+            group.tried = rest;
+        }
+        self.refresh(&key);
+        if empty {
+            self.groups.remove(&key);
+        }
+    }
+
+    /// Hold every window of group `key` to one listing's stated value. The group's windows are
+    /// stated at its first trial: each series its listing names (every tracked series where it
+    /// names none), ended at each instant it declares, as long as each whole number its text
+    /// writes, at either closure.
+    fn trial(&mut self, key: &str, claim: &ClaimKey, value: &Q, decimals: u32) {
+        let Some(stated) = self.listings.get(claim) else {
+            return;
+        };
+        let fresh = match self.groups.get(key).map(|g| g.windows.is_some()) {
+            Some(true) => None,
+            Some(false) | None => {
+                let series: Vec<Series> = match self.named(stated) {
+                    Some(series) => vec![series],
+                    None => self.paths.keys().cloned().collect(),
+                };
+                let mut windows = BTreeMap::new();
+                for s in &series {
+                    for (end, _, _) in &stated.instants {
+                        for seconds in &stated.wholes {
+                            for closure in [Closure::StartClosedEndOpen, Closure::StartOpenEndClosed] {
+                                windows.insert(
+                                    (
+                                        s.clone(),
+                                        Shape {
+                                            end: end.clone(),
+                                            seconds: *seconds,
+                                            closure,
+                                        },
+                                    ),
+                                    Held::default(),
+                                );
+                            }
+                        }
+                    }
+                }
+                Some(windows)
+            }
+        };
+        // Each window's mean at this listing's instant, before the group is changed.
+        let candidates: Vec<(Series, Shape)> = match (&fresh, self.groups.get(key)) {
+            (Some(windows), Some(_) | None) => windows.keys().cloned().collect(),
+            (None, Some(g)) => g.windows.iter().flatten().map(|(k, _)| k.clone()).collect(),
+            (None, None) => Vec::new(),
+        };
+        let mut means: Vec<Tried> = Vec::with_capacity(candidates.len());
+        for (series, shape) in candidates {
+            // A window ended by a parameter this listing does not declare is no term of it.
+            let end = stated.instants.iter().find(|(n, _, _)| *n == shape.end).map(|(_, _, ms)| *ms);
+            let mean = end.map(|ms| self.mean(&series, ms, &shape));
+            means.push(((series, shape), mean));
+        }
+        let pool = stated.pool.clone();
+        let group = self.groups.entry(key.to_owned()).or_default();
+        group.pool = pool;
+        if let Some(windows) = fresh {
+            group.windows = Some(windows);
+        }
+        group.determinations += 1;
+        group.decimals.insert(decimals);
+        let places: Vec<Option<u32>> = std::iter::once(None)
+            .chain(group.decimals.iter().map(|d| Some(*d)))
+            .collect();
+        let mut held_any = false;
+        if let Some(windows) = &mut group.windows {
+            for (window, mean) in means {
+                match mean {
+                    None => {
+                        windows.remove(&window);
+                    }
+                    Some(None) => {}
+                    Some(Some(mean)) => {
+                        held_any = true;
+                        let Some(held) = windows.get_mut(&window) else {
+                            continue;
+                        };
+                        held.trials += 1;
+                        if !held.pairs.iter().any(|(m, s)| *m == mean && s == value) {
+                            held.pairs.push((mean, value.clone()));
+                        }
+                        let alive = places
+                            .iter()
+                            .any(|p| held.pairs.iter().all(|(m, s)| rounds_to(m, s, *p)));
+                        if !alive {
+                            windows.remove(&window);
+                        }
+                    }
+                }
+            }
+        }
+        if !held_any {
+            group.unheld += 1;
+        }
+    }
+
+    /// The one term a group's trials leave, and its issuer's terms kept with it.
+    fn refresh(&mut self, key: &str) {
+        let Some(group) = self.groups.get_mut(key) else {
+            return;
+        };
+        let mut survivors = group.survivors();
+        let now = if survivors.len() == 1 { survivors.pop() } else { None };
+        if group.reads != now {
+            let terms = self.pool_terms.entry(group.pool.clone()).or_default();
+            if let Some((_, term)) = &group.reads {
+                if let Some(n) = terms.get_mut(term) {
+                    *n -= 1;
+                }
+            }
+            if let Some((_, term)) = &now {
+                *terms.entry(term.clone()).or_default() += 1;
+            }
+            group.reads = now;
+        }
+    }
+
+    /// A listing's fixing: its group's term at its own instant, or at tick zero the one term of
+    /// its issuer's that its declaration binds.
+    pub fn term(&self, claim: &ClaimKey, reader_version: &str) -> Option<ReadFixing> {
+        let stated = self.listings.get(claim)?;
+        let key = self.group_key(stated);
+        let own = self.groups.get(&key).and_then(|g| g.reads.clone().map(|r| (g, r)));
+        let (series, (shape, places), basis) = match own {
+            Some((group, (series, term))) => {
+                let basis = WallAuthority::Inferred {
+                    reader_version: reader_version.to_owned(),
+                    kind: format!(
+                        "observation term reproducing the values recorded for {}",
+                        stated.construction
+                    ),
+                    pairs: group.trials(&series, &term.0),
+                    disagreements: 0,
+                };
+                (series, term, Some(basis))
+            }
+            None => {
+                let (series, term) = self.among_its_issuers(stated)?;
+                let basis = match self.tick_zero.get(&stated.pool) {
+                    Some(&(pairs, disagreements)) if pairs > 0 => Some(WallAuthority::Inferred {
+                        reader_version: reader_version.to_owned(),
+                        kind: format!("tick-zero observation term among those of {}", stated.pool),
+                        pairs,
+                        disagreements,
+                    }),
+                    Some(_) | None => None,
+                };
+                (series, term, basis)
+            }
+        };
+        let (_, end, _) = stated.instants.iter().find(|(n, _, _)| *n == shape.end)?;
+        let parameter = |name: &[u8]| (b"parameter".to_vec(), name.to_vec());
+        let named = |code: &[u8]| ParamValue::Quantity {
+            quantity: Quantity::of(Scoped::of(b"observation value", code)),
+        };
+        let mut operators = vec![Operator {
+            op: (b"operator".to_vec(), b"trailing_mean".to_vec()),
+            params: BTreeMap::from([
+                (parameter(b"end"), ParamValue::Instant { value: end.clone() }),
+                (
+                    parameter(b"seconds"),
+                    ParamValue::Scalar {
+                        value: Q::from_u64(shape.seconds),
+                    },
+                ),
+                (parameter(b"interval"), named(shape.closure.code())),
+            ]),
+        }];
+        if let Some(places) = places {
+            operators.push(Operator {
+                op: (b"operator".to_vec(), b"round".to_vec()),
+                params: BTreeMap::from([
+                    (
+                        parameter(b"places"),
+                        ParamValue::Scalar {
+                            value: Q::from_u64(u64::from(places)),
+                        },
+                    ),
+                    (parameter(b"mode"), named(b"nearest")),
+                ]),
+            });
+        }
+        Some(ReadFixing {
+            fixing: Fixing {
+                series: PublishedSeries {
+                    publisher: (PUBLISHER.to_vec(), series.publisher),
+                    id: series.id,
+                },
+                operators,
+            },
+            basis,
+        })
+    }
+
+    pub fn census(&self) -> ObservedCensus {
+        let mut c = ObservedCensus {
+            series: self.paths.len(),
+            values: self.paths.values().map(BTreeMap::len).sum(),
+            groups: self.groups.len(),
+            tick_zero_settled: self.tick_zero.clone(),
+            ..ObservedCensus::default()
+        };
+        for g in self.groups.values() {
+            c.determinations += g.determinations;
+            c.unheld_determinations += g.unheld;
+            let held = g.windows.iter().flatten().any(|(_, h)| h.trials > 0);
+            let survivors = g.survivors().len();
+            if survivors == 1 {
+                c.explained += 1;
+            } else if survivors > 1 {
+                c.ambiguous += 1;
+            } else if held || g.unheld < g.determinations {
+                c.refuted += 1;
+            } else {
+                c.untested += 1;
+            }
+        }
+        c
+    }
+}

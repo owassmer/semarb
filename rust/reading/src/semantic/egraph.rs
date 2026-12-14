@@ -690,6 +690,9 @@ pub struct LoweredClaim {
     /// Every program it can be read as.
     pub programs: Vec<Graph>,
     pub reading: LoweredReading,
+    /// The fixing it pays on, where the fold reads one: the published series and the operators
+    /// its venue's recorded values reproduce (`observed`). Stated by the fold at lowering.
+    pub observation_term: Option<crate::semantic::observed::ReadFixing>,
 }
 
 /// The joint resolutions a set of claims admits, and what establishes it. Certified authorities
@@ -841,28 +844,71 @@ pub struct Group<'a> {
     pub members: Vec<Member<'a>>,
 }
 
-/// What a member's program pays one contract at the observation `x`.
-fn pay(program: &Graph, member: &Member<'_>, x: &Q) -> Result<Result<NormativeOutcome, Unlowered>, String> {
+/// What one port of a program is for one member: the observation, a number its texts write, or
+/// the observation less that number.
+enum Fact {
+    Stated,
+    Written(Q),
+    Less(Q),
+}
+
+/// A member's program with each port it reads bound for that member, once: at each world only
+/// the observation changes.
+struct Bound<'a> {
+    program: &'a Graph,
+    facts: Result<Vec<(String, Fact)>, Unlowered>,
+}
+
+fn bind<'a>(program: &'a Graph, member: &Member<'_>) -> Bound<'a> {
     let table = ports(member.slots);
     let written = written_slots(member.fixed, member.slots);
-    let mut facts = Bindings::new();
+    let mut facts = Vec::new();
     for name in program.ports() {
-        let value = match table.get(name) {
-            Some(Port::Stated) => x.clone(),
+        let fact = match table.get(name) {
+            Some(Port::Stated) => Ok(Fact::Stated),
             Some(Port::Slot(k)) => match written.get(*k).cloned().flatten() {
-                Some(v) => v,
-                None => return Ok(Err(Unlowered::UnwrittenSlot(port_name(Port::Slot(*k))))),
+                Some(v) => Ok(Fact::Written(v)),
+                None => Err(Unlowered::UnwrittenSlot(port_name(Port::Slot(*k)))),
             },
             Some(Port::LessSlot(k)) => match written.get(*k).cloned().flatten() {
-                Some(v) => x.sub(&v),
-                None => return Ok(Err(Unlowered::UnwrittenSlot(port_name(Port::Slot(*k))))),
+                Some(v) => Ok(Fact::Less(v)),
+                None => Err(Unlowered::UnwrittenSlot(port_name(Port::Slot(*k)))),
             },
-            Some(Port::IsSlot(_)) => return Ok(Err(Unlowered::WordObservation)),
-            None => return Ok(Err(Unlowered::ForeignInput(name.to_owned()))),
+            Some(Port::IsSlot(_)) => Err(Unlowered::WordObservation),
+            None => Err(Unlowered::ForeignInput(name.to_owned())),
         };
-        facts.insert(name.to_owned(), value);
+        match fact {
+            Ok(fact) => facts.push((name.to_owned(), fact)),
+            Err(why) => {
+                return Bound {
+                    program,
+                    facts: Err(why),
+                }
+            }
+        }
     }
-    let paid = program.evaluate(&facts)?;
+    Bound {
+        program,
+        facts: Ok(facts),
+    }
+}
+
+/// What a member's program pays one contract at the observation `x`.
+fn pay(bound: &Bound<'_>, x: &Q) -> Result<Result<NormativeOutcome, Unlowered>, String> {
+    let named = match &bound.facts {
+        Ok(named) => named,
+        Err(why) => return Ok(Err(why.clone())),
+    };
+    let mut facts = Bindings::new();
+    for (name, fact) in named {
+        let value = match fact {
+            Fact::Stated => x.clone(),
+            Fact::Written(v) => v.clone(),
+            Fact::Less(v) => x.sub(v),
+        };
+        facts.insert(name.clone(), value);
+    }
+    let paid = bound.program.evaluate(&facts)?;
     let mut amounts = paid.values();
     Ok(match (amounts.next(), amounts.next()) {
         (None, None) => Ok(NormativeOutcome::Cash(Q::zero())),
@@ -916,20 +962,44 @@ pub fn joint_rows(groups: &[Group<'_>]) -> Result<Result<Vec<GroupRow>, Unlowere
         Ok(w) => w,
         Err(why) => return Ok(Err(Unlowered::NotPiecewise(why))),
     };
-    let mut rows: Vec<GroupRow> = Vec::new();
+    // Each distinct outcome once, and each row as its outcomes' places among them: rows are then
+    // ordered, so one already found is known in the time of a lookup, not of a scan of them all.
+    let mut outcomes: Vec<NormativeOutcome> = Vec::new();
+    let mut place = |o: NormativeOutcome| -> usize {
+        match outcomes.iter().position(|held| *held == o) {
+            Some(i) => i,
+            None => {
+                outcomes.push(o);
+                outcomes.len() - 1
+            }
+        }
+    };
+    let mut found: BTreeSet<Vec<Vec<usize>>> = BTreeSet::new();
+    let mut order: Vec<Vec<Vec<usize>>> = Vec::new();
+    // Each group's programs bound for each of its members, once for every world.
+    let bound: Vec<Vec<Vec<Bound<'_>>>> = groups
+        .iter()
+        .map(|g| {
+            g.programs
+                .iter()
+                .map(|p| g.members.iter().map(|m| bind(p, m)).collect())
+                .collect()
+        })
+        .collect();
     for world in worlds {
-        let mut partial: Vec<GroupRow> = vec![Vec::new()];
-        for g in groups {
-            let mut options: Vec<Vec<NormativeOutcome>> = Vec::new();
-            for p in &g.programs {
-                let mut paid = Vec::with_capacity(g.members.len());
-                for m in &g.members {
-                    match pay(p, m, &world.input)? {
-                        Ok(o) => paid.push(o),
+        let mut partial: Vec<Vec<Vec<usize>>> = vec![Vec::new()];
+        for programs in &bound {
+            let mut options: Vec<Vec<usize>> = Vec::new();
+            let mut seen: BTreeSet<Vec<usize>> = BTreeSet::new();
+            for members in programs {
+                let mut paid = Vec::with_capacity(members.len());
+                for m in members {
+                    match pay(m, &world.input)? {
+                        Ok(o) => paid.push(place(o)),
                         Err(why) => return Ok(Err(why)),
                     }
                 }
-                if !options.contains(&paid) {
+                if seen.insert(paid.clone()) {
                     options.push(paid);
                 }
             }
@@ -944,11 +1014,19 @@ pub fn joint_rows(groups: &[Group<'_>]) -> Result<Result<Vec<GroupRow>, Unlowere
             partial = next;
         }
         for row in partial {
-            if !rows.contains(&row) {
-                rows.push(row);
+            if found.insert(row.clone()) {
+                order.push(row);
             }
         }
     }
+    let rows: Vec<GroupRow> = order
+        .into_iter()
+        .map(|row| {
+            row.into_iter()
+                .map(|group| group.into_iter().map(|i| outcomes[i].clone()).collect())
+                .collect()
+        })
+        .collect();
     Ok(Ok(rows))
 }
 
@@ -966,7 +1044,17 @@ pub struct CredalEGraph {
     clauses: BTreeMap<ClauseId, Vec<HyperEdge>>,
     touching: BTreeMap<CoordSpan, BTreeSet<EdgeKey>>,
     venue: CoordClasses,
+    /// Each clause's place in the order its edges last changed: no part of what the graph
+    /// states, only what a lowering already made of a clause may be kept by.
+    revisions: BTreeMap<ClauseId, u64>,
+    revision: u64,
+    /// The rows the last lowering found for each set of claims, by the clauses that state them
+    /// as they stood: a set whose clauses have not changed since is not searched again.
+    lowered_rows: std::cell::RefCell<BTreeMap<RowsKey, Result<Allowed, Unlowered>>>,
 }
+
+/// The claims of one factor, in order, each with its clause and that clause's revision.
+type RowsKey = Vec<(ClauseId, u64, ClaimKey)>;
 
 fn hash_mag(h: &mut Sha256, m: &Mag) {
     let n = m.limb_len();
@@ -1515,38 +1603,76 @@ impl CredalEGraph {
     pub fn apply_clause_delta(
         &mut self,
         clause: ClauseId,
-        mut edges: Vec<HyperEdge>,
+        edges: Vec<HyperEdge>,
     ) -> Result<(), String> {
-        let mut seen_ids = BTreeSet::new();
-        for edge in &edges {
-            edge.validate()?;
-            if !seen_ids.insert(edge.id.as_str()) {
-                return Err(format!("duplicate hyperedge id `{}` in clause", edge.id));
+        self.apply_clause_deltas(vec![(clause, edges)])
+    }
+
+    /// Replace the edges of several clauses at once: the graph after is the graph each delta
+    /// applied in turn would leave, and the components they touch are walked, checked and
+    /// classed once for all of them. A clause stated twice, or any violation, refuses them all
+    /// and leaves the graph as it was. A clause restated with the edges it has is no delta.
+    pub fn apply_clause_deltas(
+        &mut self,
+        deltas: Vec<(ClauseId, Vec<HyperEdge>)>,
+    ) -> Result<(), String> {
+        let mut changed: Vec<(ClauseId, Option<Vec<HyperEdge>>, Vec<HyperEdge>)> = Vec::new();
+        let mut stated = BTreeSet::new();
+        for (clause, mut edges) in deltas {
+            if !stated.insert(clause.clone()) {
+                return Err("a clause stated twice in one delta".into());
+            }
+            let mut seen_ids = BTreeSet::new();
+            for edge in &edges {
+                edge.validate()?;
+                if !seen_ids.insert(edge.id.as_str()) {
+                    return Err(format!("duplicate hyperedge id `{}` in clause", edge.id));
+                }
+            }
+            // Canonical order by edge id for strict arrival-order invariance.
+            edges.sort_by(|a, b| a.id.cmp(&b.id));
+            let previous = self.clauses.get(&clause).cloned();
+            let same = match &previous {
+                Some(old) => *old == edges,
+                None => edges.is_empty(),
+            };
+            if !same {
+                changed.push((clause, previous, edges));
             }
         }
-        // Canonical order by edge id for strict arrival-order invariance.
-        edges.sort_by(|a, b| a.id.cmp(&b.id));
-        let previous = self.clauses.get(&clause).cloned();
+        if changed.is_empty() {
+            return Ok(());
+        }
         let mut seeds = BTreeSet::new();
-        for edge in previous.iter().flatten().chain(&edges) {
-            for c in edge.touched_coords() {
-                seeds.insert(c.clone());
+        for (_, previous, edges) in &changed {
+            for edge in previous.iter().flatten().chain(edges) {
+                for c in edge.touched_coords() {
+                    seeds.insert(c.clone());
+                }
             }
         }
-        // The component before the delta, so the spans it leaves are reclassed too.
+        // The components before the delta, so the spans it leaves are reclassed too.
         let (spans_before, _) = self.component(&seeds);
-        if let Some(old) = &previous {
-            self.unindex(&clause, old);
-        }
-        if edges.is_empty() {
-            self.clauses.remove(&clause);
-        } else {
-            self.index(&clause, &edges);
-            self.clauses.insert(clause.clone(), edges);
+        for (clause, previous, edges) in &changed {
+            if let Some(old) = previous {
+                self.unindex(clause, old);
+            }
+            if edges.is_empty() {
+                self.clauses.remove(clause);
+            } else {
+                self.index(clause, edges);
+                self.clauses.insert(clause.clone(), edges.clone());
+            }
+            self.revision += 1;
+            if edges.is_empty() {
+                self.revisions.remove(clause);
+            } else {
+                self.revisions.insert(clause.clone(), self.revision);
+            }
         }
         let (spans_after, unifications) = self.component(&seeds);
-        // Every edge of the affected component must depend on no stratum above its own. The
-        // component is partitioned once, by every unification and by the certified ones alone,
+        // Every edge of the affected components must depend on no stratum above its own. The
+        // components are partitioned once, by every unification and by the certified ones alone,
         // with the highest stratum among each part's unifications and how many hold it; an
         // edge's dependencies are then read from the parts its coordinates lie in, less itself.
         let mut affected: BTreeSet<EdgeKey> = BTreeSet::new();
@@ -1585,18 +1711,21 @@ impl CredalEGraph {
             }
         }
         if let Some(why) = violation {
-            // Restore the clause as it was, and the classes with it.
-            let current = self.clauses.get(&clause).cloned();
-            if let Some(cur) = &current {
-                self.unindex(&clause, cur);
-            }
-            match previous {
-                Some(old) => {
-                    self.index(&clause, &old);
-                    self.clauses.insert(clause, old);
+            // Restore every clause as it was, and the classes with them.
+            for (clause, previous, edges) in changed {
+                if !edges.is_empty() {
+                    self.unindex(&clause, &edges);
                 }
-                None => {
-                    self.clauses.remove(&clause);
+                self.revision += 1;
+                self.revisions.insert(clause.clone(), self.revision);
+                match previous {
+                    Some(old) => {
+                        self.index(&clause, &old);
+                        self.clauses.insert(clause, old);
+                    }
+                    None => {
+                        self.clauses.remove(&clause);
+                    }
                 }
             }
             let (spans, unifications) = self.component(&seeds);
@@ -1805,6 +1934,7 @@ impl CredalEGraph {
                             slots: coords.len() - 1,
                             programs: alternatives.iter().map(|a| a.program.clone()).collect(),
                             reading,
+                            observation_term: None,
                         });
                     }
                     HyperEdgeKind::ResolutionFactor {
@@ -1866,6 +1996,37 @@ impl CredalEGraph {
             }
             authorities
         };
+        // The rows of a set of claims are a function of the clauses that state them. Where no
+        // domain or binding is given from outside, a set whose clauses stand as they did at the
+        // last lowering keeps the rows found then; the rest are searched, and only this
+        // lowering's sets are kept.
+        let keep = domain.is_empty() && fixed.is_empty();
+        let before = if keep {
+            std::mem::take(&mut *self.lowered_rows.borrow_mut())
+        } else {
+            BTreeMap::new()
+        };
+        let mut kept: BTreeMap<RowsKey, Result<Allowed, Unlowered>> = BTreeMap::new();
+        let mut rows_of = |claims: &[LoweredClaim], members: &[usize]| -> Result<Result<Allowed, Unlowered>, String> {
+            if !keep {
+                return factor_over(claims, members);
+            }
+            let mut key: RowsKey = Vec::with_capacity(members.len());
+            for &i in members {
+                let c = claims.get(i).ok_or("a claim index past the claims")?;
+                let revision = self.revisions.get(&c.clause).copied().ok_or("a claim of no clause")?;
+                key.push((c.clause.clone(), revision, c.claim.clone()));
+            }
+            if let Some(found) = kept.get(&key) {
+                return Ok(found.clone());
+            }
+            let found = match before.get(&key) {
+                Some(found) => found.clone(),
+                None => factor_over(claims, members)?,
+            };
+            kept.insert(key, found.clone());
+            Ok(found)
+        };
         let mut certified_factors = Vec::new();
         let mut credal_factors = Vec::new();
         for (root, members) in &on {
@@ -1882,7 +2043,7 @@ impl CredalEGraph {
                 }],
             };
             let authorities = bases(members, formed_by);
-            match factor_over(&out.claims, members)? {
+            match rows_of(&out.claims, members)? {
                 Ok(allowed) => {
                     let factor = JointFactor {
                         claims: members.iter().map(|&i| out.claims[i].claim.clone()).collect(),
@@ -1922,7 +2083,7 @@ impl CredalEGraph {
                 }
             }
             let authorities = bases(&idx, joined_by);
-            match factor_over(&out.claims, &idx)? {
+            match rows_of(&out.claims, &idx)? {
                 Ok(allowed) => out.credal_factors.push(JointFactor {
                     claims: idx.iter().map(|&i| out.claims[i].claim.clone()).collect(),
                     observation: None,
@@ -1931,6 +2092,9 @@ impl CredalEGraph {
                 }),
                 Err(why) => out.unlowered.push((root, why)),
             }
+        }
+        if keep {
+            *self.lowered_rows.borrow_mut() = kept;
         }
         Ok(out)
     }
