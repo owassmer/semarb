@@ -2242,6 +2242,15 @@ impl SystemOne {
             later.extend(clauses.iter().cloned());
             return Ok(());
         }
+        // Groups whose trials moved out are searched again once, here; the listings of any whose
+        // fixing changed are stated again with the rest.
+        let mut settled = clauses.clone();
+        for claim in self.observed.settle() {
+            if let Some(l) = self.listings.get(&claim) {
+                settled.insert(l.read.clause()?);
+            }
+        }
+        let clauses = &settled;
         // Every clause's edges, then one delta: the graph walks each component they touch once.
         let mut deltas = Vec::with_capacity(clauses.len());
         for clause in clauses {

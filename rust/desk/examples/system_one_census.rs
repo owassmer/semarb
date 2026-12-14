@@ -50,7 +50,16 @@ fn main() -> Result<(), String> {
     };
     let mut desk = Intake::with_blob_store(blobs);
     let mut one = SystemOne::new("system-one census")?;
+    // A third argument stops the fold after that many records.
+    let limit: Option<u64> = match std::env::args().nth(3) {
+        Some(n) => Some(n.parse().map_err(|_| "a record count")?),
+        None => None,
+    };
     let mut fold_seconds = 0.0;
+    // The fold's time by what a transition carries: none of what System One reads (book updates,
+    // prints, account records), or some of it. Each: transitions, records, seconds.
+    let mut by_kind = BTreeMap::<&str, (u64, f64)>::new();
+    let mut records = 0u64;
     let mut decode_errors = BTreeMap::<String, usize>::new();
     while let Some(env) = reader.read_next().map_err(|e| e.to_string())? {
         let out = desk.take(&env);
@@ -59,10 +68,31 @@ fn main() -> Result<(), String> {
                 .entry(format!("{}:{}", error.origin, error.channel))
                 .or_default() += 1;
         }
+        let read = out.transition.events().any(|e| {
+            matches!(
+                e,
+                view::Event::ListingDeclared { .. }
+                    | view::Event::AgreementTerms { .. }
+                    | view::Event::Determination { .. }
+                    | view::Event::SettlementFinalized { .. }
+                    | view::Event::SourceServed { .. }
+                    | view::Event::StreamTick { .. }
+            )
+        });
         let started = std::time::Instant::now();
         one.apply_transition(desk.view(), out.transition.events())?;
-        fold_seconds += started.elapsed().as_secs_f64();
+        let took = started.elapsed().as_secs_f64();
+        fold_seconds += took;
+        let kind = if read { "carries what System One reads" } else { "carries nothing System One reads" };
+        let entry = by_kind.entry(kind).or_insert((0, 0.0));
+        entry.0 += 1;
+        entry.1 += took;
+        records += 1;
+        if limit.is_some_and(|n| records >= n) {
+            break;
+        }
     }
+    eprintln!("{}", json!({ "records": records, "fold_seconds_by_transition_kind": by_kind }));
     let view = desk.view();
     let listings = view.resolved_listings().len();
     // Each claim's fixing, by the term it reads and what establishes it.

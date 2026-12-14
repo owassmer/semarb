@@ -124,6 +124,9 @@ struct Group {
     reads: Option<(Series, Term)>,
     /// Each listing whose determination is counted in it: the value stated and its places.
     tried: BTreeMap<ClaimKey, (Q, u32)>,
+    /// A listing's trial was taken out since its windows were searched: they are searched again
+    /// from the rest, once, before the group is read or tried again.
+    stale: bool,
 }
 
 /// How many groups the search has left in each state.
@@ -161,6 +164,8 @@ pub struct Observed {
     tick_zero: BTreeMap<String, (u64, u64)>,
     /// The group each listing's determination is counted in.
     trialed: BTreeMap<ClaimKey, String>,
+    /// The listings of each group, determined or not: those whose fixing its term states.
+    members: BTreeMap<String, BTreeSet<ClaimKey>>,
 }
 
 // classified(wire_fact): nanoseconds in a millisecond
@@ -395,6 +400,13 @@ impl Observed {
         // A listing read into another group takes its trial with it: out of the one it was
         // counted in here, and in again when its determination is next folded.
         let key = self.group_key(&stated);
+        if let Some(previous) = self.listings.get(claim) {
+            let old = self.group_key(previous);
+            if old != key {
+                self.leave(&old, claim);
+            }
+        }
+        self.members.entry(key.clone()).or_default().insert(claim.clone());
         let moved = self.trialed.get(claim).is_some_and(|k| *k != key);
         self.listings.insert(claim.clone(), stated);
         if moved {
@@ -403,8 +415,20 @@ impl Observed {
     }
 
     pub fn withdrawn(&mut self, claim: &ClaimKey) {
-        self.listings.remove(claim);
+        if let Some(previous) = self.listings.remove(claim) {
+            let old = self.group_key(&previous);
+            self.leave(&old, claim);
+        }
         self.retract(claim);
+    }
+
+    fn leave(&mut self, key: &str, claim: &ClaimKey) {
+        if let Some(set) = self.members.get_mut(key) {
+            set.remove(claim);
+            if set.is_empty() {
+                self.members.remove(key);
+            }
+        }
     }
 
     /// The one tracked series whose identifier the listing's text writes.
@@ -553,26 +577,58 @@ impl Observed {
         let Some(key) = self.trialed.remove(claim) else {
             return;
         };
-        let Some(group) = self.groups.get_mut(&key) else {
+        if let Some(group) = self.groups.get_mut(&key) {
+            group.tried.remove(claim);
+            group.stale = true;
+        }
+    }
+
+    /// Search a stale group's windows again from the trials it still counts; a group with none
+    /// left is gone.
+    fn search_again(&mut self, key: &str) {
+        let Some(group) = self.groups.get_mut(key) else {
             return;
         };
-        group.tried.remove(claim);
+        if !group.stale {
+            return;
+        }
+        group.stale = false;
         let rest = std::mem::take(&mut group.tried);
         group.windows = None;
         group.decimals.clear();
         group.determinations = 0;
         group.unheld = 0;
         for (other, (value, decimals)) in &rest {
-            self.trial(&key, other, value, *decimals);
+            self.trial(key, other, value, *decimals);
         }
         let empty = rest.is_empty();
-        if let Some(group) = self.groups.get_mut(&key) {
+        if let Some(group) = self.groups.get_mut(key) {
             group.tried = rest;
         }
-        self.refresh(&key);
+        self.refresh(key);
         if empty {
-            self.groups.remove(&key);
+            self.groups.remove(key);
         }
+    }
+
+    /// Search every stale group again: the listings of each whose term changed, to state again.
+    pub fn settle(&mut self) -> Vec<ClaimKey> {
+        let stale: Vec<String> = self
+            .groups
+            .iter()
+            .filter(|(_, g)| g.stale)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut out = Vec::new();
+        for key in stale {
+            let before = self.groups.get(&key).and_then(|g| g.reads.clone());
+            self.search_again(&key);
+            let after = self.groups.get(&key).and_then(|g| g.reads.clone());
+            if before != after {
+                out.extend(self.members.get(&key).into_iter().flatten().cloned());
+            }
+        }
+        out
     }
 
     /// Hold every window of group `key` to one listing's stated value. The group's windows are
@@ -580,6 +636,9 @@ impl Observed {
     /// names none), ended at each instant it declares, as long as each whole number its text
     /// writes, at either closure.
     fn trial(&mut self, key: &str, claim: &ClaimKey, value: &Q, decimals: u32) {
+        if self.groups.get(key).is_some_and(|g| g.stale) {
+            self.search_again(key);
+        }
         let Some(stated) = self.listings.get(claim) else {
             return;
         };
