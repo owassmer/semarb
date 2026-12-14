@@ -23,7 +23,7 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 use intake::bus::{Publisher, Replica, Step};
-use intake::ops::{advance, restore, resume_at, store_dir, Counted, Keep, LedgerReader, Steps, Store};
+use intake::ops::{advance, plane_dir, restore, restore_dir, resume_at, store_dir, Counted, Keep, LedgerReader, Steps, Store};
 use intake::Fold;
 use tape::record::{Envelope, Record};
 
@@ -761,4 +761,48 @@ fn a_live_store_keeps_only_what_a_restart_reads() {
     for stop in stops {
         let _ = fs::remove_dir_all(stop.tape);
     }
+}
+
+#[test]
+fn each_plane_keeps_a_store_of_its_own() {
+    let records = records();
+    let tape = scratch("planes");
+    let (custody, catalog) = (plane_dir(&tape, &BUILD, "custody"), plane_dir(&tape, &BUILD, "catalog"));
+    let mut stores = [
+        Store::open_dir(&custody, false, u64::MAX).expect("the custody plane's store"),
+        Store::open_dir(&catalog, true, u64::MAX).expect("the catalog plane's store"),
+    ];
+    // One plane checkpoints at 500 and stops there; the other goes on to 1,200 and checkpoints there.
+    let mut publisher = Publisher::new(Fold::new());
+    for (position, env) in records.iter().enumerate().take(1_201) {
+        let published = publisher.take(env).expect("fold and publish");
+        let count = Counted::of(publisher.fold().count(), &published.step.receipt);
+        for (index, store) in stores.iter_mut().enumerate() {
+            if index == 0 && position > 500 {
+                continue;
+            }
+            store.append(&published, count.clone()).expect("store the step");
+        }
+        if position == 500 || position == 1_200 {
+            let snapshot = publisher.snapshot().expect("the fold holds its session");
+            let index = usize::from(position == 1_200);
+            stores[index].checkpoint(&published.chain, &snapshot).expect("checkpoint");
+        }
+    }
+    for store in &mut stores {
+        store.flush().expect("flush");
+    }
+    drop(stores);
+    let tape_next = records[1_201].seq.0;
+    let restarts = |dir: &Path| {
+        restore_dir(dir, None, tape_next, |_| Ok(false))
+            .expect("the plane's store restarts a publisher")
+            .expect("the plane's store has a checkpoint")
+            .checkpoint
+    };
+    assert_eq!(restarts(&custody), records[500].seq.0, "the custody plane restarted from another checkpoint");
+    assert_eq!(restarts(&catalog), records[1_200].seq.0, "the catalog plane restarted from another checkpoint");
+    let whole = restore(&tape, &BUILD, None, tape_next, |_| Ok(false)).expect("the build's store reads");
+    assert!(whole.is_none(), "the build's own store took a plane's checkpoint");
+    let _ = fs::remove_dir_all(tape);
 }

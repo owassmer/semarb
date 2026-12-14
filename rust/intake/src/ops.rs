@@ -312,6 +312,13 @@ pub fn store_dir(tape_dir: &Path, build: &[u8; 32]) -> PathBuf {
     tape_dir.join(DIR).join(hex(build))
 }
 
+/// The store of one plane of the desk's fold of `tape_dir` (its custody, its catalog), written by
+/// the build `build`: a store of its own beside the build's others, as each plane folds the
+/// records routed to it into a state of its own. A plane is named by whoever folds it.
+pub fn plane_dir(tape_dir: &Path, build: &[u8; 32], plane: &str) -> PathBuf {
+    store_dir(tape_dir, build).join(plane)
+}
+
 fn invalid(why: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, why)
 }
@@ -737,7 +744,13 @@ impl Store {
     /// `superseded/`, so the store ends at `from`, or at its last whole receipt where that is
     /// earlier ([`Self::next`]). `market` says whether the market stream is written.
     pub fn open_at(tape_dir: &Path, build: &[u8; 32], market: bool, from: u64) -> io::Result<Store> {
-        let dir = store_dir(tape_dir, build);
+        Self::open_dir(&store_dir(tape_dir, build), market, from)
+    }
+
+    /// [`Self::open_at`] the store in the directory `dir`: a tape's store for a build
+    /// ([`store_dir`]) or a plane's ([`plane_dir`]).
+    pub fn open_dir(dir: &Path, market: bool, from: u64) -> io::Result<Store> {
+        let dir = dir.to_path_buf();
         fs::create_dir_all(&dir)?;
         // A checkpoint being written when the store stopped was never renamed into it.
         let writing = dir.join(WRITING);
@@ -1753,7 +1766,18 @@ pub fn restore(
     tape_next: u64,
     begins_run: impl FnOnce(u64) -> io::Result<bool>,
 ) -> Result<Option<Restored>, RestoreError> {
-    let dir = store_dir(tape_dir, build);
+    restore_dir(&store_dir(tape_dir, build), blobs, tape_next, begins_run)
+}
+
+/// [`restore`] from the store in the directory `dir`: a tape's store for a build ([`store_dir`])
+/// or a plane's ([`plane_dir`]).
+pub fn restore_dir(
+    dir: &Path,
+    blobs: Option<BlobStore>,
+    tape_next: u64,
+    begins_run: impl FnOnce(u64) -> io::Result<bool>,
+) -> Result<Option<Restored>, RestoreError> {
+    let dir = dir.to_path_buf();
     let Some((_, newest)) = checkpoints(&dir)?.pop() else { return Ok(None) };
     restorable(&dir)?;
     let (checkpoint, file, snapshot_at) = read_checkpoint(&newest)?;
