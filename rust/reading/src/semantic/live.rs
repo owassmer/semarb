@@ -890,6 +890,9 @@ pub struct SystemOne {
     verbatim: BTreeMap<String, ClaimKey>,
     /// The first listing read on each fixing.
     fixed_on: BTreeMap<String, ClaimKey>,
+    /// The verbatim observation each listing was last read with: a change to one of its families
+    /// restates it only where it moves that.
+    verbatim_of: BTreeMap<ClaimKey, String>,
     anchors: BTreeMap<(String, Parent), ClaimKey>,
     /// For each issuer and kind of agreement: settled pairs under one agreement, and how many
     /// stated two values.
@@ -977,6 +980,7 @@ impl SystemOne {
             under: BTreeMap::new(),
             verbatim: BTreeMap::new(),
             fixed_on: BTreeMap::new(),
+            verbatim_of: BTreeMap::new(),
             anchors: BTreeMap::new(),
             counts: BTreeMap::new(),
             stated_under: BTreeMap::new(),
@@ -1472,6 +1476,7 @@ impl SystemOne {
         let mut touched: BTreeSet<ClauseId> = BTreeSet::new();
         let mut rebuild: BTreeSet<String> = BTreeSet::new();
         if let Some(previous) = self.listings.remove(claim) {
+            self.verbatim_of.remove(claim);
             let clause = previous.read.clause()?;
             if let Some(set) = self.by_clause.get_mut(&clause) {
                 set.remove(claim);
@@ -2138,41 +2143,46 @@ impl SystemOne {
             Some(l) => self.strike_names(&l.construction),
             None => BTreeSet::new(),
         };
-        let choices = family.choices();
-        let mut digits = vec![true; choices.len()];
-        for id in family.ids() {
-            let (Some(fills), Some(text)) = (family.fills(id), family.text(id)) else {
-                continue;
-            };
-            for (writes, fill) in digits.iter_mut().zip(fills) {
-                if *writes && !tokens(&text[fill.clone()]).iter().any(|t| t.numeric) {
-                    *writes = false;
+        // Only a slot whose fields are all strikes can restate one, and only there are the
+        // siblings' fills read for digits: a family no strike explains costs one look per slot.
+        let mut restates: Vec<bool> = family
+            .choices()
+            .iter()
+            .map(|fields| !fields.is_empty() && fields.keys().all(|f| strikes.contains(f)))
+            .collect();
+        if restates.iter().any(|r| *r) {
+            for id in family.ids() {
+                let (Some(fills), Some(text)) = (family.fills(id), family.text(id)) else {
+                    continue;
+                };
+                for (writes, fill) in restates.iter_mut().zip(fills) {
+                    if *writes && !tokens(&text[fill.clone()]).iter().any(|t| t.numeric) {
+                        *writes = false;
+                    }
                 }
             }
         }
-        choices
-            .iter()
-            .zip(digits)
-            .map(|(fields, digits)| {
-                !(digits && !fields.is_empty() && fields.keys().all(|f| strikes.contains(f)))
-            })
-            .collect()
+        restates.iter().map(|r| !r).collect()
     }
 
-    /// The clauses of these listings, as the fold holds them.
-    fn clauses_of(&self, members: &[ClaimKey]) -> Result<BTreeSet<ClauseId>, String> {
+    /// The clauses of those of `members` whose verbatim observation is not the one they were last
+    /// read with.
+    fn rekeyed(&self, members: &[ClaimKey]) -> Result<BTreeSet<ClauseId>, String> {
         let mut touched = BTreeSet::new();
         for m in members {
-            if let Some(l) = self.listings.get(m) {
-                touched.insert(l.read.clause()?);
+            let Some(listed) = self.listings.get(m) else {
+                continue;
+            };
+            if self.verbatim_of.get(m) != Some(&self.verbatim_key(m, listed)) {
+                touched.insert(listed.read.clause()?);
             }
         }
         Ok(touched)
     }
 
-    /// What a change to the text family under `key` restates: every listing of it where its
-    /// template, or which of its slots name the observation, changed; otherwise the listings whose
-    /// fills changed.
+    /// What a change to the text family under `key` restates: of every listing of it where its
+    /// template, or which of its slots name the observation, changed (otherwise of the listings
+    /// whose fills changed), those whose verbatim observation the change moved.
     fn realigned(
         &mut self,
         key: &TextFamily,
@@ -2194,7 +2204,7 @@ impl SystemOne {
         } else {
             self.observing.remove(key);
         }
-        self.clauses_of(&members)
+        self.rekeyed(&members)
     }
 
     /// The strikes of a family's construction changed: where that changes which of its slots name
@@ -2212,11 +2222,14 @@ impl SystemOne {
             return Ok(BTreeSet::new());
         }
         self.observing.insert(key.clone(), observing);
-        self.clauses_of(&members)
+        self.rekeyed(&members)
     }
 
-    /// A listing's observation, from its texts alone: its form, and what each of its texts writes
-    /// at every slot that names the observation. A text held unaligned names its listing alone.
+    /// A listing's observation, from its texts alone: its form, and each of its texts less what it
+    /// writes at the slots that restate a strike. That is what it writes at every slot that names
+    /// the observation, between what all its siblings write, and it stays the same however those
+    /// slots are drawn: a sibling that widens one moves no listing's observation. A text held
+    /// unaligned names its listing alone.
     fn verbatim_key(&self, claim: &ClaimKey, listed: &Listed) -> String {
         let mut key = Sha256::new();
         key.update(listed.form);
@@ -2227,14 +2240,20 @@ impl SystemOne {
             let fills = self.aligned.family(&family).and_then(|f| f.fills(claim));
             match (fills, self.observing.get(&family)) {
                 (Some(fills), Some(observing)) => {
-                    for (k, (fill, names)) in fills.iter().zip(observing).enumerate() {
+                    let bytes = text.as_bytes();
+                    let mut at = 0;
+                    for (fill, names) in fills.iter().zip(observing) {
                         if *names {
-                            let bytes = &text.as_bytes()[fill.clone()];
-                            key.update(k.to_le_bytes());
-                            key.update(bytes.len().to_le_bytes());
-                            key.update(bytes);
+                            continue;
                         }
+                        let kept = &bytes[at..fill.start];
+                        key.update(kept.len().to_le_bytes());
+                        key.update(kept);
+                        at = fill.end;
                     }
+                    let rest = &bytes[at..];
+                    key.update(rest.len().to_le_bytes());
+                    key.update(rest);
                 }
                 (None, Some(_) | None) | (Some(_), None) => {
                     key.update(claim.registry.len().to_le_bytes());
@@ -2455,6 +2474,7 @@ impl SystemOne {
         let observation = coords.first().ok_or("a listing with no observation")?.clone();
         // By its texts: the first listing read with the same verbatim observation.
         let key = self.verbatim_key(claim, listed);
+        self.verbatim_of.insert(claim.clone(), key.clone());
         let anchor = self.verbatim.entry(key).or_insert_with(|| claim.clone()).clone();
         if anchor != *claim {
             if let Some(a) = self.listings.get(&anchor) {
