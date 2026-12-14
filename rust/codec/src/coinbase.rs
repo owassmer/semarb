@@ -64,6 +64,9 @@ pub enum Reader {
     Orders,
     Transactions,
     TransactionSummary,
+    /// The account's transaction summary for its US futures (product_type FUTURE at product_venue
+    /// FCM): the futures fee tier, stated on the account's FCM sub-account.
+    FcmTransactionSummary,
     FcmBalance,
     CfmPositions,
     CfmMarginWindow,
@@ -80,6 +83,7 @@ impl Reader {
             "orders" => Self::Orders,
             "transactions" => Self::Transactions,
             "transaction_summary" => Self::TransactionSummary,
+            "fcm_transaction_summary" => Self::FcmTransactionSummary,
             "fcm_balance" => Self::FcmBalance,
             "cfm_positions" => Self::CfmPositions,
             "cfm_margin_window" => Self::CfmMarginWindow,
@@ -97,6 +101,7 @@ impl Reader {
             Self::Orders => "orders",
             Self::Transactions => "transactions",
             Self::TransactionSummary => "transaction_summary",
+            Self::FcmTransactionSummary => "fcm_transaction_summary",
             Self::FcmBalance => "fcm_balance",
             Self::CfmPositions => "cfm_positions",
             Self::CfmMarginWindow => "cfm_margin_window",
@@ -126,6 +131,7 @@ pub(crate) fn read(
         Reader::Orders => decode_orders(channel, account, &val),
         Reader::Transactions => decode_transactions(channel, account, &val),
         Reader::TransactionSummary => decode_transaction_summary(channel, account, &val),
+        Reader::FcmTransactionSummary => decode_transaction_summary(channel, &format!("{account}:fcm"), &val),
         Reader::FcmBalance => decode_fcm_balance(channel, account, &val),
         Reader::CfmPositions => decode_cfm_positions(channel, account, &val),
         Reader::CfmMarginWindow => decode_cfm_margin_window(channel, account, &val),
@@ -1102,6 +1108,14 @@ fn decode_transaction_summary(
                 value: ParamValue::Scalar { value: q },
             });
         }
+    }
+    // Whether the account is priced cost plus commission: the tier's rate is then the
+    // commission alone, and the venue's own charges are added to it.
+    if let Some(cost_plus) = val.get("has_cost_plus_commission").and_then(Value::as_bool) {
+        params.push(Param {
+            quantity: Quantity::of(Scoped::of(b"term", b"cost_plus_commission")),
+            value: ParamValue::Flag { value: cost_plus },
+        });
     }
     Ok(vec![Event::AccountTerms {
         replace_scope: true,

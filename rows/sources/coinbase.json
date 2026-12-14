@@ -13,6 +13,7 @@
     "rest/order": "coinbase.orders",
     "rest/transactions": "coinbase.transactions",
     "rest/transaction_summary": "coinbase.transaction_summary",
+    "rest/transaction_summary_fcm": "coinbase.fcm_transaction_summary",
     "rest/fcm_balance": "coinbase.fcm_balance",
     "rest/balance_summary": "coinbase.fcm_balance",
     "rest/cfm_positions": "coinbase.cfm_positions",
@@ -136,7 +137,7 @@
           "through": "String representation allows for unlimited precision."
         }
       ],
-      "why": "Coinbase Advanced Trade taker fees apply the account's live fee_tier.taker_fee_rate from GET /api/v3/brokerage/transaction_summary (folded into View on coinbase account) to fill notional at 1e-15 precision.",
+      "why": "Coinbase Advanced Trade taker fees apply the account's live fee_tier.taker_fee_rate from GET /api/v3/brokerage/transaction_summary (folded into View on coinbase account) to fill notional at 1e-15 precision. An order on the FCM sub-account (US futures) takes the rate read onto that sub-account from transaction_summary?product_type=FUTURE&product_venue=FCM; that account is priced cost plus commission, so this rate is the commission alone.",
       "scope": {
         "role": "taker",
         "when": []
@@ -162,7 +163,7 @@
           "through": "Maker fee rate, applied if the order creates liquidity."
         }
       ],
-      "why": "Coinbase Advanced Trade maker fees apply the account's live fee_tier.maker_fee_rate from GET /api/v3/brokerage/transaction_summary to fill notional.",
+      "why": "Coinbase Advanced Trade maker fees apply the account's live fee_tier.maker_fee_rate from GET /api/v3/brokerage/transaction_summary to fill notional. An order on the FCM sub-account (US futures) takes the rate read onto that sub-account from transaction_summary?product_type=FUTURE&product_venue=FCM; that account is priced cost plus commission, so this rate is the commission alone.",
       "scope": {
         "role": "maker",
         "when": []
@@ -414,6 +415,7 @@
       "effective_from": null,
       "effective_until": null,
       "provenance": [
+        {"doc_key": "coinbase_rest_tx_summary", "sha256": "2c819c6cecfa52e983e7ca968e0682129f1261de17526bd7e0d80db3322f1cd7", "file": "sources/2c819c6cecfa52e983e7ca968e0682129f1261de17526bd7e0d80db3322f1cd7.md", "from": "- name: product_venue", "through": "- FCM"},
         {
           "doc_key": "coinbase_ws_quota",
           "sha256": "540c311e545b0b2bd143ceeac48522c438e536e9c82ff8c7528e00a3ce7e3bbd",
@@ -429,7 +431,7 @@
           "through": "wss://advanced-trade-ws-user.coinbase.com"
         }
       ],
-      "why": "Complete declarative Coinbase REST coverage (all SPOT & US CFTC CDE FUTURE products, all wallets + per-wallet transactions, fills, fee tier summary, orders, CFM balance/positions/margin window including HTTP 403), 2-shard dynamic market WS, and authenticated user WS.",
+      "why": "Complete declarative Coinbase REST coverage (all SPOT & US CFTC CDE FUTURE products, all wallets + per-wallet transactions, fills, fee tier summary, orders, CFM balance/positions/margin window including HTTP 403), 2-shard dynamic market WS, and authenticated user WS. The account's futures (FCM) fee tier is asked for apart: transaction_summary with product_type FUTURE at product_venue FCM states it (0.1% taker, 0.095% maker on the desk's account on 2026-12-14, against 0.9% and 0.5% for spot) and whether the account is priced cost plus commission; it is read onto the FCM sub-account.",
       "scope": {
         "role": null,
         "when": []
@@ -514,6 +516,17 @@
           {
             "channel": "rest/transaction_summary",
             "path": "/api/v3/brokerage/transaction_summary",
+            "host_kind": "primary",
+            "require_auth": true,
+            "auth_only": true,
+            "priority": "live_discovery",
+            "pagination": { "kind": "single" },
+            "every_n_cycles": 10,
+            "phase_offset": 0
+          },
+          {
+            "channel": "rest/transaction_summary_fcm",
+            "path": "/api/v3/brokerage/transaction_summary?product_type=FUTURE&product_venue=FCM",
             "host_kind": "primary",
             "require_auth": true,
             "auth_only": true,
