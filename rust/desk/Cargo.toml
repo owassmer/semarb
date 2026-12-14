@@ -12,6 +12,8 @@ publish.workspace = true
 cuda = ["latent/cuda"]
 
 [dependencies]
+chrono = { version = "0.4", default-features = false }
+chrono-tz = { version = "0.10", default-features = false }
 sha2 = "0.10"
 libm = "0.2.16"
 exact = { path = "../exact" }

@@ -693,6 +693,9 @@ pub struct Fold {
     pub unpriced: BTreeMap<String, u64>,
     // Whether a label carries its cash and its markout, or what filled alone.
     priced: bool,
+    // Whether orders are issued on a book at every change of it, or only once none issued on
+    // it before still awaits a label.
+    overlapping: bool,
 }
 impl Fold {
     pub fn new(horizons: Vec<u64>, routes: Routes) -> Result<Self, String> {
@@ -719,6 +722,7 @@ impl Fold {
             refusals: BTreeMap::new(),
             unpriced: BTreeMap::new(),
             priced: true,
+            overlapping: true,
         })
     }
     /// Label what each order filled and nothing else: no cash of the fill, no markout of the
@@ -727,6 +731,16 @@ impl Fold {
     /// 53.6 s over its first 120,000 records).
     pub fn fills_alone(mut self) -> Self {
         self.priced = false;
+        self
+    }
+    /// Issue orders on a book only when no counterfactual order issued on it earlier still
+    /// awaits a label. Orders whose delays overlap on one book meet nearly the same book, so
+    /// they are nearly one trial counted many times; issued one at a time they are not, and a
+    /// book that changes many times inside one delay resolves its terms once per delay and not
+    /// once per change. Whether to issue turns only on what came before, so every count's bound
+    /// holds as it does for every change.
+    pub fn one_at_a_time(mut self) -> Self {
+        self.overlapping = false;
         self
     }
     pub fn horizons(&self) -> &[u64] {
@@ -1454,6 +1468,9 @@ impl Fold {
         w.depth = depth;
         w.stamp = now;
         if view.payout_fix(listing).is_some() {
+            return;
+        }
+        if !self.overlapping && w.trials.values().any(|trial| !trial.own) {
             return;
         }
         if let Err(reason) = self.launch(folded, t, listing, book_cut, extent, key, out) {

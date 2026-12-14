@@ -164,6 +164,30 @@ impl Fills {
         }
     }
 
+    /// The counts alone, as a reader of them holds them: no order awaiting its label.
+    pub fn counts(&self) -> Fills {
+        Fills {
+            open: BTreeMap::new(),
+            kinds: self.kinds.clone(),
+            unmeasured: self.unmeasured,
+        }
+    }
+
+    /// A digest of every count: the kinds in order, each with what was counted of it.
+    pub fn digest(&self) -> [u8; 32] {
+        let mut h = crate::markout::Sha256::new();
+        h.update(b"semarb:fill-counts:v1");
+        h.update(self.unmeasured.to_le_bytes());
+        for (kind, count) in &self.kinds {
+            crate::markout::field(&mut h, format!("{kind:?}").as_bytes());
+            h.update(count.first.to_le_bytes());
+            h.update(count.labels.to_le_bytes());
+            h.update(count.whole.to_le_bytes());
+            crate::markout::field(&mut h, format_ratio(&count.least).as_bytes());
+        }
+        h.finalize()
+    }
+
     /// A gap in the tape: every order awaiting its label is left unlabelled.
     pub fn interrupt(&mut self) {
         self.open.clear();

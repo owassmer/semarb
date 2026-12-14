@@ -2506,6 +2506,8 @@ dependencies = [
 name = "desk"
 version = "0.0.0"
 dependencies = [
+ "chrono",
+ "chrono-tz",
  "evidence",
  "exact",
  "intake",

@@ -42,29 +42,50 @@ use super::{
     menu::{ActKind, Scoped},
 };
 use crate::markout::bound::{bound, bound_q};
+use chrono::{DateTime, LocalResult, TimeZone};
 use exact::{
     instant::UtcInstant,
-    num::{Cmp, Int, PosMag, PosQ, Sign, Q},
+    num::{Cmp, Int, Mag, PosMag, PosQ, Sign, Q},
     schema::{BookLevel, Param, ParamValue, Side},
 };
 use intake::order_wire::format_ratio;
 use std::collections::{BTreeMap, BTreeSet};
-use view::{scoped_key, Event, Folded, Key, Op, View};
+use view::{scoped_key, Event, Folded, Key, Op, PeriodEnd, RestingRewardSpec, VenueTermRule, View};
 
 // classified(wire_fact): nanoseconds in a second of the tape's clocks
 const NS_PER_SECOND: u64 = 1_000_000_000;
+// classified(wire_fact): bit width of one u64 limb in exact::num::Mag
+const LIMB_BITS: u32 = 64;
+// classified(wire_fact): last hour, minute, and second of a 24-hour clock day
+const LAST_HOUR: u32 = 23;
+// classified(wire_fact): last minute or second of an hour/minute
+const LAST_MIN_SEC: u32 = 59;
 // classified(wire_fact): retention is kept on a grid of 2^-16, rounded down
 const GRID: u64 = 65_536;
+
+/// When a reward period runs: either a single `[start, end)` window or a recurring per-local-day
+/// pool in an IANA time zone (midnight to midnight local time each day from `since` onward).
+#[derive(Clone, PartialEq, Eq)]
+pub enum Period {
+    Fixed {
+        start: UtcInstant,
+        end: UtcInstant,
+    },
+    RecurringLocalDay {
+        since: UtcInstant,
+        tz: chrono_tz::Tz,
+        until: Option<UtcInstant>,
+    },
+}
 
 /// One incentive program as its agreement states it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Program {
     pub market: Key,
-    /// The reward of the whole period, in `asset`.
+    /// The reward of one period (or one local day for a recurring daily pool), in `asset`.
     pub reward: Q,
     pub asset: Key,
-    pub start: UtcInstant,
-    pub end: UtcInstant,
+    pub period: Period,
     pub target: Q,
     pub discount: Q,
     pub max_spread: Option<Q>,
@@ -73,6 +94,8 @@ pub struct Program {
     pub anchor_share: Q,
     /// Whether a snapshot counts only where both sides reach the target.
     pub both_sides: bool,
+    /// The part of a counted snapshot's reward one side shares out.
+    pub side_share: Q,
     /// Whether every order at the price level where the walk reaches the target scores. Where
     /// it does not, an order of the desk's is taken as the last at its level.
     pub whole_level: bool,
@@ -91,15 +114,6 @@ fn positive(q: &Q) -> Option<PosQ> {
     }
 }
 
-/// A whole count held in one machine word.
-fn count_of(q: &Q) -> Option<u64> {
-    let floored = q.floored();
-    if floored.part != exact::num::Part::Whole {
-        return None;
-    }
-    word(&floored.floor)
-}
-
 fn word(n: &Int) -> Option<u64> {
     match n {
         Int::Zero => Some(0),
@@ -111,130 +125,353 @@ fn word(n: &Int) -> Option<u64> {
     }
 }
 
+fn instant_to_ns(at: &UtcInstant) -> Result<i128, String> {
+    match at.ticks_ns() {
+        Int::Zero => Ok(0),
+        Int::Of { sign, mag } => {
+            let m = mag.as_mag();
+            // classified(wire_fact): a 128-bit nanosecond timestamp occupies at most two 64-bit limbs
+            if m.limb_len() > 2 {
+                return Err("program: instant out of range".into());
+            }
+            let lo = u128::from(m.limb_at(0));
+            let hi = if m.limb_len() > 1 {
+                u128::from(m.limb_at(1))
+            } else {
+                0
+            };
+            let raw = lo | (hi << LIMB_BITS);
+            let signed = i128::try_from(raw).map_err(|_| "program: instant out of range")?;
+            Ok(match sign {
+                Sign::Pos => signed,
+                Sign::Neg => -signed,
+            })
+        }
+    }
+}
+
+fn ns_to_instant(reference: &UtcInstant, ns: i128) -> UtcInstant {
+    let ticks = if ns == 0 {
+        Int::Zero
+    } else {
+        let sign = if ns < 0 { Sign::Neg } else { Sign::Pos };
+        Int::of(sign, Mag::from_u128(ns.unsigned_abs()))
+    };
+    UtcInstant::on(
+        reference.clock().clone(),
+        ticks,
+        reference.precision().clone(),
+    )
+}
+
+/// Resolve midnight `00:00:00` of `date` in `tz` to a UTC Unix timestamp in seconds (exact across
+/// DST transitions; on an ambiguous fall-back midnight, `take_latest` picks the later instant; on
+/// a spring-forward gap across 00:00:00, resolves to 1 s after `prev_date 23:59:59`).
+fn midnight_secs(tz: chrono_tz::Tz, date: chrono::NaiveDate, take_latest: bool) -> Option<i64> {
+    let midnight = date.and_hms_opt(0, 0, 0)?;
+    match tz.from_local_datetime(&midnight) {
+        LocalResult::Single(dt) => Some(dt.timestamp()),
+        LocalResult::Ambiguous(earliest, latest) => {
+            Some(if take_latest { latest } else { earliest }.timestamp())
+        }
+        LocalResult::None => {
+            let prev = date.pred_opt()?;
+            let before = prev.and_hms_opt(LAST_HOUR, LAST_MIN_SEC, LAST_MIN_SEC)?;
+            let before_dt = tz.from_local_datetime(&before).latest()?;
+            before_dt.timestamp().checked_add(1)
+        }
+    }
+}
+
+/// The `[day_start_ns, day_end_ns)` UTC nanosecond interval of the local calendar day in `tz`
+/// containing `at_ns` (exact across DST: 23h, 24h, or 25h).
+fn local_day_bounds_ns(at_ns: &Q, tz: chrono_tz::Tz) -> Option<(Q, Q)> {
+    let floored = at_ns.floored().floor;
+    let ns: i128 = match floored {
+        Int::Zero => 0,
+        Int::Of { sign, mag } => {
+            let m = mag.as_mag();
+            // classified(wire_fact): a 128-bit nanosecond timestamp occupies at most two 64-bit limbs
+            if m.limb_len() > 2 {
+                return None;
+            }
+            let lo = u128::from(m.limb_at(0));
+            let hi = if m.limb_len() > 1 { u128::from(m.limb_at(1)) } else { 0 };
+            let raw = match i128::try_from(lo | (hi << LIMB_BITS)) {
+                Ok(v) => v,
+                Err(_) => return None,
+            };
+            match sign {
+                Sign::Pos => raw,
+                Sign::Neg => -raw,
+            }
+        }
+    };
+    let ns_per_sec = i128::from(NS_PER_SECOND);
+    let secs = match i64::try_from(ns.div_euclid(ns_per_sec)) {
+        Ok(v) => v,
+        Err(_) => return None,
+    };
+    let sub = match u32::try_from(ns.rem_euclid(ns_per_sec)) {
+        Ok(v) => v,
+        Err(_) => return None,
+    };
+    let utc = DateTime::from_timestamp(secs, sub)?;
+    let date = utc.with_timezone(&tz).date_naive();
+    let next_date = date.succ_opt()?;
+    let start_s = midnight_secs(tz, date, false)?;
+    let end_s = midnight_secs(tz, next_date, true)?;
+    let to_q = |s: i64| -> Option<Q> {
+        let val = i128::from(s).checked_mul(ns_per_sec)?;
+        if val == 0 {
+            return Some(Q::zero());
+        }
+        let sign = if val < 0 { Sign::Neg } else { Sign::Pos };
+        Some(Int::of(sign, Mag::from_u128(val.unsigned_abs())).to_q())
+    };
+    Some((to_q(start_s)?, to_q(end_s)?))
+}
+
+/// Why a scored program could not be read from its agreement params.
+enum ReadError {
+    /// Waiting on the named market's declaration to supply its settlement close.
+    WaitingMarket(Key, String),
+    /// Missing or invalid term on the program itself.
+    Failed(String),
+}
+
 impl Program {
-    /// The program `params` state. `Ok(None)` where they state no program (no market with a
-    /// target size); an error naming the term a program lacks.
-    pub fn read(params: &[Param]) -> Result<Option<Program>, String> {
-        let find = |name: &[u8]| {
+    /// The program an agreement's `params` state under the venue's declared rule `spec`.
+    /// `Ok(None)` where the rule does not score it (another kind of program); an error naming
+    /// what a scored program lacks.
+    ///
+    /// When the period carries no explicit `end`, the end is resolved from `spec.period_kind` and
+    /// `spec.period_ends`: `LocalMidnight` resolves exact next midnight in the declared IANA zone
+    /// (handling DST 23h/24h/25h days), `BeforeEventStart` subtracts the declared offset from
+    /// `spec.event_start`, and `Settlement` takes the market's declared close.
+    pub fn read(view: &View, spec: &RestingRewardSpec, params: &[Param]) -> Result<Option<Program>, String> {
+        match Self::read_inner(view, spec, params) {
+            Ok(opt) => Ok(opt),
+            Err(ReadError::WaitingMarket(_, reason) | ReadError::Failed(reason)) => Err(reason),
+        }
+    }
+
+    fn read_inner(
+        view: &View,
+        spec: &RestingRewardSpec,
+        params: &[Param],
+    ) -> Result<Option<Program>, ReadError> {
+        let fail = |msg: &str| ReadError::Failed(msg.to_owned());
+        let find = |name: &str| {
             params
                 .iter()
-                .find(|p| p.quantity.id().code() == name)
+                .find(|p| p.quantity.id().code() == name.as_bytes())
                 .map(|p| &p.value)
         };
-        let scalar = |name: &[u8]| match find(name) {
+        let scalar = |name: &str| match find(name) {
             Some(ParamValue::Scalar { value }) => Some(value.clone()),
             Some(_) | None => None,
         };
-        let instant = |name: &[u8]| match find(name) {
+        let instant = |name: &str| match find(name) {
             Some(ParamValue::Instant { value }) => Some(value.clone()),
             Some(_) | None => None,
         };
-        // classified(venue_cited): a program names the market it rewards as its `market`
-        let market = match find(b"market") {
-            Some(ParamValue::Agreement { agreement }) => scoped_key(agreement.id()),
-            Some(_) | None => return Ok(None),
+        let scored = match find(&spec.applies.0) {
+            Some(ParamValue::Quantity { quantity }) => quantity.id().code() == spec.applies.1.as_bytes(),
+            Some(_) | None => false,
         };
-        // classified(venue_cited): a program states its `target_size`, in contracts
-        let Some(target) = scalar(b"target_size") else {
+        if !scored {
             return Ok(None);
+        }
+        let market = match find(&spec.market) {
+            Some(ParamValue::Agreement { agreement }) => agreement.clone(),
+            Some(_) | None => return Err(fail("program: names no market")),
         };
-        // classified(venue_cited): the period's reward, as an amount of `reward_asset`
-        let reward = scalar(b"reward").ok_or("program: states its reward in no amount of an asset")?;
-        // classified(venue_cited): the asset the reward is paid in
-        let asset = match find(b"reward_asset") {
-            Some(ParamValue::Asset { asset }) => scoped_key(asset.id()),
-            Some(_) | None => return Err("program: states its reward in no amount of an asset".into()),
-        };
-        // classified(venue_cited): the period's `start`
-        let start = instant(b"start").ok_or("program: states no start")?;
-        // classified(venue_cited): the period's `end`; a period with none has no count of snapshots
-        let end = instant(b"end").ok_or("program: states no end, so no count of its snapshots")?;
-        // classified(venue_cited): the discount per tick behind the anchor, a fraction
-        let discount = scalar(b"discount_factor").ok_or("program: states no discount factor")?;
-        // classified(venue_cited): the Max Spread, in price units, where the program sets one
-        let max_spread = scalar(b"max_spread");
-        // classified(venue_cited): seconds between scored snapshots
-        let snapshot_seconds = scalar(b"snapshot_seconds")
-            .as_ref()
-            .and_then(positive)
-            .ok_or("program: states no snapshot interval")?;
-        // classified(venue_cited): the share of the target the walk reaches at the anchor price
-        let anchor_share = scalar(b"anchor_share_of_target")
-            .ok_or("program: states no anchor for its discount")?;
-        // classified(venue_cited): whether a snapshot counts only with both sides at target
-        let both_sides = match find(b"both_sides") {
-            Some(ParamValue::Flag { value }) => *value,
-            Some(_) | None => return Err("program: does not state whether both sides must reach target".into()),
-        };
-        // classified(venue_cited): whether every order at the level reaching the target scores
-        let whole_level = match find(b"scores_whole_level") {
-            Some(ParamValue::Flag { value }) => *value,
-            Some(_) | None => {
-                return Err("program: does not state whether the level reaching target scores whole".into())
+        let market_key = scoped_key(market.id());
+        let target = scalar(&spec.target_size).ok_or_else(|| fail("program: states no target size"))?;
+        let reward = scalar(&spec.reward.0)
+            .ok_or_else(|| fail("program: states no reward"))?
+            .over(Sign::Pos, &spec.reward.1);
+        let discount = scalar(&spec.discount_factor.0)
+            .ok_or_else(|| fail("program: states no discount factor"))?
+            .over(Sign::Pos, &spec.discount_factor.1);
+        let start = instant(&spec.start).ok_or_else(|| fail("program: states no start"))?;
+        let period = match instant(&spec.end) {
+            Some(end) => Period::Fixed { start, end },
+            None => {
+                let kind_param = spec
+                    .period_kind
+                    .as_deref()
+                    .ok_or_else(|| fail("program: states no end"))?;
+                let kind_code = match find(kind_param) {
+                    Some(ParamValue::Quantity { quantity }) => quantity.id().code(),
+                    Some(_) | None => return Err(fail("program: states no end and no period kind")),
+                };
+                let (_, rule) = spec
+                    .period_ends
+                    .iter()
+                    .find(|(name, _)| name.as_bytes() == kind_code)
+                    .ok_or_else(|| fail("program: states no end and its period kind has no stated end"))?;
+                match rule {
+                    PeriodEnd::LocalMidnight { zone } => {
+                        let tz: chrono_tz::Tz = zone
+                            .parse()
+                            .map_err(|_| fail("program: unknown period time zone"))?;
+                        Period::RecurringLocalDay {
+                            since: start,
+                            tz,
+                            until: super::menu::declared_release(view, &market),
+                        }
+                    }
+                    PeriodEnd::BeforeEventStart { seconds } => {
+                        let event_param = spec
+                            .event_start
+                            .as_deref()
+                            .ok_or_else(|| fail("program: period end needs event_start parameter"))?;
+                        let event_start = instant(event_param)
+                            .ok_or_else(|| fail("program: period states no event start"))?;
+                        let event_ns = instant_to_ns(&event_start).map_err(ReadError::Failed)?;
+                        let delta_ns = i128::from(*seconds)
+                            .checked_mul(i128::from(NS_PER_SECOND))
+                            .ok_or_else(|| fail("program: event offset overflow"))?;
+                        let end_ns = event_ns
+                            .checked_sub(delta_ns)
+                            .ok_or_else(|| fail("program: event offset underflow"))?;
+                        let end = ns_to_instant(&event_start, end_ns);
+                        Period::Fixed { start, end }
+                    }
+                    PeriodEnd::Settlement => match super::menu::declared_release(view, &market) {
+                        Some(close) => Period::Fixed { start, end: close },
+                        None => {
+                            return Err(ReadError::WaitingMarket(
+                                market_key,
+                                "program: ends at settlement and its market declares no close".into(),
+                            ));
+                        }
+                    },
+                }
             }
         };
-        // classified(venue_cited): the least a period pays; below it, nothing
-        let minimum_payout = scalar(b"minimum_payout").ok_or("program: states no minimum payout")?;
-        // classified(venue_cited): business days after the end by which the reward is credited
-        let payout_business_days = match scalar(b"payout_business_days").as_ref().and_then(count_of) {
-            Some(days) => match u32::try_from(days) {
-                Ok(days) => Some(days),
-                Err(_) => return Err("program: its stated terms are no program".into()),
-            },
+        let max_spread = match &spec.max_spread {
+            Some(name) => scalar(name),
             None => None,
+        };
+        let payout_business_days = match spec.credited_within_business_days {
+            Some(days) => Some(
+                u32::try_from(days).map_err(|_| fail("program: its payout days are no count"))?,
+            ),
+            None => None,
+        };
+        let side_share = spec
+            .side_share
+            .as_ref()
+            .ok_or_else(|| fail("program: states no side share"))?
+            .to_q();
+        let valid_window = match &period {
+            Period::Fixed { start, end } => {
+                end.ticks_ns().to_q().compare(&start.ticks_ns().to_q()) == Cmp::Greater
+            }
+            Period::RecurringLocalDay { since, until, .. } => until
+                .as_ref()
+                .is_none_or(|end| end.ticks_ns().to_q().compare(&since.ticks_ns().to_q()) == Cmp::Greater),
         };
         if !target.is_positive()
             || reward.is_negative()
             || discount.is_negative()
             || discount.compare(&Q::one()) == Cmp::Greater
-            || anchor_share.is_negative()
-            || anchor_share.compare(&Q::one()) == Cmp::Greater
-            || end.ticks_ns().to_q().compare(&start.ticks_ns().to_q()) != Cmp::Greater
+            || !valid_window
         {
-            return Err("program: its stated terms are no program".into());
+            return Err(fail("program: its stated terms are no program"));
         }
         Ok(Some(Program {
-            market,
+            market: market_key,
             reward,
-            asset,
-            start,
-            end,
+            // classified(wire_fact): an asset is named in the `asset` registry
+            asset: scoped_key(exact::name::Asset::of(exact::name::Scoped::of(b"asset", spec.asset.as_bytes())).id()),
+            period,
             target,
             discount,
             max_spread,
-            snapshot_seconds,
-            anchor_share,
-            both_sides,
-            whole_level,
-            minimum_payout,
+            snapshot_seconds: spec.snapshot_seconds.clone(),
+            anchor_share: match &spec.anchor_share_of_target {
+                Some(share) => share.to_q(),
+                None => Q::zero(),
+            },
+            both_sides: spec.both_sides,
+            side_share,
+            // No venue states that every order at the level reaching the target scores.
+            whole_level: false,
+            minimum_payout: spec.minimum_payout.to_q(),
             payout_business_days,
         }))
     }
 
-    /// The period's length in seconds.
-    fn period_seconds(&self) -> Q {
-        self.end
-            .ticks_ns()
-            .to_q()
-            .sub(&self.start.ticks_ns().to_q())
-            .over(Sign::Pos, &PosQ::whole(PosMag::from_u64(NS_PER_SECOND).expect("positive")))
+    /// The active window `(period_start_ns, period_end_ns, effective_end_ns)` at `now`, where
+    /// `period_end_ns - period_start_ns` is the full denominator of the period's snapshots and
+    /// `effective_end_ns` is when accrual ends (clamped by market close for recurring pools).
+    /// `None` where the program is not active at `now`.
+    pub fn window_at(&self, now: &Q) -> Option<(Q, Q, Q)> {
+        match &self.period {
+            Period::Fixed { start, end } => {
+                let s = start.ticks_ns().to_q();
+                let e = end.ticks_ns().to_q();
+                if s.compare(now) != Cmp::Greater && e.compare(now) == Cmp::Greater {
+                    Some((s, e.clone(), e))
+                } else {
+                    None
+                }
+            }
+            Period::RecurringLocalDay { since, tz, until } => {
+                if since.ticks_ns().to_q().compare(now) == Cmp::Greater {
+                    return None;
+                }
+                if let Some(close) = until {
+                    if close.ticks_ns().to_q().compare(now) != Cmp::Greater {
+                        return None;
+                    }
+                }
+                let (day_start, day_end) = local_day_bounds_ns(now, *tz)?;
+                if day_end.compare(&day_start) != Cmp::Greater || day_end.compare(now) != Cmp::Greater {
+                    return None;
+                }
+                let effective_end = match until {
+                    Some(close) => day_end.min(&close.ticks_ns().to_q()),
+                    None => day_end.clone(),
+                };
+                if effective_end.compare(now) != Cmp::Greater {
+                    return None;
+                }
+                Some((day_start, day_end, effective_end))
+            }
+        }
     }
 
-    /// What one counted snapshot of one side is worth, in the reward's asset: the reward over
-    /// twice the snapshots in the period.
-    pub fn side_snapshot(&self) -> Q {
-        let Some(period) = positive(&self.period_seconds()) else {
+    /// The period's length in seconds at `now`.
+    pub fn period_seconds_at(&self, now: &Q) -> Option<Q> {
+        let (start, end, _) = self.window_at(now)?;
+        Some(
+            end.sub(&start)
+                .over(Sign::Pos, &PosQ::whole(PosMag::from_u64(NS_PER_SECOND).expect("positive"))),
+        )
+    }
+
+    /// What one counted snapshot of one side is worth at `now`, in the reward's asset: the side's
+    /// share of the reward over the snapshots in the active period.
+    pub fn side_snapshot_at(&self, now: &Q) -> Q {
+        let Some(secs) = self.period_seconds_at(now) else {
+            return Q::zero();
+        };
+        let Some(period) = positive(&secs) else {
             return Q::zero();
         };
         self.reward
             .mul(&self.snapshot_seconds.to_q())
             .over(Sign::Pos, &period)
-            .over(Sign::Pos, &PosQ::whole(PosMag::one().plus(&exact::num::Mag::one())))
+            .mul(&self.side_share)
     }
 
     fn active(&self, now: &Q) -> bool {
-        self.start.ticks_ns().to_q().compare(now) != Cmp::Greater
-            && self.end.ticks_ns().to_q().compare(now) == Cmp::Greater
+        self.window_at(now).is_some()
     }
 }
 
@@ -422,6 +659,10 @@ type Seat = (String, Key, bool);
 /// The programs the tape has stated and the counts of what a quote joining the touch retained.
 #[derive(Default)]
 pub struct Rewards {
+    // Each venue's declared rule, by the registry its programs are agreements of.
+    rules: BTreeMap<Vec<u8>, RestingRewardSpec>,
+    // Programs whose end waits on their market's declaration, by market.
+    waiting: BTreeMap<Key, Vec<(Key, exact::name::Agreement, Vec<Param>)>>,
     programs: BTreeMap<Key, Program>,
     of_market: BTreeMap<Key, Vec<Key>>,
     ticks: BTreeMap<(String, Key), PosQ>,
@@ -430,7 +671,9 @@ pub struct Rewards {
     pub kinds: BTreeMap<Kind, Count>,
     // Origins whose prints have been observed since the last interruption.
     printed: BTreeSet<String>,
-    pub refusals: BTreeMap<String, u64>,
+    // Current refusal reason per program agreement key (idempotent across re-deliveries and
+    // cleared if a waiting program later resolves).
+    refused: BTreeMap<Key, String>,
 }
 
 fn horizon_ns(octave: u32) -> Option<u64> {
@@ -448,8 +691,134 @@ impl Rewards {
         self.programs.len()
     }
 
-    fn refuse(&mut self, why: &str) {
-        *self.refusals.entry(why.to_owned()).or_default() += 1;
+    /// Read an agreement's terms as a program of its registry's declared rule, where there is
+    /// one. A program whose period ends at settlement and whose market declares no close yet waits
+    /// for the market's terms.
+    fn read(&mut self, view: &View, agreement: &exact::name::Agreement, params: &[Param]) {
+        let Some(spec) = self.rules.get(agreement.id().registry()).cloned() else {
+            return;
+        };
+        let key = scoped_key(agreement.id());
+        match Program::read_inner(view, &spec, params) {
+            Ok(Some(program)) => {
+                self.refused.remove(&key);
+                self.state(key, program);
+            }
+            Ok(None) => {
+                self.refused.remove(&key);
+            }
+            Err(ReadError::WaitingMarket(market, reason)) => {
+                let waiting = self.waiting.entry(market).or_default();
+                waiting.retain(|(id, _, _)| id != &key);
+                waiting.push((key.clone(), agreement.clone(), params.to_vec()));
+                self.refused.insert(key, reason);
+            }
+            Err(ReadError::Failed(reason)) => {
+                self.refused.insert(key, reason);
+            }
+        }
+    }
+
+    /// A market's terms were stated: they may state the close its settlement-ended programs waited on.
+    fn retry(&mut self, view: &View, market: &Key) {
+        if let Some(waiting) = self.waiting.remove(market) {
+            for (_, program, params) in waiting {
+                self.read(view, &program, &params);
+            }
+        }
+    }
+
+    /// Reset declared rules, programs, and refusals before re-reading a tape prefix on rebuild,
+    /// while preserving the empirical retention counts in `self.kinds`.
+    pub fn reset_declarations(&mut self) {
+        self.rules.clear();
+        self.waiting.clear();
+        self.programs.clear();
+        self.of_market.clear();
+        self.ticks.clear();
+        self.refused.clear();
+    }
+
+    /// Apply only declaration events from `step` (resting-reward rules, agreement terms, and
+    /// listings), skipping book scoring. Used during gap rebuilds and replay gaps so declared
+    /// programs remain identical across live and replay without double-counting windows.
+    pub fn observe_declarations(&mut self, view: &View, step: &intake::FoldOutcome) {
+        for event in &step.events {
+            if let Event::VenueTermDeclared(record) = event {
+                if let VenueTermRule::RestingReward(spec) = &record.rule {
+                    self.rules
+                        .insert(spec.program_registry.as_bytes().to_vec(), (**spec).clone());
+                }
+            }
+            if let Event::AgreementTerms { agreement, params } = event {
+                let key = scoped_key(agreement.id());
+                self.ticks.retain(|(_, listing), _| listing != &key);
+                self.read(view, agreement, params);
+                self.retry(view, &key);
+            }
+            if let Event::ListingDeclared { listing, .. } = event {
+                self.retry(view, &scoped_key(listing.id()));
+            }
+        }
+    }
+
+    /// Current refusal counts by reason across all currently refused programs.
+    pub fn refusal_counts(&self) -> BTreeMap<String, u64> {
+        let mut out: BTreeMap<String, u64> = BTreeMap::new();
+        for reason in self.refused.values() {
+            *out.entry(reason.clone()).or_default() += 1;
+        }
+        out
+    }
+
+    /// The counts and the programs alone, as a reader of them holds them: no window in flight.
+    pub fn counts(&self) -> Rewards {
+        Rewards {
+            rules: self.rules.clone(),
+            waiting: BTreeMap::new(),
+            programs: self.programs.clone(),
+            of_market: self.of_market.clone(),
+            ticks: self.ticks.clone(),
+            open: BTreeMap::new(),
+            kinds: self.kinds.clone(),
+            printed: BTreeSet::new(),
+            refused: self.refused.clone(),
+        }
+    }
+
+    /// A digest of every program and count: declared programs and counted kinds in order.
+    pub fn digest(&self) -> [u8; 32] {
+        let mut h = crate::markout::Sha256::new();
+        h.update(b"semarb:reward-counts:v2");
+        for (key, program) in &self.programs {
+            crate::markout::field(&mut h, &key.0);
+            crate::markout::field(&mut h, &key.1);
+            crate::markout::field(&mut h, format_ratio(&program.reward).as_bytes());
+            match &program.period {
+                Period::Fixed { start, end } => {
+                    h.update(b"F");
+                    crate::markout::field(&mut h, format_ratio(&start.ticks_ns().to_q()).as_bytes());
+                    crate::markout::field(&mut h, format_ratio(&end.ticks_ns().to_q()).as_bytes());
+                }
+                Period::RecurringLocalDay { since, tz, until } => {
+                    h.update(b"R");
+                    crate::markout::field(&mut h, format_ratio(&since.ticks_ns().to_q()).as_bytes());
+                    crate::markout::field(&mut h, tz.name().as_bytes());
+                    if let Some(u) = until {
+                        crate::markout::field(&mut h, format_ratio(&u.ticks_ns().to_q()).as_bytes());
+                    }
+                }
+            }
+            crate::markout::field(&mut h, format_ratio(&program.side_share).as_bytes());
+        }
+        for (kind, count) in &self.kinds {
+            crate::markout::field(&mut h, format!("{kind:?}").as_bytes());
+            h.update(count.first.to_le_bytes());
+            h.update(count.windows.to_le_bytes());
+            h.update(count.filled.to_le_bytes());
+            h.update(count.retained.to_le_bytes());
+        }
+        h.finalize()
     }
 
     /// Take one step, after the view has taken it.
@@ -461,16 +830,8 @@ impl Rewards {
         }
         let now_ns = step.stamp.monotonic_ns;
         let mut changed: BTreeMap<(String, Key), &exact::name::Agreement> = BTreeMap::new();
+        self.observe_declarations(view, step);
         for event in &step.events {
-            if let Event::AgreementTerms { agreement, params } = event {
-                let key = scoped_key(agreement.id());
-                self.ticks.retain(|(_, listing), _| listing != &key);
-                match Program::read(params) {
-                    Ok(Some(program)) => self.state(key, program),
-                    Ok(None) => {}
-                    Err(reason) => self.refuse(&reason),
-                }
-            }
             if let Event::TradePrint {
                 origin,
                 listing,
@@ -515,6 +876,17 @@ impl Rewards {
         }
     }
 
+    /// The price tick as held, or resolved for this reading alone.
+    fn tick_held(&self, view: &View, origin: &str, market: &Key, listing: &exact::name::Agreement) -> Option<PosQ> {
+        if let Some(tick) = self.ticks.get(&(origin.to_owned(), market.clone())) {
+            return Some(tick.clone());
+        }
+        match crate::markout::Fold::venue(view, origin, listing) {
+            Ok((_, _, tick, _, _)) => Some(tick),
+            Err(_) => None,
+        }
+    }
+
     fn rescore(
         &mut self,
         view: &Folded,
@@ -525,15 +897,22 @@ impl Rewards {
         now: &Q,
     ) {
         let Some(book) = view.market.book(origin, listing) else {
-            self.refuse("reward: a program's market shows no full book to walk");
+            self.refused.insert(
+                market.clone(),
+                "reward: a program's market shows no full book to walk".into(),
+            );
             return;
         };
         let bids: Vec<BookLevel> = book.bids.iter().collect();
         let asks: Vec<BookLevel> = book.asks.iter().collect();
         let Some(tick) = self.tick(view, origin, market, listing) else {
-            self.refuse("reward: a program's market resolves no price tick");
+            self.refused.insert(
+                market.clone(),
+                "reward: a program's market resolves no price tick".into(),
+            );
             return;
         };
+        self.refused.remove(market);
         let programs = match self.of_market.get(market) {
             Some(programs) => programs.clone(),
             None => return,
@@ -546,7 +925,7 @@ impl Rewards {
                 self.open.retain(|(at, of, _), _| at != origin || of != &id);
                 continue;
             }
-            self.score(origin, &id, &program, &tick, &bids, &asks, now_ns);
+            self.score(origin, &id, &program, &tick, &bids, &asks, now_ns, now);
         }
     }
 
@@ -606,6 +985,7 @@ impl Rewards {
         bids: &[BookLevel],
         asks: &[BookLevel],
         now_ns: u64,
+        now_utc: &Q,
     ) {
         let printed = self.printed.contains(origin);
         let bid_walk = walk(program, tick, true, bids);
@@ -614,7 +994,10 @@ impl Rewards {
             (Some(bid), Some(ask)) => Some(format_ratio(&ask.sub(bid))),
             (Some(_), None) | (None, Some(_)) | (None, None) => None,
         };
-        let period_ns = program.period_seconds().mul(&Q::from_u64(NS_PER_SECOND));
+        let Some(period_secs) = program.period_seconds_at(now_utc) else {
+            return;
+        };
+        let period_ns = period_secs.mul(&Q::from_u64(NS_PER_SECOND));
         for buy in [true, false] {
             let (own, other, levels, opposite) = if buy {
                 (&bid_walk, &ask_walk, bids, &ask_walk.best)
@@ -718,7 +1101,7 @@ impl Rewards {
     /// at least what they bound, each at half its kind's share of `risk` (the k-th kind to
     /// appear taking `1/((k+1)(k+2))` of it). Also the quotes no law is stated of, by why.
     pub fn laws(
-        &mut self,
+        &self,
         view: &Folded,
         scoped: &Scoped,
         risk: &Q,
@@ -762,7 +1145,7 @@ impl Rewards {
                 let listing = cell.listing.clone();
                 let bids: Vec<BookLevel> = book.bids.iter().collect();
                 let asks: Vec<BookLevel> = book.asks.iter().collect();
-                let Some(tick) = self.tick(view, &leg.origin, &leg.listing, &listing) else {
+                let Some(tick) = self.tick_held(view, &leg.origin, &leg.listing, &listing) else {
                     refuse("reward: a program's market resolves no price tick");
                     continue;
                 };
@@ -785,15 +1168,15 @@ impl Rewards {
                     }
                 }
                 // Per program active now: what the whole quote earns per second at full
-                // retention, the seconds left of its period, and when its reward is credited.
-                let mut active: Vec<(Program, Q, Q)> = Vec::new();
+                // retention, the seconds left of its active window, and its period end instant.
+                let mut active: Vec<(Program, Q, Q, Q)> = Vec::new();
                 for id in &programs {
                     let Some(program) = self.programs.get(id) else {
                         continue;
                     };
-                    if !program.active(&now) {
+                    let Some((_, period_end_ns, effective_end_ns)) = program.window_at(&now) else {
                         continue;
-                    }
+                    };
                     let (own, other, levels) = {
                         let bid_walk = walk(program, &tick, true, &bids);
                         let ask_walk = walk(program, &tick, false, &asks);
@@ -813,16 +1196,13 @@ impl Rewards {
                         continue;
                     };
                     let rate = program
-                        .side_snapshot()
+                        .side_snapshot_at(&now)
                         .mul(&mine.over(Sign::Pos, &all))
                         .over(Sign::Pos, &program.snapshot_seconds);
-                    let left = program
-                        .end
-                        .ticks_ns()
-                        .to_q()
+                    let left = effective_end_ns
                         .sub(&now)
                         .over(Sign::Pos, &per_second);
-                    active.push((program.clone(), rate, left));
+                    active.push((program.clone(), rate, left, period_end_ns));
                 }
                 if active.is_empty() {
                     continue;
@@ -840,7 +1220,7 @@ impl Rewards {
                         spread: spread.clone(),
                     };
                     octave += 1;
-                    if active.iter().all(|(_, _, left)| left.compare(&seconds) == Cmp::Less) {
+                    if active.iter().all(|(_, _, left, _)| left.compare(&seconds) == Cmp::Less) {
                         break;
                     }
                     let Some(count) = self.kinds.get(&kind) else {
@@ -862,7 +1242,7 @@ impl Rewards {
                     let mut amount = Q::zero();
                     let mut asset: Option<Key> = None;
                     let mut release: Option<Q> = Some(Q::zero());
-                    for (program, rate, left) in &active {
+                    for (program, rate, left, period_end_ns) in &active {
                         if left.compare(&seconds) == Cmp::Less {
                             continue;
                         }
@@ -879,7 +1259,7 @@ impl Rewards {
                         amount = amount.add(&rate.mul(&seconds));
                         let credited = match program.payout_business_days {
                             Some(days) => Some(
-                                super::joint::after_business_days(&program.end.ticks_ns().to_q(), days)?
+                                super::joint::after_business_days(period_end_ns, days)?
                                     .sub(&now)
                                     .max(&Q::zero())
                                     .over(Sign::Pos, &per_second),
@@ -965,14 +1345,17 @@ mod tests {
             market: market(),
             reward: Q::from_u64(100),
             asset: scoped_key(Asset::of(Name::of(b"asset", b"USD")).id()),
-            start: view::terms::utc_from_wall_ns(NS_PER_SECOND),
-            end: view::terms::utc_from_wall_ns(10_001 * NS_PER_SECOND),
+            period: Period::Fixed {
+                start: view::terms::utc_from_wall_ns(NS_PER_SECOND),
+                end: view::terms::utc_from_wall_ns(10_001 * NS_PER_SECOND),
+            },
             target: Q::from_u64(target),
             discount,
             max_spread,
             snapshot_seconds: PosQ::one(),
             anchor_share,
             both_sides,
+            side_share: q(1, 2),
             whole_level: true,
             minimum_payout: Q::one(),
             payout_business_days: None,
@@ -1048,8 +1431,9 @@ mod tests {
         // score. Each counted snapshot is worth 2 across both sides, so the share is 3,200
         // side-snapshots.
         let p = program(1000, q(1, 2), q(1, 5), true, None);
-        assert!(p.side_snapshot() == q(1, 200));
-        assert!(p.side_snapshot().mul(&Q::from_u64(3200)) == Q::from_u64(16));
+        let at = Q::from_u64(2 * NS_PER_SECOND);
+        assert!(p.side_snapshot_at(&at) == q(1, 200));
+        assert!(p.side_snapshot_at(&at).mul(&Q::from_u64(3200)) == Q::from_u64(16));
     }
 
     #[test]
@@ -1062,13 +1446,14 @@ mod tests {
         let bids = [level(q(50, 100), 1000)];
         let asks = [level(q(52, 100), 1000)];
         let second = NS_PER_SECOND;
-        rewards.score("control", &id, &p, &cent(), &bids, &asks, second);
+        let t = |k: u64| Q::from_u64(k * second);
+        rewards.score("control", &id, &p, &cent(), &bids, &asks, second, &t(1));
         assert!(rewards.open.values().all(|w| w.iter().all(Option::is_none)));
         rewards.print("control", &market(), &q(51, 100), &Q::zero());
-        rewards.score("control", &id, &p, &cent(), &bids, &asks, second);
+        rewards.score("control", &id, &p, &cent(), &bids, &asks, second, &t(1));
         // A second later the others at the bid have doubled: the quote's share is at least half.
         let doubled = [level(q(50, 100), 2000)];
-        rewards.score("control", &id, &p, &cent(), &doubled, &asks, 2 * second);
+        rewards.score("control", &id, &p, &cent(), &doubled, &asks, 2 * second, &t(2));
         let kind = |buy: bool, octave: u32| Kind {
             origin: "control".into(),
             buy,
@@ -1077,15 +1462,185 @@ mod tests {
         };
         let one_second = rewards.kinds.get(&kind(true, 0)).unwrap();
         assert!(one_second.windows == 1 && one_second.filled == 0 && one_second.retained == u128::from(GRID));
-        rewards.score("control", &id, &p, &cent(), &doubled, &asks, 3 * second);
+        rewards.score("control", &id, &p, &cent(), &doubled, &asks, 3 * second, &t(3));
         // The two-second window: a whole second, then a second at one half.
         let two_seconds = rewards.kinds.get(&kind(true, 1)).unwrap();
         assert!(two_seconds.windows == 1 && two_seconds.retained == u128::from(GRID / 4 * 3));
         // A print at the offer may have filled the offers followed since: they retain nothing.
         rewards.print("control", &market(), &q(52, 100), &Q::one());
-        rewards.score("control", &id, &p, &cent(), &doubled, &asks, 4 * second);
+        rewards.score("control", &id, &p, &cent(), &doubled, &asks, 4 * second, &t(4));
         let offers: u64 = rewards.kinds.iter().filter(|(k, _)| !k.buy).map(|(_, c)| c.filled).sum();
         let bids_filled: u64 = rewards.kinds.iter().filter(|(k, _)| k.buy).map(|(_, c)| c.filled).sum();
         assert!(offers > 0 && bids_filled == 0);
+    }
+
+    fn pmus_spec() -> RestingRewardSpec {
+        RestingRewardSpec {
+            program_registry: "polymarket-us incentive period".into(),
+            applies: ("program_type".into(), "liquidityProgram".into()),
+            market: "market".into(),
+            asset: "USD".into(),
+            reward: ("reward_pool_usd".into(), PosQ::one()),
+            start: "start".into(),
+            end: "end".into(),
+            period_kind: Some("period".into()),
+            period_ends: vec![
+                ("early".into(), PeriodEnd::BeforeEventStart { seconds: 21_600 }),
+                ("day_of".into(), PeriodEnd::BeforeEventStart { seconds: 0 }),
+                ("live".into(), PeriodEnd::Settlement),
+                (
+                    "daily_event".into(),
+                    PeriodEnd::LocalMidnight {
+                        zone: "America/New_York".into(),
+                    },
+                ),
+            ],
+            event_start: Some("event_start".into()),
+            target_size: "target_size".into(),
+            discount_factor: ("discount_factor".into(), PosQ::one()),
+            max_spread: Some("max_spread".into()),
+            max_reward_per_account: None,
+            snapshot_seconds: PosQ::one(),
+            anchor_share_of_target: None,
+            both_sides: false,
+            side_share: Some(positive(&q(1, 2)).unwrap()),
+            minimum_payout: PosQ::one(),
+            credited_within_business_days: Some(7),
+        }
+    }
+
+    fn param(name: &[u8], value: ParamValue) -> Param {
+        Param {
+            quantity: exact::name::Quantity::of(Name::of(b"parameter", name)),
+            value,
+        }
+    }
+
+    fn qty_param(name: &[u8], reg: &[u8], code: &[u8]) -> Param {
+        param(
+            name,
+            ParamValue::Quantity {
+                quantity: exact::name::Quantity::of(Name::of(reg, code)),
+            },
+        )
+    }
+
+    fn unix_sec(sec: u64) -> UtcInstant {
+        view::terms::utc_from_wall_ns(sec * NS_PER_SECOND)
+    }
+
+    fn base_pmus_params(market_code: &[u8], period_kind: &[u8], start_sec: u64, event_start_sec: Option<u64>) -> Vec<Param> {
+        let mut params = vec![
+            qty_param(b"program_type", b"polymarket-us incentive program type", b"liquidityProgram"),
+            qty_param(b"period", b"polymarket-us incentive period type", period_kind),
+            param(
+                b"market",
+                ParamValue::Agreement {
+                    agreement: Agreement::of(Name::of(b"polymarket-us market", market_code)),
+                },
+            ),
+            param(b"reward_pool_usd", ParamValue::Scalar { value: Q::from_u64(250) }),
+            param(b"target_size", ParamValue::Scalar { value: Q::from_u64(500) }),
+            param(b"discount_factor", ParamValue::Scalar { value: q(3, 10) }),
+            param(b"start", ParamValue::Instant { value: unix_sec(start_sec) }),
+        ];
+        if let Some(ev) = event_start_sec {
+            params.push(param(b"event_start", ParamValue::Instant { value: unix_sec(ev) }));
+        }
+        params
+    }
+
+    #[test]
+    fn pmus_daily_event_resolves_exact_eastern_midnight_across_standard_and_dst_days() {
+        let view = View::default();
+        let spec = pmus_spec();
+        // Recurring daily pool started 2 months earlier (e.g. Oct 13) MUST still be active on
+        // Dec 14, on Mar 8 (spring forward 23h), and on Nov 1 (fall back 25h)!
+        let oct_start = 1_760_000_000u64;
+        let p = Program::read(&view, &spec, &base_pmus_params(b"m1", b"daily_event", oct_start, None))
+            .unwrap()
+            .unwrap();
+        let at_sec = |s: u64| Q::from_u64(s).mul(&Q::from_u64(NS_PER_SECOND));
+        // Before start -> inactive.
+        assert!(!p.active(&at_sec(oct_start - 1)));
+        // 2026-12-14 16:05:00 UTC -> EST standard 24h day = 86,400 s.
+        let dec14 = at_sec(1_797_264_300);
+        assert!(p.active(&dec14));
+        assert!(p.period_seconds_at(&dec14) == Some(Q::from_u64(86_400)));
+        // 2026-03-08 12:00:00 UTC -> US spring-forward day = 82,800 s (23h).
+        let mar8 = at_sec(1_772_971_200);
+        assert!(p.period_seconds_at(&mar8) == Some(Q::from_u64(82_800)));
+        // 2026-11-01 12:00:00 UTC -> US fall-back day = 90,000 s (25h).
+        let nov1 = at_sec(1_793_534_400);
+        assert!(p.period_seconds_at(&nov1) == Some(Q::from_u64(90_000)));
+    }
+
+    #[test]
+    fn pmus_early_day_of_unknown_and_missing_side_share_behave_as_declared() {
+        let view = View::default();
+        let spec = pmus_spec();
+        let start = 1_797_224_400u64;
+        let now = Q::from_u64(start + 100).mul(&Q::from_u64(NS_PER_SECOND));
+        let event = start + 40_000;
+        // early ends 21,600 s (6h) before event_start.
+        let early = Program::read(&view, &spec, &base_pmus_params(b"m1", b"early", start, Some(event)))
+            .unwrap()
+            .unwrap();
+        assert!(early.period_seconds_at(&now) == Some(Q::from_u64(40_000 - 21_600)));
+        // day_of ends at event_start.
+        let day_of = Program::read(&view, &spec, &base_pmus_params(b"m1", b"day_of", start, Some(event)))
+            .unwrap()
+            .unwrap();
+        assert!(day_of.period_seconds_at(&now) == Some(Q::from_u64(40_000)));
+        // Undocumented "daily" kind is refused cleanly, never guessed.
+        let unknown = Program::read(&view, &spec, &base_pmus_params(b"m1", b"daily", start, Some(event)));
+        assert!(unknown.is_err());
+        // Missing side_share is refused cleanly, never silently defaulted.
+        let mut no_share = spec.clone();
+        no_share.side_share = None;
+        let res = Program::read(&view, &no_share, &base_pmus_params(b"m1", b"day_of", start, Some(event)));
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn live_settlement_program_waits_for_market_close_and_clears_refusal_idempotently() {
+        let mut rewards = Rewards::default();
+        let spec = pmus_spec();
+        rewards.rules.insert(spec.program_registry.as_bytes().to_vec(), spec);
+        let prog_ag = Agreement::of(Name::of(b"polymarket-us incentive period", b"m_live/p1"));
+        let market_ag = Agreement::of(Name::of(b"polymarket-us market", b"m_live"));
+        let start = 1_797_224_400u64;
+        let close = start + 7_200;
+        let params = base_pmus_params(b"m_live", b"live", start, None);
+
+        // Before market declares close: refused once, even if re-delivered twice.
+        let empty = View::default();
+        rewards.read(&empty, &prog_ag, &params);
+        rewards.read(&empty, &prog_ag, &params);
+        assert_eq!(rewards.programs(), 0);
+        assert_eq!(rewards.refusal_counts().values().sum::<u64>(), 1);
+
+        // Once market declares its close in the view, retry resolves the program and clears its refusal.
+        let mut folded = Folded::default();
+        let close_params = vec![Param {
+            quantity: exact::name::Quantity::of(Name::of(b"term", b"latest_expiration_time")),
+            value: ParamValue::Instant { value: unix_sec(close) },
+        }];
+        folded.apply(
+            1,
+            view::Stamp {
+                wall_ns: start * NS_PER_SECOND,
+                monotonic_ns: 1,
+            },
+            &Event::ListingDeclared {
+                listing: market_ag.clone(),
+                constituting_source: exact::name::Source::of(Name::of(b"source", b"pmus")),
+                params: close_params,
+                legs: Vec::new(),
+            },
+        );
+        rewards.retry(&folded, &scoped_key(market_ag.id()));
+        assert_eq!(rewards.programs(), 1);
+        assert!(rewards.refusal_counts().is_empty());
     }
 }

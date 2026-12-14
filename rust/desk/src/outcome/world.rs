@@ -531,7 +531,7 @@ impl BankrollState {
     ) -> Result<Self, String> {
         // Discover live executable bid marks into `numeraire` for non-numeraire assets.
         let mut spot_marks: BTreeMap<(String, Key), Q> = BTreeMap::new();
-        for cell in view.market.cells_by_listing() {
+        for cell in view.market.cells() {
             let Some(book) = &cell.book else {
                 continue;
             };
