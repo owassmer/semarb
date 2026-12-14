@@ -320,9 +320,17 @@ fn follow_options_and_bus_gap_resync_parity() -> Result<(), Box<dyn std::error::
         expected_chains.push((env.seq.0, published.chain));
         total_records += 1;
     }
-    let rates = vec![1.0f32, 0.1, 0.01];
+    // What the trackers compute with comes from one model's weights: its filter rates, recall maps
+    // and coder, as in a real follow.
+    let reader = PathBuf::from(std::env::var("SEMARB_TEST_READER")?);
+    let learned = latent::world::Trainer::new(
+        &reader,
+        latent::world::device("flex")?,
+        latent::world::Architecture::default(),
+    )?
+    .learned()?;
     let mut tracker_full =
-        follow::BusTracker::attach(tape_dir.clone(), &ring_full, rates.clone(), None)?;
+        follow::BusTracker::attach(tape_dir.clone(), &ring_full, learned.clone(), None)?;
     let mut seen_full = Vec::new();
     while let Some(applied) = tracker_full.next_step(false)? {
         seen_full.push((applied.outcome.transition.cut, applied.chain));
@@ -347,7 +355,7 @@ fn follow_options_and_bus_gap_resync_parity() -> Result<(), Box<dyn std::error::
         pub_late.take(&env)?;
         env_idx += 1;
     }
-    let mut tracker_late = follow::BusTracker::attach(tape_dir.clone(), &ring_late, rates, None)?;
+    let mut tracker_late = follow::BusTracker::attach(tape_dir.clone(), &ring_late, learned, None)?;
     assert_eq!(tracker_late.resyncs, 1);
     let mut seen_late = Vec::new();
     while let Some(applied) = tracker_late.next_step(false)? {
