@@ -4409,33 +4409,60 @@ impl View {
             custody_wall_ns,
             bound_ns,
         });
-        let placeable = |id: &str, cut: u64| {
-            let inputs = ledger.posting_inputs.get(id);
-            Placeable {
-                cut,
-                booked: inputs.and_then(|inputs| inputs.effective_at.as_ref()),
-                own: inputs
-                    .and_then(|inputs| inputs.order_id.as_deref())
-                    .is_some_and(|order| self.desk_order(origin, account, order)),
-            }
-        };
-        // Every position posting with the cut it was received at.
+        // Every position posting as placement reads it, read once: the cut it was received at,
+        // the venue's booking instant, and whether its order is the desk's. None of these
+        // changes within one reading, and each statement below places every posting.
+        struct Posted<'a> {
+            key: &'a Key,
+            id: &'a String,
+            quantity: &'a Q,
+            received: Option<u64>,
+            booked: Option<&'a UtcInstant>,
+            own: bool,
+        }
+        let mut desk_orders: BTreeMap<&str, bool> = BTreeMap::new();
         let mut postings = Vec::new();
         for (key, position) in &ledger.positions {
             for (id, quantity) in &position.postings {
-                postings.push((key, id, quantity, position.received.get(id).copied()));
+                let inputs = ledger.posting_inputs.get(id);
+                let own = inputs
+                    .and_then(|inputs| inputs.order_id.as_deref())
+                    .is_some_and(|order| {
+                        *desk_orders
+                            .entry(order)
+                            .or_insert_with(|| self.desk_order(origin, account, order))
+                    });
+                postings.push(Posted {
+                    key,
+                    id,
+                    quantity,
+                    received: position.received.get(id).copied(),
+                    booked: inputs.and_then(|inputs| inputs.effective_at.as_ref()),
+                    own,
+                });
             }
         }
+        let placed = |posted: &Posted<'_>, received: u64, stated: &Stated<'_>| {
+            place(
+                &Placeable {
+                    cut: received,
+                    booked: posted.booked,
+                    own: posted.own,
+                },
+                stated,
+                clock,
+            )
+        };
         let opening = ledger.snapshots.range(custody..).find(|(cut, (wall, _))| {
             let stated = Stated {
                 cut: **cut,
                 received_wall_ns: *wall,
                 as_of: None,
             };
-            postings.iter().all(|(_, id, quantity, received)| {
-                quantity.is_zero()
-                    || received.is_some_and(|received| {
-                        place(&placeable(id, received), &stated, clock) != Placement::Unplaced
+            postings.iter().all(|posted| {
+                posted.quantity.is_zero()
+                    || posted.received.is_some_and(|received| {
+                        placed(posted, received, &stated) != Placement::Unplaced
                     })
             })
         });
@@ -4449,14 +4476,16 @@ impl View {
             received_wall_ns: *opening_wall_ns,
             as_of: None,
         };
-        let after: Vec<(&Key, &String, &Q, u64)> = postings
+        // The postings after the opening, in the order they were received.
+        let mut after: Vec<(&Key, &String, &Q, u64)> = postings
             .iter()
-            .filter_map(|(key, id, quantity, received)| {
-                let received = (*received)?;
-                (place(&placeable(id, received), &stated, clock) == Placement::After)
-                    .then_some((*key, *id, *quantity, received))
+            .filter_map(|posted| {
+                let received = posted.received?;
+                (placed(posted, received, &stated) == Placement::After)
+                    .then_some((posted.key, posted.id, posted.quantity, received))
             })
             .collect();
+        after.sort_by_key(|(_, _, _, received)| *received);
         let Some(current_cut) = ledger.inventory_cut else {
             return Verdict::Rejected {
                 reason: RejectReason::AttestationMissing,
@@ -4467,36 +4496,54 @@ impl View {
                 reason: RejectReason::IncompleteHistory,
             };
         };
+        // Every inventory stated since the opening is the opening's plus the postings after it
+        // received before that inventory, instrument by instrument. The statements are taken in
+        // the order they were received, so the postings before each accumulate once; an
+        // instrument is checked where the opening, the statement or a posting names it.
         let mut statements: Vec<(u64, &BTreeMap<Key, Q>)> = ledger
             .snapshots
             .range(opening_cut + 1..)
             .map(|(cut, (_, quantities))| (*cut, quantities))
             .collect();
         statements.push((current_cut, &current));
+        statements.sort_by_key(|(cut, _)| *cut);
+        let posted_keys: BTreeSet<&Key> = after.iter().map(|(key, ..)| *key).collect();
+        let mut since: BTreeMap<&Key, Vec<Q>> = BTreeMap::new();
+        let mut next = 0;
+        let zero = Q::zero();
         for (cut, quantities) in statements {
-            let mut keys: BTreeSet<&Key> = opened.keys().collect();
-            keys.extend(quantities.keys());
-            keys.extend(after.iter().map(|(key, ..)| *key));
+            while let Some((key, _, quantity, _)) =
+                after.get(next).filter(|(_, _, _, received)| *received < cut)
+            {
+                since.entry(*key).or_default().push((*quantity).clone());
+                next += 1;
+            }
+            let keys = opened
+                .keys()
+                .chain(quantities.keys().filter(|key| !opened.contains_key(*key)))
+                .chain(
+                    posted_keys
+                        .iter()
+                        .copied()
+                        .filter(|key| !opened.contains_key(*key) && !quantities.contains_key(*key)),
+                );
             for key in keys {
-                let since: Vec<Q> = after
-                    .iter()
-                    .filter(|(posted, _, _, received)| *posted == key && *received < cut)
-                    .map(|(_, _, quantity, _)| (*quantity).clone())
-                    .collect();
                 let open = match opened.get(key) {
-                    Some(quantity) => quantity.clone(),
-                    None => Q::zero(),
+                    Some(quantity) => quantity,
+                    None => &zero,
                 };
                 let held = match quantities.get(key) {
-                    Some(quantity) => quantity.clone(),
-                    None => Q::zero(),
+                    Some(quantity) => quantity,
+                    None => &zero,
                 };
-                if !conservation_admits(&check_explained(
-                    Coordinate::Position,
-                    &open,
-                    &since,
-                    &held,
-                )) {
+                let explained = |posted: &[Q]| {
+                    conservation_admits(&check_explained(Coordinate::Position, open, posted, held))
+                };
+                let holds = match since.get(key) {
+                    Some(posted) => explained(posted),
+                    None => explained(&[]),
+                };
+                if !holds {
                     return Verdict::Rejected {
                         reason: RejectReason::IncompleteHistory,
                     };
