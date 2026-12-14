@@ -762,6 +762,11 @@ fn a_lessons_score_reference_and_spread_are_its_objective_read_three_ways() -> R
         at(9),
         at(10)
     );
+    // Each operator that reads a slot is an edge of its own, so the untrained reader already holds
+    // a lesson's alternatives apart: on these lessons the spread at init is about 0.04 nats at the
+    // tenth percentile and 0.11 at the median, where one composed target per program gave 7e-4.
+    let tight = spreads.iter().filter(|s| **s < 1e-2).count();
+    assert!(tight * 10 <= spreads.len(), "{tight} of {} lessons held within 0.01 nats at init", spreads.len());
     Ok(())
 }
 

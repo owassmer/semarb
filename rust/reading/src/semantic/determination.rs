@@ -452,8 +452,11 @@ fn leaves_over(slots: &[(String, ByteSpan)]) -> BTreeMap<String, BindingTarget> 
 
 /// The edges one program is over a listing's text layers, each given by its name and length:
 /// every non-empty layer bears the relation to the composed program, whose leaves are the
-/// listing's own slots. A program that reads a slot the listing does not fill is no reading of
-/// it.
+/// listing's own slots; and every operator of the program that reads a slot bears, from the bytes
+/// that write the slot, the operator in that slot's role to the operator's own part of the
+/// program. Two programs that read a slot through different operators so differ by those edges,
+/// each scored whole, and not only deep inside one composed program. A program that reads a slot
+/// the listing does not fill is no reading of it.
 pub fn program_edges(
     g: &Graph,
     layers: &[(&str, usize)],
@@ -475,7 +478,27 @@ pub fn program_edges(
     if edges.is_empty() {
         return Err("a case whose texts are all empty".into());
     }
+    operator_edges(&target, &mut edges);
     Ok(edges)
+}
+
+/// Every operator under `node` that reads a slot: from the slot's bytes, the operator in the
+/// slot's role (`at least: right`), to the operator's own part of the program.
+fn operator_edges(node: &BindingTarget, edges: &mut Vec<TypedEdge>) {
+    let BindingTarget::Composed { head, parts } = node else {
+        return;
+    };
+    for (role, part) in parts {
+        if let BindingTarget::Span { layer, bytes } = part {
+            edges.push(TypedEdge {
+                source_layer: layer.clone(),
+                source_bytes: *bytes,
+                relation: format!("{head}: {role}"),
+                target: node.clone(),
+            });
+        }
+        operator_edges(part, edges);
+    }
 }
 
 /// The edges one program is over a listing's texts: each page bears the relation to the
