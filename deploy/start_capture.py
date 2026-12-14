@@ -317,6 +317,8 @@ def prepare(args):
         argv.extend(['--bus', args.bus])
     if args.ops is not None:
         argv.extend(['--ops', str(args.ops)])
+    if args.ops_carry is not None:
+        argv.extend(['--ops-carry', str(args.ops_carry)])
     return argv, private, mandate_word(args)
 
 
@@ -332,6 +334,7 @@ def run() -> int:
     parser.add_argument('--floor', required=True, type=int)
     parser.add_argument('--bus')
     parser.add_argument('--ops', type=int)
+    parser.add_argument('--ops-carry', type=int)
     parser.add_argument('--bindings', type=Path, action='append', default=[])
     parser.add_argument('--mandate', type=Path)
     parser.add_argument('--mandate-sha256')

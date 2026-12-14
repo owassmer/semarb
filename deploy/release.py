@@ -216,6 +216,7 @@ def environment(mandate_args):
         'SEMARB_BUS': bus,
         'SEMARB_RING': ring,
         'SEMARB_OPS': host['ops']['receipts'],
+        'SEMARB_OPS_CARRY': host['ops']['carry'],
         'SEMARB_MANDATE_ARGS': mandate_args,
     }.items())
 (config / 'capture.env').write_text(environment(''))
@@ -232,7 +233,7 @@ launch = ['/usr/bin/python3', '-IS', str(current / 'start_capture.py'), str(curr
           '--sources-sha256', sha256(config / 'sources.json'), '--bindings', '/run/semarb/secrets.json',
           '--bindings', str(config / 'broker.json'), '--stop-file', str(tape / 'stop'),
           '--floor', str(host['disk_floor']['bytes']), '--bus', bus,
-          '--ops', str(host['ops']['receipts']), '--check']
+          '--ops', str(host['ops']['receipts']), '--ops-carry', str(host['ops']['carry']), '--check']
 checked = subprocess.run(launch, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 if checked.returncode != 0:
     raise SystemExit(f'the launcher refuses this configuration: {checked.stderr.decode().strip()[-600:]}')
@@ -346,6 +347,7 @@ if not before:
     raise SystemExit(f'capture never stated the first envelope of {tape}')
 env['SEMARB_RELEASE_SHA256'] = digest
 env['SEMARB_OPS'] = str(host['ops']['receipts'])
+env['SEMARB_OPS_CARRY'] = str(host['ops']['carry'])
 env_path.write_text(''.join(f'{k}={v}\n' for k, v in env.items()))
 current = Path(desk['current'])
 staged = current.with_name(current.name + '.next')

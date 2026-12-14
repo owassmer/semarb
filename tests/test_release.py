@@ -108,3 +108,16 @@ def test_capture_keeps_its_ops_store_at_the_checkpoint_spacing_the_host_states()
     assert "'SEMARB_OPS': host['ops']['receipts']," in release.START
     assert "env['SEMARB_OPS'] = str(host['ops']['receipts'])" in release.UPGRADE
     assert "'--ops', str(host['ops']['receipts'])" in release.START
+    assert host["ops"]["carry"] > 0 and "--ops-carry ${SEMARB_OPS_CARRY}" in unit
+    assert "'SEMARB_OPS_CARRY': host['ops']['carry']," in release.START
+    assert "env['SEMARB_OPS_CARRY'] = str(host['ops']['carry'])" in release.UPGRADE
+    assert "'--ops-carry', str(host['ops']['carry'])" in release.START
+
+
+def test_the_desk_waits_for_the_ring_instead_of_failing_on_it():
+    """decide follows a ring capture makes only once its fold holds the tape; its unit waits for
+    the ring's path to exist, with no start timeout, before decide runs."""
+    repo = Path(__file__).resolve().parent.parent
+    unit = (repo / "deploy/systemd/semarb-desk.service").read_text()
+    assert "ExecStartPre=/bin/sh -c 'while [ ! -e \"$$SEMARB_RING\" ]; do sleep 1; done'" in unit
+    assert "TimeoutStartSec=infinity" in unit

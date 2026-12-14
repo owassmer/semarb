@@ -66,7 +66,9 @@
   },
   "ops": {
     "receipts": 2000000,
-    "states": "how many receipts apart capture's ops store writes a checkpoint, so a crash re-decodes at most that many; lionrock's starting figure from tape 0037Z (6 to 34 s a checkpoint on a loaded box), to be set against this box's own 'ops store checkpoint ... written in ... ms' lines"
+    "states": "how many receipts apart capture's ops store writes a full checkpoint; lionrock's starting figure from tape 0037Z (6 to 34 s a checkpoint on a loaded box), to be set against this box's own 'ops store checkpoint ... written in ... ms' lines",
+    "carry": 100000,
+    "carry_states": "how many receipts apart the store writes the fold's carried state (about 1 MB, no snapshot), so a restart after a crash inside a run decodes at most this many receipts of tape after the stored records; lionrock's figure, 4 to 6 s of tape at the 1855Z rates"
   },
   "disk_floor": {
     "bytes": 10737418240,
