@@ -98,6 +98,12 @@ impl Names {
         number
     }
 
+    /// How many distinct byte strings are held, and their bytes in all.
+    pub(crate) fn held(&self) -> (u64, u64) {
+        let bytes = self.bytes.iter().map(|b| b.len() as u64).sum();
+        (self.bytes.len() as u64, bytes)
+    }
+
     /// The number these bytes have, if any stored name or passage has them.
     pub(crate) fn find(&self, bytes: &[u8]) -> Option<u32> {
         self.numbers.get(bytes).copied()

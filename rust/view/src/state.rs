@@ -3755,6 +3755,66 @@ impl View {
             .collect()
     }
 
+    /// How much the state holds, map by map: each map's entries, and for the maps whose entries
+    /// grow with every update, what they hold in all. For finding what grows the state.
+    pub fn census(&self) -> Vec<(&'static str, u64)> {
+        fn n(len: usize) -> u64 {
+            u64::try_from(len).unwrap_or(u64::MAX)
+        }
+        let (names, name_bytes) = self.names.held();
+        fn book_levels<K>(books: &BTreeMap<K, Book>) -> u64 {
+            n(books.values().map(|b| b.bids.len() + b.asks.len()).sum())
+        }
+        fn book_records<K>(books: &BTreeMap<K, Book>) -> u64 {
+            n(books.values().map(|b| b.records.len()).sum())
+        }
+        vec![
+            ("declared", n(self.declared.len())),
+            ("names", names),
+            ("name_bytes", name_bytes),
+            ("listings", n(self.listings.len())),
+            ("listing_params", n(self.listings.values().map(|l| l.params.len()).sum())),
+            ("listing_records", n(self.listings.values().map(|l| l.records.len()).sum())),
+            ("agreements", n(self.agreements.len())),
+            ("agreement_params", n(self.agreements.values().map(|a| a.params.len()).sum())),
+            ("agreement_records", n(self.agreements.values().map(|a| a.records.len()).sum())),
+            ("account_terms", n(self.account_terms.len())),
+            ("account_lifecycle_records", n(self.account_lifecycles.values().map(Vec::len).sum())),
+            ("venue_terms", n(self.venue_terms.len())),
+            ("venue_term_records", n(self.venue_term_records.values().map(Vec::len).sum())),
+            ("socket_books", n(self.socket_books.len())),
+            ("full_books", n(self.full_books.len())),
+            ("full_book_levels", book_levels(&self.full_books)),
+            ("full_book_records", book_records(&self.full_books)),
+            ("alternate_books", n(self.alternate_books.len())),
+            ("alternate_book_levels", book_levels(&self.alternate_books)),
+            ("alternate_book_records", book_records(&self.alternate_books)),
+            ("top_quotes", n(self.top_quotes.len())),
+            ("payout_fixes", n(self.payout_fixes.len())),
+            ("stream_ticks", n(self.stream_ticks.len())),
+            ("official_releases", n(self.official_releases.len())),
+            ("observation_series", n(self.observations.len())),
+            ("observations", n(self.observations.values().map(Vec::len).sum())),
+            ("lifecycle_listings", n(self.lifecycle_signals.len())),
+            ("lifecycle_records", n(self.lifecycle_signals.values().map(Vec::len).sum())),
+            ("clock_truths", n(self.clock_truths.len())),
+            ("accounts", n(self.accounts.len())),
+            ("account_positions", n(self.account_positions.len())),
+            ("open_rfqs", n(self.open_rfqs.len())),
+            ("source_lineages", n(self.source_lineages.len())),
+            ("inline_source_receipts", n(self.inline_source_receipts.len())),
+            (
+                "inline_source_receipt_cuts",
+                n(self.inline_source_receipts.values().map(BTreeSet::len).sum()),
+            ),
+            ("account_evidence_lineages", n(self.account_evidence_lineages.len())),
+            ("open_reserves", n(self.open_reserves.len())),
+            ("order_addresses", n(self.order_addresses.len())),
+            ("forecasts", n(self.forecasts.len())),
+            ("trade_prints", self.trade_prints),
+        ]
+    }
+
     pub fn lifecycle_signals(&self) -> &BTreeMap<Key, Vec<LifecycleRecord>> {
         &self.lifecycle_signals
     }
