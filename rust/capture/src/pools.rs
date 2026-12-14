@@ -174,7 +174,13 @@ fn touched(view: &View, transition: &Transition) -> Touched {
     for op in &transition.ops {
         let named = match op {
             Op::Apply { event, .. } => match reach(view, event) {
-                Reach::Account(origin, account) => (origin, account),
+                // A record the account already held, delivered again, changed nothing of it.
+                Reach::Account(origin, account) => {
+                    if view.account_changed_at(origin, account) != Some(transition.cut) {
+                        continue;
+                    }
+                    (origin, account)
+                }
                 Reach::Accounts(reached) => {
                     accounts.extend(reached);
                     continue;

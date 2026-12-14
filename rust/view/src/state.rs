@@ -480,6 +480,12 @@ pub struct PostingEvidence {
     pub order_id: Option<String>,
 }
 
+/// The records the view holds of one account, by kind ([`View::records_held`]).
+#[derive(Default, PartialEq, Eq)]
+struct RecordsHeld {
+    counts: [usize; 14],
+}
+
 /// Physical receipts of current, covered keeper coordinates. Each entry is a
 /// receipt sequence, not a keeper timestamp, amount, or permission to trade.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1484,6 +1490,8 @@ pub struct View {
     /// delivery of the same walk or statement is checked against it and never taken twice, across
     /// runs and restarts ([`Op::HistoryRevision`]).
     history_revisions: BTreeMap<(String, String, String), BTreeMap<String, Vec<SourceVersion>>>,
+    /// The cut at which a record last added to or changed each account ([`Self::account_changed_at`]).
+    account_changes: BTreeMap<(String, String), u64>,
 }
 
 fn upsert_params(target: &mut Vec<Param>, incoming: &[Param]) {
@@ -1690,6 +1698,7 @@ impl View {
     /// market's ([`crate::Folded::apply_delivery`] sends each to its side).
     pub(crate) fn apply_ledger(&mut self, cut: u64, stamp: Stamp, event: &Event) {
         self.advance_clock(cut, stamp);
+        let held_before = self.records_held(event);
         let rec_mag = Mag::from_u64(cut);
         if let Some((entity, digest)) = event.declares() {
             self.declared.insert(entity, digest);
@@ -2663,6 +2672,12 @@ impl View {
                 });
             }
         }
+        // A record the account already held, delivered again and identical (a venue's history
+        // is read whole on every poll), adds nothing: nothing that reads the account has
+        // anything new to read.
+        if held_before.is_some() && held_before == self.records_held(event) {
+            return;
+        }
         self.settle_cash_law(event, cut);
         if let Event::BalanceAttested {
             origin, account, ..
@@ -2692,6 +2707,8 @@ impl View {
             origin, account, ..
         } = event
         {
+            self.account_changes
+                .insert((origin.clone(), account.clone()), cut);
             self.refresh_account_reserves(origin, account);
             self.refresh_recovery(origin, account, cut);
         }
@@ -4358,6 +4375,168 @@ impl View {
                 && ledger.account == account
                 && self.desk_submitted(ledger, order_id)
         })
+    }
+
+    /// The cut at which a record last added to, or changed, what the view holds of
+    /// `(origin, account)`. A record delivered again and identical does not move it.
+    pub fn account_changed_at(&self, origin: &str, account: &str) -> Option<u64> {
+        self.account_changes
+            .get(&(origin.to_owned(), account.to_owned()))
+            .copied()
+    }
+
+    /// How many records of each kind the view holds where `event` can only add one or state a
+    /// conflict: a posting, a fill, and the facts that state a posting's inputs, cause, term,
+    /// occurrence or source. None for any other event. An event of these kinds that leaves every
+    /// count as it was added nothing (each of them inserts under a new key, or pushes a
+    /// conflict, or finds what it states already held).
+    fn records_held(&self, event: &Event) -> Option<RecordsHeld> {
+        let cash = |origin: &String, account: &String, asset: &Asset, occurrence: Option<u64>| {
+            let key = (origin.clone(), account.clone(), scoped_key(asset.id()));
+            let mut held = RecordsHeld::default();
+            if let Some(ledger) = self.accounts.get(&key) {
+                held.counts = [
+                    1,
+                    ledger.postings.len(),
+                    ledger.posting_inputs.len(),
+                    ledger.order_fee_inputs.len(),
+                    ledger.posting_terms.len(),
+                    ledger.occurrences.len(),
+                    ledger.published_posting_terms.len(),
+                    ledger.execution_postings.len(),
+                    ledger.conflicts.len(),
+                    ledger.attestation_sources.len(),
+                    ledger.fills.len(),
+                    ledger.occurrence_sources.len(),
+                    match occurrence.and_then(|id| ledger.occurrence_sources.get(&id)) {
+                        Some(sources) => sources.len(),
+                        None => 0,
+                    },
+                    usize::from(ledger.law.stale),
+                ];
+            }
+            held
+        };
+        let positions = |origin: &String,
+                         account: &String,
+                         listing: Option<&Agreement>,
+                         occurrence: Option<u64>| {
+            let mut held = RecordsHeld::default();
+            if let Some(ledger) = self
+                .account_positions
+                .get(&(origin.clone(), account.clone()))
+            {
+                held.counts = [
+                    1,
+                    ledger.positions.len(),
+                    ledger.posting_inputs.len(),
+                    0,
+                    ledger.posting_terms.len(),
+                    ledger.occurrences.len(),
+                    ledger.published_posting_terms.len(),
+                    match listing.and_then(|listing| ledger.positions.get(&scoped_key(listing.id()))) {
+                        Some(position) => position.postings.len(),
+                        None => 0,
+                    },
+                    ledger.conflicts.len(),
+                    0,
+                    0,
+                    ledger.occurrence_sources.len(),
+                    match occurrence.and_then(|id| ledger.occurrence_sources.get(&id)) {
+                        Some(sources) => sources.len(),
+                        None => 0,
+                    },
+                    0,
+                ];
+            }
+            held
+        };
+        match event {
+            Event::CashPosting {
+                origin,
+                account,
+                asset,
+                ..
+            }
+            | Event::Fill {
+                origin,
+                account,
+                asset,
+                ..
+            } => Some(cash(origin, account, asset, None)),
+            Event::AccountEvidence {
+                origin,
+                account,
+                asset,
+                fact,
+            } => match fact {
+                AccountFact::AttestationSource { .. }
+                | AccountFact::PostingInputs { .. }
+                | AccountFact::ExecutionPosting { .. }
+                | AccountFact::OrderFeeInputs(_)
+                | AccountFact::Occurrence { .. }
+                | AccountFact::PostingTerm { .. }
+                | AccountFact::PostingCause { .. } => Some(cash(origin, account, asset, None)),
+                AccountFact::OccurrenceSource { occurrence_id, .. } => {
+                    Some(cash(origin, account, asset, Some(*occurrence_id)))
+                }
+                AccountFact::HeldOrder { .. }
+                | AccountFact::Recourse { .. }
+                | AccountFact::PhysicalFill { .. }
+                | AccountFact::WalletLeg { .. }
+                | AccountFact::SeparateCommission { .. }
+                | AccountFact::OrderAddress { .. }
+                | AccountFact::OrderCancellation { .. }
+                | AccountFact::OrderPostingClosure { .. }
+                | AccountFact::SettlementClaim(_) => None,
+            },
+            Event::PositionEvidence {
+                origin,
+                account,
+                fact,
+            } => match fact {
+                PositionFact::Posting { listing, .. } => {
+                    Some(positions(origin, account, Some(listing), None))
+                }
+                PositionFact::PostingInputs { .. }
+                | PositionFact::Occurrence { .. }
+                | PositionFact::PostingTerm { .. }
+                | PositionFact::PostingCause { .. } => Some(positions(origin, account, None, None)),
+                PositionFact::OccurrenceSource { occurrence_id, .. } => {
+                    Some(positions(origin, account, None, Some(*occurrence_id)))
+                }
+                PositionFact::AbsentFromInventory { .. }
+                | PositionFact::Attestation { .. }
+                | PositionFact::Inventory { .. }
+                | PositionFact::WholeInventory { .. } => None,
+            },
+            Event::ListingDeclared { .. }
+            | Event::AgreementTerms { .. }
+            | Event::AccountTerms { .. }
+            | Event::AccountLifecycle { .. }
+            | Event::VenueTermDeclared(_)
+            | Event::BookSnapshot { .. }
+            | Event::BookUpdates { .. }
+            | Event::TradePrint { .. }
+            | Event::RfqSignal { .. }
+            | Event::Determination { .. }
+            | Event::SettlementFinalized { .. }
+            | Event::StreamTick { .. }
+            | Event::OfficialRelease { .. }
+            | Event::LifecycleSignal { .. }
+            | Event::ClockReading { .. }
+            | Event::BalanceAttested { .. }
+            | Event::PositionAttested { .. }
+            | Event::OrderState { .. }
+            | Event::AccountSourceServed { .. }
+            | Event::SourceServed { .. }
+            | Event::SourceUnavailable { .. }
+            | Event::Maintenance { .. }
+            | Event::WordStated { .. }
+            | Event::OrderSubmitted { .. }
+            | Event::OrderDispatched { .. }
+            | Event::ForecastIssued { .. } => None,
+        }
     }
 
     /// What the law's placements read for `origin`: the cut custody of it began at, and the
@@ -8125,4 +8304,4 @@ crate::encoding::record!(WordState { acting, started_cut, custody });
 crate::encoding::record!(Reserve { client_order_id, origin, account, asset, worst_debit, original_debit, worst_loss, order_intent, listing, body_sha256, body_bytes, governing_term_sources, dispatch_status, terminal_filled_cut });
 crate::encoding::record!(OrderPostingClosure { asset, posting_ids, remaining_debit });
 crate::encoding::record!(ForecastRecord { cut, model_training_cut, listing, probabilities, stamp });
-crate::encoding::record!(View { cut, session_start, declared, decision_receipt, last_stamp, names, listings, listing_codes, agreements, account_terms, keeper_reports, account_lifecycles, venue_terms, venue_term_records, liquidity_reservations, liquidity_reservation_conflicts, liquidity_dispatches, origin_epoch, maintenance_active, payout_fixes, official_releases, observations, lifecycle_signals, clock_truths, accounts, account_positions, source_lineages, account_evidence_lineages, word, open_reserves, order_posting_closures, recoveries, order_id_to_client, order_addresses, released_zero_fill_reserves, committed_filled_loss, forecasts, history_revisions });
+crate::encoding::record!(View { cut, session_start, declared, decision_receipt, last_stamp, names, listings, listing_codes, agreements, account_terms, keeper_reports, account_lifecycles, venue_terms, venue_term_records, liquidity_reservations, liquidity_reservation_conflicts, liquidity_dispatches, origin_epoch, maintenance_active, payout_fixes, official_releases, observations, lifecycle_signals, clock_truths, accounts, account_positions, source_lineages, account_evidence_lineages, word, open_reserves, order_posting_closures, recoveries, order_id_to_client, order_addresses, released_zero_fill_reserves, committed_filled_loss, forecasts, history_revisions, account_changes });
