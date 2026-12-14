@@ -4609,7 +4609,13 @@ fn parse_xml_attrs(body: &str) -> BTreeMap<String, String> {
 }
 
 /// Parse an IBKR Flex `dateTime` (`YYYYMMDD;HHMMSS[ TZ]` or `YYYYMMDD`) into a `UtcInstant`.
+///
+/// Activity Flex timestamps default to IBKR server time (`America/New_York`) when no explicit
+/// timezone suffix is configured; when a timezone suffix is present (`UTC`, `GMT`, `EST`, `EDT`,
+/// `CST`, `CDT`, `MST`, `MDT`, `PST`, `PDT`, or any IANA `chrono_tz::Tz` name), it is parsed in
+/// that declared zone. An ambiguous/skipped local time or an unrecognized zone returns `None`.
 fn parse_flex_datetime(raw: &str) -> Option<UtcInstant> {
+    use chrono::{FixedOffset, NaiveDateTime, TimeZone};
     let trimmed = raw.trim();
     if trimmed.len() < 8 {
         return None;
@@ -4617,17 +4623,59 @@ fn parse_flex_datetime(raw: &str) -> Option<UtcInstant> {
     let y = trimmed.get(0..4)?;
     let mo = trimmed.get(4..6)?;
     let d = trimmed.get(6..8)?;
-    let (h, mi, s) = if trimmed.as_bytes().get(8) == Some(&b';') && trimmed.len() >= 15 {
-        (
-            trimmed.get(9..11)?,
-            trimmed.get(11..13)?,
-            trimmed.get(13..15)?,
-        )
-    } else {
-        ("00", "00", "00")
+    if trimmed.as_bytes().get(8) != Some(&b';') {
+        if trimmed.len() != 8 {
+            return None;
+        }
+        let rfc = format!("{y}-{mo}-{d}T00:00:00Z");
+        return parse_rfc3339("ibkr", &rfc);
+    }
+    if trimmed.len() < 15 {
+        return None;
+    }
+    let h = trimmed.get(9..11)?;
+    let mi = trimmed.get(11..13)?;
+    let s = trimmed.get(13..15)?;
+    let stamp_str = format!("{y}{mo}{d} {h}:{mi}:{s}");
+    let Ok(local) = NaiveDateTime::parse_from_str(&stamp_str, "%Y%m%d %H:%M:%S") else {
+        return None;
     };
-    let rfc = format!("{y}-{mo}-{d}T{h}:{mi}:{s}Z");
-    parse_rfc3339("ibkr", &rfc)
+    let tz_raw = match trimmed.get(15..) {
+        Some(rest) => rest.trim(),
+        None => "",
+    };
+    let secs = if tz_raw.is_empty() {
+        chrono_tz::America::New_York
+            .from_local_datetime(&local)
+            .single()?
+            .timestamp()
+    } else {
+        let fixed_hours = match tz_raw {
+            "UTC" | "GMT" | "Z" => Some(0),
+            "EST" => Some(-5),
+            "EDT" => Some(-4),
+            "CST" => Some(-6),
+            "CDT" => Some(-5),
+            "MST" => Some(-7),
+            "MDT" => Some(-6),
+            "PST" => Some(-8),
+            "PDT" => Some(-7),
+            _ => None,
+        };
+        match fixed_hours {
+            Some(hours) => FixedOffset::east_opt(hours * 3600)?
+                .from_local_datetime(&local)
+                .single()?
+                .timestamp(),
+            None => {
+                let Ok(zone) = tz_raw.parse::<chrono_tz::Tz>() else {
+                    return None;
+                };
+                zone.from_local_datetime(&local).single()?.timestamp()
+            }
+        }
+    };
+    Some(unix_secs_instant(ORIGIN, secs))
 }
 
 /// Parse an IBKR Flex calendar date (`YYYYMMDD` or `YYYY-MM-DD`) into `(year, month, day)`.
@@ -5042,131 +5090,174 @@ fn decode_flex_statement(
                     Some(id) => id.to_owned(),
                     None => format!("row-{row_seq}"),
                 };
+                let ib_exec_id = attrs
+                    .get("ibExecID")
+                    .filter(|s| !s.is_empty())
+                    .map(String::as_str);
                 let effective_at = attrs
                     .get("dateTime")
                     .or_else(|| attrs.get("tradeDate"))
                     .and_then(|s| parse_flex_datetime(s));
                 cur_currencies.insert(ccy.to_owned());
                 cur_currencies.insert(comm_ccy.to_owned());
-                if ccy == comm_ccy {
-                    if let Some(nc) = attrs.get("netCash").filter(|s| !s.is_empty()) {
-                        let amount = parse_q_str(ORIGIN, channel, "netCash", nc)?;
-                        let pid = format!("flex:trade:{id_stem}");
+                let push_flex_cash = |events: &mut Vec<Event>,
+                                      pid: String,
+                                      posting_ccy: &str,
+                                      kind: &str,
+                                      amount: Q| {
+                    events.push(Event::CashPosting {
+                        origin: ORIGIN.to_owned(),
+                        account: acct.to_owned(),
+                        asset: asset(posting_ccy),
+                        posting_id: pid.clone(),
+                        amount: amount.clone(),
+                        kind: kind.to_owned(),
+                        effective_at: effective_at.clone(),
+                        order: None,
+                    });
+                    events.push(Event::AccountEvidence {
+                        origin: ORIGIN.to_owned(),
+                        account: acct.to_owned(),
+                        asset: asset(posting_ccy),
+                        fact: view::AccountFact::PostingInputs {
+                            posting: view::PostingInputs {
+                                occurrence_id: crate::accounting::identity(&[
+                                    ORIGIN,
+                                    acct,
+                                    "flex-trade",
+                                    &pid,
+                                ]),
+                                record_id: pid.clone(),
+                                posting_id: pid,
+                                kind: "flex_cash_posting".to_owned(),
+                                listing: Agreement::of(Scoped::of(
+                                    b"ibkr account",
+                                    acct.as_bytes(),
+                                )),
+                                inputs: vec![("instructed_amount".to_owned(), amount)],
+                                effective_at: effective_at.clone(),
+                                order_id: None,
+                            },
+                        },
+                    });
+                };
+                if let Some(eid) = ib_exec_id {
+                    // An execution with `ibExecID` is the same broker fill TWS states as
+                    // `fill_p:<execId>` (principal) and `comm:<execId>` (commission). Using the
+                    // same posting identities deduplicates multi-day Flex statements against live
+                    // TWS executions while flagging any amount disagreement as an account
+                    // conflict; omitting `flex_cash_posting` inputs avoids conflicting with TWS's
+                    // `execution_principal` and `OrderFeeInputs` regardless of arrival order and
+                    // preserves fee-schedule enforcement on desk-submitted orders.
+                    let proceeds = match attrs.get("proceeds").filter(|s| !s.is_empty()) {
+                        Some(pr) => Some(parse_q_str(ORIGIN, channel, "proceeds", pr)?),
+                        None => None,
+                    };
+                    let ib_comm = match attrs.get("ibCommission").filter(|s| !s.is_empty()) {
+                        Some(cm) => Some(parse_q_str(ORIGIN, channel, "ibCommission", cm)?),
+                        None => None,
+                    };
+                    let taxes = match attrs.get("taxes").filter(|s| !s.is_empty()) {
+                        Some(tx) => Some(parse_q_str(ORIGIN, channel, "taxes", tx)?),
+                        None => None,
+                    };
+                    let net_cash = match attrs.get("netCash").filter(|s| !s.is_empty()) {
+                        Some(nc) => Some(parse_q_str(ORIGIN, channel, "netCash", nc)?),
+                        None => None,
+                    };
+                    if proceeds.is_none() && net_cash.is_some() {
+                        return Err(DecodeError::new(
+                            ORIGIN,
+                            channel,
+                            "Trade with ibExecID missing proceeds",
+                        ));
+                    }
+                    let taxes_or_zero = match &taxes {
+                        Some(tx) => tx.clone(),
+                        None => Q::zero(),
+                    };
+                    if ccy == comm_ccy {
+                        if let (Some(pr), Some(nc)) = (&proceeds, &net_cash) {
+                            let expected = match &ib_comm {
+                                Some(cm) => pr.add(cm).add(&taxes_or_zero),
+                                None => pr.add(&taxes_or_zero),
+                            };
+                            if *nc != expected {
+                                return Err(DecodeError::new(
+                                    ORIGIN,
+                                    channel,
+                                    "Trade netCash disagrees with proceeds + ibCommission + taxes",
+                                ));
+                            }
+                        }
+                    }
+                    if let Some(ref pr) = proceeds {
                         events.push(Event::CashPosting {
                             origin: ORIGIN.to_owned(),
                             account: acct.to_owned(),
                             asset: asset(ccy),
-                            posting_id: pid.clone(),
-                            amount: amount.clone(),
-                            kind: "trade_net_cash".to_owned(),
+                            posting_id: format!("fill_p:{eid}"),
+                            amount: pr.clone(),
+                            kind: "fill_principal".to_owned(),
                             effective_at: effective_at.clone(),
                             order: None,
                         });
-                        events.push(Event::AccountEvidence {
+                    }
+                    if let Some(ref cm) = ib_comm {
+                        events.push(Event::CashPosting {
                             origin: ORIGIN.to_owned(),
                             account: acct.to_owned(),
-                            asset: asset(ccy),
-                            fact: view::AccountFact::PostingInputs {
-                                posting: view::PostingInputs {
-                                    occurrence_id: crate::accounting::identity(&[
-                                        ORIGIN,
-                                        acct,
-                                        "flex-trade",
-                                        &pid,
-                                    ]),
-                                    record_id: pid.clone(),
-                                    posting_id: pid,
-                                    kind: "flex_cash_posting".to_owned(),
-                                    listing: Agreement::of(Scoped::of(
-                                        b"ibkr account",
-                                        acct.as_bytes(),
-                                    )),
-                                    inputs: vec![("instructed_amount".to_owned(), amount)],
-                                    effective_at,
-                                    order_id: None,
-                                },
-                            },
+                            asset: asset(comm_ccy),
+                            posting_id: format!("comm:{eid}"),
+                            amount: cm.clone(),
+                            kind: "commission".to_owned(),
+                            effective_at: effective_at.clone(),
+                            order: None,
                         });
+                    }
+                    if let Some(ref tx) = taxes {
+                        if !tx.is_zero() {
+                            push_flex_cash(
+                                &mut events,
+                                format!("flex:trade_tax:{eid}"),
+                                ccy,
+                                "trade_tax",
+                                tx.clone(),
+                            );
+                        }
+                    }
+                } else if ccy == comm_ccy {
+                    if let Some(nc) = attrs.get("netCash").filter(|s| !s.is_empty()) {
+                        let amount = parse_q_str(ORIGIN, channel, "netCash", nc)?;
+                        push_flex_cash(
+                            &mut events,
+                            format!("flex:trade:{id_stem}"),
+                            ccy,
+                            "trade_net_cash",
+                            amount,
+                        );
                     }
                 } else {
                     if let Some(pr) = attrs.get("proceeds").filter(|s| !s.is_empty()) {
                         let amount = parse_q_str(ORIGIN, channel, "proceeds", pr)?;
-                        let pid = format!("flex:trade_proceeds:{id_stem}");
-                        events.push(Event::CashPosting {
-                            origin: ORIGIN.to_owned(),
-                            account: acct.to_owned(),
-                            asset: asset(ccy),
-                            posting_id: pid.clone(),
-                            amount: amount.clone(),
-                            kind: "trade_proceeds".to_owned(),
-                            effective_at: effective_at.clone(),
-                            order: None,
-                        });
-                        events.push(Event::AccountEvidence {
-                            origin: ORIGIN.to_owned(),
-                            account: acct.to_owned(),
-                            asset: asset(ccy),
-                            fact: view::AccountFact::PostingInputs {
-                                posting: view::PostingInputs {
-                                    occurrence_id: crate::accounting::identity(&[
-                                        ORIGIN,
-                                        acct,
-                                        "flex-trade",
-                                        &pid,
-                                    ]),
-                                    record_id: pid.clone(),
-                                    posting_id: pid,
-                                    kind: "flex_cash_posting".to_owned(),
-                                    listing: Agreement::of(Scoped::of(
-                                        b"ibkr account",
-                                        acct.as_bytes(),
-                                    )),
-                                    inputs: vec![("instructed_amount".to_owned(), amount)],
-                                    effective_at: effective_at.clone(),
-                                    order_id: None,
-                                },
-                            },
-                        });
+                        push_flex_cash(
+                            &mut events,
+                            format!("flex:trade_proceeds:{id_stem}"),
+                            ccy,
+                            "trade_proceeds",
+                            amount,
+                        );
                     }
                     if let Some(cm) = attrs.get("ibCommission").filter(|s| !s.is_empty()) {
                         let amount = parse_q_str(ORIGIN, channel, "ibCommission", cm)?;
                         if !amount.is_zero() {
-                            let pid = format!("flex:trade_comm:{id_stem}");
-                            events.push(Event::CashPosting {
-                                origin: ORIGIN.to_owned(),
-                                account: acct.to_owned(),
-                                asset: asset(comm_ccy),
-                                posting_id: pid.clone(),
-                                amount: amount.clone(),
-                                kind: "trade_commission".to_owned(),
-                                effective_at: effective_at.clone(),
-                                order: None,
-                            });
-                            events.push(Event::AccountEvidence {
-                                origin: ORIGIN.to_owned(),
-                                account: acct.to_owned(),
-                                asset: asset(comm_ccy),
-                                fact: view::AccountFact::PostingInputs {
-                                    posting: view::PostingInputs {
-                                        occurrence_id: crate::accounting::identity(&[
-                                            ORIGIN,
-                                            acct,
-                                            "flex-trade",
-                                            &pid,
-                                        ]),
-                                        record_id: pid.clone(),
-                                        posting_id: pid,
-                                        kind: "flex_cash_posting".to_owned(),
-                                        listing: Agreement::of(Scoped::of(
-                                            b"ibkr account",
-                                            acct.as_bytes(),
-                                        )),
-                                        inputs: vec![("instructed_amount".to_owned(), amount)],
-                                        effective_at,
-                                        order_id: None,
-                                    },
-                                },
-                            });
+                            push_flex_cash(
+                                &mut events,
+                                format!("flex:trade_comm:{id_stem}"),
+                                comm_ccy,
+                                "trade_commission",
+                                amount,
+                            );
                         }
                     }
                 }
@@ -6259,6 +6350,89 @@ mod tests {
             !period_term(&evs_multi, "ending cash USD", Q::from_u64(59)) && !states_now(&evs_multi),
             "a multi-currency BASE_SUMMARY is not the closing cash of any one currency"
         );
+    }
+
+    #[test]
+    fn flex_trade_with_ib_exec_id_deduplicates_principal_and_commission_and_rejects_ambiguous_net_cash()
+    {
+        use exact::num::{PosMag, Sign};
+        let q = |numer: u64, denom: u64| {
+            Q::from_u64_ratio(Sign::Pos, numer, PosMag::from_u64(denom).expect("nonzero"))
+        };
+        let xml = br#"<FlexQueryResponse queryName="Ledger" type="AF">
+<FlexStatements count="1">
+<FlexStatement accountId="U30490765" fromDate="20260101" toDate="20261214" period="YearToDate">
+<Trades>
+<Trade accountId="U30490765" currency="USD" tradeID="9000001" ibExecID="000187fc.6b1f22e4.01.01" dateTime="20261213;233804" proceeds="-0.56" taxes="0" ibCommission="-0.01" ibCommissionCurrency="USD" netCash="-0.57" levelOfDetail="EXECUTION" />
+<Trade accountId="U30490765" currency="USD" tradeID="9000002" ibExecID="exec-taxed" dateTime="20261214;043804 UTC" proceeds="-100" taxes="-0.50" ibCommission="-1" ibCommissionCurrency="USD" netCash="-101.50" levelOfDetail="EXECUTION" />
+<Trade accountId="U30490765" currency="USD" tradeID="9000003" dateTime="20261213;233804 EST" netCash="-2.50" levelOfDetail="EXECUTION" />
+</Trades>
+</FlexStatement>
+</FlexStatements>
+</FlexQueryResponse>"#;
+        let evs = read(Reader::FlexStatement, "flex/statement", "", xml).expect("decode trades");
+        let expected_utc = parse_rfc3339("ibkr", "2026-12-14T04:38:04Z").expect("utc");
+        let mut postings: BTreeMap<String, (Q, Option<UtcInstant>)> = BTreeMap::new();
+        let mut inputs_for: Vec<String> = Vec::new();
+        for ev in &evs {
+            if let Event::CashPosting {
+                posting_id,
+                amount,
+                effective_at,
+                ..
+            } = ev
+            {
+                postings.insert(posting_id.clone(), (amount.clone(), effective_at.clone()));
+            } else if let Event::AccountEvidence {
+                fact: view::AccountFact::PostingInputs { posting },
+                ..
+            } = ev
+            {
+                inputs_for.push(posting.posting_id.clone());
+            }
+        }
+        assert_eq!(postings.len(), 6);
+        assert!(
+            postings.get("fill_p:000187fc.6b1f22e4.01.01")
+                == Some(&(q(56, 100).neg(), Some(expected_utc.clone())))
+        );
+        assert!(
+            postings.get("comm:000187fc.6b1f22e4.01.01")
+                == Some(&(q(1, 100).neg(), Some(expected_utc.clone())))
+        );
+        assert!(
+            postings.get("fill_p:exec-taxed") == Some(&(q(100, 1).neg(), Some(expected_utc.clone())))
+        );
+        assert!(
+            postings.get("comm:exec-taxed") == Some(&(q(1, 1).neg(), Some(expected_utc.clone())))
+        );
+        assert!(
+            postings.get("flex:trade_tax:exec-taxed")
+                == Some(&(q(50, 100).neg(), Some(expected_utc.clone())))
+        );
+        assert!(
+            postings.get("flex:trade:9000003") == Some(&(q(250, 100).neg(), Some(expected_utc)))
+        );
+        // Only tax and non-ibExecID trades emit `flex_cash_posting` inputs; TWS-matched postings do not.
+        inputs_for.sort();
+        assert_eq!(
+            inputs_for,
+            vec![
+                "flex:trade:9000003".to_owned(),
+                "flex:trade_tax:exec-taxed".to_owned()
+            ]
+        );
+
+        // Adversarial 1: `ibExecID` present with `netCash` but missing `proceeds` MUST fail closed.
+        let missing_proceeds = br#"<FlexQueryResponse queryName="Ledger" type="AF"><FlexStatements count="1"><FlexStatement accountId="U30490765"><Trades><Trade accountId="U30490765" currency="USD" tradeID="1" ibExecID="e3" netCash="-0.57" levelOfDetail="EXECUTION" /></Trades></FlexStatement></FlexStatements></FlexQueryResponse>"#;
+        assert!(read(Reader::FlexStatement, "flex/statement", "", missing_proceeds).is_err());
+
+        // Adversarial 2: `ibExecID` present, `ibCommission` omitted while `netCash != proceeds`.
+        let missing_comm = br#"<FlexQueryResponse queryName="Ledger" type="AF"><FlexStatements count="1"><FlexStatement accountId="U30490765"><Trades><Trade accountId="U30490765" currency="USD" tradeID="2" ibExecID="e4" proceeds="-0.56" netCash="-0.57" levelOfDetail="EXECUTION" /></Trades></FlexStatement></FlexStatements></FlexQueryResponse>"#;
+        assert!(read(Reader::FlexStatement, "flex/statement", "", missing_comm).is_err());
+
+        // Adversarial 3: unrecognized timezone suffix returns None (never coerced to UTC).
+        assert!(parse_flex_datetime("20261213;233804 MARS").is_none());
     }
 
     fn market_fixture(file: &str) -> Vec<u8> {

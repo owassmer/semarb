@@ -394,3 +394,165 @@ fn a_total_the_postings_do_not_explain_is_pending_until_the_venue_states_one_the
         Verdict::Established { checked } if checked == q(5843, 100)
     ));
 }
+
+#[test]
+fn a_day_two_flex_trade_matching_the_tws_execution_deduplicates_without_conflict_and_disagreements_fail_closed()
+{
+    let base = records();
+    let (last_seq, last_stamp) = {
+        let last = base.last().expect("at least one record");
+        (last.seq.0, last.stamp)
+    };
+    let first_fill_pos = base
+        .iter()
+        .position(|envelope| {
+            matches!(
+                &envelope.record,
+                Record::Frame { origin, payload, .. }
+                    if origin == "ibkr" && contains(payload, TRADE.as_bytes())
+            )
+        })
+        .expect("the recorded execution frame");
+    let balance_after_fill = base
+        .iter()
+        .rev()
+        .find(|envelope| {
+            matches!(
+                &envelope.record,
+                Record::Frame { origin, payload, .. }
+                    if origin == "ibkr"
+                        && contains(payload, b"TotalCashValue")
+                        && contains(payload, b"58.43")
+            )
+        })
+        .expect("a TotalCashValue attestation stating 58.43")
+        .clone();
+
+    let flex_frame = |seq: u64, stamp: tape::clock::Stamp, trade_xml: &str| Envelope {
+        seq: tape::record::Seq(seq),
+        stamp,
+        record: Record::Frame {
+            stream_id: 99,
+            origin: "ibkr".to_owned(),
+            channel: "flex/statement".to_owned(),
+            account: String::new(),
+            direction: tape::record::Direction::In,
+            kind: 200,
+            payload: format!(
+                r#"<FlexQueryResponse queryName="Ledger" type="AF"><FlexStatements count="1"><FlexStatement accountId="U30490765" fromDate="20260101" toDate="20261214" period="YearToDate" whenGenerated="20261214;120000"><AccountInformation dateOpened="20261204" accountId="U30490765" currency="USD" ibEntity="IBLLC-US" /><CashReport><CashReportCurrency accountId="U30490765" currency="BASE_SUMMARY" levelOfDetail="BaseCurrency" startingCash="0" endingCash="58.43" /></CashReport><OpenPositions /><Trades>{trade_xml}</Trades><CashTransactions><CashTransaction dateTime="20261204;230919" type="Deposits/Withdrawals" amount="10" currency="USD" accountId="U30490765" transactionID="44698300649" /><CashTransaction dateTime="20261204;232056" type="Deposits/Withdrawals" amount="49" currency="USD" accountId="U30490765" transactionID="44700162376" /></CashTransactions></FlexStatement></FlexStatements></FlexQueryResponse>"#
+            )
+            .into_bytes(),
+        },
+    };
+    let matching_trade = format!(
+        r#"<Trade accountId="U30490765" currency="USD" symbol="NHS 261204C00790000" tradeID="9000001" ibExecID="{TRADE}" dateTime="20261213;233804" buySell="BUY" quantity="1" tradePrice="0.56" proceeds="-0.56" taxes="0" ibCommission="-0.01" ibCommissionCurrency="USD" netCash="-0.57" levelOfDetail="EXECUTION" />"#
+    );
+
+    // Positive 1 (live order: TWS day-1 execution first, day-2 Flex statement second, followed by
+    // another TWS 58.43 attestation): zero duplicate postings, zero conflicts, exact funding.
+    let mut tws_then_flex = base.clone();
+    let flex_seq = last_seq + 1;
+    tws_then_flex.push(flex_frame(flex_seq, last_stamp, &matching_trade));
+    tws_then_flex.push(Envelope {
+        seq: tape::record::Seq(flex_seq + 1),
+        stamp: last_stamp,
+        record: balance_after_fill.record.clone(),
+    });
+    let folded = fold(&tws_then_flex);
+    let view = folded.view();
+    let acct = ledger(view);
+    assert!(acct.conflicts.is_empty(), "conflicts: {:?}", acct.conflicts);
+    assert!(
+        !acct.postings.contains_key("flex:trade:9000001"),
+        "no duplicate flex:trade posting for an ibExecID fill"
+    );
+    assert!(established(view, acct), "pool stays established after day-2 Flex");
+    let reserved = view
+        .open_reserves()
+        .values()
+        .filter(|reserve| reserve.origin == "ibkr" && reserve.account == acct.account)
+        .fold(Q::zero(), |sum, reserve| sum.add(&reserve.worst_debit));
+    let expected = q(5843, 100).sub(&reserved);
+    assert!(matches!(
+        view.check_funded("ibkr", &acct.account, &acct.asset, &Q::zero()),
+        Funded::Admits { left } if left == expected
+    ));
+
+    // Positive 2 (reverse arrival order: Flex arrives after opening and before TWS
+    // ExecutionDetails/CommissionReport): identical established verdict, zero conflicts, zero
+    // fee/principal weakening.
+    let mut flex_then_tws = base.clone();
+    let insert_at = (1..=first_fill_pos)
+        .rev()
+        .find(|&idx| base[idx - 1].seq.0 + 1 < base[idx].seq.0)
+        .expect("an unused sequence slot before the first fill frame");
+    let early_seq = base[insert_at - 1].seq.0 + 1;
+    flex_then_tws.insert(
+        insert_at,
+        flex_frame(early_seq, base[insert_at].stamp, &matching_trade),
+    );
+    let folded_early = fold(&flex_then_tws);
+    let view_early = folded_early.view();
+    let acct_early = ledger(view_early);
+    assert!(
+        acct_early.conflicts.is_empty(),
+        "reverse-order conflicts: {:?}",
+        acct_early.conflicts
+    );
+    assert!(
+        established(view_early, acct_early),
+        "pool establishes identically when Flex arrives before TWS"
+    );
+
+    // Adversarial 1: Flex disagrees on `proceeds` (-0.55 vs TWS -0.56, netCash -0.56) -> conflict,
+    // fail closed.
+    let mut bad_proceeds = base.clone();
+    bad_proceeds.push(flex_frame(
+        flex_seq,
+        last_stamp,
+        &matching_trade
+            .replace(r#"proceeds="-0.56""#, r#"proceeds="-0.55""#)
+            .replace(r#"netCash="-0.57""#, r#"netCash="-0.56""#),
+    ));
+    let folded_bad_pr = fold(&bad_proceeds);
+    let acct_bad_pr = ledger(folded_bad_pr.view());
+    assert!(!acct_bad_pr.conflicts.is_empty(), "proceeds mismatch must conflict");
+    assert!(!established(folded_bad_pr.view(), acct_bad_pr));
+
+    // Adversarial 2: Flex disagrees on `ibCommission` (-0.02 vs TWS -0.01, netCash -0.58) ->
+    // conflict, fail closed.
+    let mut bad_comm = base.clone();
+    bad_comm.push(flex_frame(
+        flex_seq,
+        last_stamp,
+        &matching_trade
+            .replace(r#"ibCommission="-0.01""#, r#"ibCommission="-0.02""#)
+            .replace(r#"netCash="-0.57""#, r#"netCash="-0.58""#),
+    ));
+    let folded_bad_cm = fold(&bad_comm);
+    let acct_bad_cm = ledger(folded_bad_cm.view());
+    assert!(!acct_bad_cm.conflicts.is_empty(), "commission mismatch must conflict");
+    assert!(!established(folded_bad_cm.view(), acct_bad_cm));
+
+    // Adversarial 3: Flex carries an internal netCash contradiction (-0.58 vs -0.56 + -0.01 + 0) ->
+    // rejected at decode (undecoded receipt blocks new orders on the origin, never silently shifts
+    // the opening).
+    let mut bad_net_fold = Fold::declared().expect("checked-in declarations");
+    bad_net_fold
+        .load_default_venue_terms()
+        .expect("published declarations and their documents");
+    for envelope in &base {
+        let out = bad_net_fold.take(envelope);
+        assert!(out.decode_error.is_none());
+    }
+    let bad_net_env = flex_frame(
+        flex_seq,
+        last_stamp,
+        &matching_trade.replace(r#"netCash="-0.57""#, r#"netCash="-0.58""#),
+    );
+    let bad_net_out = bad_net_fold.take(&bad_net_env);
+    assert!(
+        bad_net_out.decode_error.is_some(),
+        "internal netCash contradiction must fail closed at decode"
+    );
+}
