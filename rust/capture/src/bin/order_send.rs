@@ -12,6 +12,7 @@
 use std::env;
 use std::path::Path;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use exact::decimal::{read as read_decimal, Exponents};
 use exact::name::{Agreement, Scoped};
@@ -82,7 +83,7 @@ fn run() -> Result<String, String> {
     let mut bytes = Vec::new();
     request.encode(&mut bytes);
     Submitter::new(Path::new(tape))
-        .send(&bytes)
+        .send_within(&bytes, Duration::from_millis(millis))
         .map_err(|err| err.to_string())
 }
 

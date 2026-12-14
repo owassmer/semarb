@@ -243,6 +243,18 @@ impl Submitter {
         self.begin(payload)?.finish()
     }
 
+    /// Submit `payload` and wait up to `wait` for the reply. Capture answers an order once the
+    /// fold has taken every receipt sequenced before it, so the reply can come as late as the
+    /// order's own deadline; its sender waits that long, and the I/O bound after it.
+    pub fn send_within(&self, payload: &[u8], wait: Duration) -> io::Result<String> {
+        let pending = self.begin(payload)?;
+        let wait = wait
+            .checked_add(IO_TIMEOUT)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "wait overflows"))?;
+        pending.stream.set_read_timeout(Some(wait))?;
+        pending.finish()
+    }
+
     /// Submit a complete frame without waiting for venue feedback. A caller
     /// may then wait on physical WAL order before submitting the next leg.
     pub fn begin(&self, payload: &[u8]) -> io::Result<PendingReply> {
