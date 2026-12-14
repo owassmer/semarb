@@ -12,6 +12,7 @@
     "zone": "us-east4-a",
     "releases": "/opt/semarb/releases",
     "current": "/opt/semarb/current",
+    "decide": "/opt/semarb/decide",
     "root": "/data/operating",
     "units": "/etc/systemd/system"
   },

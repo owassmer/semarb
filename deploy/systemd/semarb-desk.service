@@ -4,6 +4,11 @@
 # decision by its menu, its column, the bus chain and the cut. Placed by the release as
 # /etc/systemd/system/semarb-desk.service.
 #
+# decide runs from a link of its own (/opt/semarb/decide), which a release points with
+# /opt/semarb/current and `release.py desk` points alone, so a release that changes only decide
+# restarts only this unit; capture and its tape go on. A decide that cannot read the running
+# capture's ring (its steps in other forms) refuses it at once, and `desk` switches back.
+#
 # It holds no venue key: capture writes and prices every order's wire and admits it at the
 # custody boundary under the word. A decision is a pure function of the tape up to its cut, so
 # `decide replay --tape TAPE` re-runs every recorded decision and holds its bytes to the record.
@@ -29,7 +34,7 @@ EnvironmentFile=/data/operating/config/capture.env
 # waits for it, instead of failing and being restarted.
 TimeoutStartSec=infinity
 ExecStartPre=/bin/sh -c 'while [ ! -e "$$SEMARB_RING" ]; do sleep 1; done'
-ExecStart=/opt/semarb/current/decide live --ring ${SEMARB_RING} --tape ${SEMARB_TAPE} --report /data/operating/desk-decisions.jsonl
+ExecStart=/opt/semarb/decide/decide live --ring ${SEMARB_RING} --tape ${SEMARB_TAPE} --report /data/operating/desk-decisions.jsonl
 Restart=on-failure
 RestartSec=10s
 StandardOutput=append:/data/operating/desk.log

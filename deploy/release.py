@@ -237,6 +237,13 @@ if staged.is_symlink():
     staged.unlink()
 staged.symlink_to(release)
 os.replace(staged, current)
+# decide's own link follows the release too; `desk` moves it alone.
+decide_link = Path(desk['decide'])
+decide_staged = decide_link.with_name(decide_link.name + '.next')
+if decide_staged.is_symlink():
+    decide_staged.unlink()
+decide_staged.symlink_to(release)
+os.replace(decide_staged, decide_link)
 launch = ['/usr/bin/python3', '-IS', str(current / 'start_capture.py'), str(current), str(tape),
           str(config / 'demand.json'), '--release-sha256', digest, '--sources', str(config / 'sources.json'),
           '--sources-sha256', sha256(config / 'sources.json'), '--bindings', '/run/semarb/secrets.json',
@@ -373,6 +380,13 @@ if staged.is_symlink():
     staged.unlink()
 staged.symlink_to(release)
 os.replace(staged, current)
+# decide's own link follows the release too; `desk` moves it alone.
+decide_link = Path(desk['decide'])
+decide_staged = decide_link.with_name(decide_link.name + '.next')
+if decide_staged.is_symlink():
+    decide_staged.unlink()
+decide_staged.symlink_to(release)
+os.replace(decide_staged, decide_link)
 for unit in sorted([*(release / 'systemd').glob('*.service'), *(release / 'systemd').glob('*.timer')]):
     target = units / unit.name
     if target.is_symlink():
@@ -476,6 +490,56 @@ for plane in cores['planes']:
 print(json.dumps({'placed': placed}, sort_keys=True))
 '''
 
+# Runs on the desk as root: a staged release's decide replaces the running one, and nothing else
+# moves. decide follows capture's ring, so capture and its tape go on; a decide that cannot read
+# the ring's steps refuses it and exits, and then the link goes back to the decide that was
+# running, which is restarted, and the refusal is the answer.
+DESK = r'''
+import hashlib, json, os, subprocess, sys, time
+from pathlib import Path
+host, sha, digest = json.loads(sys.argv[1]), sys.argv[2], sys.argv[3]
+desk = host['desk']
+release = Path(desk['releases']) / sha
+link = Path(desk['decide'])
+def sh(*argv, check=True):
+    return subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=check).stdout.decode()
+if hashlib.sha256((release / 'binaries.sha256').read_bytes()).hexdigest() != digest:
+    raise SystemExit('the staged release is not the one named')
+if sh('systemctl', 'is-active', 'semarb-capture', check=False).strip() != 'active':
+    raise SystemExit('no capture is recording, so there is no ring to follow: start a release instead')
+if not link.is_symlink():
+    raise SystemExit(f'{link} is not a link yet: the next start or upgrade places it')
+before = link.resolve()
+def point(target):
+    staged = link.with_name(link.name + '.next')
+    if staged.is_symlink():
+        staged.unlink()
+    staged.symlink_to(target)
+    os.replace(staged, link)
+def restarts():
+    return int(sh('systemctl', 'show', 'semarb-desk', '-p', 'NRestarts', '--value').strip() or 0)
+err = Path(desk['root']) / 'desk.err'
+mark = err.stat().st_size if err.exists() else 0
+point(release)
+count = restarts()
+sh('systemctl', 'restart', 'semarb-desk')
+# A refusal of the ring comes at attach, seconds after the start; a decide still up and not
+# restarted after this long has attached.
+deadline = time.monotonic() + 20
+refused = None
+while time.monotonic() < deadline and refused is None:
+    time.sleep(1)
+    said = err.read_bytes()[mark:].decode(errors='replace').strip().splitlines() if err.exists() else []
+    state = sh('systemctl', 'is-active', 'semarb-desk', check=False).strip()
+    if restarts() > count or state not in ('active', 'activating'):
+        refused = (said or [f'semarb-desk is {state}'])[-1][-400:]
+if refused is not None:
+    point(before)
+    sh('systemctl', 'restart', 'semarb-desk')
+    raise SystemExit(f'decide at {sha} did not stay up on the running capture; decide is back on {before}: {refused}')
+print(json.dumps({'decide': sha, 'was': str(before), 'state': sh('systemctl', 'is-active', 'semarb-desk', check=False).strip()}))
+'''
+
 # Runs on the desk as root: what each capture is doing and what the new tape holds.
 STATUS = r'''
 import json, subprocess, sys
@@ -551,12 +615,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest='command', required=True)
-    for name in ('stage', 'start', 'upgrade', 'status', 'retire', 'place'):
+    for name in ('stage', 'start', 'upgrade', 'desk', 'status', 'retire', 'place'):
         sub = commands.add_parser(name)
         sub.add_argument('host', type=Path)
-        if name in ('stage', 'start', 'upgrade'):
+        if name in ('stage', 'start', 'upgrade', 'desk'):
             sub.add_argument('sha')
-        if name == 'upgrade':
+        if name in ('upgrade', 'desk'):
             sub.add_argument('--manifest', required=True, help='the manifest digest stage printed')
         if name == 'start':
             sub.add_argument('--manifest', required=True, help='the manifest digest stage printed')
@@ -580,6 +644,9 @@ def main() -> int:
         print(on_desk(host, PLACE, json.dumps(host)).strip())
     elif args.command == 'upgrade':
         print(on_desk(host, UPGRADE, json.dumps(host), args.sha, args.manifest).strip())
+        print(on_desk(host, PLACE, json.dumps(host)).strip())
+    elif args.command == 'desk':
+        print(on_desk(host, DESK, json.dumps(host), args.sha, args.manifest).strip())
         print(on_desk(host, PLACE, json.dumps(host)).strip())
     elif args.command == 'place':
         print(on_desk(host, PLACE, json.dumps(host)).strip())

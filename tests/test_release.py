@@ -69,18 +69,21 @@ def test_every_program_a_unit_starts_is_in_the_release_and_runs_there():
     shipped = binaries | set(host["files"])
     runnable = binaries | set(host["executable"])
     assert set(host["executable"]) <= set(host["files"])
-    current = "/opt/semarb/current/"
+    # A unit starts a release's file through one of the host's links to a release: the one every
+    # unit follows (current), or decide's own, which a decide-only release moves alone.
+    links = [host["desk"]["current"] + "/", host["desk"]["decide"] + "/"]
     started = set()
     for unit in sorted((repo / "deploy/systemd").glob("*.service")):
         for line in unit.read_text().splitlines():
             if not line.startswith("ExecStart="):
                 continue
             words = line.split("=", 1)[1].split()
-            names = [w.removeprefix(current) for w in words if w.startswith(current)]
+            names = [w.removeprefix(link) for w in words for link in links if w.startswith(link)]
             assert names, f"{unit.name} starts nothing of the release"
             assert set(names) <= shipped, f"{unit.name} starts {names}, not all in the release"
-            if words[0].startswith(current):
-                assert words[0].removeprefix(current) in runnable, f"{unit.name} runs {words[0]}, shipped without its bit"
+            for link in links:
+                if words[0].startswith(link):
+                    assert words[0].removeprefix(link) in runnable, f"{unit.name} runs {words[0]}, shipped without its bit"
             started.update(names)
     assert {"decide", "order_audit", "start_capture.py", "recorder.py"} <= started
 
@@ -169,6 +172,25 @@ def test_a_new_tape_removes_the_former_tapes_ops_store_once_its_capture_is_up():
     removal = release.START.split("former_store = None")[1]
     assert "first is not None and former is not None and former != tape" in removal
     assert "shutil.rmtree(former / 'ops')" in removal
+
+
+def test_a_decide_only_release_moves_decide_alone_and_switches_back_on_a_refused_ring():
+    """decide runs from a link of its own, which start and upgrade point with the release and
+    `desk` points alone. `desk` restarts only decide (capture is only asked whether it records),
+    and a decide that does not stay up on the running capture's ring has its link put back."""
+    import json
+
+    repo = Path(__file__).resolve().parent.parent
+    host = json.loads((repo / "deploy/hosts/ashburn.json").read_text())
+    unit = (repo / "deploy/systemd/semarb-desk.service").read_text().splitlines()
+    assert f"ExecStart={host['desk']['decide']}/decide live --ring ${{SEMARB_RING}} --tape ${{SEMARB_TAPE}} --report /data/operating/desk-decisions.jsonl" in unit
+    for script in (release.START, release.UPGRADE):
+        assert "decide_link = Path(desk['decide'])" in script
+        assert "os.replace(decide_staged, decide_link)" in script
+    assert release.DESK.count("semarb-capture") == 1
+    assert "sh('systemctl', 'is-active', 'semarb-capture', check=False)" in release.DESK
+    assert "sh('systemctl', 'restart', 'semarb-desk')" in release.DESK
+    assert "point(before)" in release.DESK.split("if refused is not None:")[1]
 
 
 def test_the_desk_waits_for_the_ring_instead_of_failing_on_it():
