@@ -55,7 +55,10 @@ import urllib.parse
 import urllib.request
 
 STORES = ('custody_', 'ledger_', 'seg_')
-COLUMNAR_MAGIC = b'SACOL001'
+# A compacted market segment, once decompressed, begins with the length sentinel u32::MAX in little
+# endian and then the format tag (rust/tape/src/columnar.rs: COLUMNAR_MAGIC_LEN, COLUMNAR_MAGIC_TAG,
+# written in that order). A row-form segment begins with a record's length instead.
+COLUMNAR_MAGIC = b'\xff\xff\xff\xff' + b'SACOL001'
 METADATA = 'http://metadata.google.internal/computeMetadata/v1'
 
 

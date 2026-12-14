@@ -166,3 +166,29 @@ def test_the_retention_index_is_stored_by_content_and_its_receipt_names_the_late
         receipt = recorder.read_receipt(root / 'archive' / 'retention.zst.receipt')
         assert receipt['uri'] == f'gs://b/ashburn/tapes/t1/{second}'
         assert receipt['sha256'] == hashlib.sha256(b'sealed 0, sealed 1').hexdigest()
+
+
+# The first 16 decompressed bytes of seg_00000000.zst of the operating tape tape-20261214T0345Z
+# (probe-2, 2026-12-14): the u32::MAX length sentinel, the tag SACOL001, then the first block.
+REAL_COLUMNAR_HEAD = bytes.fromhex('ffffffff5341434f4c30303150000000')
+
+
+def zstd_file(root, name, content):
+    import subprocess
+    path = root / name
+    path.write_bytes(subprocess.run(['zstd', '-q', '-c'], input=content, stdout=subprocess.PIPE,
+                                    check=True).stdout)
+    return path
+
+
+def test_a_compacted_segment_is_read_as_columnar_by_its_real_header():
+    """The recorder's test of compaction against the bytes the tape writer actually writes: a
+    segment whose header the check misreads is never archived, so never pruned."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        assert recorder.columnar(zstd_file(root, 'seg_00000000.zst', REAL_COLUMNAR_HEAD + b'rest'))
+        # A row-form segment begins with its first record's length.
+        assert not recorder.columnar(zstd_file(root, 'seg_00000001.zst',
+                                               b'\x50\x00\x00\x00' + REAL_COLUMNAR_HEAD[4:]))
+        # The bare tag, without the sentinel the writer puts before it, is not the format.
+        assert not recorder.columnar(zstd_file(root, 'seg_00000002.zst', b'SACOL001' + b'rest'))
