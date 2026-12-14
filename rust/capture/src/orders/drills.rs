@@ -1418,6 +1418,14 @@ fn loopback_order_boundary_fault_injection_drill() {
     let _ = fs::remove_dir_all(&dir);
 }
 fn seed(dir: &std::path::Path) -> (CaptureConfig, TcpListener, Arc<ServerConfig>) {
+    seed_with(dir, |_| {})
+}
+
+/// `seed`, with `then` writing further frames after the seeded book.
+fn seed_with(
+    dir: &std::path::Path,
+    then: impl Fn(&TapeWriter),
+) -> (CaptureConfig, TcpListener, Arc<ServerConfig>) {
     fs::create_dir_all(dir).expect("mkdir");
     let word_file = dir.join("word.json");
     fs::write(
@@ -1486,6 +1494,7 @@ fn seed(dir: &std::path::Path) -> (CaptureConfig, TcpListener, Arc<ServerConfig>
             })
             .expect("seed market");
         seed_drill_book(&writer, "KXKA");
+        then(&writer);
         writer.flush().expect("flush seed");
     }
 
@@ -2198,5 +2207,64 @@ fn an_order_request_reaches_the_venue_as_the_wire_its_terms_state() {
             ("typed-cancel".to_owned(), Verdict::Supported),
         ]
     );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// An order on a listing its venue last called halted is refused at admission with that record
+/// as the witness, and nothing reaches the venue. The listing is otherwise one the drill admits
+/// (`an_order_request_reaches_the_venue_as_the_wire_its_terms_state`).
+#[test]
+fn an_order_on_a_listing_its_venue_halted_is_refused_and_nothing_is_sent() {
+    let dir = scratch("halted-listing");
+    let halted_at = std::cell::Cell::new(0);
+    let (cfg, listener, _) = seed_with(&dir, |writer| {
+        let halt = writer
+            .append(Record::Frame {
+                stream_id: 11,
+                origin: "kalshi".to_owned(),
+                channel: "ws/v2".to_owned(),
+                account: String::new(),
+                direction: tape::record::Direction::In,
+                kind: 1,
+                payload: serde_json::to_vec(&json!({"type":"market_lifecycle_v2","sid":2,"seq":1,
+                    "msg":{"market_ticker":"KXKA","event_type":"deactivated"}}))
+                .expect("lifecycle JSON"),
+            })
+            .expect("seed the halt");
+        halted_at.set(halt.seq.0);
+    });
+    listener.set_nonblocking(true).expect("nb");
+    let stop_file = dir.join("stop");
+    let runner = thread::spawn(move || run(cfg, StopSignal::new()));
+    let runner = await_boundary(&dir.join(SOCKET_NAME), runner);
+    let request = view::OrderRequest {
+        client_order_id: "on-halted".to_owned(),
+        origin: "kalshi".to_owned(),
+        account: None,
+        act: view::Act::Enter {
+            listing: exact::name::Agreement::of(exact::name::Scoped::of(b"kalshi market", b"KXKA")),
+            intent: view::OrderIntent::BuyLong,
+            quantity: exact::decimal::read(b"5", exact::decimal::Exponents::None).expect("5"),
+            limit: exact::decimal::read(b"0.5", exact::decimal::Exponents::None).expect("0.5"),
+            immediate: false,
+            post_only: false,
+        },
+        deadline_monotonic_ns: tape::clock::now().monotonic_ns + 5_000_000_000,
+        decision: None,
+    };
+    let mut bytes = Vec::new();
+    view::encoding::Encoded::encode(&request, &mut bytes);
+    let refused = Submitter::new(&dir).send(&bytes).expect_err("a halted listing").to_string();
+    assert_eq!(refused, format!("submission refused: listing_halted at {}", halted_at.get()));
+    fs::write(&stop_file, b"stop").expect("stop file");
+    let _ = runner.join().expect("runner join").expect("clean exit");
+    drop(listener);
+    // No intent was written for it, so nothing was reserved or sent.
+    let mut reader = TapeReader::open(&dir).expect("reader");
+    while let Some(env) = reader.read_next().expect("read") {
+        if let Record::OrderIntent { client_order_id, .. } = &env.record {
+            assert_ne!(client_order_id, "on-halted", "no intent for a refused order");
+        }
+    }
     let _ = fs::remove_dir_all(&dir);
 }

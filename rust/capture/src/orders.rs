@@ -1118,6 +1118,26 @@ impl Refusal {
     }
 }
 
+/// Whether `origin` takes a new order on `listing`: not where its newest lifecycle record there
+/// (`View::lifecycle`) says the listing is halted, closed or finalized. That record is the
+/// witness, by its cut. A listing whose venue has said nothing of its life, or last said it was
+/// created, activated, resumed or subject to a corporate action, takes orders as its terms allow.
+fn listing_trades(view: &View, origin: &str, listing: &exact::name::Agreement) -> Result<(), String> {
+    let Some(record) = view.lifecycle(origin, listing) else {
+        return Ok(());
+    };
+    let ended = match record.kind {
+        view::LifecycleKind::Halted => "halted",
+        view::LifecycleKind::Closed => "closed",
+        view::LifecycleKind::Finalized => "finalized",
+        view::LifecycleKind::Created
+        | view::LifecycleKind::Activated
+        | view::LifecycleKind::Resumed
+        | view::LifecycleKind::CorporateAction => return Ok(()),
+    };
+    Err(format!("listing_{ended} at {}", record.cut))
+}
+
 /// Whether `host` is one the venue's own capital-environment term names as production: the
 /// law this run declared for `origin`, read as it stands in the world state. An order goes to
 /// no other host. That the account is live there is not asked here; it is what funding asks,
@@ -1540,6 +1560,21 @@ pub fn admit(view: &View, req: &Value, local: &Local) -> Result<Admitted, Refusa
                     return Err(Refusal::recorded(account, "insufficient_shard_balance"));
                 }
             }
+        }
+    }
+
+    // The venue's own last word on the listing's life decides whether a new order may enter
+    // it (`listing_trades`), before its book is read: a halt is the reason, not the book it
+    // leaves. A cancel always goes.
+    if !is_cancel {
+        if let Some(body) = req.get("body") {
+            let wire = decode_order_wire(origin, body, view)
+                .map_err(|reason| Refusal::recorded(account, reason))?;
+            let listing = view
+                .resolved_listing_by_code(origin, &wire.listing_code)
+                .ok_or_else(|| Refusal::recorded(account, "listing_not_declared"))?;
+            listing_trades(view, origin, &listing.agreement)
+                .map_err(|reason| Refusal::recorded(account, reason))?;
         }
     }
 
@@ -2414,6 +2449,44 @@ impl Dispatch {
 
 #[cfg(test)]
 mod tests {
+    /// An order enters a listing only where its venue did not last call it halted, closed or
+    /// finalized; that record, by its cut, is the refusal's witness. A later resumption reopens
+    /// it, and what another origin says of the listing decides nothing here.
+    #[test]
+    fn a_listing_its_venue_last_called_halted_closed_or_finalized_takes_no_new_order() {
+        let listing = exact::name::Agreement::of(Scoped::of(b"kalshi market", b"KXLIFE"));
+        let mut view = View::new();
+        let say = |view: &mut View, seq: u64, origin: &str, kind: view::LifecycleKind| {
+            view.apply(
+                seq,
+                view::Stamp {
+                    wall_ns: seq,
+                    monotonic_ns: seq,
+                },
+                &view::Event::LifecycleSignal {
+                    origin: origin.to_owned(),
+                    target: listing.clone(),
+                    kind,
+                    detail: String::new(),
+                    effective_at: None,
+                },
+            );
+        };
+        assert_eq!(listing_trades(&view, "kalshi", &listing), Ok(()));
+        say(&mut view, 1, "kalshi", view::LifecycleKind::Activated);
+        assert_eq!(listing_trades(&view, "kalshi", &listing), Ok(()));
+        say(&mut view, 2, "kalshi", view::LifecycleKind::Halted);
+        assert_eq!(listing_trades(&view, "kalshi", &listing), Err("listing_halted at 2".to_owned()));
+        say(&mut view, 3, "polymarket-us", view::LifecycleKind::Resumed);
+        assert_eq!(listing_trades(&view, "kalshi", &listing), Err("listing_halted at 2".to_owned()));
+        say(&mut view, 4, "kalshi", view::LifecycleKind::Resumed);
+        assert_eq!(listing_trades(&view, "kalshi", &listing), Ok(()));
+        say(&mut view, 5, "kalshi", view::LifecycleKind::Closed);
+        assert_eq!(listing_trades(&view, "kalshi", &listing), Err("listing_closed at 5".to_owned()));
+        say(&mut view, 6, "kalshi", view::LifecycleKind::Finalized);
+        assert_eq!(listing_trades(&view, "kalshi", &listing), Err("listing_finalized at 6".to_owned()));
+    }
+
     use super::*;
     use codec::order_wire::encode_kalshi_rfq_quote;
     use exact::name::{Agreement, Scoped, Source};
