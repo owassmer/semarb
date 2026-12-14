@@ -130,6 +130,36 @@ def test_the_kernel_takes_decide_before_capture_when_memory_runs_out():
     assert "MemoryMax=90%" in capture and "OOMScoreAdjust=-900" in capture
 
 
+def test_each_plane_of_the_desk_holds_whole_cores_of_its_own():
+    """The host file draws each plane of the desk on whole physical cores (both hyperthreads of
+    each), with no CPU in two planes and every CPU in one. The placement reads the kernel's own
+    sibling groups on the box and refuses a plan drawn on others, and the start and the upgrade
+    place the planes once their units are written."""
+    import json
+
+    repo = Path(__file__).resolve().parent.parent
+    cores = json.loads((repo / "deploy/hosts/ashburn.json").read_text())["cores"]
+
+    def cpulist(text):
+        cpus = set()
+        for part in text.split(","):
+            first, _, last = part.partition("-")
+            cpus.update(range(int(first), int(last or first) + 1))
+        return frozenset(cpus)
+
+    groups = [cpulist(group) for group in cores["siblings"]]
+    planes = [cpulist(plane["cpus"]) for plane in cores["planes"]]
+    assert frozenset().union(*planes) == frozenset().union(*groups)
+    for i, plane in enumerate(planes):
+        assert all(not plane & other for other in planes[i + 1 :])
+        assert all(not group & plane or group <= plane for group in groups)
+    batch = [plane for plane in cores["planes"] if plane.get("batch")]
+    assert len(batch) == 1 and "semarb-checkpoint.service" in batch[0]["units"]
+    assert "thread_siblings_list" in release.PLACE and "the host file states sibling groups" in release.PLACE
+    assert "AllowedCPUs=" in release.PLACE and "'set-property', '--runtime'" in release.PLACE
+    assert "Nice=19" in release.PLACE and "IOSchedulingClass=idle" in release.PLACE
+
+
 def test_the_desk_waits_for_the_ring_instead_of_failing_on_it():
     """decide follows a ring capture makes only once its fold holds the tape; its unit waits for
     the ring's path to exist, with no start timeout, before decide runs."""

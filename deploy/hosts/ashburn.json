@@ -70,6 +70,51 @@
     "carry": 100000,
     "carry_states": "how many receipts apart the store writes the fold's carried state (about 1 MB, no snapshot), so a restart after a crash inside a run decodes at most this many receipts of tape after the stored records; lionrock's figure, 4 to 6 s of tape at the 1855Z rates"
   },
+  "cores": {
+    "states": "probe-2 (n2-highmem-16) has 8 physical cores of two hyperthreads each; CPU k and k+8 are one core's (lscpu -e and each CPU's thread_siblings_list, read 2026-12-14T21:56Z). Each plane holds whole cores, so no two planes share a core's execution units: capture's fold, feeds and order boundary get 5, decide 1, the IB gateway 1, and the batch plane (checkpoints, audit, recorders, archive) 1, at the lowest CPU and I/O priority. Owen's plan, 2026-12-14.",
+    "siblings": [
+      "0,8",
+      "1,9",
+      "2,10",
+      "3,11",
+      "4,12",
+      "5,13",
+      "6,14",
+      "7,15"
+    ],
+    "planes": [
+      {
+        "units": [
+          "semarb-capture.service"
+        ],
+        "cpus": "0-4,8-12"
+      },
+      {
+        "units": [
+          "semarb-desk.service"
+        ],
+        "cpus": "5,13"
+      },
+      {
+        "units": [
+          "semarb-ibgateway.service",
+          "semarb-ibgateway-display.service",
+          "semarb-ibgateway-socket.service"
+        ],
+        "cpus": "6,14"
+      },
+      {
+        "units": [
+          "semarb-checkpoint.service",
+          "semarb-order-audit.service",
+          "semarb-recorder@.service",
+          "semarb-archive.service"
+        ],
+        "cpus": "7,15",
+        "batch": true
+      }
+    ]
+  },
   "disk_floor": {
     "bytes": 10737418240,
     "states": "the free space on the tape's volume below which capture stops itself; the value this box has run with since 2026-12-12, not derived from a measured write rate"

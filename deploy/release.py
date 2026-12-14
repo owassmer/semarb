@@ -398,6 +398,71 @@ print(json.dumps({'tape': tape, 'release': sha, 'first_envelope': stated[0],
                             for unit in ['semarb-capture', *followers]}}))
 """
 
+# Runs on the desk as root: each plane of the desk on whole physical cores of its own. The host file
+# states the plan and the sibling groups it was drawn on; the kernel's own groups are read first,
+# and a plan that is drawn on other groups, gives one CPU to two planes or splits a core between
+# planes is refused before anything is written. Each unit gets a drop-in with its CPUs (and the
+# batch plane its priorities), and what runs now takes its CPUs at once, with no restart: a
+# restart of the IB gateway asks Owen for a code.
+PLACE = r'''
+import json, subprocess, sys
+from pathlib import Path
+host = json.loads(sys.argv[1])
+units = Path(host['desk']['units'])
+cores = host['cores']
+def sh(*argv, check=True):
+    return subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=check).stdout.decode()
+def cpulist(text):
+    cpus = set()
+    for part in text.strip().split(','):
+        first, _, last = part.partition('-')
+        cpus.update(range(int(first), int(last or first) + 1))
+    return frozenset(cpus)
+system = Path('/sys/devices/system/cpu')
+online = cpulist((system / 'online').read_text())
+groups = {cpulist((system / f'cpu{c}' / 'topology' / 'thread_siblings_list').read_text()) for c in online}
+stated = {cpulist(group) for group in cores['siblings']}
+if stated != groups:
+    raise SystemExit(f'the host file states sibling groups {sorted(map(sorted, stated))}; this box has {sorted(map(sorted, groups))}')
+taken = set()
+for plane in cores['planes']:
+    cpus = cpulist(plane['cpus'])
+    if not cpus <= online:
+        raise SystemExit(f"{plane['units']}: CPUs {sorted(cpus - online)} are not online")
+    if cpus & taken:
+        raise SystemExit(f"{plane['units']}: CPUs {sorted(cpus & taken)} are another plane's")
+    split = [sorted(group) for group in groups if group & cpus and not group <= cpus]
+    if split:
+        raise SystemExit(f"{plane['units']}: the plan splits the cores {split} with another plane")
+    taken |= cpus
+for plane in cores['planes']:
+    lines = ['[Service]', f"AllowedCPUs={plane['cpus']}"]
+    if plane.get('batch'):
+        lines += ['Nice=19', 'IOSchedulingClass=idle']
+    for unit in plane['units']:
+        dropin = units / f'{unit}.d'
+        dropin.mkdir(exist_ok=True)
+        (dropin / 'cores.conf').write_text('\n'.join(lines) + '\n')
+sh('systemctl', 'daemon-reload')
+placed = {}
+for plane in cores['planes']:
+    for unit in plane['units']:
+        # A template's drop-in reaches every instance; each running instance is placed now.
+        pattern = unit.replace('@.service', '@*.service') if unit.endswith('@.service') else unit
+        names = [line.split()[0] for line in sh('systemctl', 'list-units', '--no-legend', '--plain', '--state=active', pattern, check=False).splitlines() if line.strip()]
+        for name in names:
+            sh('systemctl', 'set-property', '--runtime', name, f"AllowedCPUs={plane['cpus']}")
+            if plane.get('batch'):
+                # Nice and the I/O class are a process's own: those running now take them here,
+                # later ones from the drop-in.
+                procs = Path('/sys/fs/cgroup/system.slice') / name / 'cgroup.procs'
+                for pid in procs.read_text().split() if procs.exists() else []:
+                    sh('renice', '-n', '19', '-p', pid, check=False)
+                    sh('ionice', '-c', '3', '-p', pid, check=False)
+            placed[name] = sh('systemctl', 'show', name, '-p', 'EffectiveCPUs', '--value', check=False).strip()
+print(json.dumps({'placed': placed}, sort_keys=True))
+'''
+
 # Runs on the desk as root: what each capture is doing and what the new tape holds.
 STATUS = r'''
 import json, subprocess, sys
@@ -473,7 +538,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest='command', required=True)
-    for name in ('stage', 'start', 'upgrade', 'status', 'retire'):
+    for name in ('stage', 'start', 'upgrade', 'status', 'retire', 'place'):
         sub = commands.add_parser(name)
         sub.add_argument('host', type=Path)
         if name in ('stage', 'start', 'upgrade'):
@@ -499,8 +564,12 @@ def main() -> int:
     elif args.command == 'start':
         mandate = {'said': args.said, 'at': args.at, 'given_in': args.given_in, 'acting': args.acting}
         print(on_desk(host, START, json.dumps(host), args.sha, args.manifest, json.dumps(mandate), args.genesis).strip())
+        print(on_desk(host, PLACE, json.dumps(host)).strip())
     elif args.command == 'upgrade':
         print(on_desk(host, UPGRADE, json.dumps(host), args.sha, args.manifest).strip())
+        print(on_desk(host, PLACE, json.dumps(host)).strip())
+    elif args.command == 'place':
+        print(on_desk(host, PLACE, json.dumps(host)).strip())
     elif args.command == 'status':
         print(on_desk(host, STATUS, json.dumps(host)).strip())
     else:
