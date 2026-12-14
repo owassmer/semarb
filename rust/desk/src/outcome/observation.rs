@@ -197,26 +197,36 @@ impl Program {
         })
     }
 
-    /// The whole seconds in the window, as milliseconds of the UTC clock, in order.
-    pub fn window(&self) -> Vec<i64> {
-        let start = self.end_ms - self.seconds * 1000;
+    /// The first and last whole seconds in the window, in UTC milliseconds (`(first_ms, last_ms)`).
+    pub fn window_bounds(&self) -> (i64, i64) {
+        // classified(wire_fact): milliseconds in a second
+        let sec_ms = 1000i64;
+        let start = self.end_ms - self.seconds * sec_ms;
         let (lo, hi) = match self.closure {
             Closure::StartClosedEndOpen => (start, self.end_ms - 1),
             Closure::StartOpenEndClosed => (start + 1, self.end_ms),
         };
-        let first = lo.div_euclid(1000) + i64::from(lo.rem_euclid(1000) != 0);
-        let last = hi.div_euclid(1000);
-        (first..=last).map(|s| s * 1000).collect()
+        let first = lo.div_euclid(sec_ms) + i64::from(lo.rem_euclid(sec_ms) != 0);
+        let last = hi.div_euclid(sec_ms);
+        (first * sec_ms, last * sec_ms)
+    }
+
+    /// The whole seconds in the window, as milliseconds of the UTC clock, in order.
+    pub fn window(&self) -> Vec<i64> {
+        let (first_ms, last_ms) = self.window_bounds();
+        if last_ms < first_ms {
+            return Vec::new();
+        }
+        // classified(wire_fact): milliseconds in a second
+        let sec_ms = 1000i64;
+        ((first_ms / sec_ms)..=(last_ms / sec_ms))
+            .map(|s| s * sec_ms)
+            .collect()
     }
 
     /// The final whole second inside the window, in UTC milliseconds (`window().last()`).
     pub fn last_second_ms(&self) -> i64 {
-        let hi = match self.closure {
-            Closure::StartClosedEndOpen => self.end_ms - 1,
-            Closure::StartOpenEndClosed => self.end_ms,
-        };
-        // classified(wire_fact): milliseconds in a second
-        hi.div_euclid(1000) * 1000
+        self.window_bounds().1
     }
 }
 
@@ -367,71 +377,106 @@ pub fn up(p: f64) -> Q {
     Q::from_u64_ratio(Sign::Pos, n, PosMag::from_u64(GRID).expect("positive"))
 }
 
-/// One published series' path: its values at whole seconds, as the publisher stated them, plus
-/// O(1) cumulative squared-log-return prefix sums for fast multi-octave `variance_band` queries.
+/// One whole-second point on a published series' path, carrying its exact stated value alongside
+/// cached float and O(1) prefix-sum statistics for `count_in` and multi-octave `variance_band`.
+#[derive(Clone)]
+struct Point {
+    value: Q,
+    f: f64,
+    val_count: u64,
+    sum_sq_ret: f64,
+    ret_count: u64,
+}
+
+/// One published series' path: its values at whole seconds, as the publisher stated them, with
+/// inline O(1) cumulative count and squared-log-return prefix sums.
 #[derive(Clone, Default)]
 pub struct Path {
-    /// Milliseconds of the UTC clock (a whole second) to the stated value.
-    values: BTreeMap<i64, Q>,
-    /// Cumulative `(sum_sq_log_ret, return_count)` indexed by the right endpoint `t` of each
-    /// consecutive 1-second return `(t - 1000, t)` where both values are strictly positive.
-    prefix: BTreeMap<i64, (f64, u64)>,
+    /// Milliseconds of the UTC clock (a whole second) to the recorded point and prefix sums.
+    values: BTreeMap<i64, Point>,
     /// Seconds stated twice with different values: kept as first stated, and counted.
     pub conflicts: u64,
 }
 
 impl Path {
     fn rebuild_prefix(&mut self) {
-        self.prefix.clear();
-        let mut sum = 0.0;
-        let mut cnt = 0u64;
+        let mut vc = 0u64;
+        let mut sum_sq = 0.0;
+        let mut rc = 0u64;
         let mut prev: Option<(i64, f64)> = None;
-        for (&t, v) in &self.values {
-            let x = q_f64(v);
-            if x <= 0.0 {
-                prev = None;
-                continue;
-            }
-            let lx = x.ln();
-            if let Some((pt, plx)) = prev {
+        for (&t, p) in &mut self.values {
+            vc += 1;
+            if let Some((pt, pf)) = prev {
                 // classified(wire_fact): consecutive whole seconds are 1,000 ms apart
-                if t - pt == 1000 {
-                    let r = lx - plx;
-                    sum += r * r;
-                    cnt += 1;
-                    self.prefix.insert(t, (sum, cnt));
+                if t - pt == 1000 && p.f > 0.0 && pf > 0.0 {
+                    let r = p.f.ln() - pf.ln();
+                    sum_sq += r * r;
+                    rc += 1;
                 }
             }
-            prev = Some((t, lx));
+            p.val_count = vc;
+            p.sum_sq_ret = sum_sq;
+            p.ret_count = rc;
+            prev = Some((t, p.f));
         }
     }
 
     fn note(&mut self, at_ms: i64, value: &Q) {
         match self.values.get(&at_ms) {
-            Some(held) if held != value => self.conflicts += 1,
+            Some(held) if held.value != *value => self.conflicts += 1,
             Some(_) => {}
             None => {
-                let append = self.values.keys().next_back().is_none_or(|&last| at_ms > last);
-                self.values.insert(at_ms, value.clone());
-                if append {
-                    let x = q_f64(value);
-                    // classified(wire_fact): consecutive whole seconds are 1,000 ms apart
-                    if x > 0.0 {
-                        if let Some(prev_q) = self.values.get(&(at_ms - 1000)) {
-                            let px = q_f64(prev_q);
-                            if px > 0.0 {
-                                let r = x.ln() - px.ln();
-                                let next = if let Some(&(sum, cnt)) = self.prefix.values().next_back() {
-                                    (sum + r * r, cnt + 1)
-                                } else {
-                                    (r * r, 1)
-                                };
-                                self.prefix.insert(at_ms, next);
-                            }
-                        }
+                let f_val = q_f64(value);
+                let tail = self
+                    .values
+                    .iter()
+                    .next_back()
+                    .map(|(&pt, p)| (pt, p.f, p.val_count, p.sum_sq_ret, p.ret_count));
+                match tail {
+                    None => {
+                        self.values.insert(
+                            at_ms,
+                            Point {
+                                value: value.clone(),
+                                f: f_val,
+                                val_count: 1,
+                                sum_sq_ret: 0.0,
+                                ret_count: 0,
+                            },
+                        );
                     }
-                } else {
-                    self.rebuild_prefix();
+                    Some((pt, pf, vc, sum_sq, rc)) if at_ms > pt => {
+                        // classified(wire_fact): consecutive whole seconds are 1,000 ms apart
+                        let (next_sq, next_rc) = if at_ms - pt == 1000 && f_val > 0.0 && pf > 0.0 {
+                            let r = f_val.ln() - pf.ln();
+                            (sum_sq + r * r, rc + 1)
+                        } else {
+                            (sum_sq, rc)
+                        };
+                        self.values.insert(
+                            at_ms,
+                            Point {
+                                value: value.clone(),
+                                f: f_val,
+                                val_count: vc + 1,
+                                sum_sq_ret: next_sq,
+                                ret_count: next_rc,
+                            },
+                        );
+                    }
+                    Some(_) => {
+                        self.values.insert(
+                            at_ms,
+                            Point {
+                                value: value.clone(),
+                                f: f_val,
+                                val_count: 0,
+                                sum_sq_ret: 0.0,
+                                ret_count: 0,
+                            },
+                        );
+                        self.rebuild_prefix();
+                    }
                 }
             }
         }
@@ -454,48 +499,75 @@ impl Path {
     }
 
     pub fn value(&self, at_ms: i64) -> Option<&Q> {
-        self.values.get(&at_ms)
+        self.values.get(&at_ms).map(|p| &p.value)
     }
 
     /// The last value stated at or before `at_ms`.
     pub fn at_or_before(&self, at_ms: i64) -> Option<(i64, &Q)> {
-        self.values.range(..=at_ms).next_back().map(|(t, v)| (*t, v))
+        self.values
+            .range(..=at_ms)
+            .next_back()
+            .map(|(t, p)| (*t, &p.value))
+    }
+
+    fn point_at_or_before(&self, at_ms: i64) -> Option<(i64, &Point)> {
+        self.values
+            .range(..=at_ms)
+            .next_back()
+            .map(|(t, p)| (*t, p))
+    }
+
+    /// Count of recorded whole seconds in `[lo_ms, hi_ms]` in O(log N).
+    fn count_in(&self, lo_ms: i64, hi_ms: i64) -> u64 {
+        if hi_ms < lo_ms {
+            return 0;
+        }
+        let Some((_, hi)) = self.values.range(..=hi_ms).next_back() else {
+            return 0;
+        };
+        match self.values.range(..lo_ms).next_back() {
+            Some((_, lo)) if hi.val_count >= lo.val_count => hi.val_count - lo.val_count,
+            Some(_) => 0,
+            None => hi.val_count,
+        }
     }
 
     /// The realized variance per second of the path's log returns between consecutive seconds
     /// stated at or before `at_ms`, over every octave of lookback from `shortest_ms` (the
     /// fixing's own window) that the path holds: the least and the most of them. `None` where no
-    /// lookback holds two returns. Evaluated in O(log N) per octave via `self.prefix`.
+    /// lookback holds two returns. Evaluated in O(log N) per octave via inline prefix sums.
     pub fn variance_band(&self, at_ms: i64, shortest_ms: i64) -> Option<(f64, f64)> {
         let mut lookback_ms = shortest_ms;
         let first = self.first_ms()?;
-        let (hi_sum, hi_cnt) = match self.prefix.range(..=at_ms).next_back() {
-            Some((_, pair)) => *pair,
-            None => return None,
-        };
+        let hi = self.values.range(..=at_ms).next_back()?.1;
+        // classified(wire_fact): variance requires at least two consecutive returns
+        if hi.ret_count < 2 {
+            return None;
+        }
         let mut band: Option<(f64, f64)> = None;
         loop {
             let from = at_ms - lookback_ms;
             // A consecutive 1-second return `(t - 1000, t)` lies in `[from, at_ms]` iff
             // `t >= from + 1000` and `t <= at_ms`.
             // classified(wire_fact): consecutive whole seconds are 1,000 ms apart
-            let (sum, count) = match self.prefix.range(..(from + 1000)).next_back() {
-                Some((_, &(lo_sum, lo_cnt))) if hi_cnt >= lo_cnt => {
-                    ((hi_sum - lo_sum).max(0.0), hi_cnt - lo_cnt)
+            let (sum, count) = match self.values.range(..(from + 1000)).next_back() {
+                Some((_, lo)) if hi.ret_count >= lo.ret_count => {
+                    ((hi.sum_sq_ret - lo.sum_sq_ret).max(0.0), hi.ret_count - lo.ret_count)
                 }
                 Some(_) => (0.0, 0),
-                None => (hi_sum, hi_cnt),
+                None => (hi.sum_sq_ret, hi.ret_count),
             };
             if count > 1 {
                 let v = sum / f(count);
                 band = Some(match band {
                     None => (v, v),
-                    Some((lo, hi)) => (lo.min(v), hi.max(v)),
+                    Some((lo, hi_v)) => (lo.min(v), hi_v.max(v)),
                 });
             }
             if from <= first {
                 return band;
             }
+            // classified(wire_fact): lookback scales in octaves (powers of two)
             lookback_ms *= 2;
         }
     }
@@ -507,9 +579,11 @@ pub struct Law {
     pub program: Program,
     /// Seconds of the window.
     pub n_window: u64,
-    /// Seconds of the window already published, and the exact sum of their values.
+    /// Seconds of the window already published, and the exact sum of their values when every
+    /// second of the window is published (`None` while unpublished seconds remain).
     pub n_observed: u64,
-    pub observed_sum: Q,
+    pub observed_sum: Option<Q>,
+    pub observed_sum_f64: f64,
     /// The last published value and its instant.
     pub reference_ms: i64,
     pub reference: f64,
@@ -518,56 +592,139 @@ pub struct Law {
     pub s2_hi: f64,
 }
 
+/// Evaluate `band` directly from its scalar parameters without constructing a `Law`.
+fn band_scalar(
+    n_window: u64,
+    n_observed: u64,
+    observed_sum_f64: f64,
+    reference: f64,
+    s2_lo: f64,
+    s2_hi: f64,
+    c: f64,
+) -> (f64, f64) {
+    let n_u = f(n_window - n_observed);
+    let rhs = f(n_window) * c - observed_sum_f64;
+    if rhs <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let a = (rhs / (n_u * reference)).ln();
+    let (s_lo, s_hi) = (s2_lo.sqrt(), s2_hi.sqrt());
+    // P = Φ(a/s + s/2); over s in [s_lo, s_hi] its argument is least at sqrt(2a) when a > 0,
+    // and otherwise at the low end; most at an end.
+    // classified(wire_fact): lognormal mean-shift factor 1/2 in Φ(a/s + s/2)
+    let half = 0.5;
+    let g = |s: f64| -> f64 {
+        if s > 0.0 {
+            a / s + s * half
+        } else if a > 0.0 {
+            f64::INFINITY
+        } else if a < 0.0 {
+            f64::NEG_INFINITY
+        } else {
+            0.0
+        }
+    };
+    // classified(wire_fact): minimizer of a/s + s/2 is sqrt(2a)
+    let least = if a > 0.0 {
+        g((2.0 * a).sqrt().clamp(s_lo, s_hi))
+    } else {
+        g(s_lo)
+    };
+    let most = g(s_lo).max(g(s_hi));
+    (phi(least), phi(most))
+}
+
 impl Law {
     /// The law of `program` given the path as it stands at `at_ms`: only values stated at or
     /// before it are read.
     pub fn at(program: &Program, path: &Path, at_ms: i64) -> Result<Self, Refusal> {
-        let window = program.window();
-        let (reference_ms, reference_q) = path
-            .at_or_before(at_ms)
+        let (first_ms, last_ms) = program.window_bounds();
+        // classified(wire_fact): milliseconds in a second
+        let sec_ms = 1000i64;
+        let n_window = if last_ms < first_ms {
+            0
+        } else {
+            u64::try_from((last_ms - first_ms) / sec_ms + 1).map_err(|_| "window length out of range")?
+        };
+        let (reference_ms, ref_point) = path
+            .point_at_or_before(at_ms)
             .ok_or("no value of the series by the cut")?;
-        let reference = q_f64(reference_q);
+        let reference = ref_point.f;
         if reference <= 0.0 {
             return Err("the series' last value is not positive");
         }
-        let mut observed_sum = Q::zero();
-        let mut n_observed = 0u64;
-        // Seconds from the last publication to each unpublished second, on each side of it.
-        let mut ahead: Vec<f64> = Vec::new();
-        let mut behind: Vec<f64> = Vec::new();
-        for &s in &window {
-            match path.value(s) {
-                Some(v) if s <= at_ms => {
-                    observed_sum = observed_sum.add(v);
-                    n_observed += 1;
-                }
-                Some(_) | None => {
-                    let d = fi(s - reference_ms) / 1000.0;
-                    if d >= 0.0 {
-                        ahead.push(d);
-                    } else {
-                        behind.push(-d);
+        let obs_hi = last_ms.min(at_ms);
+        let n_observed = path.count_in(first_ms, obs_hi);
+        let n_unobserved = n_window - n_observed;
+        if n_unobserved == 0 {
+            let mut q_sum = Q::zero();
+            let mut f_sum = 0.0;
+            for (_, p) in path.values.range(first_ms..=last_ms) {
+                q_sum = q_sum.add(&p.value);
+                f_sum += p.f;
+            }
+            return Ok(Self {
+                program: program.clone(),
+                n_window,
+                n_observed,
+                observed_sum: Some(q_sum),
+                observed_sum_f64: f_sum,
+                reference_ms,
+                reference,
+                s2_lo: 0.0,
+                s2_hi: 0.0,
+            });
+        }
+        let expected_past = if obs_hi < first_ms {
+            0
+        } else {
+            u64::try_from((obs_hi - first_ms) / sec_ms + 1).map_err(|_| "window length out of range")?
+        };
+        let (observed_sum_f64, shared) = if n_observed == expected_past {
+            let f_sum = if n_observed == 0 {
+                0.0
+            } else {
+                path.values.range(first_ms..=obs_hi).map(|(_, p)| p.f).sum()
+            };
+            let first_unobs = first_ms + i64::try_from(n_observed).map_err(|_| "count out of range")? * sec_ms;
+            // classified(wire_fact): milliseconds in a second
+            let start_d = fi(first_unobs - reference_ms) / 1000.0;
+            (f_sum, shared_sum_contiguous(start_d, n_unobserved))
+        } else {
+            let mut f_sum = 0.0;
+            let mut ahead: Vec<f64> = Vec::new();
+            let mut behind: Vec<f64> = Vec::new();
+            let mut s = first_ms;
+            while s <= last_ms {
+                match path.values.get(&s) {
+                    Some(p) if s <= at_ms => {
+                        f_sum += p.f;
+                    }
+                    Some(_) | None => {
+                        // classified(wire_fact): milliseconds in a second
+                        let d = fi(s - reference_ms) / 1000.0;
+                        if d >= 0.0 {
+                            ahead.push(d);
+                        } else {
+                            behind.push(-d);
+                        }
                     }
                 }
+                s += sec_ms;
             }
-        }
-        let n_window = count(window.len());
-        let n_unobserved = n_window - n_observed;
-        let (s2_lo, s2_hi) = if n_unobserved == 0 {
-            (0.0, 0.0)
-        } else {
-            let (v_lo, v_hi) = path
-                .variance_band(at_ms, program.seconds * 1000)
-                .ok_or("too few returns on the path to measure its variance")?;
-            let shared = shared_sum(&mut ahead) + shared_sum(&mut behind);
-            let n = f(n_unobserved);
-            ((v_lo * shared / (n * n)).ln_1p(), (v_hi * shared / (n * n)).ln_1p())
+            (f_sum, shared_sum(&mut ahead) + shared_sum(&mut behind))
         };
+        let (v_lo, v_hi) = path
+            .variance_band(at_ms, program.seconds * sec_ms)
+            .ok_or("too few returns on the path to measure its variance")?;
+        let n = f(n_unobserved);
+        let (s2_lo, s2_hi) = ((v_lo * shared / (n * n)).ln_1p(), (v_hi * shared / (n * n)).ln_1p());
         Ok(Self {
             program: program.clone(),
             n_window,
             n_observed,
-            observed_sum,
+            observed_sum: None,
+            observed_sum_f64,
             reference_ms,
             reference,
             s2_lo,
@@ -577,11 +734,12 @@ impl Law {
 
     /// The exact mean where every second of the window is published.
     pub fn exact_mean(&self) -> Option<Q> {
+        let sum = self.observed_sum.as_ref()?;
         if self.n_observed != self.n_window || self.n_window == 0 {
             return None;
         }
         let n = PosQ::whole(PosMag::from_u64(self.n_window)?);
-        Some(self.observed_sum.over(Sign::Pos, &n))
+        Some(sum.over(Sign::Pos, &n))
     }
 
     /// The band of `P(mean <= c)`: the least and the most over the variance band.
@@ -591,33 +749,15 @@ impl Law {
             let p = if m <= c { 1.0 } else { 0.0 };
             return (p, p);
         }
-        let n_u = f(self.n_window - self.n_observed);
-        let rhs = f(self.n_window) * c - q_f64(&self.observed_sum);
-        if rhs <= 0.0 {
-            return (0.0, 0.0);
-        }
-        let a = (rhs / (n_u * self.reference)).ln();
-        let (s_lo, s_hi) = (self.s2_lo.sqrt(), self.s2_hi.sqrt());
-        // P = Φ(a/s + s/2); over s in [s_lo, s_hi] its argument is least at sqrt(2a) when a > 0,
-        // and otherwise at the low end; most at an end.
-        let g = |s: f64| -> f64 {
-            if s > 0.0 {
-                a / s + s / 2.0
-            } else if a > 0.0 {
-                f64::INFINITY
-            } else if a < 0.0 {
-                f64::NEG_INFINITY
-            } else {
-                0.0
-            }
-        };
-        let least = if a > 0.0 {
-            g((2.0 * a).sqrt().clamp(s_lo, s_hi))
-        } else {
-            g(s_lo)
-        };
-        let most = g(s_lo).max(g(s_hi));
-        (phi(least), phi(most))
+        band_scalar(
+            self.n_window,
+            self.n_observed,
+            self.observed_sum_f64,
+            self.reference,
+            self.s2_lo,
+            self.s2_hi,
+            c,
+        )
     }
 
     /// The raw mean's threshold at which `fixing < k` (`strict`) or `fixing <= k` turns: the
@@ -658,6 +798,16 @@ fn shared_sum(d: &mut [f64]) -> f64 {
         .enumerate()
         .map(|(k, &x)| x * fu(2 * (n - k - 1) + 1))
         .sum()
+}
+
+/// Closed-form `Σᵢ Σⱼ min(dᵢ, dⱼ)` for `m` consecutive 1-second distances `start_d, start_d + 1, ...`.
+fn shared_sum_contiguous(start_d: f64, m: u64) -> f64 {
+    if m == 0 {
+        return 0.0;
+    }
+    let mf = f(m);
+    // classified(wire_fact): exact algebra Σ_{k=0}^{m-1} (start_d + k)(2(m - 1 - k) + 1) = start_d*m^2 + (m-1)*m*(2m-1)/6
+    start_d * mf * mf + (mf - 1.0) * mf * (2.0 * mf - 1.0) / 6.0
 }
 
 /// The levels of the band the calibration counts at: a grid even in log odds, so its tails are
@@ -758,17 +908,23 @@ impl Stratum {
     /// Run every trial whose final window second has been published by `at_ms`.
     /// Each trial is stated `lead_ms` before the window's final second so even octave 0
     /// (`lead_ms = 1000 ms`) always leaves at least one unpublished second (never calibrating
-    /// an already-exact point mass under floating-point rounding).
+    /// an already-exact point mass under floating-point rounding). Uses zero-allocation cached
+    /// `f64` scans, closed-form `shared_sum`, and O(log G) difference-array level updates.
     fn advance(&mut self, path: &Path, template: &Program, at_ms: i64) {
         let Some(first) = path.first_ms() else {
             return;
         };
         let levels = levels();
+        let mut upper_diff = vec![0u64; levels.len()];
+        let mut lower_diff = vec![0u64; levels.len()];
+        // classified(wire_fact): milliseconds in a second
+        let sec_ms = 1000i64;
+        let window_ms = template.seconds * sec_ms;
         let end_offset = template.end_ms - template.last_second_ms();
         let mut t = match self.next_ms {
             Some(t) => t,
             // The first trial is stated once a window of history has been published.
-            None => first + template.seconds * 1000,
+            None => first + window_ms,
         };
         loop {
             let last_sec = t + self.lead_ms;
@@ -779,29 +935,96 @@ impl Stratum {
                 end_ms: last_sec + end_offset,
                 ..template.clone()
             };
-            let realized = program
-                .window()
-                .iter()
-                .map(|s| path.value(*s).cloned())
-                .collect::<Option<Vec<Q>>>();
-            match (Law::at(&program, path, t), realized) {
-                (Ok(law), Some(values)) => {
-                    let n = fu(values.len());
-                    let mean = values.iter().map(q_f64).sum::<f64>() / n;
-                    let (lo, hi) = law.band(mean);
-                    self.trials += 1;
-                    for (i, &p) in levels.iter().enumerate() {
-                        if hi <= p {
-                            self.upper_hits[i] += 1;
-                        }
-                        if lo <= p {
-                            self.lower_hits[i] += 1;
-                        }
-                    }
+            let (first_ms, last_ms) = program.window_bounds();
+            let n_window = if last_ms < first_ms {
+                0
+            } else if let Ok(v) = u64::try_from((last_ms - first_ms) / sec_ms + 1) {
+                v
+            } else {
+                self.unresolved += 1;
+                t = last_sec;
+                continue;
+            };
+            if n_window == 0 || path.count_in(first_ms, last_ms) != n_window {
+                self.unresolved += 1;
+                t = last_sec;
+                continue;
+            }
+            let Some((reference_ms, ref_point)) = path.point_at_or_before(t) else {
+                self.unresolved += 1;
+                t = last_sec;
+                continue;
+            };
+            if ref_point.f <= 0.0 {
+                self.unresolved += 1;
+                t = last_sec;
+                continue;
+            }
+            let Some((v_lo, v_hi)) = path.variance_band(t, window_ms) else {
+                self.unresolved += 1;
+                t = last_sec;
+                continue;
+            };
+            let mut total_sum = 0.0;
+            let mut observed_sum = 0.0;
+            let mut n_observed = 0u64;
+            for (&s, p) in path.values.range(first_ms..=last_ms) {
+                total_sum += p.f;
+                if s <= t {
+                    observed_sum += p.f;
+                    n_observed += 1;
                 }
-                (Ok(_), None) | (Err(_), _) => self.unresolved += 1,
+            }
+            let n_unobserved = n_window - n_observed;
+            if n_unobserved == 0 {
+                self.unresolved += 1;
+                t = last_sec;
+                continue;
+            }
+            let Ok(n_obs_i64) = i64::try_from(n_observed) else {
+                self.unresolved += 1;
+                t = last_sec;
+                continue;
+            };
+            let first_unobs = first_ms + n_obs_i64 * sec_ms;
+            // classified(wire_fact): milliseconds in a second
+            let start_d = fi(first_unobs - reference_ms) / 1000.0;
+            let shared = shared_sum_contiguous(start_d, n_unobserved);
+            let nu = f(n_unobserved);
+            let s2_lo = (v_lo * shared / (nu * nu)).ln_1p();
+            let s2_hi = (v_hi * shared / (nu * nu)).ln_1p();
+            let mean = total_sum / f(n_window);
+            let (lo, hi) = band_scalar(
+                n_window,
+                n_observed,
+                observed_sum,
+                ref_point.f,
+                s2_lo,
+                s2_hi,
+                mean,
+            );
+            self.trials += 1;
+            if !hi.is_nan() {
+                let iu = levels.partition_point(|&p| p < hi);
+                if iu < upper_diff.len() {
+                    upper_diff[iu] += 1;
+                }
+            }
+            if !lo.is_nan() {
+                let il = levels.partition_point(|&p| p < lo);
+                if il < lower_diff.len() {
+                    lower_diff[il] += 1;
+                }
             }
             t = last_sec;
+        }
+        let mut acc_u = 0u64;
+        let mut acc_l = 0u64;
+        for i in 0..levels.len() {
+            acc_u += upper_diff[i];
+            acc_l += lower_diff[i];
+            self.upper_hits[i] += acc_u;
+            self.lower_hits[i] += acc_l;
         }
         self.next_ms = Some(t);
     }

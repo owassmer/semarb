@@ -495,3 +495,79 @@ fn general_1d_graph_lowering_bounds_binary_thresholds_and_range_buckets_on_real_
         q_f64(&yes_range.1 .1)
     );
 }
+
+/// Positive control: inline O(log N) prefix `variance_band` and closed-form `shared_sum_contiguous`
+/// match direct brute-force evaluation across real recorded `0436Z` BRTI (including out-of-order
+/// inserts and gaps).
+#[test]
+fn fast_prefix_variance_and_closed_form_shared_sum_match_reference() {
+    let rows = rows();
+    // Feed in-order with a missing second, plus verify out-of-order rebuild matches identically.
+    let gone = rows[1500].ms;
+    let head = fed(&rows, Some(gone), None);
+    let path = head.paths.get(&brti()).expect("path");
+    let mut rev_path = Path::default();
+    for row in rows.iter().rev() {
+        if row.ms != gone {
+            rev_path.note(row.ms, &row.value);
+        }
+    }
+    for &idx in &[200usize, 1505, 2500, rows.len() - 1] {
+        let at_ms = rows[idx].ms;
+        let fast = path.variance_band(at_ms, 60_000).expect("fast band");
+        let rebuilt = rev_path.variance_band(at_ms, 60_000).expect("rebuilt band");
+        // Direct O(N) brute-force reference over the same octaves.
+        let first = path.first_ms().expect("first");
+        let mut lookback = 60_000i64;
+        let mut ref_band: Option<(f64, f64)> = None;
+        loop {
+            let from = at_ms - lookback;
+            let mut sum = 0.0;
+            let mut cnt = 0u64;
+            let mut prev: Option<(i64, f64)> = None;
+            for (&t, p) in path.values.range(from..=at_ms) {
+                if let Some((pt, pf)) = prev {
+                    if t - pt == 1000 && p.f > 0.0 && pf > 0.0 {
+                        let r = p.f.ln() - pf.ln();
+                        sum += r * r;
+                        cnt += 1;
+                    }
+                }
+                prev = Some((t, p.f));
+            }
+            if cnt > 1 {
+                let v = sum / f(cnt);
+                ref_band = Some(match ref_band {
+                    None => (v, v),
+                    Some((lo, hi)) => (lo.min(v), hi.max(v)),
+                });
+            }
+            if from <= first {
+                break;
+            }
+            lookback *= 2;
+        }
+        let ref_band = ref_band.expect("ref band");
+        assert!(
+            (fast.0 - ref_band.0).abs() <= 1e-12 * ref_band.0.abs().max(1.0)
+                && (fast.1 - ref_band.1).abs() <= 1e-12 * ref_band.1.abs().max(1.0),
+            "fast {fast:?} vs ref {ref_band:?} at idx {idx}"
+        );
+        assert!(
+            (rebuilt.0 - ref_band.0).abs() <= 1e-12 * ref_band.0.abs().max(1.0)
+                && (rebuilt.1 - ref_band.1).abs() <= 1e-12 * ref_band.1.abs().max(1.0),
+            "rebuilt {rebuilt:?} vs ref {ref_band:?} at idx {idx}"
+        );
+    }
+    for start in [1.0, 2.5, 17.0] {
+        for m in 1..=60u64 {
+            let mut d: Vec<f64> = (0..m).map(|k| start + f(k)).collect();
+            let brute = shared_sum(&mut d);
+            let closed = shared_sum_contiguous(start, m);
+            assert!(
+                (brute - closed).abs() <= 1e-9 * brute.abs().max(1.0),
+                "start={start} m={m} brute={brute} closed={closed}"
+            );
+        }
+    }
+}

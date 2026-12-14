@@ -667,6 +667,21 @@ impl Window {
     }
 }
 type Market = (String, Key);
+type PrintId = [u8; 32];
+
+// classified(measured_machine): one-hour minimum trade-print deduplication floor covering reconnect/backfill overlap
+const MIN_PRINT_DEDUP_NS: u64 = 3_600_000_000_000;
+
+fn print_digest(origin: &str, listing: &Key, trade_id: &str) -> PrintId {
+    let mut h = Sha256::new();
+    h.update(b"markout print v1");
+    field(&mut h, origin.as_bytes());
+    field(&mut h, &listing.0);
+    field(&mut h, &listing.1);
+    field(&mut h, trade_id.as_bytes());
+    h.finalize()
+}
+
 pub struct Fold {
     horizons: Vec<u64>,
     routes: Routes,
@@ -674,17 +689,21 @@ pub struct Fold {
     // Trials opened so far: each is named by its place in that order.
     serial: u64,
     last: BTreeMap<Market, Q>,
-    prints: BTreeSet<(String, Key, String)>,
+    // Deduplicated trade-print digests per listing, bounded by max_horizon_ns (at least 1 h)
+    // and reclaimed immediately on final undisputed settlement.
+    prints: BTreeMap<Key, BTreeSet<PrintId>>,
+    print_order: VecDeque<(u64, Key, PrintId)>,
+    max_horizon_ns: u64,
     // Origins whose prints have been observed since the last interruption.
     live: BTreeSet<String>,
     // The desk's own orders: what the journal registered before sending, and
     // which venue order carries which action.
     registered: BTreeMap<String, (Market, ActionId)>,
     orders: BTreeMap<(String, String), (Market, ActionId)>,
-    // One public outcome reference per scope, never a copy per price or lot.
-    pending: BTreeMap<Key, BTreeMap<u64, ActionId>>,
+    // One public outcome reference per unsettled listing, never a copy per cut, price, or lot.
+    pending: BTreeMap<Key, ActionId>,
     last_grade: BTreeMap<Key, (String, Q, bool, bool)>,
-    notice: BTreeMap<Key, Vec<(ActionId, LabelId)>>,
+    notice: BTreeMap<Key, (ActionId, LabelId)>,
     // The cited settlement terms of each listing, compiled once per source.
     compiler: Compiler,
     /// Books no action was issued on, by reason.
@@ -700,14 +719,25 @@ pub struct Fold {
     // round-trip delay, and labelled at that single arrival horizon (skipping unmeasured routes
     // and fixed dummy horizons before cloning listings or resolving terms).
     arrival_only: bool,
+    // Whether `step` automatically issues counterfactual orders on every book change (`Fold::new`)
+    // or only when explicitly asked via `Fold::request` (`Fold::on_request`).
+    auto_issue: bool,
 }
 impl Fold {
-    pub fn new(horizons: Vec<u64>, routes: Routes) -> Result<Self, String> {
-        if horizons.is_empty()
-            || horizons[0] == 0
-            || horizons.iter().zip(horizons.iter().skip(1)).any(|(a, b)| a >= b)
+    fn build(horizons: Vec<u64>, routes: Routes, auto_issue: bool) -> Result<Self, String> {
+        if (auto_issue && horizons.is_empty())
+            || (!horizons.is_empty()
+                && (horizons[0] == 0
+                    || horizons
+                        .iter()
+                        .zip(horizons.iter().skip(1))
+                        .any(|(a, b)| a >= b)))
         {
             return Err("expected strictly increasing positive markout horizons".into());
+        }
+        let mut max_horizon_ns = 0;
+        if let Some(&ns) = horizons.last() {
+            max_horizon_ns = ns;
         }
         Ok(Self {
             horizons,
@@ -715,7 +745,9 @@ impl Fold {
             windows: BTreeMap::new(),
             serial: 0,
             last: BTreeMap::new(),
-            prints: BTreeSet::new(),
+            prints: BTreeMap::new(),
+            print_order: VecDeque::new(),
+            max_horizon_ns,
             live: BTreeSet::new(),
             registered: BTreeMap::new(),
             orders: BTreeMap::new(),
@@ -728,7 +760,16 @@ impl Fold {
             priced: true,
             overlapping: true,
             arrival_only: false,
+            auto_issue,
         })
+    }
+    pub fn new(horizons: Vec<u64>, routes: Routes) -> Result<Self, String> {
+        Self::build(horizons, routes, true)
+    }
+    /// A fold whose `step` advances, matures, fills, censors, and grades open trials on book and
+    /// trade changes without issuing new counterfactual orders until asked via `Fold::request`.
+    pub fn on_request(horizons: Vec<u64>, routes: Routes) -> Result<Self, String> {
+        Self::build(horizons, routes, false)
     }
     /// Label what each order filled and nothing else: no cash of the fill, no markout of the
     /// book it met. A reader that counts fills needs neither, and pricing both in exact
@@ -776,6 +817,7 @@ impl Fold {
     #[allow(clippy::too_many_arguments)]
     fn register(
         &mut self,
+        folded: &Folded,
         t: &Transition,
         origin: &str,
         listing: &Agreement,
@@ -790,7 +832,57 @@ impl Fold {
             return Err("own order registered twice".into());
         }
         let key = (origin.to_owned(), scoped_key(listing.id()));
-        let (arrival_ns, horizons) = self.delays(origin, t.cut);
+        if !self.windows.contains_key(&key) && !self.auto_issue {
+            let now = t.stamp.monotonic_ns;
+            let standing = if let Some(book) = folded.market.book(origin, listing) {
+                Some((
+                    BookExtent::Full,
+                    book.stream_id,
+                    book.epoch,
+                    book.sequence_run,
+                    Depth::at(book),
+                ))
+            } else {
+                folded.market.top(origin, listing).map(|top| {
+                    (
+                        BookExtent::Top,
+                        top.stream_id,
+                        top.epoch,
+                        None,
+                        Depth::top(top),
+                    )
+                })
+            };
+            if let Some((extent, stream, epoch, run, depth)) = standing {
+                let (venue, lot, ..) = Self::venue(&folded.view, origin, listing)?;
+                let resolved_venue = match venue {
+                    Ok(v) => Some(Arc::new(v)),
+                    Err(reason) => {
+                        *self.unpriced.entry(reason).or_default() += 1;
+                        None
+                    }
+                };
+                self.windows.insert(
+                    key.clone(),
+                    Window {
+                        extent,
+                        stream,
+                        epoch,
+                        run,
+                        stamp: now,
+                        depth,
+                        venue: resolved_venue,
+                        lot: Some(lot),
+                        trials: BTreeMap::new(),
+                        due: BTreeSet::new(),
+                        own: BTreeMap::new(),
+                        bids: BTreeSet::new(),
+                        offers: BTreeSet::new(),
+                    },
+                );
+            }
+        }
+        let (arrival_ns, horizons) = self.delays(origin, t.cut, &self.horizons);
         let last_print = self.last.get(&key).cloned();
         let w = self
             .windows
@@ -850,17 +942,13 @@ impl Fold {
             },
         );
         self.registered.insert(client.to_owned(), (key.clone(), id));
-        self.pending
-            .entry(key.1)
-            .or_default()
-            .entry(t.cut)
-            .or_insert(id);
+        self.pending.entry(key.1).or_insert(id);
         Ok(Emitted::Action(action, base))
     }
-    /// The delays an action issued on an origin at a cut is labelled at: the
-    /// registered ones and every delay the measured route supplies. The
-    /// arrival is the paired send-to-venue measurement, where one exists.
-    fn delays(&self, origin: &str, cut: u64) -> (Option<u64>, Arc<[u64]>) {
+    /// The delays an action issued on an origin at a cut is labelled at: `base`
+    /// and every delay the measured route supplies. The arrival is the paired
+    /// send-to-venue measurement, where one exists.
+    fn delays(&self, origin: &str, cut: u64, base: &[u64]) -> (Option<u64>, Arc<[u64]>) {
         let arrival = self.routes.arrival_ns(origin, cut).filter(|ns| *ns > 0);
         if self.arrival_only {
             let effective = arrival
@@ -868,7 +956,7 @@ impl Fold {
             let all: Vec<u64> = effective.into_iter().collect();
             return (arrival, all.into());
         }
-        let mut all = self.horizons.clone();
+        let mut all = base.to_vec();
         for ns in arrival.into_iter().chain(self.routes.horizons(origin, cut)) {
             if ns == 0 {
                 continue;
@@ -926,29 +1014,32 @@ impl Fold {
             return;
         }
         self.last_grade.insert(key.clone(), status);
-        let mut ids: Vec<_> = self
-            .pending
-            .remove(&key)
-            .into_iter()
-            .flat_map(BTreeMap::into_values)
-            .collect();
-        if let Some(old) = self.notice.remove(&key) {
-            for (action, prev) in old {
-                out.push(Emitted::Label(Box::new(label(
-                    action,
-                    Kind::Retracted { label: prev },
-                    cut,
-                    0,
-                    false,
-                    cut,
-                ))));
-                ids.push(action);
-            }
+        if !fix.preliminary && !fix.disputed {
+            // Settled undisputed listing will not print again; reclaim its trade-id dedup set.
+            self.prints.remove(&key);
         }
+        let pending_id = self.pending.remove(&key);
+        let notice_id = if let Some((action, prev)) = self.notice.remove(&key) {
+            out.push(Emitted::Label(Box::new(label(
+                action,
+                Kind::Retracted { label: prev },
+                cut,
+                0,
+                false,
+                cut,
+            ))));
+            Some(action)
+        } else {
+            None
+        };
+        let target_id = notice_id.or(pending_id);
         if fix.disputed {
             // Disputed is a retraction, never an invented replacement grade.
             return;
         }
+        let Some(id) = target_id else {
+            return;
+        };
         let pay = fix.unit.quantity(&fix.value);
         let settlement = match view.listing(listing) {
             Some(declared) => self.compiler.compile(view, &declared),
@@ -968,28 +1059,23 @@ impl Fold {
             }
         });
         let (long, short) = (awards[0].take(), awards[1].take());
-        for id in ids {
-            let row = label(
-                id,
-                Kind::Settled {
-                    outcome: key.clone(),
-                    grade: fix.label.clone(),
-                    pay: pay.clone(),
-                    long: long.clone(),
-                    short: short.clone(),
-                    preliminary: fix.preliminary,
-                },
-                cut,
-                0,
-                false,
-                cut,
-            );
-            self.notice
-                .entry(key.clone())
-                .or_default()
-                .push((id, row.id));
-            out.push(Emitted::Label(Box::new(row)));
-        }
+        let row = label(
+            id,
+            Kind::Settled {
+                outcome: key.clone(),
+                grade: fix.label.clone(),
+                pay,
+                long,
+                short,
+                preliminary: fix.preliminary,
+            },
+            cut,
+            0,
+            false,
+            cut,
+        );
+        self.notice.insert(key, (id, row.id));
+        out.push(Emitted::Label(Box::new(row)));
     }
     /// The terms a listing trades under for an account that can act on its
     /// origin. Terms that do not depend on the account resolve alike for
@@ -1117,6 +1203,26 @@ impl Fold {
         {
             return Ok(());
         }
+        let (arrival_ns, horizons) = self.delays(&key.0, t.cut, &self.horizons);
+        self.launch_with(
+            folded, t, listing_id, book_cut, extent, key, arrival_ns, horizons, 1, out,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_with(
+        &mut self,
+        folded: &Folded,
+        t: &Transition,
+        listing_id: &Agreement,
+        book_cut: u64,
+        extent: BookExtent,
+        key: &Market,
+        arrival_ns: Option<u64>,
+        horizons: Arc<[u64]>,
+        request_one_in: u64,
+        out: &mut Vec<Emitted>,
+    ) -> Result<(), String> {
         let view = &folded.view;
         let listing = view.listing(listing_id).ok_or("no declaration")?;
         let now = view.current_utc().ok_or("no as-of clock")?;
@@ -1145,8 +1251,10 @@ impl Fold {
         let (venue, lot, tick, units, sell) = Self::venue(view, &key.0, listing_id)?;
         let conditions = view::terms::OrderConditions::read(&listing, &units)?;
         let last_print = self.last.get(key).cloned();
-        let (arrival_ns, horizons) = self.delays(&key.0, t.cut);
         let covered = self.live.contains(&key.0);
+        if let Some(&last_h) = horizons.last() {
+            self.max_horizon_ns = self.max_horizon_ns.max(last_h);
+        }
         let w = self.windows.get_mut(key).ok_or("missing window")?;
         let base = Arc::new(Baseline {
             bid: w.depth.bids.first().map(|l| l.price.clone()),
@@ -1212,7 +1320,7 @@ impl Fold {
                 });
                 let mut available = Q::zero();
                 let mut counted = 0;
-                for (place, one_in) in [Some((front, 1)), drawn].into_iter().flatten() {
+                for (place, interior_one_in) in [Some((front, 1)), drawn].into_iter().flatten() {
                     for level in &displayed[counted..=place] {
                         available = available.add(&level.qty);
                     }
@@ -1238,6 +1346,9 @@ impl Fold {
                     if !range.contains(&range.last) {
                         continue;
                     }
+                    let one_in = request_one_in
+                        .checked_mul(interior_one_in)
+                        .ok_or("sampling denominator overflow")?;
                     let inclusion_prob = inclusion_probability(one_in)?;
                     let action = Arc::new(Action {
                         cut: t.cut,
@@ -1281,16 +1392,128 @@ impl Fold {
                     );
                     out.push(Emitted::Action(action, base.clone()));
                     if view.payout_fix(listing_id).is_none() {
-                        self.pending
-                            .entry(key.1.clone())
-                            .or_default()
-                            .entry(t.cut)
-                            .or_insert(id);
+                        self.pending.entry(key.1.clone()).or_insert(id);
                     }
                 }
             }
         }
         Ok(())
+    }
+
+    /// Issue the counterfactual orders the book standing on `(origin, listing)` at `t.cut`
+    /// admits, labelled at `delays` (plus the route's measured arrival and delays).
+    /// Each emitted order carries `one_in = request_one_in * interior_one_in` and exact
+    /// `inclusion_prob = 1 / one_in`. Call after `Fold::step` of the same transition on a panel
+    /// built with `Fold::on_request`.
+    pub fn request(
+        &mut self,
+        folded: &Folded,
+        t: &Transition,
+        origin: &str,
+        listing: &Agreement,
+        delays: &[u64],
+        one_in: u64,
+    ) -> Result<Vec<Emitted>, String> {
+        if self.auto_issue {
+            return Err("a request to a panel that issues at every change".into());
+        }
+        let view = &folded.view;
+        if t.cut.checked_add(1) != Some(view.cut_u64()) {
+            return Err("future view for market observation".into());
+        }
+        if one_in == 0
+            || delays.is_empty()
+            || delays[0] == 0
+            || delays
+                .iter()
+                .zip(delays.iter().skip(1))
+                .any(|(a, b)| a >= b)
+        {
+            return Err("a request with no chance or delays not strictly increasing".into());
+        }
+        if listing_stopped(view, origin, listing) {
+            return Err("no standing book".into());
+        }
+        if view.payout_fix(listing).is_some() {
+            return Err("a fixed listing".into());
+        }
+        let (extent, stream, epoch, run, book_cut, depth) =
+            if let Some(book) = folded.market.book(origin, listing) {
+                (
+                    BookExtent::Full,
+                    book.stream_id,
+                    book.epoch,
+                    book.sequence_run,
+                    book.cut,
+                    Depth::at(book),
+                )
+            } else if let Some(top) = folded.market.top(origin, listing) {
+                (
+                    BookExtent::Top,
+                    top.stream_id,
+                    top.epoch,
+                    None,
+                    top.cut,
+                    Depth::top(top),
+                )
+            } else {
+                return Err("no standing book".into());
+            };
+        let mut out = Vec::new();
+        let now = t.stamp.monotonic_ns;
+        let key = (origin.to_owned(), scoped_key(listing.id()));
+        if self.windows.get(&key).is_some_and(|w| {
+            w.extent != extent
+                || w.stream != stream
+                || w.epoch != epoch
+                || w.run != run
+                || w.stamp > now
+        }) {
+            self.censor(&key, t.cut, &mut out);
+        }
+        let w = self.windows.entry(key.clone()).or_insert_with(|| Window {
+            extent,
+            stream,
+            epoch,
+            run,
+            stamp: now,
+            depth: depth.clone(),
+            venue: None,
+            lot: None,
+            trials: BTreeMap::new(),
+            due: BTreeSet::new(),
+            own: BTreeMap::new(),
+            bids: BTreeSet::new(),
+            offers: BTreeSet::new(),
+        });
+        while let Some((due, serial)) = w.due.first().copied().filter(|(due, _)| *due <= now) {
+            w.due.pop_first();
+            let book = if due < now { &w.depth } else { &depth };
+            let mut terms = Terms {
+                venue: w.venue.as_deref(),
+                unpriced: &mut self.unpriced,
+                priced: self.priced,
+            };
+            if let Some(trial) = w.trials.get_mut(&serial) {
+                trial.mark(&mut terms, t.cut, book, false, &mut out);
+            }
+            w.advance(serial);
+        }
+        w.depth = depth;
+        w.stamp = now;
+        let (arrival_ns, horizons) = self.delays(origin, t.cut, delays);
+        let result = self.launch_with(
+            folded, t, listing, book_cut, extent, &key, arrival_ns, horizons, one_in, &mut out,
+        );
+        if self
+            .windows
+            .get(&key)
+            .is_some_and(|w| w.trials.is_empty())
+        {
+            self.windows.remove(&key);
+        }
+        result?;
+        Ok(out)
     }
     /// The venue names one of the desk's registered orders: its reports under
     /// that name label the action issued at registration.
@@ -1492,6 +1715,12 @@ impl Fold {
         }
         w.depth = depth;
         w.stamp = now;
+        if !self.auto_issue {
+            if w.trials.is_empty() {
+                self.windows.remove(key);
+            }
+            return;
+        }
         if view.payout_fix(listing).is_some() {
             return;
         }
@@ -1560,7 +1789,7 @@ impl Fold {
                 let decision = decision.clone();
                 let issued = match (listing, mode) {
                     (Some(listing), Ok(mode)) => self.register(
-                        t, &key.0, listing, &key.2, decision, mode, *side, limit, quantity,
+                        folded, t, &key.0, listing, &key.2, decision, mode, *side, limit, quantity,
                     ),
                     (None, _) => Err("own order on a listing with no declaration".into()),
                     (Some(_), Err(reason)) => Err(reason),
@@ -1652,13 +1881,31 @@ impl Fold {
             } = event
             {
                 let key = (origin.clone(), scoped_key(listing.id()));
-                if trade_id.is_empty()
-                    || !self
-                        .prints
-                        .insert((origin.clone(), key.1.clone(), trade_id.clone()))
-                {
+                if trade_id.is_empty() {
                     continue;
                 }
+                let retention_ns = self.max_horizon_ns.max(MIN_PRINT_DEDUP_NS);
+                while let Some((seen_ns, _, _)) = self.print_order.front() {
+                    if !now
+                        .checked_sub(*seen_ns)
+                        .is_some_and(|age| age > retention_ns)
+                    {
+                        break;
+                    }
+                    if let Some((_, old_listing, old_id)) = self.print_order.pop_front() {
+                        if let Some(set) = self.prints.get_mut(&old_listing) {
+                            set.remove(&old_id);
+                            if set.is_empty() {
+                                self.prints.remove(&old_listing);
+                            }
+                        }
+                    }
+                }
+                let digest = print_digest(origin, &key.1, trade_id);
+                if !self.prints.entry(key.1.clone()).or_default().insert(digest) {
+                    continue;
+                }
+                self.print_order.push_back((now, key.1.clone(), digest));
                 self.live.insert(origin.clone());
                 self.last.insert(key.clone(), price.clone());
                 if let Some(w) = self.windows.get_mut(&key).filter(|_| qty.is_positive()) {
@@ -1669,6 +1916,7 @@ impl Fold {
                         .bids
                         .range((Bound::Excluded((at.clone(), u64::MAX)), Bound::Unbounded));
                     let below = w.offers.range(..(at, u64::MIN));
+                    let mut saturated: Vec<(Side, Limit, u64)> = Vec::new();
                     for (_, serial) in above.chain(below) {
                         let Some(trial) = w.trials.get_mut(serial) else {
                             continue;
@@ -1678,7 +1926,20 @@ impl Fold {
                         {
                             trial.through = trial.through.add(qty);
                             trial.flow.push_back((now, t.cut, qty.clone()));
+                            if trial.through.compare(&trial.action.quantity) != Cmp::Less {
+                                saturated.push((
+                                    trial.action.side,
+                                    Limit(trial.action.limit.clone()),
+                                    *serial,
+                                ));
+                            }
                         }
+                    }
+                    for (side, limit, serial) in saturated {
+                        match side {
+                            Side::Buy => w.bids.remove(&(limit, serial)),
+                            Side::Sell => w.offers.remove(&(limit, serial)),
+                        };
                     }
                 }
             }
@@ -1701,6 +1962,9 @@ impl Fold {
             self.grade(view, listing, t.cut, &mut out);
         }
         for (key, listing) in updates {
+            if !self.auto_issue && !self.windows.contains_key(&key) {
+                continue;
+            }
             if self.arrival_only
                 && !self.windows.contains_key(&key)
                 && self.routes.arrival_ns(&key.0, t.cut).filter(|ns| *ns > 0).is_none()

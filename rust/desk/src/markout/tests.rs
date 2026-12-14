@@ -1037,3 +1037,338 @@ fn top_quotes_lifecycle_halts_and_rejected_own_orders_label_exact_physics() {
                 && matches!(&l.kind, Kind::Fill { filled, cash: Some(c), .. } if filled.is_zero() && c.is_zero())
     )));
 }
+
+#[test]
+fn on_request_sampling_and_scaling_controls() {
+    use super::MIN_PRINT_DEDUP_NS;
+    use view::scoped_key;
+
+    let (mut f, t) = coinbase_book();
+    let listing = f
+        .view()
+        .resolved_listing_by_code("coinbase", "BTC-USD")
+        .unwrap()
+        .agreement;
+    let book = f.folded().market.book("coinbase", &listing).unwrap();
+    let bid = book.bids.first().unwrap().clone();
+    let ask = book.asks.first().unwrap().clone();
+
+    // 1. Fold::on_request matches Fold::new on the standing book (multiplied one_in and asked delays),
+    // refuses every-change panel, bad delays, zero chance, and missing standing books.
+    let mut routes = Routes::default();
+    let lat_cut = f.view().cut_u64();
+    assert!(lat_cut >= 10);
+    let lat_wall = t.stamp.wall_ns + 1;
+    let latency_payload = serde_json::json!({
+        "schema": 2,
+        "routes": [{
+            "origin": "coinbase",
+            "endpoint": "orders",
+            "kind": "order",
+            "client_order_id": "probe-1",
+            "send_ns": lat_cut - 10,
+            "receive_ns": lat_cut,
+            "send_wall_ns": lat_wall - 10,
+            "receive_wall_ns": lat_wall,
+            "venue_wall_ns": lat_wall - 5,
+            "field": "created_time",
+            "precision_ns": 1,
+            "offset_ns": 0,
+            "uncertainty_ns": 1
+        }]
+    })
+    .to_string()
+    .into_bytes();
+    let lat_env = Envelope {
+        seq: Seq(lat_cut),
+        stamp: Stamp {
+            wall_ns: lat_wall,
+            monotonic_ns: lat_cut,
+        },
+        record: Record::Frame {
+            origin: "capture".into(),
+            channel: "runtime/latency".into(),
+            stream_id: 0,
+            account: String::new(),
+            direction: Direction::In,
+            kind: 0,
+            payload: latency_payload,
+        },
+    };
+    let lat_out = f.take(&lat_env);
+    let t = lat_out.transition.clone();
+    routes.observe(&lat_env, &lat_out).unwrap();
+    assert_eq!(routes.arrival_ns("coinbase", t.cut), Some(5));
+    let mut every = Fold::new(vec![20, 100], routes.clone()).unwrap();
+    assert!(every
+        .request(f.folded(), &t, "coinbase", &listing, &[20, 100], 1)
+        .is_err());
+
+    let mut panel = Fold::on_request(Vec::new(), routes).unwrap();
+    assert!(panel.step(f.folded(), &t).unwrap().is_empty());
+    assert!(panel.windows.is_empty());
+
+    // Adversarial controls on request() inputs.
+    for (delays, one_in) in [
+        (&[10u64][..], 0),
+        (&[10u64, 5][..], 1),
+        (&[][..], 1),
+        (&[0u64, 10][..], 1),
+    ] {
+        assert!(panel
+            .request(f.folded(), &t, "coinbase", &listing, delays, one_in)
+            .is_err());
+    }
+    assert!(panel
+        .request(f.folded(), &t, "kalshi", &listing, &[20, 100], 1)
+        .is_err());
+
+    // 2. Fold::request issues standing-book orders at delays + route arrival/RTT/bounds with
+    // exact multiplied inclusion denominator `request_one_in * interior_one_in`.
+    let request_one_in = 7u64;
+    let emitted = panel
+        .request(f.folded(), &t, "coinbase", &listing, &[20, 100], request_one_in)
+        .unwrap();
+    let actions: Vec<_> = emitted
+        .iter()
+        .filter_map(|e| match e {
+            Emitted::Action(a, _) => Some(a.clone()),
+            Emitted::Label(_) => None,
+        })
+        .collect();
+    assert!(!actions.is_empty(), "{:?}", panel.refusals);
+    for a in &actions {
+        assert_eq!(a.arrival_ns, Some(5));
+        assert!(a.horizons.contains(&5) && a.horizons.contains(&20) && a.horizons.contains(&100));
+        assert!(a.one_in >= request_one_in && a.one_in.is_multiple_of(request_one_in));
+        assert!(a.inclusion_prob.mul(&Q::from_u64(a.one_in)) == Q::one());
+    }
+    // Single pending entry per unsettled listing regardless of multiple actions/cuts.
+    assert_eq!(panel.pending.len(), 1);
+
+    // 3. Saturated resting trials are immediately removed from w.bids / w.offers on TradePrint
+    // while preserving their open trial and exact fill label at horizon.
+    let key = ("coinbase".to_owned(), scoped_key(listing.id()));
+    let resting_bids_before = panel.windows.get(&key).unwrap().bids.len();
+    assert!(resting_bids_before > 0);
+    let crush_price = bid.price.sub(&Q::from_u64(1000));
+    let huge_qty = Q::from_u64(1_000_000);
+    let trade_t = Transition {
+        cut: t.cut + 1,
+        stamp: view::Stamp {
+            wall_ns: t.stamp.wall_ns + 2,
+            monotonic_ns: t.stamp.monotonic_ns + 2,
+        },
+        ops: vec![Op::Apply {
+            event: Event::TradePrint {
+                origin: "coinbase".into(),
+                listing: listing.clone(),
+                side: Some(Side::Sell),
+                price: crush_price.clone(),
+                qty: huge_qty.clone(),
+                trade_id: "trade-sat-1".into(),
+                event_ts: None,
+                sending_ts: None,
+            },
+            sequenced: true,
+            sending_wall_ns: None,
+        }],
+    };
+    f.folded_mut().apply_transition(&trade_t);
+    panel.step(f.folded(), &trade_t).unwrap();
+    // Every resting bid with limit > crush_price is now saturated and evicted from w.bids.
+    assert_eq!(panel.windows.get(&key).unwrap().bids.len(), 0);
+    // Duplicate trade_id within retention window is ignored.
+    let dup_t = Transition {
+        cut: trade_t.cut + 1,
+        stamp: view::Stamp {
+            wall_ns: trade_t.stamp.wall_ns + 1,
+            monotonic_ns: trade_t.stamp.monotonic_ns + 1,
+        },
+        ops: vec![Op::Apply {
+            event: Event::TradePrint {
+                origin: "coinbase".into(),
+                listing: listing.clone(),
+                side: Some(Side::Sell),
+                price: crush_price.clone(),
+                qty: huge_qty.clone(),
+                trade_id: "trade-sat-1".into(),
+                event_ts: None,
+                sending_ts: None,
+            },
+            sequenced: true,
+            sending_wall_ns: None,
+        }],
+    };
+    f.folded_mut().apply_transition(&dup_t);
+    panel.step(f.folded(), &dup_t).unwrap();
+    assert_eq!(panel.print_order.len(), 1);
+
+    // 4. Advancing past the last horizon (100 ns) matures all trials and evicts the empty window
+    // in on_request mode, while a print older than MIN_PRINT_DEDUP_NS is evicted from `prints`.
+    let mature_t = Transition {
+        cut: dup_t.cut + 1,
+        stamp: view::Stamp {
+            wall_ns: dup_t.stamp.wall_ns + MIN_PRINT_DEDUP_NS + 10_000,
+            monotonic_ns: dup_t.stamp.monotonic_ns + MIN_PRINT_DEDUP_NS + 10_000,
+        },
+        ops: vec![
+            Op::Apply {
+                event: Event::BookUpdates {
+                    origin: "coinbase".into(),
+                    stream_id: 1,
+                    listing: listing.clone(),
+                    updates: vec![LevelUpdate {
+                        side: Side::Sell,
+                        price: ask.price,
+                        qty: ask.qty,
+                        op: LevelOp::SetLevel,
+                    }],
+                    sequence: Some(30),
+                },
+                sequenced: true,
+                sending_wall_ns: None,
+            },
+            Op::Apply {
+                event: Event::TradePrint {
+                    origin: "coinbase".into(),
+                    listing: listing.clone(),
+                    side: Some(Side::Buy),
+                    price: crush_price,
+                    qty: Q::one(),
+                    trade_id: "trade-after-retention".into(),
+                    event_ts: None,
+                    sending_ts: None,
+                },
+                sequenced: true,
+                sending_wall_ns: None,
+            },
+        ],
+    };
+    f.folded_mut().apply_transition(&mature_t);
+    let matured = panel.step(f.folded(), &mature_t).unwrap();
+    assert!(matured.iter().any(|e| matches!(e, Emitted::Label(_))));
+    assert!(
+        panel.windows.is_empty(),
+        "on_request must evict empty window after all trials mature"
+    );
+    assert_eq!(
+        panel.print_order.len(),
+        1,
+        "expired trade print must be evicted after retention window"
+    );
+}
+
+#[test]
+fn a_requested_issue_is_the_every_change_issue_at_the_asked_delays_and_chance() {
+    let (mut f, t) = coinbase_book();
+    let listing = f
+        .view()
+        .resolved_listing_by_code("coinbase", "BTC-USD")
+        .unwrap()
+        .agreement;
+    let ask = f
+        .folded()
+        .market
+        .book("coinbase", &listing)
+        .unwrap()
+        .asks
+        .first()
+        .unwrap()
+        .clone();
+    let mut every = Fold::new(vec![1, 2], Routes::default()).unwrap();
+    let mut asked = Fold::on_request(vec![1, 2], Routes::default()).unwrap();
+    let issued = |rows: &[Emitted]| -> Vec<(bool, bool, bool, String, u64, Vec<u64>)> {
+        let mut orders: Vec<_> = rows
+            .iter()
+            .filter_map(|item| match item {
+                Emitted::Action(a, _) => Some((
+                    a.side == Side::Buy,
+                    a.mode.immediate(),
+                    a.mode.post_only,
+                    intake::order_wire::format_ratio(&a.limit),
+                    a.one_in,
+                    a.horizons.to_vec(),
+                )),
+                Emitted::Label(_) => None,
+            })
+            .collect();
+        orders.sort();
+        orders
+    };
+    let every_rows = every.step(f.folded(), &t).unwrap();
+    assert!(!issued(&every_rows).is_empty());
+    assert!(issued(&asked.step(f.folded(), &t).unwrap()).is_empty());
+    let asked_rows = asked
+        .request(f.folded(), &t, "coinbase", &listing, &[1, 2], 4)
+        .unwrap();
+    let expected: Vec<_> = issued(&every_rows)
+        .into_iter()
+        .map(|(buy, immediate, post_only, limit, one_in, horizons)| {
+            (buy, immediate, post_only, limit, one_in * 4, horizons)
+        })
+        .collect();
+    assert_eq!(issued(&asked_rows), expected);
+    let delta = Transition {
+        cut: t.cut + 1,
+        stamp: view::Stamp {
+            wall_ns: t.stamp.wall_ns + 1,
+            monotonic_ns: t.stamp.monotonic_ns + 1,
+        },
+        ops: vec![Op::Apply {
+            event: Event::BookUpdates {
+                origin: "coinbase".into(),
+                stream_id: 1,
+                listing,
+                updates: vec![LevelUpdate {
+                    side: Side::Sell,
+                    price: ask.price,
+                    qty: Q::zero(),
+                    op: LevelOp::SetLevel,
+                }],
+                sequence: Some(25),
+            },
+            sequenced: true,
+            sending_wall_ns: None,
+        }],
+    };
+    f.folded_mut().apply_transition(&delta);
+    let fills = |panel: &mut Fold, issued: &[Emitted]| -> Vec<(bool, bool, bool, String, String)> {
+        let orders: std::collections::BTreeMap<_, _> = issued
+            .iter()
+            .filter_map(|item| match item {
+                Emitted::Action(a, _) => Some((a.id(), a.clone())),
+                Emitted::Label(_) => None,
+            })
+            .collect();
+        let mut labelled: Vec<_> = panel
+            .step(f.folded(), &delta)
+            .unwrap()
+            .into_iter()
+            .filter_map(|item| match item {
+                Emitted::Label(row) => match row.kind {
+                    Kind::Fill { filled, .. } if !row.change => {
+                        let a = &orders[&row.action];
+                        Some((
+                            a.side == Side::Buy,
+                            a.mode.immediate(),
+                            a.mode.post_only,
+                            intake::order_wire::format_ratio(&a.limit),
+                            intake::order_wire::format_ratio(&filled),
+                        ))
+                    }
+                    Kind::Fill { .. }
+                    | Kind::Markout { .. }
+                    | Kind::Settled { .. }
+                    | Kind::Retracted { .. } => None,
+                },
+                Emitted::Action(..) => None,
+            })
+            .collect();
+        labelled.sort();
+        labelled
+    };
+    let every_fills = fills(&mut every, &every_rows);
+    assert!(!every_fills.is_empty());
+    assert_eq!(fills(&mut asked, &asked_rows), every_fills);
+}
