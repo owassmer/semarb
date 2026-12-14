@@ -899,7 +899,11 @@ impl Run {
                 Ok(rows) => rows,
                 Err(reason) => {
                     if let Some(sampler) = &mut self.sampler {
-                        *sampler.census.refused.entry(reason).or_default() += 1;
+                        *sampler
+                            .census
+                            .refused
+                            .entry(format!("{}: {reason}", draw.origin))
+                            .or_default() += 1;
                     }
                     continue;
                 }

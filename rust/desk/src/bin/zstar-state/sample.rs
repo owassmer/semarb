@@ -36,6 +36,8 @@ pub(super) struct Census {
     pub passed_over: BTreeMap<u64, u64>,
     pub waited: BTreeMap<u64, u64>,
     pub drawn: BTreeMap<u64, u64>,
+    /// Books drawn, by origin.
+    pub drawn_by_origin: BTreeMap<String, u64>,
     /// Draws the panel refused, by its reason.
     pub refused: BTreeMap<String, u64>,
     /// Declarations read at tick zero, of those declared.
@@ -342,6 +344,7 @@ impl Sampler {
                     let Some((_, standing)) = books.at.get(*key) else {
                         continue;
                     };
+                    *self.census.drawn_by_origin.entry(origin.clone()).or_default() += 1;
                     out.push(Draw {
                         origin: origin.clone(),
                         listing: standing.listing.clone(),
