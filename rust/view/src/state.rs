@@ -5444,6 +5444,25 @@ impl View {
         self.check_recorded_posting(ledger, posting_id, &posting.amount)
     }
 
+    /// Whether `sub_account` is linked to `base_account` on `origin` by a declared
+    /// `AccountFact::Recourse` edge (for example, a venue clearing sleeve whose obligations draw
+    /// on the credential's primary account).
+    pub fn has_recourse_link(&self, origin: &str, base_account: &str, sub_account: &str) -> bool {
+        self.accounts.values().any(|ledger| {
+            ledger.origin == origin
+                && ((ledger.account == base_account
+                    && ledger
+                        .recourse
+                        .iter()
+                        .any(|(o, a, _)| o == origin && a == sub_account))
+                    || (ledger.account == sub_account
+                        && ledger
+                            .recourse
+                            .iter()
+                            .any(|(o, a, _)| o == origin && a == base_account)))
+        })
+    }
+
     pub fn account(&self, origin: &str, account: &str, asset: &Asset) -> Option<&AccountLedger> {
         self.accounts.get(&(
             origin.to_owned(),

@@ -1090,7 +1090,17 @@ fn destination(
                     .clone()
             }
         }
-        Some(OrderTransport::Http1Tls) | None => local.credential_account.clone(),
+        Some(OrderTransport::Http1Tls) | None => match named {
+            Some(sub)
+                if !sub.is_empty()
+                    && sub != local.credential_account
+                    && !local.credential_account.is_empty()
+                    && view.has_recourse_link(origin, &local.credential_account, sub) =>
+            {
+                sub.to_owned()
+            }
+            _ => local.credential_account.clone(),
+        },
     };
     Ok((endpoint, host, account))
 }
@@ -1192,6 +1202,9 @@ pub fn wire_request(folded: &view::Folded, request: &OrderRequest, local: &Local
             .map_err(refused)?
         }
     };
+    if !account.is_empty() && account != local.credential_account {
+        wire["account"] = json!(account);
+    }
     if let Some(decision) = &request.decision {
         wire["decision"] = json!({
             "menu": decision.menu,
@@ -1292,10 +1305,15 @@ pub fn admit_with_overlay(
     };
     let now_utc = utc_from_wall_ns(local.wall_ns);
     let named = req
-        .get("body")
-        .and_then(|b| b.get("account"))
+        .get("account")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            req.get("body")
+                .and_then(|b| b.get("account"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        });
     let (ep_cfg_opt, resolved_host, account_owned) =
         destination(view, origin, named, local, &now_utc)?;
     let account = account_owned.as_str();

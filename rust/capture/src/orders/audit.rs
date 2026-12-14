@@ -330,6 +330,7 @@ impl Auditor {
         let mut request = json!({
             "client_order_id": client_order_id,
             "origin": origin,
+            "account": account,
             "method": meta["method"],
             "target": meta["target"],
             "worst_debit": worst_debit,
