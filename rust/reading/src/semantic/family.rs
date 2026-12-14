@@ -35,6 +35,7 @@
 //! whose alignment table would exceed the bound its families were made with is held unaligned: it
 //! fills no slot, pairs with no field, and is counted.
 
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::Arc;
@@ -49,14 +50,14 @@ use crate::align::tokens;
 /// more is held unaligned.
 pub const ALIGNMENT_CELLS: usize = 1 << 22;
 
-/// One member as its caller states it: its id, its text, and the value of each field it declares.
-/// The text and the fields are shared, so a caller that files one listing in several families
-/// holds each of them once.
+/// One member as its caller states it: its id, its text, and the value of each field it declares,
+/// by whatever key its caller names fields by. The text and the fields are shared, so a caller
+/// that files one listing in several families holds each of them once.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Member<M, V> {
+pub struct Member<M, F, V> {
     pub id: M,
     pub text: Arc<str>,
-    pub fields: Arc<BTreeMap<String, V>>,
+    pub fields: Arc<BTreeMap<F, V>>,
 }
 
 /// A slot of a family's template: the representative's tokens it spans (none, where only other
@@ -87,14 +88,14 @@ pub enum TemplateChange<M> {
 
 /// What one arrival or departure changed in its family.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FamilyDelta<M> {
+pub struct FamilyDelta<M, F> {
     pub template: TemplateChange<M>,
     /// Each member whose fills changed, with its fill of each slot (a byte range of its own text);
     /// none for a member that left or that is held unaligned.
     pub fills: BTreeMap<M, Option<Vec<Range<usize>>>>,
     /// Each slot whose choice changed, with its compatible fields after the change and the
     /// distinct pairs each rests on.
-    pub choices: BTreeMap<usize, BTreeMap<String, usize>>,
+    pub choices: BTreeMap<usize, BTreeMap<F, usize>>,
 }
 
 /// The pairs of one slot's fills and one field's values, while each fill goes with one value and
@@ -137,11 +138,11 @@ impl<V: Ord + Clone> Pairing<V> {
 }
 
 /// One slot's pairing with each declared field: none for a field some member paired against the
-/// one-to-one.
-type Pairings<V> = BTreeMap<String, Option<Pairing<V>>>;
+/// one-to-one. A pairing is held boxed, so a field ruled out costs its key and a word.
+type Pairings<F, V> = BTreeMap<F, Option<Box<Pairing<V>>>>;
 
 /// Pair `field`'s `value` with one slot's `fill`.
-fn pair<V: Ord + Clone>(pairings: &mut Pairings<V>, field: &str, fill: &[u8], value: &V) {
+fn pair<F: Ord + Clone, V: Ord + Clone>(pairings: &mut Pairings<F, V>, field: &F, fill: &[u8], value: &V) {
     if let Some(held) = pairings.get_mut(field) {
         if held.as_mut().is_some_and(|pairing| !pairing.add(fill, value)) {
             *held = None;
@@ -150,11 +151,11 @@ fn pair<V: Ord + Clone>(pairings: &mut Pairings<V>, field: &str, fill: &[u8], va
     }
     let mut pairing = Pairing::new();
     pairing.add(fill, value);
-    pairings.insert(field.to_owned(), Some(pairing));
+    pairings.insert(field.clone(), Some(Box::new(pairing)));
 }
 
 /// One slot's compatible fields, with the distinct pairs each rests on.
-fn choice<V: Ord + Clone>(pairings: &Pairings<V>) -> BTreeMap<String, usize> {
+fn choice<F: Ord + Clone, V: Ord + Clone>(pairings: &Pairings<F, V>) -> BTreeMap<F, usize> {
     pairings
         .iter()
         .filter_map(|(field, pairing)| pairing.as_ref().map(|p| (field.clone(), p.support())))
@@ -332,10 +333,10 @@ fn fill(matches: &[(usize, usize)], own: &[Range<usize>], (start, end): (usize, 
 }
 
 /// The slots whose choice differs between `before` and `after`, as they are after.
-fn changed(
-    before: &[BTreeMap<String, usize>],
-    after: &[BTreeMap<String, usize>],
-) -> BTreeMap<usize, BTreeMap<String, usize>> {
+fn changed<F: Clone + PartialEq>(
+    before: &[BTreeMap<F, usize>],
+    after: &[BTreeMap<F, usize>],
+) -> BTreeMap<usize, BTreeMap<F, usize>> {
     after
         .iter()
         .enumerate()
@@ -345,12 +346,12 @@ fn changed(
 }
 
 /// A member as its family holds it.
-struct Held<V> {
+struct Held<F, V> {
     text: Arc<str>,
     digest: [u8; 32],
     /// How many tokens its text has.
     length: usize,
-    fields: Arc<BTreeMap<String, V>>,
+    fields: Arc<BTreeMap<F, V>>,
     /// Its alignment to the representative; none while it is held unaligned.
     aligned: Option<Alignment>,
     /// Its fill of each slot, a byte range of its own text, while it is aligned.
@@ -358,7 +359,10 @@ struct Held<V> {
 }
 
 /// Pair each field a member declares with its fill of each slot.
-fn pair_member<V: Ord + Clone>(pairings: &mut [Pairings<V>], held: &Held<V>) -> Result<(), String> {
+fn pair_member<F: Ord + Clone, V: Ord + Clone>(
+    pairings: &mut [Pairings<F, V>],
+    held: &Held<F, V>,
+) -> Result<(), String> {
     for (k, range) in held.fills.iter().enumerate() {
         let bytes = held
             .text
@@ -374,8 +378,8 @@ fn pair_member<V: Ord + Clone>(pairings: &mut [Pairings<V>], held: &Held<V>) -> 
 }
 
 /// One family: its members, its template and its choices.
-pub struct Family<M, V> {
-    members: BTreeMap<M, Held<V>>,
+pub struct Family<M, F, V> {
+    members: BTreeMap<M, Held<F, V>>,
     /// Every member by its text's digest; the first is the representative.
     order: BTreeSet<([u8; 32], M)>,
     /// Every aligned member's differences from the representative, each with how many members
@@ -384,10 +388,10 @@ pub struct Family<M, V> {
     /// The union of the differences.
     slots: Vec<(usize, usize)>,
     /// For each slot, its pairing with each declared field.
-    pairings: Vec<Pairings<V>>,
+    pairings: Vec<Pairings<F, V>>,
 }
 
-impl<M: Ord + Clone, V: Ord + Clone> Family<M, V> {
+impl<M: Ord + Clone, F: Ord + Clone, V: Ord + Clone> Family<M, F, V> {
     fn new() -> Self {
         Self {
             members: BTreeMap::new(),
@@ -409,7 +413,10 @@ impl<M: Ord + Clone, V: Ord + Clone> Family<M, V> {
     }
 
     /// A member's text.
-    pub fn text(&self, id: &M) -> Option<&str> {
+    pub fn text<Q: Ord + ?Sized>(&self, id: &Q) -> Option<&str>
+    where
+        M: Borrow<Q>,
+    {
         self.members.get(id).map(|held| &*held.text)
     }
 
@@ -432,14 +439,17 @@ impl<M: Ord + Clone, V: Ord + Clone> Family<M, V> {
     }
 
     /// A member's fill of each slot, while it is held aligned.
-    pub fn fills(&self, id: &M) -> Option<&[Range<usize>]> {
+    pub fn fills<Q: Ord + ?Sized>(&self, id: &Q) -> Option<&[Range<usize>]>
+    where
+        M: Borrow<Q>,
+    {
         let held = self.members.get(id)?;
         held.aligned.as_ref().map(|_| held.fills.as_slice())
     }
 
     /// Each slot's compatible fields, with the distinct pairs each rests on. `none` is always a
     /// candidate and is not listed.
-    pub fn choices(&self) -> Vec<BTreeMap<String, usize>> {
+    pub fn choices(&self) -> Vec<BTreeMap<F, usize>> {
         self.pairings.iter().map(choice).collect()
     }
 
@@ -457,7 +467,7 @@ impl<M: Ord + Clone, V: Ord + Clone> Family<M, V> {
     }
 
     /// The whole family, stated as one change from no family.
-    pub fn whole(&self) -> Result<FamilyDelta<M>, String> {
+    pub fn whole(&self) -> Result<FamilyDelta<M, F>, String> {
         let template = self.template().ok_or("a family with no members")?;
         Ok(FamilyDelta {
             template: TemplateChange::Now(template),
@@ -520,7 +530,7 @@ impl<M: Ord + Clone, V: Ord + Clone> Family<M, V> {
     }
 
     /// Hold `member`, which the family does not hold yet.
-    fn arrive(&mut self, member: Member<M, V>, cells: usize) -> Result<FamilyDelta<M>, String> {
+    fn arrive(&mut self, member: Member<M, F, V>, cells: usize) -> Result<FamilyDelta<M, F>, String> {
         let Member { id, text, fields } = member;
         let digest: [u8; 32] = Sha256::digest(text.as_bytes()).into();
         let length = spans(&text).len();
@@ -569,7 +579,7 @@ impl<M: Ord + Clone, V: Ord + Clone> Family<M, V> {
     }
 
     /// Let member `id` go; none when the family does not hold it.
-    fn depart(&mut self, id: &M, cells: usize) -> Result<Option<FamilyDelta<M>>, String> {
+    fn depart(&mut self, id: &M, cells: usize) -> Result<Option<FamilyDelta<M, F>>, String> {
         let was_representative = self.representative() == Some(id);
         let rep_len = self.rep_len();
         let Some(held) = self.members.remove(id) else {
@@ -652,7 +662,7 @@ impl<M: Ord + Clone, V: Ord + Clone> Family<M, V> {
 
     /// Every member's fills and every slot's pairs, derived again from the alignments held; the
     /// whole family is stated.
-    fn refill(&mut self) -> Result<FamilyDelta<M>, String> {
+    fn refill(&mut self) -> Result<FamilyDelta<M, F>, String> {
         self.pairings = self.slots.iter().map(|_| BTreeMap::new()).collect();
         let ids: Vec<M> = self.members.keys().cloned().collect();
         for id in &ids {
@@ -662,7 +672,7 @@ impl<M: Ord + Clone, V: Ord + Clone> Family<M, V> {
     }
 
     /// Every member aligned to the representative again, as when the representative changes.
-    fn realign(&mut self, cells: usize) -> Result<FamilyDelta<M>, String> {
+    fn realign(&mut self, cells: usize) -> Result<FamilyDelta<M, F>, String> {
         let rep_len = self.rep_len()?;
         let rep_tokens = self.rep_tokens()?;
         let ids: Vec<M> = self.members.keys().cloned().collect();
@@ -688,12 +698,12 @@ impl<M: Ord + Clone, V: Ord + Clone> Family<M, V> {
 }
 
 /// Every family a caller files members under, by key.
-pub struct Families<K, M, V> {
+pub struct Families<K, M, F, V> {
     cells: usize,
-    families: BTreeMap<K, Family<M, V>>,
+    families: BTreeMap<K, Family<M, F, V>>,
 }
 
-impl<K: Ord + Clone, M: Ord + Clone, V: Ord + Clone> Families<K, M, V> {
+impl<K: Ord + Clone, M: Ord + Clone, F: Ord + Clone, V: Ord + Clone> Families<K, M, F, V> {
     /// No families yet. Each alignment may hold at most `cells` cells ([`ALIGNMENT_CELLS`] in the
     /// fold).
     pub fn new(cells: usize) -> Self {
@@ -704,13 +714,13 @@ impl<K: Ord + Clone, M: Ord + Clone, V: Ord + Clone> Families<K, M, V> {
     }
 
     /// The family under `key`, while it holds a member.
-    pub fn family(&self, key: &K) -> Option<&Family<M, V>> {
+    pub fn family(&self, key: &K) -> Option<&Family<M, F, V>> {
         self.families.get(key)
     }
 
     /// File `member` under `key`. A member the family already holds under that id is stated again:
     /// it leaves, and arrives as it is now stated.
-    pub fn add(&mut self, key: K, member: Member<M, V>) -> Result<FamilyDelta<M>, String> {
+    pub fn add(&mut self, key: K, member: Member<M, F, V>) -> Result<FamilyDelta<M, F>, String> {
         let cells = self.cells;
         let family = self.families.entry(key).or_insert_with(Family::new);
         let template = family.template();
@@ -734,14 +744,22 @@ impl<K: Ord + Clone, M: Ord + Clone, V: Ord + Clone> Families<K, M, V> {
     }
 
     /// Let member `id` of the family under `key` go. Refused when that family does not hold it.
-    pub fn remove(&mut self, key: &K, id: &M) -> Result<FamilyDelta<M>, String> {
+    pub fn remove<Q: Ord + ?Sized>(&mut self, key: &K, id: &Q) -> Result<FamilyDelta<M, F>, String>
+    where
+        M: Borrow<Q>,
+    {
         let cells = self.cells;
         let family = self
             .families
             .get_mut(key)
             .ok_or("no family is filed under this key")?;
+        let member = family
+            .members
+            .get_key_value(id)
+            .map(|(member, _)| member.clone())
+            .ok_or("the family does not hold this member")?;
         let delta = family
-            .depart(id, cells)?
+            .depart(&member, cells)?
             .ok_or("the family does not hold this member")?;
         if family.members() == 0 {
             self.families.remove(key);
@@ -757,7 +775,7 @@ mod tests {
 
     use super::{FamilyDelta, Families, Member, TemplateChange, ALIGNMENT_CELLS};
 
-    fn member(id: &str, text: &str, fields: &[(&str, &str)]) -> Member<String, String> {
+    fn member(id: &str, text: &str, fields: &[(&str, &str)]) -> Member<String, String, String> {
         Member {
             id: id.to_owned(),
             text: Arc::from(text),
@@ -770,7 +788,7 @@ mod tests {
         }
     }
 
-    fn props() -> Vec<Member<String, String>> {
+    fn props() -> Vec<Member<String, String, String>> {
         vec![
             member(
                 "a",
@@ -809,7 +827,7 @@ mod tests {
         "family".to_owned()
     }
 
-    fn built(members: &[Member<String, String>], cells: usize) -> Families<String, String, String> {
+    fn built(members: &[Member<String, String, String>], cells: usize) -> Families<String, String, String, String> {
         let mut families = Families::new(cells);
         for m in members {
             families.add(key(), m.clone()).expect("a member is filed");
@@ -817,7 +835,7 @@ mod tests {
         families
     }
 
-    fn whole(families: &Families<String, String, String>) -> FamilyDelta<String> {
+    fn whole(families: &Families<String, String, String, String>) -> FamilyDelta<String, String> {
         families
             .family(&key())
             .expect("the family holds members")
@@ -848,7 +866,7 @@ mod tests {
         let orders = permutations(all.len());
         assert_eq!(orders.len(), 720);
         for order in orders {
-            let members: Vec<Member<String, String>> =
+            let members: Vec<Member<String, String, String>> =
                 order.iter().map(|&k| all[k].clone()).collect();
             assert_eq!(whole(&built(&members, ALIGNMENT_CELLS)), expected, "order {order:?}");
         }
@@ -862,7 +880,7 @@ mod tests {
             families
                 .remove(&key(), &leaving.id)
                 .expect("a held member leaves");
-            let rest: Vec<Member<String, String>> = all
+            let rest: Vec<Member<String, String, String>> = all
                 .iter()
                 .enumerate()
                 .filter(|(k, _)| *k != gone)
@@ -889,7 +907,7 @@ mod tests {
         families
             .add(key(), amended.clone())
             .expect("a member is stated again");
-        let now: Vec<Member<String, String>> = all
+        let now: Vec<Member<String, String, String>> = all
             .iter()
             .map(|m| if m.id == amended.id { amended.clone() } else { m.clone() })
             .collect();
@@ -898,7 +916,7 @@ mod tests {
 
     #[test]
     fn a_slot_narrows_to_the_field_that_covaries_with_it() {
-        let members: Vec<Member<String, String>> = ["59", "61", "63", "65"]
+        let members: Vec<Member<String, String, String>> = ["59", "61", "63", "65"]
             .iter()
             .map(|&strike| {
                 member(

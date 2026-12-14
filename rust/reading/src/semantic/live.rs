@@ -209,9 +209,10 @@ struct Read {
     /// The legs it declares it is a combination of, in the venue's order: each leg's listing,
     /// and whether the combination takes its paying side.
     legs: Vec<(ClaimKey, bool)>,
-    /// Every value it declares that is no categorical term, agreement or text, by parameter, as
-    /// the id the fold holds it under ([`intern`]): what a slot of one of its texts may write.
-    fields: Arc<BTreeMap<String, usize>>,
+    /// Every value it declares that is no categorical term, agreement or text, by its parameter's
+    /// name, each as the id the fold holds it under ([`intern`]): what a slot of one of its texts
+    /// may write.
+    fields: Arc<BTreeMap<usize, usize>>,
 }
 
 /// A declared number the governing text writes: the parameter, its value, and the first span
@@ -326,16 +327,28 @@ fn scoped(id: &exact::name::Scoped) -> Result<(String, String), Unread> {
     Ok((utf8(id.registry())?, utf8(id.code())?))
 }
 
-/// The id a declared value is held under: the same value, the same id, whichever listing declares
-/// it. A family pairs ids and compares them only for equality, so each value is held once however
-/// many listings declare it and however many slots it pairs with.
-fn intern(values: &mut BTreeMap<Vec<Declared>, usize>, value: Vec<Declared>) -> usize {
+/// The ids a declared parameter's name and its value are held under: the same name or value, the
+/// same id, whichever listing declares it. A family keys its pairings by name id and compares
+/// value ids only for equality, so each name and each value is held once however many listings
+/// declare it and however many slots it pairs with.
+fn intern(
+    names: &mut BTreeMap<String, usize>,
+    values: &mut BTreeMap<Vec<Declared>, usize>,
+    name: String,
+    value: Vec<Declared>,
+) -> (usize, usize) {
+    let next = names.len();
+    let name = *names.entry(name).or_insert(next);
     let next = values.len();
-    *values.entry(value).or_insert(next)
+    (name, *values.entry(value).or_insert(next))
 }
 
-/// Read a listing's declaration, its declared values held under their ids by `intern`.
-fn read(listing: &Listing, intern: &mut dyn FnMut(Vec<Declared>) -> usize) -> Result<Read, Unread> {
+/// Read a listing's declaration, its declared parameters and values held under their ids by
+/// `intern`.
+fn read(
+    listing: &Listing,
+    intern: &mut dyn FnMut(String, Vec<Declared>) -> (usize, usize),
+) -> Result<Read, Unread> {
     let (registry, code) = scoped(listing.agreement.id())?;
     let (source_registry, source_code) = scoped(listing.constituting_source.id())?;
     let mut terms = Vec::new();
@@ -449,7 +462,7 @@ fn read(listing: &Listing, intern: &mut dyn FnMut(Vec<Declared>) -> usize) -> Re
         fields: Arc::new(
             fields
                 .into_iter()
-                .map(|(name, value)| (name, intern(value)))
+                .map(|(name, value)| intern(name, value))
                 .collect(),
         ),
     })
@@ -894,7 +907,10 @@ pub struct SystemOne {
     /// The listings whose governing text is each clause.
     by_clause: BTreeMap<ClauseId, BTreeSet<ClaimKey>>,
     /// Every declared text, filed in its family: one text of the listings of one form.
-    aligned: Families<TextFamily, ClaimKey, usize>,
+    aligned: Families<TextFamily, Arc<ClaimKey>, usize, usize>,
+    /// Every parameter name a listing has declared a value under, by the id its families key
+    /// pairings by ([`intern`]).
+    names: BTreeMap<String, usize>,
     /// Every value a listing has declared, by the id its families pair ([`intern`]).
     values: BTreeMap<Vec<Declared>, usize>,
     /// For each text family, which of its slots name what its listings observe.
@@ -992,6 +1008,7 @@ impl SystemOne {
             by_clause: BTreeMap::new(),
             aligned: Families::new(ALIGNMENT_CELLS),
             values: BTreeMap::new(),
+            names: BTreeMap::new(),
             observing: BTreeMap::new(),
             under: BTreeMap::new(),
             verbatim: BTreeMap::new(),
@@ -1422,7 +1439,9 @@ impl SystemOne {
             }
         };
         let fresh = match view.listing(agreement) {
-            Some(listing) => match read(&listing, &mut |value| intern(&mut self.values, value)) {
+            Some(listing) => match read(&listing, &mut |name, value| {
+                intern(&mut self.names, &mut self.values, name, value)
+            }) {
                 Ok(r) => Some(r),
                 Err(why) => {
                     self.unread.insert(claim.clone(), why);
@@ -1678,11 +1697,13 @@ impl SystemOne {
                     combination,
                 },
             );
+            // One key for every family it is filed in.
+            let shared = Arc::new(claim.clone());
             for (key, text) in texts {
                 let delta = self.aligned.add(
                     key.clone(),
                     Member {
-                        id: claim.clone(),
+                        id: Arc::clone(&shared),
                         text,
                         fields: fields.clone(),
                     },
@@ -2155,8 +2176,13 @@ impl SystemOne {
         let Some(family) = self.aligned.family(key) else {
             return Vec::new();
         };
-        let strikes = match family.ids().find_map(|c| self.listings.get(c)) {
-            Some(l) => self.strike_names(&l.construction),
+        // The strikes of its construction, by the ids their names are held under.
+        let strikes: BTreeSet<usize> = match family.ids().find_map(|c| self.listings.get(&**c)) {
+            Some(l) => self
+                .strike_names(&l.construction)
+                .iter()
+                .filter_map(|name| self.names.get(name).copied())
+                .collect(),
             None => BTreeSet::new(),
         };
         // Only a slot whose fields are all strikes can restate one, and only there are the
@@ -2202,7 +2228,7 @@ impl SystemOne {
     fn realigned(
         &mut self,
         key: &TextFamily,
-        delta: &FamilyDelta<ClaimKey>,
+        delta: &FamilyDelta<Arc<ClaimKey>, usize>,
     ) -> Result<BTreeSet<ClauseId>, String> {
         let reshaped = match &delta.template {
             TemplateChange::Same => false,
@@ -2211,9 +2237,9 @@ impl SystemOne {
         let observing = self.observing_of(key);
         let members: Vec<ClaimKey> = match self.aligned.family(key) {
             Some(family) if reshaped || self.observing.get(key) != Some(&observing) => {
-                family.ids().cloned().collect()
+                family.ids().map(|c| (**c).clone()).collect()
             }
-            Some(_) | None => delta.fills.keys().cloned().collect(),
+            Some(_) | None => delta.fills.keys().map(|c| (**c).clone()).collect(),
         };
         if self.aligned.family(key).is_some() {
             self.observing.insert(key.clone(), observing);
@@ -2227,7 +2253,7 @@ impl SystemOne {
     /// the observation, every listing of it to restate.
     fn reobserve(&mut self, key: &TextFamily) -> Result<BTreeSet<ClauseId>, String> {
         let members: Vec<ClaimKey> = match self.aligned.family(key) {
-            Some(family) => family.ids().cloned().collect(),
+            Some(family) => family.ids().map(|c| (**c).clone()).collect(),
             None => {
                 self.observing.remove(key);
                 return Ok(BTreeSet::new());

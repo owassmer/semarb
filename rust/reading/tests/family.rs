@@ -66,7 +66,7 @@ fn key() -> String {
 }
 
 /// One family of `markets`, filed in the order given.
-fn family_of(markets: &[Market]) -> Families<String, String, String> {
+fn family_of(markets: &[Market]) -> Families<String, String, String, String> {
     let mut families = Families::new(ALIGNMENT_CELLS);
     for m in markets {
         families
@@ -83,7 +83,7 @@ fn family_of(markets: &[Market]) -> Families<String, String, String> {
     families
 }
 
-fn whole(families: &Families<String, String, String>) -> FamilyDelta<String> {
+fn whole(families: &Families<String, String, String, String>) -> FamilyDelta<String, String> {
     families
         .family(&key())
         .expect("the family holds markets")
