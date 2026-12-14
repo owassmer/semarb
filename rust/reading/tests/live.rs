@@ -881,3 +881,102 @@ fn the_changes_taken_after_each_frame_keep_a_relation_equal_to_the_whole_lowerin
     assert!(!kept.credal_factors.is_empty());
     assert!(kept.factors.iter().any(|f| f.declared_by.is_some()));
 }
+
+/// The real KXXRPD hour closing at 06:00Z on 14 December 2026: 72 markets, each stating 0.7857.
+const XRP: &str = include_str!("fixtures/kalshi_kxxrpd_event_reply.json");
+
+/// XRP's index moves less in a minute than its last written place, so at 0.7857 the mean over
+/// [close − 60 s, close) and over (close − 60 s, close] both round to what the markets state: its
+/// own settlements leave two windows, and alone it reads neither. The same issuer's KXBTCD hour,
+/// folded beside it, identifies [close − 60 s, close) by its own values, and the XRP markets then
+/// read that window, at their own four places, as the one their issuer's identified groups read:
+/// credal, with their own counts. Without the BTC hour they read nothing.
+#[test]
+fn an_issuer_s_identified_window_chooses_among_windows_a_group_cannot_tell_apart() {
+    use exact::schema::ParamValue;
+    let key = |registry: &[u8], code: &[u8]| (registry.to_vec(), code.to_vec());
+    let ticks: Vec<(String, u64, String)> = serde_json::from_str(RELAYED).expect("the relayed values");
+    // The venue's declarations, the relayed values, each hour's series, then each hour's event.
+    let fold = |hours: &[&str]| -> SystemOne {
+        let (mut view, mut one) = folded_on(&[]);
+        let events: Vec<view::Event> = ticks
+            .iter()
+            .map(|(index, ms, value)| relayed(index, *ms, value))
+            .collect();
+        one.apply_transition(&view, &events).expect("the fold takes the ticks");
+        let fixtures: Vec<Value> = hours
+            .iter()
+            .map(|hour| serde_json::from_str(hour).expect("a fixture"))
+            .collect();
+        for fixture in &fixtures {
+            let series = serde_json::to_vec(&fixture["series"]).expect("the series reply");
+            frame(&mut view, &mut one, "kalshi", "rest/series", &series);
+        }
+        for fixture in &fixtures {
+            let event = serde_json::to_vec(&fixture["events_settled"]).expect("the event reply");
+            frame(&mut view, &mut one, "kalshi", "rest/events_settled", &event);
+        }
+        one
+    };
+    let xrp: Value = serde_json::from_str(XRP).expect("the XRP fixture");
+    let xrp_tickers: BTreeSet<String> = markets(&xrp)
+        .iter()
+        .map(|m| m["ticker"].as_str().expect("a ticker").to_owned())
+        .collect();
+    let xrp_terms = |one: &SystemOne| -> Vec<Option<reading::semantic::observed::ReadFixing>> {
+        one.lowered()
+            .expect("lowered")
+            .claims
+            .into_iter()
+            .filter(|c| xrp_tickers.contains(&c.claim.code))
+            .map(|c| c.observation_term)
+            .collect()
+    };
+
+    // Alone: two windows survive, and no fixing is read.
+    let alone = fold(&[XRP]);
+    let census = alone.census().observed;
+    eprintln!("XRP alone: {census:?}");
+    assert_eq!(census.ambiguous, 1);
+    assert_eq!(census.chosen_by_issuer, 0);
+    let terms = xrp_terms(&alone);
+    assert_eq!(terms.len(), 72);
+    assert!(terms.iter().all(Option::is_none));
+
+    // Beside the BTC hour: BTC's own window chooses XRP's.
+    let both = fold(&[LADDER, XRP]);
+    let census = both.census().observed;
+    eprintln!("BTC and XRP: {census:?}");
+    assert_eq!(census.chosen_by_issuer, 1);
+    let terms = xrp_terms(&both);
+    assert_eq!(terms.len(), 72);
+    for term in &terms {
+        let term = term.as_ref().expect("XRP reads a fixing");
+        assert_eq!(term.fixing.series.id, "XRPUSD_RTI");
+        let mean = &term.fixing.operators[0];
+        let ParamValue::Quantity { quantity } = &mean.params[&key(b"parameter", b"interval")] else {
+            panic!("a closure that is no name");
+        };
+        assert_eq!(quantity.id().code(), b"start_closed_end_open");
+        assert!(
+            mean.params[&key(b"parameter", b"seconds")] == ParamValue::Scalar { value: Q::from_u64(60) }
+        );
+        assert!(
+            term.fixing.operators[1].params[&key(b"parameter", b"places")]
+                == ParamValue::Scalar { value: Q::from_u64(4) }
+        );
+        match term.basis.as_ref().expect("counts") {
+            WallAuthority::Inferred { kind, pairs, disagreements, .. } => {
+                assert_eq!(
+                    kind.split(" for ").next(),
+                    Some("observation term its issuer's groups read, among those reproducing the values recorded"),
+                    "{kind}"
+                );
+                assert_eq!((*pairs, *disagreements), (72, 0));
+            }
+            WallAuthority::VenueEnforced { .. } | WallAuthority::Compiled { .. } => {
+                panic!("a term induced from recorded values is credal")
+            }
+        }
+    }
+}

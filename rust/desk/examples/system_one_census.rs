@@ -143,6 +143,7 @@ fn main() -> Result<(), String> {
         "groups": observed.groups,
         "explained": observed.explained,
         "ambiguous": observed.ambiguous,
+        "chosen_by_issuer": observed.chosen_by_issuer,
         "refuted": observed.refuted,
         "untested": observed.untested,
         "determinations": observed.determinations,

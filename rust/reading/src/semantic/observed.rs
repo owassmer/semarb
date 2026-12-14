@@ -120,8 +120,11 @@ struct Group {
     determinations: u64,
     /// Determinations no window of it could be held to: the fold holds no whole window.
     unheld: u64,
-    /// The one term its trials leave, as last computed.
+    /// The one term it reads, as last computed: the one its trials leave, or, where they leave
+    /// several, the one whose window its issuer's identified groups read.
     reads: Option<(Series, Term)>,
+    /// Whether its trials leave its term alone (false: its issuer's groups chose among several).
+    identified: bool,
     /// Each listing whose determination is counted in it: the value stated and its places.
     tried: BTreeMap<ClaimKey, (Q, u32)>,
     /// A listing's trial was taken out since its windows were searched: they are searched again
@@ -140,6 +143,8 @@ pub struct ObservedCensus {
     pub explained: usize,
     /// Groups whose trials leave two terms or more.
     pub ambiguous: usize,
+    /// Of those, the groups that read the one whose window their issuer's identified groups read.
+    pub chosen_by_issuer: usize,
     /// Groups every window of which a trial refuted.
     pub refuted: usize,
     /// Groups no determination of which could be held to a whole window.
@@ -166,6 +171,12 @@ pub struct Observed {
     trialed: BTreeMap<ClaimKey, String>,
     /// The listings of each group, determined or not: those whose fixing its term states.
     members: BTreeMap<String, BTreeSet<ClaimKey>>,
+    /// For each issuer, each window its groups' trials identified alone, and how many such groups
+    /// read it: what a group left with several windows is read by.
+    identified: BTreeMap<String, BTreeMap<Shape, usize>>,
+    /// Groups left with several windows, to read again once an issuer's identified windows
+    /// change.
+    revisit: BTreeSet<String>,
 }
 
 // classified(wire_fact): nanoseconds in a millisecond
@@ -628,6 +639,16 @@ impl Observed {
                 out.extend(self.members.get(&key).into_iter().flatten().cloned());
             }
         }
+        // Groups left with several windows, read again by their issuer's identified windows:
+        // once each per settling, and a change they make waits for the next.
+        for key in std::mem::take(&mut self.revisit) {
+            let before = self.groups.get(&key).and_then(|g| g.reads.clone());
+            self.refresh(&key);
+            let after = self.groups.get(&key).and_then(|g| g.reads.clone());
+            if before != after {
+                out.extend(self.members.get(&key).into_iter().flatten().cloned());
+            }
+        }
         out
     }
 
@@ -728,24 +749,72 @@ impl Observed {
         }
     }
 
-    /// The one term a group's trials leave, and its issuer's terms kept with it.
+    /// The one term a group reads, and its issuer's terms kept with it. Its trials can leave
+    /// several windows (two closures whose means round alike at every recorded value): it then
+    /// reads the one whose window its issuer's identified groups read, where exactly one is, since
+    /// an issuer that writes one sentence form computes it one way. Only groups whose own trials
+    /// identified their window count, so groups left with several never vouch for each other.
     fn refresh(&mut self, key: &str) {
+        let Some(group) = self.groups.get(key) else {
+            return;
+        };
+        let pool = group.pool.clone();
+        let mut survivors = group.survivors();
+        let (now, identified) = if survivors.len() == 1 {
+            (survivors.pop(), true)
+        } else if survivors.len() > 1 {
+            let read = self.identified.get(&pool);
+            let mut picked: Vec<(Series, Term)> = survivors
+                .into_iter()
+                .filter(|(_, (shape, _))| read.is_some_and(|r| r.get(shape).is_some_and(|n| *n > 0)))
+                .collect();
+            let one = if picked.len() == 1 { picked.pop() } else { None };
+            self.revisit.insert(key.to_owned());
+            (one, false)
+        } else {
+            (None, false)
+        };
         let Some(group) = self.groups.get_mut(key) else {
             return;
         };
-        let mut survivors = group.survivors();
-        let now = if survivors.len() == 1 { survivors.pop() } else { None };
-        if group.reads != now {
-            let terms = self.pool_terms.entry(group.pool.clone()).or_default();
-            if let Some((_, term)) = &group.reads {
-                if let Some(n) = terms.get_mut(term) {
+        if group.reads == now && group.identified == identified {
+            return;
+        }
+        let terms = self.pool_terms.entry(pool.clone()).or_default();
+        if let Some((_, term)) = &group.reads {
+            if let Some(n) = terms.get_mut(term) {
+                *n -= 1;
+            }
+        }
+        if let Some((_, term)) = &now {
+            *terms.entry(term.clone()).or_default() += 1;
+        }
+        let shapes = self.identified.entry(pool.clone()).or_default();
+        let mut moved = false;
+        if group.identified {
+            if let Some((_, (shape, _))) = &group.reads {
+                if let Some(n) = shapes.get_mut(shape) {
                     *n -= 1;
+                    moved = true;
                 }
             }
-            if let Some((_, term)) = &now {
-                *terms.entry(term.clone()).or_default() += 1;
+        }
+        if identified {
+            if let Some((_, (shape, _))) = &now {
+                *shapes.entry(shape.clone()).or_default() += 1;
+                moved = true;
             }
-            group.reads = now;
+        }
+        group.reads = now;
+        group.identified = identified;
+        if moved {
+            // The issuer's identified windows changed: every group of it left with several is
+            // read again when the fold next settles.
+            for (other, g) in &self.groups {
+                if g.pool == pool && !g.identified && other != key {
+                    self.revisit.insert(other.clone());
+                }
+            }
         }
     }
 
@@ -757,12 +826,14 @@ impl Observed {
         let own = self.groups.get(&key).and_then(|g| g.reads.clone().map(|r| (g, r)));
         let (series, (shape, places), basis) = match own {
             Some((group, (series, term))) => {
+                let how = if group.identified {
+                    "observation term reproducing the values recorded"
+                } else {
+                    "observation term its issuer's groups read, among those reproducing the values recorded"
+                };
                 let basis = WallAuthority::Inferred {
                     reader_version: reader_version.to_owned(),
-                    kind: format!(
-                        "observation term reproducing the values recorded for {}",
-                        stated.construction
-                    ),
+                    kind: format!("{how} for {}", stated.construction),
                     pairs: group.trials(&series, &term.0),
                     disagreements: 0,
                 };
@@ -843,6 +914,9 @@ impl Observed {
                 c.explained += 1;
             } else if survivors > 1 {
                 c.ambiguous += 1;
+                if g.reads.is_some() {
+                    c.chosen_by_issuer += 1;
+                }
             } else if held || g.unheld < g.determinations {
                 c.refuted += 1;
             } else {
