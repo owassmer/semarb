@@ -23,14 +23,16 @@
 //! The rate of capital: a dollar locked forgoes what the bankroll compounds at. Each decision
 //! records the bankroll's cash in the numeraire and the time; the rate at a cut is the realized
 //! log growth per second since the first recorded decision, at its lower enclosure, and never below
-//! zero. Every pool's flows are discounted at it.
+//! zero. Every pool's flows are discounted at no less; a pool whose budget binds at the decision is
+//! priced above it by the decision itself (`joint::decide_priced`), so the first decision already
+//! weighs five minutes of lock against ninety days.
 
 use desk::markout::{latency::Routes, Fold as Markout};
 use desk::outcome::{
     credal::{source_risk, CredalSet},
     fills::Fills,
     reward::Rewards,
-    joint::{assemble, decide, orders, Decision, Joint, Source, Tier},
+    joint::{decide_priced, orders, Decision, Joint, Priced, Source, Tier},
     menu::Scoped,
     world::BankrollState,
     Leg,
@@ -217,14 +219,18 @@ fn decide_at(
     let reward_law_count = reward_laws.laws.len();
     let credal = credal.with(reward_laws);
     let t1b = Instant::now();
-    let joint = assemble(&scoped, &bankroll, &credal, &rates)?;
+    let Priced {
+        joint,
+        decision,
+        rates: priced,
+        searches,
+    } = decide_priced(&scoped, &bankroll, &credal, &rates)?;
     let t2 = Instant::now();
-    let decision = decide(&joint)?;
-    let t3 = Instant::now();
+    let t3 = t2;
     let timing = json!({
         "menus": (t1 - t0).as_secs_f64(),
         "credal": (t1b - t1).as_secs_f64(),
-        "assemble": (t2 - t1b).as_secs_f64(),
+        "searches": (t2 - t1b).as_secs_f64(),
         "decide": (t3 - t2).as_secs_f64(),
         "columns": joint.columns.len(),
         "scopes_kept": joint.problem.domain.scopes.len(),
@@ -233,6 +239,17 @@ fn decide_at(
     let requests = requests(&joint, &decision, &bankroll, menu, chain, cut, deadline_monotonic_ns)?;
     let mut record = record(&joint, &decision, &scoped, menu, chain, cut, &cash, &at_ns, &rate, &requests);
     record["system_one"] = lowered_summary(one, &lowered, &credal);
+    // The rate each pool's capital was priced at, where it is not the ledger's.
+    let mut capital: BTreeMap<String, String> = BTreeMap::new();
+    for ((origin, asset), at) in &priced {
+        if at != &rate {
+            capital.insert(
+                format!("{origin} {}:{}", String::from_utf8_lossy(&asset.0), String::from_utf8_lossy(&asset.1)),
+                ratio(at),
+            );
+        }
+    }
+    record["capital"] = json!({"searches": searches, "rates_per_second": capital});
     record["fill_laws"] = json!({
         "kinds_counted": fills.kinds.len(),
         "unmeasured_orders": fills.unmeasured,

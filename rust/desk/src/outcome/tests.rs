@@ -281,7 +281,7 @@ fn a_claim_pays_its_award_at_settlement_and_closing_it_returns_its_collateral() 
 mod decision {
     use super::super::{
         credal::{Accrual, CredalSet, JointRead, Law, OrderRef, Part},
-        joint::{after_business_days, assemble, decide, exp_neg, Tier},
+        joint::{after_business_days, assemble, decide, decide_priced, exp_neg, Tier},
         menu::{declared_release, ActKind, Alternative, Menu, Scoped},
         world::{BankrollState, ClaimEntry, PoolAccount, WorldDomain},
     };
@@ -494,6 +494,39 @@ mod decision {
         // A reward of a hundredth of a cent against a fill half the time: it holds.
         let thin = rested(&leg, q(1, 2), q(1, 10_000), q(9, 10), &numeraire);
         assert!(decide_under(&thin) == (None, false));
+    }
+
+    #[test]
+    fn a_binding_budget_prices_its_pool_and_an_idle_one_locks_for_nothing() {
+        // $100 behind a take of ten least fills: the budget is slack, so capital has no rate.
+        let (scoped, bankroll, leg) = one_take(10);
+        let idle = decide_priced(&scoped, &bankroll, &edge(&leg), &BTreeMap::new()).unwrap();
+        assert!(idle.decision.tier == Some(Tier::CredalGrowth));
+        assert!(idle.searches == 1 && idle.rates.is_empty());
+        // The same take with cash for only some of it: the budget binds, the pool is priced at
+        // its shadow price over the lock, and the take that set the price is still the decision.
+        // (Most of the bankroll sits in a pool elsewhere, so it is the budget that stops the
+        // take and not the wealth it risks.)
+        let mut short = bankroll.clone();
+        // Cash for three of the ten.
+        short.pools[0].available_cash = idle.joint.reserved[0][0].mul(&Q::from_u64(3));
+        short.pools.push(PoolAccount {
+            origin: "elsewhere".into(),
+            account: "control".into(),
+            asset: bankroll.numeraire.clone(),
+            available_cash: Q::from_u64(1000),
+            numeraire_rate: Q::one(),
+            maintenance_floor: Q::zero(),
+        });
+        let bound = decide_priced(&scoped, &short, &edge(&leg), &BTreeMap::new()).unwrap();
+        assert!(bound.decision.tier == Some(Tier::CredalGrowth));
+        assert!(bound.decision.units[0].is_positive());
+        assert!(bound.decision.units[0] == Q::from_u64(3));
+        assert!(bound.searches > 1);
+        // The decision was certified at the rates before the raise it caused.
+        assert!(bound.rates.is_empty());
+        let row = bound.joint.pool_rows[0].unwrap();
+        assert!(bound.decision.prices[row].is_positive());
     }
 
     #[test]

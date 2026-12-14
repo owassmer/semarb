@@ -81,6 +81,13 @@ pub struct Joint {
     pub precision: Q,
     /// Alternatives, orders and laws not in the problem, by reason.
     pub refusals: BTreeMap<String, u64>,
+    /// Each pool's budget row among the portfolio rows; `None` where no column draws on it.
+    pub pool_rows: Vec<Option<usize>>,
+    /// Per column, what one unit reserves of each pool.
+    pub reserved: Vec<Vec<Q>>,
+    /// Per column, the seconds until what it locks is released: the latest of its orders'
+    /// releases, each at the world that releases it soonest. `None` where an order states none.
+    pub release: Vec<Option<Q>>,
 }
 
 /// Which certificate a decision to act rests on.
@@ -106,6 +113,9 @@ pub struct Decision {
     pub generated: usize,
     pub rounds: usize,
     pub refusals: BTreeMap<String, u64>,
+    /// The shadow price of every portfolio row at the searched portfolio: the growth one more
+    /// unit of the row's bound would add. Empty where nothing was searched.
+    pub prices: Vec<Q>,
 }
 
 fn positive(q: &Q) -> Result<PosQ, String> {
@@ -731,6 +741,7 @@ pub fn assemble(
         rows.add(r, c, Q::one());
         reserved.push(reservation(bankroll, &column.unit)?);
     }
+    let mut pool_rows: Vec<Option<usize>> = vec![None; bankroll.pools.len()];
     for (k, pool) in bankroll.pools.iter().enumerate() {
         // What working orders already hold is held again by keeping them.
         let mut kept = Q::zero();
@@ -742,6 +753,7 @@ pub fn assemble(
             continue;
         }
         let r = rows.row(headroom);
+        pool_rows[k] = Some(r);
         for (c, debits) in reserved.iter().enumerate() {
             rows.add(r, c, debits[k].clone());
         }
@@ -841,6 +853,7 @@ pub fn assemble(
     };
     let mut scopes = Vec::with_capacity(scoped.menus.len());
     let mut kept: Vec<usize> = Vec::new();
+    let mut release: Vec<Option<Q>> = vec![None; columns.len()];
     for (s, menu) in scoped.menus.iter().enumerate() {
         // A scope with no column and no held claim moves no wealth in any world.
         if on_scope[s].is_empty() && menu.holdings.is_empty() {
@@ -862,14 +875,31 @@ pub fn assemble(
         // Per leg of the scope: its column and the order.
         let mut orders: Vec<(usize, &Leg)> = Vec::new();
         for &c in &on_scope[s] {
+            let mut latest: Option<Q> = Some(Q::zero());
             for leg in &columns[c].unit {
                 let mut cash = Vec::with_capacity(worlds);
+                let mut soonest: Option<Q> = None;
+                let mut stated = true;
                 for w in 0..worlds {
                     cash.push(leg_cash(bankroll, &total, &clock, &menu.domain, w, leg)?);
+                    match leg_release(&clock, &menu.domain, w, leg)? {
+                        Some(seconds) => {
+                            soonest = Some(match soonest {
+                                Some(least) => least.min(&seconds),
+                                None => seconds,
+                            })
+                        }
+                        None => stated = false,
+                    }
                 }
+                latest = match (latest, soonest) {
+                    (Some(a), Some(b)) if stated => Some(a.max(&b)),
+                    (Some(_), Some(_)) | (None, _) | (_, None) => None,
+                };
                 legs.push(FactoredLeg { column: c, cash });
                 orders.push((c, leg));
             }
+            release[c] = latest;
         }
         // What a venue pays a resting order for resting: one more leg of the order's column, set
         // where the reward accrues, with the law that it accrues, unfilled, at least so often.
@@ -1127,6 +1157,9 @@ pub fn assemble(
         bankroll: total,
         precision,
         refusals,
+        pool_rows,
+        reserved,
+        release,
     })
 }
 
@@ -1195,6 +1228,7 @@ pub fn decide(joint: &Joint) -> Result<Decision, String> {
             generated: 0,
             rounds: 0,
             refusals: joint.refusals.clone(),
+            prices: Vec::new(),
         });
     }
     let (r, terms) = resolution(domain, &joint.hold, &joint.precision)?;
@@ -1210,6 +1244,15 @@ pub fn decide(joint: &Joint) -> Result<Decision, String> {
     )
     .map_err(|e| e.to_string())?;
     let units: Vec<Q> = solution.candidate.iter().map(floor_units).collect();
+    // The master's row duals are of the cost it minimises, so a row's price is its negative.
+    let prices: Vec<Q> = solution
+        .proposal
+        .certificate
+        .witness
+        .portfolio_dual
+        .iter()
+        .map(Q::neg)
+        .collect();
     if units == joint.hold {
         return Ok(Decision {
             tier: None,
@@ -1219,6 +1262,7 @@ pub fn decide(joint: &Joint) -> Result<Decision, String> {
             generated: solution.generated.len(),
             rounds: solution.rounds,
             refusals: joint.refusals.clone(),
+            prices,
         });
     }
     let (r_units, terms_units) = resolution(domain, &units, &joint.precision)?;
@@ -1252,7 +1296,129 @@ pub fn decide(joint: &Joint) -> Result<Decision, String> {
         generated: solution.generated.len(),
         rounds: solution.rounds,
         refusals: joint.refusals.clone(),
+        prices,
     })
+}
+
+/// A decision under the rate each pool's capital earns, found with it.
+pub struct Priced {
+    pub joint: Joint,
+    pub decision: Decision,
+    /// The rate, per second, each pool's flows were discounted at in `joint`.
+    pub rates: BTreeMap<(String, Key), Q>,
+    /// The searches made: one, where no pool's budget binds.
+    pub searches: usize,
+}
+
+/// The rate of capital each pool's binding budget implies at a decision: the shadow price of
+/// its budget row (growth per unit of the pool's asset) over the capital-weighted time the
+/// decision's columns lock that pool, in bankroll units. Nothing where the budget does not
+/// bind, where the decision draws nothing on the pool, or where what it draws states no
+/// release.
+fn binding_rates(
+    joint: &Joint,
+    decision: &Decision,
+    bankroll: &BankrollState,
+) -> Result<BTreeMap<(String, Key), Q>, String> {
+    let mut out = BTreeMap::new();
+    for (k, pool) in bankroll.pools.iter().enumerate() {
+        let Some(row) = joint.pool_rows[k] else {
+            continue;
+        };
+        let Some(price) = decision.prices.get(row).filter(|p| p.is_positive()) else {
+            continue;
+        };
+        let mut drawn = Q::zero();
+        let mut drawn_seconds = Q::zero();
+        let mut stated = true;
+        for (c, units) in decision.units.iter().enumerate() {
+            let taken = units.sub(&joint.hold[c]).mul(&joint.reserved[c][k]);
+            if !taken.is_positive() {
+                continue;
+            }
+            match &joint.release[c] {
+                Some(seconds) => {
+                    drawn = drawn.add(&taken);
+                    drawn_seconds = drawn_seconds.add(&taken.mul(seconds));
+                }
+                None => stated = false,
+            }
+        }
+        let (Some(time), true) = (positive_or_none(&drawn_seconds), stated) else {
+            continue;
+        };
+        let Some(per_numeraire) = positive_or_none(&pool.numeraire_rate) else {
+            continue;
+        };
+        // price [growth per asset unit] × bankroll / rate-to-numeraire, over mean lock seconds.
+        let rate = price
+            .mul(&joint.bankroll.to_q())
+            .over(Sign::Pos, &per_numeraire)
+            .mul(&drawn)
+            .over(Sign::Pos, &time);
+        out.insert((pool.origin.clone(), pool.asset.clone()), rate);
+    }
+    Ok(out)
+}
+
+/// Decide at the cut with capital priced by the decision itself.
+///
+/// A dollar has a time value only where a pool's budget binds: then what it is locked in keeps
+/// it from the next use, and the rate it forgoes is the growth its marginal use adds over the
+/// time that use locks it. That rate is the root of Dinkelbach's iteration for the greatest
+/// growth per unit of capital-time: search at the rates in hand (`base`: what the desk's own
+/// decisions have measured, nothing before the first); where the search acts and a pool's
+/// budget binds, raise that pool's rate by its budget's shadow price over the mean time the
+/// decision locks it, and search again. The iteration ends where no budget binds, or where at
+/// the raised rates nothing beats holding or the same units are taken again. The decision is
+/// the last search that acted: at the root an act is worth exactly what it forgoes, so it is
+/// judged against holding at the rates before the last raise, not at the root. A pool whose
+/// budget never binds keeps its base rate, so idle cash locks for nothing.
+pub fn decide_priced(
+    scoped: &Scoped,
+    bankroll: &BankrollState,
+    credal: &CredalSet,
+    base: &BTreeMap<(String, Key), Q>,
+) -> Result<Priced, String> {
+    let mut rates = base.clone();
+    let mut searches = 0usize;
+    let mut acted: Option<Priced> = None;
+    let mut taken: Vec<Vec<Q>> = Vec::new();
+    loop {
+        let joint = assemble(scoped, bankroll, credal, &rates)?;
+        let decision = decide(&joint)?;
+        searches += 1;
+        if decision.tier.is_none() || taken.contains(&decision.units) {
+            return Ok(match acted {
+                Some(mut last) => {
+                    last.searches = searches;
+                    last
+                }
+                None => Priced {
+                    joint,
+                    decision,
+                    rates,
+                    searches,
+                },
+            });
+        }
+        taken.push(decision.units.clone());
+        let raise = binding_rates(&joint, &decision, bankroll)?;
+        let current = Priced {
+            joint,
+            decision,
+            rates: rates.clone(),
+            searches,
+        };
+        if raise.is_empty() {
+            return Ok(current);
+        }
+        for (pool, more) in raise {
+            let slot = rates.entry(pool).or_insert_with(Q::zero);
+            *slot = slot.add(&more);
+        }
+        acted = Some(current);
+    }
 }
 
 /// The orders a decision sends: every column taken at more units than holding keeps, each order
