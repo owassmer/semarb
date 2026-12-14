@@ -25,6 +25,9 @@ UMask=0077
 LimitNOFILE=65536
 LimitCORE=0
 MemoryMax=90%
+# When the machine runs out of memory the kernel takes every follower first (decide states 900);
+# capture is the last process it takes, since killing it drops custody's live boundary.
+OOMScoreAdjust=-900
 ExecStartPre=/bin/sh -c 'rm -f "$$SEMARB_TAPE/stop"'
 EnvironmentFile=/data/operating/config/capture.env
 # The launcher checks the release against its manifest and the sources and mandate against

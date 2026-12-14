@@ -16,6 +16,12 @@ Requires=semarb-capture.service
 # Capture is the desk; what follows or archives it takes the processor only when capture leaves it.
 CPUWeight=100
 Nice=5
+# Capture holds custody and decide follows it, so memory goes the same way: decide's cgroup is
+# bounded, and when the machine runs out the kernel takes decide first. A decide that grows past
+# its bound is killed and restarted on the ring; it never takes the memory capture needs (on
+# 1855Z, decide at 54 GB beside capture's 68 GB got capture OOM-killed instead).
+MemoryMax=30%
+OOMScoreAdjust=900
 UMask=0077
 EnvironmentFile=/data/operating/config/capture.env
 # decide follows capture's ring, which capture makes only once its fold holds the tape (after a

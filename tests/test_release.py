@@ -114,6 +114,16 @@ def test_capture_keeps_its_ops_store_at_the_checkpoint_spacing_the_host_states()
     assert "'--ops-carry', str(host['ops']['carry'])" in release.START
 
 
+def test_the_kernel_takes_decide_before_capture_when_memory_runs_out():
+    """decide's memory is bounded by its own cgroup and it is the kernel's first choice when the
+    machine runs out; capture is its last, so a follower's growth never kills custody."""
+    repo = Path(__file__).resolve().parent.parent
+    desk = (repo / "deploy/systemd/semarb-desk.service").read_text().splitlines()
+    capture = (repo / "deploy/systemd/semarb-capture.service").read_text().splitlines()
+    assert "MemoryMax=30%" in desk and "OOMScoreAdjust=900" in desk
+    assert "MemoryMax=90%" in capture and "OOMScoreAdjust=-900" in capture
+
+
 def test_the_desk_waits_for_the_ring_instead_of_failing_on_it():
     """decide follows a ring capture makes only once its fold holds the tape; its unit waits for
     the ring's path to exist, with no start timeout, before decide runs."""
