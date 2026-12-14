@@ -25,7 +25,7 @@ use super::{
     decision::Comparison,
     history::{Features, Neighbor, Observation, Text, F, TOUCH},
     memory::{Code, CODE},
-    Award, Basis, Example, Intervention, Lesson, Measure, Native, Query, Target,
+    Award, Basis, Cell, Example, Intervention, Lesson, Measure, Native, Query, Quote, Target,
 };
 use crate::number::NUMBER;
 use exact::{
@@ -44,7 +44,7 @@ use std::{
 };
 use view::Stamp;
 
-const MAGIC: &[u8] = b"semarb examples 2\n";
+const MAGIC: &[u8] = b"semarb examples 3\n";
 const COMPLETE: &str = "complete";
 const SEALED: &str = "examples";
 const OPEN: &str = "partial";
@@ -619,6 +619,12 @@ impl Open {
         ] {
             put_opt_f32(out, quote)?;
         }
+        for quote in &o.quotes {
+            put_opt(out, quote.as_ref(), |out, quote| {
+                put_q(out, &quote.price)?;
+                put_q(out, &quote.tick.to_q())
+            })?;
+        }
         for features in [&o.latest, &o.declaration, &o.variance, &o.own] {
             put_floats(out, features.as_slice());
         }
@@ -684,10 +690,15 @@ impl Open {
                 put_float_list(&mut row, &comparison.elapsed)?;
                 put_len(&mut row, comparison.actions)?;
             }
-            Target::Scalar { query, value } => {
+            Target::Scalar { query, value, cell } => {
                 row.push(1);
                 row.extend(self.query(query)?);
                 put_f32(&mut row, *value);
+                put_opt(&mut row, cell.as_ref(), |out, cell| {
+                    put_f32(out, cell.value);
+                    put_opt_f32(out, cell.lo)?;
+                    put_opt_f32(out, cell.hi)
+                })?;
             }
             Target::Fill { query, filled } => {
                 row.push(2);
@@ -776,6 +787,20 @@ fn take_observation(c: &mut Cursor<'_>, texts: &[Tokens]) -> Result<Observation,
     let payout_limit = c.opt(Cursor::f32)?;
     let settlement_scale = c.opt(Cursor::f32)?;
     let reference_scale = c.opt(Cursor::f32)?;
+    let mut quotes = [None, None, None];
+    for slot in &mut quotes {
+        *slot = c.opt(|c| {
+            let price = c.q()?;
+            let tick = match c.q()? {
+                Q::Of {
+                    sign: Sign::Pos,
+                    size,
+                } => size,
+                Q::Zero | Q::Of { .. } => return Err("a quote's step that is not positive".into()),
+            };
+            Ok(Quote { price, tick })
+        })?;
+    }
     let latest: Features = c.floats()?;
     let declaration: Features = c.floats()?;
     let variance: Features = c.floats()?;
@@ -808,6 +833,7 @@ fn take_observation(c: &mut Cursor<'_>, texts: &[Tokens]) -> Result<Observation,
         payout_limit,
         settlement_scale,
         reference_scale,
+        quotes,
         latest: Arc::new(latest),
         neighbors: Arc::new(neighbors),
         statements,
@@ -850,6 +876,13 @@ fn take_row(c: &mut Cursor<'_>, observations: &[Arc<Observation>]) -> Result<Row
         1 => Target::Scalar {
             query: take_query(c, observations)?,
             value: c.f32()?,
+            cell: c.opt(|c| {
+                Ok(Cell {
+                    value: c.f32()?,
+                    lo: c.opt(Cursor::f32)?,
+                    hi: c.opt(Cursor::f32)?,
+                })
+            })?,
         },
         2 => Target::Fill {
             query: take_query(c, observations)?,
@@ -1233,6 +1266,18 @@ mod tests {
             payout_limit: Some(1.),
             settlement_scale: Some(1.),
             reference_scale: None,
+            // A bid of 41 cents on a cent grid, and a print past a 64-bit numerator.
+            quotes: [
+                Some(Quote {
+                    price: Q::from_u64_ratio(Sign::Pos, 41, PosMag::from_u64(100).expect("not zero")),
+                    tick: exact::num::PosQ::unit_fraction(PosMag::from_u64(100).expect("not zero")),
+                }),
+                None,
+                Some(Quote {
+                    price: Q::from_ratio(Sign::Pos, Mag::from_limbs(vec![5, 9]), PosMag::from_u64(7).expect("not zero")),
+                    tick: exact::num::PosQ::unit_fraction(PosMag::from_u64(7).expect("not zero")),
+                }),
+            ],
             latest: Arc::new(features(1.)),
             neighbors: Arc::new(vec![
                 Neighbor {
@@ -1366,6 +1411,11 @@ mod tests {
                 Target::Scalar {
                     query: query(&first, Measure::Bid, None),
                     value: 0.41,
+                    cell: Some(Cell {
+                        value: 0.,
+                        lo: Some(-0.5),
+                        hi: Some(0.5),
+                    }),
                 },
                 None,
             ),
@@ -1377,6 +1427,11 @@ mod tests {
                         Some(order(Basis::TradedThrough)),
                     ),
                     value: 0.47,
+                    cell: Some(Cell {
+                        value: 6.,
+                        lo: Some(5.5),
+                        hi: None,
+                    }),
                 },
                 None,
             ),
@@ -1615,6 +1670,7 @@ mod tests {
                     action: None,
                 },
                 value: 0.,
+                cell: None,
             },
         };
         open.row(&row(&first), None).expect("first");

@@ -162,6 +162,10 @@ pub struct Observation {
     pub settlement_scale: Option<f32>,
     /// Last positive wire quote or print observed for this listing before or at this cut.
     pub reference_scale: Option<f32>,
+    /// The quotes a read of a price is stated from, exactly, each with the venue's step there:
+    /// the bid, the ask and the last print, where they stand (`HORIZONS.md`, section 3). The
+    /// replay states them; the history does not price.
+    pub quotes: [Option<super::Quote>; 3],
     pub(super) latest: Arc<Features>,
     /// Every subject bearing on this observation, each its own token (`NEIGHBORHOOD.md`).
     pub(super) neighbors: Arc<Vec<Neighbor>>,
@@ -968,6 +972,7 @@ impl History {
             payout_limit: None,
             settlement_scale: None,
             reference_scale,
+            quotes: [None, None, None],
             latest: Arc::new(latest),
             neighbors: Arc::new(neighbors),
             statements,

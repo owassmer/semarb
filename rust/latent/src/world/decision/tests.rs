@@ -26,6 +26,7 @@ fn domain() -> Native {
         payout_limit: None,
         settlement_scale: None,
         reference_scale: None,
+        quotes: [None, None, None],
         latest: Arc::new([0.; super::super::history::F]),
         neighbors: Arc::new(Vec::new()),
         statements: Vec::new(),

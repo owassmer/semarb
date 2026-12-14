@@ -1,4 +1,4 @@
-use super::observed::{latency::Routes, Action, ActionId, Emitted, Fold, Kind, Table};
+use super::observed::{latency::Routes, Action, ActionId, Emitted, Fold, Grid, Kind, Table};
 use super::{
     sample::{Draw, Sampler},
     score::{label, Report},
@@ -9,10 +9,11 @@ use latent::world::{Basis, Intervention};
 #[path = "actions.rs"]
 mod actions;
 use exact::name::Agreement;
+use exact::num::{Sign, Q};
 use latent::world::dataset;
 use latent::world::{
-    device, lesson_usable, record_seq, value, Estimate, Example, History, Learned, Lesson,
-    Award, Measure, Native, Observation, Processor, Query, Target, Trainer,
+    device, lesson_usable, record_seq, value, Award, Cell, Estimate, Example, History, Learned,
+    Lesson, Measure, Native, Observation, Processor, Query, Target, Trainer,
 };
 use reading::semantic::egraph::{Allowed, NormativeOutcome};
 use reading::semantic::live::SystemOne;
@@ -44,6 +45,8 @@ struct Pending {
     query: Query,
     estimate: Option<Estimate>,
     table: Option<f32>,
+    /// The grid the read's listing is priced on, as of its issue: its label is a cell of it.
+    grid: Option<Arc<Grid>>,
 }
 #[derive(Default)]
 struct WorkerTotals {
@@ -160,6 +163,8 @@ struct Run {
     sampler: Option<Sampler>,
     /// Next-print reads of drawn observations, by listing: any print of it reveals one.
     next_print_drawn: BTreeMap<(String, Key), Pending>,
+    /// Each listing's grid and last print, which a read of a price is stated from.
+    grids: super::frame::Grids,
     previous: Option<u64>,
     next_book: BTreeMap<(String, Key, u64), [Pending; 2]>,
     next_print: BTreeMap<(String, Key, u64), Pending>,
@@ -418,7 +423,12 @@ impl Run {
         }
         Ok(())
     }
-    fn issue(&mut self, query: Query, table: Option<f32>) -> Result<Pending, String> {
+    fn issue(
+        &mut self,
+        query: Query,
+        table: Option<f32>,
+        grid: Option<Arc<Grid>>,
+    ) -> Result<Pending, String> {
         let test = self
             .report
             .trained_through
@@ -434,10 +444,26 @@ impl Run {
             query,
             estimate,
             table,
+            grid,
         })
     }
-    fn reveal(&mut self, p: Pending, usable: u64, y: Option<f32>) -> Result<(), String> {
-        let Some(y) = y else {
+    /// The cell of its grid a read's value came to, in steps from the read's quote, exactly.
+    fn cell_of(p: &Pending, y: &Q) -> Result<Cell, String> {
+        let (quote, _) = p
+            .query
+            .frame()
+            .ok_or("a read of a price with no quote to state it from")?;
+        let grid = p.grid.as_ref().ok_or("a read of a price on no grid")?;
+        let (lo, hi) = grid.cell(y)?;
+        let steps = |at: &Q| value(&at.sub(&quote.price).over(Sign::Pos, &quote.tick));
+        Ok(Cell {
+            value: steps(y)?,
+            lo: lo.as_ref().map(steps).transpose()?,
+            hi: hi.as_ref().map(steps).transpose()?,
+        })
+    }
+    fn reveal(&mut self, p: Pending, usable: u64, y: Option<&Q>) -> Result<(), String> {
+        let Some(exact) = y else {
             self.report.censored += 1;
             return Ok(());
         };
@@ -447,6 +473,18 @@ impl Run {
         if self.previous.is_some_and(|c| usable <= c) {
             return Ok(());
         }
+        let y = value(exact)?;
+        let cell = if p.query.bounded().is_some() {
+            None
+        } else {
+            match Self::cell_of(&p, exact) {
+                Ok(cell) => Some(cell),
+                Err(why) => {
+                    *self.report.support_errors.entry(why).or_default() += 1;
+                    return Ok(());
+                }
+            }
+        };
         *self.report.targets.entry(label(&p.query)).or_default() += 1;
         if let Some(rows) = &mut self.rows {
             let example = Example {
@@ -454,6 +492,7 @@ impl Run {
                 target: Target::Scalar {
                     query: p.query,
                     value: y,
+                    cell,
                 },
             };
             rows.write(&example, p.table)?;
@@ -463,11 +502,12 @@ impl Run {
                 target: Target::Scalar {
                     query: p.query,
                     value: y,
+                    cell,
                 },
             });
             // Finish the entire transition before closing a minibatch.
         } else if let Some(prediction) = p.estimate {
-            self.report.score(&p.query, prediction, y, p.table)?;
+            self.report.score(&p.query, prediction, y, p.table, cell)?;
         } else {
             self.report.overlap_with_training += 1;
         }
@@ -810,6 +850,7 @@ impl Run {
             .history
             .observe(folded, &self.processor, t.stamp, origin, a, seq)?;
         o.one_in = one_in;
+        o.quotes = self.grids.quotes(folded, origin, a, seq);
         if let Some(listing) = view.listing(a) {
             match self.compiler.compile(view, &listing) {
                 Ok(settlement) => match settlement.law {
@@ -900,23 +941,24 @@ impl Run {
             && view.payout_fix(&draw.listing).is_none()
             && (o.payout_limit.is_some() || o.settlement_scale.is_some())
         {
-            let p = self.issue(q(Measure::Settlement), None)?;
+            let p = self.issue(q(Measure::Settlement), None, None)?;
             self.fixing.insert(id.clone(), p);
         }
         if o.scale().is_none() {
             return Ok(());
         }
+        let grid = self.grids.of(view, &draw.origin, &draw.listing);
         let book = (draw.origin.clone(), id.clone(), stream);
         if !self.next_book.contains_key(&book) {
             let pending = [
-                self.issue(q(Measure::Bid), None)?,
-                self.issue(q(Measure::Ask), None)?,
+                self.issue(q(Measure::Bid), None, grid.clone())?,
+                self.issue(q(Measure::Ask), None, grid.clone())?,
             ];
             self.next_book.insert(book, pending);
         }
         let listing = (draw.origin.clone(), id);
         if !self.next_print_drawn.contains_key(&listing) && o.last_print.is_some() {
-            let p = self.issue(q(Measure::Print), None)?;
+            let p = self.issue(q(Measure::Print), None, grid.clone())?;
             self.next_print_drawn.insert(listing, p);
         }
         Ok(())
@@ -931,6 +973,7 @@ impl Run {
         let view = &folded.view;
         let started = std::time::Instant::now();
         self.snapshots.clear();
+        self.grids.note(t);
         self.history.advance(folded, t)?;
         self.report.history_ns += started.elapsed().as_nanos();
         self.actions(folded, t)?;
@@ -974,6 +1017,7 @@ impl Run {
                                 action: None,
                             },
                             None,
+                            None,
                         )?;
                         self.listing_read.insert(key, pending);
                     }
@@ -1010,13 +1054,13 @@ impl Run {
                     stream.ok_or("missing trade stream")?,
                 );
                 if let Some(p) = self.next_print.remove(&key) {
-                    self.reveal(p, t.cut, Some(value(price)?))?;
+                    self.reveal(p, t.cut, Some(price))?;
                 }
                 if let Some(p) = self
                     .next_print_drawn
                     .remove(&(origin.clone(), scoped_key(listing.id())))
                 {
-                    self.reveal(p, t.cut, Some(value(price)?))?;
+                    self.reveal(p, t.cut, Some(price))?;
                 }
                 prints.insert(key, (listing, value(price)?));
             }
@@ -1041,7 +1085,7 @@ impl Run {
                     .into_iter()
                     .flatten()
                 {
-                    self.reveal(p, t.cut, Some(value(&paid)?))?;
+                    self.reveal(p, t.cut, Some(&paid))?;
                     self.fixed.insert(key.clone());
                 }
                 self.joint_settled(&key, &paid, t.cut)?;
@@ -1075,15 +1119,22 @@ impl Run {
                             None => (None, None),
                         },
                     };
-                    self.reveal(bid, t.cut, best_bid.map(|l| value(&l.price)).transpose()?)?;
-                    self.reveal(ask, t.cut, best_ask.map(|l| value(&l.price)).transpose()?)?;
+                    self.reveal(bid, t.cut, best_bid.as_ref().map(|l| &l.price))?;
+                    self.reveal(ask, t.cut, best_ask.as_ref().map(|l| &l.price))?;
                 }
                 continue;
             }
             let o = self.observation(folded, t, origin, listing, Some(t.cut))?;
             if let Some([bid, ask]) = self.next_book.remove(&key) {
-                self.reveal(bid, t.cut, o.bid)?;
-                self.reveal(ask, t.cut, o.ask)?;
+                let (best_bid, best_ask) = match folded.market.book(origin, listing) {
+                    Some(b) => (b.bids.first(), b.asks.first()),
+                    None => match folded.market.top(origin, listing) {
+                        Some(top) => (top.bids.first(), top.asks.first()),
+                        None => (None, None),
+                    },
+                };
+                self.reveal(bid, t.cut, best_bid.as_ref().map(|l| &l.price))?;
+                self.reveal(ask, t.cut, best_ask.as_ref().map(|l| &l.price))?;
             }
             let q = |measure| Query {
                 observation: o.clone(),
@@ -1097,13 +1148,14 @@ impl Run {
                 && view.payout_fix(listing).is_none()
                 && (o.payout_limit.is_some() || o.settlement_scale.is_some())
             {
-                let p = self.issue(q(Measure::Settlement), None)?;
+                let p = self.issue(q(Measure::Settlement), None, None)?;
                 self.fixing.insert(id.clone(), p);
             }
             if o.scale().is_some() {
+                let grid = self.grids.of(view, origin, listing);
                 let pending = [
-                    self.issue(q(Measure::Bid), None)?,
-                    self.issue(q(Measure::Ask), None)?,
+                    self.issue(q(Measure::Bid), None, grid.clone())?,
+                    self.issue(q(Measure::Ask), None, grid.clone())?,
                 ];
                 self.next_book.insert(key, pending);
             } else if self.exchanges.contains(id) {
@@ -1125,6 +1177,7 @@ impl Run {
             // first from this frame's last, never from another market's quote.
             Arc::make_mut(&mut observation).last_print = Some(price);
             if observation.scale().is_some() {
+                let grid = self.grids.of(view, &key.0, listing);
                 let p = self.issue(
                     Query {
                         observation,
@@ -1133,6 +1186,7 @@ impl Run {
                         action: None,
                     },
                     None,
+                    grid,
                 )?;
                 self.next_print.insert(key, p);
             } else {
@@ -1308,6 +1362,7 @@ pub(super) fn run(options: Options) -> Result<(), String> {
         rows,
         sampler,
         next_print_drawn: BTreeMap::new(),
+        grids: super::frame::Grids::default(),
         next_book: BTreeMap::new(),
         next_print: BTreeMap::new(),
         snapshots: BTreeMap::new(),

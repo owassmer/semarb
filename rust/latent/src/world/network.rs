@@ -1,7 +1,7 @@
 use super::history::{Neighbor, Text, F, TOUCH};
 use super::memory::{Code, Recall, Weights, CODE};
 use crate::subject::SUBJECT_KINDS;
-use super::{Award, Estimate, Measure, Native, Observation, Query, MEASURES, QUERY};
+use super::{Award, Estimate, Law, Measure, Native, Observation, Query, MEASURES, QUERY};
 use crate::number::{count, count_of, float_of_usize, index_of, rational, NUMBER};
 use burn::{
     module::{Module, Param},
@@ -263,20 +263,64 @@ fn pool_texts(reader: &Reader, pool: &Linear, groups: &[&[Text]], device: &Devic
 
 /// What codes a subject's statements: the reader, its pooling and the code map, copied from one
 /// checkpoint's weights (`NEIGHBORHOOD.md`).
+///
+/// Its weights never change, so a text's pooled reading is a function of the text alone: each
+/// distinct text is read once and its pooled vector kept, and a subject's code is the code map of
+/// the mean of its texts' kept vectors, as `pool_texts` averages them. A series states one rules
+/// text for every market of it; it is read once, not once a market.
+/// Each distinct text's pooled reading, by the text's key.
+type Readings = Arc<std::sync::Mutex<BTreeMap<[u8; 32], Arc<[f32; HIDDEN]>>>>;
 #[derive(Clone)]
 pub struct Coder {
     reader: Reader,
     pool: Linear,
     text_code: Linear,
     device: Device,
+    read: Readings,
 }
 impl Coder {
     /// Each group's text code.
     pub(super) fn codes(&self, groups: &[&[Text]]) -> Result<Vec<Code>, String> {
-        let codes = floats(
-            self.text_code
-                .forward(pool_texts(&self.reader, &self.pool, groups, &self.device)?),
-        )?;
+        let mut read = match self.read.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        // The texts not read before, each once.
+        let mut fresh: BTreeMap<[u8; 32], &Text> = BTreeMap::new();
+        for group in groups {
+            for text in group.iter().filter(|text| !text.tokens.is_empty()) {
+                if !read.contains_key(&text.key) {
+                    fresh.entry(text.key).or_insert(text);
+                }
+            }
+        }
+        if !fresh.is_empty() {
+            let alone: Vec<[Text; 1]> = fresh.values().map(|text| [(*text).clone()]).collect();
+            let alone: Vec<&[Text]> = alone.iter().map(|one| one.as_slice()).collect();
+            let vectors = floats(pool_texts(&self.reader, &self.pool, &alone, &self.device)?)?;
+            let (whole, rest) = vectors.as_chunks::<HIDDEN>();
+            if !rest.is_empty() || whole.len() != fresh.len() {
+                return Err("readings of the wrong width".into());
+            }
+            for (key, vector) in fresh.keys().zip(whole) {
+                read.insert(*key, Arc::new(*vector));
+            }
+        }
+        // Each group's mean of its texts' readings; an empty group reads zero.
+        let mut means = vec![0f32; groups.len() * HIDDEN];
+        for (g, group) in groups.iter().enumerate() {
+            let stated: Vec<&Text> = group.iter().filter(|text| !text.tokens.is_empty()).collect();
+            let row = &mut means[g * HIDDEN..(g + 1) * HIDDEN];
+            for text in &stated {
+                let vector = read.get(&text.key).ok_or("a text that was not read")?;
+                for (slot, x) in row.iter_mut().zip(vector.iter()) {
+                    *slot += x / float_of_usize(stated.len());
+                }
+            }
+        }
+        drop(read);
+        let means = Tensor::<2>::from_data(TensorData::new(means, [groups.len(), HIDDEN]), &self.device);
+        let codes = floats(self.text_code.forward(means))?;
         let (whole, rest) = codes.as_chunks::<CODE>();
         if !rest.is_empty() || whole.len() != groups.len() {
             return Err("codes of the wrong width".into());
@@ -427,7 +471,7 @@ impl World {
             intervention: linear(F, width, d),
             query: linear(QUERY, width, d),
             combine: linear(2 * width, width, d),
-            output: linear(width, 9, d),
+            output: linear(width, 10, d),
             award: linear(8, width, d),
             term: linear(4, width, d),
             member: linear(width * 2, width, d),
@@ -616,6 +660,7 @@ impl World {
             pool: self.pool.clone(),
             text_code: self.text_code.clone(),
             device: self.device(),
+            read: Arc::default(),
         }
     }
     pub fn state(&self, rows: &[&Observation]) -> Result<Tensor<2>, String> {
@@ -724,8 +769,10 @@ impl World {
             + share.neg().add_scalar(1.) * column(second))
             * column(both)
             + first * column(sole);
-        let odds = y.clone().narrow(1, 6, 1) + anchor.clone() * on_odds.clone();
-        let location = y.clone().narrow(1, 0, 1) + anchor * on_odds.neg().add_scalar(1.);
+        let odds = y.clone().narrow(1, 6, 1) + anchor * on_odds;
+        // A read of a price is located in its frame: steps of the venue's grid from its quote
+        // (`Query::frame`), where staying put is zero.
+        let location = y.clone().narrow(1, 0, 1);
         let measure_idx: Vec<i64> = qs.iter().map(|q| index_of(q.measure.index())).collect();
         let base_df = self
             .tail_df
@@ -735,10 +782,11 @@ impl World {
                 Tensor::<1, Int>::from_data(TensorData::new(measure_idx, [qs.len()]), &d),
             )
             .reshape([qs.len(), 1]);
-        // Positive learned Student-t degrees of freedom over (0, inf) with no variance floor.
-        let nu = softplus(base_df + y.clone().narrow(1, 7, 1)).add_scalar(f32::EPSILON);
-        // Columns: [0] standardized location, [1] log Student-t scale, [2..5] fill logits,
-        // [5] partial-fill mean fraction, [6] bounded settlement log-odds, [7] learned df (>0).
+        // The learned tail index over (0, inf): no variance floor.
+        let alpha = softplus(base_df + y.clone().narrow(1, 7, 1)).add_scalar(f32::EPSILON);
+        // Columns: [0] location in the read's frame, [1] log scale in it, [2..5] fill logits,
+        // [5] partial-fill mean fraction, [6] bounded settlement log-odds, [7] tail index (>0),
+        // [8] the logit of the chance a price stays at its own quote.
         Ok(Tensor::cat(
             vec![
                 location,
@@ -747,9 +795,10 @@ impl World {
                     .add_scalar(f32::EPSILON)
                     .log(),
                 y.clone().narrow(1, 2, 3),
-                sigmoid(y.narrow(1, 5, 1)),
+                sigmoid(y.clone().narrow(1, 5, 1)),
                 odds,
-                nu,
+                alpha,
+                y.narrow(1, 9, 1),
             ],
             1,
         ))
@@ -793,7 +842,7 @@ impl World {
     ) -> Result<Vec<Estimate>, String> {
         let raw = floats(self.forward(qs, prepared)?)?;
         qs.iter()
-            .zip(raw.as_chunks::<8>().0)
+            .zip(raw.as_chunks::<9>().0)
             .map(|(q, x)| {
                 if q.measure == Measure::Fill {
                     let max = x[2].max(x[3]).max(x[4]);
@@ -802,42 +851,56 @@ impl World {
                     let p = weights.map(|y| y / sum);
                     let mean = p[2] + p[1] * x[5];
                     // Midpoint of partial interval is not assumed: x[5] is learned.
-                    Ok(Estimate {
-                        mean,
-                        deviation: (p[2] + p[1] * x[5] * x[5] - mean * mean).max(0.).sqrt(),
+                    return Ok(Estimate {
+                        mean: f64::from(mean),
+                        deviation: f64::from((p[2] + p[1] * x[5] * x[5] - mean * mean).max(0.).sqrt()),
                         df: None,
                         fill: Some(p),
-                    })
-                } else {
-                    let scale = q.scale()?;
-                    let mut mean = x[0] * scale;
-                    let (deviation, df) = if let Some(full) = q.bounded() {
-                        let prob = if x[6] >= 0. {
-                            1. / (1. + (-x[6]).exp())
-                        } else {
-                            let e = x[6].exp();
-                            e / (1. + e)
-                        };
-                        mean = full * prob;
-                        (x[1].exp() * scale, None)
+                        law: None,
+                    });
+                }
+                if let Some(full) = q.bounded() {
+                    let prob = if x[6] >= 0. {
+                        1. / (1. + (-x[6]).exp())
                     } else {
-                        // Student-t scale parameter sigma = exp(x[1]) * scale, well-defined
-                        // and finite for every learned df > 0.
-                        (x[1].exp() * scale, Some(x[7]))
+                        let e = x[6].exp();
+                        e / (1. + e)
                     };
-                    if !mean.is_finite()
-                        || !deviation.is_finite()
-                        || df.is_some_and(|v| !v.is_finite() || v <= 0.)
-                    {
+                    let mean = full * prob;
+                    if !mean.is_finite() {
                         return Err("nonfinite response".into());
                     }
-                    Ok(Estimate {
-                        mean,
-                        deviation,
-                        df,
+                    return Ok(Estimate {
+                        mean: f64::from(mean),
+                        deviation: f64::from(full * (prob * (1. - prob)).sqrt()),
+                        df: None,
                         fill: None,
-                    })
+                        law: None,
+                    });
                 }
+                // A read of a price: a law over its grid, in steps from its quote.
+                let (quote, own) = q.frame().ok_or("a read of a value that is not a quoted price")?;
+                let law = Law {
+                    location: x[0],
+                    log_scale: x[1],
+                    alpha: x[7],
+                    stays: own.then_some(x[8]),
+                };
+                if !law.location.is_finite()
+                    || !law.log_scale.is_finite()
+                    || !law.alpha.is_finite()
+                    || law.alpha <= 0.
+                {
+                    return Err("nonfinite response".into());
+                }
+                let tick = f64::from(super::history::value(&quote.tick.to_q())?);
+                Ok(Estimate {
+                    mean: f64::from(super::history::value(&quote.price)?) + f64::from(law.location) * tick,
+                    deviation: f64::from(law.log_scale).exp() * tick,
+                    df: Some(law.alpha),
+                    fill: None,
+                    law: Some(law),
+                })
             })
             .collect()
     }

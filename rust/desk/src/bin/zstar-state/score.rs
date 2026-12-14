@@ -1,7 +1,8 @@
 //! The denominator belongs to a question at its actual evidence cut. Score
 //! only reads made before the observation; give paired errors on identical
 //! populations, rather than comparing a selective baseline to the full model.
-use latent::world::{Estimate, Measure, Query};
+use latent::world::{tick, Cell, Estimate, Measure, Query};
+use sha2::{Digest, Sha256};
 use serde::Serialize;
 use std::collections::BTreeMap;
 #[derive(Default, Serialize)]
@@ -22,18 +23,17 @@ impl Pair {
 #[derive(Default, Serialize)]
 pub struct Score {
     observed: u64,
-    sum_squared_error: f64,
-    sum_absolute_error: f64,
-    sum_negative_log_density: f64,
-    within_one_sigma: u64,
-    df_count: u64,
-    df_sum: f64,
-    df_min: Option<f64>,
-    df_max: Option<f64>,
-    heavy_tail_count: u64,
-    /// The model beside each side of the quote the read is anchored on, on identical
-    /// populations: the read's own side first, and a settlement's ask second.
-    market: [Pair; 2],
+    /// Reads of a price: how many, the summed negative log mass of the cell of the venue's grid
+    /// each came to (`latent::world::tick`, at least zero), a randomized probability integral
+    /// transform's histogram in tenths (flat where the law is calibrated), the model's squared
+    /// error in steps of the grid beside the quote's own (zero steps from itself), and the tail
+    /// index's range.
+    cells: u64,
+    cell_nll: f64,
+    pit: [u64; 10],
+    in_steps: Pair,
+    alpha_min: Option<f64>,
+    alpha_max: Option<f64>,
     bounded_mean: [Pair; 2],
     bounded_n: u64,
     bounded_sum_squared_error: f64,
@@ -147,23 +147,17 @@ impl Report {
         p: Estimate,
         y: f32,
         table: Option<f32>,
+        cell: Option<Cell>,
     ) -> Result<(), String> {
         let s = self.test.entry(label(q)).or_default();
         let target = f64::from(y);
-        let mean = f64::from(p.mean);
-        let err = target - mean;
-        if !target.is_finite() || !mean.is_finite() {
+        if !target.is_finite() || !p.mean.is_finite() {
             return Err("nonfinite score".into());
         }
         s.observed += 1;
-        s.sum_absolute_error += err.abs();
-        s.sum_squared_error += err * err;
-        let anchors = q.anchors();
-        for (pair, anchor) in s.market.iter_mut().zip(anchors) {
-            pair.add(target, mean, anchor);
-        }
         if let Some(full) = q.bounded() {
-            let p = (mean / f64::from(full)).clamp(f64::EPSILON, 1. - f64::EPSILON);
+            let anchors = q.anchors();
+            let p = (p.mean / f64::from(full)).clamp(f64::EPSILON, 1. - f64::EPSILON);
             let normalized = target / f64::from(full);
             if !(0.0..=1.0).contains(&normalized) {
                 return Err("observed fix outside declared support".into());
@@ -174,9 +168,10 @@ impl Report {
             for (pair, anchor) in s.bounded_mean.iter_mut().zip(anchors) {
                 pair.add(normalized, p, anchor.map(|c| c / full));
             }
+            return Ok(());
         }
-        s.table.add(target, mean, table);
         if let Some(probs) = p.fill {
+            s.table.add(target, p.mean, table);
             let class = if y == 0. {
                 0
             } else if y == 1. {
@@ -188,45 +183,80 @@ impl Report {
             for (i, mass) in probs.iter().enumerate() {
                 s.fill_brier += (f64::from(*mass) - f64::from(i == class)).powi(2);
             }
-        } else if q.bounded().is_none() {
-            // Exact proper Student-t(nu) negative log-density over all nu > 0 using the
-            // model's own predicted degrees of freedom and scale parameter sigma.
-            let nu = f64::from(p.df.ok_or("continuous estimate missing degrees of freedom")?);
-            let sigma = f64::from(p.deviation);
-            if !nu.is_finite() || nu <= 0.0 || !sigma.is_finite() || sigma <= 0.0 {
-                return Err("invalid Student-t parameters".into());
-            }
-            let z = err / sigma;
-            let norm_const = ln_gamma_f64(0.5 * nu) - ln_gamma_f64(0.5 * (nu + 1.0))
-                + 0.5 * (std::f64::consts::PI * nu).ln();
-            s.sum_negative_log_density +=
-                norm_const + sigma.ln() + 0.5 * (nu + 1.0) * (z * z / nu).ln_1p();
-            s.within_one_sigma += u64::from(err.abs() <= sigma);
-            s.df_count += 1;
-            s.df_sum += nu;
-            s.df_min = Some(match s.df_min {
-                Some(v) => v.min(nu),
-                None => nu,
-            });
-            s.df_max = Some(match s.df_max {
-                Some(v) => v.max(nu),
-                None => nu,
-            });
-            // classified(objective_output): Student-t(nu) variance diverges iff nu <= 2
-            s.heavy_tail_count += u64::from(nu <= 2.0);
+            return Ok(());
         }
+        // A read of a price, in its frame: steps of the grid from its quote.
+        let law = p.law.ok_or("a read of a price with no law")?;
+        let cell = cell.ok_or("a read of a price with no cell of its grid")?;
+        let (location, log_scale, alpha) = (
+            f64::from(law.location),
+            f64::from(law.log_scale),
+            f64::from(law.alpha),
+        );
+        let grid = tick::Cell {
+            lo: cell.lo.map(f64::from),
+            hi: cell.hi.map(f64::from),
+        };
+        let stayed = cell.value == 0.;
+        let hurdle = law.stays.map(|logit| tick::Hurdle {
+            logit: f64::from(logit),
+            at_anchor: stayed,
+        });
+        s.cells += 1;
+        s.cell_nll += tick::cell_nll_f64(grid, location, log_scale, alpha, hurdle)?;
+        let relation = if stayed {
+            tick::AnchorCell::Same
+        } else if cell.value > 0. {
+            tick::AnchorCell::Below
+        } else {
+            tick::AnchorCell::Above
+        };
+        let (p_lo, p_hi) = tick::pit_interval_f64(
+            grid,
+            location,
+            log_scale,
+            alpha,
+            law.stays.map(|logit| (f64::from(logit), relation)),
+        )?;
+        // The randomizing draw: a digest of the read, so a rerun scores alike.
+        let mut h = Sha256::new();
+        h.update(q.observation.cut.to_le_bytes());
+        h.update(label(q).as_bytes());
+        h.update(y.to_bits().to_le_bytes());
+        let d: [u8; 32] = h.finalize().into();
+        let pit = tick::randomized_pit_f64(p_lo, p_hi, draw(&d))?;
+        let bins = u32::try_from(s.pit.len()).map_err(|_| "a histogram's width")?;
+        let bin = (1..bins)
+            .filter(|k| pit >= f64::from(*k) / f64::from(bins))
+            .count();
+        if let Some(slot) = s.pit.get_mut(bin) {
+            *slot += 1;
+        }
+        let value = f64::from(cell.value);
+        if law.stays.is_some() {
+            s.in_steps.n += 1;
+            s.in_steps.model_sse += (value - location).powi(2);
+            s.in_steps.reference_sse += value.powi(2);
+        }
+        s.alpha_min = Some(match s.alpha_min {
+            Some(a) => a.min(alpha),
+            None => alpha,
+        });
+        s.alpha_max = Some(match s.alpha_max {
+            Some(a) => a.max(alpha),
+            None => alpha,
+        });
         Ok(())
     }
 }
 
-fn ln_gamma_f64(x: f64) -> f64 {
-    let z = x + 3.0;
-    let inv = 1.0 / z;
-    let inv2 = inv * inv;
-    let inv3 = inv2 * inv;
-    let inv5 = inv3 * inv2;
-    let stirling = (z - 0.5) * z.ln() - z + 0.5 * std::f64::consts::TAU.ln() + inv / 12.0
-        - inv3 / 360.0
-        + inv5 / 1260.0;
-    stirling - x.ln() - (x + 1.0).ln() - (x + 2.0).ln()
+/// A draw in [0, 1) from a digest's first 53 bits, exactly representable, so a rerun draws alike.
+fn draw(d: &[u8; 32]) -> f64 {
+    // classified(wire_fact): two bytes and the low 5 bits of a third: the 21 bits above the low word
+    let high = u32::from_le_bytes([d[0], d[1], d[2] & 0x1f, 0]);
+    let low = u32::from_le_bytes([d[4], d[5], d[6], d[7]]);
+    // The fraction (high · 2^32 + low) / 2^53, each power the range of the word it places.
+    let word = f64::from(u32::MAX) + 1.;
+    let top = f64::from(u32::from_le_bytes([0xff, 0xff, 0x1f, 0])) + 1.;
+    (f64::from(high) * word + f64::from(low)) / (top * word)
 }

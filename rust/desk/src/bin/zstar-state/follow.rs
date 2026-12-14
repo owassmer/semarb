@@ -294,6 +294,8 @@ struct FollowState {
     fixing_seen: BTreeSet<Key>,
     exchanges: BTreeSet<Key>,
     snapshots: BTreeMap<(String, Key, Option<u64>), Arc<Observation>>,
+    /// Each listing's grid and last print, which a read of a price is stated from.
+    grids: super::frame::Grids,
 }
 
 impl FollowState {
@@ -317,6 +319,7 @@ impl FollowState {
             listing,
             book_seq,
         )?;
+        obs.quotes = self.grids.quotes(folded, origin, listing, book_seq);
         let view = &folded.view;
         if let Some(resolved) = view.listing(listing) {
             match self.compiler.compile(view, &resolved) {
@@ -355,6 +358,7 @@ impl FollowState {
         if applied.outcome.decode_error.is_some() {
             self.report.decode_errors += 1;
         }
+        self.grids.note(t);
         if cut <= self.report.trained_through {
             return Ok(cut);
         }
@@ -620,6 +624,7 @@ pub(super) fn run(options: FollowOptions) -> Result<(), String> {
         fixing_seen: BTreeSet::new(),
         exchanges: BTreeSet::new(),
         snapshots: BTreeMap::new(),
+        grids: super::frame::Grids::default(),
     };
 
     // The follower sleeps on the ring's own wake word and is woken by each published step. It

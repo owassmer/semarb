@@ -21,53 +21,6 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-/// Differentiable `ln Gamma(x)` for all `x > 0` via the exact +3 recurrence
-/// `ln Gamma(x) = ln Gamma(x+3) - ln(x) - ln(x+1) - ln(x+2)` and 3-term Stirling series
-/// (`z = x + 3 > 3`, max error `< 3e-7`, matching `f32` precision over all `nu > 0`).
-pub(super) fn ln_gamma_pos(x: Tensor<2>) -> Tensor<2> {
-    let z = x.clone().add_scalar(3.0);
-    let inv = z.clone().recip();
-    let inv2 = inv.clone().mul(inv.clone());
-    let inv3 = inv2.clone().mul(inv.clone());
-    let inv5 = inv3.clone().mul(inv2);
-    let stirling = z
-        .clone()
-        .sub_scalar(0.5)
-        .mul(z.clone().log())
-        .sub(z)
-        .add_scalar(0.5 * std::f32::consts::TAU.ln())
-        .add(inv.mul_scalar(1.0 / 12.0))
-        .sub(inv3.mul_scalar(1.0 / 360.0))
-        .add(inv5.mul_scalar(1.0 / 1260.0));
-    stirling
-        .sub(x.clone().log())
-        .sub(x.clone().add_scalar(1.0).log())
-        .sub(x.add_scalar(2.0).log())
-}
-
-/// Exact Student-t negative log-density for arbitrary positive degrees of freedom `nu > 0`.
-pub(super) fn student_t_nll(
-    mu: Tensor<2>,
-    log_sigma: Tensor<2>,
-    nu: Tensor<2>,
-    truth: Tensor<2>,
-) -> Tensor<2> {
-    let half_nu = nu.clone().mul_scalar(0.5);
-    let half_nu_p1 = half_nu.clone().add_scalar(0.5);
-    let norm_const = ln_gamma_pos(half_nu)
-        .sub(ln_gamma_pos(half_nu_p1.clone()))
-        .add(
-            nu.clone()
-                .mul_scalar(std::f32::consts::PI)
-                .log()
-                .mul_scalar(0.5),
-        );
-    let z = (mu - truth) / log_sigma.clone().exp();
-    norm_const
-        .add(log_sigma)
-        .add(half_nu_p1.mul(z.square().div(nu).log1p()))
-}
-
 pub struct Example {
     pub usable: u64,
     pub target: Target,
@@ -354,6 +307,7 @@ impl Trainer {
         let mut queries = Vec::new();
         let mut values = Vec::new();
         let mut fill = Vec::new();
+        let mut cells: Vec<Option<(super::Cell, bool)>> = Vec::new();
         let mut groups = std::collections::HashMap::new();
         let mut native = Vec::new();
         let mut lessons: Vec<&Arc<Lesson>> = Vec::new();
@@ -378,23 +332,37 @@ impl Trainer {
                         native.push((domain, compatible));
                     }
                 }
-                Target::Scalar { query, value: y } => {
+                Target::Scalar { query, value: y, cell } => {
                     if query.measure == Measure::Fill {
                         return Err("fill requires a quantity observation".into());
                     }
-                    let mut y = *y;
                     if let Some(full) = query.bounded() {
-                        if !(0.0..=full).contains(&y) {
+                        if !(0.0..=full).contains(y) {
                             return Err("fix outside registered support".into());
                         }
+                        let y = *y / query.scale()?;
+                        if !y.is_finite() {
+                            return Err("invalid scalar label".into());
+                        }
+                        queries.push(query);
+                        values.push(y);
+                        fill.push(None);
+                        cells.push(None);
+                    } else {
+                        // A read of a price is the mass of the cell of the venue's grid it came to,
+                        // in steps from its quote (`HORIZONS.md`, section 3).
+                        let cell = cell.ok_or("a read of a price with no cell of its grid")?;
+                        let (_, own) = query
+                            .frame()
+                            .ok_or("a read of a price with no quote to state it from")?;
+                        if !cell.value.is_finite() {
+                            return Err("invalid scalar label".into());
+                        }
+                        queries.push(query);
+                        values.push(cell.value);
+                        fill.push(None);
+                        cells.push(Some((cell, own)));
                     }
-                    y /= query.scale()?;
-                    if !y.is_finite() {
-                        return Err("invalid scalar label".into());
-                    }
-                    queries.push(query);
-                    values.push(y);
-                    fill.push(None);
                 }
                 Target::Fill { query, filled } => {
                     let size = &query.action.as_ref().ok_or("fill without action")?.quantity;
@@ -415,6 +383,7 @@ impl Trainer {
                     queries.push(query);
                     values.push(value(filled)? / value(size)?);
                     fill.push(Some(class));
+                    cells.push(None);
                 }
             }
         }
@@ -525,17 +494,61 @@ impl Trainer {
             let column =
                 |x: Vec<f32>| Tensor::<2>::from_data(TensorData::new(x, [n, 1]), &self.device);
             let truth = column(values);
-            let scale = output.clone().narrow(1, 1, 1);
-            // Continuous targets use exact proper Student-t(nu) NLL with learned
-            // degrees of freedom nu > 0 (no finite-variance floor). Bounded settlement
-            // awards in [0, 1] use exact numerically stable Bernoulli log-loss on logits.
+            // A read of a price scores the mass of its cell (`tick.rs`), at least zero; a bounded
+            // settlement award in [0, 1] scores its Bernoulli log-loss on logits. A row of
+            // neither stands open on both sides, mass one, and weighs nothing here.
             let mask = column(bounded);
-            let nu = output.clone().narrow(1, 7, 1);
-            let t_nll = student_t_nll(output.clone().narrow(1, 0, 1), scale, nu, truth.clone());
+            let side = |edge: Option<f32>| match edge {
+                Some(at) => (at, 1.),
+                None => (0., 0.),
+            };
+            let (mut lo, mut has_lo, mut hi, mut has_hi) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            let (mut quoted, mut stayed) = (Vec::new(), Vec::new());
+            for read in &cells {
+                let (cell, own) = match read {
+                    Some((cell, own)) => (*cell, *own),
+                    None => (
+                        super::Cell {
+                            value: 0.,
+                            lo: None,
+                            hi: None,
+                        },
+                        false,
+                    ),
+                };
+                let (l, open_l) = side(cell.lo);
+                let (h, open_h) = side(cell.hi);
+                // An open side's edge stands one step past the other so the masked branch is finite.
+                lo.push(if open_l > 0. { l } else { h - 1. });
+                hi.push(if open_h > 0. { h } else { l + 1. });
+                has_lo.push(open_l);
+                has_hi.push(open_h);
+                quoted.push(f32::from(own));
+                stayed.push(f32::from(cell.value == 0.));
+            }
+            let grid = super::tick::CellTensors {
+                lo: column(lo),
+                hi: column(hi),
+                has_lo: column(has_lo),
+                has_hi: column(has_hi),
+            };
+            let stays = super::tick::HurdleTensors {
+                logit: output.clone().narrow(1, 8, 1),
+                has_anchor: column(quoted),
+                at_anchor: column(stayed),
+            };
+            let cell_nll = super::tick::cell_nll(
+                &grid,
+                output.clone().narrow(1, 0, 1),
+                output.clone().narrow(1, 1, 1),
+                output.clone().narrow(1, 7, 1),
+                Some(&stays),
+            );
             let odds = output.clone().narrow(1, 6, 1);
             let bce = odds.clone().clamp_min(0.) - truth.clone() * odds.clone()
                 + odds.abs().neg().exp().log1p();
-            let density = (t_nll * mask.clone().neg().add_scalar(1.) + bce * mask) * column(scalar);
+            let density =
+                (cell_nll * mask.clone().neg().add_scalar(1.) + bce * mask) * column(scalar);
             let class = log_softmax(output.clone().narrow(1, 2, 3), 1)
                 * Tensor::<2>::from_data(TensorData::new(bins, [n, 3]), &self.device);
             let fraction = (output.narrow(1, 5, 1) - truth).square() * column(partial);
@@ -790,72 +803,5 @@ mod tests {
         assert_eq!(families.len(), 2);
         let mut fresh = std::collections::HashMap::new();
         assert!(trial_weights(&[(0u8, 'A', 0u64)], &mut fresh).is_err());
-    }
-
-    /// Differentiable `ln_gamma_pos` and `student_t_nll` must match exact analytical values
-    /// and finite-difference gradients across both infinite-variance (`nu <= 2`) and finite-variance
-    /// regimes (`nu > 2`).
-    #[test]
-    fn student_t_nll_and_ln_gamma_match_exact_values_and_gradients() {
-        let d = Device::flex().autodiff();
-        // Exact checks: Gamma(0.5)=sqrt(pi), Gamma(1)=1, Gamma(2)=1, Gamma(2.5)=3*sqrt(pi)/4, Gamma(5)=24.
-        let xs = [0.5f32, 1.0, 2.0, 2.5, 5.0];
-        let expected = [
-            std::f32::consts::PI.sqrt().ln(),
-            0.0,
-            0.0,
-            (0.75 * std::f32::consts::PI.sqrt()).ln(),
-            24.0f32.ln(),
-        ];
-        let got = floats(ln_gamma_pos(Tensor::from_data(
-            TensorData::new(xs.to_vec(), [xs.len(), 1]),
-            &d,
-        )))
-        .expect("ln_gamma");
-        for ((x, g), e) in xs.iter().zip(&got).zip(&expected) {
-            assert!((g - e).abs() < 1e-5, "x={x}: got {g}, expected {e}");
-        }
-
-        // Exact Student-t(nu=1, Cauchy) NLL at z=2, sigma=1: ln(pi) + ln(1 + 4) = ln(5*pi).
-        let nll_cauchy = floats(student_t_nll(
-            Tensor::from_data(TensorData::new(vec![0.0f32], [1, 1]), &d),
-            Tensor::from_data(TensorData::new(vec![0.0f32], [1, 1]), &d),
-            Tensor::from_data(TensorData::new(vec![1.0f32], [1, 1]), &d),
-            Tensor::from_data(TensorData::new(vec![2.0f32], [1, 1]), &d),
-        ))
-        .expect("cauchy")[0];
-        assert!(
-            (nll_cauchy - (5.0 * std::f32::consts::PI).ln()).abs() < 1e-5,
-            "cauchy nll mismatch: {nll_cauchy}"
-        );
-
-        // Verify analytical gradient d(NLL)/d(nu) at both nu=0.8 (infinite variance) and nu=5.0.
-        for nu_val in [0.8f32, 5.0f32] {
-            let nu_t =
-                Tensor::<2>::from_data(TensorData::new(vec![nu_val], [1, 1]), &d).require_grad();
-            let loss = student_t_nll(
-                Tensor::from_data(TensorData::new(vec![0.2f32], [1, 1]), &d),
-                Tensor::from_data(TensorData::new(vec![-0.3f32], [1, 1]), &d),
-                nu_t.clone(),
-                Tensor::from_data(TensorData::new(vec![3.5f32], [1, 1]), &d),
-            );
-            let grads = loss.backward();
-            let analytic = floats(nu_t.grad(&grads).expect("nu grad")).expect("vec")[0];
-            let eps = 1e-3f32;
-            let eval = |v: f32| {
-                floats(student_t_nll(
-                    Tensor::from_data(TensorData::new(vec![0.2f32], [1, 1]), &d),
-                    Tensor::from_data(TensorData::new(vec![-0.3f32], [1, 1]), &d),
-                    Tensor::from_data(TensorData::new(vec![v], [1, 1]), &d),
-                    Tensor::from_data(TensorData::new(vec![3.5f32], [1, 1]), &d),
-                ))
-                .expect("eval")[0]
-            };
-            let fd = (eval(nu_val + eps) - eval(nu_val - eps)) / (2.0 * eps);
-            assert!(
-                (analytic - fd).abs() < 1e-3,
-                "nu={nu_val}: analytic={analytic}, fd={fd}"
-            );
-        }
     }
 }

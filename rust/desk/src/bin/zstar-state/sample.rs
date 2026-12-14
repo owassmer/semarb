@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use view::{scoped_key, Event, Key, Op, Transition};
 
-// classified(unit_conversion): nanoseconds in an hour, the unit budgets are stated per
+// classified(wire_fact): nanoseconds in an hour, the unit budgets are stated per
 const HOUR_NS: u128 = 3_600_000_000_000;
 
 /// One draw: a book to read, at a horizon, with its chance.

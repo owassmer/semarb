@@ -3,6 +3,8 @@
 use desk::markout as observed;
 #[path = "zstar-state/fit.rs"]
 mod fit;
+#[path = "zstar-state/frame.rs"]
+mod frame;
 #[path = "zstar-state/follow.rs"]
 mod follow;
 #[path = "zstar-state/replay.rs"]
@@ -310,6 +312,8 @@ fn census(dir: &std::path::Path) -> Result<(), String> {
         /// Reads of a quoted price whose read stated a quote: rows, and those whose label is it.
         quoted: u64,
         at_quote: u64,
+        /// Reads of a price whose cell of the venue's grid the set holds.
+        on_grid: u64,
         /// Fills: none, part, all of the order.
         filled: [u64; 3],
     }
@@ -328,11 +332,12 @@ fn census(dir: &std::path::Path) -> Result<(), String> {
             kind.rows += 1;
             kind.with_table += u64::from(row.table.is_some());
             match &row.example.target {
-                Target::Scalar { query, value } => {
+                Target::Scalar { query, value, cell } => {
                     if let [Some(quote), None] = query.anchors() {
                         kind.quoted += 1;
                         kind.at_quote += u64::from(value.total_cmp(&quote) == Ordering::Equal);
                     }
+                    kind.on_grid += u64::from(cell.is_some());
                 }
                 Target::Fill { query, filled } => {
                     let order = &query.action.as_ref().ok_or("a fill without its order")?.quantity;

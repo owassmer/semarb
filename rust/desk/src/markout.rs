@@ -29,7 +29,7 @@ pub use table::{Cell, Table};
 use cash::Venue;
 use exact::{
     name::Agreement,
-    num::{Cmp, PosQ, Q},
+    num::{Cmp, Mag, PosMag, PosQ, Sign, Q},
     schema::{BookExtent, BookLevel, Side},
 };
 use intake::{admission::LimitMode, order_wire::format_ratio};
@@ -703,6 +703,110 @@ fn print_digest(origin: &str, listing: &Key, trade_id: &str) -> PrintId {
     field(&mut h, &listing.1);
     field(&mut h, trade_id.as_bytes());
     h.finalize()
+}
+
+/// The grid a listing's prices and balances stand on, as the panel prices orders on it: the step
+/// every price is held to, band by band where the venue states bands; the award a bounded claim
+/// pays, which no price reaches; and the step a balance moves by, where the venue's terms resolve.
+#[derive(Clone)]
+pub struct Grid {
+    pub tick: PosQ,
+    pub bands: Vec<view::terms::PriceBand>,
+    pub cap: Option<Q>,
+    pub balance: Option<PosQ>,
+}
+impl Grid {
+    /// The grid `agreement` is priced on at `origin`, as the panel resolves it.
+    pub fn of(view: &View, origin: &str, agreement: &Agreement) -> Result<Grid, String> {
+        let (venue, _, tick, _, _) = Fold::venue(view, origin, agreement)?;
+        let terms = match &venue {
+            Ok(Venue::Claim(terms) | Venue::Delivery(terms, _)) => Some(terms),
+            Err(_) => None,
+        };
+        Ok(Grid {
+            tick,
+            bands: match terms {
+                Some(terms) => terms.price_bands.clone(),
+                None => Vec::new(),
+            },
+            cap: terms
+                .filter(|terms| terms.is_binary)
+                .and_then(|terms| terms.full_payout.clone()),
+            balance: terms.map(|terms| terms.balance_grid.clone()),
+        })
+    }
+    /// The step a price at `price` is held to: its band's, or the listing's tick where it states
+    /// no bands. None off every band.
+    pub fn step_at(&self, price: &Q) -> Option<PosQ> {
+        if self.bands.is_empty() {
+            return Some(self.tick.clone());
+        }
+        self.bands
+            .iter()
+            .find(|band| {
+                band.start.compare(price) != Cmp::Greater && price.compare(&band.end) != Cmp::Greater
+            })
+            .map(|band| band.step.clone())
+    }
+    /// The cell of the grid a price stands at: from the midpoint to the grid's point below it to
+    /// the midpoint to its point above, each side open where the grid ends there. A price is a
+    /// positive multiple of its step, within its band, and below a bounded claim's award; one that
+    /// is not is refused, so a grid that changed under a read cannot pass a price off it.
+    pub fn cell(&self, price: &Q) -> Result<(Option<Q>, Option<Q>), String> {
+        let whole = |from: &Q, step: &PosQ| {
+            match price.sub(from).over(Sign::Pos, step) {
+                Q::Zero => true,
+                Q::Of { sign: Sign::Pos, size } => size.denom().is_one(),
+                Q::Of { sign: Sign::Neg, .. } => false,
+            }
+        };
+        let (below, above) = if self.bands.is_empty() {
+            if !price.is_positive() || !whole(&Q::zero(), &self.tick) {
+                return Err("a price off its grid".into());
+            }
+            let step = self.tick.clone();
+            let below = price.sub(&step.to_q()).is_positive().then(|| step.clone());
+            let up = price.add(&step.to_q());
+            let above = match &self.cap {
+                Some(cap) if up.compare(cap) != Cmp::Less => None,
+                Some(_) | None => Some(step),
+            };
+            (below, above)
+        } else {
+            if !self
+                .bands
+                .iter()
+                .any(|b| price.compare(&b.start) != Cmp::Less && price.compare(&b.end) != Cmp::Greater && whole(&b.start, &b.step))
+            {
+                return Err("a price off its grid".into());
+            }
+            let below = self
+                .bands
+                .iter()
+                .find(|b| b.start.compare(price) == Cmp::Less && price.compare(&b.end) != Cmp::Greater)
+                .map(|b| b.step.clone());
+            let above = self
+                .bands
+                .iter()
+                .find(|b| b.start.compare(price) != Cmp::Greater && price.compare(&b.end) == Cmp::Less)
+                .map(|b| b.step.clone());
+            (below, above)
+        };
+        let half = |step: PosQ| step.to_q().over(Sign::Pos, &PosQ::whole(PosMag::after(&Mag::one())));
+        Ok((
+            below.map(|step| price.sub(&half(step))),
+            above.map(|step| price.add(&half(step))),
+        ))
+    }
+    /// The cell of the balance grid a cash amount stands at, where the venue's terms state one.
+    pub fn balance_cell(&self, cash: &Q) -> Option<(Q, Q)> {
+        self.balance.as_ref().map(|step| {
+            let half = step
+                .to_q()
+                .over(Sign::Pos, &PosQ::whole(PosMag::after(&Mag::one())));
+            (cash.sub(&half), cash.add(&half))
+        })
+    }
 }
 
 pub struct Fold {

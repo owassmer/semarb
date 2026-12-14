@@ -180,6 +180,7 @@ struct Held {
     query: Query,
     truth: f32,
     table: Option<f32>,
+    cell: Option<latent::world::Cell>,
 }
 
 fn progress(report: &Report) -> Result<(), String> {
@@ -362,7 +363,7 @@ fn score_held_out(
                 continue;
             }
             match target {
-                Target::Scalar { query, value } => {
+                Target::Scalar { query, value, cell } => {
                     // The response at an intermediate realized fraction is not a read anyone
                     // could have asked for before the fill.
                     let partial = match query.measure {
@@ -384,6 +385,7 @@ fn score_held_out(
                             query,
                             truth: value,
                             table: row.table,
+                            cell,
                         });
                     }
                 }
@@ -393,6 +395,7 @@ fn score_held_out(
                         query,
                         truth,
                         table: row.table,
+                        cell: None,
                     });
                 }
                 Target::Reading(lesson) => {
@@ -419,7 +422,7 @@ fn score_held_out(
             for (row, estimate) in batch.iter().zip(estimates) {
                 report.predictions += 1;
                 *report.targets.entry(label(&row.query)).or_default() += 1;
-                report.score(&row.query, estimate, row.truth, row.table)?;
+                report.score(&row.query, estimate, row.truth, row.table, row.cell)?;
             }
         }
         for batch in lessons.chunks(options.batch) {

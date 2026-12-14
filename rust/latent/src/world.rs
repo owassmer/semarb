@@ -20,7 +20,34 @@ pub use network::{Architecture, Coder};
 pub use reading::processor::Processor;
 use std::sync::Arc;
 pub use train::{Example, Rates, Trainer, TrainingStats};
+pub mod tick;
 
+/// A quoted price, exactly, and the venue's step at it: a read of a price is a law over the
+/// venue's grid, stated in these steps from this price (`HORIZONS.md`, section 3).
+#[derive(Clone, PartialEq)]
+pub struct Quote {
+    pub price: Q,
+    pub tick: exact::num::PosQ,
+}
+/// The cell of the venue's grid a read's value came to, in its read's frame: steps from the
+/// read's quote. The value, and from the midpoint to the grid's point below it to the midpoint to
+/// its point above, each side open where the grid ends.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cell {
+    pub value: f32,
+    pub lo: Option<f32>,
+    pub hi: Option<f32>,
+}
+/// A read of a price, as a law over its grid in its frame: the location and the log scale of an
+/// `asinh`-logistic of tail index `alpha` (`tick.rs`), and, where the frame is the read's own quote,
+/// the logit of the chance the price stays at it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Law {
+    pub location: f32,
+    pub log_scale: f32,
+    pub alpha: f32,
+    pub stays: Option<f32>,
+}
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum Basis {
     Displayed,
@@ -89,6 +116,23 @@ pub struct Query {
 // classified(measured_machine): fixed query feature vector width (30 slots in Query::encode)
 const QUERY: usize = 30;
 impl Query {
+    /// The quote a read of a price is stated from, and whether it is the read's own: a bid read's
+    /// own is the bid, an ask read's the ask, a print read's the last print; where its own does not
+    /// stand, the first that does of the other side and the last print. None for a read that is not
+    /// of a price.
+    pub fn frame(&self) -> Option<(&Quote, bool)> {
+        let [bid, ask, print] = &self.observation.quotes;
+        let order = match self.measure {
+            Measure::Bid | Measure::BidGiven { .. } => [bid, ask, print],
+            Measure::Ask | Measure::AskGiven { .. } => [ask, bid, print],
+            Measure::Print => [print, bid, ask],
+            Measure::Settlement | Measure::Fill | Measure::Entry | Measure::Exit => return None,
+        };
+        order
+            .iter()
+            .enumerate()
+            .find_map(|(place, quote)| quote.as_ref().map(|quote| (quote, place == 0)))
+    }
     pub fn bounded(&self) -> Option<f32> {
         if self.measure == Measure::Settlement {
             self.observation.payout_limit
@@ -250,15 +294,17 @@ impl Query {
 }
 #[derive(Debug, Clone, Copy)]
 pub struct Estimate {
-    /// Conditional location in the target's own units (for Fill, expected fill fraction).
-    pub mean: f32,
-    /// Conditional Student-t scale parameter in the target's own units (always finite for
-    /// all df > 0, never assuming finite variance); for Fill, mixture standard deviation.
-    pub deviation: f32,
-    /// For continuous targets, learned Student-t degrees of freedom (> 0).
+    /// The read's location in the target's own units, as a float to show: a price read's law is in
+    /// `law`, exactly in its frame (for Fill, the expected fill fraction).
+    pub mean: f64,
+    /// The read's scale in the target's own units (for Fill, the mixture's standard deviation).
+    pub deviation: f64,
+    /// For a read of a price, the law's tail index (> 0, no variance floor).
     pub df: Option<f32>,
     /// For Fill only, probability of zero, partial, full in that order.
     pub fill: Option<[f32; 3]>,
+    /// For a read of a price, its law over the grid in its frame (`Query::frame`).
+    pub law: Option<Law>,
 }
 /// Each native row is one joint alternative for the *entire* scope. The
 /// compiler supplies all rows and any distinguished noncash coordinates;
@@ -283,6 +329,9 @@ pub enum Target {
     Scalar {
         query: Query,
         value: f32,
+        /// Where the read is of a price: the cell its value came to, in its frame. None for a
+        /// settlement, which is a bounded award scored on its own terms.
+        cell: Option<Cell>,
     },
     /// Fraction is conditional on the physical observation named in query.
     Fill {
@@ -372,6 +421,7 @@ mod tests {
             payout_limit,
             settlement_scale: payout_limit,
             reference_scale: None,
+            quotes: [None, None, None],
             latest: Arc::new([0.; F]),
             neighbors: Arc::new(Vec::new()),
             statements: Vec::new(),

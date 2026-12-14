@@ -46,6 +46,9 @@ pub(super) struct Experiment {
     /// delay: one counterfactual order of each observation does, since a counterfactual order moves
     /// no market and a read "given" it is the unconditional read.
     carries: bool,
+    /// The grid the order's listing is priced on, as of its issue: its reads of a price are cells
+    /// of it.
+    grid: Option<Arc<super::super::observed::Grid>>,
     filled: Option<Filled>,
     reference: BTreeMap<u64, f32>,
     // Only evaluation retains predictions; no autodiff graphs across cuts.
@@ -96,6 +99,7 @@ impl Experiment {
             } else {
                 None
             },
+            grid: self.grid.clone(),
         }
     }
 }
@@ -139,10 +143,13 @@ impl Run {
                     entry.insert(o);
                 }
                 let id = action.id();
+                let a = Agreement::of(Scoped::of(&action.listing.0, &action.listing.1));
+                let grid = self.grids.of(&folded.view, &action.origin, &a);
                 let mut case = Experiment {
                     action,
                     observation: observations[&key].clone(),
                     carries,
+                    grid,
                     filled: None,
                     reference: BTreeMap::new(),
                     predictions: BTreeMap::new(),
@@ -173,8 +180,6 @@ impl Run {
                             Measure::BidGiven { fraction: 1. },
                             Measure::AskGiven { fraction: 0. },
                             Measure::AskGiven { fraction: 1. },
-                            Measure::Entry,
-                            Measure::Exit,
                         ] {
                             qs.push(case.query(*h, m));
                         }
@@ -221,7 +226,7 @@ impl Run {
             Kind::Retracted { .. } => {
                 self.report.retracted += 1;
             }
-            Kind::Fill { filled, cash, .. } => {
+            Kind::Fill { filled, .. } => {
                 let case = self
                     .active
                     .get_mut(&row.action)
@@ -234,12 +239,10 @@ impl Run {
                 if case.action.horizons.binary_search(&h).is_err() {
                     return Err("non-registered delay on scheduled observation".into());
                 }
-                let debit = case.pending(h, Measure::Entry, 7);
                 let p = case.pending(h, Measure::Fill, 0);
                 let of_order = Filled::of(&filled, &case.action.quantity)?;
                 let fraction = of_order.fraction();
                 case.filled = Some(of_order);
-                self.reveal(debit, seq, cash.as_ref().map(value).transpose()?)?;
                 if self.previous.is_some_and(|c| seq <= c) {
                     return Ok(());
                 }
@@ -263,12 +266,12 @@ impl Run {
                     });
                     // All sibling actions from this cut share one graph.
                 } else if let Some(prediction) = p.estimate {
-                    self.report.score(&p.query, prediction, fraction, p.table)?;
+                    self.report.score(&p.query, prediction, fraction, p.table, None)?;
                 } else {
                     self.report.overlap_with_training += 1;
                 }
             }
-            Kind::Markout { bid, ask, exit, .. } => {
+            Kind::Markout { bid, ask, .. } => {
                 let case = self.active.get(&row.action).ok_or("unregistered markout")?;
                 let b = case.pending(h, Measure::Bid, 1);
                 let a = case.pending(h, Measure::Ask, 2);
@@ -288,7 +291,6 @@ impl Run {
                     }
                     [given_bid, given_ask]
                 });
-                let closure = case.pending(h, Measure::Exit, 8);
                 let unconditional = case.carries
                     || matches!(case.action.source, super::super::observed::Source::Own { .. });
                 if case.action.horizons.last() == Some(&h) {
@@ -298,12 +300,9 @@ impl Run {
                     self.report.censored_paths += 1;
                     return Ok(());
                 }
-                self.reveal(closure, seq, exit.as_ref().map(value).transpose()?)?;
-                let bid = bid.as_ref().map(value).transpose()?;
-                let ask = ask.as_ref().map(value).transpose()?;
                 if unconditional {
-                    self.reveal(b, seq, bid)?;
-                    self.reveal(a, seq, ask)?;
+                    self.reveal(b, seq, bid.as_ref())?;
+                    self.reveal(a, seq, ask.as_ref())?;
                 }
                 // Each side of the quote after the fill is its own label, as observed.
                 if let Some([given_bid, given_ask]) = conditional {
@@ -315,8 +314,8 @@ impl Run {
                     {
                         self.report.conditional_partial += 1;
                     } else {
-                        self.reveal(given_bid, seq, bid)?;
-                        self.reveal(given_ask, seq, ask)?;
+                        self.reveal(given_bid, seq, bid.as_ref())?;
+                        self.reveal(given_ask, seq, ask.as_ref())?;
                     }
                 }
             }
