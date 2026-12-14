@@ -3310,15 +3310,18 @@ impl View {
         Some(records)
     }
 
-    /// Combine the native declaration with terms stated on that same agreement, then traverse
-    /// stated parents by FIFO BFS. Same-agreement disagreements remain visible; only parent
-    /// inheritance follows listing -> direct parent -> grandparent precedence.
-    fn resolved_listing(&self, raw: &stored::StoredListing) -> Listing {
-        let mut params = raw.params.clone();
-        let mut records = raw.records.clone();
+    /// The params and records an agreement states: `params` and `records` (a listing's own
+    /// declaration, or none), then the terms stated on the agreement itself, then those of its
+    /// stated parents by FIFO BFS; with an obligation for each parent the view holds no terms
+    /// for. One resolution, for listings and for agreements that are not listings.
+    fn inherit(
+        &self,
+        native_key: Key,
+        mut params: Vec<stored::StoredParam>,
+        mut records: Vec<Mag>,
+    ) -> (Vec<stored::StoredParam>, Vec<Mag>, Vec<ObligationKind>) {
         let mut obligations: Vec<ObligationKind> = Vec::new();
         let mut queue: VecDeque<stored::Name> = VecDeque::new();
-        let native_key = self.names.key(raw.agreement);
         if let Some(entry) = self.agreements.get(&native_key) {
             for record in &entry.records {
                 push_unique_record(&mut records, record.clone());
@@ -3378,6 +3381,30 @@ impl View {
                 }
             }
         }
+        (params, records, obligations)
+    }
+
+    /// The declared params of `agreement`, an agreement that is not a listing (a series, an
+    /// event, a collection): its own terms, then its stated parents', resolved as a listing's are.
+    /// None when the view holds no terms stated on it.
+    pub fn agreement_params(&self, agreement: &Agreement) -> Option<Vec<Param>> {
+        let key = scoped_key(agreement.id());
+        if !self.agreements.contains_key(&key) {
+            return None;
+        }
+        let (params, _, _) = self.inherit(key, Vec::new(), Vec::new());
+        Some(params.iter().map(|p| self.names.param(p)).collect())
+    }
+
+    /// Combine the native declaration with terms stated on that same agreement, then traverse
+    /// stated parents by FIFO BFS. Same-agreement disagreements remain visible; only parent
+    /// inheritance follows listing -> direct parent -> grandparent precedence.
+    fn resolved_listing(&self, raw: &stored::StoredListing) -> Listing {
+        let (params, records, mut obligations) = self.inherit(
+            self.names.key(raw.agreement),
+            raw.params.clone(),
+            raw.records.clone(),
+        );
         let mut out = Listing {
             agreement: Agreement::of(self.names.scoped(raw.agreement)),
             constituting_source: Source::of(self.names.scoped(raw.constituting_source)),
