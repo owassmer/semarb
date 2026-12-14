@@ -62,9 +62,9 @@ VENV_BIN = CI_ROOT / "venv" / "bin"
 RUNNER_LOCK = CI_ROOT / "runner.lock"
 RUNNER_PID = CI_ROOT / "runner.pid"
 ACTIVE_JOB = CI_ROOT / "active.json"
-# The runner's own sccache server, apart from the default port (4226) that builds run by hand on
-# gate-1 share: stopping it never interrupts someone else's compile, and theirs never serves CI.
-CI_SCCACHE_PORT = "4227"
+# The slowest tests of the last green release gate, as nextest overrides that give each a priority,
+# so a run starts its longest tests first instead of finishing on them (see write_test_priorities).
+TEST_PRIORITIES = FAST_ROOT / "ci-nextest-priorities.toml"
 # The reader the reader-backed tests run on (SEMARB_TEST_READER): alkaid's cut of the production
 # reader, GLiNER2.5 model.safetensors sha256 7274094d... (room #2616, #2627): its first 2 layers
 # and the vocabulary pieces the test texts use, each of which tokenizes as under the production
@@ -157,7 +157,6 @@ def base_env(
     tmp_dir: Path,
     rustflags: str,
     *,
-    use_sccache: bool,
     incremental: bool,
     build_jobs: int | None = None,
     test_threads: int | None = None,
@@ -175,7 +174,6 @@ def base_env(
     env["SEMARB_TEST_READER"] = str(CI_TEST_READER)
     env["SEMARB_PRIOR"] = str(CI_PRIOR)
     env["SEMARB_LEAN_THREADS"] = str(lean_threads if lean_threads is not None else min(cpus, 16))
-    env["SCCACHE_SERVER_PORT"] = CI_SCCACHE_PORT
     # Freshness by content, not mtime. The runner moves one checkout between commits, so a file
     # one job's commit changed and the next job's commit restored comes back with its old content
     # and a new mtime, and by mtime every crate that reads it rebuilds in every target directory
@@ -193,15 +191,11 @@ def base_env(
         env["NEXTEST_TEST_THREADS"] = str(max(1, test_threads))
     env.pop("CI", None)
 
-    sccache_bin = shutil.which("sccache", path=path_env)
-    if use_sccache and sccache_bin and not incremental:
-        env["RUSTC_WRAPPER"] = sccache_bin
-        sccache_dir = FAST_ROOT / "sccache" if FAST_ROOT.is_dir() else Path.home() / ".cache" / "semarb-sccache"
-        sccache_dir.mkdir(parents=True, exist_ok=True)
-        env["SCCACHE_DIR"] = str(sccache_dir)
-        env["SCCACHE_CACHE_SIZE"] = "40G"
-    else:
-        env.pop("RUSTC_WRAPPER", None)
+    # No compiler wrapper: a wrapper that returns rustc's output at the end of the compile (sccache)
+    # hides each library's metadata from cargo until its codegen is done, so nothing pipelines.
+    env.pop("RUSTC_WRAPPER", None)
+    if TEST_PRIORITIES.is_file():
+        env["SEMARB_NEXTEST_PRIORITIES"] = str(TEST_PRIORITIES)
     return env
 
 
@@ -423,6 +417,61 @@ def parse_nextest_log(log_path: Path) -> dict[str, Any]:
     }
 
 
+# The slowest tests a green release gate names, at least this long, become the next run's
+# priorities; at most the 12 parse_nextest_log keeps.
+PRIORITY_FLOOR_S = 5.0
+
+
+def write_test_priorities(details: dict[str, Any], path: Path | None = None) -> int:
+    """Write the slowest passing tests of a green release gate as nextest overrides, longest first
+    at priority 100, the next at 99 and so on, and return how many. nextest starts higher
+    priorities first, so the tests that ended the last run start at its beginning, beside the
+    rest. Each override sets `priority` and nothing else: no test is selected, skipped or bounded
+    by it, and it names a test only by its name, which nextest never refuses. The file is replaced
+    whole, so a reader sees the previous set or this one."""
+    path = TEST_PRIORITIES if path is None else path
+    lines = [
+        "# Written by ci_runner.write_test_priorities from the last green release gate's slowest",
+        "# tests, longest first. A priority orders the run and changes nothing else.",
+        "",
+    ]
+    priority = 100
+    for row in details.get("slowest", []):
+        if row.get("status") != "PASS" or float(row.get("seconds", 0.0)) < PRIORITY_FLOOR_S:
+            continue
+        # By the test's name alone: nextest refuses a whole config whose `binary_id(=...)` names
+        # no binary it built, so a renamed test binary would turn every run red. A same-named test
+        # in another binary gets the same priority, which only orders it.
+        _, _, test = str(row.get("test", "")).partition(" ")
+        if not test or "'" in test:
+            continue
+        lines += [
+            "[[profile.default.overrides]]",
+            f"filter = 'test(={test})'",
+            f"priority = {priority}",
+            "",
+        ]
+        priority -= 1
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text("\n".join(lines), encoding="utf-8")
+    os.replace(tmp, path)
+    return 100 - priority
+
+
+def nextest_config_args(work_dir: Path, tmp_dir: Path) -> list[str]:
+    """`--config-file` for a nextest run: the checkout's rust/.config/nextest.toml followed by the
+    written priorities, when there are any (xtask's gate does the same from
+    SEMARB_NEXTEST_PRIORITIES). Without priorities, nextest reads the checkout's file itself."""
+    if not TEST_PRIORITIES.is_file():
+        return []
+    repo_config = work_dir / "rust" / ".config" / "nextest.toml"
+    base = repo_config.read_text(encoding="utf-8") if repo_config.is_file() else ""
+    merged = tmp_dir / "nextest.toml"
+    merged.write_text(base + "\n" + TEST_PRIORITIES.read_text(encoding="utf-8"), encoding="utf-8")
+    return ["--config-file", str(merged)]
+
+
 # Every Cargo target the runner's jobs build in. The pre-warm's own (/fast/ci-prewarm) is repaired
 # by the pre-warm, under its lock.
 CI_TARGET_DIRS = ("ci-release", "ci-release-test", "ci-test", "ci-clippy", "ci-formal")
@@ -490,26 +539,6 @@ def repair_torn_units(target_roots: list[Path]) -> list[str]:
     return removed
 
 
-def stop_sccache_server(path_env: str) -> None:
-    """Stop the sccache server, so that a job's server never outlives the job.
-
-    xtask's non-incremental builds compile through sccache, whose server is a daemon started by
-    the first compile and kept alive by later ones. It keeps the TMPDIR of the job that started it,
-    which the runner deletes when that job ends, and from then on every compile it serves fails
-    with "Failed to create temp dir" (1587a27d's gate at 00:11Z, on the server 384d7823's gate
-    started). Stopped before a job and after it, each job's compiles get a server in its own tmp.
-    """
-    sccache_bin = shutil.which("sccache", path=path_env)
-    if sccache_bin:
-        subprocess.run(
-            [sccache_bin, "--stop-server"],
-            env={**os.environ, "PATH": path_env, "SCCACHE_SERVER_PORT": CI_SCCACHE_PORT},
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
-
-
 TIMING_REPORT_MARKER = "const UNIT_DATA = "
 
 
@@ -522,19 +551,22 @@ def clear_timing_reports(target_dir: Path) -> None:
 def cargo_build_timings(target_dir: Path, log_dir: Path, name: str) -> dict[str, Any]:
     """Where a build's time went, unit by unit, from the report Cargo writes under `--timings`.
 
-    Call clear_timing_reports on the target directory before the build. The report's UNIT_DATA
-    gives each unit Cargo compiled in this build (cached units are not in it) with its start and
-    duration. The report is moved into the job's log directory; the summary gives the build's span,
-    the summed compile time and the slowest units with their start times, which shows the chain
-    the build waited on.
+    Call clear_timing_reports on the target directory before the builds. With several builds in
+    one target (the release gate's test build, then its shipping build), call this once per build
+    in the order they ran: each call takes the oldest report left, named by its start time. The
+    report's UNIT_DATA gives each unit Cargo compiled in that build (cached units are not in it)
+    with its start and duration. The report is moved into the job's log directory; the summary
+    gives the build's span, the summed compile time and the slowest units with their start times,
+    which shows the chain the build waited on.
     """
     reports_dir = target_dir / "cargo-timings"
     reports = sorted(reports_dir.glob("cargo-timing-2*.html"))
     if not reports:
         return {"error": f"no timing report written under {reports_dir} by this build"}
     dest = log_dir / f"{name}_timings.html"
-    shutil.move(str(reports[-1]), dest)
-    clear_timing_reports(target_dir)
+    shutil.move(str(reports[0]), dest)
+    if len(reports) == 1:
+        clear_timing_reports(target_dir)
     text = dest.read_text(encoding="utf-8", errors="replace")
     start = text.find(TIMING_REPORT_MARKER)
     end = text.find(";\n", start)
@@ -936,7 +968,6 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
     path_env = build_tool_path()
     linker_name, rustflags = base_rustflags(WORK_DIR, path_env)
     tmp_dir = SHM_ROOT / f"{sha[:12]}-{os.getpid()}"
-    stop_sccache_server(path_env)
     tmp_dir.mkdir(parents=True, exist_ok=True)
     rust_dir = WORK_DIR / "rust"
     load_start = Path("/proc/loadavg").read_text(encoding="utf-8").strip() if Path("/proc/loadavg").is_file() else ""
@@ -945,11 +976,10 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
     try:
         if mode == "release-gate":
             rel_target = FAST_ROOT / "ci-release"
-            env = base_env(WORK_DIR, rel_target, tmp_dir, rustflags, use_sccache=False, incremental=False)
+            env = base_env(WORK_DIR, rel_target, tmp_dir, rustflags, incremental=False)
             env["SEMARB_XTASK_CLIPPY_DIR"] = str(FAST_ROOT / "ci-clippy")
             # xtask gate manages its own parallel Rust/formal/Lean lanes; overlap Python concurrently.
-            gate_test_target = rel_target / "xtask-cache" / "gate-test"
-            clear_timing_reports(gate_test_target)
+            # Its tests and its shipping binaries build in this one target, tests first.
             clear_timing_reports(rel_target)
             with ThreadPoolExecutor(max_workers=2) as pool:
                 f_gate = pool.submit(
@@ -964,9 +994,12 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
                 gate_step = f_gate.result()
                 py_step = f_py.result()
             gate_step["build_timings"] = {
-                "tests": cargo_build_timings(gate_test_target, log_dir, "gate_tests"),
+                "tests": cargo_build_timings(rel_target, log_dir, "gate_tests"),
                 "bins": cargo_build_timings(rel_target, log_dir, "gate_bins"),
             }
+            gate_step["tests"] = parse_nextest_log(log_dir / "xtask_gate.log")
+            if gate_step.get("exit_code") == 0:
+                gate_step["tests"]["priorities_written"] = write_test_priorities(gate_step["tests"])
             gate_lanes = {"xtask_gate": gate_step, "python": py_step}
             outcome = lane_outcome(gate_lanes, stop)
             exit_code = outcome["exit_code"]
@@ -1022,8 +1055,7 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
                 rel_target,
                 tmp_dir,
                 rustflags,
-                use_sccache=False,
-                incremental=False,
+                    incremental=False,
             )
             cmd = ["cargo", "build", "--release", "--locked", "--offline"]
             if pkg:
@@ -1093,7 +1125,6 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
             clippy_target,
             tmp_dir,
             rustflags,
-            use_sccache=False,
             incremental=False,
             build_jobs=clippy_jobs,
         )
@@ -1102,7 +1133,6 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
             test_target,
             tmp_dir,
             rustflags,
-            use_sccache=False,
             incremental=True,
             build_jobs=test_jobs,
             test_threads=test_threads,
@@ -1112,7 +1142,6 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
             formal_target,
             tmp_dir,
             rustflags,
-            use_sccache=False,
             incremental=False,
             build_jobs=formal_jobs,
             lean_threads=lean_jobs,
@@ -1151,6 +1180,7 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
                     "--offline",
                     "--locked",
                     *nextest_profile_args,
+                    *nextest_config_args(WORK_DIR, tmp_dir),
                     "--timings",
                     "--workspace",
                     "--exclude",
@@ -1306,7 +1336,6 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
         atomic_write_json(VERDICTS_DIR / mode / f"{sha}.json", verdict)
         return verdict
     finally:
-        stop_sccache_server(path_env)
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
@@ -2124,7 +2153,6 @@ def prewarm_one(job: dict[str, Any], tip: str) -> dict[str, Any]:
         PREWARM_TARGET,
         tmp_dir,
         rustflags,
-        use_sccache=False,
         incremental=False,
         build_jobs=max(2, cpus // 3),
         lean_threads=max(2, cpus // 3),

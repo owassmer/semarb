@@ -273,55 +273,24 @@ fn find_executable(path_env: &str, name: &str) -> Option<PathBuf> {
     None
 }
 
-/// Optional zero-semantics-change CI acceleration (`sccache`, `cargo-nextest`, Linux `mold`/`ld.lld`).
-/// Never touches Charon/Aeneas extraction (`extract_crate_to` explicitly clears `RUSTC_WRAPPER`
-/// and `RUSTFLAGS`). Never wraps `clippy-driver` with `sccache` (sccache rejects clippy-driver's
-/// `rustc` + input argument pair as `multiple input files`). Applies identical `RUSTFLAGS` across
-/// `clippy`, `nextest`, and `build` so Cargo never invalidates fingerprints between phases.
+/// How the gate's cargo builds run on the CI host: the linker (`mold`, else `ld.lld`, on Linux)
+/// and no compiler wrapper. Never touches Charon/Aeneas extraction (`extract_crate_to` clears
+/// `RUSTC_WRAPPER` and `RUSTFLAGS` itself). The same `RUSTFLAGS` go to `clippy`, `nextest` and
+/// `build`, so Cargo never invalidates a fingerprint between them.
+///
+/// No `RUSTC_WRAPPER`, and in particular no sccache: sccache hands rustc's output back to cargo
+/// only when the compile has finished, so cargo learns a library's metadata (`.rmeta`) at the end
+/// of its codegen instead of at the end of its frontend, and every crate that depends on it waits
+/// for the whole compile. In the gates of 255dad8b and 04136370 no unit had a metadata time and
+/// `latent` started at exactly `reading`'s end (0.82 + 101.56 = 102.38 s), while sccache's hit
+/// rate across a gate was 0: cargo's own fingerprints in one warm target already skip every unit
+/// whose inputs did not change, and every unit whose inputs did change misses in any cache.
 struct CiAccel {
-    sccache_bin: Option<PathBuf>,
-    sccache_dir: Option<PathBuf>,
-    nextest_bin: Option<PathBuf>,
     linux_linker: Option<&'static str>,
 }
 
 impl CiAccel {
     fn detect(paths: &Paths) -> Self {
-        let no_sccache = matches!(env::var("SEMARB_NO_SCCACHE").as_deref(), Ok("1" | "true"));
-        let sccache_bin = if no_sccache {
-            None
-        } else {
-            match env::var("RUSTC_WRAPPER") {
-                Ok(val) if !val.is_empty() => Some(PathBuf::from(val)),
-                Ok(_) | Err(_) => find_executable(&paths.path_env, "sccache"),
-            }
-        };
-        let sccache_dir = if sccache_bin.is_some() {
-            match env::var("SCCACHE_DIR") {
-                Ok(val) if !val.is_empty() => Some(PathBuf::from(val)),
-                Ok(_) | Err(_) => {
-                    let fast_cache = PathBuf::from("/fast/sccache");
-                    if Path::new("/fast").is_dir() {
-                        Some(fast_cache)
-                    } else {
-                        match env::var("HOME") {
-                            Ok(h) if !h.is_empty() => {
-                                Some(PathBuf::from(h).join(".cache").join("semarb-sccache"))
-                            }
-                            Ok(_) | Err(_) => None,
-                        }
-                    }
-                }
-            }
-        } else {
-            None
-        };
-        let no_nextest = matches!(env::var("SEMARB_NO_NEXTEST").as_deref(), Ok("1" | "true"));
-        let nextest_bin = if no_nextest {
-            None
-        } else {
-            find_executable(&paths.path_env, "cargo-nextest")
-        };
         let no_lld = matches!(env::var("SEMARB_NO_LLD").as_deref(), Ok("1" | "true"));
         let existing_rf = match env::var("RUSTFLAGS") {
             Ok(v) if !v.is_empty() => Some(v),
@@ -341,15 +310,10 @@ impl CiAccel {
         } else {
             None
         };
-        Self {
-            sccache_bin,
-            sccache_dir,
-            nextest_bin,
-            linux_linker,
-        }
+        Self { linux_linker }
     }
 
-    fn apply_rustflags(&self, cmd: &mut Command) {
+    fn apply(&self, cmd: &mut Command) {
         if let Some(linker) = self.linux_linker {
             let arg = format!("-C link-arg=-fuse-ld={linker}");
             let joined = match env::var("RUSTFLAGS") {
@@ -358,28 +322,13 @@ impl CiAccel {
             };
             cmd.env("RUSTFLAGS", joined);
         }
-    }
-
-    fn apply(&self, cmd: &mut Command, use_sccache: bool) {
-        self.apply_rustflags(cmd);
-        if use_sccache {
-            if let Some(ref wrapper) = self.sccache_bin {
-                cmd.env("RUSTC_WRAPPER", wrapper);
-                if let Some(ref dir) = self.sccache_dir {
-                    let _ = fs::create_dir_all(dir);
-                    cmd.env("SCCACHE_DIR", dir);
-                    cmd.env("SCCACHE_CACHE_SIZE", "40G");
-                }
-            }
-        } else {
-            cmd.env_remove("RUSTC_WRAPPER");
-        }
+        cmd.env_remove("RUSTC_WRAPPER");
     }
 
     fn summary_json(&self) -> Value {
         json!({
-            "sccache": self.sccache_bin.is_some(),
-            "nextest": self.nextest_bin.is_some(),
+            "rustc_wrapper": Value::Null,
+            "nextest": true,
             "linux_linker": self.linux_linker,
             "linux_lld": self.linux_linker.is_some(),
             "exact_codegen_units": 1,
@@ -432,8 +381,13 @@ fn hold_exclusive(path: &Path) -> Result<fs::File, String> {
 fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
     let tmp = PathBuf::from(format!("{}.tmp.{}", path.display(), std::process::id()));
     fs::write(&tmp, text).map_err(|err| format!("failed to write {}: {err}", tmp.display()))?;
-    fs::rename(&tmp, path)
-        .map_err(|err| format!("failed to rename {} to {}: {err}", tmp.display(), path.display()))
+    fs::rename(&tmp, path).map_err(|err| {
+        format!(
+            "failed to rename {} to {}: {err}",
+            tmp.display(),
+            path.display()
+        )
+    })
 }
 
 fn xtask_receipt_dir(paths: &Paths, bucket: &str) -> PathBuf {
@@ -447,13 +401,6 @@ fn xtask_clippy_dir(paths: &Paths) -> PathBuf {
     match env::var_os("SEMARB_XTASK_CLIPPY_DIR") {
         Some(raw) if !raw.is_empty() => PathBuf::from(raw),
         Some(_) | None => xtask_cache_dir(paths, "clippy-target"),
-    }
-}
-
-fn xtask_gate_test_dir(paths: &Paths) -> PathBuf {
-    match env::var_os("SEMARB_XTASK_GATE_TEST_DIR") {
-        Some(raw) if !raw.is_empty() => PathBuf::from(raw),
-        Some(_) | None => xtask_cache_dir(paths, "gate-test"),
     }
 }
 
@@ -948,23 +895,37 @@ fn yielding_cargo(paths: &Paths) -> Command {
     cmd
 }
 
+/// The shipping binaries, built in the release target the test build has just filled. Every unit
+/// of `cargo build --workspace --exclude xtask --bins --release` is a unit of the test build, with
+/// the same features and profile (406 of its 547 at 04136370, by `--unit-graph`), so this build
+/// compiles nothing new: the binaries it hashes are the ones the tests ran against. `xtask` is
+/// left out: its `sha2 = "0.11"` turns on `typenum/const-generics` for the whole graph it is
+/// resolved with, which forked every crate above `typenum` into a second build.
 fn build_release_binaries(
     paths: &Paths,
     accel: &CiAccel,
     build_jobs: &str,
 ) -> Result<Value, String> {
-    // Runs in the main release target dir concurrently with `gate-test` so shipping `--bins`
-    // builds never collide with `--tests` dev-dependency feature unification (`serde_json`).
-    // The shipping build's own chain is about half the test lane's, so it yields the CPU to it.
-    let mut cmd = yielding_cargo(paths);
+    let mut cmd = Command::new(&paths.cargo_bin);
     cmd.current_dir(&paths.rust_dir)
         .env("PATH", &paths.path_env)
         .env("CARGO_INCREMENTAL", "0")
         .env("CARGO_BUILD_JOBS", build_jobs)
-        .args(["build", "--workspace", "--bins", "--locked", "--offline", "--release", "--timings"]);
-    accel.apply(&mut cmd, true);
+        .args([
+            "build",
+            "--workspace",
+            "--exclude",
+            "xtask",
+            "--bins",
+            "--locked",
+            "--offline",
+            "--release",
+            "--timings",
+        ]);
+    accel.apply(&mut cmd);
     run_checked(&mut cmd, "release build capture and desk")?;
-    let target_dir = resolve_target_dir(&paths.rust_dir, env::var_os("CARGO_TARGET_DIR").as_deref());
+    let target_dir =
+        resolve_target_dir(&paths.rust_dir, env::var_os("CARGO_TARGET_DIR").as_deref());
     let release_dir = target_dir.join("release");
     Ok(json!({
         "capture_sha256": sha256_file(&release_dir.join("capture"))?,
@@ -1894,6 +1855,7 @@ struct ChecksLaneOut {
 struct ExtractLaneOut {
     audit: ExtractionAudit,
     cached: bool,
+    profile_ms: u128,
     input_sha: String,
     covered_digests: BTreeMap<String, String>,
     extract_ms: u128,
@@ -1938,6 +1900,7 @@ fn cmd_ci_checks_inner(paths: &Paths, scratch: &Path) -> Result<(), String> {
             Ok(ExtractLaneOut {
                 audit,
                 cached,
+                profile_ms: 0,
                 input_sha,
                 covered_digests,
                 extract_ms,
@@ -2000,6 +1963,196 @@ fn cmd_ci_checks_inner(paths: &Paths, scratch: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// What the gate's test lane did, and how long each part took.
+struct TestLaneOut {
+    stdout: String,
+    release_binaries: Value,
+    build_ms: u128,
+    bins_ms: u128,
+    run_ms: u128,
+    doc_ms: u128,
+    lane_ms: u128,
+}
+
+/// The nextest configuration the gate runs with: the repository's `rust/.config/nextest.toml`,
+/// followed by the overrides in the file `SEMARB_NEXTEST_PRIORITIES` names when it is set. The
+/// CI runner writes that file from the last green gate's slowest tests, each with a `priority`,
+/// so the longest tests start first instead of finishing last. A priority orders the run; it
+/// never selects, skips or bounds a test, and each override sets nothing else.
+fn nextest_config_file(paths: &Paths, scratch: &Path) -> Result<PathBuf, String> {
+    let repo_config = paths.rust_dir.join(".config").join("nextest.toml");
+    let extra = match env::var_os("SEMARB_NEXTEST_PRIORITIES") {
+        Some(raw) if !raw.is_empty() => PathBuf::from(raw),
+        Some(_) | None => return Ok(repo_config),
+    };
+    let base = fs::read_to_string(&repo_config)
+        .map_err(|err| format!("failed to read {}: {err}", repo_config.display()))?;
+    let overrides = fs::read_to_string(&extra)
+        .map_err(|err| format!("failed to read {}: {err}", extra.display()))?;
+    let merged = scratch.join("nextest.toml");
+    fs::write(&merged, format!("{base}\n{overrides}"))
+        .map_err(|err| format!("failed to write {}: {err}", merged.display()))?;
+    Ok(merged)
+}
+
+/// The gate's test lane, in the release target the shipping binaries come from:
+/// 1. One build (`nextest list`, which builds what `nextest run` runs): every test binary, every
+///    example and every unit of the shipping binaries, scheduled by cargo across a slot per CPU.
+/// 2. The shipping binaries: all of their units are built by then, so this hashes them.
+/// 3. The tests (`nextest run` on the binaries the build listed, so it calls no cargo) and the
+///    doctests (`cargo test --doc`, which takes cargo's target lock) side by side.
+fn run_test_lane(
+    paths: &Paths,
+    scratch: &Path,
+    accel: &CiAccel,
+    cores: usize,
+    skip_repro_build: bool,
+) -> Result<TestLaneOut, String> {
+    let t0 = Instant::now();
+    let build_jobs = cores.max(4).to_string();
+    let test_threads = if cores > 4 { cores - 4 } else { 4 }.to_string();
+    let nextest_config = nextest_config_file(paths, scratch)?;
+    let binaries_metadata = scratch.join("nextest-binaries.json");
+    let cargo_metadata = scratch.join("nextest-cargo-metadata.json");
+
+    let mut build = Command::new(&paths.cargo_bin);
+    build
+        .current_dir(&paths.rust_dir)
+        .env("PATH", &paths.path_env)
+        .env("CARGO_INCREMENTAL", "0")
+        .env("CARGO_BUILD_JOBS", &build_jobs)
+        .args([
+            "nextest",
+            "list",
+            "--workspace",
+            "--exclude",
+            "xtask",
+            "--release",
+            "--locked",
+            "--offline",
+            "--timings",
+            "--list-type",
+            "binaries-only",
+            "--message-format",
+            "json",
+            "--config-file",
+        ])
+        .arg(&nextest_config);
+    accel.apply(&mut build);
+    let listed = run_checked(&mut build, "workspace release test build")?;
+    fs::write(&binaries_metadata, listed)
+        .map_err(|err| format!("failed to write {}: {err}", binaries_metadata.display()))?;
+    let mut metadata = Command::new(&paths.cargo_bin);
+    metadata
+        .current_dir(&paths.rust_dir)
+        .env("PATH", &paths.path_env)
+        .args([
+            "metadata",
+            "--format-version",
+            "1",
+            "--all-features",
+            "--no-deps",
+            "--locked",
+            "--offline",
+        ]);
+    let metadata_json = run_checked(&mut metadata, "cargo metadata")?;
+    fs::write(&cargo_metadata, metadata_json)
+        .map_err(|err| format!("failed to write {}: {err}", cargo_metadata.display()))?;
+    let build_ms = t0.elapsed().as_millis();
+
+    let t_bins = Instant::now();
+    let release_binaries = if skip_repro_build {
+        Value::Null
+    } else {
+        build_release_binaries(paths, accel, &build_jobs)?
+    };
+    let bins_ms = t_bins.elapsed().as_millis();
+
+    let (run, doc) = thread::scope(|inner| {
+        let h_run = inner.spawn(|| {
+            let t = Instant::now();
+            let mut nextest = Command::new(&paths.cargo_bin);
+            nextest
+                .current_dir(&paths.rust_dir)
+                .env("PATH", &paths.path_env)
+                .env("NEXTEST_TEST_THREADS", &test_threads)
+                .args(["nextest", "run", "--binaries-metadata"])
+                .arg(&binaries_metadata)
+                .arg("--cargo-metadata")
+                .arg(&cargo_metadata)
+                .arg("--config-file")
+                .arg(&nextest_config)
+                .args([
+                    "--no-fail-fast",
+                    "--status-level",
+                    "pass",
+                    "--final-status-level",
+                    "fail",
+                ]);
+            accel.apply(&mut nextest);
+            (
+                run_checked_combined(&mut nextest, "workspace release nextest"),
+                t.elapsed().as_millis(),
+            )
+        });
+        let h_doc = inner.spawn(|| {
+            let t = Instant::now();
+            let mut doctests = Command::new(&paths.cargo_bin);
+            doctests
+                .current_dir(&paths.rust_dir)
+                .env("PATH", &paths.path_env)
+                .env("CARGO_INCREMENTAL", "0")
+                .env("CARGO_BUILD_JOBS", &build_jobs)
+                .args([
+                    "test",
+                    "--doc",
+                    "--workspace",
+                    "--exclude",
+                    "xtask",
+                    "--release",
+                    "--locked",
+                    "--offline",
+                ]);
+            accel.apply(&mut doctests);
+            (
+                run_checked(&mut doctests, "workspace release doctests"),
+                t.elapsed().as_millis(),
+            )
+        });
+        (
+            h_run
+                .join()
+                .map_err(|_| "the nextest run panicked".to_owned()),
+            h_doc
+                .join()
+                .map_err(|_| "the doctest run panicked".to_owned()),
+        )
+    });
+    let (run_out, run_ms) = run?;
+    let (doc_out, doc_ms) = doc?;
+    match (run_out, doc_out) {
+        (Ok(nx), Ok(doc)) => Ok(TestLaneOut {
+            stdout: format!("{nx}\n{doc}"),
+            release_binaries,
+            build_ms,
+            bins_ms,
+            run_ms,
+            doc_ms,
+            lane_ms: t0.elapsed().as_millis(),
+        }),
+        (nx, doc) => {
+            let mut failures: Vec<String> = Vec::new();
+            if let Err(err) = nx {
+                failures.push(err);
+            }
+            if let Err(err) = doc {
+                failures.push(err);
+            }
+            Err(failures.join("\n\n"))
+        }
+    }
+}
+
 fn cmd_gate_inner(
     paths: &Paths,
     scratch: &Path,
@@ -2015,32 +2168,32 @@ fn cmd_gate_inner(
             .arg("-vV"),
         "rustc -vV",
     )?;
-    let (release_profile, exact_unit_fp) = release_profile_held(paths, scratch)?;
-
-    // Run five lock-disjoint lanes in parallel:
-    //   Lane A1 (clippy target): strict workspace release clippy (zero sccache on clippy-driver,
-    //           identical RUSTFLAGS, overlapped with tests + binaries).
-    //   Lane A2 (gate-test target, CARGO_INCREMENTAL=0): parallel `cargo nextest` + doctests,
-    //           isolated from `--bins` so dev-dependency feature unification never triggers a
-    //           serial double workspace recompile.
-    //   Lane A3 (main CARGO_TARGET_DIR, CARGO_INCREMENTAL=0): shipping `--workspace --bins`
-    //           release binaries (`capture`, `desk`, `order_send`, `order_audit`, ...), overlapped
-    //           concurrently with Lane A2.
-    //   Lane B (xtask-cache/* + receipts): roadmap lock + crate graph + positive AST audit +
-    //           content-addressed no-OS & 3 controls + fast `xtask` unit tests.
-    //   Lane C (receipts + lean/): content-addressed Charon+Aeneas extraction + multi-core
-    //           `lake build` + `Audit.lean`.
+    // Four lanes in parallel, each in its own cargo target, so no lane waits on another's lock:
+    //   clippy (ci-clippy target): strict workspace release clippy, yielding the CPU.
+    //   tests (the release target): one build of every test binary, example and shipping unit;
+    //         then the shipping binaries (built already, hashed); then the tests and the doctests
+    //         side by side.
+    //   checks (xtask-cache/* + receipts): roadmap lock, crate graph, AST audit, no-OS build,
+    //         the controls and xtask's own unit tests.
+    //   formal (receipts + lean/): the release profile read, Charon+Aeneas extraction, `lake
+    //         build` and `Audit.lean`.
+    // The release profile read (two `--unit-graph` resolutions, in xtask-cache/unit-graph) runs at
+    // the start of the formal lane, which needs `exact`'s unit fingerprint first; the checks lane
+    // takes the same read from it when it reaches the no-OS build. Nothing waits for it to start.
     let cores = match thread::available_parallelism() {
         Ok(n) => n.get(),
         Err(_) => 4,
     };
-    let (
-        lane_clippy_ms,
-        (workspace_test_stdout, lane_tests_ms),
-        (release_binaries, lane_bins_ms),
-        checks,
-        formal,
-    ) = thread::scope(|scope| {
+    if find_executable(&paths.path_env, "cargo-nextest").is_none() {
+        return Err(
+            "the gate runs the workspace's tests with cargo-nextest, which is not on PATH"
+                .to_owned(),
+        );
+    }
+    let (profile_tx, profile_rx) = std::sync::mpsc::channel::<Result<(Value, String), String>>();
+    let rustc_ref: &str = &rustc_v;
+    let accel_ref = &accel;
+    let (lane_clippy_ms, tests, checks, formal) = thread::scope(|scope| {
         let h_clippy = scope.spawn(|| -> Result<u128, String> {
             let t0 = Instant::now();
             let clippy_jobs = (cores / 4).max(2).to_string();
@@ -2065,114 +2218,27 @@ fn cmd_gate_inner(
                     "-D",
                     "warnings",
                 ]);
-            // Never wrap clippy-driver in sccache (multiple input files), but keep identical RUSTFLAGS.
-            accel.apply(&mut clippy, false);
+            accel.apply(&mut clippy);
             run_checked(&mut clippy, "workspace release clippy")?;
             Ok(t0.elapsed().as_millis())
         });
 
-        let h_tests = scope.spawn(|| -> Result<(String, u128), String> {
-            let t0 = Instant::now();
-            // The test lane is the gate's critical path: a slot per CPU, while the binaries and clippy
-            // lanes beside it yield (`yielding_cargo`). With half the CPUs, the test build of
-            // 2a748578's gate spanned 54.0 s on a 30.4 s dependency chain.
-            let test_build_jobs = cores.max(4).to_string();
-            let test_threads = if cores > 4 { cores - 4 } else { 4 }.to_string();
-            let gate_test_target = xtask_gate_test_dir(paths);
-            // Workspace tests in --release --locked --offline (`CARGO_INCREMENTAL=0`), lock-disjoint
-            // from `--bins` so dev-dependency feature unification never forces a double compile.
-            let test_stdout = if accel.nextest_bin.is_some() {
-                let mut nextest = Command::new(&paths.cargo_bin);
-                nextest
-                    .current_dir(&paths.rust_dir)
-                    .env("PATH", &paths.path_env)
-                    .env("CARGO_INCREMENTAL", "0")
-                    .env("CARGO_TARGET_DIR", &gate_test_target)
-                    .env("CARGO_BUILD_JOBS", &test_build_jobs)
-                    .env("NEXTEST_TEST_THREADS", &test_threads)
-                    .args([
-                        "nextest",
-                        "run",
-                        "--workspace",
-                        "--exclude",
-                        "xtask",
-                        "--release",
-                        "--locked",
-                        "--offline",
-                        "--timings",
-                        "--no-fail-fast",
-                        "--status-level",
-                        "pass",
-                        "--final-status-level",
-                        "fail",
-                    ]);
-                accel.apply(&mut nextest, true);
-                let nx_out = run_checked_combined(&mut nextest, "workspace release nextest")?;
-                let mut doctests = Command::new(&paths.cargo_bin);
-                doctests
-                    .current_dir(&paths.rust_dir)
-                    .env("PATH", &paths.path_env)
-                    .env("CARGO_INCREMENTAL", "0")
-                    .env("CARGO_TARGET_DIR", &gate_test_target)
-                    .env("CARGO_BUILD_JOBS", &test_build_jobs)
-                    .args([
-                        "test",
-                        "--doc",
-                        "--workspace",
-                        "--exclude",
-                        "xtask",
-                        "--release",
-                        "--locked",
-                        "--offline",
-                    ]);
-                accel.apply(&mut doctests, true);
-                let doc_out = run_checked(&mut doctests, "workspace release doctests")?;
-                format!("{nx_out}\n{doc_out}")
-            } else {
-                let mut tests = Command::new(&paths.cargo_bin);
-                tests
-                    .current_dir(&paths.rust_dir)
-                    .env("PATH", &paths.path_env)
-                    .env("CARGO_INCREMENTAL", "0")
-                    .env("CARGO_TARGET_DIR", &gate_test_target)
-                    .env("CARGO_BUILD_JOBS", &test_build_jobs)
-                    .args([
-                        "test",
-                        "--workspace",
-                        "--exclude",
-                        "xtask",
-                        "--release",
-                        "--locked",
-                        "--offline",
-                        "--no-fail-fast",
-                    ]);
-                accel.apply(&mut tests, true);
-                run_checked(&mut tests, "workspace release tests")?
-            };
-            Ok((test_stdout, t0.elapsed().as_millis()))
-        });
+        let h_tests =
+            scope.spawn(|| run_test_lane(paths, scratch, &accel, cores, skip_repro_build));
 
-        let h_bins = scope.spawn(|| -> Result<(Value, u128), String> {
-            let t0 = Instant::now();
-            let bins_jobs = (cores / 2).max(4).to_string();
-            let binaries = if skip_repro_build {
-                Value::Null
-            } else {
-                build_release_binaries(paths, &accel, &bins_jobs)?
-            };
-            Ok((binaries, t0.elapsed().as_millis()))
-        });
-
-        let h_checks = scope.spawn(|| -> Result<ChecksLaneOut, String> {
+        let h_checks = scope.spawn(move || -> Result<ChecksLaneOut, String> {
             let t0 = Instant::now();
             let roadmap_lock = verify_roadmap_lock(paths, false)?;
             let crate_graph = verify_workspace_crate_graph(paths)?;
             let ast_audit = ast_audit::run_audit(&paths.repo_root, ast_audit::AuditMode::Check)?;
-            let no_os = verify_exact_no_os_or_cached(paths, scratch, &rustc_v, &exact_unit_fp)?;
+            let (release_profile, exact_unit_fp) = profile_rx.recv().map_err(|_| {
+                "the formal lane ended before it read the release profile".to_owned()
+            })??;
+            let no_os = verify_exact_no_os_or_cached(paths, scratch, rustc_ref, &exact_unit_fp)?;
             let controls = if skip_controls {
                 json!("skipped")
             } else {
-                run_in_tree_controls_or_cached(paths, scratch, &rustc_v)?
+                run_in_tree_controls_or_cached(paths, scratch, rustc_ref)?
             };
             let xtask_unit_target = xtask_cache_dir(paths, "xtask-unit");
             let xtask_jobs = (cores / 6).max(2).to_string();
@@ -2200,10 +2266,10 @@ fn cmd_gate_inner(
                     "--skip",
                     "exact_builds_with_no_os",
                 ]);
-            accel.apply(&mut xtask_unit, true);
+            accel_ref.apply(&mut xtask_unit);
             run_checked(&mut xtask_unit, "xtask fast unit tests")?;
             Ok(ChecksLaneOut {
-                release_profile: release_profile.clone(),
+                release_profile,
                 roadmap_lock,
                 crate_graph,
                 ast_audit,
@@ -2213,10 +2279,15 @@ fn cmd_gate_inner(
             })
         });
 
-        let h_extract = scope.spawn(|| -> Result<ExtractLaneOut, String> {
+        let h_extract = scope.spawn(move || -> Result<ExtractLaneOut, String> {
             let t0 = Instant::now();
+            let held = release_profile_held(paths, scratch);
+            // The checks lane gets the read whether it held or not, so it reports, not hangs.
+            let _ = profile_tx.send(held.clone());
+            let (_, exact_unit_fp) = held?;
+            let profile_ms = t0.elapsed().as_millis();
             let (audit, cached, input_sha, covered_digests) =
-                verify_exact_extraction_or_cached(paths, scratch, &rustc_v, &exact_unit_fp)?;
+                verify_exact_extraction_or_cached(paths, scratch, rustc_ref, &exact_unit_fp)?;
             let extract_ms = t0.elapsed().as_millis();
             let (lean_status, lake_ms, lean_audit_ms) = if skip_lean {
                 ("skipped".to_owned(), 0u128, 0u128)
@@ -2228,6 +2299,7 @@ fn cmd_gate_inner(
                 cached,
                 input_sha,
                 covered_digests,
+                profile_ms,
                 extract_ms,
                 lean_status,
                 lake_ms,
@@ -2244,10 +2316,6 @@ fn cmd_gate_inner(
             .join()
             .map_err(|_| "rust tests lane panicked".to_owned())
             .and_then(|res| res);
-        let bins_res = h_bins
-            .join()
-            .map_err(|_| "release binaries lane panicked".to_owned())
-            .and_then(|res| res);
         let checks_res = h_checks
             .join()
             .map_err(|_| "checks/controls lane panicked".to_owned())
@@ -2256,20 +2324,17 @@ fn cmd_gate_inner(
             .join()
             .map_err(|_| "charon/aeneas extraction + lean lane panicked".to_owned())
             .and_then(|res| res);
-        match (clippy_res, tests_res, bins_res, checks_res, extract_res) {
-            (Ok(clippy_ms), Ok(tests), Ok(bins), Ok(checks), Ok(extract)) => {
-                Ok::<_, String>((clippy_ms, tests, bins, checks, extract))
+        match (clippy_res, tests_res, checks_res, extract_res) {
+            (Ok(clippy_ms), Ok(tests), Ok(checks), Ok(extract)) => {
+                Ok::<_, String>((clippy_ms, tests, checks, extract))
             }
-            (clippy, tests, bins, checks, extract) => {
+            (clippy, tests, checks, extract) => {
                 let mut failures: Vec<String> = Vec::new();
                 if let Err(err) = clippy {
                     failures.push(format!("[clippy lane] {err}"));
                 }
                 if let Err(err) = tests {
                     failures.push(format!("[rust tests lane] {err}"));
-                }
-                if let Err(err) = bins {
-                    failures.push(format!("[release binaries lane] {err}"));
                 }
                 if let Err(err) = checks {
                     failures.push(format!("[checks lane] {err}"));
@@ -2281,10 +2346,14 @@ fn cmd_gate_inner(
             }
         }
     })?;
+    let workspace_test_stdout = &tests.stdout;
+    // Every test's outcome and time goes to the log, green or red: the runner names the slowest
+    // tests from it, and orders the next run's longest tests first by them.
+    eprintln!("{workspace_test_stdout}");
 
-    verify_checked_acceptance_targets_ran(&checks.roadmap_lock, &workspace_test_stdout)?;
+    verify_checked_acceptance_targets_ran(&checks.roadmap_lock, workspace_test_stdout)?;
     if !test_output_passed_test(
-        &workspace_test_stdout,
+        workspace_test_stdout,
         "live_vs_replay_equivalence_on_real_four_venue_tapes",
     ) {
         return Err(
@@ -2345,17 +2414,20 @@ fn cmd_gate_inner(
         "crate_graph": checks.crate_graph,
         "controls": checks.controls,
         "live_vs_replay_equivalence": "verified (kalshi, polymarket-us, coinbase, ibkr)",
-        "release_binaries": release_binaries,
+        "release_binaries": tests.release_binaries,
         "lean_audit": formal.lean_status,
         "timings_ms": {
-            "phase1_clippy": lane_clippy_ms,
-            "phase1_rust_tests": lane_tests_ms,
-            "phase1_release_binaries": lane_bins_ms,
-            "phase1_rust_test_build": lane_tests_ms.max(lane_bins_ms),
-            "phase1_checks_and_controls": checks.elapsed_ms,
-            "phase1_charon_aeneas_extract": formal.extract_ms,
-            "phase2_lake_build": formal.lake_ms,
-            "phase2_lean_audit": formal.lean_audit_ms,
+            "clippy": lane_clippy_ms,
+            "rust_tests_lane": tests.lane_ms,
+            "rust_test_build": tests.build_ms,
+            "release_binaries": tests.bins_ms,
+            "rust_test_run": tests.run_ms,
+            "rust_doctests": tests.doc_ms,
+            "checks_and_controls": checks.elapsed_ms,
+            "release_profile_read": formal.profile_ms,
+            "charon_aeneas_extract": formal.extract_ms,
+            "lake_build": formal.lake_ms,
+            "lean_audit": formal.lean_audit_ms,
             "total": total_ms
         }
     });
@@ -2575,7 +2647,10 @@ mod tests {
             "def bad : Std.I8 := 0\n",
         ] {
             assert!(fs::write(dir.join("Funs.lean"), bad).is_ok());
-            assert!(audit_extracted_lean(&dir).is_err(), "expected refusal for {bad}");
+            assert!(
+                audit_extracted_lean(&dir).is_err(),
+                "expected refusal for {bad}"
+            );
         }
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2588,7 +2663,8 @@ mod tests {
                 { "name": "cc", "kind": "build" }
             ]
         })];
-        let err = super::audit_crate_graph(&exact_build_dep).expect_err("must refuse exact build dep");
+        let err =
+            super::audit_crate_graph(&exact_build_dep).expect_err("must refuse exact build dep");
         assert!(err.exact_depends_on.contains("cc"));
 
         let proposer_net = vec![
@@ -2756,7 +2832,10 @@ mod tests {
         let d4 = super::exact_extraction_input_sha256(&p, "rustc-a", fp_b).expect("digest fp");
         assert_eq!(d1, d2);
         assert_ne!(d1, d3, "rustc change must invalidate extraction digest");
-        assert_ne!(d1, d4, "exact profile change must invalidate extraction digest");
+        assert_ne!(
+            d1, d4,
+            "exact profile change must invalidate extraction digest"
+        );
         assert!(e_map.contains_key("rust/xtask/src/formal.rs"));
         assert!(e_map.contains_key("exact_release_unit"));
         assert!(

@@ -17,5 +17,11 @@ serde_json = "1"
 [dev-dependencies]
 evidence = { path = "../evidence" }
 
+# bus_cost carries unit tests of its own histogram, arrival window and decode pipeline. An example
+# is built by `cargo test` but its tests are not run unless it says so.
+[[example]]
+name = "bus_cost"
+test = true
+
 [lints]
 workspace = true

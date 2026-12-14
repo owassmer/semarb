@@ -479,20 +479,21 @@ def test_cargo_build_timings_reads_a_real_report_and_moves_it_into_the_log(tmp_p
     assert "no timing report" in missing["error"]
 
 
-def test_every_job_environment_fingerprints_by_content_on_the_runners_own_sccache(tmp_path: Path) -> None:
+def test_every_job_environment_fingerprints_by_content_and_wraps_no_compiler(tmp_path: Path, monkeypatch) -> None:
     runner = _load("ci_runner")
+    monkeypatch.setenv("RUSTC_WRAPPER", "sccache")
     env = runner.base_env(
         tmp_path / "work",
         tmp_path / "target",
         tmp_path / "tmp",
         "--remap-path-prefix=x=/semarb",
-        use_sccache=False,
-        incremental=True,
+        incremental=False,
     )
     # Both are needed: since cargo#17382 the -Z flag alone leaves mtime freshness in place.
     assert env["CARGO_UNSTABLE_CHECKSUM_FRESHNESS"] == "true"
     assert env["CARGO_BUILD_FINGERPRINT"] == "content"
-    assert env["SCCACHE_SERVER_PORT"] == runner.CI_SCCACHE_PORT != "4226"
+    # A wrapper that answers at the end of a compile (sccache) defeats cargo's pipelining.
+    assert "RUSTC_WRAPPER" not in env
     # The reader-backed tests run on the 2-layer cut of the production reader.
     assert env["SEMARB_TEST_READER"].endswith("/ci-models/gliner2.5-cut2-047d4d6b21c3")
     assert env["SEMARB_PRIOR"].endswith("/ci-pins/libertas-pin-3e61cfe9")
@@ -680,6 +681,65 @@ def test_parse_nextest_log_names_every_test_that_did_not_pass_whatever_its_statu
         encoding="utf-8",
     )
     assert runner.parse_nextest_log(short)["unaccounted"] == 2
+
+
+def test_a_green_gates_slowest_tests_become_the_next_runs_priorities(tmp_path: Path, monkeypatch) -> None:
+    import tomllib
+
+    runner = _load("ci_runner")
+    # 4a9a36c9's per-commit run on the cut reader (gate-1, 17:23Z): 792 passed in 43.9 s.
+    real = ROOT / "tests" / "fixtures" / "nextest" / "4a9a36c9_green_cut_reader.log"
+    details = runner.parse_nextest_log(real)
+    assert details["summary"] == "Summary [  43.910s] 792 tests run: 792 passed, 13 skipped"
+    path = tmp_path / "priorities.toml"
+    assert runner.write_test_priorities(details, path) == 12
+    overrides = tomllib.loads(path.read_text(encoding="utf-8"))["profile"]["default"]["overrides"]
+    # Longest first, each override a priority and nothing else.
+    assert [o["priority"] for o in overrides] == list(range(100, 88, -1))
+    assert all(set(o) == {"filter", "priority"} for o in overrides)
+    assert overrides[0]["filter"] == "test(=an_hours_ladder_on_one_observation_is_certified_by_its_declared_programs)"
+    assert overrides[2]["filter"] == "test(=tests::examples_writes_every_matured_label_as_a_row_a_step_takes)"
+
+    # Failed tests, and passing ones under the floor, give no priority.
+    details["slowest"][0]["status"] = "FAIL"
+    details["slowest"][1]["seconds"] = runner.PRIORITY_FLOOR_S - 0.1
+    assert runner.write_test_priorities(details, path) == 10
+
+    # A per-commit run gets the checkout's own config followed by the priorities.
+    monkeypatch.setattr(runner, "TEST_PRIORITIES", path)
+    work = tmp_path / "work"
+    (work / "rust" / ".config").mkdir(parents=True)
+    (work / "rust" / ".config" / "nextest.toml").write_text("[profile.default]\nslow-timeout = { period = \"30s\", terminate-after = 10 }\n", encoding="utf-8")
+    args = runner.nextest_config_args(work, tmp_path)
+    assert args[0] == "--config-file"
+    merged = tomllib.loads(Path(args[1]).read_text(encoding="utf-8"))
+    assert merged["profile"]["default"]["slow-timeout"]["terminate-after"] == 10
+    assert len(merged["profile"]["default"]["overrides"]) == 10
+    env = runner.base_env(work, tmp_path / "target", tmp_path / "tmp", "", incremental=False)
+    assert env["SEMARB_NEXTEST_PRIORITIES"] == str(path)
+    path.unlink()
+    assert runner.nextest_config_args(work, tmp_path) == []
+    assert "SEMARB_NEXTEST_PRIORITIES" not in runner.base_env(work, tmp_path / "target", tmp_path / "tmp", "", incremental=False)
+
+
+def test_two_builds_in_one_target_each_get_their_own_timing_report(tmp_path: Path) -> None:
+    # The release gate's test build and then its shipping build both write a report into the
+    # release target; each call takes the oldest left, so the reports keep their builds' names.
+    runner = _load("ci_runner")
+    target = tmp_path / "target"
+    reports = target / "cargo-timings"
+    reports.mkdir(parents=True)
+    fixture = (ROOT / "tests" / "fixtures" / "cargo_timings" / "view_release.html").read_bytes()
+    (reports / "cargo-timing-20261214T190000000Z-aaaaaaaaaaaaaaaa.html").write_bytes(fixture)
+    (reports / "cargo-timing-20261214T190200000Z-bbbbbbbbbbbbbbbb.html").write_bytes(b"<html>no unit data</html>")
+    (reports / "cargo-timing.html").write_bytes(b"<html>no unit data</html>")
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    tests = runner.cargo_build_timings(target, log_dir, "gate_tests")
+    assert tests["units"] == 12 and (log_dir / "gate_tests_timings.html").read_bytes() == fixture
+    bins = runner.cargo_build_timings(target, log_dir, "gate_bins")
+    assert bins["error"] == "report has no UNIT_DATA"
+    assert not any(reports.iterdir())
 
 
 def test_the_workspace_ends_a_hung_test_and_leaves_a_working_one_to_finish() -> None:
