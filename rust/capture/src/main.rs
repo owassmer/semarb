@@ -17,6 +17,13 @@ use capture::{run, CaptureConfig, StopSignal, TwsConfig};
 use wire::credentials::Credentials;
 use wire::tls::TrustStore;
 
+/// The fold frees on one thread what another allocated (a frame the pool decoded is dropped by
+/// the applier), and on the live capture glibc's malloc and free took about 35% of the applier
+/// thread (perf on tape-20261214T0345Z, 04:16Z). mimalloc keeps a heap per thread and frees
+/// across threads without a global lock.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const USAGE: &str = "capture DIRECTORY [--public ORIGIN]... [--key ORIGIN=ID_VAR:KEY_VAR]... \
                      [--host ORIGIN=HOST]... [--server CHANNEL=HOST]... \
                      [--tws VERSIONS,MINIMUM,CLIENT_ID] [--tws-demand PATH] [--tws-exclude-publisher NAME] [--stop-file PATH] \

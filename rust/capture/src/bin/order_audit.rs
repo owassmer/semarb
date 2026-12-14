@@ -16,6 +16,11 @@ use capture::orders::audit::{Auditor, Verdict};
 use serde_json::json;
 use tape::blob::BlobStore;
 
+/// The auditor folds the tape as capture does, so it takes capture's allocator (see capture's
+/// main.rs).
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const USAGE: &str =
     "order_audit TAPE [--archive DIR] [--blob-dir DIR] [--stop-file PATH] [--follow]";
 
