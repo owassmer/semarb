@@ -32,10 +32,23 @@
 //! The model's arithmetic is binary floating point: it states probabilities, and every
 //! probability it hands on is rounded outward to an exact rational.
 
+use super::{
+    credal::{CredalSet, Law as CredalLaw},
+    menu::{claim_key, Scoped},
+    Resolution,
+};
 use exact::{
+    amount::ScalarExpr as E,
     instant::UtcInstant,
     num::{Int, Mag, PosMag, PosQ, Q, Sign},
     schema::ParamValue,
+};
+use reading::{
+    formula::{cells, Bindings, Statement, ValueExpr},
+    semantic::{
+        determination::{port_name, ports, Port},
+        egraph::{LoweredClaim, LoweredJointRelation, WallAuthority},
+    },
 };
 use std::collections::BTreeMap;
 use view::{scoped_key, terms::Fixing, Event, Key};
@@ -194,6 +207,16 @@ impl Program {
         let first = lo.div_euclid(1000) + i64::from(lo.rem_euclid(1000) != 0);
         let last = hi.div_euclid(1000);
         (first..=last).map(|s| s * 1000).collect()
+    }
+
+    /// The final whole second inside the window, in UTC milliseconds (`window().last()`).
+    pub fn last_second_ms(&self) -> i64 {
+        let hi = match self.closure {
+            Closure::StartClosedEndOpen => self.end_ms - 1,
+            Closure::StartOpenEndClosed => self.end_ms,
+        };
+        // classified(wire_fact): milliseconds in a second
+        hi.div_euclid(1000) * 1000
     }
 }
 
@@ -687,24 +710,28 @@ impl Stratum {
         }
     }
 
-    /// Run every trial whose window has ended by `at_ms`.
+    /// Run every trial whose final window second has been published by `at_ms`.
+    /// Each trial is stated `lead_ms` before the window's final second so even octave 0
+    /// (`lead_ms = 1000 ms`) always leaves at least one unpublished second (never calibrating
+    /// an already-exact point mass under floating-point rounding).
     fn advance(&mut self, path: &Path, template: &Program, at_ms: i64) {
         let Some(first) = path.first_ms() else {
             return;
         };
         let levels = levels();
+        let end_offset = template.end_ms - template.last_second_ms();
         let mut t = match self.next_ms {
             Some(t) => t,
             // The first trial is stated once a window of history has been published.
             None => first + template.seconds * 1000,
         };
         loop {
-            let end = t + self.lead_ms;
-            if end > at_ms {
+            let last_sec = t + self.lead_ms;
+            if last_sec > at_ms {
                 break;
             }
             let program = Program {
-                end_ms: end,
+                end_ms: last_sec + end_offset,
                 ..template.clone()
             };
             let realized = program
@@ -729,7 +756,7 @@ impl Stratum {
                 }
                 (Ok(_), None) | (Err(_), _) => self.unresolved += 1,
             }
-            t = end;
+            t = last_sec;
         }
         self.next_ms = Some(t);
     }
@@ -953,14 +980,19 @@ impl Head {
         let at_ms = i64::try_from(instant_ns(at)?.div_euclid(1_000_000))
             .map_err(|_| "an instant out of range")?;
         let law = Law::at(&program, path, at_ms)?;
-        let lead_ms = program.end_ms - at_ms;
-        let k = octave(lead_ms);
-        let next = count(self.strata.len());
-        let stratum = self
-            .strata
-            .entry((series.clone(), k))
-            .or_insert_with(|| Stratum::new(next, k));
-        stratum.advance(path, &program, at_ms);
+        let lead_ms = program.last_second_ms() - at_ms;
+        let stratum = if lead_ms <= 0 {
+            Stratum::new(0, 0)
+        } else {
+            let k = octave(lead_ms);
+            let next = count(self.strata.len());
+            let stratum = self
+                .strata
+                .entry((series.clone(), k))
+                .or_insert_with(|| Stratum::new(next, k));
+            stratum.advance(path, &program, at_ms);
+            stratum.clone()
+        };
         // A series no venue statement has been held against is measured by none: its
         // measurement bound is then the whole of the unit interval.
         let agreement = match self.agreement.get(&series) {
@@ -972,11 +1004,442 @@ impl Head {
         };
         Ok(Calibrated {
             law,
-            stratum: stratum.clone(),
+            stratum,
             agreement,
             risk: self.risk,
         })
     }
+
+    /// Snapshot of recorded paths and calibration state for passing off the tally thread.
+    pub fn snapshot(&self) -> Self {
+        Self {
+            paths: self.paths.clone(),
+            pending: Vec::new(),
+            agreement: self.agreement.clone(),
+            strata: self.strata.clone(),
+            risk: self.risk,
+        }
+    }
+
+    /// A digest of the head's recorded paths and measurement counts for deterministic replay.
+    pub fn digest(&self) -> [u8; 32] {
+        let mut h = crate::markout::Sha256::new();
+        h.update(b"semarb:observation-head:v1");
+        for (series, path) in &self.paths {
+            crate::markout::field(&mut h, &series.publisher.0);
+            crate::markout::field(&mut h, &series.publisher.1);
+            crate::markout::field(&mut h, &series.id);
+            h.update(count(path.len()).to_le_bytes());
+            if let Some(last) = path.last_ms() {
+                h.update(last.to_le_bytes());
+            }
+            h.update(path.conflicts.to_le_bytes());
+        }
+        for (series, a) in &self.agreement {
+            crate::markout::field(&mut h, &series.publisher.0);
+            crate::markout::field(&mut h, &series.publisher.1);
+            crate::markout::field(&mut h, &series.id);
+            h.update(a.compared.to_le_bytes());
+            h.update(a.disagreed.to_le_bytes());
+        }
+        h.finalize()
+    }
+
+    /// Lower every active claim in `scoped` whose `LoweredClaim` names an `observation_term`
+    /// (`view::terms::Fixing`) and compiled `programs` into calibrated `Law::World` bounds in `K`.
+    /// Works for any 1D piecewise-constant payout graph (binary thresholds, range buckets, ladders)
+    /// via `reading::formula::cells::distinguish`, adding any `WallAuthority::Inferred` error rate
+    /// outward so induced fixings never masquerade as `Γ`.
+    pub fn laws(
+        &mut self,
+        lowered: &LoweredJointRelation,
+        scoped: &Scoped,
+        at: &UtcInstant,
+        kinds: &mut BTreeMap<String, u64>,
+    ) -> Result<(CredalSet, BTreeMap<String, u64>), String> {
+        let mut tradable: BTreeMap<Key, Vec<String>> = BTreeMap::new();
+        for menu in &scoped.menus {
+            for claim in &menu.domain.claims {
+                let origins = tradable.entry(claim.listing.clone()).or_default();
+                if !origins.contains(&claim.origin) {
+                    origins.push(claim.origin.clone());
+                }
+            }
+        }
+        let mut laws = Vec::new();
+        let mut refusals: BTreeMap<String, u64> = BTreeMap::new();
+        let mut refuse = |why: &str| *refusals.entry(why.to_owned()).or_default() += 1;
+        // Allocate one third of head risk to inferred fixing/program authorities (leaving one third
+        // each for calibration and measurement via Calibrated::log_inv).
+        // classified(wire_fact): three equal risk shares (calibration, measurement, authority)
+        let auth_risk = self.risk / 3.0;
+        for claim in &lowered.claims {
+            let Some(read_fixing) = &claim.observation_term else {
+                continue;
+            };
+            let listing_key = claim_key(&claim.claim);
+            let Some(origins) = tradable.get(&listing_key) else {
+                continue;
+            };
+            if claim.programs.is_empty() {
+                refuse("observation: claim names a fixing but has no compiled payout program");
+                continue;
+            }
+            let mut auth_err = 0.0;
+            let mut measured = true;
+            for authority in [read_fixing.basis.as_ref(), claim.basis.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                let WallAuthority::Inferred {
+                    reader_version,
+                    kind,
+                    pairs,
+                    disagreements,
+                } = authority
+                else {
+                    continue;
+                };
+                if *pairs == 0 {
+                    measured = false;
+                    break;
+                }
+                let name = format!("obs {reader_version} {kind}");
+                let next = u64::try_from(kinds.len()).map_err(|_| "kinds")?;
+                let k = *kinds.entry(name).or_insert(next);
+                let share = auth_risk / fk(k);
+                let n = f(*pairs);
+                let log_inv = (1.0 / share).ln() + (n * (n + 1.0)).ln();
+                auth_err += kl_bounds(*pairs, *disagreements, log_inv).1;
+            }
+            if !measured {
+                refuse("observation: inferred fixing or program authority has no settled trial");
+                continue;
+            }
+            let calibrated = match self.law(&read_fixing.fixing, at) {
+                Ok(c) => c,
+                Err(why) => {
+                    refuse(why);
+                    continue;
+                }
+            };
+            let regions = match evaluate_claim_regions(claim) {
+                Ok(Some(r)) => r,
+                Ok(None) => {
+                    refuse("observation: payout program is not piecewise-constant over fixing");
+                    continue;
+                }
+                Err(why) => {
+                    refuse(why);
+                    continue;
+                }
+            };
+            let bounds = match region_resolution_bounds(&regions, &calibrated, auth_err) {
+                Ok(b) => b,
+                Err(why) => {
+                    refuse(why);
+                    continue;
+                }
+            };
+            for (resolution, (lower, upper)) in bounds {
+                if !lower.is_positive() && upper == Q::one() {
+                    continue;
+                }
+                for origin in origins {
+                    laws.push(CredalLaw::World {
+                        at: vec![(origin.clone(), listing_key.clone(), resolution.clone())],
+                        lower: lower.clone(),
+                        upper: upper.clone(),
+                    });
+                }
+            }
+        }
+        Ok((CredalSet { laws }, refusals))
+    }
+}
+
+/// Elementary partition of `ℝ` induced by a claim's compiled 1D payout programs:
+/// `knots` in strictly increasing order (`k_0 < ... < k_{m-1}`), and `2m + 1` elementary cells:
+/// even index `2j` = open interval `(k_{j-1}, k_j)`, odd index `2j + 1` = point `{k_j}`.
+/// Each cell lists the set of `Resolution`s admitted across `claim.programs` (`None` = open/review).
+struct ClaimRegions {
+    knots: Vec<Q>,
+    /// Per elementary cell (`2 * knots.len() + 1` entries): for each program, the resolution it
+    /// produces on that cell (`None` if requirement failed / ambiguous / open).
+    cells: Vec<Vec<Option<Resolution>>>,
+}
+
+fn substitute_slots(
+    e: &ValueExpr,
+    table: &BTreeMap<String, Port>,
+    written: &[Option<Q>],
+    stated: &str,
+) -> Result<ValueExpr, Refusal> {
+    let t = |x: &ValueExpr| substitute_slots(x, table, written, stated).map(Box::new);
+    let slot = |k: usize| -> Result<Q, Refusal> {
+        written
+            .get(k)
+            .cloned()
+            .flatten()
+            .ok_or("observation: claim program reads an unwritten slot")
+    };
+    Ok(match e {
+        E::Const { value } => E::Const {
+            value: value.clone(),
+        },
+        E::Input { name } => match table.get(name) {
+            Some(Port::Stated) => E::Input { name: name.clone() },
+            Some(Port::Slot(k)) => E::Const { value: slot(*k)? },
+            Some(Port::LessSlot(k)) => E::Add {
+                a: Box::new(E::Input {
+                    name: stated.to_owned(),
+                }),
+                b: Box::new(E::Const {
+                    value: slot(*k)?.neg(),
+                }),
+            },
+            Some(Port::IsSlot(_)) => return Err("observation: claim program reads a word slot"),
+            None => return Err("observation: claim program reads a foreign input"),
+        },
+        E::Add { a, b } => E::Add { a: t(a)?, b: t(b)? },
+        E::Mul { a, b } => E::Mul { a: t(a)?, b: t(b)? },
+        E::Neg { a } => E::Neg { a: t(a)? },
+        E::DivOr { a, b, otherwise } => E::DivOr {
+            a: t(a)?,
+            b: t(b)?,
+            otherwise: t(otherwise)?,
+        },
+        E::Least { a, b } => E::Least { a: t(a)?, b: t(b)? },
+        E::Greatest { a, b } => E::Greatest { a: t(a)?, b: t(b)? },
+        E::Round { a, quantum, mode } => E::Round {
+            a: t(a)?,
+            quantum: quantum.clone(),
+            mode: *mode,
+        },
+        E::IfLe {
+            a,
+            b,
+            when_le,
+            otherwise,
+        } => E::IfLe {
+            a: t(a)?,
+            b: t(b)?,
+            when_le: t(when_le)?,
+            otherwise: t(otherwise)?,
+        },
+    })
+}
+
+fn eval_program_at(
+    flows: &[(ValueExpr, ValueExpr)],
+    reqs: &[ValueExpr],
+    stated: &str,
+    x: &Q,
+) -> Option<Resolution> {
+    let mut facts = Bindings::new();
+    facts.insert(stated.to_owned(), x.clone());
+    for req in reqs {
+        let val = match Statement::Predicate(req.clone()).evaluate(&facts) {
+            Ok(Some(v)) => v,
+            Ok(None) | Err(_) => return None,
+        };
+        if !val.is_positive() {
+            return None;
+        }
+    }
+    let mut total = Q::zero();
+    for (when, amount) in flows {
+        let award = match (Statement::Award {
+            when: when.clone(),
+            amount: amount.clone(),
+        })
+        .evaluate(&facts)
+        {
+            Ok(Some(v)) => v,
+            Ok(None) => Q::zero(),
+            Err(_) => return None,
+        };
+        total = total.add(&award);
+    }
+    Some(Resolution::Determined(total))
+}
+
+type BoundProgram = (Vec<(ValueExpr, ValueExpr)>, Vec<ValueExpr>);
+type ResolutionBound = (Resolution, (Q, Q));
+
+fn evaluate_claim_regions(claim: &LoweredClaim) -> Result<Option<ClaimRegions>, Refusal> {
+    let stated = port_name(Port::Stated);
+    let table = ports(claim.slots);
+    let written: Vec<Option<Q>> = (0..claim.slots)
+        .map(|k| claim.fixed.get(&port_name(Port::Slot(k))).cloned())
+        .collect();
+    let mut statements = Vec::new();
+    let mut bound_programs: Vec<BoundProgram> = Vec::new();
+    for p in &claim.programs {
+        let mut p_flows = Vec::with_capacity(p.flows.len());
+        let mut p_reqs = Vec::with_capacity(p.requirements.len());
+        for f in &p.flows {
+            let when = substitute_slots(&f.when, &table, &written, &stated)?;
+            let amount = substitute_slots(&f.amount, &table, &written, &stated)?;
+            statements.push(Statement::Award {
+                when: when.clone(),
+                amount: amount.clone(),
+            });
+            p_flows.push((when, amount));
+        }
+        for r in &p.requirements {
+            let when = substitute_slots(&r.when, &table, &written, &stated)?;
+            statements.push(Statement::Predicate(when.clone()));
+            p_reqs.push(when);
+        }
+        bound_programs.push((p_flows, p_reqs));
+    }
+    if statements.is_empty() {
+        return Ok(None);
+    }
+    let Ok(witnesses) = cells::distinguish(&statements, &stated, &Bindings::new()) else {
+        return Ok(None);
+    };
+    let mut knots: Vec<Q> = Vec::new();
+    let mut cell_probes: Vec<Vec<Q>> = vec![Vec::new()];
+    for w in witnesses {
+        if w.boundary {
+            knots.push(w.input.clone());
+            cell_probes.push(vec![w.input]);
+            cell_probes.push(Vec::new());
+        } else if let Some(last) = cell_probes.last_mut() {
+            last.push(w.input);
+        }
+    }
+    let mut cells_out = Vec::with_capacity(cell_probes.len());
+    for probes in &cell_probes {
+        let Some(first) = probes.first() else {
+            return Ok(None);
+        };
+        let mut per_prog = Vec::with_capacity(bound_programs.len());
+        for (flows, reqs) in &bound_programs {
+            let r0 = eval_program_at(flows, reqs, &stated, first);
+            // If an open interval's two probes give different awards (e.g. non-constant linear
+            // scalar payoff on an interval), do not collapse it to a single point award.
+            let mut constant = true;
+            for other in probes.iter().skip(1) {
+                if eval_program_at(flows, reqs, &stated, other) != r0 {
+                    constant = false;
+                    break;
+                }
+            }
+            if !constant {
+                return Ok(None);
+            }
+            per_prog.push(r0);
+        }
+        cells_out.push(per_prog);
+    }
+    Ok(Some(ClaimRegions {
+        knots,
+        cells: cells_out,
+    }))
+}
+
+/// Probability bounds for a contiguous index range `[start_idx, end_idx]` of elementary cells in
+/// `ClaimRegions` (`2 * j` = open interval `(k_{j-1}, k_j)`, `2 * j + 1` = point `{k_j}`).
+fn run_bounds(
+    knots: &[Q],
+    start_idx: usize,
+    end_idx: usize,
+    calibrated: &Calibrated,
+) -> Result<(f64, f64), Refusal> {
+    // classified(wire_fact): elementary partition alternates open intervals (even) and boundary knots (odd)
+    let stride = 2usize;
+    let (hi_lo, hi_hi) = if end_idx == stride * knots.len() {
+        (1.0, 1.0)
+    } else if end_idx.is_multiple_of(stride) {
+        // Ends on open interval (..., k_{end_idx / 2}): strict `< k`
+        let (a, b) = calibrated.below(&knots[end_idx / stride], true)?;
+        (q_f64(&a), q_f64(&b))
+    } else {
+        // Ends on point `{k_{end_idx / 2}}`: inclusive `<= k`
+        let (a, b) = calibrated.below(&knots[end_idx / stride], false)?;
+        (q_f64(&a), q_f64(&b))
+    };
+    let (lo_lo, lo_hi) = if start_idx == 0 {
+        (0.0, 0.0)
+    } else if start_idx % stride == 1 {
+        // Starts at point `{k_{start_idx / 2}}`: subtract strict `< k`
+        let (a, b) = calibrated.below(&knots[start_idx / stride], true)?;
+        (q_f64(&a), q_f64(&b))
+    } else {
+        // Starts at open interval `(k_{start_idx / 2 - 1}, ...)`: subtract inclusive `<= k`
+        let (a, b) = calibrated.below(&knots[start_idx / stride - 1], false)?;
+        (q_f64(&a), q_f64(&b))
+    };
+    Ok(((hi_lo - lo_hi).max(0.0), (hi_hi - lo_lo).min(1.0)))
+}
+
+fn region_resolution_bounds(
+    regions: &ClaimRegions,
+    calibrated: &Calibrated,
+    auth_err: f64,
+) -> Result<Vec<ResolutionBound>, Refusal> {
+    let mut distinct: Vec<Resolution> = Vec::new();
+    for cell in &regions.cells {
+        for r in cell.iter().flatten() {
+            if !distinct.contains(r) {
+                distinct.push(r.clone());
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(distinct.len());
+    for res in distinct {
+        let all_match: Vec<bool> = regions
+            .cells
+            .iter()
+            .map(|c| !c.is_empty() && c.iter().all(|o| o.as_ref() == Some(&res)))
+            .collect();
+        let any_match: Vec<bool> = regions
+            .cells
+            .iter()
+            .map(|c| c.iter().any(|o| o.is_none() || o.as_ref() == Some(&res)))
+            .collect();
+        let mut lower_sum = 0.0;
+        let mut i = 0;
+        while i < all_match.len() {
+            if !all_match[i] {
+                i += 1;
+                continue;
+            }
+            let mut j = i;
+            while j + 1 < all_match.len() && all_match[j + 1] {
+                j += 1;
+            }
+            let (lo, _) = run_bounds(&regions.knots, i, j, calibrated)?;
+            lower_sum += lo;
+            i = j + 1;
+        }
+        let mut upper_sum = 0.0;
+        let mut i = 0;
+        while i < any_match.len() {
+            if !any_match[i] {
+                i += 1;
+                continue;
+            }
+            let mut j = i;
+            while j + 1 < any_match.len() && any_match[j + 1] {
+                j += 1;
+            }
+            let (_, hi) = run_bounds(&regions.knots, i, j, calibrated)?;
+            upper_sum += hi;
+            i = j + 1;
+        }
+        out.push((
+            res,
+            (
+                down((lower_sum - auth_err).max(0.0)),
+                up((upper_sum + auth_err).min(1.0)),
+            ),
+        ));
+    }
+    Ok(out)
 }
 
 /// Whether a venue's statement of a mean, rounded to the nearest at `places`, is the exact mean
@@ -1006,9 +1469,11 @@ pub struct Calibrated {
 
 impl Calibrated {
     fn log_inv(&self, first: u64) -> f64 {
-        // The k-th to appear takes 1/((k+1)(k+2)) of its half of the head's risk.
+        // The k-th to appear takes 1/((k+1)(k+2)) of its third of the head's risk (one third
+        // calibration, one third measurement, one third inferred fixing/program authorities).
+        // classified(wire_fact): three equal risk shares across head sub-bounds
         let k = f(first);
-        let share = 0.5 * self.risk / ((k + 1.0) * (k + 2.0));
+        let share = (self.risk / 3.0) / ((k + 1.0) * (k + 2.0));
         (1.0 / share).ln()
     }
 

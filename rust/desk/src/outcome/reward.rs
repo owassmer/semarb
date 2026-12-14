@@ -50,7 +50,10 @@ use exact::{
 };
 use intake::order_wire::format_ratio;
 use std::collections::{BTreeMap, BTreeSet};
-use view::{scoped_key, Event, Folded, Key, Op, PeriodEnd, RestingRewardSpec, VenueTermRule, View};
+use view::{
+    scoped_key, Event, Folded, Key, Op, PeriodEnd, PeriodStart, RestingRewardSpec, VenueTermRule,
+    View,
+};
 
 // classified(wire_fact): nanoseconds in a second of the tape's clocks
 const NS_PER_SECOND: u64 = 1_000_000_000;
@@ -295,22 +298,48 @@ impl Program {
         let discount = scalar(&spec.discount_factor.0)
             .ok_or_else(|| fail("program: states no discount factor"))?
             .over(Sign::Pos, &spec.discount_factor.1);
-        let start = instant(&spec.start).ok_or_else(|| fail("program: states no start"))?;
+        let api_start = instant(&spec.start).ok_or_else(|| fail("program: states no start"))?;
+        let kind_code = spec.period_kind.as_deref().and_then(|kind_param| {
+            match find(kind_param) {
+                Some(ParamValue::Quantity { quantity }) => Some(quantity.id().code()),
+                Some(_) | None => None,
+            }
+        });
+        let event_offset = |seconds: u64| -> Result<UtcInstant, ReadError> {
+            let event_param = spec
+                .event_start
+                .as_deref()
+                .ok_or_else(|| fail("program: period bound needs event_start parameter"))?;
+            let event_start = instant(event_param)
+                .ok_or_else(|| fail("program: period states no event start"))?;
+            let event_ns = instant_to_ns(&event_start).map_err(ReadError::Failed)?;
+            let delta_ns = i128::from(seconds)
+                .checked_mul(i128::from(NS_PER_SECOND))
+                .ok_or_else(|| fail("program: event offset overflow"))?;
+            let target_ns = event_ns
+                .checked_sub(delta_ns)
+                .ok_or_else(|| fail("program: event offset underflow"))?;
+            Ok(ns_to_instant(&event_start, target_ns))
+        };
+        let start_rule = kind_code.and_then(|code| {
+            spec.period_starts
+                .iter()
+                .find(|(name, _)| name.as_bytes() == code)
+                .map(|(_, rule)| rule)
+        });
+        let start = match start_rule {
+            Some(PeriodStart::BeforeEventStart { seconds }) => event_offset(*seconds)?,
+            Some(PeriodStart::LocalMidnight { .. }) | None => api_start.clone(),
+        };
         let period = match instant(&spec.end) {
             Some(end) => Period::Fixed { start, end },
             None => {
-                let kind_param = spec
-                    .period_kind
-                    .as_deref()
-                    .ok_or_else(|| fail("program: states no end"))?;
-                let kind_code = match find(kind_param) {
-                    Some(ParamValue::Quantity { quantity }) => quantity.id().code(),
-                    Some(_) | None => return Err(fail("program: states no end and no period kind")),
-                };
+                let code = kind_code
+                    .ok_or_else(|| fail("program: states no end and no period kind"))?;
                 let (_, rule) = spec
                     .period_ends
                     .iter()
-                    .find(|(name, _)| name.as_bytes() == kind_code)
+                    .find(|(name, _)| name.as_bytes() == code)
                     .ok_or_else(|| fail("program: states no end and its period kind has no stated end"))?;
                 match rule {
                     PeriodEnd::LocalMidnight { zone } => {
@@ -318,26 +347,13 @@ impl Program {
                             .parse()
                             .map_err(|_| fail("program: unknown period time zone"))?;
                         Period::RecurringLocalDay {
-                            since: start,
+                            since: api_start,
                             tz,
                             until: super::menu::declared_release(view, &market),
                         }
                     }
                     PeriodEnd::BeforeEventStart { seconds } => {
-                        let event_param = spec
-                            .event_start
-                            .as_deref()
-                            .ok_or_else(|| fail("program: period end needs event_start parameter"))?;
-                        let event_start = instant(event_param)
-                            .ok_or_else(|| fail("program: period states no event start"))?;
-                        let event_ns = instant_to_ns(&event_start).map_err(ReadError::Failed)?;
-                        let delta_ns = i128::from(*seconds)
-                            .checked_mul(i128::from(NS_PER_SECOND))
-                            .ok_or_else(|| fail("program: event offset overflow"))?;
-                        let end_ns = event_ns
-                            .checked_sub(delta_ns)
-                            .ok_or_else(|| fail("program: event offset underflow"))?;
-                        let end = ns_to_instant(&event_start, end_ns);
+                        let end = event_offset(*seconds)?;
                         Period::Fixed { start, end }
                     }
                     PeriodEnd::Settlement => match super::menu::declared_release(view, &market) {
@@ -1054,10 +1070,13 @@ impl Rewards {
                     windows[slot] = None;
                 }
                 if windows[slot].is_none() && printed && counted && own.scores.is_positive() {
-                    if let Some(best) = &own.best {
+                    // Open the followed window at the program's anchor price (on PMUS `anchor ==
+                    // best`; on Kalshi `anchor` is the 1/5-target reference level where
+                    // multiplier == 1.0 even behind a small top-of-book order).
+                    if let Some(anchor) = &own.anchor {
                         windows[slot] = Some(Window {
                             start_ns: now_ns,
-                            price: best.clone(),
+                            price: anchor.clone(),
                             scores: own.scores.clone(),
                             spread: spread.clone(),
                             last_ns: now_ns,
@@ -1095,11 +1114,57 @@ impl Rewards {
         }
     }
 
-    /// The laws of the menus' resting quotes at the touch on markets a program rewards now. For
-    /// each, at the horizon whose counts value it most: the chance it fills while it rests is at
-    /// most what its kind's counts bound, and the chance it is unfilled with its reward accrued
-    /// at least what they bound, each at half its kind's share of `risk` (the k-th kind to
-    /// appear taking `1/((k+1)(k+2))` of it). Also the quotes no law is stated of, by why.
+    /// Anchor prices of active resting-reward programs on `view`, keyed by `(origin, market, buy)`.
+    /// `Scoped::from_view` includes these beside `[touch, touch + 1 tick]` so Kalshi's 1/5-target
+    /// reference bids (multiplier 1.0) compete directly in `decide`'s menu.
+    pub fn anchors(&self, view: &Folded) -> BTreeMap<(String, Key, bool), Vec<Q>> {
+        let mut out: BTreeMap<(String, Key, bool), Vec<Q>> = BTreeMap::new();
+        let Some(now) = view.current_utc().map(|at| at.ticks_ns().to_q()) else {
+            return out;
+        };
+        if self.of_market.is_empty() {
+            return out;
+        }
+        for cell in view.market.cells() {
+            let Some(book) = &cell.book else {
+                continue;
+            };
+            let market = scoped_key(cell.listing.id());
+            let Some(ids) = self.of_market.get(&market) else {
+                continue;
+            };
+            let Some(tick) = self.tick_held(view, &cell.origin, &market, &cell.listing) else {
+                continue;
+            };
+            let bids: Vec<BookLevel> = book.bids.iter().collect();
+            let asks: Vec<BookLevel> = book.asks.iter().collect();
+            for id in ids {
+                let Some(program) = self.programs.get(id) else {
+                    continue;
+                };
+                if !program.active(&now) {
+                    continue;
+                }
+                for (buy, levels) in [(true, &bids), (false, &asks)] {
+                    let w = walk(program, &tick, buy, levels);
+                    if let Some(anchor) = w.anchor {
+                        let prices = out.entry((cell.origin.clone(), market.clone(), buy)).or_default();
+                        if !prices.contains(&anchor) {
+                            prices.push(anchor);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The laws of the menus' resting quotes at an active program's anchor price (the touch on
+    /// PMUS; the 1/5-target reference price on Kalshi). For each, at the horizon whose counts
+    /// value it most: the chance it fills while it rests is at most what its kind's counts bound,
+    /// and the chance it is unfilled with its reward accrued at least what they bound, each at
+    /// half its kind's share of `risk` (the k-th kind to appear taking `1/((k+1)(k+2))` of it).
+    /// Also the quotes no law is stated of, by why.
     pub fn laws(
         &self,
         view: &Folded,
@@ -1114,7 +1179,7 @@ impl Rewards {
         };
         let per_second = PosQ::whole(PosMag::from_u64(NS_PER_SECOND).ok_or("ns")?);
         let two = PosQ::whole(PosMag::one().plus(&exact::num::Mag::one()));
-        let mut seen: BTreeSet<Seat> = BTreeSet::new();
+        let mut seen: BTreeSet<(String, Key, bool, String)> = BTreeSet::new();
         // Every full book of a market some program names, by where it is and its listing.
         let mut books: BTreeMap<(String, Key), &view::market::Cell> = BTreeMap::new();
         for cell in view.market.cells() {
@@ -1149,12 +1214,12 @@ impl Rewards {
                     refuse("reward: a program's market resolves no price tick");
                     continue;
                 };
-                let own_best = if buy { bids.first() } else { asks.first() };
-                if own_best.map(|l| &l.price) != Some(&leg.limit) {
-                    refuse("reward: no count speaks to a quote off the touch");
-                    continue;
-                }
-                if !seen.insert((leg.origin.clone(), leg.listing.clone(), buy)) {
+                if !seen.insert((
+                    leg.origin.clone(),
+                    leg.listing.clone(),
+                    buy,
+                    format_ratio(&leg.limit),
+                )) {
                     continue;
                 }
                 let spread = match (bids.first(), asks.first()) {
@@ -1167,9 +1232,11 @@ impl Rewards {
                         reserve = reserve.add(&p.amount.neg());
                     }
                 }
-                // Per program active now: what the whole quote earns per second at full
-                // retention, the seconds left of its active window, and its period end instant.
+                // Per program active now whose anchor matches `leg.limit`: what the whole quote
+                // earns per second at full retention, the seconds left of its active window, and
+                // its period end instant.
                 let mut active: Vec<(Program, Q, Q, Q)> = Vec::new();
+                let mut any_active_program = false;
                 for id in &programs {
                     let Some(program) = self.programs.get(id) else {
                         continue;
@@ -1177,6 +1244,7 @@ impl Rewards {
                     let Some((_, period_end_ns, effective_end_ns)) = program.window_at(&now) else {
                         continue;
                     };
+                    any_active_program = true;
                     let (own, other, levels) = {
                         let bid_walk = walk(program, &tick, true, &bids);
                         let ask_walk = walk(program, &tick, false, &asks);
@@ -1186,6 +1254,9 @@ impl Rewards {
                             (ask_walk, bid_walk, &asks)
                         }
                     };
+                    if own.anchor.as_ref() != Some(&leg.limit) {
+                        continue;
+                    }
                     if !counts(program, &own, &other) {
                         refuse("reward: the book's snapshot does not count for its program now");
                         continue;
@@ -1205,6 +1276,9 @@ impl Rewards {
                     active.push((program.clone(), rate, left, period_end_ns));
                 }
                 if active.is_empty() {
+                    if any_active_program {
+                        refuse("reward: no count speaks to a quote off the program's anchor");
+                    }
                     continue;
                 }
                 // The horizon the counts value most: bounded accrual less bounded fill.
@@ -1495,6 +1569,16 @@ mod tests {
                     },
                 ),
             ],
+            period_starts: vec![
+                ("day_of".into(), PeriodStart::BeforeEventStart { seconds: 21_600 }),
+                ("live".into(), PeriodStart::BeforeEventStart { seconds: 0 }),
+                (
+                    "daily_event".into(),
+                    PeriodStart::LocalMidnight {
+                        zone: "America/New_York".into(),
+                    },
+                ),
+            ],
             event_start: Some("event_start".into()),
             target_size: "target_size".into(),
             discount_factor: ("discount_factor".into(), PosQ::one()),
@@ -1580,18 +1664,21 @@ mod tests {
         let view = View::default();
         let spec = pmus_spec();
         let start = 1_797_224_400u64;
-        let now = Q::from_u64(start + 100).mul(&Q::from_u64(NS_PER_SECOND));
-        let event = start + 40_000;
-        // early ends 21,600 s (6h) before event_start.
+        let event = start + 100_000;
+        let early_now = Q::from_u64(start + 100).mul(&Q::from_u64(NS_PER_SECOND));
+        let day_of_now = Q::from_u64(event - 10_000).mul(&Q::from_u64(NS_PER_SECOND));
+        // early runs from API start until 21,600 s (6h) before event_start.
         let early = Program::read(&view, &spec, &base_pmus_params(b"m1", b"early", start, Some(event)))
             .unwrap()
             .unwrap();
-        assert!(early.period_seconds_at(&now) == Some(Q::from_u64(40_000 - 21_600)));
-        // day_of ends at event_start.
+        assert!(early.period_seconds_at(&early_now) == Some(Q::from_u64(100_000 - 21_600)));
+        assert!(!early.active(&day_of_now));
+        // day_of runs strictly from 6h before event_start until event_start (21,600 s), NOT from API start!
         let day_of = Program::read(&view, &spec, &base_pmus_params(b"m1", b"day_of", start, Some(event)))
             .unwrap()
             .unwrap();
-        assert!(day_of.period_seconds_at(&now) == Some(Q::from_u64(40_000)));
+        assert!(!day_of.active(&early_now), "day_of must not activate days early at API start");
+        assert!(day_of.period_seconds_at(&day_of_now) == Some(Q::from_u64(21_600)));
         // Undocumented "daily" kind is refused cleanly, never guessed.
         let unknown = Program::read(&view, &spec, &base_pmus_params(b"m1", b"daily", start, Some(event)));
         assert!(unknown.is_err());
@@ -1610,8 +1697,9 @@ mod tests {
         let prog_ag = Agreement::of(Name::of(b"polymarket-us incentive period", b"m_live/p1"));
         let market_ag = Agreement::of(Name::of(b"polymarket-us market", b"m_live"));
         let start = 1_797_224_400u64;
+        let event = start + 3_600;
         let close = start + 7_200;
-        let params = base_pmus_params(b"m_live", b"live", start, None);
+        let params = base_pmus_params(b"m_live", b"live", start, Some(event));
 
         // Before market declares close: refused once, even if re-delivered twice.
         let empty = View::default();

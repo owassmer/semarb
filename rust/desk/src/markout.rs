@@ -696,6 +696,10 @@ pub struct Fold {
     // Whether orders are issued on a book at every change of it, or only once none issued on
     // it before still awaits a label.
     overlapping: bool,
+    // Whether counterfactual orders are issued only on routes with a measured arrival or
+    // round-trip delay, and labelled at that single arrival horizon (skipping unmeasured routes
+    // and fixed dummy horizons before cloning listings or resolving terms).
+    arrival_only: bool,
 }
 impl Fold {
     pub fn new(horizons: Vec<u64>, routes: Routes) -> Result<Self, String> {
@@ -723,6 +727,7 @@ impl Fold {
             unpriced: BTreeMap::new(),
             priced: true,
             overlapping: true,
+            arrival_only: false,
         })
     }
     /// Label what each order filled and nothing else: no cash of the fill, no markout of the
@@ -741,6 +746,14 @@ impl Fold {
     /// holds as it does for every change.
     pub fn one_at_a_time(mut self) -> Self {
         self.overlapping = false;
+        self
+    }
+    /// Issue counterfactual orders only once the order's route has a measured arrival or
+    /// round-trip delay, registering solely that arrival horizon. Eliminates unmeasured-route
+    /// listing clones and venue-term lookups during opening bursts where `Fills` cannot count
+    /// any order yet.
+    pub fn at_arrival_only(mut self) -> Self {
+        self.arrival_only = true;
         self
     }
     pub fn horizons(&self) -> &[u64] {
@@ -849,6 +862,12 @@ impl Fold {
     /// arrival is the paired send-to-venue measurement, where one exists.
     fn delays(&self, origin: &str, cut: u64) -> (Option<u64>, Arc<[u64]>) {
         let arrival = self.routes.arrival_ns(origin, cut).filter(|ns| *ns > 0);
+        if self.arrival_only {
+            let effective = arrival
+                .or_else(|| self.routes.round_trip_ns(origin, cut).filter(|ns| *ns > 0));
+            let all: Vec<u64> = effective.into_iter().collect();
+            return (arrival, all.into());
+        }
         let mut all = self.horizons.clone();
         for ns in arrival.into_iter().chain(self.routes.horizons(origin, cut)) {
             if ns == 0 {
@@ -1092,6 +1111,12 @@ impl Fold {
         key: &Market,
         out: &mut Vec<Emitted>,
     ) -> Result<(), String> {
+        if self.arrival_only
+            && self.routes.arrival_ns(&key.0, t.cut).filter(|ns| *ns > 0).is_none()
+            && self.routes.round_trip_ns(&key.0, t.cut).filter(|ns| *ns > 0).is_none()
+        {
+            return Ok(());
+        }
         let view = &folded.view;
         let listing = view.listing(listing_id).ok_or("no declaration")?;
         let now = view.current_utc().ok_or("no as-of clock")?;

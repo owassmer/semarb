@@ -21,6 +21,7 @@
 use super::{
     credal::{CredalSet, Law, OrderRef, Part},
     menu::Scoped,
+    Resolution,
 };
 use crate::markout::{bound::bound, latency::Routes, ActionId, Emitted, Kind as LabelKind, Source};
 use exact::{
@@ -29,7 +30,10 @@ use exact::{
 };
 use intake::order_wire::format_ratio;
 use std::collections::{BTreeMap, BTreeSet};
-use view::{Folded, Key};
+use view::{scoped_key, Event, Folded, Key, View};
+
+// classified(wire_fact): five one-sided bounds per fill kind (1 marginal + 4 outcome-conditioned)
+const JOINT_BOUNDS_PER_KIND: u64 = 5;
 
 /// A kind of order: a fill law's coordinate.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -45,7 +49,8 @@ pub struct Kind {
     pub spread: Option<String>,
 }
 
-/// What has been counted of one kind.
+/// What has been counted of one kind: marginal arrival fills, plus settlement-conditioned fill
+/// rates (one non-overlapping trial per distinct settled market, keeping adverse selection inside `K`).
 #[derive(Clone)]
 pub struct Count {
     /// Its order of first appearance: its share of the risk, fixed when it appears.
@@ -53,11 +58,18 @@ pub struct Count {
     /// Orders labelled at their arrival delay, uncensored, and those of them filled whole.
     pub labels: u64,
     pub whole: u64,
+    /// Distinct settled markets where this kind's side was PAID: trials and whole fills.
+    pub paid_labels: u64,
+    pub paid_whole: u64,
+    /// Distinct settled markets where this kind's side was NOT PAID: trials and whole fills.
+    pub unpaid_labels: u64,
+    pub unpaid_whole: u64,
     /// The least quantity counted: an order no larger fills whole at least as often.
     pub least: Q,
 }
 
 struct Open {
+    listing: Key,
     kind: Kind,
     arrival_ns: u64,
     quantity: Q,
@@ -67,6 +79,10 @@ struct Open {
 #[derive(Default)]
 pub struct Fills {
     open: BTreeMap<ActionId, Open>,
+    /// First labelled arrival trial per `(listing, kind)` awaiting that listing's final settlement
+    /// (at most one trial per distinct market and kind so correlated same-market orders never
+    /// inflate settlement counts).
+    pending_settlement: BTreeMap<Key, BTreeMap<Kind, bool>>,
     pub kinds: BTreeMap<Kind, Count>,
     /// Orders issued on a route with no measured delay: never counted.
     pub unmeasured: u64,
@@ -106,6 +122,7 @@ impl Fills {
                 self.open.insert(
                     action.id(),
                     Open {
+                        listing: action.listing.clone(),
                         kind: Kind {
                             origin: action.origin.clone(),
                             buy: action.side == Side::Buy,
@@ -149,17 +166,71 @@ impl Fills {
                     return;
                 }
                 let next = u64::try_from(self.kinds.len()).expect("a count of kinds");
-                let count = self.kinds.entry(open.kind).or_insert_with(|| Count {
+                let filled_whole = *filled == open.quantity;
+                let count = self.kinds.entry(open.kind.clone()).or_insert_with(|| Count {
                     first: next,
                     labels: 0,
                     whole: 0,
+                    paid_labels: 0,
+                    paid_whole: 0,
+                    unpaid_labels: 0,
+                    unpaid_whole: 0,
                     least: open.quantity.clone(),
                 });
                 count.labels += 1;
-                if *filled == open.quantity {
+                if filled_whole {
                     count.whole += 1;
                 }
                 count.least = count.least.min(&open.quantity);
+                // Record at most one arrival trial per `(listing, kind)` to grade on final settlement.
+                self.pending_settlement
+                    .entry(open.listing)
+                    .or_default()
+                    .entry(open.kind)
+                    .or_insert(filled_whole);
+            }
+        }
+    }
+
+    /// Grade pending arrival trials whose listing reached a final, undisputed payout fix on `step`,
+    /// updating outcome-conditioned `(paid / unpaid)` fill counts so adverse selection enters `K`.
+    pub fn observe_settlement(&mut self, view: &View, step: &intake::FoldOutcome) {
+        if self.pending_settlement.is_empty() {
+            return;
+        }
+        for event in &step.events {
+            let (Event::Determination { listing, .. } | Event::SettlementFinalized { listing, .. }) =
+                event
+            else {
+                continue;
+            };
+            let Some(fix) = view.payout_fix(listing) else {
+                continue;
+            };
+            if fix.preliminary || fix.disputed {
+                continue;
+            }
+            let listing_key = scoped_key(listing.id());
+            let Some(trials) = self.pending_settlement.remove(&listing_key) else {
+                continue;
+            };
+            let long_paid = fix.value.is_positive();
+            for (kind, filled_whole) in trials {
+                let Some(count) = self.kinds.get_mut(&kind) else {
+                    continue;
+                };
+                let side_paid = if kind.buy { long_paid } else { !long_paid };
+                if side_paid {
+                    count.paid_labels += 1;
+                    if filled_whole {
+                        count.paid_whole += 1;
+                    }
+                } else {
+                    count.unpaid_labels += 1;
+                    if filled_whole {
+                        count.unpaid_whole += 1;
+                    }
+                }
             }
         }
     }
@@ -168,6 +239,7 @@ impl Fills {
     pub fn counts(&self) -> Fills {
         Fills {
             open: BTreeMap::new(),
+            pending_settlement: BTreeMap::new(),
             kinds: self.kinds.clone(),
             unmeasured: self.unmeasured,
         }
@@ -176,13 +248,17 @@ impl Fills {
     /// A digest of every count: the kinds in order, each with what was counted of it.
     pub fn digest(&self) -> [u8; 32] {
         let mut h = crate::markout::Sha256::new();
-        h.update(b"semarb:fill-counts:v1");
+        h.update(b"semarb:fill-counts:v2");
         h.update(self.unmeasured.to_le_bytes());
         for (kind, count) in &self.kinds {
             crate::markout::field(&mut h, format!("{kind:?}").as_bytes());
             h.update(count.first.to_le_bytes());
             h.update(count.labels.to_le_bytes());
             h.update(count.whole.to_le_bytes());
+            h.update(count.paid_labels.to_le_bytes());
+            h.update(count.paid_whole.to_le_bytes());
+            h.update(count.unpaid_labels.to_le_bytes());
+            h.update(count.unpaid_whole.to_le_bytes());
             crate::markout::field(&mut h, format_ratio(&count.least).as_bytes());
         }
         h.finalize()
@@ -193,31 +269,39 @@ impl Fills {
         self.open.clear();
     }
 
-    /// The fill laws for the orders of the cut's menus: for each immediate order whose kind has
-    /// been counted, at no more than the least quantity counted, the chance it fills whole is at
-    /// least the bound its counts give at its share of `risk` (the k-th kind to appear taking
-    /// `1/((k+1)(k+2))` of it). Also how many of the menus' orders no count speaks to, by why.
+    /// The fill laws for the orders of the cut's menus:
+    /// 1. Marginal whole-fill lower bound `P(filled) >= q_L` (for certified surplus and multi-leg
+    ///    baskets).
+    /// 2. Joint `(filled, paid)` adverse-selection laws whenever `world_laws` provides a calibrated
+    ///    probability interval `P(side_paid) ∈ [p_L, p_U]` for the order's claim AND settled trials
+    ///    measure conditional fill rates `P(filled | paid)` and `P(filled | ¬paid)`.
+    ///
+    /// All five one-sided bounds per kind share `alpha / 5` (union bound `<= alpha`).
     pub fn laws(
         &self,
         view: &Folded,
         scoped: &Scoped,
         risk: &Q,
+        world_laws: &CredalSet,
     ) -> Result<(CredalSet, BTreeMap<String, u64>), String> {
         let mut laws = Vec::new();
         let mut seen: BTreeSet<(String, Key, bool, bool, String, String)> = BTreeSet::new();
         let mut refusals: BTreeMap<String, u64> = BTreeMap::new();
         let mut refuse = |why: &str| *refusals.entry(why.to_owned()).or_default() += 1;
         let touches = touches(view);
+        let world_paid = extract_world_paid_bounds(world_laws);
+        let five = PosQ::whole(PosMag::from_u64(JOINT_BOUNDS_PER_KIND).ok_or("five")?);
         for menu in &scoped.menus {
             for alternative in &menu.alternatives {
                 for leg in &alternative.legs {
                     if !leg.mode.immediate() {
                         continue;
                     }
+                    let buy = leg.side == Side::Buy;
                     if !seen.insert((
                         leg.origin.clone(),
                         leg.listing.clone(),
-                        leg.side == Side::Buy,
+                        buy,
                         leg.mode.post_only,
                         format_ratio(&leg.limit),
                         format_ratio(&leg.quantity),
@@ -230,10 +314,10 @@ impl Fills {
                     };
                     let kind = Kind {
                         origin: leg.origin.clone(),
-                        buy: leg.side == Side::Buy,
+                        buy,
                         immediate: true,
                         post_only: leg.mode.post_only,
-                        through: through(leg.side == Side::Buy, &leg.limit, bid.as_ref(), ask.as_ref()),
+                        through: through(buy, &leg.limit, bid.as_ref(), ask.as_ref()),
                         spread: spread(bid.as_ref(), ask.as_ref()),
                     };
                     let Some(count) = self.kinds.get(&kind) else {
@@ -245,32 +329,129 @@ impl Fills {
                         continue;
                     }
                     let share = (count.first + 1) * (count.first + 2);
-                    let alpha = risk.over(
-                        Sign::Pos,
-                        &PosQ::whole(PosMag::from_u64(share).ok_or("a share")?),
-                    );
+                    let alpha = risk
+                        .over(
+                            Sign::Pos,
+                            &PosQ::whole(PosMag::from_u64(share).ok_or("a share")?),
+                        )
+                        .over(Sign::Pos, &five);
                     let lower = bound(count.labels, count.whole, &alpha)?;
-                    if !lower.is_positive() {
+                    let order_ref = OrderRef {
+                        quantity: count.least.clone(),
+                        ..OrderRef::of(leg)
+                    };
+                    if lower.is_positive() {
+                        laws.push(Law::Event {
+                            parts: vec![Part {
+                                order: order_ref.clone(),
+                                filled: Some(true),
+                                paid: None,
+                            }],
+                            lower,
+                            upper: Q::one(),
+                        });
+                    } else {
                         refuse("fill law: its counts bound a whole fill by nothing");
+                    }
+                    // Joint `(filled, paid)` adverse-selection cells: combine calibrated world
+                    // probability `P(side_paid) ∈ [p_lo, p_hi]` with settled conditional fill bounds.
+                    let Some((p_lo, p_hi)) = world_paid.get(&(leg.origin.clone(), leg.listing.clone(), buy)) else {
+                        continue;
+                    };
+                    if count.paid_labels == 0 || count.unpaid_labels == 0 {
+                        refuse("fill law: no settled paid/unpaid trials for joint adverse-selection law");
                         continue;
                     }
-                    laws.push(Law::Event {
-                        parts: vec![Part {
-                            order: OrderRef {
-                                quantity: count.least.clone(),
-                                ..OrderRef::of(leg)
-                            },
-                            filled: Some(true),
-                            paid: None,
-                        }],
-                        lower,
-                        upper: Q::one(),
-                    });
+                    let q_pos_lo = bound(count.paid_labels, count.paid_whole, &alpha)?;
+                    let q_pos_hi = Q::one().sub(&bound(
+                        count.paid_labels,
+                        count.paid_labels - count.paid_whole,
+                        &alpha,
+                    )?);
+                    let q_neg_lo = bound(count.unpaid_labels, count.unpaid_whole, &alpha)?;
+                    let q_neg_hi = Q::one().sub(&bound(
+                        count.unpaid_labels,
+                        count.unpaid_labels - count.unpaid_whole,
+                        &alpha,
+                    )?);
+                    let not_p_lo = Q::one().sub(p_hi);
+                    let not_p_hi = Q::one().sub(p_lo);
+                    let cells = [
+                        (true, true, p_lo.mul(&q_pos_lo), p_hi.mul(&q_pos_hi)),
+                        (true, false, not_p_lo.mul(&q_neg_lo), not_p_hi.mul(&q_neg_hi)),
+                        (
+                            false,
+                            true,
+                            p_lo.mul(&Q::one().sub(&q_pos_hi)),
+                            p_hi.mul(&Q::one().sub(&q_pos_lo)),
+                        ),
+                        (
+                            false,
+                            false,
+                            not_p_lo.mul(&Q::one().sub(&q_neg_hi)),
+                            not_p_hi.mul(&Q::one().sub(&q_neg_lo)),
+                        ),
+                    ];
+                    for (filled, paid, lo, hi) in cells {
+                        let lo = lo.max(&Q::zero());
+                        let hi = hi.min(&Q::one());
+                        if !lo.is_positive() && hi == Q::one() {
+                            continue;
+                        }
+                        if lo.compare(&hi) == Cmp::Greater {
+                            continue;
+                        }
+                        laws.push(Law::Event {
+                            parts: vec![Part {
+                                order: order_ref.clone(),
+                                filled: Some(filled),
+                                paid: Some(paid),
+                            }],
+                            lower: lo,
+                            upper: hi,
+                        });
+                    }
                 }
             }
         }
         Ok((CredalSet { laws }, refusals))
     }
+}
+
+/// Extract per-`(origin, listing, buy)` probability intervals `[p_lo, p_hi]` for `side_paid` from
+/// single-claim `Law::World` bounds in `world_laws` (e.g., from `observation::Head` or `Z*`).
+fn extract_world_paid_bounds(world_laws: &CredalSet) -> BTreeMap<(String, Key, bool), (Q, Q)> {
+    let mut out: BTreeMap<(String, Key, bool), (Q, Q)> = BTreeMap::new();
+    let mut update = |key: (String, Key, bool), lo: Q, hi: Q| {
+        let entry = out.entry(key).or_insert((Q::zero(), Q::one()));
+        entry.0 = entry.0.max(&lo);
+        entry.1 = entry.1.min(&hi);
+    };
+    for law in &world_laws.laws {
+        let Law::World { at, lower, upper } = law else {
+            continue;
+        };
+        let [(origin, listing, Resolution::Determined(award))] = at.as_slice() else {
+            continue;
+        };
+        if award.is_positive() {
+            update((origin.clone(), listing.clone(), true), lower.clone(), upper.clone());
+            update(
+                (origin.clone(), listing.clone(), false),
+                Q::one().sub(upper),
+                Q::one().sub(lower),
+            );
+        } else if award.is_zero() {
+            update((origin.clone(), listing.clone(), false), lower.clone(), upper.clone());
+            update(
+                (origin.clone(), listing.clone(), true),
+                Q::one().sub(upper),
+                Q::one().sub(lower),
+            );
+        }
+    }
+    out.retain(|_, (lo, hi)| lo.compare(hi) != Cmp::Greater && (lo.is_positive() || *hi != Q::one()));
+    out
 }
 
 /// The best bid and ask displayed for every listing at the cut, a full book before its top quote.
@@ -286,4 +467,63 @@ fn touches(view: &Folded) -> BTreeMap<(String, Key), (Option<Q>, Option<Q>)> {
         out.insert((cell.origin.clone(), view::scoped_key(cell.listing.id())), touch);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::outcome::credal::total_risk;
+
+    fn q(n: u64, d: u64) -> Q {
+        Q::from_u64_ratio(Sign::Pos, n, PosMag::from_u64(d).unwrap())
+    }
+
+    #[test]
+    fn extract_world_paid_bounds_intersects_yes_and_no_world_laws_for_both_sides() {
+        let m: Key = (b"kalshi market".to_vec(), b"KXBTC-TEST".to_vec());
+        let laws = CredalSet {
+            laws: vec![
+                Law::World {
+                    at: vec![("kalshi".into(), m.clone(), Resolution::Determined(Q::one()))],
+                    lower: q(7, 10),
+                    upper: q(9, 10),
+                },
+                Law::World {
+                    at: vec![("kalshi".into(), m.clone(), Resolution::Determined(Q::zero()))],
+                    lower: q(15, 100),
+                    upper: q(35, 100),
+                },
+            ],
+        };
+        let bounds = extract_world_paid_bounds(&laws);
+        // Buy YES paid: [0.70, 0.90] ∩ [1 - 0.35, 1 - 0.15] = [0.70, 0.85].
+        let buy = bounds.get(&("kalshi".into(), m.clone(), true)).unwrap();
+        assert!(buy.0 == q(7, 10) && buy.1 == q(85, 100));
+        // Sell YES (paid when award == 0): [0.15, 0.30].
+        let sell = bounds.get(&("kalshi".into(), m, false)).unwrap();
+        assert!(sell.0 == q(15, 100) && sell.1 == q(3, 10));
+    }
+
+    #[test]
+    fn settled_joint_counts_distinguish_clean_fills_from_adverse_selection_in_k() {
+        // Verify that our conditional fill bounds tighten when fills occur on winners (clean take)
+        // and reflect adverse selection when fills occur predominantly on losers.
+        let alpha = total_risk().over(Sign::Pos, &PosQ::whole(PosMag::from_u64(10).unwrap()));
+        // Clean IOC take: 192/200 fills on winners, 190/200 fills on losers.
+        let q_pos_lo = bound(200, 192, &alpha).unwrap();
+        let q_neg_hi = Q::one().sub(&bound(200, 10, &alpha).unwrap());
+        assert!(
+            crate::outcome::observation::q_f64(&q_pos_lo) > 0.80,
+            "clean take should have high P(fill | paid) lower bound: {}",
+            crate::outcome::observation::q_f64(&q_pos_lo)
+        );
+        // Adverse-selected resting quote: 8/200 fills on winners, 192/200 fills on losers.
+        let adv_pos_hi = Q::one().sub(&bound(200, 192, &alpha).unwrap());
+        let adv_neg_lo = bound(200, 192, &alpha).unwrap();
+        assert!(
+            adv_pos_hi.compare(&adv_neg_lo) == Cmp::Less,
+            "adverse selection puts P(fill|paid) strictly below P(fill|!paid)"
+        );
+        assert!(q_neg_hi.compare(&Q::one()) != Cmp::Greater);
+    }
 }

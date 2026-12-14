@@ -307,12 +307,34 @@ fn calibration_counts_are_ordered_and_bounded() {
     let last = rows.last().expect("rows").ms;
     for k in 0..9u32 {
         let lead = octave_lead_ms(k);
+        // StartClosedEndOpen window `[end - 60s, end)` has last second at `end - 1s`, so adding
+        // 1,000 ms places the final unpublished second `lead` ms after `last`.
         let calibrated = head
-            .law(&fixing(last + lead), &instant(last))
+            .law(&fixing(last + lead + 1000), &instant(last))
             .expect("a law at every octave the tape holds");
         let s = &calibrated.stratum;
         assert_eq!(octave(lead), k);
         assert!(s.trials > 0, "octave {k} ran trials");
+        assert!(
+            calibrated.law.exact_mean().is_none(),
+            "octave {k} must have at least one unpublished second"
+        );
+        if k == 0 {
+            // Regression control for the octave-0 exact-mean ULP bug: tails must not collapse to a
+            // flat 0.35 across all levels.
+            assert!(
+                s.upper_hits[0] * 10 < s.trials,
+                "octave 0 lower tail collapsed: {}/{}",
+                s.upper_hits[0],
+                s.trials
+            );
+            assert!(
+                *s.lower_hits.last().unwrap() * 10 > s.trials * 9,
+                "octave 0 upper tail collapsed: {}/{}",
+                s.lower_hits.last().unwrap(),
+                s.trials
+            );
+        }
         for j in 1..s.upper_hits.len() {
             assert!(s.upper_hits[j - 1] <= s.upper_hits[j]);
             assert!(s.lower_hits[j - 1] <= s.lower_hits[j]);
@@ -322,4 +344,154 @@ fn calibration_counts_are_ordered_and_bounded() {
             assert!(s.lower_hits[j] <= s.trials);
         }
     }
+}
+
+/// General 1D `Graph` lowering via `cells::distinguish`: verifies both a binary threshold
+/// (`stated >= strike`) and a two-knot Kalshi range bucket (`k_lo <= stated < k_hi`) over the
+/// real recorded `0436Z` BRTI path.
+#[test]
+fn general_1d_graph_lowering_bounds_binary_thresholds_and_range_buckets_on_real_brti() {
+    use exact::amount::ScalarExpr as E;
+    use reading::formula::{Clock as FClock, Flow, FlowKey as FKey, Graph};
+    use reading::semantic::egraph::{ClaimKey, ClauseId, CoordSpan, LoweredReading};
+    use reading::semantic::model::ByteSpan;
+
+    let rows = rows();
+    let mut head = fed(&rows, None, None);
+    let end = rows[2000].ms;
+    let calibrated = head
+        .law(&fixing(end), &instant(end - 12_000))
+        .expect("calibrated 12s lead");
+    let spot_here = &rows[2000].value;
+    let hundred = Q::from_u64(100);
+    let k_lo = spot_here.sub(&hundred);
+    let k_hi = spot_here.add(&hundred);
+    let flow_key = FKey {
+        obligation: "pay".into(),
+        asset: (b"asset".to_vec(), b"USD".to_vec()),
+        observation: FClock::Event("close".into()),
+        due: FClock::Event("settle".into()),
+    };
+    let stated_in = E::Input {
+        name: port_name(Port::Stated),
+    };
+    let s0 = E::Input {
+        name: port_name(Port::Slot(0)),
+    };
+    let s1 = E::Input {
+        name: port_name(Port::Slot(1)),
+    };
+    let one_e = || E::Const { value: Q::one() };
+    let zero_e = || E::Const { value: Q::zero() };
+    let le_e = |a: ValueExpr, b: ValueExpr| E::IfLe {
+        a: Box::new(a),
+        b: Box::new(b),
+        when_le: Box::new(one_e()),
+        otherwise: Box::new(zero_e()),
+    };
+    let lt_e = |a: ValueExpr, b: ValueExpr| E::IfLe {
+        a: Box::new(b),
+        b: Box::new(a),
+        when_le: Box::new(zero_e()),
+        otherwise: Box::new(one_e()),
+    };
+    // 1. Binary threshold: pays 1 iff stated >= slot0 (`k_lo <= stated`).
+    let bin_graph = Graph {
+        requirements: Vec::new(),
+        flows: vec![Flow {
+            key: flow_key.clone(),
+            when: le_e(s0.clone(), stated_in.clone()),
+            amount: one_e(),
+            evidence: Vec::new(),
+        }],
+    };
+    let mut bin_fixed = Bindings::new();
+    bin_fixed.insert(port_name(Port::Slot(0)), k_lo.clone());
+    let span = CoordSpan::new("test".into(), ByteSpan { start: 0, end: 1 }).unwrap();
+    let bin_claim = LoweredClaim {
+        claim: ClaimKey {
+            registry: "kalshi market".into(),
+            code: "KXBTCD-TEST-BIN".into(),
+        },
+        clause: ClauseId::new("test".into(), ByteSpan { start: 0, end: 1 }).unwrap(),
+        edge: "e".into(),
+        construction: None,
+        basis: None,
+        observation: span.clone(),
+        fixed: bin_fixed,
+        slots: 1,
+        programs: vec![bin_graph.clone()],
+        reading: LoweredReading::Collapsed { program: bin_graph },
+        observation_term: None,
+    };
+    let bin_regions = evaluate_claim_regions(&bin_claim)
+        .expect("eval binary")
+        .expect("piecewise constant");
+    assert_eq!(bin_regions.knots.len(), 1);
+    let bin_bounds = region_resolution_bounds(&bin_regions, &calibrated, 0.0).expect("bounds");
+    let yes_bin = bin_bounds
+        .iter()
+        .find(|(r, _)| *r == Resolution::Determined(Q::one()))
+        .expect("yes");
+    // Spot is $100 above k_lo with 12 s left -> P(YES) must be strongly positive.
+    assert!(
+        q_f64(&yes_bin.1 .0) > 0.5,
+        "binary deep-ITM lower bound too low: {}",
+        q_f64(&yes_bin.1 .0)
+    );
+
+    // 2. Range bucket: pays 1 iff k_lo <= stated < k_hi (`s0 <= stated` AND `stated < s1`).
+    let ge_lo = le_e(s0, stated_in.clone());
+    let lt_hi = lt_e(stated_in, s1);
+    let in_range = E::IfLe {
+        a: Box::new(ge_lo),
+        b: Box::new(zero_e()),
+        when_le: Box::new(zero_e()),
+        otherwise: Box::new(lt_hi),
+    };
+    let range_graph = Graph {
+        requirements: Vec::new(),
+        flows: vec![Flow {
+            key: flow_key,
+            when: in_range,
+            amount: one_e(),
+            evidence: Vec::new(),
+        }],
+    };
+    let mut range_fixed = Bindings::new();
+    range_fixed.insert(port_name(Port::Slot(0)), k_lo);
+    range_fixed.insert(port_name(Port::Slot(1)), k_hi);
+    let range_claim = LoweredClaim {
+        claim: ClaimKey {
+            registry: "kalshi market".into(),
+            code: "KXBTC-TEST-RANGE".into(),
+        },
+        clause: ClauseId::new("test".into(), ByteSpan { start: 0, end: 1 }).unwrap(),
+        edge: "e".into(),
+        construction: None,
+        basis: None,
+        observation: span,
+        fixed: range_fixed,
+        slots: 2,
+        programs: vec![range_graph.clone()],
+        reading: LoweredReading::Collapsed {
+            program: range_graph,
+        },
+        observation_term: None,
+    };
+    let range_regions = evaluate_claim_regions(&range_claim)
+        .expect("eval range")
+        .expect("piecewise constant");
+    assert_eq!(range_regions.knots.len(), 2);
+    let range_bounds = region_resolution_bounds(&range_regions, &calibrated, 0.0).expect("bounds");
+    let yes_range = range_bounds
+        .iter()
+        .find(|(r, _)| *r == Resolution::Determined(Q::one()))
+        .expect("yes range");
+    assert!(
+        q_f64(&yes_range.1 .0) > 0.5 && q_f64(&yes_range.1 .1) <= 1.0,
+        "range bucket around spot should have strong lower bound: [{}, {}]",
+        q_f64(&yes_range.1 .0),
+        q_f64(&yes_range.1 .1)
+    );
 }

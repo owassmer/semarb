@@ -123,7 +123,9 @@ fn main() -> Result<(), String> {
             if lead_ms / 1000 > i64::try_from(span_s).map_err(|e| e.to_string())? / 2 {
                 break;
             }
-            let calibrated = match head.law(&fixing(index, end + lead_ms), &instant(*end)) {
+            // StartClosedEndOpen `[end - 60s, end)` has last second at `end - 1s`: add 1000 ms so
+            // the final unpublished second sits `lead_ms` after `end`.
+            let calibrated = match head.law(&fixing(index, end + lead_ms + 1000), &instant(*end)) {
                 Ok(c) => c,
                 Err(why) => {
                     println!("{index} {k} refused: {why}");

@@ -36,9 +36,10 @@ use desk::markout::{latency::Routes, Fold as Markout};
 use desk::outcome::{
     credal::{source_risk, CredalSet},
     fills::Fills,
-    reward::Rewards,
     joint::{decide_priced, orders, Decision, Joint, Priced, Source, Tier},
     menu::Scoped,
+    observation::Head as ObservationHead,
+    reward::Rewards,
     world::BankrollState,
     Leg,
 };
@@ -55,7 +56,10 @@ use intake::{
     Fold as Intake,
 };
 use reading::outcome::Compiler;
-use reading::semantic::{egraph::LoweredJointRelation, live::SystemOne};
+use reading::semantic::{
+    egraph::{LoweredClaim, LoweredJointRelation, LoweredReading},
+    live::SystemOne,
+};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -66,7 +70,7 @@ use std::{
     process::ExitCode,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
     },
     time::{Duration, Instant},
 };
@@ -203,22 +207,32 @@ fn decide_at(
         rates.insert((pool.origin.clone(), pool.asset.clone()), rate.clone());
     }
     let t0 = Instant::now();
-    let mut scoped = Scoped::from_view(view, compiler, lowered, chain, &bankroll)?;
+    let anchors = rewards.anchors(view);
+    let mut scoped = Scoped::from_view(view, compiler, lowered, chain, &bankroll, &anchors)?;
     let t1 = Instant::now();
     let menu = menu_digest(&scoped);
-    // `K`: System One's credal factors at their counts, the third source of the desk's risk.
+    // `K`: the observation head over published fixing series (CF Benchmarks, etc.), the second
+    // source of the desk's risk (`source_risk(1)`).
+    let mut obs = evidence.obs.clone();
+    let (obs_laws, obs_refused) = obs.laws(lowered, &scoped, &now, kinds)?;
+    for (reason, n) in obs_refused {
+        *scoped.refusals.entry(reason).or_default() += n;
+    }
+    let obs_law_count = obs_laws.laws.len();
+    // `K`: System One's credal factors at their counts, the third source (`source_risk(2)`).
     let (credal, refused) = CredalSet::from_system_one(lowered, &source_risk(2), kinds)?;
     for (reason, n) in refused {
         *scoped.refusals.entry(reason).or_default() += n;
     }
-    // The counted fill laws of the menus' immediate orders, the fourth source.
-    let (fill_laws, refused) = fills.laws(view, &scoped, &source_risk(3))?;
+    // The counted fill laws (marginal arrival floors + settlement-conditioned joint `(filled,
+    // paid)` adverse-selection laws combining `obs_laws`), the fourth source (`source_risk(3)`).
+    let (fill_laws, refused) = fills.laws(view, &scoped, &source_risk(3), &obs_laws)?;
     for (reason, n) in refused {
         *scoped.refusals.entry(reason).or_default() += n;
     }
     let fill_law_count = fill_laws.laws.len();
-    let credal = credal.with(fill_laws);
-    // What venues pay resting quotes on the markets their programs name, the fifth source.
+    let credal = credal.with(obs_laws).with(fill_laws);
+    // What venues pay resting quotes at their programs' anchors, the fifth source (`source_risk(4)`).
     let (reward_laws, refused) = rewards.laws(view, &scoped, &source_risk(4))?;
     for (reason, n) in refused {
         *scoped.refusals.entry(reason).or_default() += n;
@@ -265,6 +279,10 @@ fn decide_at(
         }
     }
     record["capital"] = json!({"searches": searches, "rates_per_second": capital});
+    record["observation"] = json!({
+        "series": obs.paths.len(),
+        "laws": obs_law_count,
+    });
     record["fill_laws"] = json!({
         "kinds_counted": fills.kinds.len(),
         "unmeasured_orders": fills.unmeasured,
@@ -462,6 +480,7 @@ struct Evidence {
     gaps: Vec<(u64, u64)>,
     lowered: LoweredJointRelation,
     census: Value,
+    obs: ObservationHead,
     fills: Fills,
     rewards: Rewards,
     /// The digest of the counts, which a replay's own count must equal.
@@ -469,11 +488,13 @@ struct Evidence {
 }
 
 /// Everything that is counted beside the view, off the path that follows the ring: System One's
-/// fold of every event, the markout fold that issues and labels orders on every book, the
-/// counts of whole fills at arrival per kind of order, and the counts of what a resting quote
-/// retains of its reward.
+/// incremental fold (`ce70fac7`), the observation head over published fixing series, the markout
+/// fold (at measured arrival delays only), the marginal + settlement-conditioned fill counts, and
+/// the counts of what a resting quote retains of its reward at each program's anchor.
 struct Tally {
     one: SystemOne,
+    kept: Option<LoweredJointRelation>,
+    obs: ObservationHead,
     panel: Markout,
     fills: Fills,
     rewards: Rewards,
@@ -482,13 +503,66 @@ struct Tally {
     cut: u64,
 }
 
+fn clone_reading(r: &LoweredReading) -> LoweredReading {
+    match r {
+        LoweredReading::Collapsed { program } => LoweredReading::Collapsed {
+            program: program.clone(),
+        },
+        LoweredReading::Competing {
+            alternatives,
+            witness,
+        } => LoweredReading::Competing {
+            alternatives: alternatives.clone(),
+            witness: Box::new(reading::formula::Difference {
+                history: witness.history.clone(),
+                left: witness.left.clone(),
+                right: witness.right.clone(),
+            }),
+        },
+    }
+}
+
+fn clone_lowered(r: &LoweredJointRelation) -> LoweredJointRelation {
+    LoweredJointRelation {
+        coordinate_classes: r.coordinate_classes.clone(),
+        claims: r
+            .claims
+            .iter()
+            .map(|c| LoweredClaim {
+                claim: c.claim.clone(),
+                clause: c.clause.clone(),
+                edge: c.edge.clone(),
+                construction: c.construction.clone(),
+                basis: c.basis.clone(),
+                observation: c.observation.clone(),
+                fixed: c.fixed.clone(),
+                slots: c.slots,
+                programs: c.programs.clone(),
+                reading: clone_reading(&c.reading),
+                observation_term: c.observation_term.clone(),
+            })
+            .collect(),
+        factors: r.factors.clone(),
+        credal_factors: r.credal_factors.clone(),
+        walls: r.walls.clone(),
+        credal_walls: r.credal_walls.clone(),
+        normative_programs: r.normative_programs.clone(),
+        unlowered: r.unlowered.clone(),
+    }
+}
+
 impl Tally {
     fn new() -> Result<Self, String> {
         Ok(Self {
             one: SystemOne::new(SYSTEM_ONE)?,
-            // The least delay is registered, so every order has a label at once; the delay the
-            // counts are read at is each order's measured arrival.
-            panel: Markout::new(vec![1], Routes::default())?.fills_alone().one_at_a_time(),
+            kept: None,
+            obs: ObservationHead::new(&source_risk(1)),
+            // Only issue counterfactual orders on routes with a measured delay, at that arrival
+            // horizon alone (zero wasted burst work before latency reports arrive).
+            panel: Markout::new(vec![1], Routes::default())?
+                .fills_alone()
+                .one_at_a_time()
+                .at_arrival_only(),
             fills: Fills::default(),
             rewards: Rewards::default(),
             gaps: Vec::new(),
@@ -503,14 +577,24 @@ impl Tally {
         view: &Folded,
         step: &intake::FoldOutcome,
     ) -> Result<(), String> {
+        self.one.apply_transition(view, &step.events)?;
+        if let Some(kept) = &mut self.kept {
+            let (scope, changed) = self.one.take_changed()?;
+            if !scope.is_empty() {
+                kept.replace(&scope, changed);
+            }
+        }
         for event in &step.events {
-            self.one.apply(view, event)?;
+            if let Err(reason) = self.obs.observe(event) {
+                return Err(format!("observation head: {reason}"));
+            }
         }
         self.panel.routes_mut().observe(env, step)?;
         let items = self.panel.step(view, &step.transition)?;
         for item in &items {
             self.fills.observe(item, self.panel.routes_mut());
         }
+        self.fills.observe_settlement(view, step);
         self.rewards.observe(view, step);
         self.cut = step.cut.checked_add(1).ok_or("the tape's last record")?;
         Ok(())
@@ -524,6 +608,7 @@ impl Tally {
         let mut one = SystemOne::new(SYSTEM_ONE)?;
         one.read_view(view)?;
         self.one = one;
+        self.kept = None;
         self.panel.interrupt(to);
         self.fills.interrupt();
         self.rewards.interrupt();
@@ -534,17 +619,32 @@ impl Tally {
         Ok(())
     }
 
-    fn evidence(&self) -> Result<Evidence, String> {
+    fn evidence(&mut self) -> Result<Evidence, String> {
+        let lowered = match &mut self.kept {
+            Some(kept) => {
+                self.one.state_current(kept);
+                clone_lowered(kept)
+            }
+            None => {
+                let lowered = self.one.lowered()?;
+                let _ = self.one.take_changed()?;
+                let copy = clone_lowered(&lowered);
+                self.kept = Some(lowered);
+                copy
+            }
+        };
         let census = self.one.census();
+        let obs = self.obs.snapshot();
         let fills = self.fills.counts();
         let rewards = self.rewards.counts();
         let mut h = Sha256::new();
+        h.update(obs.digest());
         h.update(fills.digest());
         h.update(rewards.digest());
         Ok(Evidence {
             cut: self.cut,
             gaps: self.gaps.clone(),
-            lowered: self.one.lowered()?,
+            lowered,
             census: json!({
                 "listings": census.listings,
                 "unread": census.unread,
@@ -559,6 +659,7 @@ impl Tally {
                 "unexplained": census.unexplained,
                 "refuted_kinds": census.refuted_kinds,
             }),
+            obs,
             fills,
             rewards,
             digest: h.finalize().into(),
@@ -584,7 +685,7 @@ fn tally(ring: &Path, tape: &Path, shared: &Shared) -> Result<(), String> {
         Follower::attach(ring, Replica::new(Some(blobs))).map_err(|e| format!("ring: {e}"))?;
     let mut tally = Tally::new()?;
     if follower.resumes_at() > 0 {
-        let replica = rebuild_for_tally(tape, follower.resumes_at(), &mut tally.rewards)?;
+        let replica = rebuild_for_tally(tape, follower.resumes_at(), &mut tally.rewards, &mut tally.obs)?;
         follower.resume(replica);
         tally.resume(follower.view(), follower.resumes_at())?;
     }
@@ -603,7 +704,7 @@ fn tally(ring: &Path, tape: &Path, shared: &Shared) -> Result<(), String> {
                 tally.step(&env, follower.folded(), &applied.outcome)?;
             }
             Followed::Gap { .. } => {
-                let replica = rebuild_for_tally(tape, follower.resumes_at(), &mut tally.rewards)?;
+                let replica = rebuild_for_tally(tape, follower.resumes_at(), &mut tally.rewards, &mut tally.obs)?;
                 follower.resume(replica);
                 tally.resume(follower.view(), follower.resumes_at())?;
             }
@@ -683,12 +784,19 @@ fn rebuild(tape: &Path, target: u64) -> Result<Replica, String> {
     Ok(Replica::of(folded, Some(blobs), target))
 }
 
-/// Rebuild the replica before `target` while also restoring declared resting-reward rules and
-/// programs in `rewards` (leaving empirical retention counts intact across the gap).
-fn rebuild_for_tally(tape: &Path, target: u64, rewards: &mut Rewards) -> Result<Replica, String> {
+/// Rebuild the replica before `target` while also restoring declared resting-reward rules,
+/// programs, and published observation series paths (leaving empirical fill/retention counts intact
+/// across the gap).
+fn rebuild_for_tally(
+    tape: &Path,
+    target: u64,
+    rewards: &mut Rewards,
+    obs: &mut ObservationHead,
+) -> Result<Replica, String> {
     let mut reader = TapeReader::open(tape).map_err(|e| format!("open tape: {e}"))?;
     let blobs = reader.blob_store();
     rewards.reset_declarations();
+    *obs = ObservationHead::new(&source_risk(1));
     if target == 0 {
         return Ok(Replica::new(Some(blobs)));
     }
@@ -699,44 +807,33 @@ fn rebuild_for_tally(tape: &Path, target: u64, rewards: &mut Rewards) -> Result<
         }
         let step = fold.take(&env);
         rewards.observe_declarations(fold.view(), &step);
+        for event in &step.events {
+            if let Err(reason) = obs.observe(event) {
+                return Err(format!("observation head rebuild: {reason}"));
+            }
+        }
     }
     let folded = std::mem::take(fold.folded_mut());
     Ok(Replica::of(folded, Some(blobs), target))
 }
 
-fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
-    let ring = path(&mut fields, "--ring")?;
-    let tape = path(&mut fields, "--tape")?;
-    let report = path(&mut fields, "--report")?;
-    if !fields.is_empty() {
-        return Err(format!("unknown arguments {:?}\n{USAGE}", fields.keys()));
-    }
-    let blobs = TapeReader::open(&tape).map_err(|e| format!("open tape: {e}"))?.blob_store();
-    let mut follower =
-        Follower::attach(&ring, Replica::new(Some(blobs))).map_err(|e| format!("ring: {e}"))?;
-    if follower.resumes_at() > 0 {
-        let replica = rebuild(&tape, follower.resumes_at())?;
-        follower.resume(replica);
-    }
-    let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
-    let shared = Arc::new(Shared {
-        latest: Mutex::new(None),
-        wanted: AtomicBool::new(true),
-        stopped: Mutex::new(None),
-    });
-    {
-        let (ring, tape, shared) = (ring.clone(), tape.clone(), shared.clone());
-        std::thread::Builder::new()
-            .name("tally".into())
-            .spawn(move || {
-                if let Err(reason) = tally(&ring, &tape, &shared) {
-                    if let Ok(mut stopped) = shared.stopped.lock() {
-                        *stopped = Some(reason);
-                    }
-                }
-            })
-            .map_err(|e| format!("the tally's thread: {e}"))?;
-    }
+/// Work slot handed from the ring-tip hot thread to the strategic decider thread so full-universe
+/// portfolio solves never block ring reads.
+struct DeciderSlot {
+    /// Latest snapshot awaiting a strategic solve; `None` when the decider is idle.
+    pending: Option<(Folded, [u8; 32], Arc<Evidence>)>,
+    /// True while the decider thread is ready for the next snapshot.
+    idle: bool,
+    /// Set if either thread exits so the other terminates cleanly.
+    stopped: Option<String>,
+}
+
+fn decider_loop(
+    tape: PathBuf,
+    report: PathBuf,
+    shared: Arc<Shared>,
+    slot: Arc<(Mutex<DeciderSlot>, Condvar)>,
+) -> Result<(), String> {
     let decisions = Submitter::decisions(&tape);
     let orders = Submitter::new(&tape);
     let mut out = BufWriter::new(
@@ -748,64 +845,29 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     );
     let mut compiler = Compiler::default();
     let mut ledger = Ledger::default();
-    let mut chain: Option<[u8; 32]> = None;
+    let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
     // How long one decision took: no order outlives the time to make the next.
     let mut took = Duration::from_secs(1);
-    let mut moved = false;
     loop {
-        // Catch up with everything published, then decide on where that leaves the view. The
-        // path from the ring to the view applies each step and does nothing else.
-        loop {
-            match follower.poll().map_err(|s| format!("ring stopped: {s:?}"))? {
-                Followed::Step(applied) => {
-                    chain = Some(applied.chain);
-                    moved = true;
-                }
-                Followed::Gap { .. } => {
-                    let replica = rebuild(&tape, follower.resumes_at())?;
-                    follower.resume(replica);
-                    chain = None;
-                    moved = false;
-                }
-                Followed::Level => break,
+        let (folded, at_chain, evidence) = {
+            let (lock, cvar) = &*slot;
+            let mut guard = lock.lock().map_err(|_| "the decider lock is poisoned")?;
+            while guard.pending.is_none() && guard.stopped.is_none() {
+                guard = cvar.wait(guard).map_err(|_| "the decider lock is poisoned")?;
             }
-        }
-        if let Some(reason) = shared.stopped.lock().map_err(|_| "the evidence lock is poisoned")?.clone() {
-            return Err(format!("the tally stopped: {reason}"));
-        }
-        let evidence = shared.latest.lock().map_err(|_| "the evidence lock is poisoned")?.clone();
-        // Decide once something has been applied since the last rebuild or decision, and there
-        // is evidence read at or before the view's cut; otherwise wait for the next step.
-        let ready = match (&chain, &evidence) {
-            (Some(at), Some(evidence)) if moved && evidence.cut <= follower.view().cut_u64() => {
-                Some((*at, evidence.clone()))
+            if guard.stopped.is_some() {
+                return Ok(());
             }
-            (Some(_), Some(_)) | (Some(_), None) | (None, _) => None,
+            guard.idle = false;
+            guard.pending.take().ok_or("missing decider work")?
         };
-        let Some((at_chain, evidence)) = ready else {
-            match follower.wait().map_err(|s| format!("ring stopped: {s:?}"))? {
-                Followed::Step(applied) => {
-                    chain = Some(applied.chain);
-                    moved = true;
-                }
-                Followed::Gap { .. } => {
-                    let replica = rebuild(&tape, follower.resumes_at())?;
-                    follower.resume(replica);
-                    chain = None;
-                    moved = false;
-                }
-                Followed::Level => {}
-            }
-            continue;
-        };
-        moved = false;
         let started = Instant::now();
         let deadline = tape::clock::now()
             .monotonic_ns
             .checked_add(u64::try_from(took.as_nanos()).map_err(|_| "decision time overflow")?)
             .ok_or("the deadline does not fit the clock")?;
         match decide_at(
-            follower.folded(),
+            &folded,
             &mut compiler,
             &evidence,
             &mut kinds,
@@ -815,7 +877,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         ) {
             Ok(None) => {}
             Ok(Some(made)) => {
-                let request = lane_request(follower.view().cut_u64(), &made.record);
+                let request = lane_request(folded.view.cut_u64(), &made.record);
                 let recorded = decisions
                     .send_within(request.to_string().as_bytes(), took)
                     .map_err(|e| e.to_string());
@@ -840,7 +902,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 writeln!(out, "{line}").map_err(|e| e.to_string())?;
             }
             Err(reason) => {
-                writeln!(out, "{}", json!({"cut": follower.view().cut_u64(), "error": reason}))
+                writeln!(out, "{}", json!({"cut": folded.view.cut_u64(), "error": reason}))
                     .map_err(|e| e.to_string())?;
             }
         }
@@ -848,6 +910,125 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         took = started.elapsed();
         // The next decision takes evidence read from here on.
         shared.wanted.store(true, Ordering::Release);
+        let (lock, _) = &*slot;
+        let mut guard = lock.lock().map_err(|_| "the decider lock is poisoned")?;
+        guard.idle = true;
+    }
+}
+
+fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
+    let ring = path(&mut fields, "--ring")?;
+    let tape = path(&mut fields, "--tape")?;
+    let report = path(&mut fields, "--report")?;
+    if !fields.is_empty() {
+        return Err(format!("unknown arguments {:?}\n{USAGE}", fields.keys()));
+    }
+    let blobs = TapeReader::open(&tape).map_err(|e| format!("open tape: {e}"))?.blob_store();
+    let mut follower =
+        Follower::attach(&ring, Replica::new(Some(blobs))).map_err(|e| format!("ring: {e}"))?;
+    if follower.resumes_at() > 0 {
+        let replica = rebuild(&tape, follower.resumes_at())?;
+        follower.resume(replica);
+    }
+    let shared = Arc::new(Shared {
+        latest: Mutex::new(None),
+        wanted: AtomicBool::new(true),
+        stopped: Mutex::new(None),
+    });
+    {
+        let (ring, tape, shared) = (ring.clone(), tape.clone(), shared.clone());
+        std::thread::Builder::new()
+            .name("tally".into())
+            .spawn(move || {
+                if let Err(reason) = tally(&ring, &tape, &shared) {
+                    if let Ok(mut stopped) = shared.stopped.lock() {
+                        *stopped = Some(reason);
+                    }
+                }
+            })
+            .map_err(|e| format!("the tally's thread: {e}"))?;
+    }
+    let slot = Arc::new((
+        Mutex::new(DeciderSlot {
+            pending: None,
+            idle: true,
+            stopped: None,
+        }),
+        Condvar::new(),
+    ));
+    {
+        let (tape, report, shared, slot) = (tape.clone(), report.clone(), shared.clone(), slot.clone());
+        std::thread::Builder::new()
+            .name("decider".into())
+            .spawn(move || {
+                if let Err(reason) = decider_loop(tape, report, shared, slot.clone()) {
+                    let (lock, cvar) = &*slot;
+                    if let Ok(mut guard) = lock.lock() {
+                        guard.stopped = Some(reason);
+                    }
+                    cvar.notify_all();
+                }
+            })
+            .map_err(|e| format!("the decider's thread: {e}"))?;
+    }
+    let mut chain: Option<[u8; 32]> = None;
+    let mut moved = false;
+    loop {
+        // Hot ring-tip loop: strictly drains capture's ring and never blocks on strategic solves
+        // or order I/O. Hands off a snapshot only when the decider thread is idle.
+        loop {
+            match follower.poll().map_err(|s| format!("ring stopped: {s:?}"))? {
+                Followed::Step(applied) => {
+                    chain = Some(applied.chain);
+                    moved = true;
+                }
+                Followed::Gap { .. } => {
+                    let replica = rebuild(&tape, follower.resumes_at())?;
+                    follower.resume(replica);
+                    chain = None;
+                    moved = false;
+                }
+                Followed::Level => break,
+            }
+        }
+        if let Some(reason) = shared.stopped.lock().map_err(|_| "the evidence lock is poisoned")?.clone() {
+            return Err(format!("the tally stopped: {reason}"));
+        }
+        let (lock, cvar) = &*slot;
+        let decider_idle = {
+            let guard = lock.lock().map_err(|_| "the decider lock is poisoned")?;
+            if let Some(reason) = &guard.stopped {
+                return Err(format!("the decider stopped: {reason}"));
+            }
+            guard.idle && guard.pending.is_none()
+        };
+        if decider_idle && moved {
+            let evidence = shared.latest.lock().map_err(|_| "the evidence lock is poisoned")?.clone();
+            if let (Some(at_chain), Some(evidence)) = (chain, evidence) {
+                if evidence.cut <= follower.view().cut_u64() {
+                    let snapshot = follower.folded().clone();
+                    {
+                        let mut guard = lock.lock().map_err(|_| "the decider lock is poisoned")?;
+                        guard.pending = Some((snapshot, at_chain, evidence));
+                    }
+                    cvar.notify_one();
+                    moved = false;
+                }
+            }
+        }
+        match follower.wait().map_err(|s| format!("ring stopped: {s:?}"))? {
+            Followed::Step(applied) => {
+                chain = Some(applied.chain);
+                moved = true;
+            }
+            Followed::Gap { .. } => {
+                let replica = rebuild(&tape, follower.resumes_at())?;
+                follower.resume(replica);
+                chain = None;
+                moved = false;
+            }
+            Followed::Level => {}
+        }
     }
 }
 
@@ -1035,6 +1216,11 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         let step = fold.take(&env);
         if gaps.iter().any(|(from, to)| *from <= seq && seq < *to) {
             tally.rewards.observe_declarations(fold.view(), &step);
+            for event in &step.events {
+                if let Err(reason) = tally.obs.observe(event) {
+                    return Err(format!("observation head replay gap: {reason}"));
+                }
+            }
         } else {
             tally.step(&env, fold.folded(), &step)?;
         }
@@ -1278,7 +1464,7 @@ mod tests {
         }
         let mut tally = Tally::new()?;
         if let Some(target) = gap_before {
-            let replica = rebuild_for_tally(dir, target, &mut tally.rewards)?;
+            let replica = rebuild_for_tally(dir, target, &mut tally.rewards, &mut tally.obs)?;
             let mut f = Follower::attach(&ring, replica).map_err(|e| format!("attach gap: {e}"))?;
             tally.resume(f.view(), target)?;
             let mut behind = TapeReader::open(dir).map_err(|e| format!("behind: {e}"))?;

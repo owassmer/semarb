@@ -20,7 +20,10 @@ fn main() -> Result<(), String> {
     }
     let mut reader = TapeReader::open(std::path::Path::new(&tape)).map_err(|e| e.to_string())?;
     let mut fold = Intake::with_blob_store(reader.blob_store());
-    let mut panel = Markout::new(vec![1], Routes::default())?.fills_alone().one_at_a_time();
+    let mut panel = Markout::new(vec![1], Routes::default())?
+        .fills_alone()
+        .one_at_a_time()
+        .at_arrival_only();
     let mut fills = Fills::default();
     let mut spent = [std::time::Duration::ZERO; 4];
     let mut issued = 0u64;
@@ -36,25 +39,35 @@ fn main() -> Result<(), String> {
         for item in &items {
             fills.observe(item, panel.routes_mut());
         }
+        fills.observe_settlement(fold.view(), &step);
         let t4 = std::time::Instant::now();
         spent[0] += t1 - t0;
         spent[1] += t2 - t1;
         spent[2] += t3 - t2;
         spent[3] += t4 - t3;
         if env.seq.0 % every == 0 {
-            let (mut labels, mut whole) = (0u64, 0u64);
+            let (mut labels, mut whole, mut paid_l, mut paid_w, mut unp_l, mut unp_w) =
+                (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
             for count in fills.kinds.values() {
                 labels += count.labels;
                 whole += count.whole;
+                paid_l += count.paid_labels;
+                paid_w += count.paid_whole;
+                unp_l += count.unpaid_labels;
+                unp_w += count.unpaid_whole;
             }
             println!(
-                "record {} wall_ns {} unmeasured {} kinds {} labels {} whole {} | items {} seconds: fold {:.1} routes {:.1} markout {:.1} fills {:.1}",
+                "record {} wall_ns {} unmeasured {} kinds {} labels {} whole {} settled_paid {}/{} unpaid {}/{} | items {} seconds: fold {:.1} routes {:.1} markout {:.1} fills {:.1}",
                 env.seq.0,
                 env.stamp.wall_ns,
                 fills.unmeasured,
                 fills.kinds.len(),
                 labels,
                 whole,
+                paid_w,
+                paid_l,
+                unp_w,
+                unp_l,
                 issued,
                 spent[0].as_secs_f64(),
                 spent[1].as_secs_f64(),

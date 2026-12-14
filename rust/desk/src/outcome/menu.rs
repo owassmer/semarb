@@ -740,6 +740,7 @@ impl Scoped {
         lowered: &LoweredJointRelation,
         chain: [u8; 32],
         bankroll: &BankrollState,
+        reward_anchors: &BTreeMap<(String, Key, bool), Vec<Q>>,
     ) -> Result<Self, String> {
         let now = view.current_utc().ok_or("missing view clock")?;
         let at = view.last_stamp().ok_or("missing view stamp")?;
@@ -946,6 +947,7 @@ impl Scoped {
                 &inventory,
                 &reserved,
                 &mut refusals,
+                reward_anchors,
             ) {
                 Ok(menu) => menus.push(menu),
                 Err(reason) => *refusals.entry(format!("scope: {reason}")).or_default() += 1,
@@ -1007,6 +1009,7 @@ impl Scoped {
         inventory: &Arc<LiquidityInventory>,
         reserved: &Arc<Vec<RouteUse>>,
         refusals: &mut BTreeMap<String, u64>,
+        reward_anchors: &BTreeMap<(String, Key, bool), Vec<Q>>,
     ) -> Result<Menu, String> {
         let books: Vec<&LiveBook> = scope.iter().map(|&i| &markets[i]).collect();
         let mut claims: Vec<ClaimEntry> = Vec::new();
@@ -1146,7 +1149,20 @@ impl Scoped {
                     continue;
                 };
                 let touch = round.apply(&m.tick, &front.price);
-                for limit in [touch.clone(), touch.add(&inward)] {
+                let mut candidate_limits = vec![touch.clone()];
+                let inside = touch.add(&inward);
+                if !candidate_limits.contains(&inside) {
+                    candidate_limits.push(inside);
+                }
+                if let Some(anchors) = reward_anchors.get(&(m.origin.clone(), m.key.clone(), side == Side::Buy)) {
+                    for a in anchors {
+                        let aligned = round.apply(&m.tick, a);
+                        if !candidate_limits.contains(&aligned) {
+                            candidate_limits.push(aligned);
+                        }
+                    }
+                }
+                for limit in candidate_limits {
                     if !limit.is_positive() {
                         continue;
                     }
