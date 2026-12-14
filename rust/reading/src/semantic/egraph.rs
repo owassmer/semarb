@@ -1701,7 +1701,9 @@ impl CredalEGraph {
         &mut self,
         deltas: Vec<(ClauseId, Vec<HyperEdge>)>,
     ) -> Result<(), String> {
-        let mut changed: Vec<(ClauseId, Option<Vec<HyperEdge>>, Vec<HyperEdge>)> = Vec::new();
+        // The clauses whose edges change, each with its new edges: compared where they stand, not
+        // copied out to compare.
+        let mut changed: Vec<(ClauseId, Vec<HyperEdge>)> = Vec::new();
         let mut stated = BTreeSet::new();
         for (clause, mut edges) in deltas {
             if !stated.insert(clause.clone()) {
@@ -1716,21 +1718,20 @@ impl CredalEGraph {
             }
             // Canonical order by edge id for strict arrival-order invariance.
             edges.sort_by(|a, b| a.id.cmp(&b.id));
-            let previous = self.clauses.get(&clause).cloned();
-            let same = match &previous {
+            let same = match self.clauses.get(&clause) {
                 Some(old) => *old == edges,
                 None => edges.is_empty(),
             };
             if !same {
-                changed.push((clause, previous, edges));
+                changed.push((clause, edges));
             }
         }
         if changed.is_empty() {
             return Ok(());
         }
         let mut seeds = BTreeSet::new();
-        for (_, previous, edges) in &changed {
-            for edge in previous.iter().flatten().chain(edges) {
+        for (clause, edges) in &changed {
+            for edge in self.clauses.get(clause).into_iter().flatten().chain(edges) {
                 for c in edge.touched_coords() {
                     seeds.insert(c.clone());
                 }
@@ -1738,23 +1739,25 @@ impl CredalEGraph {
         }
         // The components before the delta, so the spans it leaves are reclassed too.
         let (spans_before, _) = self.component(&seeds);
-        for (clause, previous, edges) in &changed {
-            if let Some(old) = previous {
-                self.unindex(clause, old);
-            }
-            if edges.is_empty() {
-                self.clauses.remove(clause);
-            } else {
-                self.index(clause, edges);
-                self.clauses.insert(clause.clone(), edges.clone());
-            }
-            self.revision += 1;
-            if edges.is_empty() {
-                self.revisions.remove(clause);
-            } else {
-                self.revisions.insert(clause.clone(), self.revision);
-            }
-        }
+        // Each clause's previous edges are moved out, kept only to restore them on a violation.
+        let mut changed: Vec<(ClauseId, Option<Vec<HyperEdge>>)> = changed
+            .into_iter()
+            .map(|(clause, edges)| {
+                let previous = self.clauses.remove(&clause);
+                if let Some(old) = &previous {
+                    self.unindex(&clause, old);
+                }
+                self.revision += 1;
+                if edges.is_empty() {
+                    self.revisions.remove(&clause);
+                } else {
+                    self.index(&clause, &edges);
+                    self.clauses.insert(clause.clone(), edges);
+                    self.revisions.insert(clause.clone(), self.revision);
+                }
+                (clause, previous)
+            })
+            .collect();
         let (spans_after, unifications) = self.component(&seeds);
         // Every edge of the affected components must depend on no stratum above its own. The
         // components are partitioned once, by every unification and by the certified ones alone,
@@ -1797,19 +1800,19 @@ impl CredalEGraph {
         }
         if let Some(why) = violation {
             // Restore every clause as it was, and the classes with them.
-            for (clause, previous, edges) in changed {
-                if !edges.is_empty() {
-                    self.unindex(&clause, &edges);
+            for (clause, previous) in changed.drain(..) {
+                if let Some(current) = self.clauses.remove(&clause) {
+                    self.unindex(&clause, &current);
                 }
                 self.revision += 1;
-                self.revisions.insert(clause.clone(), self.revision);
                 match previous {
                     Some(old) => {
                         self.index(&clause, &old);
-                        self.clauses.insert(clause, old);
+                        self.clauses.insert(clause.clone(), old);
+                        self.revisions.insert(clause, self.revision);
                     }
                     None => {
-                        self.clauses.remove(&clause);
+                        self.revisions.remove(&clause);
                     }
                 }
             }
@@ -1820,7 +1823,7 @@ impl CredalEGraph {
         }
         let all: BTreeSet<CoordSpan> = spans_after.union(&spans_before).cloned().collect();
         self.reclass(&all, &unifications);
-        for (clause, _, _) in &changed {
+        for (clause, _) in &changed {
             self.changed_clauses.insert(clause.clone());
         }
         self.changed_spans.extend(all);
