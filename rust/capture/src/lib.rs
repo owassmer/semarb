@@ -488,6 +488,22 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
             return Err(reason);
         }
     }
+    // The state holds the whole tape before a feed is connected. Whatever the feeds deliver
+    // while the fold reads the tape waits in memory for it, and on a long tape that is more than
+    // the machine holds; so nothing is taken from a feed until the fold has caught up. A
+    // deployment that must record through that time keeps the previous capture running until
+    // this one prints the line below.
+    let folding = std::time::Instant::now();
+    match ledger.now(|view| view.cut_u64()) {
+        Ok(cut) => println!(
+            "capture: the state holds the tape through cut {cut}, folded in {} ms",
+            folding.elapsed().as_millis()
+        ),
+        Err(applier::Ended) => {
+            let _ = writer.close("applier_ended_before_feeds");
+            return Err("the fold ended before it held the tape".to_owned());
+        }
+    }
 
     // The source bundle is loaded before anything can take a frame: its declarations bind the
     // reader of every frame this run records, and the run writes them onto its tape first.
