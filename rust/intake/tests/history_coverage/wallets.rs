@@ -161,23 +161,23 @@ fn all_wallet_pages_and_fills_bind_the_account_snapshot() {
     let l = ledger(&f);
     assert_eq!(l.postings.len(), 23);
     let report = intake::admission::keeper_receipt(f.view(), l);
-    let fees = report["reported_not_coverage"]["conditional_fill_fees"]
-        .as_array()
-        .unwrap();
-    assert_eq!(fees.len(), 2);
-    assert!(fees
-        .iter()
-        .all(|fee| fee["assumed_role"] == "taker" && fee["amount_agrees"] == true));
-    for (id, p) in &l.postings {
-        if p.kind == "commission" {
-            let mut altered = l.clone();
-            altered.postings.get_mut(id).unwrap().amount = exact::num::Q::zero();
-            assert!(matches!(
-                f.view()
-                    .fill_fee_comparison(&altered, id, view::TermRole::Taker),
-                Some(Verdict::Refuted { .. })
-            ));
-        }
+    // Each commission carries the role the venue states (liquidity_indicator) in its fee inputs,
+    // so no role is assumed and the report lists no conditional fill fee; the fee is held to its
+    // declared term on those inputs.
+    assert_eq!(
+        report["reported_not_coverage"]["conditional_fill_fees"]
+            .as_array()
+            .map(Vec::len),
+        Some(0)
+    );
+    let commissions: Vec<_> = l.postings.iter().filter(|(_, p)| p.kind == "commission").collect();
+    assert_eq!(commissions.len(), 2);
+    for (id, _) in &commissions {
+        let inputs = &l.order_fee_inputs[*id];
+        assert!(matches!(inputs.role, view::TermRole::Taker));
+        let fill = &l.fills[&inputs.record_id];
+        assert!(fill.order_id == inputs.order_id);
+        assert!(fill.qty == inputs.quantity && fill.price == inputs.outlay_price);
     }
     assert_eq!(
         l.inception_completions[&l.active_inception_completion.unwrap()].attestation_cut,

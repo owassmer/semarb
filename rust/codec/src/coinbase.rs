@@ -604,17 +604,22 @@ fn decode_fills(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>,
         // `keeperQuoteFeeOnce`: Coinbase v2 transactions omit quote-sized fill commissions, so
         // post `-commission` strictly when `size_in_quote == true` in the product's quote asset.
         if size_in_quote && !fee.is_zero() {
-            let kind = match f.get("liquidity_indicator").and_then(Value::as_str) {
-                Some("TAKER") => "execution_taker_fee",
-                Some("MAKER") => "execution_maker_fee",
-                _ => "execution_fee",
+            // What the commission is a function of, for the fee formula and fold the declarations
+            // name (coinbase.*_fee_account_tier at the account's stated tier rate,
+            // coinbase.order_fee_fold per fill): the order, the fill's liquidity indicator, its
+            // base quantity and price. A fill whose indicator names neither side states no
+            // inputs; its commission then stands as the venue states it.
+            let role = match f.get("liquidity_indicator").and_then(Value::as_str) {
+                Some("TAKER") => Some(view::TermRole::Taker),
+                Some("MAKER") => Some(view::TermRole::Maker),
+                Some(_) | None => None,
             };
-            events.push(Event::AccountEvidence {
-                origin: ORIGIN.to_owned(),
-                account: fill_account.clone(),
-                asset: quote_asset.clone(),
-                fact: view::AccountFact::PostingInputs {
-                    posting: view::PostingInputs {
+            if let Some(role) = role {
+                events.push(Event::AccountEvidence {
+                    origin: ORIGIN.to_owned(),
+                    account: fill_account.clone(),
+                    asset: quote_asset.clone(),
+                    fact: view::AccountFact::OrderFeeInputs(Box::new(view::OrderFeeInputs {
                         occurrence_id: crate::accounting::identity(&[
                             ORIGIN,
                             &fill_account,
@@ -623,17 +628,18 @@ fn decode_fills(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>,
                         ]),
                         record_id: trade_id.to_owned(),
                         posting_id: format!("cb_fee:{trade_id}"),
-                        kind: kind.to_owned(),
+                        order_id: order_id.to_owned(),
                         listing: listing(product_id),
-                        inputs: vec![
-                            ("quantity".into(), base_qty.clone()),
-                            ("price".into(), price.clone()),
-                        ],
+                        role,
+                        context: Vec::new(),
+                        quantity: base_qty.clone(),
+                        yes_price: price.clone(),
+                        cumulative_quantity: None,
+                        cumulative_fee: None,
                         effective_at: effective_at.clone(),
-                        order_id: Some(order_id.to_owned()),
-                    },
-                },
-            });
+                    })),
+                });
+            }
             events.push(Event::CashPosting {
                 origin: ORIGIN.to_owned(),
                 account: fill_account.clone(),

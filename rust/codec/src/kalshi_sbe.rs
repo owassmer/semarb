@@ -713,7 +713,7 @@ pub(crate) fn decode_delivery(
             let count_cc = cur.i64()?;
             let fee_micro = cur.i64()?;
             let _post_pos = cur.i64()?;
-            let _is_taker = cur.u8()?;
+            let is_taker = cur.u8()?;
             let _legacy_side = cur.u8()?;
             let purchased_side = cur.u8()?;
             let _action = cur.u8()?;
@@ -727,7 +727,7 @@ pub(crate) fn decode_delivery(
 
             let yes_price = q_scaled_i64(yes_price_cc, 10_000);
             let (side, order_intent, price) = match purchased_side {
-                1 => (Side::Buy, OrderIntent::BuyLong, yes_price),
+                1 => (Side::Buy, OrderIntent::BuyLong, yes_price.clone()),
                 2 => (Side::Sell, OrderIntent::BuyShort, Q::one().sub(&yes_price)),
                 other => return Err(cur.err(format!("sbe fill unknown purchasedSide {other}"))),
             };
@@ -740,7 +740,34 @@ pub(crate) fn decode_delivery(
             } else {
                 None
             };
+            // What the fee is a function of, for the declared Kalshi fee formula and fold: the
+            // order, whether the fill took liquidity (isTaker), the count and the yes price.
+            let role = match is_taker {
+                0 => view::TermRole::Maker,
+                1 => view::TermRole::Taker,
+                other => return Err(cur.err(format!("sbe fill isTaker is {other}"))),
+            };
+            let inputs = Event::AccountEvidence {
+                origin: ORIGIN.to_owned(),
+                account: account.to_owned(),
+                asset: usd_asset(),
+                fact: view::AccountFact::OrderFeeInputs(Box::new(view::OrderFeeInputs {
+                    occurrence_id: crate::accounting::identity(&[ORIGIN, &account, "fill", &trade_id]),
+                    record_id: trade_id.clone(),
+                    posting_id: format!("fill_f:{trade_id}"),
+                    order_id: order_id.clone(),
+                    listing: listing(ticker),
+                    role,
+                    context: Vec::new(),
+                    quantity: qty.clone(),
+                    yes_price,
+                    cumulative_quantity: None,
+                    cumulative_fee: None,
+                    effective_at: effective_at.clone(),
+                })),
+            };
             Ok(vec![
+                inputs,
                 Event::CashPosting {
                     origin: ORIGIN.to_owned(),
                     account: account.to_owned(),
@@ -1761,7 +1788,8 @@ mod tests {
                     if let Event::CashPosting { account, .. }
                     | Event::Fill { account, .. }
                     | Event::OrderState { account, .. }
-                    | Event::PositionAttested { account, .. } = event
+                    | Event::PositionAttested { account, .. }
+                    | Event::AccountEvidence { account, .. } = event
                     {
                         assert_eq!(account, expected);
                     } else {

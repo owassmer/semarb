@@ -19,8 +19,8 @@ use exact::schema::{BookExtent, BookLevel, Param, ParamValue, Side};
 use exact::text::Text;
 use serde_json::Value;
 use view::{
-    Event, LevelOp, LevelUpdate, LifecycleKind, OrderIntent, RfqAction, RfqDetails,
-    RfqLegSelection, StatedValue,
+    AccountFact, Event, LevelOp, LevelUpdate, LifecycleKind, OrderFeeInputs, OrderIntent,
+    RfqAction, RfqDetails, RfqLegSelection, StatedValue, TermRole,
 };
 
 use crate::num::{
@@ -802,6 +802,9 @@ fn decode_fills(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>,
             effective_at: effective_at.clone(),
             order: None,
         });
+        if let Some(inputs) = fee_inputs(channel, &account, fill_id, order_id, ticker, &qty, f, &effective_at)? {
+            events.push(inputs);
+        }
         events.push(Event::CashPosting {
             origin: ORIGIN.to_owned(),
             account: account.to_owned(),
@@ -827,6 +830,51 @@ fn decode_fills(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>,
         });
     }
     Ok(events)
+}
+
+/// What a fill states that its fee is a function of, for the fee formula and fold the
+/// declarations name (kalshi.*_fee_quadratic, kalshi.order_fee_fold): the order, whether the
+/// fill took liquidity (is_taker), the count, and the yes price (Fill: is_taker,
+/// yes_price_dollars, count_fp). A fill that does not state whether it took liquidity, or its yes
+/// price, states no inputs; its fee then stands as the venue states it. Kalshi states no running
+/// totals of an order's fills, so none is given.
+#[allow(clippy::too_many_arguments)]
+fn fee_inputs(
+    channel: &str,
+    account: &str,
+    fill_id: &str,
+    order_id: &str,
+    ticker: &str,
+    quantity: &Q,
+    fill: &Value,
+    effective_at: &Option<exact::instant::UtcInstant>,
+) -> Result<Option<Event>, DecodeError> {
+    let (Some(is_taker), Some(yes_price)) = (
+        fill.get("is_taker").and_then(Value::as_bool),
+        fill.get("yes_price_dollars").filter(|value| !value.is_null()),
+    ) else {
+        return Ok(None);
+    };
+    let yes_price = parse_q_value(ORIGIN, channel, "yes_price_dollars", yes_price)?;
+    Ok(Some(Event::AccountEvidence {
+        origin: ORIGIN.to_owned(),
+        account: account.to_owned(),
+        asset: usd_asset(),
+        fact: AccountFact::OrderFeeInputs(Box::new(OrderFeeInputs {
+            occurrence_id: crate::accounting::identity(&[ORIGIN, account, "fill", fill_id]),
+            record_id: fill_id.to_owned(),
+            posting_id: format!("fill_f:{fill_id}"),
+            order_id: order_id.to_owned(),
+            listing: listing(ticker),
+            role: if is_taker { TermRole::Taker } else { TermRole::Maker },
+            context: Vec::new(),
+            quantity: quantity.clone(),
+            yes_price,
+            cumulative_quantity: None,
+            cumulative_fee: None,
+            effective_at: effective_at.clone(),
+        })),
+    }))
 }
 
 fn decode_settlements(
@@ -2641,6 +2689,11 @@ fn decode_ws(
                 });
             let mut events = Vec::new();
             if m.get("fee_cost").is_some_and(|v| !v.is_null()) {
+                if let Some(inputs) =
+                    fee_inputs(channel, &account, fill_id, order_id, ticker, &qty, m, &effective_at)?
+                {
+                    events.push(inputs);
+                }
                 events.push(Event::CashPosting {
                     origin: ORIGIN.to_owned(),
                     account: account.to_owned(),
