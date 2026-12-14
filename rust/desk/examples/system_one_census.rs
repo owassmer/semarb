@@ -35,6 +35,24 @@ fn factors_json(factors: &[JointFactor]) -> Value {
     json!({ "factors": factors.len(), "by_claims": sizes, "authority_kinds": kinds.len() })
 }
 
+/// This process's peak resident set, in kB, as Linux states it (`VmHWM` in /proc/self/status);
+/// none where the system states no such line.
+fn peak_rss_kb() -> Option<u64> {
+    let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+        return None;
+    };
+    for line in status.lines() {
+        let mut words = line.split_whitespace();
+        if words.next() == Some("VmHWM:") {
+            return match words.next().map(str::parse::<u64>) {
+                Some(Ok(kb)) => Some(kb),
+                Some(Err(_)) | None => None,
+            };
+        }
+    }
+    None
+}
+
 fn main() -> Result<(), String> {
     let path = std::env::args_os().nth(1).ok_or("expected tape path")?;
     // The tape record by record, as the decider meets it: each record's events applied to the
@@ -60,6 +78,10 @@ fn main() -> Result<(), String> {
     // prints, account records), or some of it. Each: transitions, records, seconds.
     let mut by_kind = BTreeMap::<&str, (u64, f64)>::new();
     let mut records = 0u64;
+    // With SEMARB_CENSUS_VIEW_ONLY set, the view alone folds the tape: the same records' memory
+    // and time without System One, so a census beside it reads System One's share as the difference.
+    let view_only = std::env::var_os("SEMARB_CENSUS_VIEW_ONLY").is_some();
+    let began = std::time::Instant::now();
     let mut decode_errors = BTreeMap::<String, usize>::new();
     while let Some(env) = reader.read_next().map_err(|e| e.to_string())? {
         let out = desk.take(&env);
@@ -80,7 +102,9 @@ fn main() -> Result<(), String> {
             )
         });
         let started = std::time::Instant::now();
-        one.apply_transition(desk.view(), out.transition.events())?;
+        if !view_only {
+            one.apply_transition(desk.view(), out.transition.events())?;
+        }
         let took = started.elapsed().as_secs_f64();
         fold_seconds += took;
         let kind = if read { "carries what System One reads" } else { "carries nothing System One reads" };
@@ -88,6 +112,21 @@ fn main() -> Result<(), String> {
         entry.0 += 1;
         entry.1 += took;
         records += 1;
+        // A growth curve as the fold goes: records, seconds, System One's seconds and the peak
+        // resident set so far, every ten thousand records.
+        // classified(objective_output): one progress line per ten thousand records
+        if records % 10_000 == 0 {
+            eprintln!(
+                "{}",
+                json!({
+                    "records": records,
+                    "seconds": began.elapsed().as_secs_f64(),
+                    "system_one_seconds": fold_seconds,
+                    "peak_rss_kb": peak_rss_kb(),
+                    "view_only": view_only,
+                })
+            );
+        }
         if limit.is_some_and(|n| records >= n) {
             break;
         }
