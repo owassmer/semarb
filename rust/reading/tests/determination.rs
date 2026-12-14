@@ -8,15 +8,18 @@
 //! payout program, and the synthesis must find a program that reproduces every one of them from
 //! the strikes the text writes and the stated value, boundaries included.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use reading::formula::Bindings;
-use reading::semantic::determination::{lessons, number_text, READING_TASK, TASK};
+use reading::semantic::determination::{lessons, number_text, Governing, READING_TASK, TASK};
+use reading::semantic::index::{HierarchicalIndex, RouteQuery};
+use reading::semantic::egraph::LoweredReading;
+use reading::semantic::relation::{candidates, relation};
 use reading::semantic::graph::BindingTarget;
 use reading::semantic::shard::{
-    BodyRecord, CaseRecord, Families, Name, Receipt, SlotSite, StatedBy, TextPageRecord,
-    TextRecord, Window,
+    BodyRecord, CaseRecord, DocumentRecord, Families, Name, Receipt, SlotSite, StatedBy,
+    TextPageRecord, TextRecord, Window,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -81,6 +84,7 @@ fn values(text: &str) -> Vec<Range<usize>> {
 
 struct Market {
     ticker: String,
+    event: String,
     rules: String,
     stated: String,
     paid: String,
@@ -98,6 +102,7 @@ fn markets() -> Vec<Market> {
         let settled_ns: u64 = digits[..17].parse().expect("timestamp digits");
         out.push(Market {
             ticker: m["ticker"].as_str().expect("ticker").into(),
+            event: m["event_ticker"].as_str().expect("event").into(),
             rules: m["rules_primary"].as_str().expect("rules").into(),
             stated: m["expiration_value"].as_str().expect("stated").into(),
             paid: m["settlement_value_dollars"].as_str().expect("paid").into(),
@@ -113,7 +118,18 @@ struct View {
     texts: BTreeMap<String, TextRecord>,
     bodies: BTreeMap<String, BodyRecord>,
     sites: BTreeMap<String, Vec<SlotSite>>,
+    documents: BTreeMap<Name, DocumentRecord>,
+    index: HierarchicalIndex,
     cut: u64,
+}
+
+impl View {
+    fn governing(&self) -> Governing<'_> {
+        Governing {
+            documents: &self.documents,
+            index: &self.index,
+        }
+    }
 }
 
 /// The corpus a shard would hold for these markets: one text per rules page, the slots each
@@ -168,6 +184,8 @@ fn view(markets: &[Market]) -> View {
                 subject_agreement: name("kalshi market", &m.ticker),
                 subject_parameter: name("term", "rules_primary"),
                 stated_by: stated_by.clone(),
+                constituting_source: Some(name("kalshi series", "KXHIGHNY")),
+                parents: vec![name("kalshi event", &m.event)],
                 extraction: "inline-utf8".into(),
                 pages: vec![TextPageRecord {
                     number: 1,
@@ -232,6 +250,8 @@ fn view(markets: &[Market]) -> View {
         texts,
         bodies,
         sites,
+        documents: BTreeMap::new(),
+        index: HierarchicalIndex::new(8).expect("index"),
         cut,
     }
 }
@@ -241,7 +261,7 @@ fn every_settled_kxhighny_market_is_reproduced_by_its_construction_and_teaches_i
     let markets = markets();
     assert_eq!(markets.len(), 408);
     let v = view(&markets);
-    let taught = lessons(&v.cases, &v.texts, &v.bodies, &v.sites, Window::before(v.cut))
+    let taught = lessons(&v.cases, &v.texts, &v.bodies, &v.sites, &v.governing(), Window::before(v.cut))
         .expect("lessons");
     let c = &taught.census;
     assert_eq!(c.cases, 408);
@@ -336,7 +356,7 @@ fn a_determination_that_contradicts_its_siblings_leaves_its_construction_unexpla
     assert_eq!((m.stated.as_str(), m.paid.as_str()), ("48.00", "1.0000"));
     m.paid = "0.0000".into();
     let v = view(&markets);
-    let taught = lessons(&v.cases, &v.texts, &v.bodies, &v.sites, Window::before(v.cut))
+    let taught = lessons(&v.cases, &v.texts, &v.bodies, &v.sites, &v.governing(), Window::before(v.cut))
         .expect("lessons");
     let c = &taught.census;
     assert_eq!(c.constructions, 3);
@@ -353,7 +373,7 @@ fn a_determination_that_contradicts_its_siblings_leaves_its_construction_unexpla
     let mut v = view(&markets);
     v.cases[0].stated_underlying_text = None;
     v.cases[0].stated_underlying_exact = None;
-    let taught = lessons(&v.cases, &v.texts, &v.bodies, &v.sites, Window::before(v.cut))
+    let taught = lessons(&v.cases, &v.texts, &v.bodies, &v.sites, &v.governing(), Window::before(v.cut))
         .expect("lessons");
     assert_eq!(taught.census.without_stated_value, 1);
     assert_eq!(taught.census.cases, 408);
@@ -363,7 +383,7 @@ fn a_determination_that_contradicts_its_siblings_leaves_its_construction_unexpla
 fn a_window_admits_only_the_lessons_that_became_known_inside_it() {
     let markets = markets();
     let v = view(&markets);
-    let all = lessons(&v.cases, &v.texts, &v.bodies, &v.sites, Window::before(v.cut))
+    let all = lessons(&v.cases, &v.texts, &v.bodies, &v.sites, &v.governing(), Window::before(v.cut))
         .expect("lessons");
     // The lessons come where the version spaces narrowed: cut the window at the middle one.
     let mut taught_at: Vec<u64> = all
@@ -386,6 +406,7 @@ fn a_window_admits_only_the_lessons_that_became_known_inside_it() {
         &v.texts,
         &v.bodies,
         &v.sites,
+        &v.governing(),
         Window::between(mid, v.cut).expect("window"),
     )
     .expect("lessons");
@@ -417,7 +438,7 @@ fn determination_lessons_train_the_reader_through_their_composed_programs() -> R
     );
     let markets = markets();
     let v = view(&markets);
-    let taught = lessons(&v.cases, &v.texts, &v.bodies, &v.sites, Window::before(v.cut))?;
+    let taught = lessons(&v.cases, &v.texts, &v.bodies, &v.sites, &v.governing(), Window::before(v.cut))?;
     let mut batch: Vec<GraphChoice> = Vec::new();
     for task in [TASK, READING_TASK] {
         batch.push(
@@ -448,5 +469,190 @@ fn determination_lessons_train_the_reader_through_their_composed_programs() -> R
     assert!(!GradientsParams::from_module(&mut grads, &model.heads.composer).is_empty());
     assert!(!GradientsParams::from_module(&mut grads, &model.heads.relation).is_empty());
     assert!(!GradientsParams::from_module(&mut grads, &model.reader).is_empty());
+    Ok(())
+}
+
+/// Every listing is read against its issuer's programs, determined or not, and the credal
+/// hypergraph of those readings puts the six markets of each day on one coordinate.
+#[test]
+fn every_listing_is_read_against_its_issuers_programs_and_an_events_listings_share_a_coordinate(
+) -> Result<(), String> {
+    let markets = markets();
+    let v = view(&markets);
+    let taught = lessons(&v.cases, &v.texts, &v.bodies, &v.sites, &v.governing(), Window::before(v.cut))?;
+    let (listings, census) = candidates(&v.texts, &v.bodies, &v.sites, &v.governing(), &taught.constructions)?;
+    assert_eq!(census.listings, 408);
+    assert_eq!((census.without_source, census.without_candidates), (0, 0));
+    assert_eq!(census.single + census.competing, 408);
+    assert!(listings.iter().all(|l| !l.programs.is_empty() && l.programs.len() == l.alternatives.len()));
+    // The reader's weights come from the model; here every candidate weighs alike.
+    let weights: Vec<Vec<f32>> = listings.iter().map(|l| vec![1.0; l.programs.len()]).collect();
+    let graph = relation(&listings, &weights, "uniform")?;
+    let lowered = graph.lower_joint_relation(&[], &Bindings::new())?;
+    assert_eq!(lowered.readings.len(), 408);
+    let (mut collapsed, mut competing) = (0, 0);
+    for r in &lowered.readings {
+        match r {
+            LoweredReading::Collapsed { .. } => collapsed += 1,
+            LoweredReading::Competing { witness, .. } => {
+                assert!(witness.left != witness.right);
+                competing += 1;
+            }
+        }
+    }
+    assert_eq!(collapsed + competing, 408);
+    // 68 days, six markets each: 68 shared coordinates of six listings.
+    let mut sizes: Vec<usize> = lowered
+        .coordinate_classes
+        .values()
+        .filter(|m| m.len() > 1)
+        .map(BTreeSet::len)
+        .collect();
+    sizes.sort_unstable();
+    assert_eq!(sizes.len(), 68, "{sizes:?}");
+    assert!(sizes.iter().all(|&n| n == 6), "{sizes:?}");
+    // The same readings presented in another order are the same hypergraph.
+    let reversed: Vec<_> = listings.iter().rev().cloned().collect();
+    let reversed_weights: Vec<_> = weights.iter().rev().cloned().collect();
+    assert_eq!(
+        relation(&reversed, &reversed_weights, "uniform")?.canonical_digest()?,
+        graph.canonical_digest()?
+    );
+    // Adversarial: a weight vector of the wrong length is refused.
+    let mut short = weights.clone();
+    short[0].push(1.0);
+    assert!(relation(&listings, &short, "uniform").is_err());
+    Ok(())
+}
+
+/// The reader weighs a listing's candidate programs at tick zero: a distribution over them,
+/// finite and summing to one, from the verified GLiNER2.5 checkpoint.
+#[cfg(feature = "encoder")]
+#[test]
+fn the_reader_weighs_a_listings_candidate_programs() -> Result<(), String> {
+    use burn::prelude::*;
+    use reading::processor::Processor;
+    use reading::semantic::model::SemanticGraph;
+
+    let checkpoint = std::path::PathBuf::from(
+        std::env::var_os("SEMARB_TEST_READER")
+            .ok_or("SEMARB_TEST_READER names the verified GLiNER2.5 checkpoint directory")?,
+    );
+    let markets = markets();
+    let v = view(&markets);
+    let taught = lessons(&v.cases, &v.texts, &v.bodies, &v.sites, &v.governing(), Window::before(v.cut))?;
+    let (listings, _) = candidates(&v.texts, &v.bodies, &v.sites, &v.governing(), &taught.constructions)?;
+    let processor = Processor::load(&checkpoint).map_err(|e| e.to_string())?;
+    let model = SemanticGraph::load(&checkpoint, Device::flex())?;
+    let l = listings
+        .iter()
+        .find(|l| l.programs.len() > 1)
+        .ok_or("a listing with competing programs")?;
+    let probs = model.score_alternatives(&processor, &v.bodies, &l.alternatives)?;
+    assert_eq!(probs.len(), l.programs.len());
+    assert!(probs.iter().all(|p| p.is_finite() && *p >= 0.0));
+    let total: f32 = probs.iter().sum();
+    assert!((total - 1.0).abs() < 1e-4, "{probs:?}");
+    // And they enter the hypergraph exactly.
+    let graph = relation(std::slice::from_ref(l), &[probs], "checkpoint")?;
+    assert_eq!(graph.lower_joint_relation(&[], &Bindings::new())?.readings.len(), 1);
+    Ok(())
+}
+
+/// A listing reads its governing pages beside its own texts: every page of the document it is
+/// constituted under, and every page the index routes to by the codes it is declared under, on
+/// the real archived governing PDFs.
+#[test]
+fn a_listing_reads_the_governing_pages_its_constituting_document_and_its_codes_route_to(
+) -> Result<(), String> {
+    use reading::archive::Archive;
+    use reading::semantic::egraph::ClauseId;
+    use reading::semantic::graph::ByteSpan;
+
+    let source_dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/evidence/sources");
+    let manifest: Value = serde_json::from_slice(
+        &std::fs::read(source_dir.join("manifest.json")).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    let archive = Archive::open(&source_dir).map_err(|e| e.to_string())?;
+    let mut index = HierarchicalIndex::new(8)?;
+    let mut documents = BTreeMap::new();
+    for entry in manifest["documents"].as_array().ok_or("documents")? {
+        let file = entry["file"].as_str().ok_or("file")?;
+        if file.rsplit_once('.').map(|(_, ext)| ext) != Some("pdf") {
+            continue;
+        }
+        let key = entry["doc_key"].as_str().ok_or("doc_key")?;
+        let sha = entry["sha256"].as_str().ok_or("sha256")?;
+        let digest = exact::schema::Digest::from_lower_hex(sha.as_bytes()).ok_or("sha")?;
+        let source = exact::name::Source::of(exact::name::Scoped::of(b"governing-document", key.as_bytes()));
+        let doc = archive
+            .document(exact::schema::SourceVersion { source, digest })
+            .map_err(|e| e.to_string())?;
+        let text = reading::source_text::SourceText::read(&doc).map_err(|e| e.to_string())?;
+        let mut pages = Vec::new();
+        let mut records = Vec::new();
+        for n in 1..=text.page_count() {
+            let Some(page) = text.page(n) else { continue };
+            if page.is_empty() {
+                continue;
+            }
+            let layer = hex(page.as_bytes());
+            let number = u32::try_from(n).map_err(|e| e.to_string())?;
+            pages.push((ClauseId::new(layer.clone(), ByteSpan::new(0, page.len())?)?, number, page.to_owned()));
+            records.push(TextPageRecord {
+                number,
+                layer,
+                bytes: u64::try_from(page.len()).map_err(|e| e.to_string())?,
+                cell: None,
+            });
+        }
+        let borrowed: Vec<(ClauseId, u32, &str)> =
+            pages.iter().map(|(c, n, t)| (c.clone(), *n, t.as_str())).collect();
+        index.index_pages(sha, &borrowed)?;
+        documents.insert(
+            name("governing-document", key),
+            DocumentRecord {
+                id: key.into(),
+                source: name("governing-document", key),
+                sha256: sha.into(),
+                pages: records,
+                usable_from: Receipt {
+                    tape: "archive".into(),
+                    seq: 0,
+                    wall_ns: 1,
+                    cut_ns: 1,
+                },
+            },
+        );
+    }
+    assert!(documents.len() >= 15);
+    let governing = Governing {
+        documents: &documents,
+        index: &index,
+    };
+    // Constituted under the Kalshi rulebook: every one of its pages, in order.
+    let rulebook = name("governing-document", "kalshi_rulebook_v1_32_pdf");
+    let pages = governing.pages_for(&[&rulebook], &[])?;
+    let expected: Vec<String> = documents[&rulebook].pages.iter().map(|p| p.layer.clone()).collect();
+    assert!(!expected.is_empty());
+    assert_eq!(pages[..expected.len()], expected[..]);
+    // Declared under an underlying whose code governing pages name (an XSP option is declared
+    // under XSP, and Cboe's fact sheet governs it): exactly the pages the index routes to by
+    // that code, which the exhaustive scan confirms.
+    let underlying = name("ibkr underlying", "XSP");
+    let routed = governing.pages_for(&[], &[&underlying])?;
+    let scan: Vec<String> = index
+        .brute_force_route(&RouteQuery::text("XSP"))?
+        .into_iter()
+        .map(|c| c.layer)
+        .collect();
+    assert!(!routed.is_empty());
+    assert_eq!(routed, scan);
+    // A code nothing names routes nowhere.
+    assert!(governing
+        .pages_for(&[], &[&name("kalshi series", "NONEXISTENTSERIESXYZ")])?
+        .is_empty());
     Ok(())
 }

@@ -9,8 +9,10 @@
 //!    renaming invariance.
 //! 2. **5-stratum upward-only provenance non-interference:**
 //!    `FactualRecord < CorpusDeclaration < DefinitionalEquality < NormativeConsequence < QueryHypothesis`.
-//!    Any assertion depending on a higher stratum fails closed; query hypotheses fork without
-//!    mutating any lower stratum.
+//!    What an assertion depends on is computed by the graph, never stated by its producer: an
+//!    edge that reads coordinates depends on every unification that formed their classes. Any
+//!    delta after which an edge depends on a stratum above its own fails closed and leaves the
+//!    graph as it was; query hypotheses fork without mutating any lower stratum.
 //! 3. **Exact DBSP incremental clause maintenance (`O(|ΔD|)`):** adding, amending, or
 //!    retracting one clause updates only its own signed hyperedge contribution, commutes
 //!    bit-for-bit with full reconstruction, and leaves disjoint dependency cones untouched.
@@ -27,12 +29,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use exact::num::{Cmp, Q};
+use exact::amount::{Rounding, ScalarExpr as E};
+use exact::num::{Cmp, Mag, PosMag, Q, Sign};
 use sha2::{Digest, Sha256};
 
 use crate::formula::{Bindings, Difference, Graph, ValueExpr};
-use crate::quantity::quantity;
 use crate::semantic::graph::ByteSpan;
+use crate::source_text::address;
 
 /// Content-addressed verbatim span identifying a world coordinate with zero invented symbols.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -263,31 +266,29 @@ pub enum HyperEdgeKind {
         overrides: Vec<ClauseId>,
         program: Graph,
     },
+    /// A reading of one listing: the programs its texts can mean, each with the reader's exact
+    /// weight, kept whole (never convexified into one program) until every admissible world
+    /// shows them equal.
+    NormativeReading {
+        coords: Vec<CoordSpan>,
+        alternatives: Vec<CredalAlternative>,
+    },
 }
 
-/// One provenance-tagged hyperedge stored in the E-Graph.
+/// One provenance-tagged hyperedge stored in the E-Graph. What it depends on is the graph's to
+/// compute ([`CredalEGraph::dependencies`]), not its producer's to state.
 #[derive(Clone, PartialEq, Eq)]
 pub struct HyperEdge {
     pub id: String,
     pub stratum: Stratum,
-    /// Every dependency stratum that produced this edge; each must be `<= self.stratum`.
-    pub depends_on: Vec<Stratum>,
     pub kind: HyperEdgeKind,
 }
 
 impl HyperEdge {
-    /// Enforce strict upward-only provenance non-interference and authority invariants.
+    /// Enforce the stratum each kind of assertion belongs to and its authority invariants.
     pub fn validate(&self) -> Result<(), String> {
         if self.id.is_empty() {
             return Err("empty hyperedge id".into());
-        }
-        for &dep in &self.depends_on {
-            if dep > self.stratum {
-                return Err(format!(
-                    "provenance non-interference violation on `{}`: stratum {:?} cannot depend on higher stratum {:?}",
-                    self.id, self.stratum, dep
-                ));
-            }
         }
         match &self.kind {
             HyperEdgeKind::CoordinateUnify { authority, .. } => {
@@ -313,6 +314,24 @@ impl HyperEdge {
                     return Err("normative branch requires stratum >= NormativeConsequence".into());
                 }
             }
+            HyperEdgeKind::NormativeReading { alternatives, .. } => {
+                if self.stratum < Stratum::NormativeConsequence {
+                    return Err("normative reading requires stratum >= NormativeConsequence".into());
+                }
+                if alternatives.is_empty() {
+                    return Err("a reading with no alternative program".into());
+                }
+                let mut total = Q::zero();
+                for alt in alternatives {
+                    if alt.weight.is_negative() {
+                        return Err(format!("negative credal weight on `{}`", alt.label));
+                    }
+                    total = total.add(&alt.weight);
+                }
+                if total != Q::one() {
+                    return Err("a reading's weights must sum exactly to 1".into());
+                }
+            }
         }
         Ok(())
     }
@@ -322,7 +341,20 @@ impl HyperEdge {
             HyperEdgeKind::CoordinateUnify { left, right, .. } => vec![left, right],
             HyperEdgeKind::FactualObservation { coord, .. } => vec![coord],
             HyperEdgeKind::SemanticWall { coords, .. }
-            | HyperEdgeKind::NormativeBranch { coords, .. } => coords.iter().collect(),
+            | HyperEdgeKind::NormativeBranch { coords, .. }
+            | HyperEdgeKind::NormativeReading { coords, .. } => coords.iter().collect(),
+        }
+    }
+
+    /// Whether the edge reads its coordinates' classes (so depends on how they were formed).
+    /// A factual observation is about its own span and reads no class.
+    fn reads_classes(&self) -> bool {
+        match &self.kind {
+            HyperEdgeKind::FactualObservation { .. } => false,
+            HyperEdgeKind::CoordinateUnify { .. }
+            | HyperEdgeKind::SemanticWall { .. }
+            | HyperEdgeKind::NormativeBranch { .. }
+            | HyperEdgeKind::NormativeReading { .. } => true,
         }
     }
 }
@@ -347,9 +379,52 @@ pub enum CollapseVerdict {
     },
 }
 
-/// Convert calibrated finite non-negative `f32` probabilities (e.g. from
-/// `SemanticGraph::predict_choice`) into exact rational `exact::num::Q` weights whose sum
-/// equals `Q::one()` identically over `ℚ` (zero floating-point rounding drift, zero `as` casts).
+/// `2^n` exactly.
+fn power_of_two(n: u32) -> Mag {
+    // classified(wire_fact): a limb of `Mag` holds 64 bits
+    let limb = 64u32;
+    let mut limbs = vec![0u64; usize::try_from(n / limb).expect("a limb count")];
+    limbs.push(1u64 << (n % limb));
+    Mag::from_limbs(limbs)
+}
+
+/// The exact rational a finite `f32` is. Every finite binary32 value is a dyadic rational:
+/// its significand times a power of two (IEEE 754 binary32: 1 sign bit, 8 exponent bits biased by
+/// 127, 23 fraction bits; a zero exponent field is subnormal, with no implicit bit).
+pub fn exact_f32(p: f32) -> Result<Q, String> {
+    if !p.is_finite() {
+        return Err("not a finite number".into());
+    }
+    let bits = p.to_bits();
+    // classified(wire_fact): IEEE 754 binary32 field positions and widths
+    let (sign_bit, exponent_shift, exponent_mask, fraction_mask) = (31u32, 23u32, 0xffu32, 0x7f_ffffu32);
+    // classified(wire_fact): IEEE 754 binary32 exponent bias (127) plus fraction bits (23)
+    let shift = 150u32;
+    let sign = if bits >> sign_bit == 1 { Sign::Neg } else { Sign::Pos };
+    let exponent = (bits >> exponent_shift) & exponent_mask;
+    let fraction = bits & fraction_mask;
+    let (significand, scale_up, scale_down) = if exponent == 0 {
+        // Subnormal: fraction · 2^-149.
+        (fraction, 0u32, shift - 1)
+    } else {
+        let significand = fraction | (1u32 << exponent_shift);
+        if exponent >= shift {
+            (significand, exponent - shift, 0u32)
+        } else {
+            (significand, 0u32, shift - exponent)
+        }
+    };
+    if significand == 0 {
+        return Ok(Q::zero());
+    }
+    let numer = Mag::from_u64(u64::from(significand)).mul(&power_of_two(scale_up));
+    let denom = PosMag::from_mag(power_of_two(scale_down)).ok_or("a power of two is positive")?;
+    Ok(Q::from_ratio(sign, numer, denom))
+}
+
+/// Calibrated probabilities (a softmax read back as `f32`) as exact rational weights that sum to
+/// exactly one: each `f32` is the dyadic rational it is, divided by their exact sum. No rounding
+/// rule enters.
 pub fn exact_credal_weights(probs: &[f32]) -> Result<Vec<Q>, String> {
     if probs.is_empty() {
         return Err("empty probability distribution".into());
@@ -357,12 +432,10 @@ pub fn exact_credal_weights(probs: &[f32]) -> Result<Vec<Q>, String> {
     let mut raw = Vec::with_capacity(probs.len());
     let mut total = Q::zero();
     for &p in probs {
-        if !p.is_finite() || p < 0.0 {
+        let q = exact_f32(p)?;
+        if q.is_negative() {
             return Err("invalid probability weight".into());
         }
-        let formatted = format!("{p:.6}");
-        let q = quantity(&formatted)
-            .ok_or_else(|| format!("unparseable quantized probability `{formatted}`"))?;
         total = total.add(&q);
         raw.push(q);
     }
@@ -471,8 +544,23 @@ pub struct CredalWall {
     pub predicate: ValueExpr,
 }
 
+/// One listing's reading as lowered: collapsed to one program where every admissible world shows
+/// its alternatives equal, or kept whole with the world that separates two of them.
+pub enum LoweredReading {
+    Collapsed {
+        clause: ClauseId,
+        edge: String,
+        program: Graph,
+    },
+    Competing {
+        clause: ClauseId,
+        edge: String,
+        alternatives: Vec<CredalAlternative>,
+        witness: Box<Difference>,
+    },
+}
+
 /// Lowered exact-core seam separating hard venue-enforced `Γ` from calibrated credal `K`.
-#[derive(Clone, PartialEq, Eq)]
 pub struct LoweredJointRelation {
     pub coordinate_classes: BTreeMap<CoordSpan, BTreeSet<CoordSpan>>,
     /// Venue-enforced hard constraints entering `Γ`.
@@ -481,12 +569,230 @@ pub struct LoweredJointRelation {
     pub credal_walls: Vec<CredalWall>,
     /// Intact non-convexified normative payoff branches.
     pub normative_programs: Vec<(ClauseId, String, Graph)>,
+    /// Every listing's reading, collapsed or competing.
+    pub readings: Vec<LoweredReading>,
 }
 
+/// Where an edge lives: its clause and its id.
+type EdgeKey = (ClauseId, String);
+
 /// Provenance-stratified, incrementally maintained Credal E-Graph (`O(|ΔD|)`).
+///
+/// Beside the clauses it keeps, for every coordinate span, the edges that touch it, and the
+/// venue-enforced coordinate classes. A delta touches only the components of the spans its
+/// edges touch: their classes are rebuilt from the unifications inside them, and every edge in
+/// them is checked for what it depends on. Nothing outside those components is read.
 #[derive(Clone, Default)]
 pub struct CredalEGraph {
     clauses: BTreeMap<ClauseId, Vec<HyperEdge>>,
+    touching: BTreeMap<CoordSpan, BTreeSet<EdgeKey>>,
+    venue: CoordClasses,
+}
+
+fn hash_mag(h: &mut Sha256, m: &Mag) {
+    let n = m.limb_len();
+    h.update(u64::try_from(n).expect("a limb count").to_le_bytes());
+    for i in 0..n {
+        h.update(m.limb_at(i).to_le_bytes());
+    }
+}
+
+fn hash_q(h: &mut Sha256, q: &Q) {
+    match q {
+        Q::Zero => h.update(b"q0"),
+        Q::Of { sign, size } => {
+            h.update(match sign {
+                Sign::Pos => b"q+",
+                Sign::Neg => b"q-",
+            });
+            hash_mag(h, size.numer().as_mag());
+            hash_mag(h, size.denom().as_mag());
+        }
+    }
+}
+
+fn hash_str(h: &mut Sha256, s: &str) {
+    h.update(u64::try_from(s.len()).expect("a length").to_le_bytes());
+    h.update(s.as_bytes());
+}
+
+fn hash_expr(h: &mut Sha256, e: &ValueExpr) {
+    match e {
+        E::Const { value } => {
+            h.update(b"c");
+            hash_q(h, value);
+        }
+        E::Input { name } => {
+            h.update(b"i");
+            hash_str(h, name);
+        }
+        E::Add { a, b } => {
+            h.update(b"+");
+            hash_expr(h, a);
+            hash_expr(h, b);
+        }
+        E::Mul { a, b } => {
+            h.update(b"*");
+            hash_expr(h, a);
+            hash_expr(h, b);
+        }
+        E::Neg { a } => {
+            h.update(b"-");
+            hash_expr(h, a);
+        }
+        E::DivOr { a, b, otherwise } => {
+            h.update(b"/");
+            hash_expr(h, a);
+            hash_expr(h, b);
+            hash_expr(h, otherwise);
+        }
+        E::Least { a, b } => {
+            h.update(b"m");
+            hash_expr(h, a);
+            hash_expr(h, b);
+        }
+        E::Greatest { a, b } => {
+            h.update(b"M");
+            hash_expr(h, a);
+            hash_expr(h, b);
+        }
+        E::IfLe {
+            a,
+            b,
+            when_le,
+            otherwise,
+        } => {
+            h.update(b"?");
+            hash_expr(h, a);
+            hash_expr(h, b);
+            hash_expr(h, when_le);
+            hash_expr(h, otherwise);
+        }
+        E::Round { mode, quantum, a } => {
+            h.update(match mode {
+                Rounding::Down => b"rD",
+                Rounding::Up => b"rU",
+                Rounding::HalfUp => b"rH",
+                Rounding::HalfEven => b"rE",
+            });
+            hash_mag(h, quantum.numer().as_mag());
+            hash_mag(h, quantum.denom().as_mag());
+            hash_expr(h, a);
+        }
+    }
+}
+
+fn hash_evidence(h: &mut Sha256, evidence: &[crate::source_text::PassageText]) -> Result<(), String> {
+    h.update(u64::try_from(evidence.len()).expect("a count").to_le_bytes());
+    for passage in evidence {
+        hash_str(h, &address(passage)?.to_string());
+    }
+    Ok(())
+}
+
+fn hash_graph(h: &mut Sha256, g: &Graph) -> Result<(), String> {
+    h.update(b"R");
+    for r in &g.requirements {
+        hash_str(h, &r.obligation);
+        hash_expr(h, &r.when);
+        hash_evidence(h, &r.evidence)?;
+    }
+    h.update(b"F");
+    for f in &g.flows {
+        hash_str(h, &f.key.obligation);
+        hash_str(h, &String::from_utf8_lossy(&f.key.asset.0));
+        hash_str(h, &String::from_utf8_lossy(&f.key.asset.1));
+        hash_str(h, &format!("{:?}", f.key.observation));
+        hash_str(h, &format!("{:?}", f.key.due));
+        hash_expr(h, &f.when);
+        hash_expr(h, &f.amount);
+        hash_evidence(h, &f.evidence)?;
+    }
+    Ok(())
+}
+
+fn hash_authority(h: &mut Sha256, a: &WallAuthority) {
+    match a {
+        WallAuthority::VenueEnforced { source } => {
+            h.update(b"V");
+            hash_str(h, source);
+        }
+        WallAuthority::Inferred {
+            reader_version,
+            empirical_failure_rate,
+        } => {
+            h.update(b"I");
+            hash_str(h, reader_version);
+            hash_q(h, empirical_failure_rate);
+        }
+    }
+}
+
+/// Every byte an edge says, so two graphs with one digest say the same thing.
+fn hash_edge(h: &mut Sha256, edge: &HyperEdge) -> Result<(), String> {
+    h.update(b"E");
+    hash_str(h, &edge.id);
+    h.update([edge.stratum.tag()]);
+    match &edge.kind {
+        HyperEdgeKind::CoordinateUnify {
+            left,
+            right,
+            authority,
+        } => {
+            h.update(b"u");
+            update_span_hash(h, left);
+            update_span_hash(h, right);
+            hash_authority(h, authority);
+        }
+        HyperEdgeKind::FactualObservation { coord, value } => {
+            h.update(b"o");
+            update_span_hash(h, coord);
+            hash_q(h, value);
+        }
+        HyperEdgeKind::SemanticWall {
+            coords,
+            predicate,
+            authority,
+        } => {
+            h.update(b"w");
+            for c in coords {
+                update_span_hash(h, c);
+            }
+            hash_expr(h, predicate);
+            hash_authority(h, authority);
+        }
+        HyperEdgeKind::NormativeBranch {
+            coords,
+            overrides,
+            program,
+        } => {
+            h.update(b"n");
+            for c in coords {
+                update_span_hash(h, c);
+            }
+            for o in overrides {
+                hash_str(h, &o.layer);
+                h.update(o.bytes.start.to_le_bytes());
+                h.update(o.bytes.end.to_le_bytes());
+            }
+            hash_graph(h, program)?;
+        }
+        HyperEdgeKind::NormativeReading {
+            coords,
+            alternatives,
+        } => {
+            h.update(b"r");
+            for c in coords {
+                update_span_hash(h, c);
+            }
+            for alt in alternatives {
+                hash_str(h, &alt.label);
+                hash_q(h, &alt.weight);
+                hash_graph(h, &alt.program)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn update_span_hash(h: &mut Sha256, span: &CoordSpan) {
@@ -497,9 +803,119 @@ fn update_span_hash(h: &mut Sha256, span: &CoordSpan) {
 }
 
 impl CredalEGraph {
+    fn edge(&self, key: &EdgeKey) -> Option<&HyperEdge> {
+        self.clauses
+            .get(&key.0)?
+            .iter()
+            .find(|e| e.id == key.1)
+    }
+
+    /// The spans connected to `seeds` through unifications of any authority, and the
+    /// unification edges that connect them.
+    fn component(&self, seeds: &BTreeSet<CoordSpan>) -> (BTreeSet<CoordSpan>, BTreeSet<EdgeKey>) {
+        let mut spans = BTreeSet::new();
+        let mut unifications = BTreeSet::new();
+        let mut frontier: Vec<CoordSpan> = seeds.iter().cloned().collect();
+        while let Some(span) = frontier.pop() {
+            if !spans.insert(span.clone()) {
+                continue;
+            }
+            let Some(keys) = self.touching.get(&span) else {
+                continue;
+            };
+            for key in keys {
+                let Some(edge) = self.edge(key) else {
+                    continue;
+                };
+                if let HyperEdgeKind::CoordinateUnify { left, right, .. } = &edge.kind {
+                    unifications.insert(key.clone());
+                    for next in [left, right] {
+                        if !spans.contains(next) {
+                            frontier.push(next.clone());
+                        }
+                    }
+                }
+            }
+        }
+        (spans, unifications)
+    }
+
+    /// Every stratum an edge depends on: the strata of the unifications that formed the
+    /// classes of the coordinates it reads. A factual observation reads no class.
+    pub fn dependencies(&self, edge: &HyperEdge) -> BTreeSet<Stratum> {
+        if !edge.reads_classes() {
+            return BTreeSet::new();
+        }
+        let seeds: BTreeSet<CoordSpan> = edge.touched_coords().into_iter().cloned().collect();
+        let (_, unifications) = self.component(&seeds);
+        unifications
+            .iter()
+            .filter(|key| !(key.1 == edge.id && self.edge(key).is_some_and(|e| e == edge)))
+            .filter_map(|key| self.edge(key))
+            .map(|e| e.stratum)
+            .collect()
+    }
+
+    fn index(&mut self, clause: &ClauseId, edges: &[HyperEdge]) {
+        for edge in edges {
+            for c in edge.touched_coords() {
+                self.touching
+                    .entry(c.clone())
+                    .or_default()
+                    .insert((clause.clone(), edge.id.clone()));
+            }
+        }
+    }
+
+    fn unindex(&mut self, clause: &ClauseId, edges: &[HyperEdge]) {
+        for edge in edges {
+            for c in edge.touched_coords() {
+                if let Some(keys) = self.touching.get_mut(c) {
+                    keys.remove(&(clause.clone(), edge.id.clone()));
+                    if keys.is_empty() {
+                        self.touching.remove(c);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Rebuild the venue classes of one component from the unifications inside it.
+    fn reclass(&mut self, spans: &BTreeSet<CoordSpan>, unifications: &BTreeSet<EdgeKey>) {
+        for span in spans {
+            self.venue.parent.remove(span);
+        }
+        for span in spans {
+            if self.touching.contains_key(span) {
+                self.venue.register(span);
+            }
+        }
+        let venue_pairs: Vec<(CoordSpan, CoordSpan)> = unifications
+            .iter()
+            .filter_map(|key| self.edge(key))
+            .filter_map(|edge| match &edge.kind {
+                HyperEdgeKind::CoordinateUnify {
+                    left,
+                    right,
+                    authority: WallAuthority::VenueEnforced { .. },
+                } => Some((left.clone(), right.clone())),
+                HyperEdgeKind::CoordinateUnify { .. }
+                | HyperEdgeKind::FactualObservation { .. }
+                | HyperEdgeKind::SemanticWall { .. }
+                | HyperEdgeKind::NormativeBranch { .. }
+                | HyperEdgeKind::NormativeReading { .. } => None,
+            })
+            .collect();
+        for (left, right) in venue_pairs {
+            self.venue.unify(&left, &right);
+        }
+    }
+
     /// Apply an exact DBSP clause delta: retract any previous hyperedges emitted by `clause`
-    /// and insert `edges` (empty `edges` cleanly retracts the clause).
-    /// Fails closed on any provenance non-interference or authority violation without mutating state.
+    /// and insert `edges` (empty `edges` cleanly retracts the clause). Only the components of
+    /// the spans the old and new edges touch are read and rebuilt. Fails closed, leaving the
+    /// graph exactly as it was, on any edge that is malformed or that would depend on a stratum
+    /// above its own.
     pub fn apply_clause_delta(
         &mut self,
         clause: ClauseId,
@@ -512,13 +928,69 @@ impl CredalEGraph {
                 return Err(format!("duplicate hyperedge id `{}` in clause", edge.id));
             }
         }
-        if edges.is_empty() {
-            self.clauses.remove(&clause);
-            return Ok(());
-        }
         // Canonical order by edge id for strict arrival-order invariance.
         edges.sort_by(|a, b| a.id.cmp(&b.id));
-        self.clauses.insert(clause, edges);
+        let previous = self.clauses.get(&clause).cloned();
+        let mut seeds = BTreeSet::new();
+        for edge in previous.iter().flatten().chain(&edges) {
+            for c in edge.touched_coords() {
+                seeds.insert(c.clone());
+            }
+        }
+        // The component before the delta, so the spans it leaves are reclassed too.
+        let (spans_before, _) = self.component(&seeds);
+        if let Some(old) = &previous {
+            self.unindex(&clause, old);
+        }
+        if edges.is_empty() {
+            self.clauses.remove(&clause);
+        } else {
+            self.index(&clause, &edges);
+            self.clauses.insert(clause.clone(), edges);
+        }
+        let (spans_after, unifications) = self.component(&seeds);
+        // Every edge of the affected component must depend on no stratum above its own.
+        let mut affected: BTreeSet<EdgeKey> = BTreeSet::new();
+        for span in &spans_after {
+            if let Some(keys) = self.touching.get(span) {
+                affected.extend(keys.iter().cloned());
+            }
+        }
+        let mut violation = None;
+        for key in &affected {
+            let Some(edge) = self.edge(key) else {
+                continue;
+            };
+            if let Some(dep) = self.dependencies(edge).into_iter().find(|d| *d > edge.stratum) {
+                violation = Some(format!(
+                    "provenance non-interference violation on `{}`: stratum {:?} would depend on higher stratum {:?}",
+                    edge.id, edge.stratum, dep
+                ));
+                break;
+            }
+        }
+        if let Some(why) = violation {
+            // Restore the clause as it was, and the classes with it.
+            let current = self.clauses.get(&clause).cloned();
+            if let Some(cur) = &current {
+                self.unindex(&clause, cur);
+            }
+            match previous {
+                Some(old) => {
+                    self.index(&clause, &old);
+                    self.clauses.insert(clause, old);
+                }
+                None => {
+                    self.clauses.remove(&clause);
+                }
+            }
+            let (spans, unifications) = self.component(&seeds);
+            let all: BTreeSet<CoordSpan> = spans.union(&spans_before).cloned().collect();
+            self.reclass(&all, &unifications);
+            return Err(why);
+        }
+        let all: BTreeSet<CoordSpan> = spans_after.union(&spans_before).cloned().collect();
+        self.reclass(&all, &unifications);
         Ok(())
     }
 
@@ -539,34 +1011,17 @@ impl CredalEGraph {
         Ok(forked)
     }
 
-    /// Build canonical verbatim-span coordinate equivalence classes across all active clauses.
-    /// Only `VenueEnforced` unifications merge hard `Γ` coordinate classes; inferred unifications
-    /// stay visible to callers via `inferred_unifications` so `Γ` is never silently shrunk.
-    pub fn venue_coordinate_classes(&self) -> CoordClasses {
-        let mut uf = CoordClasses::default();
-        for edges in self.clauses.values() {
-            for edge in edges {
-                for c in edge.touched_coords() {
-                    uf.register(c);
-                }
-                if let HyperEdgeKind::CoordinateUnify {
-                    left,
-                    right,
-                    authority: WallAuthority::VenueEnforced { .. },
-                } = &edge.kind
-                {
-                    uf.unify(left, right);
-                }
-            }
-        }
-        uf
+    /// The venue-enforced coordinate classes, as maintained. Inferred unifications never merge
+    /// them, so `Γ` is never shrunk by a reading.
+    pub fn venue_coordinate_classes(&self) -> &CoordClasses {
+        &self.venue
     }
 
-    /// Exact arrival-order-invariant SHA-256 digest of the entire hypergraph state.
-    pub fn canonical_digest(&self) -> [u8; 32] {
-        let uf = self.venue_coordinate_classes();
+    /// Exact arrival-order-invariant SHA-256 digest of everything the hypergraph says: its
+    /// venue classes and every byte of every edge.
+    pub fn canonical_digest(&self) -> Result<[u8; 32], String> {
         let mut h = Sha256::new();
-        for (root, members) in uf.classes() {
+        for (root, members) in self.venue.classes() {
             h.update(b"C");
             update_span_hash(&mut h, &root);
             for m in members {
@@ -580,50 +1035,49 @@ impl CredalEGraph {
             h.update(clause.bytes.start.to_le_bytes());
             h.update(clause.bytes.end.to_le_bytes());
             for edge in edges {
-                h.update(b"E");
-                h.update(edge.id.as_bytes());
-                h.update([edge.stratum.tag()]);
-                for c in edge.touched_coords() {
-                    update_span_hash(&mut h, c);
-                }
+                hash_edge(&mut h, edge)?;
             }
         }
-        h.finalize().into()
+        Ok(h.finalize().into())
     }
 
-    /// Digest restricted strictly to hyperedges touching the coordinate dependency cone `cone`
+    /// Digest of everything said about the coordinate dependency cone `cone`
     /// (`dbspConeIsolationZeroShift`: deltas outside `cone` leave `cone_digest` identically equal).
-    pub fn cone_digest(&self, cone: &BTreeSet<CoordSpan>) -> [u8; 32] {
-        let uf = self.venue_coordinate_classes();
-        let cone_roots: BTreeSet<CoordSpan> = cone.iter().map(|c| uf.find(c)).collect();
-        let mut h = Sha256::new();
-        for (clause, edges) in &self.clauses {
-            for edge in edges {
-                let touches = edge
-                    .touched_coords()
-                    .iter()
-                    .any(|c| cone_roots.contains(&uf.find(c)));
-                if !touches {
-                    continue;
-                }
-                h.update(b"K");
-                h.update(clause.layer.as_bytes());
-                h.update(clause.bytes.start.to_le_bytes());
-                h.update(clause.bytes.end.to_le_bytes());
-                h.update(edge.id.as_bytes());
-                h.update([edge.stratum.tag()]);
+    pub fn cone_digest(&self, cone: &BTreeSet<CoordSpan>) -> Result<[u8; 32], String> {
+        let (spans, _) = self.component(cone);
+        let mut keys = BTreeSet::new();
+        for span in &spans {
+            if let Some(k) = self.touching.get(span) {
+                keys.extend(k.iter().cloned());
             }
         }
-        h.finalize().into()
+        let mut h = Sha256::new();
+        for key in &keys {
+            let Some(edge) = self.edge(key) else {
+                continue;
+            };
+            h.update(b"K");
+            h.update(key.0.layer.as_bytes());
+            h.update(key.0.bytes.start.to_le_bytes());
+            h.update(key.0.bytes.end.to_le_bytes());
+            hash_edge(&mut h, edge)?;
+        }
+        Ok(h.finalize().into())
     }
 
-    /// Lower the active Credal E-Graph into the exact-core seam separating hard `VenueEnforced`
-    /// `Γ` constraints from calibrated `Inferred` `K` walls and intact normative payoff graphs.
-    pub fn lower_joint_relation(&self) -> LoweredJointRelation {
-        let uf = self.venue_coordinate_classes();
+    /// Lower the active Credal E-Graph into the exact-core seam: hard `VenueEnforced` `Γ`
+    /// constraints, calibrated `Inferred` `K` walls, intact normative payoff graphs, and every
+    /// listing's reading collapsed where its alternatives agree on every admissible world of
+    /// `domain` (given `fixed`) and kept whole with a separating world where they do not.
+    pub fn lower_joint_relation(
+        &self,
+        domain: &[ValueExpr],
+        fixed: &Bindings,
+    ) -> Result<LoweredJointRelation, String> {
         let mut gamma_constraints = Vec::new();
         let mut credal_walls = Vec::new();
         let mut normative_programs = Vec::new();
+        let mut readings = Vec::new();
 
         for (clause, edges) in &self.clauses {
             for edge in edges {
@@ -654,18 +1108,39 @@ impl CredalEGraph {
                     HyperEdgeKind::NormativeBranch { program, .. } => {
                         normative_programs.push((clause.clone(), edge.id.clone(), program.clone()));
                     }
+                    HyperEdgeKind::NormativeReading { alternatives, .. } => {
+                        readings.push(match collapse_if_lossless(alternatives, domain, fixed)? {
+                            CollapseVerdict::LosslessCollapsed { consensus } => {
+                                LoweredReading::Collapsed {
+                                    clause: clause.clone(),
+                                    edge: edge.id.clone(),
+                                    program: consensus,
+                                }
+                            }
+                            CollapseVerdict::RetainedCompeting {
+                                alternatives,
+                                witness,
+                            } => LoweredReading::Competing {
+                                clause: clause.clone(),
+                                edge: edge.id.clone(),
+                                alternatives,
+                                witness,
+                            },
+                        });
+                    }
                     HyperEdgeKind::CoordinateUnify { .. }
                     | HyperEdgeKind::FactualObservation { .. } => {}
                 }
             }
         }
 
-        LoweredJointRelation {
-            coordinate_classes: uf.classes(),
+        Ok(LoweredJointRelation {
+            coordinate_classes: self.venue.classes(),
             gamma_constraints,
             credal_walls,
             normative_programs,
-        }
+            readings,
+        })
     }
 }
 
@@ -728,7 +1203,6 @@ mod tests {
         let e_unify = HyperEdge {
             id: "unify-cpi".into(),
             stratum: Stratum::DefinitionalEquality,
-            depends_on: vec![Stratum::CorpusDeclaration],
             kind: HyperEdgeKind::CoordinateUnify {
                 left: s_kalshi.clone(),
                 right: s_fex.clone(),
@@ -740,7 +1214,6 @@ mod tests {
         let e_other = HyperEdge {
             id: "obs-other".into(),
             stratum: Stratum::FactualRecord,
-            depends_on: vec![],
             kind: HyperEdgeKind::FactualObservation {
                 coord: s_unrelated.clone(),
                 value: q("42"),
@@ -752,17 +1225,17 @@ mod tests {
         g_ab.apply_clause_delta(c1.clone(), vec![e_unify.clone()])
             .unwrap();
         let cpi_cone = BTreeSet::from([s_kalshi.clone()]);
-        let cone_before = g_ab.cone_digest(&cpi_cone);
+        let cone_before = g_ab.cone_digest(&cpi_cone).unwrap();
         g_ab.apply_clause_delta(c2.clone(), vec![e_other.clone()])
             .unwrap();
         // Disjoint cone isolation (`dbspConeIsolationZeroShift`): adding unrelated clause
         // leaves CPI cone digest identically unchanged!
-        assert_eq!(cone_before, g_ab.cone_digest(&cpi_cone));
+        assert_eq!(cone_before, g_ab.cone_digest(&cpi_cone).unwrap());
 
         let mut g_ba = CredalEGraph::default();
         g_ba.apply_clause_delta(c2.clone(), vec![e_other]).unwrap();
         g_ba.apply_clause_delta(c1.clone(), vec![e_unify]).unwrap();
-        assert_eq!(g_ab.canonical_digest(), g_ba.canonical_digest());
+        assert_eq!(g_ab.canonical_digest().unwrap(), g_ba.canonical_digest().unwrap());
 
         // Retracting c2 incrementally agrees bit-for-bit with never adding c2.
         let mut g_only_c1 = CredalEGraph::default();
@@ -772,7 +1245,6 @@ mod tests {
                 vec![HyperEdge {
                     id: "unify-cpi".into(),
                     stratum: Stratum::DefinitionalEquality,
-                    depends_on: vec![Stratum::CorpusDeclaration],
                     kind: HyperEdgeKind::CoordinateUnify {
                         left: s_kalshi.clone(),
                         right: s_fex.clone(),
@@ -784,17 +1256,16 @@ mod tests {
             )
             .unwrap();
         g_ab.apply_clause_delta(c2, vec![]).unwrap();
-        assert_eq!(g_ab.canonical_digest(), g_only_c1.canonical_digest());
+        assert_eq!(g_ab.canonical_digest().unwrap(), g_only_c1.canonical_digest().unwrap());
 
         // Non-disturbing forked query hypothesis leaves base digest untouched.
-        let base_digest = g_ab.canonical_digest();
+        let base_digest = g_ab.canonical_digest().unwrap();
         let forked = g_ab
             .fork_with_hypothesis(
                 clause("query", 0, 4),
                 vec![HyperEdge {
                     id: "hyp-1".into(),
                     stratum: Stratum::QueryHypothesis,
-                    depends_on: vec![Stratum::FactualRecord],
                     kind: HyperEdgeKind::FactualObservation {
                         coord: s_kalshi.clone(),
                         value: q("3.7"),
@@ -802,23 +1273,74 @@ mod tests {
                 }],
             )
             .unwrap();
-        assert_eq!(g_ab.canonical_digest(), base_digest);
-        assert_ne!(forked.canonical_digest(), base_digest);
+        assert_eq!(g_ab.canonical_digest().unwrap(), base_digest);
+        assert_ne!(forked.canonical_digest().unwrap(), base_digest);
 
-        // Adversarial provenance control: lower stratum depending on higher stratum fails closed!
+        // Adversarial provenance controls. What an edge depends on is computed, never stated:
+        // a corpus-declaration wall over the CPI coordinate reads a class formed by a
+        // definitional unification, a stratum above its own, so it fails closed and the graph
+        // is left exactly as it was.
         let illegal = HyperEdge {
             id: "bad-downward".into(),
             stratum: Stratum::CorpusDeclaration,
-            depends_on: vec![Stratum::QueryHypothesis],
             kind: HyperEdgeKind::SemanticWall {
-                coords: vec![s_kalshi],
+                coords: vec![s_kalshi.clone()],
                 predicate: E::Const { value: Q::one() },
                 authority: WallAuthority::VenueEnforced {
                     source: "venue".into(),
                 },
             },
         };
-        assert!(g_ab.apply_clause_delta(c1, vec![illegal]).is_err());
+        let before = g_ab.canonical_digest().unwrap();
+        assert!(g_ab
+            .apply_clause_delta(clause("sha-wall", 0, 9), vec![illegal.clone()])
+            .is_err());
+        assert_eq!(g_ab.canonical_digest().unwrap(), before);
+        // And the other order: the wall first, then a unification that would change the
+        // classes the wall reads, is refused the same way.
+        let mut walled = CredalEGraph::default();
+        walled
+            .apply_clause_delta(clause("sha-wall", 0, 9), vec![illegal])
+            .unwrap();
+        let walled_digest = walled.canonical_digest().unwrap();
+        assert!(walled
+            .apply_clause_delta(
+                c1,
+                vec![HyperEdge {
+                    id: "unify-cpi".into(),
+                    stratum: Stratum::DefinitionalEquality,
+                    kind: HyperEdgeKind::CoordinateUnify {
+                        left: s_kalshi.clone(),
+                        right: s_fex.clone(),
+                        authority: WallAuthority::VenueEnforced {
+                            source: "bls:CUUR0000SA0".into(),
+                        },
+                    },
+                }],
+            )
+            .is_err());
+        assert_eq!(walled.canonical_digest().unwrap(), walled_digest);
+        assert_eq!(walled.venue_coordinate_classes().find(&s_fex), s_fex);
+
+        // The digest says everything an edge says: two observations of one span with
+        // different values differ.
+        let observed = |value: &str| {
+            let mut g = CredalEGraph::default();
+            g.apply_clause_delta(
+                clause("sha-obs", 0, 4),
+                vec![HyperEdge {
+                    id: "obs".into(),
+                    stratum: Stratum::FactualRecord,
+                    kind: HyperEdgeKind::FactualObservation {
+                        coord: s_kalshi.clone(),
+                        value: q(value),
+                    },
+                }],
+            )
+            .unwrap();
+            g.canonical_digest().unwrap()
+        };
+        assert_ne!(observed("3.7"), observed("3.8"));
     }
 
     #[test]
@@ -907,7 +1429,6 @@ mod tests {
                 HyperEdge {
                     id: "venue-excl".into(),
                     stratum: Stratum::CorpusDeclaration,
-                    depends_on: vec![],
                     kind: HyperEdgeKind::SemanticWall {
                         coords: vec![s.clone()],
                         predicate: E::Const { value: Q::one() },
@@ -919,7 +1440,6 @@ mod tests {
                 HyperEdge {
                     id: "inferred-imp".into(),
                     stratum: Stratum::NormativeConsequence,
-                    depends_on: vec![Stratum::CorpusDeclaration],
                     kind: HyperEdgeKind::SemanticWall {
                         coords: vec![s],
                         predicate: E::Const { value: Q::one() },
@@ -932,7 +1452,7 @@ mod tests {
             ],
         )
         .unwrap();
-        let lowered = eg.lower_joint_relation();
+        let lowered = eg.lower_joint_relation(&[], &Bindings::new()).unwrap();
         assert_eq!(lowered.gamma_constraints.len(), 1);
         assert_eq!(lowered.credal_walls.len(), 1);
         assert!(lowered.credal_walls[0].empirical_failure_rate == q("1/100"));
@@ -951,7 +1471,11 @@ mod tests {
         }];
         assert!(collapse_if_lossless(&bad_weights, &[], &Bindings::new()).is_err());
 
-        // Exact rational quantization of softmax floats sums identically to 1 in Q.
+        // Softmax floats become the exact dyadic rationals they are, normalized to sum to one.
+        assert!(exact_f32(0.5).unwrap() == q("1/2"));
+        assert!(exact_f32(0.1).unwrap() == q("13421773/134217728"));
+        assert!(exact_f32(-2.0).unwrap() == q("-2"));
+        assert!(exact_f32(f32::MIN_POSITIVE / 4.0).unwrap().is_positive());
         let weights = exact_credal_weights(&[0.600_001f32, 0.399_999f32]).unwrap();
         assert!(weights[0].add(&weights[1]) == Q::one());
         assert!(exact_credal_weights(&[]).is_err());

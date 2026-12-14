@@ -25,6 +25,7 @@ pub mod index;
 pub mod intervention;
 #[cfg(feature = "encoder")]
 pub mod model;
+pub mod relation;
 pub mod shard;
 #[cfg(feature = "encoder")]
 pub mod train;

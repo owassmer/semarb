@@ -37,11 +37,13 @@ fn q(x: &str) -> Q {
 }
 
 #[test]
-#[ignore = "requires pinned pre-tape issuer bytes at SEMARB_PRIOR"]
 fn offline_pinned_possession_is_neither_a_delivery_nor_an_override() -> Result<(), String> {
     use reading::{archive::Prior, outcome::Provenance};
     use std::sync::Arc;
-    let dir = std::path::PathBuf::from(std::env::var_os("SEMARB_PRIOR").ok_or("missing pin")?);
+    let dir = std::path::PathBuf::from(
+        std::env::var_os("SEMARB_PRIOR")
+            .ok_or("SEMARB_PRIOR names the pinned pre-tape issuer archive directory")?,
+    );
     let before = 1_797_021_389_566_796_016;
     let prior = Arc::new(Prior::open(&dir, before)?);
     assert_eq!(

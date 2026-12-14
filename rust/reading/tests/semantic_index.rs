@@ -75,6 +75,15 @@ fn lossless_hierarchical_routing_across_all_15_real_archived_pdfs_matches_exhaus
             res.subtrees_pruned > 0,
             "expected subtree pruning across 362 real governing PDF pages"
         );
+        // Logarithmic: only the paths to admitted pages and their siblings are read.
+        let b = index.branching_factor();
+        assert!(
+            res.nodes_visited <= b * (1 + (res.matches.len() + 1) * index.depth()),
+            "visited {} nodes for {} matches at depth {}",
+            res.nodes_visited,
+            res.matches.len(),
+            index.depth()
+        );
     }
 
     // Measure 200 repeated real queries for p50/p99/max latency reporting.

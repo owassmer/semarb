@@ -37,7 +37,10 @@ use crate::formula::{Awards, Bindings, Clock, FlowKey, Graph, ValueExpr};
 use crate::quantity::quantity;
 use crate::semantic::execution::{derive_supervision, CandidateInterpretation, ObservedHistory};
 use crate::semantic::graph::{BindingTarget, ByteSpan, GraphChoice, TypedEdge};
-use crate::semantic::shard::{BodyRecord, CaseRecord, Name, SlotSite, TextRecord, Window};
+use crate::semantic::index::{HierarchicalIndex, RouteQuery};
+use crate::semantic::shard::{
+    BodyRecord, CaseRecord, DocumentRecord, Name, SlotSite, TextRecord, Window,
+};
 use crate::source_text::{PassageText, SourceText};
 
 /// The task a lesson within a construction carries: what a determination did to its version
@@ -83,6 +86,8 @@ pub struct DeterminationCensus {
     pub readings_without_contrast: usize,
     /// Programs that read a coordinate a listing's texts do not write: no reading of it.
     pub inapplicable_programs: usize,
+    /// Cases that read governing pages beside their own texts.
+    pub with_governing_pages: usize,
     /// Lessons outside the window: history for the view, not a target of it.
     pub outside_window: usize,
     /// Narrowings whose alternatives read the same over the texts (two programs that differ
@@ -99,6 +104,8 @@ pub struct DeterminationCensus {
 #[derive(Clone)]
 pub struct ConstructionPrograms {
     pub construction: String,
+    /// The issuer sources whose constructions read each other's listings ([`pool_of_sources`]).
+    pub pool: String,
     pub cases: usize,
     pub programs: Vec<Graph>,
     pub unexplained: Option<String>,
@@ -124,18 +131,87 @@ pub struct DeterminationLessons {
     pub layers: BTreeSet<String>,
 }
 
-/// One slot filled in one of a case's pages, in the order the construction fixes.
+/// One slot filled in one of a listing's pages, in the order the construction fixes.
 struct PlacedSite<'a> {
     site: &'a SlotSite,
     numeric: Option<Q>,
 }
 
-/// A case ready to be a trial: its construction, its pages, its sites and its trial.
+/// The governing corpus a view holds: its documents in force by source, and every page of
+/// them indexed.
+pub struct Governing<'a> {
+    pub documents: &'a BTreeMap<Name, DocumentRecord>,
+    pub index: &'a HierarchicalIndex,
+}
+
+impl Governing<'_> {
+    /// The governing pages a listing reads: every page of each document it is constituted
+    /// under, then every page the index routes to by the codes of the sources and agreements it
+    /// is declared under (its series, its event), in corpus order, each once.
+    pub fn pages_for(&self, sources: &[&Name], parents: &[&Name]) -> Result<Vec<String>, String> {
+        let mut out: Vec<String> = Vec::new();
+        for source in sources {
+            if let Some(d) = self.documents.get(*source) {
+                for page in &d.pages {
+                    if !out.contains(&page.layer) {
+                        out.push(page.layer.clone());
+                    }
+                }
+            }
+        }
+        for name in sources.iter().chain(parents) {
+            if name.code.is_empty() {
+                continue;
+            }
+            for clause in self.index.route(&RouteQuery::text(&name.code))?.matches {
+                if !out.contains(&clause.layer) {
+                    out.push(clause.layer);
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// A listing's texts as a program reads them: its pages, the slots they fill in order, and the
+/// governing pages it reads beside them.
+pub struct Layout<'a> {
+    pages: Vec<&'a str>,
+    sites: Vec<PlacedSite<'a>>,
+    governing: Vec<String>,
+}
+
+impl Layout<'_> {
+    /// The pages, by layer.
+    pub fn pages(&self) -> &[&str] {
+        &self.pages
+    }
+
+    /// The governing pages read beside the listing's own, by layer.
+    pub fn governing(&self) -> &[String] {
+        &self.governing
+    }
+
+    /// Read these governing pages beside the listing's own.
+    pub fn with_governing(mut self, governing: Vec<String>) -> Self {
+        self.governing = governing;
+        self
+    }
+
+    /// Each slot's layer and bytes, in the construction's order.
+    pub fn slot_spans(&self) -> Vec<(&str, std::ops::Range<usize>)> {
+        self.sites
+            .iter()
+            .map(|p| (p.site.layer.as_str(), p.site.bytes.clone()))
+            .collect()
+    }
+}
+
+/// A case ready to be a trial: its construction, its layout and its trial.
 struct Prepared<'a> {
     case: &'a CaseRecord,
     construction: String,
-    pages: Vec<&'a str>,
-    sites: Vec<PlacedSite<'a>>,
+    layout: Layout<'a>,
     trial: Trial,
     /// When everything the case's lesson reads had become usable.
     usable_cut_ns: u64,
@@ -310,12 +386,12 @@ fn program_target(
     Ok(composed("settlement program", parts))
 }
 
-/// What each history coordinate of a case is in its texts.
-fn leaves_of(prepared: &Prepared<'_>) -> Result<BTreeMap<String, BindingTarget>, String> {
+/// What each history coordinate of a listing is in its texts.
+fn leaves_of(layout: &Layout<'_>) -> Result<BTreeMap<String, BindingTarget>, String> {
     let mut leaves = BTreeMap::new();
     let stated = BindingTarget::Descriptor(STATED.into());
     leaves.insert("underlying".to_owned(), stated.clone());
-    for (k, placed) in prepared.sites.iter().enumerate() {
+    for (k, placed) in layout.sites.iter().enumerate() {
         let span = BindingTarget::Span {
             layer: placed.site.layer.clone(),
             bytes: ByteSpan::new(placed.site.bytes.start, placed.site.bytes.end)?,
@@ -336,24 +412,29 @@ fn leaves_of(prepared: &Prepared<'_>) -> Result<BTreeMap<String, BindingTarget>,
     Ok(leaves)
 }
 
-/// The edges one program is over a case's texts: each page of the case's texts bears the
-/// relation to the composed program.
-fn edges_of(
+/// The edges one program is over a listing's texts: each page bears the relation to the
+/// composed program, whose leaves are that listing's own slots.
+pub fn edges_of(
     g: &Graph,
-    prepared: &Prepared<'_>,
+    layout: &Layout<'_>,
     bodies: &BTreeMap<String, BodyRecord>,
 ) -> Result<Vec<TypedEdge>, String> {
-    let target = program_target(g, &leaves_of(prepared)?)?;
-    let mut edges = Vec::with_capacity(prepared.pages.len());
-    for layer in &prepared.pages {
+    let target = program_target(g, &leaves_of(layout)?)?;
+    let mut edges = Vec::with_capacity(layout.pages.len() + layout.governing.len());
+    for layer in layout
+        .pages
+        .iter()
+        .copied()
+        .chain(layout.governing.iter().map(String::as_str))
+    {
         let body = bodies
-            .get(*layer)
-            .ok_or_else(|| format!("a case's page `{layer}` has no body"))?;
+            .get(layer)
+            .ok_or_else(|| format!("a listing's page `{layer}` has no body"))?;
         if body.text.is_empty() {
             continue;
         }
         edges.push(TypedEdge {
-            source_layer: (*layer).to_owned(),
+            source_layer: layer.to_owned(),
             source_bytes: ByteSpan::new(0, body.text.len())?,
             relation: RELATION.into(),
             target: target.clone(),
@@ -371,8 +452,8 @@ fn construction_source(
     prepared: &Prepared<'_>,
     bodies: &BTreeMap<String, BodyRecord>,
 ) -> Result<Source, String> {
-    let mut documents = Vec::with_capacity(prepared.pages.len());
-    for layer in &prepared.pages {
+    let mut documents = Vec::with_capacity(prepared.layout.pages.len());
+    for layer in &prepared.layout.pages {
         let body = bodies
             .get(*layer)
             .ok_or_else(|| format!("a case's page `{layer}` has no body"))?;
@@ -389,7 +470,7 @@ fn construction_source(
         texts.push((*layer, SourceText::read(document).map_err(|e| format!("{layer}: {e:?}"))?));
     }
     let mut varying: Vec<PassageText> = Vec::new();
-    for placed in &prepared.sites {
+    for placed in &prepared.layout.sites {
         let Some((_, text)) = texts.iter().find(|(l, _)| *l == placed.site.layer.as_str()) else {
             return Err("a slot site on a page the case does not read".into());
         };
@@ -411,47 +492,19 @@ fn payout_key(asset: &Name) -> FlowKey {
     }
 }
 
-/// Why a case cannot be a trial.
-enum Unready {
-    /// The issuer stated no value the determination rests on, so nothing in the texts explains
-    /// what it paid.
-    StatedValue,
-    /// The payout is stated in a unit whose numerator is no asset.
-    AssetUnit,
-    /// The payout, its scale or the stated value is not an exact rational.
-    Payout,
-    /// A text of the case is not in the view.
-    Text,
-}
-
-/// Make a case a trial, or say why it cannot be one.
-fn prepare<'a>(
-    case: &'a CaseRecord,
-    texts: &'a BTreeMap<String, TextRecord>,
+/// A listing's layout from its texts: every page, the slots each fills in order, the shape that
+/// names its construction (the texts' parameters, each page's templates and slot kinds, and
+/// the exact text of a page no template fills), and when the last of them became usable.
+/// `None` when the texts hold no page.
+pub fn layout_of<'a>(
+    texts: &[&'a TextRecord],
     slot_sites: &'a BTreeMap<String, Vec<SlotSite>>,
-) -> Result<Prepared<'a>, Unready> {
-    let Some(stated_text) = case.stated_underlying_text.as_ref() else {
-        return Err(Unready::StatedValue);
-    };
-    let Some(asset) = case.unit_asset.as_ref() else {
-        return Err(Unready::AssetUnit);
-    };
-    let (Some(payout), Some(scale)) = (exact_rational(&case.payout), exact_rational(&case.unit_scale))
-    else {
-        return Err(Unready::Payout);
-    };
-    let stated_number = match &case.stated_underlying_exact {
-        Some(exact) => Some(exact_rational(exact).ok_or(Unready::Payout)?),
-        None => None,
-    };
+) -> Option<(Layout<'a>, Vec<String>, u64)> {
     let mut pages: Vec<&str> = Vec::new();
     let mut sites: Vec<PlacedSite<'a>> = Vec::new();
     let mut shape = Vec::new();
-    let mut usable_cut_ns = case.usable_from.cut_ns;
-    for id in &case.texts {
-        let Some(text) = texts.get(id) else {
-            return Err(Unready::Text);
-        };
+    let mut usable_cut_ns = 0;
+    for text in texts {
         shape.push(format!(
             "{}:{}",
             text.subject_parameter.registry, text.subject_parameter.code
@@ -479,8 +532,69 @@ fn prepare<'a>(
         }
     }
     if pages.is_empty() {
-        return Err(Unready::Text);
+        return None;
     }
+    Some((
+        Layout {
+            pages,
+            sites,
+            governing: Vec::new(),
+        },
+        shape,
+        usable_cut_ns,
+    ))
+}
+
+/// Why a case cannot be a trial.
+enum Unready {
+    /// The issuer stated no value the determination rests on, so nothing in the texts explains
+    /// what it paid.
+    StatedValue,
+    /// The payout is stated in a unit whose numerator is no asset.
+    AssetUnit,
+    /// The payout, its scale or the stated value is not an exact rational.
+    Payout,
+    /// A text of the case is not in the view.
+    Text,
+    /// Routing its governing pages failed, and why.
+    Governing(String),
+}
+
+/// Make a case a trial, or say why it cannot be one.
+fn prepare<'a>(
+    case: &'a CaseRecord,
+    texts: &'a BTreeMap<String, TextRecord>,
+    slot_sites: &'a BTreeMap<String, Vec<SlotSite>>,
+    governing: &Governing<'_>,
+) -> Result<Prepared<'a>, Unready> {
+    let Some(stated_text) = case.stated_underlying_text.as_ref() else {
+        return Err(Unready::StatedValue);
+    };
+    let Some(asset) = case.unit_asset.as_ref() else {
+        return Err(Unready::AssetUnit);
+    };
+    let (Some(payout), Some(scale)) = (exact_rational(&case.payout), exact_rational(&case.unit_scale))
+    else {
+        return Err(Unready::Payout);
+    };
+    let stated_number = match &case.stated_underlying_exact {
+        Some(exact) => Some(exact_rational(exact).ok_or(Unready::Payout)?),
+        None => None,
+    };
+    let mut chosen = Vec::with_capacity(case.texts.len());
+    for id in &case.texts {
+        chosen.push(texts.get(id).ok_or(Unready::Text)?);
+    }
+    let (layout, shape, usable) = layout_of(&chosen, slot_sites).ok_or(Unready::Text)?;
+    let sources: Vec<&Name> = case.families.sources.iter().collect();
+    let parents: Vec<&Name> = case.families.parents.iter().collect();
+    let layout = layout.with_governing(
+        governing
+            .pages_for(&sources, &parents)
+            .map_err(Unready::Governing)?,
+    );
+    let usable_cut_ns = case.usable_from.cut_ns.max(usable);
+    let sites = &layout.sites;
     let mut history = Bindings::new();
     if let Some(u) = &stated_number {
         history.insert("underlying".into(), u.clone());
@@ -515,35 +629,40 @@ fn prepare<'a>(
     Ok(Prepared {
         case,
         construction,
-        pages,
-        sites,
+        layout,
         trial: Trial { history, awards },
         usable_cut_ns,
     })
 }
 
-/// The issuer sources whose constructions are each other's alternative readings: the
-/// constituting sources a case names, or its own construction where it names none.
-fn pool_of(prepared: &Prepared<'_>) -> String {
-    let mut sources: Vec<String> = prepared
-        .case
-        .families
-        .sources
-        .iter()
+/// The issuer sources whose constructions are each other's alternative readings, named by the
+/// constituting sources: `None` where there is none.
+pub fn pool_of_sources<'a>(sources: impl IntoIterator<Item = &'a Name>) -> Option<String> {
+    let mut names: Vec<String> = sources
+        .into_iter()
         .map(|s| format!("{} {}", s.registry, s.code))
         .collect();
-    sources.sort();
-    sources.dedup();
-    if sources.is_empty() {
-        return format!("construction {}", prepared.construction);
+    names.sort();
+    names.dedup();
+    if names.is_empty() {
+        return None;
     }
-    sources.join("|")
+    Some(names.join("|"))
+}
+
+/// A case's pool: its constituting sources, or its own construction where it names none.
+fn pool_of(prepared: &Prepared<'_>) -> String {
+    match pool_of_sources(&prepared.case.families.sources) {
+        Some(pool) => pool,
+        None => format!("construction {}", prepared.construction),
+    }
 }
 
 /// One construction's version space as the determinations met it.
 struct Construction {
     space: Option<VersionSpace>,
     source_error: Option<String>,
+    pool: String,
     cases: usize,
 }
 
@@ -563,7 +682,7 @@ fn candidates_for(
             census.inapplicable_programs += 1;
             continue;
         };
-        let edges = match edges_of(g, member, bodies) {
+        let edges = match edges_of(g, &member.layout, bodies) {
             Ok(e) => e,
             Err(_) => {
                 census.inapplicable_programs += 1;
@@ -607,6 +726,7 @@ pub fn lessons(
     texts: &BTreeMap<String, TextRecord>,
     bodies: &BTreeMap<String, BodyRecord>,
     slot_sites: &BTreeMap<String, Vec<SlotSite>>,
+    governing: &Governing<'_>,
     window: Window,
 ) -> Result<DeterminationLessons, String> {
     let mut census = DeterminationCensus::default();
@@ -618,12 +738,18 @@ pub fn lessons(
             continue;
         }
         census.cases += 1;
-        match prepare(case, texts, slot_sites) {
-            Ok(p) => prepared.push(p),
+        match prepare(case, texts, slot_sites, governing) {
+            Ok(p) => {
+                if !p.layout.governing.is_empty() {
+                    census.with_governing_pages += 1;
+                }
+                prepared.push(p);
+            }
             Err(Unready::StatedValue) => census.without_stated_value += 1,
             Err(Unready::AssetUnit) => census.without_asset_unit += 1,
             Err(Unready::Payout) => census.unreadable_payout += 1,
             Err(Unready::Text) => census.without_text += 1,
+            Err(Unready::Governing(why)) => return Err(why),
         }
     }
     prepared.sort_by(|a, b| {
@@ -658,11 +784,13 @@ pub fn lessons(
                         member.trial.awards.keys().cloned().collect(),
                     )?),
                     source_error: None,
+                    pool: pool.clone(),
                     cases: 0,
                 },
                 Err(why) => Construction {
                     space: None,
                     source_error: Some(format!("source: {why}")),
+                    pool: pool.clone(),
                     cases: 0,
                 },
             };
@@ -719,7 +847,7 @@ pub fn lessons(
         if let Some((alternatives, admitted)) = narrowing {
             let mut candidates: Vec<CandidateInterpretation> = Vec::new();
             for (g, &ok) in alternatives.iter().zip(&admitted) {
-                let edges = edges_of(g, member, bodies)?;
+                let edges = edges_of(g, &member.layout, bodies)?;
                 match candidates.iter().position(|c| c.edges == edges) {
                     Some(i) => {
                         let same = candidates[i].program.evaluate(&member.trial.history)?
@@ -797,8 +925,11 @@ pub fn lessons(
             }
         }
         if taught {
-            for layer in &member.pages {
+            for layer in &member.layout.pages {
                 layers.insert((*layer).to_owned());
+            }
+            for layer in &member.layout.governing {
+                layers.insert(layer.clone());
             }
         }
     }
@@ -826,6 +957,7 @@ pub fn lessons(
         }
         compiled.push(ConstructionPrograms {
             construction,
+            pool: c.pool,
             cases: c.cases,
             programs,
             unexplained,

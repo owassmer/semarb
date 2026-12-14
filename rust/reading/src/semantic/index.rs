@@ -7,15 +7,17 @@
 //!   lossless manifest (`SpanManifest`: exact 64-bit SHA-256 hashes of every normalized word
 //!   token and every exact reduced rational `exact::num::Q` quantity parsed from the text,
 //!   plus a 256-bit upward-ORed fast rejection signature).
-//! - Internal nodes union child manifests losslessly upward in a balanced `B`-ary hierarchy
-//!   with caller-configurable branching factor `B >= 2` (never hardcoded).
-//! - Routing descends in `O(log_B N)` time (sub-microsecond to low-microsecond p99.9) with
-//!   a mathematically guaranteed **zero false-negative** invariant: `route(q).matches` agrees
-//!   bit-for-bit with exhaustive linear scan over all leaves for every query `q`.
-//! - Supports exact arrival-order-invariant construction and `O(log_B N)` in-place clause
-//!   amendment along the ancestor path without touching sibling subtrees.
+//! - Internal nodes union child manifests losslessly upward in a `B`-ary hierarchy with
+//!   caller-configurable branching factor `B >= 2`, leaves in corpus order: one subtree per
+//!   document, its pages and clauses in reading order, so a node's manifest is one document's
+//!   vocabulary and a query one document answers prunes the others at the top.
+//! - Routing has a guaranteed **zero false-negative** invariant: `route(q).matches` agrees
+//!   bit-for-bit with an exhaustive scan of every leaf for every query `q`, and visits only the
+//!   paths to admitted leaves and their pruned siblings.
+//! - A document added builds its own subtree and one path of the top; a clause amended or
+//!   retracted recomputes one path of its document and one of the top.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use exact::num::{Mag, Sign, Q};
 use sha2::{Digest, Sha256};
@@ -258,96 +260,159 @@ struct CompiledQuery {
 /// Exact routing result and logarithmic traversal diagnostics.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RouteResult {
+    /// Every admitted clause, in corpus order: by document, then by place in it.
     pub matches: Vec<ClauseId>,
     pub nodes_visited: usize,
     pub subtrees_pruned: usize,
     pub tree_depth: usize,
 }
 
-#[derive(Clone)]
-enum NodeChildren {
-    Leaves(Vec<usize>),
-    Internal(Vec<TreeNode>),
+/// A `B`-ary pyramid of manifests over items in order: `levels[0]` are the items, and each node
+/// of `levels[k]` is the lossless union of its at most `B` children in `levels[k - 1]`.
+/// Setting or appending one item recomputes only its ancestors.
+#[derive(Clone, Default)]
+struct Pyramid {
+    levels: Vec<Vec<SpanManifest>>,
 }
 
-#[derive(Clone)]
-struct TreeNode {
-    manifest: SpanManifest,
-    children: NodeChildren,
-}
+impl Pyramid {
+    fn build(b: usize, items: Vec<SpanManifest>) -> Self {
+        let mut pyramid = Self {
+            levels: vec![items],
+        };
+        pyramid.grow(b);
+        pyramid
+    }
 
-impl TreeNode {
-    fn refresh_leaf_path(&mut self, leaf_idx: usize, leaves: &[LeafEntry]) -> bool {
-        match &mut self.children {
-            NodeChildren::Leaves(indices) => {
-                if !indices.contains(&leaf_idx) {
-                    return false;
-                }
-                let refs: Vec<&SpanManifest> =
-                    indices.iter().map(|&i| &leaves[i].manifest).collect();
-                self.manifest = SpanManifest::union(&refs);
-                true
+    fn union_of(slice: &[SpanManifest]) -> SpanManifest {
+        let refs: Vec<&SpanManifest> = slice.iter().collect();
+        SpanManifest::union(&refs)
+    }
+
+    /// Add levels until one node covers everything.
+    fn grow(&mut self, b: usize) {
+        while let Some(last) = self.levels.last() {
+            if last.len() <= 1 {
+                break;
             }
-            NodeChildren::Internal(nodes) => {
-                let mut updated = false;
-                for child in nodes.iter_mut() {
-                    if child.refresh_leaf_path(leaf_idx, leaves) {
-                        updated = true;
-                        break;
-                    }
-                }
-                if updated {
-                    let refs: Vec<&SpanManifest> = nodes.iter().map(|n| &n.manifest).collect();
-                    self.manifest = SpanManifest::union(&refs);
-                }
-                updated
-            }
+            let next: Vec<SpanManifest> = last.chunks(b).map(Self::union_of).collect();
+            self.levels.push(next);
         }
     }
 
-    fn route(
+    fn depth(&self) -> usize {
+        self.levels.len()
+    }
+
+    fn root(&self) -> SpanManifest {
+        match self.levels.last().and_then(|l| l.first()) {
+            Some(m) => m.clone(),
+            None => SpanManifest::default(),
+        }
+    }
+
+    /// Recompute the ancestors of item `i`.
+    fn refresh(&mut self, b: usize, mut i: usize) {
+        for k in 1..self.levels.len() {
+            let parent = i / b;
+            let start = parent * b;
+            let end = (start + b).min(self.levels[k - 1].len());
+            let m = Self::union_of(&self.levels[k - 1][start..end]);
+            if parent < self.levels[k].len() {
+                self.levels[k][parent] = m;
+            } else {
+                self.levels[k].push(m);
+            }
+            i = parent;
+        }
+        self.grow(b);
+    }
+
+    fn set(&mut self, b: usize, i: usize, m: SpanManifest) {
+        self.levels[0][i] = m;
+        self.refresh(b, i);
+    }
+
+    fn push(&mut self, b: usize, m: SpanManifest) -> usize {
+        if self.levels.is_empty() {
+            self.levels.push(Vec::new());
+        }
+        self.levels[0].push(m);
+        let i = self.levels[0].len() - 1;
+        self.refresh(b, i);
+        i
+    }
+
+    /// The items whose every ancestor and own manifest admit `query`, in order.
+    fn descend(
         &self,
+        b: usize,
         query: &CompiledQuery,
-        leaves: &[LeafEntry],
-        out: &mut Vec<ClauseId>,
-        nodes_visited: &mut usize,
-        subtrees_pruned: &mut usize,
-    ) {
-        *nodes_visited += 1;
-        if !self.manifest.admits_compiled(query) {
-            *subtrees_pruned += 1;
-            return;
-        }
-        match &self.children {
-            NodeChildren::Leaves(indices) => {
-                for &idx in indices {
-                    *nodes_visited += 1;
-                    let leaf = &leaves[idx];
-                    if leaf.manifest.admits_compiled(query) {
-                        out.push(leaf.clause.clone());
-                    } else {
-                        *subtrees_pruned += 1;
-                    }
-                }
+        visited: &mut usize,
+        pruned: &mut usize,
+    ) -> Vec<usize> {
+        let mut out = Vec::new();
+        let Some(top) = self.levels.len().checked_sub(1) else {
+            return out;
+        };
+        let mut stack: Vec<(usize, usize)> = (0..self.levels[top].len()).rev().map(|i| (top, i)).collect();
+        while let Some((k, i)) = stack.pop() {
+            *visited += 1;
+            if !self.levels[k][i].admits_compiled(query) {
+                *pruned += 1;
+                continue;
             }
-            NodeChildren::Internal(nodes) => {
-                for child in nodes {
-                    child.route(query, leaves, out, nodes_visited, subtrees_pruned);
-                }
+            if k == 0 {
+                out.push(i);
+                continue;
+            }
+            let start = i * b;
+            let end = (start + b).min(self.levels[k - 1].len());
+            for c in (start..end).rev() {
+                stack.push((k - 1, c));
             }
         }
+        out
     }
+}
+
+/// One document's leaves in reading order, and the pyramid over them. A retracted leaf stays
+/// in its place, empty, so no other leaf moves.
+#[derive(Clone)]
+struct DocumentTree {
+    slot: usize,
+    leaves: Vec<Option<LeafEntry>>,
+    pyramid: Pyramid,
 }
 
 /// Lossless `B`-ary hierarchical semantic index over verbatim governing clauses and pages.
+///
+/// Leaves keep their corpus order: each document's pages and clauses in reading order under
+/// one subtree, so a node's manifest is one document's vocabulary and a query that one document
+/// answers prunes every other document at the top. Documents sit in the top pyramid in the order
+/// they arrived; what the index answers (its matches, in corpus order, and its digest over its
+/// leaves) does not depend on that order. Adding a document builds its own subtree and one path
+/// of the top; amending or retracting a clause recomputes one path of its document and one of
+/// the top: `O(|ΔD| + B log_B N)`.
 #[derive(Clone)]
 pub struct HierarchicalIndex {
     branching_factor: usize,
-    leaves: BTreeMap<ClauseId, LeafEntry>,
-    ordered: Vec<LeafEntry>,
-    positions: BTreeMap<ClauseId, usize>,
-    root: Option<TreeNode>,
-    depth: usize,
+    documents: BTreeMap<String, DocumentTree>,
+    slots: Vec<Option<String>>,
+    top: Pyramid,
+    /// Where each clause is: a page two documents both hold is one clause in two places.
+    clauses: BTreeMap<ClauseId, Vec<(String, usize)>>,
+}
+
+impl std::fmt::Debug for HierarchicalIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HierarchicalIndex")
+            .field("branching_factor", &self.branching_factor)
+            .field("documents", &self.documents.len())
+            .field("clauses", &self.clauses.len())
+            .field("depth", &self.depth())
+            .finish()
+    }
 }
 
 impl HierarchicalIndex {
@@ -359,11 +424,10 @@ impl HierarchicalIndex {
         }
         Ok(Self {
             branching_factor,
-            leaves: BTreeMap::new(),
-            ordered: Vec::new(),
-            positions: BTreeMap::new(),
-            root: None,
-            depth: 0,
+            documents: BTreeMap::new(),
+            slots: Vec::new(),
+            top: Pyramid::default(),
+            clauses: BTreeMap::new(),
         })
     }
 
@@ -372,20 +436,75 @@ impl HierarchicalIndex {
     }
 
     pub fn len(&self) -> usize {
-        self.leaves.len()
+        self.clauses.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.leaves.is_empty()
+        self.clauses.is_empty()
     }
 
+    /// Levels from the root to a leaf: the top's, then the deepest document's.
     pub fn depth(&self) -> usize {
-        self.depth
+        let deepest = self
+            .documents
+            .values()
+            .map(|d| d.pyramid.depth())
+            .max()
+            .into_iter()
+            .sum::<usize>();
+        self.top.depth() + deepest
     }
 
-    /// Insert or amend one verbatim clause.
-    /// Amending an existing clause refreshes ONLY its `O(log_B N)` ancestor path in place;
-    /// inserting a new clause updates the canonical sorted hierarchy deterministically.
+    /// Put a document's leaves (in reading order) in the index under `key`, replacing a
+    /// document of that key if there is one.
+    fn put_document(&mut self, key: String, leaves: Vec<LeafEntry>) -> Result<Vec<ClauseId>, String> {
+        let b = self.branching_factor;
+        self.retract_document(&key);
+        let mut ids = Vec::with_capacity(leaves.len());
+        for (i, leaf) in leaves.iter().enumerate() {
+            ids.push((leaf.clause.clone(), i));
+        }
+        let pyramid = Pyramid::build(b, leaves.iter().map(|l| l.manifest.clone()).collect());
+        let slot = self.top.push(b, pyramid.root());
+        self.slots.push(Some(key.clone()));
+        for (clause, i) in &ids {
+            self.clauses
+                .entry(clause.clone())
+                .or_default()
+                .push((key.clone(), *i));
+        }
+        self.documents.insert(
+            key,
+            DocumentTree {
+                slot,
+                leaves: leaves.into_iter().map(Some).collect(),
+                pyramid,
+            },
+        );
+        Ok(ids.into_iter().map(|(c, _)| c).collect())
+    }
+
+    /// Retract a whole document: its slot in the top empties and its clauses leave.
+    pub fn retract_document(&mut self, key: &str) -> bool {
+        let b = self.branching_factor;
+        let Some(doc) = self.documents.remove(key) else {
+            return false;
+        };
+        for leaf in doc.leaves.iter().flatten() {
+            if let Some(places) = self.clauses.get_mut(&leaf.clause) {
+                places.retain(|(k, _)| k != key);
+                if places.is_empty() {
+                    self.clauses.remove(&leaf.clause);
+                }
+            }
+        }
+        self.slots[doc.slot] = None;
+        self.top.set(b, doc.slot, SpanManifest::default());
+        true
+    }
+
+    /// Insert or amend one verbatim clause that stands as its own document (a listing's text).
+    /// Amending refreshes one path of its document and one of the top.
     pub fn upsert_clause(&mut self, clause: ClauseId, page: u32, text: &str) -> Result<(), String> {
         if page == 0 {
             return Err("clause page must be 1-based".into());
@@ -396,55 +515,57 @@ impl HierarchicalIndex {
             text_len: text.len(),
             manifest: SpanManifest::from_text(text),
         };
-        if let Some(&pos) = self.positions.get(&clause) {
-            self.leaves.insert(clause, entry.clone());
-            self.ordered[pos] = entry;
-            if let Some(root) = &mut self.root {
-                root.refresh_leaf_path(pos, &self.ordered);
+        if let Some(places) = self.clauses.get(&clause).cloned() {
+            let b = self.branching_factor;
+            for (key, i) in places {
+                let doc = self.documents.get_mut(&key).ok_or("an indexed clause's document")?;
+                doc.pyramid.set(b, i, entry.manifest.clone());
+                doc.leaves[i] = Some(entry.clone());
+                let (slot, root) = (doc.slot, doc.pyramid.root());
+                self.top.set(b, slot, root);
             }
             return Ok(());
         }
-        self.leaves.insert(clause, entry);
-        self.rebuild_canonical();
+        self.put_document(clause.layer.clone(), vec![entry])?;
         Ok(())
     }
 
-    /// Batch-insert clauses and build the canonical balanced `B`-ary tree once.
+    /// Batch-insert clauses, each standing as its own document.
     pub fn extend_clauses<I>(&mut self, items: I) -> Result<(), String>
     where
         I: IntoIterator<Item = (ClauseId, u32, String)>,
     {
         for (clause, page, text) in items {
-            if page == 0 {
-                return Err("clause page must be 1-based".into());
-            }
-            let entry = LeafEntry {
-                clause: clause.clone(),
-                page,
-                text_len: text.len(),
-                manifest: SpanManifest::from_text(&text),
-            };
-            self.leaves.insert(clause, entry);
+            self.upsert_clause(clause, page, &text)?;
         }
-        self.rebuild_canonical();
         Ok(())
     }
 
-    /// Retract one clause cleanly, preserving arrival-order invariance.
+    /// Retract one clause: its leaf empties in place and one path of its document and of the
+    /// top is recomputed.
     pub fn retract_clause(&mut self, clause: &ClauseId) -> bool {
-        if self.leaves.remove(clause).is_none() {
+        let Some(places) = self.clauses.remove(clause) else {
             return false;
+        };
+        let b = self.branching_factor;
+        for (key, i) in places {
+            let Some(doc) = self.documents.get_mut(&key) else {
+                continue;
+            };
+            doc.leaves[i] = None;
+            doc.pyramid.set(b, i, SpanManifest::default());
+            let (slot, root) = (doc.slot, doc.pyramid.root());
+            self.top.set(b, slot, root);
         }
-        self.rebuild_canonical();
         true
     }
 
     /// Index every non-empty page of an immutable archived `Document` via `SourceText::read`
-    /// (automatically preferring geometric XY-cut reading order for PDFs).
+    /// (automatically preferring geometric XY-cut reading order for PDFs), as one document in
+    /// page order, keyed by its version.
     pub fn index_document(&mut self, doc: &Document) -> Result<Vec<ClauseId>, String> {
         let source = SourceText::read(doc).map_err(|e| e.to_string())?;
-        let mut added = Vec::new();
-        let mut batch = Vec::new();
+        let mut leaves = Vec::new();
         for page_idx in 1..=source.page_count() {
             let page_num = u32::try_from(page_idx).map_err(|_| "page number overflow")?;
             let (layer_hex, body) = match source.geometric_page(page_idx) {
@@ -469,106 +590,118 @@ impl HierarchicalIndex {
                 }
             };
             let clause = ClauseId::new(layer_hex, ByteSpan::new(0, body.len())?)?;
-            added.push(clause.clone());
-            batch.push((clause, page_num, body));
+            leaves.push(LeafEntry {
+                clause,
+                page: page_num,
+                text_len: body.len(),
+                manifest: SpanManifest::from_text(&body),
+            });
         }
-        self.extend_clauses(batch)?;
-        Ok(added)
+        let version = doc.version();
+        let digest: [u8; 32] = version
+            .digest
+            .bytes()
+            .try_into()
+            .map_err(|_| "document digest width")?;
+        self.put_document(hex(&digest), leaves)
     }
 
-    fn rebuild_canonical(&mut self) {
-        self.ordered = self.leaves.values().cloned().collect();
-        self.positions.clear();
-        for (i, leaf) in self.ordered.iter().enumerate() {
-            self.positions.insert(leaf.clause.clone(), i);
+    /// Index a document already read into its pages (each a layer, in reading order) under
+    /// `key`, replacing a document of that key if there is one.
+    pub fn index_pages(&mut self, key: &str, pages: &[(ClauseId, u32, &str)]) -> Result<Vec<ClauseId>, String> {
+        let mut leaves = Vec::with_capacity(pages.len());
+        for (clause, page, text) in pages {
+            if *page == 0 {
+                return Err("clause page must be 1-based".into());
+            }
+            leaves.push(LeafEntry {
+                clause: clause.clone(),
+                page: *page,
+                text_len: text.len(),
+                manifest: SpanManifest::from_text(text),
+            });
         }
-        if self.ordered.is_empty() {
-            self.root = None;
-            self.depth = 0;
-            return;
-        }
-        let b = self.branching_factor;
-        let mut level: Vec<TreeNode> = (0..self.ordered.len())
-            .collect::<Vec<_>>()
-            .chunks(b)
-            .map(|chunk| {
-                let refs: Vec<&SpanManifest> =
-                    chunk.iter().map(|&i| &self.ordered[i].manifest).collect();
-                TreeNode {
-                    manifest: SpanManifest::union(&refs),
-                    children: NodeChildren::Leaves(chunk.to_vec()),
-                }
-            })
-            .collect();
-        let mut depth = 1usize;
-        while level.len() > 1 {
-            let next: Vec<TreeNode> = level
-                .chunks(b)
-                .map(|chunk| {
-                    let refs: Vec<&SpanManifest> = chunk.iter().map(|n| &n.manifest).collect();
-                    TreeNode {
-                        manifest: SpanManifest::union(&refs),
-                        children: NodeChildren::Internal(chunk.to_vec()),
-                    }
-                })
-                .collect();
-            level = next;
-            depth += 1;
-        }
-        self.root = level.into_iter().next();
-        self.depth = depth;
+        self.put_document(key.to_owned(), leaves)
     }
 
-    /// Route `query` through the lossless `B`-ary hierarchy in `O(log_B N)` time.
+    /// Route `query` through the lossless hierarchy: the top prunes whole documents, each
+    /// admitted document prunes its own subtrees.
     pub fn route(&self, query: &RouteQuery) -> Result<RouteResult, String> {
         let compiled = query.compile()?;
-        let mut matches = Vec::new();
+        let b = self.branching_factor;
         let mut nodes_visited = 0usize;
         let mut subtrees_pruned = 0usize;
-        if let Some(root) = &self.root {
-            root.route(
-                &compiled,
-                &self.ordered,
-                &mut matches,
-                &mut nodes_visited,
-                &mut subtrees_pruned,
-            );
+        let mut found: Vec<(&str, usize, ClauseId)> = Vec::new();
+        for slot in self
+            .top
+            .descend(b, &compiled, &mut nodes_visited, &mut subtrees_pruned)
+        {
+            let Some(Some(key)) = self.slots.get(slot) else {
+                continue;
+            };
+            let Some(doc) = self.documents.get(key) else {
+                continue;
+            };
+            for i in doc
+                .pyramid
+                .descend(b, &compiled, &mut nodes_visited, &mut subtrees_pruned)
+            {
+                if let Some(Some(leaf)) = doc.leaves.get(i) {
+                    found.push((key.as_str(), i, leaf.clause.clone()));
+                }
+            }
         }
+        found.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+        let mut seen = std::collections::BTreeSet::new();
+        found.retain(|(_, _, c)| seen.insert(c.clone()));
         Ok(RouteResult {
-            matches,
+            matches: found.into_iter().map(|(_, _, c)| c).collect(),
             nodes_visited,
             subtrees_pruned,
-            tree_depth: self.depth,
+            tree_depth: self.depth(),
         })
     }
 
-    /// Reference exhaustive linear scan over all leaves for exact zero-false-negative testing.
+    /// Reference exhaustive linear scan over every leaf, in corpus order.
     pub fn brute_force_route(&self, query: &RouteQuery) -> Result<Vec<ClauseId>, String> {
         let compiled = query.compile()?;
         let mut out = Vec::new();
-        for leaf in &self.ordered {
-            if leaf.manifest.admits_compiled(&compiled) {
-                out.push(leaf.clause.clone());
+        let mut seen = std::collections::BTreeSet::new();
+        for doc in self.documents.values() {
+            for leaf in doc.leaves.iter().flatten() {
+                if leaf.manifest.admits_compiled(&compiled) && seen.insert(leaf.clause.clone()) {
+                    out.push(leaf.clause.clone());
+                }
             }
         }
         Ok(out)
     }
 
-    /// Deterministic SHA-256 digest of the indexed leaf set (strict arrival-order invariance).
+    /// Deterministic SHA-256 digest of the indexed leaves in corpus order: independent of the
+    /// order documents and clauses arrived in.
     pub fn canonical_digest(&self) -> [u8; 32] {
         let mut h = Sha256::new();
-        let mut seen = BTreeSet::new();
-        for leaf in &self.ordered {
-            seen.insert(&leaf.clause);
-            h.update(leaf.clause.layer.as_bytes());
-            h.update(leaf.clause.bytes.start.to_le_bytes());
-            h.update(leaf.clause.bytes.end.to_le_bytes());
-            h.update(leaf.page.to_le_bytes());
-            for &w in &leaf.manifest.sig {
-                h.update(w.to_le_bytes());
+        let mut count = 0u64;
+        for (key, doc) in &self.documents {
+            h.update(key.as_bytes());
+            for leaf in doc.leaves.iter().flatten() {
+                count += 1;
+                h.update(leaf.clause.layer.as_bytes());
+                h.update(leaf.clause.bytes.start.to_le_bytes());
+                h.update(leaf.clause.bytes.end.to_le_bytes());
+                h.update(leaf.page.to_le_bytes());
+                for &w in &leaf.manifest.sig {
+                    h.update(w.to_le_bytes());
+                }
+                for &t in &leaf.manifest.terms {
+                    h.update(t.to_le_bytes());
+                }
+                for &q in &leaf.manifest.quantities {
+                    h.update(q.to_le_bytes());
+                }
             }
         }
-        h.update(seen.len().to_le_bytes());
+        h.update(count.to_le_bytes());
         h.finalize().into()
     }
 }
@@ -626,6 +759,24 @@ mod tests {
                     fast.nodes_visited,
                     idx.len()
                 );
+                // Only the paths to admitted leaves and their siblings are read.
+                assert!(
+                    fast.nodes_visited <= b * (1 + (fast.matches.len() + 1) * idx.depth()),
+                    "B={b}: visited={} matches={} depth={}",
+                    fast.nodes_visited,
+                    fast.matches.len(),
+                    idx.depth()
+                );
+            }
+            // The same clauses arriving in the reverse order are the same index: one digest, one
+            // answer to every query.
+            let mut reversed = HierarchicalIndex::new(b).unwrap();
+            reversed
+                .extend_clauses(clauses.iter().rev().cloned())
+                .unwrap();
+            assert_eq!(reversed.canonical_digest(), idx.canonical_digest());
+            for q in [&q_cpi, &q_brti, &q_absent] {
+                assert_eq!(reversed.route(q).unwrap().matches, idx.route(q).unwrap().matches);
             }
             assert_eq!(idx.route(&q_cpi).unwrap().matches.len(), 1);
             assert_eq!(idx.route(&q_brti).unwrap().matches.len(), 1);

@@ -28,7 +28,12 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::safetensors::hex;
-use crate::semantic::determination::{lessons, ConstructionPrograms, DeterminationCensus};
+use crate::semantic::determination::{
+    lessons, ConstructionPrograms, DeterminationCensus, Governing,
+};
+use crate::semantic::egraph::ClauseId;
+use crate::semantic::graph::ByteSpan;
+use crate::semantic::index::HierarchicalIndex;
 use crate::semantic::graph::GraphChoice;
 use crate::semantic::intervention::{extract_amendment_choice, AmendmentEvidence};
 
@@ -179,6 +184,11 @@ pub struct TextRecord {
     pub subject_agreement: Name,
     pub subject_parameter: Name,
     pub stated_by: StatedBy,
+    /// The issuer source the subject is constituted under, where stated.
+    pub constituting_source: Option<Name>,
+    /// The agreements the subject is declared under: the issuer's construction (its event,
+    /// its series).
+    pub parents: Vec<Name>,
     pub extraction: String,
     pub pages: Vec<TextPageRecord>,
     pub usable_from: Receipt,
@@ -371,6 +381,17 @@ pub struct RevisionRecord {
     pub families: Families,
 }
 
+/// One served version of a governing source (a rulebook, a contract's terms), read into its
+/// page layers: the latest version of its source usable before the view's cut.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocumentRecord {
+    pub id: String,
+    pub source: Name,
+    pub sha256: String,
+    pub pages: Vec<TextPageRecord>,
+    pub usable_from: Receipt,
+}
+
 /// The usable time a view holds. Every record usable before `cut_ns` is context; a supervision
 /// target (a slot choice, a role contrast, an amendment, a determination's lesson) enters only
 /// when it became usable at or after `targets_from_ns`. A prospective evaluation reads the
@@ -430,6 +451,10 @@ pub struct CausalShard {
     pub texts: BTreeMap<String, TextRecord>,
     /// Every template slot filled in each layer, by layer.
     pub slot_sites: BTreeMap<String, Vec<SlotSite>>,
+    /// The governing documents in force at the cut, by source.
+    pub documents: BTreeMap<Name, DocumentRecord>,
+    /// Every page of those documents, indexed for routing (`semantic::index`).
+    pub governing: HierarchicalIndex,
     pub slot_choices: Vec<SlotChoiceExample>,
     pub role_contrasts: Vec<RoleContrastExample>,
     /// Latest non-superseded public determination cases usable before `cut_ns`.
@@ -848,6 +873,20 @@ impl CausalShard {
             let subject_agreement = parse_name(req(subject, "agreement")?)?;
             let subject_parameter = parse_name(req(subject, "parameter")?)?;
             let stated_by = parse_stated_by(req(v, "stated_by")?)?;
+            let constituting_source = match req(v, "constituting_source")? {
+                Value::Null => None,
+                other @ Value::Object(_) => Some(parse_name(other)?),
+                Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Array(_) => {
+                    return Err("text.constituting_source must be object or null".into());
+                }
+            };
+            let mut parents = Vec::new();
+            for item in req(v, "parents")?
+                .as_array()
+                .ok_or("text.parents is not an array")?
+            {
+                parents.push(parse_name(item)?);
+            }
             let extraction = req_str(v, "extraction")?.to_owned();
             let pages_arr = req(v, "pages")?
                 .as_array()
@@ -890,6 +929,8 @@ impl CausalShard {
                         subject_agreement,
                         subject_parameter,
                         stated_by,
+                        constituting_source,
+                        parents,
                         extraction,
                         pages,
                         usable_from,
@@ -901,6 +942,93 @@ impl CausalShard {
             }
             Ok(())
         })?;
+
+        // 2b. The governing documents in force: the latest version of each source usable before
+        //     `cut_ns`, each page a verified body layer.
+        let mut documents = BTreeMap::<Name, DocumentRecord>::new();
+        if let Some(file) = manifest.files.get("documents") {
+            read_jsonl(&dir.join(&file.path), "document", |v| {
+                let usable_from = parse_receipt(req(v, "usable_from")?)?;
+                clock.verify(&usable_from)?;
+                if usable_from.cut_ns >= cut_ns {
+                    return Ok(());
+                }
+                let id = req_str(v, "id")?.to_owned();
+                let version = req(v, "version")?;
+                let source = parse_name(req(version, "source")?)?;
+                let sha256 = req_str(version, "sha256")?.to_owned();
+                let mut pages = Vec::new();
+                for item in req(v, "pages")?
+                    .as_array()
+                    .ok_or("document.pages is not an array")?
+                {
+                    let number = req_u32(item, "number")?;
+                    let layer = req_str(item, "layer")?.to_owned();
+                    let bytes = req_u64(item, "bytes")?;
+                    let body = all_bodies.get(&layer).ok_or_else(|| {
+                        format!("document {id} page {number} references unknown body {layer}")
+                    })?;
+                    if body.bytes != bytes {
+                        return Err(format!("document {id} page {number} byte count mismatch"));
+                    }
+                    let cell = match item.get("cell") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::String(c)) => Some(c.clone()),
+                        Some(
+                            Value::Bool(_) | Value::Number(_) | Value::Array(_) | Value::Object(_),
+                        ) => return Err("document.page.cell must be string or null".into()),
+                    };
+                    pages.push(TextPageRecord {
+                        number,
+                        layer,
+                        bytes,
+                        cell,
+                    });
+                }
+                let record = DocumentRecord {
+                    id,
+                    source: source.clone(),
+                    sha256,
+                    pages,
+                    usable_from,
+                };
+                match documents.get(&source) {
+                    Some(prev)
+                        if (
+                            prev.usable_from.cut_ns,
+                            &prev.usable_from.tape,
+                            prev.usable_from.seq,
+                        ) >= (
+                            record.usable_from.cut_ns,
+                            &record.usable_from.tape,
+                            record.usable_from.seq,
+                        ) => {}
+                    Some(_) | None => {
+                        documents.insert(source, record);
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        // classified(measured_machine): eight children per node, the factor tests/semantic_index.rs measures on the archived governing PDFs
+        let mut governing = HierarchicalIndex::new(8)?;
+        for d in documents.values() {
+            let mut pages = Vec::with_capacity(d.pages.len());
+            for page in &d.pages {
+                let body = all_bodies
+                    .get(&page.layer)
+                    .ok_or("a document page with no body")?;
+                if body.text.is_empty() {
+                    continue;
+                }
+                pages.push((
+                    ClauseId::new(page.layer.clone(), ByteSpan::new(0, body.text.len())?)?,
+                    page.number,
+                    body.text.as_str(),
+                ));
+            }
+            governing.index_pages(&d.sha256, &pages)?;
+        }
 
         // 3. Load occurrences usable before `cut_ns` and verify every byte range against its body.
         let mut occurrences = BTreeMap::<String, OccurrenceRecord>::new();
@@ -1635,7 +1763,17 @@ impl CausalShard {
         }
 
         // 11. Determinations as lessons over the version spaces of each construction.
-        let taught = lessons(&cases, &texts, &all_bodies, &slot_sites, window)?;
+        let taught = lessons(
+            &cases,
+            &texts,
+            &all_bodies,
+            &slot_sites,
+            &Governing {
+                documents: &documents,
+                index: &governing,
+            },
+            window,
+        )?;
         for layer in &taught.layers {
             used_layers.insert(layer.clone());
         }
@@ -1652,6 +1790,8 @@ impl CausalShard {
             bodies,
             texts,
             slot_sites,
+            documents,
+            governing,
             slot_choices,
             role_contrasts,
             cases,

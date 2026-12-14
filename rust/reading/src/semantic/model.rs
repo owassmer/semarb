@@ -865,46 +865,93 @@ impl SemanticGraph {
         })
     }
 
-    /// Tick-zero single-pass zero-decode live inference (`M = 1`): given one live text layer,
-    /// a verbatim byte span, an open-vocabulary relation descriptor, and an exhaustive partition
-    /// of candidate fields (`Some(Name)` or `None` for calibrated abstention), returns calibrated
-    /// probabilities over `candidates` in non-autodiff `valid()` mode.
-    pub fn predict_choice(
+    /// The reader's distribution over alternatives that are each a set of edges (a listing's
+    /// candidate programs over its texts), read at tick zero in non-autodiff `valid()` mode:
+    /// one forward pass per distinct layer, each alternative scored as the sum of its edges'
+    /// relation energies, and the softmax read back.
+    pub fn score_alternatives(
         &self,
         processor: &Processor,
-        text: &str,
-        span: ByteSpan,
-        relation: &str,
-        candidates: &[Option<Name>],
+        bodies: &BTreeMap<String, BodyRecord>,
+        alternatives: &[Vec<TypedEdge>],
     ) -> Result<Vec<f32>, String> {
-        if candidates.is_empty() {
-            return Err("predict_choice requires at least one candidate".into());
-        }
-        if text.get(span.range()).is_none() {
-            return Err("span out of text UTF-8 bounds".into());
+        if alternatives.is_empty() {
+            return Err("no alternative to score".into());
         }
         let eval_model = self.valid();
-        let (tokens, offsets): (Vec<u32>, Vec<Range<usize>>) =
-            processor.aligned(text)?.into_iter().unzip();
-        let tok = TokenizedBody { offsets };
-        let states = eval_model.reader.states(&tokens)?;
-        let span_vec = eval_model
-            .heads
-            .span
-            .encode(&states, tok.token_range(&span.range())?)?;
-        let mut descriptors = BTreeMap::new();
-        let logits = eval_model.score_span_vectors(
-            &[span_vec],
-            relation,
-            candidates,
-            &mut descriptors,
-            processor,
-        )?;
-        let probs = softmax(logits, 0)
+        let mut spans_by_layer = BTreeMap::<&str, BTreeSet<(usize, usize)>>::new();
+        for alt in alternatives {
+            for edge in alt {
+                spans_by_layer
+                    .entry(edge.source_layer.as_str())
+                    .or_default()
+                    .insert((edge.source_bytes.start, edge.source_bytes.end));
+                let mut spans = Vec::new();
+                edge.target.spans(&mut spans);
+                for (layer, bytes) in spans {
+                    spans_by_layer
+                        .entry(layer)
+                        .or_default()
+                        .insert((bytes.start, bytes.end));
+                }
+            }
+        }
+        let mut span_cache = BTreeMap::<(String, usize, usize), Tensor<2>>::new();
+        for (layer, spans) in spans_by_layer {
+            let body = bodies
+                .get(layer)
+                .ok_or_else(|| format!("missing verified body for layer `{layer}`"))?;
+            let (tokens, offsets): (Vec<u32>, Vec<Range<usize>>) =
+                processor.aligned(&body.text)?.into_iter().unzip();
+            let tok = TokenizedBody { offsets };
+            let states = eval_model.reader.states(&tokens)?;
+            for (start, end) in spans {
+                let range = tok.token_range(&(start..end))?;
+                let vec = eval_model.heads.span.encode(&states, range)?;
+                span_cache.insert((layer.to_owned(), start, end), vec);
+            }
+        }
+        let mut descriptors = BTreeMap::<String, Tensor<2>>::new();
+        let mut composed = BTreeMap::<BindingTarget, Tensor<2>>::new();
+        let mut scores = Vec::with_capacity(alternatives.len());
+        for alt in alternatives {
+            if alt.is_empty() {
+                return Err("an alternative with no edge".into());
+            }
+            let mut edge_scores = Vec::with_capacity(alt.len());
+            for edge in alt {
+                let src_vec = span_cache
+                    .get(&(
+                        edge.source_layer.clone(),
+                        edge.source_bytes.start,
+                        edge.source_bytes.end,
+                    ))
+                    .ok_or("missing cached source span")?
+                    .clone();
+                let rel_vec =
+                    eval_model.cached_descriptor(&mut descriptors, processor, &edge.relation)?;
+                let mut span_of = |layer: &str, bytes: ByteSpan| -> Result<Tensor<2>, String> {
+                    Ok(span_cache
+                        .get(&(layer.to_owned(), bytes.start, bytes.end))
+                        .ok_or("missing cached target span")?
+                        .clone())
+                };
+                let tgt_vec = eval_model.target_vector(
+                    &edge.target,
+                    &mut span_of,
+                    &mut descriptors,
+                    &mut composed,
+                    processor,
+                )?;
+                edge_scores.push(eval_model.heads.relation.score(src_vec, rel_vec, tgt_vec));
+            }
+            scores.push(Tensor::cat(edge_scores, 0).sum());
+        }
+        let probs = softmax(Tensor::cat(scores, 0), 0)
             .try_into_vec_as::<f32>()
             .map_err(|e| format!("probability readback: {e:?}"))?;
-        if probs.len() != candidates.len() || probs.iter().any(|p| !p.is_finite()) {
-            return Err("non-finite live prediction probabilities".into());
+        if probs.len() != alternatives.len() || probs.iter().any(|p| !p.is_finite()) {
+            return Err("non-finite reading probabilities".into());
         }
         Ok(probs)
     }

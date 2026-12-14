@@ -22,7 +22,10 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use reading::semantic::determination::DeterminationCensus;
+use reading::formula::Bindings;
+use reading::semantic::determination::{DeterminationCensus, Governing};
+use reading::semantic::egraph::LoweredReading;
+use reading::semantic::relation::{candidates, relation};
 use reading::semantic::model::{count_f64, GraphEvaluation, ShardEvaluation};
 use reading::semantic::shard::{CausalShard, FamilyPartition, VerifiedManifest, Window};
 use reading::semantic::train::{device, prospective_family_split, SemanticTrainer};
@@ -66,6 +69,10 @@ fn census_json(c: &DeterminationCensus) -> Value {
         "outside_window": c.outside_window,
         "indistinct": c.indistinct,
         "open_questions": c.open_questions,
+        "readings": c.readings,
+        "readings_without_contrast": c.readings_without_contrast,
+        "inapplicable_programs": c.inapplicable_programs,
+        "with_governing_pages": c.with_governing_pages,
     })
 }
 
@@ -109,10 +116,10 @@ fn parse_args() -> Result<(String, BTreeMap<String, String>), String> {
     let mut args = std::env::args().skip(1);
     let cmd = args
         .next()
-        .ok_or("usage: train_semantic <eval|train> --shard DIR --reader DIR ...")?;
-    if cmd != "eval" && cmd != "train" {
+        .ok_or("usage: train_semantic <eval|train|read> --shard DIR --reader DIR ...")?;
+    if cmd != "eval" && cmd != "train" && cmd != "read" {
         return Err(format!(
-            "unknown command `{cmd}` (expected `eval` or `train`)"
+            "unknown command `{cmd}` (expected `eval`, `train` or `read`)"
         ));
     }
     let mut flags = BTreeMap::new();
@@ -167,6 +174,10 @@ fn run() -> Result<(), String> {
         Some(ckpt) => SemanticTrainer::resume(&reader_dir, dev, ckpt, weight_decay)?.0,
         None => SemanticTrainer::new(&reader_dir, dev, weight_decay)?,
     };
+
+    if cmd == "read" {
+        return read(&mut flags, &shard_dir, manifest, &trainer, report_path.as_ref(), &dev_name);
+    }
 
     let parse_cut = |flags: &mut BTreeMap<String, String>, key: &str| -> Result<u64, String> {
         match flags.remove(key) {
@@ -356,6 +367,98 @@ fn run() -> Result<(), String> {
         "epochs": epoch_logs,
     });
     write_report(report_path.as_ref(), &out)
+}
+
+/// Read every listing of the shard at `--cut-ns` as the reader would at tick zero: its
+/// candidate programs from its issuer's constructions, the reader's weights over them, the
+/// credal hypergraph they make, and that hypergraph lowered.
+fn read(
+    flags: &mut BTreeMap<String, String>,
+    shard_dir: &std::path::Path,
+    manifest: VerifiedManifest,
+    trainer: &SemanticTrainer,
+    report_path: Option<&PathBuf>,
+    dev_name: &str,
+) -> Result<(), String> {
+    let cut_ns: u64 = match flags.remove("--cut-ns") {
+        Some(s) => s.parse().map_err(|_| "invalid --cut-ns")?,
+        None => manifest.full_exclusive_cut()?,
+    };
+    if !flags.is_empty() {
+        return Err(format!(
+            "unexpected flags: {:?}",
+            flags.keys().collect::<Vec<_>>()
+        ));
+    }
+    let shard = CausalShard::load_with_manifest(
+        shard_dir,
+        manifest,
+        Window::before(cut_ns),
+        &FamilyPartition::default(),
+    )?;
+    let (listings, census) = candidates(
+        &shard.texts,
+        &shard.bodies,
+        &shard.slot_sites,
+        &Governing {
+            documents: &shard.documents,
+            index: &shard.governing,
+        },
+        &shard.determination_programs,
+    )?;
+    let mut weights = Vec::with_capacity(listings.len());
+    for l in &listings {
+        weights.push(if l.alternatives.len() == 1 {
+            vec![1.0f32]
+        } else {
+            trainer
+                .model
+                .score_alternatives(&trainer.processor, &shard.bodies, &l.alternatives)?
+        });
+    }
+    let reader_version = format!(
+        "system-one steps {} from {}",
+        trainer.lineage().steps,
+        SemanticTrainer::hex_digest(&trainer.lineage().initial_weights)
+    );
+    let graph = relation(&listings, &weights, &reader_version)?;
+    let lowered = graph.lower_joint_relation(&[], &Bindings::new())?;
+    let (mut collapsed, mut competing) = (0usize, 0usize);
+    for r in &lowered.readings {
+        match r {
+            LoweredReading::Collapsed { .. } => collapsed += 1,
+            LoweredReading::Competing { .. } => competing += 1,
+        }
+    }
+    let shared = lowered
+        .coordinate_classes
+        .values()
+        .filter(|members| members.len() > 1)
+        .count();
+    let out = json!({
+        "command": "read",
+        "device": dev_name,
+        "cut_ns": cut_ns,
+        "steps": trainer.lineage().steps,
+        "reader": reader_version,
+        "determinations": census_json(&shard.determination_census),
+        "listings": {
+            "total": census.listings,
+            "without_source": census.without_source,
+            "without_candidates": census.without_candidates,
+            "single": census.single,
+            "competing": census.competing,
+            "with_governing_pages": census.with_governing_pages,
+        },
+        "relation": {
+            "digest": SemanticTrainer::hex_digest(&graph.canonical_digest()?),
+            "readings": lowered.readings.len(),
+            "collapsed": collapsed,
+            "competing": competing,
+            "shared_coordinates": shared,
+        },
+    });
+    write_report(report_path, &out)
 }
 
 fn main() -> ExitCode {
