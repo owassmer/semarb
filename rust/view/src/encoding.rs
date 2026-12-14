@@ -932,6 +932,7 @@ choice!(Op {
     10 => BindEntry { key, id, request, reply },
     11 => RetireKeeperStream { origin, stream },
     12 => KeeperDelivery(f0),
+    14 => HistoryRevision { stream, id, sources },
 });
 choice!(Event {
     0 => ListingDeclared { listing, constituting_source, params, legs },

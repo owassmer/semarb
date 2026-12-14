@@ -88,13 +88,25 @@ struct Completion {
     source_cut: u64,
 }
 
+/// A completed walk or whole statement to record in the view ([`view::View::record_history_revision`]),
+/// so a later delivery of it is never taken again, including A -> B -> A and across runs.
+pub(crate) struct Revision {
+    pub(crate) stream: StreamKey,
+    pub(crate) id: String,
+    pub(crate) sources: Vec<SourceVersion>,
+}
+
+/// What a response made: the events it recorded, and the revisions to record in the view.
+pub(crate) struct Responded {
+    pub(crate) events: Vec<Event>,
+    pub(crate) revisions: Vec<Revision>,
+}
+
 #[derive(Default)]
 pub(crate) struct HistoryCompiler {
     pending: BTreeMap<RequestKey, Request>,
     walks: BTreeMap<RequestKey, Walk>,
     complete: BTreeMap<StreamKey, Completion>,
-    // Never refresh a cursor walk on redelivery, including A -> B -> A.
-    revisions: BTreeMap<(StreamKey, String), Vec<SourceVersion>>,
     /// For each walk of an endpoint that states a whole set, keyed (stream, origin, account,
     /// channel): the receipt cut of its first request (page 1, no cursor), where a completed walk's
     /// set begins.
@@ -214,6 +226,7 @@ impl HistoryCompiler {
     /// on `channel` these exact bytes already were are dropped.
     pub fn retain_new_statement_facts(
         &self,
+        view: &View,
         origin: &str,
         channel: &str,
         payload: &[u8],
@@ -224,8 +237,8 @@ impl HistoryCompiler {
             .into_iter()
             .filter(|account| {
                 let key = (origin.to_owned(), account.clone(), channel.to_owned());
-                self.revisions
-                    .contains_key(&(key, statement_id(origin, account, &digest)))
+                view.history_revision(&key, &statement_id(origin, account, &digest))
+                    .is_some()
             })
             .collect();
         if repeated.is_empty() {
@@ -554,6 +567,19 @@ impl HistoryCompiler {
         decoded: bool,
         events: &[Event],
         view: &View,
+    ) -> Result<Responded, DecodeError> {
+        let mut revisions = Vec::new();
+        let events = self.respond(env, decoded, events, view, &mut revisions)?;
+        Ok(Responded { events, revisions })
+    }
+
+    fn respond(
+        &mut self,
+        env: &Envelope,
+        decoded: bool,
+        events: &[Event],
+        view: &View,
+        revisions: &mut Vec<Revision>,
     ) -> Result<Vec<Event>, DecodeError> {
         let Record::Frame {
             stream_id,
@@ -590,9 +616,13 @@ impl HistoryCompiler {
             let digest = view::source::sha256_digest(payload);
             for statement_account in statement_accounts(origin, events) {
                 let id = statement_id(origin, &statement_account, &digest);
-                self.revisions
-                    .entry(((origin.clone(), statement_account, channel.clone()), id))
-                    .or_default();
+                let stream = (origin.clone(), statement_account, channel.clone());
+                // Recorded once, with no sources: a statement delivered whole is its own source.
+                if view.history_revision(&stream, &id).is_none()
+                    && !revisions.iter().any(|r| r.stream == stream && r.id == id)
+                {
+                    revisions.push(Revision { stream, id, sources: Vec::new() });
+                }
             }
             return Ok(Vec::new());
         };
@@ -719,16 +749,19 @@ impl HistoryCompiler {
         let mut emitted = Vec::new();
         if finished {
             let stream = (origin.clone(), account.clone(), channel.clone());
-            let revision = (stream.clone(), walk.id.clone());
-            if let Some(previous) = self.revisions.get(&revision) {
-                if previous != &walk.sources {
+            if let Some(previous) = view.history_revision(&stream, &walk.id) {
+                if previous != walk.sources.as_slice() {
                     self.withdraw(&stream);
                     return Err(error(
                         "conflicting responses for a completed keeper acquisition",
                     ));
                 }
             } else {
-                self.revisions.insert(revision, walk.sources.clone());
+                revisions.push(Revision {
+                    stream: stream.clone(),
+                    id: walk.id.clone(),
+                    sources: walk.sources.clone(),
+                });
                 self.withdraw(&stream);
                 if request.position_inventory {
                     let mut attestations: Vec<(Agreement, u64)> =
@@ -804,4 +837,4 @@ view::encoded_record!(Request { key, walk_id, page, cursor, pagination, roster, 
 view::encoded_record!(Children { roster, at, remaining });
 view::encoded_record!(Walk { wallets, children, id, next_page, next_cursor, seen_cursors, sources, positions, first_request_cut });
 view::encoded_record!(Completion { wallets, id, sources, source_cut });
-view::encoded_record!(HistoryCompiler { pending, walks, complete, revisions, whole_set_starts });
+view::encoded_record!(HistoryCompiler { pending, walks, complete, whole_set_starts });

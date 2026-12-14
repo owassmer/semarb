@@ -965,6 +965,16 @@ impl Fold {
         &mut self.view
     }
 
+    pub(crate) fn count_mut(&mut self) -> &mut Count {
+        &mut self.count
+    }
+
+    /// End the history compiler's session, as a run's start or stop does: a restart from a store
+    /// applies each stored `Began` and `Stopped` this way ([`crate::ops::restore`]).
+    pub(crate) fn end_history_session(&mut self) {
+        self.history.end_session();
+    }
+
     pub fn count(&self) -> &Count {
         &self.count
     }
@@ -1372,7 +1382,7 @@ impl Fold {
                                     Ok(None) => {}
                                     }
                                 }
-                                self.history.retain_new_statement_facts(origin, channel, payload, &mut decoded);
+                                self.history.retain_new_statement_facts(&self.view, origin, channel, payload, &mut decoded);
                                 let compile_accounting = decoded.iter().any(|event| {
                                     matches!(
                                         event,
@@ -1730,7 +1740,11 @@ impl Fold {
             .history
             .response(env, decode_error.is_none(), &events, &self.view)
         {
-            Ok(recorded) => {
+            Ok(crate::history::Responded { events: recorded, revisions }) => {
+                for crate::history::Revision { stream, id, sources } in revisions {
+                    self.view.record_history_revision(stream.clone(), id.clone(), sources.clone());
+                    self.ops.push(Op::HistoryRevision { stream, id, sources });
+                }
                 for event in recorded {
                     if keep(&event) {
                         apply(&mut self.view, &mut self.ops, cut, stamp, &event);

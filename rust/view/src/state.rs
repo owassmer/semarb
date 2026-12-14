@@ -1614,6 +1614,11 @@ pub struct View {
     committed_filled_loss: BTreeMap<ReserveKey, (Asset, Q)>,
     forecasts: Vec<ForecastRecord>,
     trade_prints: u64,
+    /// What each completed walk or whole statement of an account's history established, by its
+    /// stream (origin, account, channel) and its identity: the sources it was taken from. A later
+    /// delivery of the same walk or statement is checked against it and never taken twice, across
+    /// runs and restarts ([`Op::HistoryRevision`]).
+    history_revisions: BTreeMap<(String, String, String), BTreeMap<String, Vec<SourceVersion>>>,
 }
 
 fn upsert_params(target: &mut Vec<Param>, incoming: &[Param]) {
@@ -1737,6 +1742,18 @@ impl View {
 
     pub fn trade_print_count(&self) -> u64 {
         self.trade_prints
+    }
+
+    /// The sources the walk or statement `id` of `stream` (origin, account, channel) was taken
+    /// from, if it has been taken ([`Self::record_history_revision`]).
+    pub fn history_revision(&self, stream: &(String, String, String), id: &str) -> Option<&[SourceVersion]> {
+        self.history_revisions.get(stream)?.get(id).map(Vec::as_slice)
+    }
+
+    /// Record that the walk or statement `id` of `stream` was taken from `sources`. The first
+    /// record of an identity stands: a later one for the same identity changes nothing.
+    pub fn record_history_revision(&mut self, stream: (String, String, String), id: String, sources: Vec<SourceVersion>) {
+        self.history_revisions.entry(stream).or_default().entry(id).or_insert(sources);
     }
 
     /// Exact public governing document version retained on this replay (strictly excluding private
@@ -3650,6 +3667,7 @@ impl View {
             ("order_addresses", n(self.order_addresses.len())),
             ("forecasts", n(self.forecasts.len())),
             ("trade_prints", self.trade_prints),
+            ("history_revisions", n(self.history_revisions.values().map(BTreeMap::len).sum())),
         ]
     }
 
@@ -8449,4 +8467,4 @@ crate::encoding::record!(WordState { acting, started_cut, custody });
 crate::encoding::record!(Reserve { client_order_id, origin, account, asset, worst_debit, original_debit, worst_loss, order_intent, listing, body_sha256, body_bytes, governing_term_sources, dispatch_status, terminal_filled_cut });
 crate::encoding::record!(OrderPostingClosure { asset, posting_ids, remaining_debit });
 crate::encoding::record!(ForecastRecord { cut, model_training_cut, listing, probabilities, stamp });
-crate::encoding::record!(View { cut, session_start, declared, decision_receipt, last_stamp, names, listings, listing_codes, agreements, account_terms, keeper_reports, account_lifecycles, venue_terms, venue_term_records, liquidity_reservations, liquidity_reservation_conflicts, liquidity_dispatches, socket_books, alternate_books, full_books, top_quotes, origin_epoch, maintenance_active, payout_fixes, stream_ticks, official_releases, observations, lifecycle_signals, clock_truths, accounts, account_positions, open_rfqs, source_lineages, account_evidence_lineages, word, open_reserves, order_posting_closures, recoveries, order_id_to_client, order_addresses, released_zero_fill_reserves, committed_filled_loss, forecasts, trade_prints });
+crate::encoding::record!(View { cut, session_start, declared, decision_receipt, last_stamp, names, listings, listing_codes, agreements, account_terms, keeper_reports, account_lifecycles, venue_terms, venue_term_records, liquidity_reservations, liquidity_reservation_conflicts, liquidity_dispatches, socket_books, alternate_books, full_books, top_quotes, origin_epoch, maintenance_active, payout_fixes, stream_ticks, official_releases, observations, lifecycle_signals, clock_truths, accounts, account_positions, open_rfqs, source_lineages, account_evidence_lineages, word, open_reserves, order_posting_closures, recoveries, order_id_to_client, order_addresses, released_zero_fill_reserves, committed_filled_loss, forecasts, trade_prints, history_revisions });

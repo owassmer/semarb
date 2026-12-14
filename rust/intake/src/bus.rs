@@ -536,6 +536,18 @@ impl Publisher {
         &self.fold
     }
 
+    pub(crate) fn fold_mut(&mut self) -> &mut Fold {
+        &mut self.fold
+    }
+
+    /// Set where this publisher stands: one past the last receipt taken, and the chain through
+    /// it. A restart from a store ([`crate::ops::restore`]) applies the stored receipts to the
+    /// fold and then stands the publisher where the last of them left it.
+    pub(crate) fn restore_position(&mut self, taken: u64, chain: [u8; 32]) {
+        self.taken = taken;
+        self.chain = chain;
+    }
+
     /// This publisher at its cut, as bytes: one past the last receipt it folded, the chain's
     /// digest through it, and the fold's state ([`Fold::snapshot`]). A publisher made from them
     /// by [`Self::resume`] publishes, for every later receipt, the step and the chain this one
@@ -763,6 +775,11 @@ impl Replica {
 
     /// Apply the next step. What the publisher's fold returned for the receipt comes back, so a
     /// consumer written against a fold reads the same thing from a replica.
+    /// The world state this replica holds.
+    pub fn into_view(self) -> View {
+        self.view
+    }
+
     pub fn apply(&mut self, step: &Step) -> Result<FoldOutcome, Diverged> {
         let Transition { cut, stamp, ops } = &step.transition;
         // A tape whose market segments were pruned has holes, and the publisher's fold steps
@@ -792,7 +809,8 @@ impl Replica {
                 | Op::LiquidityReservation { .. }
                 | Op::BindEntry { .. }
                 | Op::RetireKeeperStream { .. }
-                | Op::KeeperDelivery(_) => {}
+                | Op::KeeperDelivery(_)
+                | Op::HistoryRevision { .. } => {}
             }
         }
         self.next = *cut + 1;

@@ -132,6 +132,14 @@ pub enum Op {
     RetireKeeperStream { origin: String, stream: u64 },
     /// `View::record_keeper_delivery`.
     KeeperDelivery(Delivery),
+    /// `View::record_history_revision`: a completed walk or whole statement of an account's
+    /// history, by its stream (origin, account, channel) and identity, with the sources it was
+    /// taken from.
+    HistoryRevision {
+        stream: (String, String, String),
+        id: String,
+        sources: Vec<SourceVersion>,
+    },
 }
 
 impl Op {
@@ -150,7 +158,8 @@ impl Op {
             | Op::LiquidityReservation { .. }
             | Op::BindEntry { .. }
             | Op::RetireKeeperStream { .. }
-            | Op::KeeperDelivery(_) => None,
+            | Op::KeeperDelivery(_)
+            | Op::HistoryRevision { .. } => None,
         }
     }
 
@@ -175,7 +184,8 @@ impl Op {
             | Op::LiquidityReservation { .. }
             | Op::BindEntry { .. }
             | Op::RetireKeeperStream { .. }
-            | Op::KeeperDelivery(_) => false,
+            | Op::KeeperDelivery(_)
+            | Op::HistoryRevision { .. } => false,
         }
     }
 }
@@ -249,6 +259,9 @@ impl View {
             }
             Op::RetireKeeperStream { origin, stream } => self.retire_keeper_stream(origin, *stream),
             Op::KeeperDelivery(delivery) => self.record_keeper_delivery(delivery.clone()),
+            Op::HistoryRevision { stream, id, sources } => {
+                self.record_history_revision(stream.clone(), id.clone(), sources.clone())
+            }
         }
     }
 
