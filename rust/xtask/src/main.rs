@@ -412,6 +412,35 @@ pub(crate) fn xtask_cache_dir(paths: &Paths, bucket: &str) -> PathBuf {
     target.join("xtask-cache").join(bucket)
 }
 
+/// An exclusive advisory lock (`flock`) on `path`, created if absent, held until the returned
+/// file is dropped. Every process that shares a receipt or Lake build directory (a gate, and the
+/// CI runner's pre-warm of a queued change) takes it around the work that fills that directory,
+/// so a second process waits for the first's result instead of redoing or interleaving it.
+fn hold_exclusive(path: &Path) -> Result<fs::File, String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
+    }
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .map_err(|err| format!("failed to open lock {}: {err}", path.display()))?;
+    file.lock()
+        .map_err(|err| format!("failed to lock {}: {err}", path.display()))?;
+    Ok(file)
+}
+
+/// Write `text` to `path` whole or not at all: a reader in another process sees the previous
+/// receipt or the new one, never a torn one.
+fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
+    let tmp = PathBuf::from(format!("{}.tmp.{}", path.display(), std::process::id()));
+    fs::write(&tmp, text).map_err(|err| format!("failed to write {}: {err}", tmp.display()))?;
+    fs::rename(&tmp, path)
+        .map_err(|err| format!("failed to rename {} to {}: {err}", tmp.display(), path.display()))
+}
+
 fn xtask_receipt_dir(paths: &Paths, bucket: &str) -> PathBuf {
     match env::var_os("SEMARB_XTASK_RECEIPT_DIR") {
         Some(raw) if !raw.is_empty() => PathBuf::from(raw).join(bucket),
@@ -1368,6 +1397,14 @@ fn run_lean_build_and_audit(paths: &Paths) -> Result<(String, u128, u128), Strin
             audit_file.display()
         ));
     }
+    // The build directory may be shared by digest (the CI runner links lean/.lake/build to one
+    // directory per extracted model): one Lake build in it at a time, the audit included.
+    let build_dir = paths.lean_dir.join(".lake").join("build");
+    let lock_path = match fs::canonicalize(&build_dir) {
+        Ok(real) => PathBuf::from(format!("{}.lock", real.display())),
+        Err(_) => PathBuf::from(format!("{}.lock", build_dir.display())),
+    };
+    let _build_held = hold_exclusive(&lock_path)?;
     let threads = lean_num_threads();
     let t_build = Instant::now();
     let mut lake = Command::new(&paths.lake_bin);
@@ -1703,7 +1740,7 @@ fn verify_exact_no_os_or_cached(
         "result": res
     });
     if let Ok(text) = serde_json::to_string_pretty(&receipt) {
-        let _ = fs::write(&receipt_path, text);
+        let _ = write_atomic(&receipt_path, &text);
     }
     if let Some(obj) = res.as_object_mut() {
         obj.insert("receipt_hit".to_owned(), json!(false));
@@ -1753,7 +1790,7 @@ fn run_in_tree_controls_or_cached(
         "result": res
     });
     if let Ok(text) = serde_json::to_string_pretty(&receipt) {
-        let _ = fs::write(&receipt_path, text);
+        let _ = write_atomic(&receipt_path, &text);
     }
     if let Some(obj) = res.as_object_mut() {
         obj.insert("receipt_hit".to_owned(), json!(false));
@@ -1775,6 +1812,10 @@ fn verify_exact_extraction_or_cached(
         exact_extraction_input_digests(paths, rustc_v, exact_unit_fp)?;
     let receipt_path =
         xtask_receipt_dir(paths, "exact-extract").join(format!("{input_sha}.json"));
+    // One extraction of these inputs at a time: a process that finds another extracting them
+    // waits, then takes its receipt.
+    let _extract_held =
+        hold_exclusive(&PathBuf::from(format!("{}.lock", receipt_path.display())))?;
 
     if !force_extract {
         if let Ok(raw) = fs::read_to_string(&receipt_path) {
@@ -1830,7 +1871,7 @@ fn verify_exact_extraction_or_cached(
         "funs_sha256": audit.funs_sha256
     });
     if let Ok(text) = serde_json::to_string_pretty(&receipt) {
-        let _ = fs::write(&receipt_path, text);
+        write_atomic(&receipt_path, &text)?;
     }
     Ok((audit, false, input_sha, input_digests))
 }

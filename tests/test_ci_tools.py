@@ -533,7 +533,7 @@ def test_lake_build_dir_follows_the_extracted_model_and_alternation_reuses_it(tm
     # Only the most recently used `kept` builds stay.
     model("a third model\n")
     runner.select_lake_build_dir(work, builds, kept=2)
-    assert sorted(d.name for d in builds.iterdir()) == sorted([Path(again["dir"]).name, Path(link.resolve()).name])
+    assert sorted(d.name for d in builds.iterdir() if d.is_dir()) == sorted([Path(again["dir"]).name, Path(link.resolve()).name])
     assert not Path(second["dir"]).exists()
 
 
@@ -1009,3 +1009,153 @@ def test_a_change_already_carried_by_one_ahead_of_it_lands_with_it_or_waits_for_
     assert out[carrier]["status"] == out[rider]["status"] == "PASS"
     assert out[carrier]["landed_as"] == out[rider]["landed_as"] == top and len(gates) == 1
     assert out[rider]["integration"]["advanced"] is True
+
+
+def test_the_formal_paths_are_the_extractions_inputs_and_the_model_every_proof_imports() -> None:
+    runner = _load("ci_runner")
+    for path in (
+        "rust/exact/src/custody.rs",
+        "rust/exact/Cargo.toml",
+        "rust/xtask/src/formal.rs",
+        "rust/rust-toolchain.toml",
+        "lean/Exact/Funs.lean",
+        "lean/lakefile.lean",
+        "lean/lean-toolchain",
+        "lean/lake-manifest.json",
+    ):
+        assert runner.touches_formal([path]), path
+    for path in ("rust/xtask/src/main.rs", "lean/SemArb/Realization/Conservation.lean", "rust/exactly/x.rs", "rust/view/src/lib.rs"):
+        assert not runner.touches_formal([path]), path
+    assert runner.touches_formal(["docs/x.md", "rust/exact/src/lib.rs"])
+
+
+def _formal_world(tmp_path: Path, monkeypatch) -> dict:
+    w = _land_world(tmp_path, monkeypatch)
+    runner, src, mirror = w["runner"], w["src"], w["mirror"]
+    for name, path in (
+        ("PREWARM_WT", tmp_path / "prewarm-wt"),
+        ("PREWARM_DIR", tmp_path / "prewarm"),
+        ("IN_PROGRESS_DIR", tmp_path / "in_progress"),
+        ("LOGS_ROOT", tmp_path / "logs"),
+        ("SHM_ROOT", tmp_path / "shm"),
+        ("FAST_LAKE_BUILDS", tmp_path / "lake-builds"),
+    ):
+        monkeypatch.setattr(runner, name, path)
+    (tmp_path / "in_progress").mkdir()
+
+    def branch(name: str, files: dict) -> str:
+        _git(src, "switch", "-q", "-c", name, w["tip"])
+        for f, text in files.items():
+            (src / f).parent.mkdir(parents=True, exist_ok=True)
+            (src / f).write_text(text, encoding="utf-8")
+        _git(src, "add", "-A")
+        _git(src, "commit", "-q", "-m", f"{name} change")
+        sha = _git(src, "rev-parse", "HEAD")
+        _git(src, "push", "-q", str(mirror), f"{sha}:refs/ci/commit-{name.replace('/', '-')}")
+        _git(src, "switch", "-q", "integration/one-state")
+        return sha
+
+    w["branch"] = branch
+    return w
+
+
+def test_prewarm_takes_queued_changes_in_queue_order_and_skips_the_running_held_and_done(
+    tmp_path: Path, monkeypatch
+) -> None:
+    w = _formal_world(tmp_path, monkeypatch)
+    runner, tip = w["runner"], w["tip"]
+    q = tmp_path / "queue"
+    jobs = {
+        "late": {"sha": "1" * 40, "mode": "land", "priority": 0, "submitted_utc": "2026-12-14T06:00:03Z"},
+        "early": {"sha": "2" * 40, "mode": "land", "priority": 0, "submitted_utc": "2026-12-14T06:00:01Z"},
+        "branch": {"sha": "3" * 40, "mode": "release", "priority": 2, "submitted_utc": "2026-12-14T05:00:00Z"},
+        "bin": {"sha": "4" * 40, "mode": "build-bin", "priority": 1, "submitted_utc": "2026-12-14T05:00:00Z"},
+        "running": {"sha": "5" * 40, "mode": "land", "priority": 0, "submitted_utc": "2026-12-14T06:00:00Z"},
+        "held": {"sha": "6" * 40, "mode": "land", "priority": 0, "submitted_utc": "2026-12-14T06:00:02Z"},
+        "done": {"sha": "7" * 40, "mode": "land", "priority": 0, "submitted_utc": "2026-12-14T06:00:04Z"},
+    }
+    for name, job in jobs.items():
+        runner.atomic_write_json(q / f"{name}.json", job)
+    # The batch the runner holds now is in in_progress/; its gate runs the formal step itself.
+    runner.atomic_write_json(tmp_path / "in_progress" / "running.json", jobs["running"])
+    runner.set_hold("6" * 40, "liesma", "")
+    runner.atomic_write_json(runner._prewarm_record_path("7" * 40, tip), {"prewarmed": True})
+    order = [j["sha"][0] for j in runner.prewarm_candidates(tip)]
+    assert order == ["2", "1", "3"]
+    # A record is per tip: on a new tip, the change is pre-warmed again.
+    assert "7" in [j["sha"][0] for j in runner.prewarm_candidates("f" * 40)]
+
+
+def test_prewarm_runs_the_formal_step_on_the_change_as_it_would_land_and_only_when_it_touches_it(
+    tmp_path: Path, monkeypatch
+) -> None:
+    w = _formal_world(tmp_path, monkeypatch)
+    runner, tip, mirror = w["runner"], w["tip"], w["mirror"]
+    plain = w["branch"]("work/plain", {"docs.txt": "words\n"})
+    formal = w["branch"]("work/formal", {"rust/exact/src/lib.rs": "pub fn f() {}\n", "lean/Exact/Funs.lean": "def f := 0\n"})
+    ran: list = []
+
+    def fake_run_step(cmd, *, cwd, env, log_path, stop=None):
+        tree = _git(cwd.parent, "rev-parse", "HEAD")
+        ran.append({"cmd": cmd, "cwd": cwd, "tree": tree, "env": env})
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text(
+            "   Compiling xtask\n" + json.dumps({"action": "ci-checks", "exact_model": {"receipt_hit": False}, "timings_ms": {"charon_aeneas_extract": 299894}}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        return {"cmd": cmd, "exit_code": 0, "elapsed_ms": 5, "log": str(log_path)}
+
+    monkeypatch.setattr(runner, "run_step", fake_run_step)
+    monkeypatch.setattr(runner, "base_rustflags", lambda work_dir, path_env: ("mold", ""))
+
+    untouched = runner.prewarm_one({"sha": plain, "mode": "land"}, tip)
+    assert untouched["prewarmed"] is False and "leaves the extraction" in untouched["reason"] and ran == []
+
+    record = runner.prewarm_one({"sha": formal, "mode": "land"}, tip)
+    assert record["prewarmed"] is True and record["extraction_receipt_hit"] is False
+    assert record["timings_ms"] == {"charon_aeneas_extract": 299894}
+    (step,) = ran
+    assert step["cmd"][:3] == ["nice", "-n", str(runner.PREWARM_NICE)] and step["cmd"][-1] == "ci-checks"
+    # It checks the tree the gate will: the change replayed onto the tip, in its own worktree.
+    assert step["cwd"] == runner.PREWARM_WT / "rust"
+    assert _git(mirror, "rev-parse", f"{step['tree']}^") == tip and step["tree"] == record["tree"]
+    assert step["env"]["CARGO_TARGET_DIR"] == str(runner.PREWARM_TARGET)
+    # It leaves no ref behind: the candidate is the land job's to name, if it ever lands.
+    assert _git(mirror, "for-each-ref", "refs/ci/land") == ""
+    # Its Lean build sits in the shared directory for the replayed model.
+    assert (runner.PREWARM_WT / "lean" / ".lake" / "build").resolve().parent == (tmp_path / "lake-builds").resolve()
+    assert runner._prewarm_record_path(formal, tip).is_file()
+    assert [j["sha"] for j in runner.prewarm_candidates(tip)] == []
+
+
+def test_lake_build_dir_seeds_from_an_idle_build_and_keeps_one_lake_is_writing(tmp_path: Path) -> None:
+    import fcntl
+
+    runner = _load("ci_runner")
+    builds = tmp_path / "builds"
+    builds.mkdir()
+    idle = builds / "aaaaaaaaaaaaaaaa"
+    busy = builds / "bbbbbbbbbbbbbbbb"
+    for d, text in ((idle, "idle"), (busy, "busy")):
+        d.mkdir()
+        (d / "Exact.olean").write_text(text, encoding="utf-8")
+    now = time.time_ns()
+    os.utime(idle, ns=(now - 2_000_000_000, now - 2_000_000_000))
+    os.utime(busy, ns=(now - 1_000_000_000, now - 1_000_000_000))
+    # Another process's Lake build holds the most recently used directory (xtask: <dir>.lock).
+    holder = (builds / f"{busy.name}.lock").open("a", encoding="utf-8")
+    fcntl.flock(holder.fileno(), fcntl.LOCK_EX)
+    try:
+        work = tmp_path / "work"
+        (work / "lean" / "Exact").mkdir(parents=True)
+        (work / "lean" / "Exact" / "Funs.lean").write_text("a new model\n", encoding="utf-8")
+        chosen = runner.select_lake_build_dir(work, builds, kept=1)
+        assert chosen["seeded_from"] == idle.name
+        assert (Path(chosen["dir"]) / "Exact.olean").read_text(encoding="utf-8") == "idle"
+        # Past `kept`, the idle build goes; the one Lake is writing stays until it is released.
+        assert busy.is_dir() and not idle.exists()
+    finally:
+        holder.close()
+    (work / "lean" / "Exact" / "Funs.lean").write_text("a third model\n", encoding="utf-8")
+    runner.select_lake_build_dir(work, builds, kept=1)
+    assert not busy.exists() and not (builds / f"{busy.name}.lock").exists()

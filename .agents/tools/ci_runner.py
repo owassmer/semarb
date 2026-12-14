@@ -75,6 +75,28 @@ CI_TEST_READER = FAST_ROOT / "ci-models" / "gliner2.5-7274094de2e0"
 # gate-1:/work/data/libertas/pin-3e61cfe9, every content-named file checked against its name,
 # with SHA256SUMS. The test holds the archive to its own digest.
 CI_PRIOR = FAST_ROOT / "ci-pins" / "libertas-pin-3e61cfe9"
+# The pre-warm: the formal step of a queued change, run before the change reaches its gate. The
+# extraction (Charon + Aeneas, about 300 s on gate-1, most of it Aeneas) and the Lean build of a
+# changed model (about 110 s) are kept by their inputs' digest in directories every gate shares
+# (/fast/ci-receipts, /fast/ci-lake-builds), so whichever process runs them first for some inputs
+# serves every later gate with the same inputs. A gate that meets a pre-warm still running on its
+# inputs waits on the same lock (xtask's hold_exclusive) and takes its result.
+PREWARM_WT = CI_ROOT / "prewarm-wt"
+PREWARM_DIR = CI_ROOT / "prewarm"
+PREWARM_LOCK = CI_ROOT / "prewarm.lock"
+PREWARM_TARGET = FAST_ROOT / "ci-prewarm"
+# Below the gate (nice 0) and above gate-1's nice-19 builds: what it takes, it takes from those.
+PREWARM_NICE = 10
+# A change to any of these changes the extraction's inputs or the model every proof imports.
+FORMAL_PATHS = (
+    "rust/exact/",
+    "rust/xtask/src/formal.rs",
+    "rust/rust-toolchain.toml",
+    "lean/Exact/",
+    "lean/lakefile",
+    "lean/lean-toolchain",
+    "lean/lake-manifest.json",
+)
 
 
 def utc_now() -> str:
@@ -498,16 +520,18 @@ def unlimited_slots_span(units: list[Any]) -> float:
     return max((ready[u["i"]] + float(u.get("duration", 0.0)) for u in rows), default=0.0)
 
 
-def ensure_ssd_work_and_ram_lake() -> None:
+def ensure_ssd_work_and_ram_lake(work_dir: Path | None = None) -> None:
     """Keep the CI checkout on SSD (/fast/ci-work, symlinked at /work/ci/work so Lake trace
     paths stay stable) and pin Mathlib/Aeneas .lake/packages in RAM tmpfs (/dev/shm/ci-lake-packages)
-    so random .olean mmap reads never stall on spinning-tier /work or get evicted by tape censuses."""
-    if FAST_ROOT.is_dir():
+    so random .olean mmap reads never stall on spinning-tier /work or get evicted by tape censuses.
+    `work_dir` (default the CI checkout) is any checkout whose Lake packages should be those."""
+    work_dir = WORK_DIR if work_dir is None else work_dir
+    if FAST_ROOT.is_dir() and work_dir == WORK_DIR:
         if not WORK_DIR.is_symlink() and not WORK_DIR.exists():
             FAST_WORK_DIR.mkdir(parents=True, exist_ok=True)
             WORK_DIR.parent.mkdir(parents=True, exist_ok=True)
             WORK_DIR.symlink_to(FAST_WORK_DIR)
-    lake_dir = WORK_DIR / "lean" / ".lake"
+    lake_dir = work_dir / "lean" / ".lake"
     lake_pkgs = lake_dir / "packages"
     seed_src = FAST_LAKE_PACKAGES if FAST_LAKE_PACKAGES.is_dir() else (Path.home() / "semarb" / "lean" / ".lake" / "packages")
     if Path("/dev/shm").is_dir() and seed_src.is_dir():
@@ -552,6 +576,31 @@ def select_lake_build_dir(work_dir: Path, builds_root: Path, kept: int = LAKE_BU
         return {"error": f"no {exact_dir}"}
     digest = lean_exact_digest(work_dir)
     builds_root.mkdir(parents=True, exist_ok=True)
+    # The gate and the pre-warm both choose here: one chooser at a time.
+    with (builds_root / ".select.lock").open("a", encoding="utf-8") as select_lock:
+        fcntl.flock(select_lock.fileno(), fcntl.LOCK_EX)
+        return _select_lake_build_dir_locked(work_dir, builds_root.resolve(), digest, link, kept)
+
+
+def _build_dir_lock(builds_root: Path, name: str) -> Path:
+    """The lock a Lake build in builds_root/name holds (xtask locks the resolved build dir + .lock)."""
+    return builds_root / f"{name}.lock"
+
+
+def _try_flock(path: Path, how: int) -> Any:
+    """The open lock file with flock `how` taken without waiting, or None when it is held."""
+    handle = path.open("a", encoding="utf-8")
+    try:
+        fcntl.flock(handle.fileno(), how | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.close()
+        return None
+    return handle
+
+
+def _select_lake_build_dir_locked(
+    work_dir: Path, builds_root: Path, digest: str, link: Path, kept: int
+) -> dict[str, Any]:
     chosen = builds_root / digest[:16]
     seeded_from = ""
     if link.exists() and not link.is_symlink():
@@ -566,9 +615,21 @@ def select_lake_build_dir(work_dir: Path, builds_root: Path, kept: int = LAKE_BU
                          key=lambda d: d.stat().st_mtime_ns)
         tmp = builds_root / f".{chosen.name}.{os.getpid()}.tmp"
         shutil.rmtree(tmp, ignore_errors=True)
-        if earlier:
-            shutil.copytree(earlier[-1], tmp, symlinks=True)
-            seeded_from = earlier[-1].name
+        # Seed from the most recently used build no Lake build is writing: a copy taken mid-build
+        # could pair one module's new .olean with its old trace. The seed decides only how much
+        # Lake rebuilds, so skipping a busy one costs time, never correctness.
+        seed = None
+        for candidate in reversed(earlier):
+            held = _try_flock(_build_dir_lock(builds_root, candidate.name), fcntl.LOCK_SH)
+            if held is not None:
+                seed = (candidate, held)
+                break
+        if seed is not None:
+            try:
+                shutil.copytree(seed[0], tmp, symlinks=True)
+            finally:
+                seed[1].close()
+            seeded_from = seed[0].name
         else:
             tmp.mkdir()
         os.replace(tmp, chosen)
@@ -584,7 +645,16 @@ def select_lake_build_dir(work_dir: Path, builds_root: Path, kept: int = LAKE_BU
     kept_dirs = sorted((d for d in builds_root.iterdir() if d.is_dir() and not d.name.startswith(".")),
                        key=lambda d: d.stat().st_mtime_ns, reverse=True)
     for old in kept_dirs[kept:]:
-        shutil.rmtree(old, ignore_errors=True)
+        # A build Lake is writing (its lock held) stays until it is no longer in use.
+        lock_path = _build_dir_lock(builds_root, old.name)
+        held = _try_flock(lock_path, fcntl.LOCK_EX)
+        if held is None:
+            continue
+        try:
+            shutil.rmtree(old, ignore_errors=True)
+            lock_path.unlink(missing_ok=True)
+        finally:
+            held.close()
     return {"exact_digest": digest, "dir": str(chosen), "seeded_from": seeded_from}
 
 
@@ -1245,9 +1315,9 @@ def merge_onto_cached_verdict(verdict_path: Path, sha: str) -> dict[str, Any]:
     return verdict
 
 
-def _land_git(*args: str) -> subprocess.CompletedProcess[str]:
+def _land_git(*args: str, wt: Path | None = None) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["git", "-C", str(LAND_WT), "-c", "core.hooksPath=/dev/null", *args],
+        ["git", "-C", str(LAND_WT if wt is None else wt), "-c", "core.hooksPath=/dev/null", *args],
         capture_output=True,
         text=True,
         check=False,
@@ -1255,24 +1325,25 @@ def _land_git(*args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def _land_worktree(tip: str) -> str:
-    """The queue's own worktree of the mirror, clean and detached at `tip`; \"\" or why not."""
-    if not (LAND_WT / ".git").exists():
-        if LAND_WT.exists():
-            shutil.rmtree(LAND_WT)
+def _land_worktree(tip: str, wt: Path | None = None) -> str:
+    """A worktree of the mirror (default the queue's own), clean and detached at `tip`; \"\" or why not."""
+    wt = LAND_WT if wt is None else wt
+    if not (wt / ".git").exists():
+        if wt.exists():
+            shutil.rmtree(wt)
         _git_bare("worktree", "prune")
-        added = _git_bare("worktree", "add", "--detach", "--force", str(LAND_WT), tip)
+        added = _git_bare("worktree", "add", "--detach", "--force", str(wt), tip)
         if added.returncode != 0:
             return f"git worktree add failed: {added.stderr.strip()}"
-    _land_git("rebase", "--abort")
+    _land_git("rebase", "--abort", wt=wt)
     for args in (("reset", "--hard", "-q"), ("clean", "-fdxq"), ("checkout", "-q", "--detach", "--force", tip)):
-        res = _land_git(*args)
+        res = _land_git(*args, wt=wt)
         if res.returncode != 0:
             return f"git {' '.join(args)} failed: {res.stderr.strip()}"
     return ""
 
 
-def replay_onto_tip(sha: str, tip: str) -> dict[str, Any]:
+def replay_onto_tip(sha: str, tip: str, wt: Path | None = None, *, keep_ref: bool = True) -> dict[str, Any]:
     """The change `sha` makes, replayed onto `tip`: what landing it would make integration.
 
     The commits `sha` has and the tip lacks are replayed in order onto the tip (`git rebase
@@ -1283,18 +1354,18 @@ def replay_onto_tip(sha: str, tip: str) -> dict[str, Any]:
     """
     if adds_nothing_to(tip, sha) or sha == tip:
         return {"ok": True, "empty": True, "candidate": tip, "replayed": 0}
-    why = _land_worktree(tip)
+    why = _land_worktree(tip, wt)
     if why:
         return {"ok": False, "error": why}
     base = _git_bare("merge-base", tip, sha).stdout.strip()
     if not base:
         return {"ok": False, "error": f"{sha[:12]} shares no history with integration"}
-    rebased = _land_git("rebase", "--onto", tip, base, sha)
+    rebased = _land_git("rebase", "--onto", tip, base, sha, wt=wt)
     if rebased.returncode != 0:
-        conflicted = [f for f in _land_git("diff", "--name-only", "--diff-filter=U").stdout.splitlines() if f]
-        stopped_at = _land_git("rev-parse", "--verify", "-q", "REBASE_HEAD").stdout.strip()
-        subject = _land_git("log", "-1", "--format=%s", stopped_at).stdout.strip() if stopped_at else ""
-        _land_git("rebase", "--abort")
+        conflicted = [f for f in _land_git("diff", "--name-only", "--diff-filter=U", wt=wt).stdout.splitlines() if f]
+        stopped_at = _land_git("rev-parse", "--verify", "-q", "REBASE_HEAD", wt=wt).stdout.strip()
+        subject = _land_git("log", "-1", "--format=%s", stopped_at, wt=wt).stdout.strip() if stopped_at else ""
+        _land_git("rebase", "--abort", wt=wt)
         return {
             "ok": False,
             "conflict": conflicted,
@@ -1302,12 +1373,13 @@ def replay_onto_tip(sha: str, tip: str) -> dict[str, Any]:
             "at_subject": subject,
             "error": rebased.stderr.strip()[-2000:] if not conflicted else "",
         }
-    candidate = _land_git("rev-parse", "HEAD").stdout.strip()
+    candidate = _land_git("rev-parse", "HEAD", wt=wt).stdout.strip()
     if candidate == tip:
         return {"ok": True, "empty": True, "candidate": tip, "replayed": 0}
-    count = _land_git("rev-list", "--count", f"{tip}..{candidate}").stdout.strip()
+    count = _land_git("rev-list", "--count", f"{tip}..{candidate}", wt=wt).stdout.strip()
     # A ref keeps the candidate alive and lets the CI checkout fetch it (refs/ci/*).
-    _git_bare("update-ref", f"refs/ci/land/{candidate}", candidate)
+    if keep_ref:
+        _git_bare("update-ref", f"refs/ci/land/{candidate}", candidate)
     return {"ok": True, "empty": False, "candidate": candidate, "replayed": int(count or 0)}
 
 
@@ -1847,6 +1919,171 @@ def verdict_mode_key(job: dict[str, Any]) -> str:
     return mode
 
 
+def changed_paths(sha: str, tip: str) -> list[str]:
+    """The files the change `sha` makes, from where its history meets `tip`."""
+    base = _git_bare("merge-base", tip, sha).stdout.strip()
+    if not base:
+        return []
+    res = _git_bare("diff", "--name-only", base, sha)
+    return [p for p in res.stdout.splitlines() if p] if res.returncode == 0 else []
+
+
+def touches_formal(paths: list[str]) -> bool:
+    return any(p.startswith(FORMAL_PATHS) for p in paths)
+
+
+def _prewarm_record_path(sha: str, tip: str) -> Path:
+    return PREWARM_DIR / f"{sha}-{tip[:12]}.json"
+
+
+def prewarm_candidates(tip: str) -> list[dict[str, Any]]:
+    """Queued changes not yet pre-warmed on `tip`, in the order the runner will take them: not
+    held, and not in the job the runner holds now (its gate runs the formal step itself)."""
+    active: set[str] = set()
+    if IN_PROGRESS_DIR.is_dir():
+        for p in IN_PROGRESS_DIR.glob("*.json"):
+            try:
+                active.add(str(json.loads(p.read_text(encoding="utf-8")).get("sha", "")))
+            except (OSError, json.JSONDecodeError):
+                continue
+    rows: list[tuple[tuple[int, int, str, str], dict[str, Any]]] = []
+    for path, data in _read_queue():
+        if data.get("mode") not in (LAND_MODE, "release-gate", *PER_COMMIT_MODES):
+            continue
+        sha = str(data.get("sha", ""))
+        if not sha or sha in active or held_by(data) is not None:
+            continue
+        if _prewarm_record_path(sha, tip).is_file():
+            continue
+        order = (int(data.get("priority", 1)), 1, str(data.get("submitted_utc", "")), path.name)
+        rows.append((order, data))
+    rows.sort(key=lambda row: row[0])
+    return [data for _, data in rows]
+
+
+def _ci_checks_report(log_path: Path) -> dict[str, Any]:
+    """The extraction's receipt hit and the formal timings from `xtask ci-checks`' JSON report."""
+    try:
+        raw = log_path.read_text(encoding="utf-8", errors="replace")
+        report = json.loads(raw[raw.index("{\n"):])
+    except (OSError, ValueError):
+        return {}
+    return {
+        "extraction_receipt_hit": (report.get("exact_model") or {}).get("receipt_hit"),
+        "timings_ms": report.get("timings_ms"),
+    }
+
+
+def prewarm_one(job: dict[str, Any], tip: str) -> dict[str, Any]:
+    """Run the formal step of the tree the gate of `job` will check, if the change alters the
+    extraction's inputs or the extracted model; record what was done under (change, tip)."""
+    sha = str(job["sha"])
+    t0 = monotonic_ms()
+    record: dict[str, Any] = {"sha": sha, "tip": tip, "mode": job.get("mode"), "started_utc": utc_now()}
+    record_path = _prewarm_record_path(sha, tip)
+    PREWARM_DIR.mkdir(parents=True, exist_ok=True)
+    if not touches_formal(changed_paths(sha, tip)):
+        record.update(prewarmed=False, reason="leaves the extraction's inputs and the extracted model as the tip has them")
+        atomic_write_json(record_path, record)
+        return record
+    if job.get("mode") == "release-gate":
+        # A release gate checks the commit itself, not the commit replayed onto the tip.
+        why = _land_worktree(sha, PREWARM_WT)
+        tree = sha
+    else:
+        replay = replay_onto_tip(sha, tip, PREWARM_WT, keep_ref=False)
+        why = "" if replay.get("ok") else "does not replay onto the tip"
+        tree = str(replay.get("candidate", ""))
+    if why:
+        record.update(prewarmed=False, reason=why)
+        atomic_write_json(record_path, record)
+        return record
+    ensure_ssd_work_and_ram_lake(PREWARM_WT)
+    lake_build = select_lake_build_dir(PREWARM_WT, FAST_LAKE_BUILDS)
+    path_env = build_tool_path()
+    _, rustflags = base_rustflags(PREWARM_WT, path_env)
+    tmp_dir = SHM_ROOT / f"prewarm-{sha[:12]}-{os.getpid()}"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    cpus = os.cpu_count() or 4
+    env = base_env(
+        PREWARM_WT,
+        PREWARM_TARGET,
+        tmp_dir,
+        rustflags,
+        use_sccache=False,
+        incremental=False,
+        build_jobs=max(2, cpus // 3),
+        lean_threads=max(2, cpus // 3),
+    )
+    log_path = LOGS_ROOT / "prewarm" / f"{sha[:12]}-{tip[:12]}.log"
+    try:
+        step = run_step(
+            ["nice", "-n", str(PREWARM_NICE), "cargo", "run", "--release", "--locked", "--offline", "-p", "xtask", "--", "ci-checks"],
+            cwd=PREWARM_WT / "rust",
+            env=env,
+            log_path=log_path,
+        )
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    record.update(
+        prewarmed=step["exit_code"] == 0,
+        tree=tree,
+        exit_code=step["exit_code"],
+        elapsed_ms=monotonic_ms() - t0,
+        lake_build=lake_build,
+        log=str(log_path),
+        finished_utc=utc_now(),
+        **_ci_checks_report(log_path),
+    )
+    atomic_write_json(record_path, record)
+    return record
+
+
+def prewarm_main() -> int:
+    """Pre-warm every queued change in queue order, one at a time, until none is left; exit at
+    once if another pre-warm runs. The queue is read again after each, since the tip and the
+    queue move while one runs."""
+    PREWARM_DIR.mkdir(parents=True, exist_ok=True)
+    while True:
+        lock_file = PREWARM_LOCK.open("a", encoding="utf-8")
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            lock_file.close()
+            return 0
+        try:
+            while True:
+                tip = integration_tip()
+                pending = prewarm_candidates(tip) if tip else []
+                if not pending:
+                    break
+                record = prewarm_one(pending[0], tip)
+                print(json.dumps({"prewarm": {k: record.get(k) for k in ("sha", "tip", "prewarmed", "reason", "exit_code", "elapsed_ms", "extraction_receipt_hit")}}, sort_keys=True), flush=True)
+        finally:
+            lock_file.close()
+        # A job queued after the last read, whose own spawn found this pre-warm holding the lock.
+        tip = integration_tip()
+        if not (tip and prewarm_candidates(tip)):
+            return 0
+
+
+def spawn_prewarm() -> None:
+    """Start the pre-warm in the background, detached; it exits at once if one already runs."""
+    if os.environ.get("SEMARB_CI_PREWARM", "1") == "0" or not REPO_BARE.is_dir():
+        return
+    log = LOGS_ROOT / "prewarm" / "prewarm.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with log.open("a", encoding="utf-8") as out:
+        subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "prewarm"],
+            stdin=subprocess.DEVNULL,
+            stdout=out,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            cwd=str(CI_ROOT),
+        )
+
+
 def daemon_loop(idle_exit_s: int) -> int:
     CI_ROOT.mkdir(parents=True, exist_ok=True)
     IN_PROGRESS_DIR.mkdir(parents=True, exist_ok=True)
@@ -1919,6 +2156,8 @@ def daemon_loop(idle_exit_s: int) -> int:
                 ACTIVE_JOB,
                 {"sha": sha, "mode": mode_key, "started_utc": utc_now(), "pid": os.getpid()},
             )
+            # What waits behind this job gets its formal step done meanwhile.
+            spawn_prewarm()
             if mode_key == LAND_MODE:
                 run_land_batch([data for _, data in batch])
             elif mode_key in PER_COMMIT_MODES:
@@ -1975,6 +2214,7 @@ def main(argv: list[str] | None = None) -> int:
     p_unhold = sub.add_parser("unhold", help="Release a hold")
     p_unhold.add_argument("key")
     sub.add_parser("queue", help="The queue in the order the runner takes it, with holds")
+    sub.add_parser("prewarm", help="Run the formal step of queued changes ahead of their gates")
 
     p_run = sub.add_parser("run-now", help="Run one SHA directly under the runner lock")
     p_run.add_argument("sha")
@@ -1983,6 +2223,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.cmd == "daemon":
         return daemon_loop(args.idle_exit)
+    if args.cmd == "prewarm":
+        return prewarm_main()
 
     if args.cmd == "run-now":
         CI_ROOT.mkdir(parents=True, exist_ok=True)
@@ -2008,7 +2250,10 @@ def main(argv: list[str] | None = None) -> int:
             "submitted_by": args.by,
             "submitted_utc": utc_now(),
         }
-        print(json.dumps(enqueue_job(job_payload)))
+        queued = enqueue_job(job_payload)
+        print(json.dumps(queued))
+        if queued.get("state") == "queued":
+            spawn_prewarm()
         return 0
 
     if args.cmd == "hold":
