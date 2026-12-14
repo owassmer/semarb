@@ -164,6 +164,99 @@ fn analyze(e: &ValueExpr, free: &str, bound: &Bindings) -> Result<Pieces, String
     Ok(Pieces { knots, lines })
 }
 
+/// Where an input lies among a set of expressions' knots: on knot `i`, or inside the interval
+/// below knot `i` (the last interval is above every knot).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    Knot(usize),
+    Inside(usize),
+}
+
+/// Several expressions of one input, split into the intervals between their knots, with whether
+/// every one of them is constant inside each interval. Inside such an interval each expression
+/// takes one value, so anything computed from them alone at one input there holds at every input
+/// there; at a knot nothing is assumed.
+pub struct Cells {
+    knots: Vec<Q>,
+    constant: Vec<bool>,
+}
+
+impl Cells {
+    /// The cells of these expressions; where one of them does not split into affine pieces, one
+    /// cell that is never constant, so everything is computed at every input.
+    pub fn of(expressions: &[&ValueExpr], free: &str) -> Self {
+        let bound = Bindings::new();
+        let parts = match expressions
+            .iter()
+            .map(|e| analyze(e, free, &bound))
+            .collect::<Result<Vec<_>, _>>()
+        {
+            Ok(parts) => parts,
+            Err(_) => {
+                return Self {
+                    knots: Vec::new(),
+                    constant: vec![false],
+                }
+            }
+        };
+        let knots = merge(&parts);
+        let constant = intervals(&knots)
+            .map(|(l, h)| {
+                let [x, _] = probes(l, h);
+                parts.iter().all(|p| p.at(&x).gradient.is_zero())
+            })
+            .collect();
+        Self { knots, constant }
+    }
+
+    pub fn place(&self, x: &Q) -> Place {
+        match self.knots.binary_search_by(|k| order(k, x)) {
+            Ok(i) => Place::Knot(i),
+            Err(i) => Place::Inside(i),
+        }
+    }
+
+    /// Whether every expression is constant inside interval `i`.
+    pub fn constant(&self, i: usize) -> bool {
+        self.constant.get(i).is_some_and(|c| *c)
+    }
+
+    pub fn intervals(&self) -> usize {
+        self.constant.len()
+    }
+}
+
+/// The inputs a finite distinguishing set visits, without evaluating anything at them: each
+/// knot of the expressions (`true`) and two interior points of every interval between them.
+pub fn worlds(expressions: &[Statement], free: &str, bound: &Bindings) -> Result<Vec<(Q, bool)>, String> {
+    if expressions.is_empty() || free.is_empty() || bound.contains_key(free) {
+        return Err("empty test or fixed axis".into());
+    }
+    let mut parts = vec![];
+    for s in expressions {
+        match s {
+            Statement::Value(e) | Statement::Predicate(e) | Statement::Definition(_, e) => {
+                parts.push(analyze(e, free, bound)?)
+            }
+            Statement::Award { when, amount } => {
+                parts.push(analyze(when, free, bound)?);
+                parts.push(analyze(amount, free, bound)?);
+            }
+        }
+    }
+    let knots = merge(&parts);
+    let mut out = Vec::new();
+    for (l, h) in intervals(&knots) {
+        for x in probes(l, h) {
+            out.push((x, false));
+        }
+        if let Some(k) = h {
+            out.push((k.clone(), true));
+        }
+    }
+    Ok(out)
+}
+
 pub struct Witness {
     pub input: Q,
     pub boundary: bool,

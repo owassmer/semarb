@@ -969,14 +969,23 @@ pub type GroupRow = Vec<Vec<NormativeOutcome>>;
 /// same one for all of them, and groups choose independently. No strike grid and no finite tail is
 /// assumed, so the rows are exactly those some value of the observation and some choice of
 /// programs realize.
+/// One group's programs, each bound for each of its members, with the cells of what it reads.
+type GroupBound<'a> = Vec<Vec<(Bound<'a>, cells::Cells)>>;
+
 pub fn joint_rows(groups: &[Group<'_>]) -> Result<Result<Vec<GroupRow>, Unlowered>, String> {
     let stated = port_name(Port::Stated);
     let mut statements = Vec::new();
+    // Each group's programs, for each of its members: the program bound for the member, and the
+    // cells of its expressions over the observation.
+    let mut bound: Vec<GroupBound<'_>> = Vec::with_capacity(groups.len());
     for g in groups {
-        for m in &g.members {
-            let table = ports(m.slots);
-            let written = written_slots(m.fixed, m.slots);
-            for p in &g.programs {
+        let mut programs: GroupBound<'_> = Vec::with_capacity(g.programs.len());
+        for p in &g.programs {
+            let mut members = Vec::with_capacity(g.members.len());
+            for m in &g.members {
+                let table = ports(m.slots);
+                let written = written_slots(m.fixed, m.slots);
+                let mut own: Vec<ValueExpr> = Vec::new();
                 for f in &p.flows {
                     let when = match over_observation(&f.when, &table, &written) {
                         Ok(e) => e,
@@ -986,20 +995,28 @@ pub fn joint_rows(groups: &[Group<'_>]) -> Result<Result<Vec<GroupRow>, Unlowere
                         Ok(e) => e,
                         Err(why) => return Ok(Err(why)),
                     };
+                    own.push(when.clone());
+                    own.push(amount.clone());
                     statements.push(Statement::Award { when, amount });
                 }
                 for r in &p.requirements {
-                    if let Err(why) = over_observation(&r.when, &table, &written) {
-                        return Ok(Err(why));
+                    match over_observation(&r.when, &table, &written) {
+                        Ok(e) => own.push(e),
+                        Err(why) => return Ok(Err(why)),
                     }
                 }
+                let refs: Vec<&ValueExpr> = own.iter().collect();
+                let pieces = cells::Cells::of(&refs, &stated);
+                members.push((bind(p, m), pieces));
             }
+            programs.push(members);
         }
+        bound.push(programs);
     }
     if statements.is_empty() {
         return Ok(Err(Unlowered::NotPiecewise("no award".into())));
     }
-    let worlds = match cells::distinguish(&statements, &stated, &Bindings::new()) {
+    let worlds = match cells::worlds(&statements, &stated, &Bindings::new()) {
         Ok(w) => w,
         Err(why) => return Ok(Err(Unlowered::NotPiecewise(why))),
     };
@@ -1015,30 +1032,53 @@ pub fn joint_rows(groups: &[Group<'_>]) -> Result<Result<Vec<GroupRow>, Unlowere
             }
         }
     };
-    let mut found: BTreeSet<Vec<Vec<usize>>> = BTreeSet::new();
-    let mut order: Vec<Vec<Vec<usize>>> = Vec::new();
-    // Each group's programs bound for each of its members, once for every world.
-    let bound: Vec<Vec<Vec<Bound<'_>>>> = groups
+    // What a member's program paid inside each interval of its own cells where every expression
+    // it reads is constant: found once, and the same at every world inside that interval.
+    let mut paid_inside: Vec<Vec<Vec<Vec<Option<usize>>>>> = bound
         .iter()
-        .map(|g| {
-            g.programs
+        .map(|programs| {
+            programs
                 .iter()
-                .map(|p| g.members.iter().map(|m| bind(p, m)).collect())
+                .map(|members| {
+                    members
+                        .iter()
+                        .map(|(_, pieces)| vec![None; pieces.intervals()])
+                        .collect()
+                })
                 .collect()
         })
         .collect();
-    for world in worlds {
+    let mut found: BTreeSet<Vec<Vec<usize>>> = BTreeSet::new();
+    let mut order: Vec<Vec<Vec<usize>>> = Vec::new();
+    for (x, _) in worlds {
         let mut partial: Vec<Vec<Vec<usize>>> = vec![Vec::new()];
-        for programs in &bound {
+        for (g, programs) in bound.iter().enumerate() {
             let mut options: Vec<Vec<usize>> = Vec::new();
             let mut seen: BTreeSet<Vec<usize>> = BTreeSet::new();
-            for members in programs {
+            for (p, members) in programs.iter().enumerate() {
                 let mut paid = Vec::with_capacity(members.len());
-                for m in members {
-                    match pay(m, &world.input)? {
-                        Ok(o) => paid.push(place(o)),
-                        Err(why) => return Ok(Err(why)),
-                    }
+                for (m, (b, pieces)) in members.iter().enumerate() {
+                    let inside = match pieces.place(&x) {
+                        cells::Place::Inside(i) if pieces.constant(i) => Some(i),
+                        cells::Place::Inside(_) | cells::Place::Knot(_) => None,
+                    };
+                    let known = inside.and_then(|i| paid_inside[g][p][m].get(i).copied().flatten());
+                    let at = match known {
+                        Some(at) => at,
+                        None => {
+                            let at = match pay(b, &x)? {
+                                Ok(o) => place(o),
+                                Err(why) => return Ok(Err(why)),
+                            };
+                            if let Some(i) = inside {
+                                if let Some(slot) = paid_inside[g][p][m].get_mut(i) {
+                                    *slot = Some(at);
+                                }
+                            }
+                            at
+                        }
+                    };
+                    paid.push(at);
                 }
                 if seen.insert(paid.clone()) {
                     options.push(paid);
