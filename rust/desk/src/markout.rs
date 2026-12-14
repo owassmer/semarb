@@ -253,6 +253,15 @@ struct Depth {
     bids: Arc<[BookLevel]>,
     asks: Arc<[BookLevel]>,
 }
+impl Default for Depth {
+    fn default() -> Self {
+        Self {
+            seq: 0,
+            bids: Arc::from([]),
+            asks: Arc::from([]),
+        }
+    }
+}
 impl Depth {
     fn at(book: &SocketBook) -> Self {
         Self {
@@ -686,6 +695,9 @@ impl Window {
             let slot = (Limit(trial.action.limit.clone()), serial);
             self.bids.remove(&slot);
             self.offers.remove(&slot);
+        }
+        if self.trials.is_empty() {
+            self.depth = Depth::default();
         }
     }
 }
@@ -2130,6 +2142,12 @@ impl Fold {
             return;
         }
         if view.payout_fix(listing).is_some() {
+            if w.trials.is_empty() {
+                self.windows.remove(key);
+                self.last.remove(key);
+            } else {
+                w.depth = Depth::default();
+            }
             return;
         }
         if !self.overlapping && w.trials.values().any(|trial| !trial.own) {
@@ -2137,6 +2155,15 @@ impl Fold {
         }
         if let Err(reason) = self.launch(folded, t, listing, book_cut, extent, key, out) {
             *self.refusals.entry(reason).or_default() += 1;
+        }
+        if let Some(w) = self.windows.get_mut(key) {
+            if w.trials.is_empty() {
+                if w.cached_terms.is_none() {
+                    self.windows.remove(key);
+                } else {
+                    w.depth = Depth::default();
+                }
+            }
         }
     }
 
@@ -2179,7 +2206,16 @@ impl Fold {
                     .map(|(key, _)| key.clone())
                     .collect::<Vec<_>>();
                 for key in keys {
-                    self.censor(&key, t.cut, &mut out)
+                    self.censor(&key, t.cut, &mut out);
+                    if let Some(w) = self.windows.get_mut(&key) {
+                        if w.trials.is_empty() {
+                            if w.cached_terms.is_none() {
+                                self.windows.remove(&key);
+                            } else {
+                                w.depth = Depth::default();
+                            }
+                        }
+                    }
                 }
                 // A retired stream may have carried the origin's prints. Rests
                 // still waiting on that origin are no longer observed.
@@ -2236,7 +2272,16 @@ impl Fold {
                     .get(&key)
                     .is_some_and(|w| w.stream == *stream_id && w.extent == *extent)
                 {
-                    self.censor(&key, t.cut, &mut out)
+                    self.censor(&key, t.cut, &mut out);
+                    if let Some(w) = self.windows.get_mut(&key) {
+                        if w.trials.is_empty() {
+                            if w.cached_terms.is_none() {
+                                self.windows.remove(&key);
+                            } else {
+                                w.depth = Depth::default();
+                            }
+                        }
+                    }
                 }
             }
             let Some(event) = op.event() else { continue };

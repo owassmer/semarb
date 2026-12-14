@@ -100,6 +100,23 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+fn current_rss_mib() -> u64 {
+    let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+        return 0;
+    };
+    for line in status.lines() {
+        if let Some(("VmRSS", rest)) = line.split_once(':') {
+            if let Some(token) = rest.split_whitespace().next() {
+                if let Ok(kb) = token.parse::<u64>() {
+                    // classified(wire_fact): KiB in one MiB
+                    return kb / 1024;
+                }
+            }
+        }
+    }
+    0
+}
+
 /// What the desk's earlier decisions say of its capital: each established `(origin, account)`
 /// pool's opening total numeraire equity (liquid cash plus held-position principal basis) and the
 /// earliest time, so a second venue completing its opening walk or unwinding existing inventory
@@ -242,13 +259,41 @@ fn ratio(q: &Q) -> String {
     format_ratio(q)
 }
 
+/// Borrowed view of `Evidence` so `live()` and `shadow()` decide with zero deep-clones of
+/// `LoweredJointRelation` (40k+ factors), `Fills`, and `Rewards`.
+struct EvidenceRef<'a> {
+    cut: u64,
+    gaps: &'a [(u64, u64)],
+    lowered: &'a LoweredJointRelation,
+    census: Value,
+    obs: &'a ObservationHead,
+    fills: &'a Fills,
+    rewards: &'a Rewards,
+    digest: [u8; 32],
+}
+
+impl Evidence {
+    fn as_ref(&self) -> EvidenceRef<'_> {
+        EvidenceRef {
+            cut: self.cut,
+            gaps: &self.gaps,
+            lowered: &self.lowered,
+            census: self.census.clone(),
+            obs: &self.obs,
+            fills: &self.fills,
+            rewards: &self.rewards,
+            digest: self.digest,
+        }
+    }
+}
+
 /// The decision at the view's cut: a pure function of the view, the chain and the ledger. `None`
 /// where no pool is funded: there is nothing to decide with.
 #[allow(clippy::too_many_arguments)]
 fn decide_at(
     view: &Folded,
     compiler: &mut Compiler,
-    evidence: &Evidence,
+    evidence: EvidenceRef<'_>,
     kinds: &mut BTreeMap<String, u64>,
     chain: [u8; 32],
     ledger: &Ledger,
@@ -258,7 +303,7 @@ fn decide_at(
     if evidence.cut > cut {
         return Err("evidence read past the decision's cut".into());
     }
-    let (lowered, fills, rewards) = (&evidence.lowered, &evidence.fills, &evidence.rewards);
+    let (lowered, fills, rewards) = (evidence.lowered, evidence.fills, evidence.rewards);
     let now = view.current_utc().ok_or("the view has no clock")?;
     let at_ns = now.ticks_ns().to_q();
     let bankroll = BankrollState::from_view(view, compiler, numeraire())?;
@@ -856,54 +901,79 @@ impl Tally {
         Ok(())
     }
 
-    fn evidence(&mut self) -> Result<Evidence, String> {
-        let lowered = match &mut self.kept {
+    fn refresh_lowered(&mut self) -> Result<(), String> {
+        match &mut self.kept {
             Some(kept) => {
                 let (scope, changed) = self.one.take_changed()?;
                 if !scope.is_empty() {
                     kept.replace(&scope, changed);
                 }
                 self.one.state_current(kept);
-                clone_lowered(kept)
             }
             None => {
                 let lowered = self.one.lowered()?;
                 self.one.track_changes();
-                let copy = clone_lowered(&lowered);
                 self.kept = Some(lowered);
-                copy
             }
-        };
+        }
+        Ok(())
+    }
+
+    fn evidence_metadata(&self) -> (Value, [u8; 32]) {
         let census = self.one.census();
-        let obs = self.obs.snapshot();
-        let fills = self.fills.counts();
-        let rewards = self.rewards.counts();
         let mut h = Sha256::new();
-        h.update(obs.digest());
-        h.update(fills.digest());
-        h.update(rewards.digest());
+        h.update(self.obs.digest());
+        h.update(self.fills.digest());
+        h.update(self.rewards.digest());
+        let census_json = json!({
+            "listings": census.listings,
+            "unread": census.unread,
+            "determinations": census.determinations,
+            "trials": census.trials,
+            "untried": census.untried,
+            "constructions": census.constructions,
+            "explained_constructions": census.explained_constructions,
+            "unexplained_constructions": census.unexplained_constructions,
+            "readings": census.readings,
+            "without_program": census.without_program,
+            "unexplained": census.unexplained,
+            "refuted_kinds": census.refuted_kinds,
+        });
+        (census_json, h.finalize().into())
+    }
+
+    /// Borrow the current evidence with zero cloning of `LoweredJointRelation`, `Fills`, or
+    /// `Rewards` (used by inline `live()` and `shadow()`).
+    fn borrow_evidence(&mut self) -> Result<EvidenceRef<'_>, String> {
+        self.refresh_lowered()?;
+        let (census, digest) = self.evidence_metadata();
+        let lowered = self.kept.as_ref().ok_or("missing lowered relation")?;
+        Ok(EvidenceRef {
+            cut: self.cut,
+            gaps: &self.gaps,
+            lowered,
+            census,
+            obs: &self.obs,
+            fills: &self.fills,
+            rewards: &self.rewards,
+            digest,
+        })
+    }
+
+    /// Owned snapshot of evidence (used by `replay()` when a recorded decision cites an earlier cut).
+    fn evidence(&mut self) -> Result<Evidence, String> {
+        self.refresh_lowered()?;
+        let (census, digest) = self.evidence_metadata();
+        let lowered = clone_lowered(self.kept.as_ref().ok_or("missing lowered relation")?);
         Ok(Evidence {
             cut: self.cut,
             gaps: self.gaps.clone(),
             lowered,
-            census: json!({
-                "listings": census.listings,
-                "unread": census.unread,
-                "determinations": census.determinations,
-                "trials": census.trials,
-                "untried": census.untried,
-                "constructions": census.constructions,
-                "explained_constructions": census.explained_constructions,
-                "unexplained_constructions": census.unexplained_constructions,
-                "readings": census.readings,
-                "without_program": census.without_program,
-                "unexplained": census.unexplained,
-                "refuted_kinds": census.refuted_kinds,
-            }),
-            obs,
-            fills,
-            rewards,
-            digest: h.finalize().into(),
+            census,
+            obs: self.obs.snapshot(),
+            fills: self.fills.counts(),
+            rewards: self.rewards.counts(),
+            digest,
         })
     }
 }
@@ -1294,11 +1364,11 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                     )
                     .ok_or("the deadline does not fit the clock")?;
                 let cut = follower.view().cut_u64();
-                let result = tally.evidence().and_then(|evidence| {
+                let result = tally.borrow_evidence().and_then(|evidence| {
                     decide_at(
                         follower.folded(),
                         &mut compiler,
-                        &evidence,
+                        evidence,
                         &mut kinds,
                         at_chain,
                         &ledger,
@@ -1394,8 +1464,9 @@ fn shadow(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         spent[1] += t1.elapsed();
         // Progress at each power-of-two record, as a line of its own on standard error.
         if env.seq.0.is_power_of_two() {
+            let rss_mb = current_rss_mib();
             eprintln!(
-                "decide shadow: record {} folded in {:.0} s (view {:.0}, tally {:.0}), {decided} decisions",
+                "decide shadow: record {} folded in {:.0} s (view {:.0}, tally {:.0}), {decided} decisions, rss={rss_mb} MiB",
                 env.seq.0,
                 began.elapsed().as_secs_f64(),
                 spent[0].as_secs_f64(),
@@ -1418,8 +1489,8 @@ fn shadow(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         }
         let started = Instant::now();
         let chain: [u8; 32] = Sha256::digest(env.seq.0.to_le_bytes()).into();
-        let made = match tally.evidence() {
-            Ok(evidence) => decide_at(view, &mut compiler, &evidence, &mut kinds, chain, &ledger, 0),
+        let made = match tally.borrow_evidence() {
+            Ok(evidence) => decide_at(view, &mut compiler, evidence, &mut kinds, chain, &ledger, 0),
             Err(reason) => Err(reason),
         };
         let line = match made {
@@ -1529,7 +1600,7 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             if evidence.gaps != *stated || hex(&evidence.digest) != *counts {
                 return Err(format!("the evidence the decision at {cut} cites is not the tape's count"));
             }
-            let made = decide_at(fold.folded(), &mut compiler, evidence, &mut kinds, chain, &ledger, 0)?
+            let made = decide_at(fold.folded(), &mut compiler, evidence.as_ref(), &mut kinds, chain, &ledger, 0)?
                 .ok_or_else(|| format!("a decision was recorded at cut {cut} with no funded pool"))?;
             if made.record != recorded {
                 return Err(format!("the decision recorded at cut {cut} differs from its replay"));
@@ -1831,7 +1902,7 @@ mod tests {
         let made = decide_at(
             follower.folded(),
             &mut compiler,
-            &evidence,
+            evidence.as_ref(),
             &mut kinds,
             chain,
             &ledger,

@@ -36,8 +36,8 @@ use view::{scoped_key, Event, Folded, Key, View};
 const JOINT_BOUNDS_PER_KIND: u64 = 5;
 // classified(measured_machine): predictable power-of-two size floors span 2^-10 (~0.001) to 2^20 (1,048,576) lots
 const MIN_SIZE_OCTAVE: i32 = -10;
-// classified(measured_machine): upper cap on power-of-two size floor octave (2^20 = 1,048,576 lots)
-const MAX_SIZE_OCTAVE: i32 = 20;
+// classified(measured_machine): upper cap on power-of-two size floor octave (2^30 = 1,073,741,824 lots)
+const MAX_SIZE_OCTAVE: i32 = 30;
 
 /// Exact power of two `2^k` in `Q` for `k ∈ [MIN_SIZE_OCTAVE, MAX_SIZE_OCTAVE]`.
 fn pow2_q(k: i32) -> Q {
@@ -381,10 +381,7 @@ impl Fills {
                         spread: spread(bid.as_ref(), ask.as_ref()),
                         min_size_octave: 0,
                     };
-                    let Some(need_k) = size_octave_ceil(&leg.quantity) else {
-                        refuse("fill law: larger than every order of its kind counted");
-                        continue;
-                    };
+                    let need_k = size_octave_ceil(&leg.quantity);
                     // Find the smallest predictable size bucket `k >= need_k` present (so `count.least >= 2^k >= leg.quantity`).
                     let mut chosen: Option<&Count> = None;
                     let mut any_for_base = false;
@@ -395,7 +392,9 @@ impl Fills {
                         };
                         if let Some(c) = self.kinds.get(&probe) {
                             any_for_base = true;
-                            if k >= need_k && leg.quantity.compare(&c.least) != Cmp::Greater {
+                            if need_k.is_some_and(|nk| k >= nk)
+                                && leg.quantity.compare(&c.least) != Cmp::Greater
+                            {
                                 chosen = Some(c);
                                 break;
                             }
