@@ -4,13 +4,17 @@
   "readers": {
     "rest/tickers_spot": "okx.tickers",
     "rest/tickers_swap": "okx.tickers",
-    "rest/mark_price_swap": "okx.mark_price"
+    "rest/mark_price_swap": "okx.mark_price",
+    "rest/instruments_swap": "okx.instruments",
+    "ws/v5/public": "okx.public"
   },
   "public": {
     "frames": [
+      "rest/instruments_swap",
       "rest/mark_price_swap",
       "rest/tickers_spot",
-      "rest/tickers_swap"
+      "rest/tickers_swap",
+      "ws/v5/public"
     ],
     "envelopes": {}
   },
@@ -91,11 +95,608 @@
             "pagination": { "kind": "single" },
             "every_n_cycles": 1,
             "phase_offset": 0
+          },
+          {
+            "channel": "rest/instruments_swap",
+            "path": "/api/v5/public/instruments?instType=SWAP",
+            "host_kind": "primary",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "live_discovery",
+            "pagination": { "kind": "single" },
+            "every_n_cycles": 60,
+            "phase_offset": 0,
+            "extract_symbols": { "kind": "online_products", "array_field": "data", "symbol_field": "instId", "status_field": "state", "online_value": "live", "allowed_quotes": [] }
           }
         ],
-        "ws_streams": [],
+        "ws_streams": [
+          {
+            "channel": "ws/v5/public",
+            "default_hosts": ["ws.okx.com"],
+            "server_override_key": "okx/ws/v5/public",
+            "path": "/ws/v5/public",
+            "subprotocol": null,
+            "auth_mode": "none",
+            "shards": 1,
+            "chunk_size": 100,
+            "max_symbols_per_connection": 300,
+            "grammar": {
+              "kind": "template",
+              "message": { "op": "subscribe", "args": "$topics" },
+              "fixed_topics": [
+                { "channel": "index-tickers", "instId": "BTC-USD" },
+                { "channel": "index-tickers", "instId": "BTC-USDT" },
+                { "channel": "index-tickers", "instId": "ETH-USD" },
+                { "channel": "index-tickers", "instId": "ETH-USDT" }
+              ],
+              "symbol_topics": [
+                { "channel": "books", "instId": "$symbol" },
+                { "channel": "trades", "instId": "$symbol" },
+                { "channel": "mark-price", "instId": "$symbol" },
+                { "channel": "funding-rate", "instId": "$symbol" }
+              ],
+              "keepalive": { "text": "ping", "every_secs": 25 }
+            },
+            "global_channels": [],
+            "authed_channels": [],
+            "uses_discovered_symbols": true,
+            "wait_for_symbols": false
+          }
+        ],
         "brokerage_session": null
       }
     }
-  ]
+  ],
+  "venue": "okx",
+  "records": {
+    "instrument": {
+      "declares": "listing",
+      "when": [
+        {
+          "at": "$.ctVal",
+          "not_in": [
+            ""
+          ]
+        }
+      ],
+      "subject": {
+        "at": "$.instId",
+        "registry": "okx instrument"
+      },
+      "constituting_source": {
+        "registry": "okx source",
+        "code": "okx_docs"
+      },
+      "provenance": [
+        {
+          "doc_key": "okx_docs",
+          "sha256": "a4cbe15f2c38581321ca4782893f5a93d9cd0151822ba0476ec33d4638cd0efc",
+          "file": "sources/a4cbe15f2c38581321ca4782893f5a93d9cd0151822ba0476ec33d4638cd0efc.html",
+          "from": "<h3 id='public-data-rest-api-get-instruments'>",
+          "through": "&gt; effTime"
+        }
+      ],
+      "fields": [
+        {
+          "at": "$.instType",
+          "states": "instrument type",
+          "as": {
+            "quantity": "okx instrument type"
+          }
+        },
+        {
+          "at": "$.instFamily",
+          "states": "instrument family",
+          "as": {
+            "quantity": "okx instrument family"
+          }
+        },
+        {
+          "at": "$.ctType",
+          "states": "contract type",
+          "as": {
+            "quantity": "okx contract type"
+          }
+        },
+        {
+          "at": "$.ctVal",
+          "states": "contract value",
+          "as": "decimal"
+        },
+        {
+          "at": "$.ctMult",
+          "states": "contract multiplier",
+          "as": "decimal"
+        },
+        {
+          "at": "$.ctValCcy",
+          "states": "contract value currency",
+          "as": "asset"
+        },
+        {
+          "at": "$.settleCcy",
+          "states": "settlement currency",
+          "as": "asset"
+        },
+        {
+          "at": "$.tickSz",
+          "states": "tick size",
+          "as": "decimal"
+        },
+        {
+          "at": "$.lotSz",
+          "states": "lot size",
+          "as": "decimal"
+        },
+        {
+          "at": "$.minSz",
+          "states": "minimum size",
+          "as": "decimal"
+        },
+        {
+          "at": "$.state",
+          "states": "state",
+          "as": {
+            "quantity": "okx instrument state"
+          }
+        }
+      ]
+    },
+    "book": {
+      "declares": "book",
+      "slots": {
+        "listing": {
+          "at": "$.arg.instId",
+          "as": {
+            "agreement": "okx instrument"
+          }
+        },
+        "book": {
+          "at": "$.action",
+          "as": "name",
+          "map": {
+            "snapshot": "snapshot",
+            "update": "update"
+          }
+        },
+        "extent": {
+          "value": "full",
+          "as": "name"
+        },
+        "sequence": {
+          "at": "$.data[0].seqId",
+          "as": "name"
+        },
+        "bid_price": {
+          "at": "$.data[0].bids[*][0]",
+          "as": "decimal"
+        },
+        "bid_size": {
+          "at": "$.data[0].bids[*][1]",
+          "as": "decimal"
+        },
+        "ask_price": {
+          "at": "$.data[0].asks[*][0]",
+          "as": "decimal"
+        },
+        "ask_size": {
+          "at": "$.data[0].asks[*][1]",
+          "as": "decimal"
+        },
+        "side": "none",
+        "price": "none",
+        "size": "none"
+      },
+      "provenance": [
+        {
+          "doc_key": "okx_docs",
+          "sha256": "a4cbe15f2c38581321ca4782893f5a93d9cd0151822ba0476ec33d4638cd0efc",
+          "file": "sources/a4cbe15f2c38581321ca4782893f5a93d9cd0151822ba0476ec33d4638cd0efc.html",
+          "from": "<h3 id='order-book-trading-market-data-ws-order-book-channel'>",
+          "through": "Sequence ID of the current message, implementation details below"
+        }
+      ],
+      "fields": [],
+      "withheld": [
+        "$.arg.channel",
+        "$.data[0].bids[*][2]",
+        "$.data[0].bids[*][3]",
+        "$.data[0].asks[*][2]",
+        "$.data[0].asks[*][3]",
+        "$.data[0].ts",
+        "$.data[0].checksum",
+        "$.data[0].prevSeqId"
+      ]
+    },
+    "trade": {
+      "declares": "trade",
+      "slots": {
+        "listing": {
+          "at": "$.instId",
+          "as": {
+            "agreement": "okx instrument"
+          }
+        },
+        "side": {
+          "at": "$.side",
+          "as": "name",
+          "map": {
+            "buy": "buy",
+            "sell": "sell"
+          }
+        },
+        "price": {
+          "at": "$.px",
+          "as": "decimal"
+        },
+        "quantity": {
+          "at": "$.sz",
+          "as": "decimal"
+        },
+        "id": {
+          "at": "$.tradeId",
+          "as": "name"
+        },
+        "at": {
+          "at": "$.ts",
+          "as": "unix_millis"
+        }
+      },
+      "provenance": [
+        {
+          "doc_key": "okx_docs",
+          "sha256": "a4cbe15f2c38581321ca4782893f5a93d9cd0151822ba0476ec33d4638cd0efc",
+          "file": "sources/a4cbe15f2c38581321ca4782893f5a93d9cd0151822ba0476ec33d4638cd0efc.html",
+          "from": "<h3 id='order-book-trading-market-data-ws-trades-channel'>",
+          "through": "Sequence ID of the current message."
+        }
+      ],
+      "fields": [],
+      "withheld": [
+        "$.count",
+        "$.source",
+        "$.seqId"
+      ]
+    },
+    "mark_price": {
+      "declares": "tick",
+      "when": [
+        {
+          "at": "$.markPx",
+          "not_in": [
+            ""
+          ]
+        }
+      ],
+      "slots": {
+        "publisher": {
+          "value": "okx",
+          "as": "name"
+        },
+        "measure": {
+          "value": "okx mark price",
+          "as": "name"
+        },
+        "series": {
+          "at": "$.instId",
+          "as": "name"
+        },
+        "value": {
+          "at": "$.markPx",
+          "as": "decimal"
+        },
+        "asset": "none",
+        "at": {
+          "at": "$.ts",
+          "as": "unix_millis"
+        }
+      },
+      "provenance": [
+        {
+          "doc_key": "okx_docs",
+          "sha256": "a4cbe15f2c38581321ca4782893f5a93d9cd0151822ba0476ec33d4638cd0efc",
+          "file": "sources/a4cbe15f2c38581321ca4782893f5a93d9cd0151822ba0476ec33d4638cd0efc.html",
+          "from": "<h3 id='public-data-websocket-mark-price-channel'>",
+          "through": "Instrument ID"
+        }
+      ],
+      "fields": [],
+      "withheld": [
+        "$.instType"
+      ]
+    },
+    "index_price": {
+      "declares": "tick",
+      "when": [
+        {
+          "at": "$.idxPx",
+          "not_in": [
+            ""
+          ]
+        }
+      ],
+      "slots": {
+        "publisher": {
+          "value": "okx",
+          "as": "name"
+        },
+        "measure": {
+          "value": "okx index",
+          "as": "name"
+        },
+        "series": {
+          "at": "$.instId",
+          "as": "name"
+        },
+        "value": {
+          "at": "$.idxPx",
+          "as": "decimal"
+        },
+        "asset": "none",
+        "at": {
+          "at": "$.ts",
+          "as": "unix_millis"
+        }
+      },
+      "provenance": [
+        {
+          "doc_key": "okx_docs",
+          "sha256": "a4cbe15f2c38581321ca4782893f5a93d9cd0151822ba0476ec33d4638cd0efc",
+          "file": "sources/a4cbe15f2c38581321ca4782893f5a93d9cd0151822ba0476ec33d4638cd0efc.html",
+          "from": "<h3 id='public-data-websocket-index-tickers-channel'>",
+          "through": "Open price in the UTC 8"
+        }
+      ],
+      "fields": [],
+      "withheld": [
+        "$.high24h",
+        "$.low24h",
+        "$.open24h",
+        "$.sodUtc0",
+        "$.sodUtc8"
+      ]
+    },
+    "funding_rate": {
+      "declares": "tick",
+      "when": [
+        {
+          "at": "$.fundingRate",
+          "not_in": [
+            ""
+          ]
+        }
+      ],
+      "slots": {
+        "publisher": {
+          "value": "okx",
+          "as": "name"
+        },
+        "measure": {
+          "value": "okx funding rate",
+          "as": "name"
+        },
+        "series": {
+          "at": "$.instId",
+          "as": "name"
+        },
+        "value": {
+          "at": "$.fundingRate",
+          "as": "decimal"
+        },
+        "asset": "none",
+        "at": {
+          "at": "$.ts",
+          "as": "unix_millis"
+        }
+      },
+      "provenance": [
+        {
+          "doc_key": "okx_docs",
+          "sha256": "a4cbe15f2c38581321ca4782893f5a93d9cd0151822ba0476ec33d4638cd0efc",
+          "file": "sources/a4cbe15f2c38581321ca4782893f5a93d9cd0151822ba0476ec33d4638cd0efc.html",
+          "from": "<h3 id='public-data-websocket-funding-rate-channel'>",
+          "through": "&gt; premium"
+        }
+      ],
+      "fields": [],
+      "withheld": [
+        "$.formulaType",
+        "$.fundingTime",
+        "$.impactValue",
+        "$.instType",
+        "$.interestRate",
+        "$.maxFundingRate",
+        "$.method",
+        "$.minFundingRate",
+        "$.nextFundingRate",
+        "$.nextFundingTime",
+        "$.premium",
+        "$.prevFundingTime",
+        "$.settFundingRate",
+        "$.settState"
+      ]
+    },
+    "funding_premium": {
+      "declares": "tick",
+      "when": [
+        {
+          "at": "$.premium",
+          "not_in": [
+            ""
+          ]
+        }
+      ],
+      "slots": {
+        "publisher": {
+          "value": "okx",
+          "as": "name"
+        },
+        "measure": {
+          "value": "okx funding premium",
+          "as": "name"
+        },
+        "series": {
+          "at": "$.instId",
+          "as": "name"
+        },
+        "value": {
+          "at": "$.premium",
+          "as": "decimal"
+        },
+        "asset": "none",
+        "at": {
+          "at": "$.ts",
+          "as": "unix_millis"
+        }
+      },
+      "provenance": [
+        {
+          "doc_key": "okx_docs",
+          "sha256": "a4cbe15f2c38581321ca4782893f5a93d9cd0151822ba0476ec33d4638cd0efc",
+          "file": "sources/a4cbe15f2c38581321ca4782893f5a93d9cd0151822ba0476ec33d4638cd0efc.html",
+          "from": "<h3 id='public-data-websocket-funding-rate-channel'>",
+          "through": "&gt; premium"
+        }
+      ],
+      "fields": [],
+      "withheld": [
+        "$.formulaType",
+        "$.fundingRate",
+        "$.fundingTime",
+        "$.impactValue",
+        "$.instType",
+        "$.interestRate",
+        "$.maxFundingRate",
+        "$.method",
+        "$.minFundingRate",
+        "$.nextFundingRate",
+        "$.nextFundingTime",
+        "$.prevFundingTime",
+        "$.settFundingRate",
+        "$.settState"
+      ]
+    }
+  },
+  "messages": {
+    "okx.instruments": {
+      "provenance": [
+        {
+          "doc_key": "okx_docs",
+          "sha256": "a4cbe15f2c38581321ca4782893f5a93d9cd0151822ba0476ec33d4638cd0efc",
+          "file": "sources/a4cbe15f2c38581321ca4782893f5a93d9cd0151822ba0476ec33d4638cd0efc.html",
+          "from": "<h3 id='public-data-rest-api-get-instruments'>",
+          "through": "&gt; effTime"
+        }
+      ],
+      "places": [
+        {
+          "each": "$.data[*]",
+          "record": "instrument"
+        }
+      ]
+    },
+    "okx.public": {
+      "provenance": [
+        {
+          "doc_key": "okx_docs",
+          "sha256": "a4cbe15f2c38581321ca4782893f5a93d9cd0151822ba0476ec33d4638cd0efc",
+          "file": "sources/a4cbe15f2c38581321ca4782893f5a93d9cd0151822ba0476ec33d4638cd0efc.html",
+          "from": "<h3 id='order-book-trading-market-data-ws-order-book-channel'>",
+          "through": "Sequence ID of the current message, implementation details below"
+        },
+        {
+          "doc_key": "okx_docs",
+          "sha256": "a4cbe15f2c38581321ca4782893f5a93d9cd0151822ba0476ec33d4638cd0efc",
+          "file": "sources/a4cbe15f2c38581321ca4782893f5a93d9cd0151822ba0476ec33d4638cd0efc.html",
+          "from": "<h3 id='order-book-trading-market-data-ws-trades-channel'>",
+          "through": "Sequence ID of the current message."
+        },
+        {
+          "doc_key": "okx_docs",
+          "sha256": "a4cbe15f2c38581321ca4782893f5a93d9cd0151822ba0476ec33d4638cd0efc",
+          "file": "sources/a4cbe15f2c38581321ca4782893f5a93d9cd0151822ba0476ec33d4638cd0efc.html",
+          "from": "<h3 id='public-data-websocket-mark-price-channel'>",
+          "through": "Instrument ID"
+        },
+        {
+          "doc_key": "okx_docs",
+          "sha256": "a4cbe15f2c38581321ca4782893f5a93d9cd0151822ba0476ec33d4638cd0efc",
+          "file": "sources/a4cbe15f2c38581321ca4782893f5a93d9cd0151822ba0476ec33d4638cd0efc.html",
+          "from": "<h3 id='public-data-websocket-index-tickers-channel'>",
+          "through": "Open price in the UTC 8"
+        },
+        {
+          "doc_key": "okx_docs",
+          "sha256": "a4cbe15f2c38581321ca4782893f5a93d9cd0151822ba0476ec33d4638cd0efc",
+          "file": "sources/a4cbe15f2c38581321ca4782893f5a93d9cd0151822ba0476ec33d4638cd0efc.html",
+          "from": "<h3 id='public-data-websocket-funding-rate-channel'>",
+          "through": "&gt; premium"
+        }
+      ],
+      "dispatch": {
+        "at": "$.arg.channel",
+        "cut": ".",
+        "token": 0,
+        "absent": "states nothing"
+      },
+      "session": {
+        "at": "$.event",
+        "in": [
+          "subscribe",
+          "unsubscribe",
+          "error",
+          "notice",
+          "channel-conn-count",
+          "channel-conn-count-error"
+        ]
+      },
+      "literals": [
+        "pong"
+      ],
+      "places": [
+        {
+          "each": "$",
+          "record": "book",
+          "on": [
+            "books"
+          ]
+        },
+        {
+          "each": "$.data[*]",
+          "record": "trade",
+          "on": [
+            "trades"
+          ]
+        },
+        {
+          "each": "$.data[*]",
+          "record": "mark_price",
+          "on": [
+            "mark-price"
+          ]
+        },
+        {
+          "each": "$.data[*]",
+          "record": "index_price",
+          "on": [
+            "index-tickers"
+          ]
+        },
+        {
+          "each": "$.data[*]",
+          "record": "funding_rate",
+          "on": [
+            "funding-rate"
+          ]
+        },
+        {
+          "each": "$.data[*]",
+          "record": "funding_premium",
+          "on": [
+            "funding-rate"
+          ]
+        }
+      ]
+    }
+  }
 }
