@@ -7,16 +7,20 @@
 //! order's admission, a forecast's books, a walk closing the RFQs it did not list) waits until
 //! the lane holds every step before the cut it reads at, then borrows the lane's market for the
 //! read: it reads the market the fold would have held there, exactly.
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
 use view::encoding::Encoded;
 use view::{Folded, Lane, Market, Transition, View};
+
+use crate::guards::GuardBook;
 
 /// The lane's market and how far it has applied, shared by the thread that applies it and the
 /// fold that borrows it.
 pub struct MarketLane {
     held: Mutex<Held>,
     applied: Condvar,
+    /// The resting orders' guards, checked against the market after each step it applies.
+    guards: OnceLock<Arc<GuardBook>>,
 }
 
 struct Held {
@@ -38,7 +42,14 @@ impl MarketLane {
                 ended: false,
             }),
             applied: Condvar::new(),
+            guards: OnceLock::new(),
         }
+    }
+
+    /// Check `guards` after every step from the next one on ([`GuardBook::check`]). Set once.
+    pub fn guard_with(&self, guards: Arc<GuardBook>) {
+        // A second book is refused; the first stands, and capture gives one.
+        let _ = self.guards.set(guards);
     }
 
     fn lock(&self) -> MutexGuard<'_, Held> {
@@ -50,6 +61,11 @@ impl MarketLane {
     pub fn apply(&self, transition: &Transition) {
         let mut held = self.lock();
         held.lane.apply_transition(transition);
+        // A guard is checked against the market at this step's cut, before any later step moves
+        // it, and on this thread: a breach goes to the boundary with no read of the fold.
+        if let Some(guards) = self.guards.get() {
+            guards.check(&held.lane.market, transition);
+        }
         if let Some(next) = transition.cut.checked_add(1) {
             held.next = held.next.max(next);
         }

@@ -29,6 +29,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use intake::bus::{Publication, Published, Publisher, Receipt};
+use intake::guards::{GuardBook, GuardBreach};
 use intake::lane::MarketLane;
 use intake::ops::{self, Counted, Store};
 use intake::predecode::{Pending, Pool};
@@ -171,6 +172,10 @@ pub struct Ledger {
     undecoded: Arc<Mutex<Undecoded>>,
     restart: Option<Restart>,
     progress: Option<Progress>,
+    /// The resting orders' guards, which the market lane checks after each step it applies.
+    guards: Arc<GuardBook>,
+    /// The guards' breaches, for the one boundary that cancels from them; taken once.
+    breaches: Arc<Mutex<Option<mpsc::Receiver<GuardBreach>>>>,
 }
 
 /// The receipts of the current run that a decoder refused: for each origin, the first one.
@@ -234,6 +239,18 @@ impl<R> Asked<R> {
 }
 
 impl Ledger {
+    /// The resting orders' guards: the boundary registers each resting order's guards here when
+    /// it admits the order, and releases them when the order no longer rests.
+    pub fn guards(&self) -> &Arc<GuardBook> {
+        &self.guards
+    }
+
+    /// The guards' breaches, each an order to cancel with no read of the fold: given once, to
+    /// the boundary.
+    pub fn take_guard_breaches(&self) -> Option<mpsc::Receiver<GuardBreach>> {
+        self.breaches.lock().expect("guard breaches poisoned").take()
+    }
+
     /// Ask for `read` to be run against the world state once it holds every receipt before
     /// `through`. The state may hold later receipts too: `View::cut_u64` inside `read` says how
     /// far it is. Reads are run in the order they were asked, each as soon as its cut is
@@ -467,6 +484,7 @@ pub fn spawn(
     }
     let (reads, asked) = mpsc::channel();
     let undecoded = Arc::new(Mutex::new(Undecoded::default()));
+    let (guards, breaches) = GuardBook::new();
     let ledger = Ledger {
         reads,
         nudge: tap.nudger(),
@@ -474,6 +492,8 @@ pub fn spawn(
         undecoded: Arc::clone(&undecoded),
         restart,
         progress,
+        guards: Arc::clone(&guards),
+        breaches: Arc::new(Mutex::new(Some(breaches))),
     };
     let handle = thread::Builder::new()
         .name("applier".to_owned())
@@ -486,7 +506,7 @@ pub fn spawn(
                 Some((steps, marks, threads)) => (Some(steps), Some(marks), Some(threads)),
                 None => (None, None, None),
             };
-            if let Err(reason) = follow(&mut publisher, &writer, tap, &asked, lag, &undecoded, steps, marks) {
+            if let Err(reason) = follow(&mut publisher, &writer, tap, &asked, lag, &undecoded, steps, marks, guards) {
                 eprintln!("capture: applier: {reason}");
                 stop.trigger("applier_failed");
             }
@@ -573,6 +593,7 @@ fn follow(
     undecoded: &Mutex<Undecoded>,
     store: Option<mpsc::Sender<ToStore>>,
     marks: Option<Marks>,
+    guards: Arc<GuardBook>,
 ) -> Result<(), String> {
     let note = |env: &Envelope, refused: Option<&codec::DecodeError>| {
         if refused.is_some() || matches!(env.record, Record::Began { .. }) {
@@ -596,6 +617,7 @@ fn follow(
     // The fold reads the tape from where it stands: its first record, or where the store left it.
     let from = Seq(publisher.taken());
     let lane = publisher.hand_market_to_lane();
+    lane.guard_with(guards);
     let mut publication = publisher.publication();
     let to_lane = publication.local();
     let storing = store.is_some();
