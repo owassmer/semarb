@@ -4,7 +4,7 @@ use super::{
     score::{label, Report},
     Options,
 };
-use intake::Fold as Intake;
+use intake::bus::{Receipt, Replica};
 use latent::world::{Basis, Intervention};
 #[path = "actions.rs"]
 mod actions;
@@ -33,10 +33,7 @@ use std::{
     },
     thread::{self, JoinHandle},
 };
-use tape::{
-    record::{encode_envelope, Record},
-    store::TapeReader,
-};
+use tape::store::TapeReader;
 use view::{scoped_key, Event, Key, Transition};
 
 // Label arrival and read origin are distinct. The latter fixes all features,
@@ -1298,9 +1295,26 @@ pub(super) fn run(options: Options) -> Result<(), String> {
     } else {
         Engine::Direct(Box::new(model))
     };
-    let mut reader = TapeReader::open(&options.tape).map_err(|e| e.to_string())?;
-    let blobs = reader.blob_store();
-    let mut desk = Intake::with_blob_store(blobs.clone());
+    // The tape is read as its published steps, from a store of it whose records this build reads
+    // (`intake::ops::Steps`): one decode, made by the process that held the bytes, for every
+    // reader of history. A tape with none is refused, with why each store it holds was passed over.
+    let found = intake::ops::Steps::open(&options.tape).map_err(|e| e.to_string())?;
+    let Some(mut steps) = found.steps else {
+        let passed: Vec<String> = found
+            .passed
+            .iter()
+            .map(|(dir, why)| format!("{}: {why}", dir.display()))
+            .collect();
+        return Err(format!(
+            "{} has no ops store whose records this build reads ({}); write one at this build with ops_archive",
+            options.tape.display(),
+            passed.join("; ")
+        ));
+    };
+    let blobs = TapeReader::open(&options.tape)
+        .map_err(|e| e.to_string())?
+        .blob_store();
+    let mut replica = Replica::new(Some(blobs.clone()));
     // Venue terms are themselves recorded publications. Never inject the
     // checkout's current source bundle into the past (it also advances cut 0).
     let writer = options
@@ -1384,36 +1398,46 @@ pub(super) fn run(options: Options) -> Result<(), String> {
         natives: BTreeMap::new(),
         native_of: BTreeMap::new(),
     };
-    let mut prefix = Sha256::new();
+    // The evidence a training prefix rests on, named by the publisher's chain through the last
+    // step of it: the input every step stands for, as the one process that read it named it.
+    let mut prefix = [0u8; 32];
+    let mut next = 0u64;
     let start = std::time::Instant::now();
     let mut first = None;
     loop {
         let read = std::time::Instant::now();
-        let Some(env) = reader.read_next().map_err(|e| e.to_string())? else {
+        let Some(applied) = steps
+            .next_applied(&mut replica)
+            .map_err(|e| e.to_string())?
+        else {
+            if let Some(why) = steps.ended() {
+                return Err(format!("the tape's store stops before its end: {why}"));
+            }
             match run.options.end {
                 Some(_) => return Err("end of recording before requested cut".into()),
                 None => break,
             }
         };
-        let seq = env.seq.0;
+        let out = &applied.outcome;
+        let seq = out.transition.cut;
         run.report.first_seq.get_or_insert(seq);
         run.report.last_seq = Some(seq);
         if run.report.trained_through.is_none_or(|c| seq <= c) {
-            prefix.update(encode_envelope(&env).map_err(|e| e.to_string())?);
+            prefix = applied.chain;
         }
-        if previous == Some(seq) && prefix.clone().finalize()[..] != previous_prefix {
+        if previous == Some(seq) && prefix != previous_prefix {
             return Err("checkpoint belongs to another evidence prefix".into());
         }
-        if desk.view().cut_u64() != seq {
+        if seq != next {
             return Err("noncontiguous training prefix".into());
         }
-        let out = desk.take(&env);
+        next = seq + 1;
         run.report.fold_ns += read.elapsed().as_nanos();
-        let begin = *first.get_or_insert(env.stamp.wall_ns);
-        if env.stamp.wall_ns >= begin {
-            run.report.evidence_ns = run.report.evidence_ns.max(env.stamp.wall_ns - begin);
+        let begin = *first.get_or_insert(out.stamp.wall_ns);
+        if out.stamp.wall_ns >= begin {
+            run.report.evidence_ns = run.report.evidence_ns.max(out.stamp.wall_ns - begin);
         }
-        if matches!(env.record, Record::Began { .. } | Record::Stopped { .. }) {
+        if matches!(applied.receipt, Receipt::Began { .. } | Receipt::Stopped { .. }) {
             if seq > 0 {
                 run.report.gaps += 1;
             }
@@ -1430,30 +1454,30 @@ pub(super) fn run(options: Options) -> Result<(), String> {
                 .or_default() += 1;
             unreadable_declaration(seq, &error.channel, error)?;
         }
-        let (origin, stream) = if let Record::Frame {
+        let (origin, stream) = if let Receipt::Frame {
             origin, stream_id, ..
-        } = &env.record
+        } = &applied.receipt
         {
             (Some(origin.as_str()), Some(*stream_id))
         } else {
             (None, None)
         };
-        run.panel.routes_mut().observe(&env, &out)?;
-        run.transition(desk.folded(), &out.transition, origin, stream)?;
-        run.sample(desk.folded(), &out.transition)?;
+        run.panel.routes_mut().observe(&applied.receipt, out)?;
+        run.transition(replica.folded(), &out.transition, origin, stream)?;
+        run.sample(replica.folded(), &out.transition)?;
         if let Some(rows) = &mut run.rows {
-            rows.cut(seq, || prefix.clone().finalize().into())?;
+            rows.cut(seq, || prefix)?;
         }
         if run.queue.len() >= run.options.batch {
             run.flush(seq)?;
         }
         if run.options.through == Some(seq) {
-            run.freeze(seq, prefix.clone().finalize().into())?;
+            run.freeze(seq, prefix)?;
         }
         run.report.wall_ns = start.elapsed().as_nanos();
         // Every run states its progress at each power-of-two cut: a long training run that dies
         // has said what it had learned and what it had cost up to then.
-        if desk.view().cut_u64().is_power_of_two() {
+        if next.is_power_of_two() {
             if let Some(rows) = &run.rows {
                 run.report.rows = Some((rows.segments()?, rows.rows()));
                 run.report.rows_ns = rows.spent_ns();
@@ -1517,7 +1541,7 @@ pub(super) fn run(options: Options) -> Result<(), String> {
     if let Some(rows) = run.rows {
         let started = std::time::Instant::now();
         let spent = rows.spent_ns();
-        let extent = rows.finish(end, prefix.clone().finalize().into())?;
+        let extent = rows.finish(end, prefix)?;
         run.report.rows = Some((extent.segments, extent.rows));
         run.report.rows_ns = spent + started.elapsed().as_nanos();
     }

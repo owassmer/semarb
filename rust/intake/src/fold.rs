@@ -60,8 +60,11 @@ pub struct FoldOutcome {
     pub forecast_receipt: Option<([u8; 32], u64)>,
     /// The rows of capture's own latency report, when the receipt is one.
     pub latency: Vec<LatencyRow>,
-    /// The route observations of that report.
+    /// The route observations of that report, or the transport receipt's.
     pub routes: Vec<Route>,
+    /// The account-history request this receipt states capture sent, when it is one the history
+    /// compiler read.
+    pub requests: Vec<RequestWitness>,
     /// The binding that read the receipt, when it is an inbound frame its run's declarations bind
     /// ([`codec::SessionDecoder::statement`]): every event it yielded was stated through it.
     pub stated_by: Option<codec::StatedBy>,
@@ -108,6 +111,38 @@ pub enum Route {
         flushed: bool,
         receive_ns: Option<u64>,
     },
+    /// One order's timing as a latency report's `order` row states it: its write and reply on
+    /// capture's monotonic clock and on the wall clock, and where the venue stamps the order, that
+    /// stamp, the field it was read from, its precision, and the clock correction and errors the
+    /// report states. Each field is the row's as written, one it leaves out or writes as null
+    /// being none: what can be measured from the row is its reader's to say.
+    ReportedOrder {
+        origin: String,
+        endpoint: String,
+        client_order_id: Option<String>,
+        send_ns: Option<u64>,
+        receive_ns: Option<u64>,
+        send_wall_ns: Option<u64>,
+        receive_wall_ns: Option<u64>,
+        venue_wall_ns: Option<u64>,
+        field: Option<String>,
+        precision_ns: Option<u64>,
+        offset_ns: Option<i64>,
+        uncertainty_ns: Option<u64>,
+        venue_error_ns: Option<u64>,
+    },
+}
+
+/// An account-history request capture recorded sending (`capture:history/request`), as the
+/// history compiler read it: the stream it went out on, the origin and account it asked, and the
+/// channel its reply arrives on. The next reply on that stream, origin, account and channel
+/// answers it, so a reader times the request from these and the reply's receipt alone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RequestWitness {
+    pub stream_id: u64,
+    pub origin: String,
+    pub account: String,
+    pub channel: String,
 }
 
 /// One row of capture's latency report: how long one path of one origin took over the interval
@@ -153,6 +188,10 @@ fn decode_capture_latency(payload: &[u8]) -> Result<(Vec<LatencyRow>, Vec<Route>
                     Some(value) => value.as_u64().map(Some),
                     None => None,
                 };
+                if text("kind") == Some("order") {
+                    routes.push(reported_order(row).ok_or_else(invalid)?);
+                    continue;
+                }
                 let (
                     Some("tcp_rtt"),
                     Some(origin),
@@ -231,6 +270,39 @@ fn decode_capture_latency(payload: &[u8]) -> Result<(Vec<LatencyRow>, Vec<Route>
         });
     }
     Ok((rows, routes))
+}
+
+/// A latency report's `order` row, each field as the row states it: a number or text where it
+/// writes one, none where it leaves the field out or writes null, and no row at all where a field
+/// is of another kind or the row names no origin or endpoint.
+fn reported_order(row: &Value) -> Option<Route> {
+    let unsigned = |name: &str| match row.get(name) {
+        None | Some(Value::Null) => Some(None),
+        Some(value) => value.as_u64().map(Some),
+    };
+    let signed = |name: &str| match row.get(name) {
+        None | Some(Value::Null) => Some(None),
+        Some(value) => value.as_i64().map(Some),
+    };
+    let text = |name: &str| match row.get(name) {
+        None | Some(Value::Null) => Some(None),
+        Some(value) => value.as_str().map(|s| Some(s.to_owned())),
+    };
+    Some(Route::ReportedOrder {
+        origin: row.get("origin")?.as_str()?.to_owned(),
+        endpoint: row.get("endpoint")?.as_str()?.to_owned(),
+        client_order_id: text("client_order_id")?,
+        send_ns: unsigned("send_ns")?,
+        receive_ns: unsigned("receive_ns")?,
+        send_wall_ns: unsigned("send_wall_ns")?,
+        receive_wall_ns: unsigned("receive_wall_ns")?,
+        venue_wall_ns: unsigned("venue_wall_ns")?,
+        field: text("field")?,
+        precision_ns: unsigned("precision_ns")?,
+        offset_ns: signed("offset_ns")?,
+        uncertainty_ns: unsigned("uncertainty_ns")?,
+        venue_error_ns: unsigned("venue_error_ns")?,
+    })
 }
 
 pub(crate) fn decode_capture_stream_closed(payload: &[u8]) -> Result<(String, u64), DecodeError> {
@@ -1368,6 +1440,7 @@ impl Fold {
         let mut bulletins = Vec::new();
         let mut latency = Vec::new();
         let mut routes = Vec::new();
+        let mut requests = Vec::new();
         let mut forecast_receipt = None;
         let mut trade=None;
         let mut reportable=None;
@@ -1382,13 +1455,14 @@ impl Fold {
         // Which of the recorder's own records this is, as the run's declarations bind it.
         let own = session.own;
         match self.history.request(env, own, &self.folded.view) {
-            Ok(recorded) => {
+            Ok((recorded, witness)) => {
                 for event in recorded {
                     if keep(&event) {
                         apply(&mut self.folded, &mut self.ops, cut, stamp, &event);
                     }
                     events.push(event);
                 }
+                requests.extend(witness);
             }
             Err(error) => decode_error = Some(error),
         }
@@ -2068,6 +2142,7 @@ impl Fold {
             decode_error,
             latency,
             routes,
+            requests,
             stated_by,
             public,
         }
@@ -2127,6 +2202,85 @@ mod tests {
         assert!(decode_capture_latency(br#"{"schema":3,"series":[]}"#).is_err());
         assert!(decode_capture_latency(br#"{"schema":1}"#).is_err());
         assert!(decode_capture_latency(b"not json").is_err());
+    }
+
+    /// A latency report states an order's timing as an `order` row, and the fold reads it as the
+    /// row states it, a field left out or null being none: the one reading every follower of the
+    /// steps takes. A row naming no origin, or a field of another kind, is no row.
+    #[test]
+    fn an_order_row_of_a_latency_report_is_read_as_it_states_it() {
+        let ordered = br#"{"schema":2,"series":[],"routes":[{"kind":"order","origin":"coinbase","endpoint":"orders","client_order_id":"probe-1","send_ns":0,"receive_ns":10,"send_wall_ns":5,"receive_wall_ns":15,"venue_wall_ns":9,"field":"created_time","precision_ns":1,"offset_ns":-2,"uncertainty_ns":1,"venue_error_ns":null}]}"#;
+        assert_eq!(
+            decode_capture_latency(ordered),
+            Ok((
+                Vec::new(),
+                vec![Route::ReportedOrder {
+                    origin: "coinbase".to_owned(),
+                    endpoint: "orders".to_owned(),
+                    client_order_id: Some("probe-1".to_owned()),
+                    send_ns: Some(0),
+                    receive_ns: Some(10),
+                    send_wall_ns: Some(5),
+                    receive_wall_ns: Some(15),
+                    venue_wall_ns: Some(9),
+                    field: Some("created_time".to_owned()),
+                    precision_ns: Some(1),
+                    offset_ns: Some(-2),
+                    uncertainty_ns: Some(1),
+                    venue_error_ns: None,
+                }]
+            ))
+        );
+        let unnamed = br#"{"schema":2,"series":[],"routes":[{"kind":"order","endpoint":"orders"}]}"#;
+        assert!(decode_capture_latency(unnamed).is_err());
+        let mistyped = br#"{"schema":2,"series":[],"routes":[{"kind":"order","origin":"coinbase","endpoint":"orders","send_ns":"soon"}]}"#;
+        assert!(decode_capture_latency(mistyped).is_err());
+    }
+
+    /// A history request capture records sending is stated on its step as a witness: what it
+    /// asked of whom, on which stream and account, and where the reply arrives. A follower times
+    /// the request from that and the reply's receipt alone, and the witness reads back from the
+    /// step's bytes as it was written. A request that does not read states none.
+    #[test]
+    fn a_history_request_is_stated_on_its_step_as_a_witness() {
+        use view::encoding::{decode_all, Encoded};
+        let mut publisher = crate::bus::Publisher::new(Fold::declared().expect("checked-in declarations"));
+        let request = |seq: u64, payload: &[u8]| Envelope {
+            seq: Seq(seq),
+            stamp: tape::clock::Stamp {
+                wall_ns: 1_000 + seq,
+                monotonic_ns: seq,
+            },
+            record: Record::Frame {
+                stream_id: 3,
+                origin: "capture".to_owned(),
+                channel: "history/request".to_owned(),
+                account: "acct".to_owned(),
+                direction: Direction::Out,
+                kind: 0,
+                payload: payload.to_vec(),
+            },
+        };
+        let asked = br#"{"schema":1,"origin":"kalshi","channel":"rest/markets","base_path":"/trade-api/v2/markets","target":"/trade-api/v2/markets?limit=1000","walk_id":"w","page":1,"cursor":null}"#;
+        let published = publisher.take(&request(0, asked)).expect("published");
+        assert_eq!(published.step.decode_error, None);
+        assert_eq!(
+            published.step.requests,
+            vec![RequestWitness {
+                stream_id: 3,
+                origin: "kalshi".to_owned(),
+                account: "acct".to_owned(),
+                channel: "rest/markets".to_owned(),
+            }]
+        );
+        let mut bytes = Vec::new();
+        published.step.encode(&mut bytes);
+        let read: crate::bus::Step = decode_all(&bytes).expect("the step reads back");
+        assert!(read == published.step);
+        let unnamed = br#"{"schema":1,"origin":"kalshi","base_path":"/trade-api/v2/markets","target":"/x","walk_id":"w","page":1,"cursor":null}"#;
+        let refused = publisher.take(&request(1, unnamed)).expect("published");
+        assert!(refused.step.decode_error.is_some());
+        assert!(refused.step.requests.is_empty());
     }
 
     #[test]

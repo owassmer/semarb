@@ -31,7 +31,9 @@ fn main() -> Result<(), String> {
         let t0 = std::time::Instant::now();
         let step = fold.take(&env);
         let t1 = std::time::Instant::now();
-        panel.routes_mut().observe(&env, &step)?;
+        panel
+            .routes_mut()
+            .observe(&intake::bus::Receipt::of(&env.record), &step)?;
         let t2 = std::time::Instant::now();
         let items = panel.step(fold.folded(), &step.transition)?;
         let t3 = std::time::Instant::now();

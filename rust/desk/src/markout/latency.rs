@@ -1,12 +1,11 @@
 //! Time to a named remote event. Local wall time + the observer's UTC
 //! offset and the venue stamp form a signed observation. RTT is a different
 //! experiment. Neither a print nor half an RTT is an order arrival.
-use serde::{Deserialize, Serialize};
+use intake::bus::Receipt;
+use intake::Route;
+use serde::Serialize;
 use std::collections::BTreeMap;
-use tape::{
-    clock::Stamp,
-    record::{Direction, Envelope, Record},
-};
+use tape::{clock::Stamp, record::Direction};
 use view::{Event, Op, Transition};
 
 #[derive(Clone)]
@@ -79,11 +78,11 @@ impl Distribution {
         serde_json::json!({"samples":self.n,"first_seq":self.first,"last":self.last,"negative":self.negative,"local_clock_bounded":self.local,"both_clocks_bounded":self.bounded,"p05_ns":self.quantile(5),"p50_ns":self.quantile(50),"p95_ns":self.quantile(95)})
     }
 }
-#[derive(Deserialize)]
-struct Route {
+/// An order's timing as capture's latency report states it, read by the fold
+/// ([`intake::Route::ReportedOrder`]).
+struct Reported {
     origin: String,
     endpoint: String,
-    kind: String,
     client_order_id: Option<String>,
     send_ns: Option<u64>,
     receive_ns: Option<u64>,
@@ -95,7 +94,6 @@ struct Route {
     offset_ns: Option<i64>,
     uncertainty_ns: Option<u64>,
     venue_error_ns: Option<u64>,
-    rtt_ns: Option<u64>,
 }
 #[derive(Clone, Default)]
 pub struct Routes {
@@ -126,7 +124,7 @@ impl Routes {
         let mut routes = Self::default();
         while let Some(env) = reader.read_next().map_err(|e| e.to_string())? {
             let outcome = fold.take(&env);
-            routes.observe(&env, &outcome)?;
+            routes.observe(&Receipt::of(&env.record), &outcome)?;
             if env.seq.0 == through {
                 return Ok(
                     serde_json::json!({"through":through,"at":env.stamp.wall_ns,"measurements":routes.report()}),
@@ -204,21 +202,94 @@ impl Routes {
             .or_default()
             .observe(d);
     }
-    fn runtime(&mut self, env: &Envelope, r: Route) -> Result<(), String> {
-        let cut = env.seq.0;
+    /// One route of a receipt's step: a connection's round trip as capture's report states it,
+    /// an order's timing as the report states it, or an order's transport as its receipt does.
+    fn route(&mut self, cut: u64, at: Stamp, channel: &str, route: &Route) -> Result<(), String> {
+        match route {
+            Route::TcpRoundTrip {
+                origin,
+                endpoint,
+                smoothed_ns,
+                ..
+            } => {
+                if origin.is_empty() || endpoint.is_empty() {
+                    return Err("unnamed timing route".into());
+                }
+                self.record(Sample {
+                    origin: origin.clone(),
+                    cut,
+                    at,
+                    rtt_ns: *smoothed_ns,
+                })
+            }
+            Route::OrderRoundTrip {
+                origin,
+                write_end_ns,
+                receive_ns,
+                ..
+            } => {
+                match receive_ns {
+                    Some(end) => {
+                        let elapsed = end - write_end_ns;
+                        self.measure(
+                            origin,
+                            channel,
+                            "write_to_complete_response",
+                            "response_monotonic_ns",
+                            Delay {
+                                cut,
+                                delta_ns: i128::from(elapsed),
+                                precision_ns: 1,
+                                clock_cut: None,
+                                local_error_ns: None,
+                                venue_error_ns: None,
+                            },
+                        );
+                    }
+                    None => self.censored += 1,
+                }
+                Ok(())
+            }
+            Route::ReportedOrder {
+                origin,
+                endpoint,
+                client_order_id,
+                send_ns,
+                receive_ns,
+                send_wall_ns,
+                receive_wall_ns,
+                venue_wall_ns,
+                field,
+                precision_ns,
+                offset_ns,
+                uncertainty_ns,
+                venue_error_ns,
+            } => self.reported(
+                cut,
+                at,
+                Reported {
+                    origin: origin.clone(),
+                    endpoint: endpoint.clone(),
+                    client_order_id: client_order_id.clone(),
+                    send_ns: *send_ns,
+                    receive_ns: *receive_ns,
+                    send_wall_ns: *send_wall_ns,
+                    receive_wall_ns: *receive_wall_ns,
+                    venue_wall_ns: *venue_wall_ns,
+                    field: field.clone(),
+                    precision_ns: *precision_ns,
+                    offset_ns: *offset_ns,
+                    uncertainty_ns: *uncertainty_ns,
+                    venue_error_ns: *venue_error_ns,
+                },
+            ),
+        }
+    }
+    /// An order's timing as a latency report's row states it: its round trip on the local
+    /// clock, and with the venue's stamp, the write's arrival and the reply's departure.
+    fn reported(&mut self, cut: u64, at: Stamp, r: Reported) -> Result<(), String> {
         if r.origin.is_empty() || r.endpoint.is_empty() {
             return Err("unnamed timing route".into());
-        }
-        if r.kind == "tcp_rtt" {
-            return self.record(Sample {
-                origin: r.origin,
-                cut,
-                at: env.stamp,
-                rtt_ns: r.rtt_ns.ok_or("missing TCP RTT")?,
-            });
-        }
-        if r.kind != "order" {
-            return Err("unknown timing event".into());
         }
         let client = r
             .client_order_id
@@ -226,7 +297,7 @@ impl Routes {
             .filter(|s| !s.is_empty())
             .ok_or("missing timing identity")?;
         let send = r.send_ns.ok_or("missing order write clock")?;
-        if send > env.stamp.monotonic_ns
+        if send > at.monotonic_ns
             || !self.seen.insert((r.origin.clone(), client.clone(), send))
         {
             return Err("future or duplicate order timing".into());
@@ -235,7 +306,7 @@ impl Routes {
             self.censored += 1;
             return Ok(());
         };
-        if receive > env.stamp.monotonic_ns {
+        if receive > at.monotonic_ns {
             return Err("future reply".into());
         }
         let round = receive.checked_sub(send).ok_or("reply before send")?;
@@ -243,7 +314,7 @@ impl Routes {
             self.record(Sample {
                 origin: r.origin.clone(),
                 cut,
-                at: env.stamp,
+                at,
                 rtt_ns: round,
             })?;
         }
@@ -329,15 +400,17 @@ impl Routes {
             venue_error_ns,
         }
     }
-    pub fn observe(&mut self, env: &Envelope, out: &intake::FoldOutcome) -> Result<(), String> {
+    /// What one receipt tells of the routes' timing, read from the receipt and its step alone, as
+    /// every process that follows the steps reads it: a run's start, the clock readings it
+    /// applies, the account-history requests capture states it sent, the replies that answer
+    /// them, capture's route reports and order transports, and the venue's stamp on what it sent.
+    pub fn observe(&mut self, receipt: &Receipt, out: &intake::FoldOutcome) -> Result<(), String> {
         let t = &out.transition;
-        if t.cut != env.seq.0
-            || t.stamp.monotonic_ns != env.stamp.monotonic_ns
-            || t.stamp.wall_ns != env.stamp.wall_ns
-        {
-            return Err("timing receipt and transition differ".into());
-        }
-        if matches!(env.record, Record::Began { .. } | Record::Stopped { .. }) {
+        let at = Stamp {
+            wall_ns: out.stamp.wall_ns,
+            monotonic_ns: out.stamp.monotonic_ns,
+        };
+        if matches!(receipt, Receipt::Began { .. } | Receipt::Stopped { .. }) {
             self.clock = None;
             self.rtts.clear();
             self.outbound.clear();
@@ -360,49 +433,42 @@ impl Routes {
                 })
             }
         }
-        if let Record::Frame {
-            origin,
-            channel,
-            stream_id,
-            account,
+        // The recorder's request witness precedes governor admission. This interval includes
+        // queuing; it is not a socket RTT or a write.
+        if let Receipt::Frame {
             direction: Direction::Out,
-            payload,
             ..
-        } = &env.record
+        } = receipt
         {
-            // The recorder's request witness precedes governor admission. This
-            // interval includes queuing; it is not a socket RTT or a write.
-            if origin == "capture" && channel == "history/request" && out.decode_error.is_none() {
-                let v: serde_json::Value =
-                    serde_json::from_slice(payload).map_err(|e| e.to_string())?;
-                let req = (
-                    *stream_id,
-                    v["origin"].as_str().ok_or("unnamed request")?.to_owned(),
-                    account.clone(),
-                    v["channel"].as_str().ok_or("unnamed response")?.to_owned(),
-                );
-                if self.requests.insert(req, env.stamp).is_some() {
-                    self.censored += 1;
+            if out.decode_error.is_none() {
+                for request in &out.requests {
+                    let key = (
+                        request.stream_id,
+                        request.origin.clone(),
+                        request.account.clone(),
+                        request.channel.clone(),
+                    );
+                    if self.requests.insert(key, at).is_some() {
+                        self.censored += 1;
+                    }
                 }
             }
         }
-        let Record::Frame {
+        let Receipt::Frame {
             origin,
             channel,
             stream_id,
             account,
             direction: Direction::In,
-            payload,
             ..
-        } = &env.record
+        } = receipt
         else {
             return Ok(());
         };
         if !self.requests.is_empty() {
             let key = (*stream_id, origin.clone(), account.clone(), channel.clone());
             if let Some(start) = self.requests.remove(&key) {
-                if let Some(elapsed) = env
-                    .stamp
+                if let Some(elapsed) = at
                     .monotonic_ns
                     .checked_sub(start.monotonic_ns)
                     .filter(|_| out.decode_error.is_none())
@@ -426,42 +492,8 @@ impl Routes {
                 }
             }
         }
-        if origin == "capture" && channel == "runtime/latency" {
-            let data: serde_json::Value =
-                serde_json::from_slice(payload).map_err(|e| e.to_string())?;
-            if data.get("routes").is_some() && data["schema"] != 2 {
-                return Err("unexpected latency route schema".into());
-            }
-            if let Some(routes) = data.get("routes") {
-                for row in routes.as_array().ok_or("invalid routes")? {
-                    self.runtime(
-                        env,
-                        serde_json::from_value(row.clone()).map_err(|e| e.to_string())?,
-                    )?;
-                }
-            }
-        }
-        if origin == "capture" && channel == intake::transport::CHANNEL {
-            let receipt = intake::transport::decode(env)?;
-            if let Some(end) = receipt.response_monotonic_ns {
-                let elapsed = end - receipt.write_end_monotonic_ns;
-                self.measure(
-                    &receipt.origin,
-                    channel,
-                    "write_to_complete_response",
-                    "response_monotonic_ns",
-                    Delay {
-                        cut: t.cut,
-                        delta_ns: i128::from(elapsed),
-                        precision_ns: 1,
-                        clock_cut: None,
-                        local_error_ns: None,
-                        venue_error_ns: None,
-                    },
-                );
-            } else {
-                self.censored += 1;
-            }
+        for route in &out.routes {
+            self.route(t.cut, at, channel, route)?;
         }
         if out.decode_error.is_some() {
             self.invalid += 1;
@@ -516,8 +548,6 @@ impl Routes {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
-    use tape::record::Seq;
     // First four-marker exchange in .agents/tools/ashburn_gateway_clock.json.
     // Real host stamps, used to exercise the paired-clock arithmetic. The order
     // below is a schema control, not a historical submission or a venue reply.
@@ -525,32 +555,40 @@ mod tests {
     const B: u64 = 1_797_190_130_737_945_883;
     const C: u64 = 1_797_190_130_737_951_990;
     const D: u64 = 1_797_190_130_749_611_000;
-    fn envelope(seq: u64) -> Envelope {
-        Envelope {
-            seq: Seq(seq),
-            stamp: Stamp {
-                wall_ns: D,
-                monotonic_ns: D - A,
-            },
-            record: Record::Stopped {
-                reason: "control".into(),
-            },
+    /// The stamp of the receipt the report rows below arrive on.
+    fn at() -> Stamp {
+        Stamp {
+            wall_ns: D,
+            monotonic_ns: D - A,
         }
     }
-    fn sample() -> Route {
-        serde_json::from_value(json!({"origin":"measured","endpoint":"acceptance","kind":"order","client_order_id":"control","send_ns":0,"receive_ns":D-A,"send_wall_ns":A,"receive_wall_ns":D,"venue_wall_ns":B,"field":"observed_at","precision_ns":1,"uncertainty_ns":1041144})).unwrap()
+    fn sample() -> Reported {
+        Reported {
+            origin: "measured".into(),
+            endpoint: "acceptance".into(),
+            client_order_id: Some("control".into()),
+            send_ns: Some(0),
+            receive_ns: Some(D - A),
+            send_wall_ns: Some(A),
+            receive_wall_ns: Some(D),
+            venue_wall_ns: Some(B),
+            field: Some("observed_at".into()),
+            precision_ns: Some(1),
+            offset_ns: None,
+            uncertainty_ns: Some(1041144),
+            venue_error_ns: None,
+        }
     }
     #[test]
     fn paired_clocks_not_half_round_trips() {
         let mut routes = Routes::default();
-        let e = envelope(17);
         let mut no_marker = sample();
         no_marker.venue_wall_ns = None;
         no_marker.client_order_id = Some("rtt".into());
-        routes.runtime(&e, no_marker).unwrap();
+        routes.reported(17, at(), no_marker).unwrap();
         assert_eq!(routes.arrival_ns("measured", 17), None);
         assert_eq!(routes.horizons("measured", 17), [D - A]);
-        routes.runtime(&e, sample()).unwrap();
+        routes.reported(17, at(), sample()).unwrap();
         assert_eq!(routes.arrival_ns("measured", 16), None);
         let d = routes.arrivals("measured", 17).next().unwrap();
         assert_eq!(d.delta_ns, 9_881_883);
@@ -561,26 +599,25 @@ mod tests {
         assert_eq!(inbound.delta_ns, 11_659_010);
         assert_eq!(routes.arrival_ns("measured", 17), Some(B - A));
         assert_eq!(routes.arrival_ns("other", 17), None);
-        assert!(routes.runtime(&e, sample()).is_err());
+        assert!(routes.reported(17, at(), sample()).is_err());
     }
     #[test]
     fn no_reply_and_noncausal_stamp_have_no_arrival_credit() {
         let mut routes = Routes::default();
-        let e = envelope(23);
         let mut lost = sample();
         lost.receive_ns = None;
-        routes.runtime(&e, lost).unwrap();
+        routes.reported(23, at(), lost).unwrap();
         assert_eq!(routes.censored, 1);
         let mut bogus = sample();
         bogus.client_order_id = Some("late".into());
         bogus.venue_wall_ns = Some(D + 2_000_000);
-        routes.runtime(&e, bogus).unwrap();
+        routes.reported(23, at(), bogus).unwrap();
         assert_eq!(routes.invalid, 1);
         assert!(routes.arrivals("measured", 23).next().is_none());
         let mut bounded = sample();
         bounded.client_order_id = Some("bounded".into());
         bounded.venue_error_ns = Some(1_000);
-        routes.runtime(&e, bounded).unwrap();
+        routes.reported(23, at(), bounded).unwrap();
         assert_eq!(
             routes.arrivals("measured", 23).next().unwrap().bounded_ns(),
             Some((8_839_738, 10_924_028))
