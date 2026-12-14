@@ -425,6 +425,8 @@ pub struct Scoped {
     pub menus: Vec<Menu>,
     /// Books, listings, alternatives and scopes no menu holds, by reason.
     pub refusals: BTreeMap<String, u64>,
+    /// Seconds each stage of the build took: no fact of the tape, so never in a record.
+    pub timing: BTreeMap<&'static str, f64>,
 }
 
 /// The settlement asset award of one long unit of a claim at a world, for
@@ -742,9 +744,28 @@ impl Scoped {
         let now = view.current_utc().ok_or("missing view clock")?;
         let at = view.last_stamp().ok_or("missing view stamp")?;
         let cut = view.cut_u64();
-        let inventory = Arc::new(LiquidityInventory::at(view, &now));
-        let reserved = Arc::new(reserved_uses(view, &inventory).map_err(|e| format!("{e:?}"))?);
+        let mut timing: BTreeMap<&'static str, f64> = BTreeMap::new();
+        let mut clock = std::time::Instant::now();
+        let mut lap = |name: &'static str, timing: &mut BTreeMap<&'static str, f64>| {
+            let now = std::time::Instant::now();
+            timing.insert(name, (now - clock).as_secs_f64());
+            clock = now;
+        };
         let acting: BTreeSet<&str> = bankroll.pools.iter().map(|p| p.origin.as_str()).collect();
+        // The shared depth of the books a funded pool can act on, and of every reservation
+        // standing: the inventory projected onto that roster, not built for every book the view
+        // holds at origins the desk has no cash at.
+        let roster: Vec<(String, Agreement)> = view
+            .books()
+            .iter()
+            .map(|((origin, _), book)| (origin, &book.listing))
+            .chain(view.top_quotes().iter().map(|((origin, _), top)| (origin, &top.listing)))
+            .filter(|(origin, _)| acting.contains(origin.as_str()))
+            .map(|(origin, listing)| (origin.clone(), listing.clone()))
+            .collect();
+        let inventory = Arc::new(LiquidityInventory::for_orders(view, &now, roster));
+        let reserved = Arc::new(reserved_uses(view, &inventory).map_err(|e| format!("{e:?}"))?);
+        lap("inventory", &mut timing);
         let mut refusals: BTreeMap<String, u64> = BTreeMap::new();
         let mut routes: BTreeMap<NativeRouteKey, u64> = BTreeMap::new();
         for rb in &inventory.route_bindings {
@@ -782,6 +803,7 @@ impl Scoped {
             take(origin, &top.listing, top.bids.clone(), top.asks.clone());
         }
 
+        lap("books", &mut timing);
         // Claim nodes: books first, then held claims and working orders with no book.
         let mut nodes: Vec<Node> = (0..markets.len()).map(Node::Book).collect();
         let book_of = |origin: &str, key: &Key| {
@@ -885,6 +907,7 @@ impl Scoped {
                 }
             }
         }
+        lap("coupling", &mut timing);
         let mut members: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for i in 0..n {
             let root = comps.find(i);
@@ -929,11 +952,13 @@ impl Scoped {
                 Err(reason) => *refusals.entry(format!("scope: {reason}")).or_default() += 1,
             }
         }
+        lap("scopes", &mut timing);
         Ok(Self {
             cut,
             chain,
             menus,
             refusals,
+            timing,
         })
     }
 

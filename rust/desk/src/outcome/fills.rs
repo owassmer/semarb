@@ -7,8 +7,10 @@
 //! of the desk's own orders on that route where there is one, and the route's measured round
 //! trip where the desk has sent nothing yet (a round trip is no sooner than an arrival, so the
 //! book it meets is no fresher). A kind of order is where
-//! it is sent, its side, how it executes, its limit on the venue's grid and the quoted spread
-//! at issue. For each kind this counts the orders labelled at their arrival delay and those
+//! it is sent, its side, how it executes, how far its limit stands through the opposite quote at
+//! issue (on the venue's own price grid: nothing for an order at the touch) and the quoted spread
+//! there. Whether the standing book fills an order turns on where its limit stands against the
+//! quotes, not on the level of its price, so orders of one stance at every price are one kind. For each kind this counts the orders labelled at their arrival delay and those
 //! filled whole, and states, valid at every count (`markout::bound`), the least the chance of a
 //! whole fill can be.
 //!
@@ -36,7 +38,9 @@ pub struct Kind {
     pub buy: bool,
     pub immediate: bool,
     pub post_only: bool,
-    pub limit: String,
+    /// How far the limit stands through the opposite quote at issue: the limit less the ask for
+    /// a buy, the bid less the limit for a sell. `None` where no opposite quote was displayed.
+    pub through: Option<String>,
     /// Ask less bid at issue, where both were quoted.
     pub spread: Option<String>,
 }
@@ -66,6 +70,14 @@ pub struct Fills {
     pub kinds: BTreeMap<Kind, Count>,
     /// Orders issued on a route with no measured delay: never counted.
     pub unmeasured: u64,
+}
+
+fn through(buy: bool, limit: &Q, bid: Option<&Q>, ask: Option<&Q>) -> Option<String> {
+    if buy {
+        ask.map(|ask| format_ratio(&limit.sub(ask)))
+    } else {
+        bid.map(|bid| format_ratio(&bid.sub(limit)))
+    }
 }
 
 fn spread(bid: Option<&Q>, ask: Option<&Q>) -> Option<String> {
@@ -99,7 +111,12 @@ impl Fills {
                             buy: action.side == Side::Buy,
                             immediate: action.mode.immediate(),
                             post_only: action.mode.post_only,
-                            limit: format_ratio(&action.limit),
+                            through: through(
+                                action.side == Side::Buy,
+                                &action.limit,
+                                baseline.bid.as_ref(),
+                                baseline.ask.as_ref(),
+                            ),
                             spread: spread(baseline.bid.as_ref(), baseline.ask.as_ref()),
                         },
                         arrival_ns,
@@ -114,11 +131,15 @@ impl Fills {
                 if label.change {
                     return;
                 }
-                let at_arrival = self
-                    .open
-                    .get(&label.action)
-                    .is_some_and(|open| open.arrival_ns == label.horizon_ns);
-                if !at_arrival {
+                let Some(arrival_ns) = self.open.get(&label.action).map(|open| open.arrival_ns) else {
+                    return;
+                };
+                if label.horizon_ns > arrival_ns {
+                    // Its label at arrival never came: it is counted nowhere and held no longer.
+                    self.open.remove(&label.action);
+                    return;
+                }
+                if label.horizon_ns != arrival_ns {
                     return;
                 }
                 let Some(open) = self.open.remove(&label.action) else {
@@ -188,7 +209,7 @@ impl Fills {
                         buy: leg.side == Side::Buy,
                         immediate: true,
                         post_only: leg.mode.post_only,
-                        limit: format_ratio(&leg.limit),
+                        through: through(leg.side == Side::Buy, &leg.limit, bid.as_ref(), ask.as_ref()),
                         spread: spread(bid.as_ref(), ask.as_ref()),
                     };
                     let Some(count) = self.kinds.get(&kind) else {

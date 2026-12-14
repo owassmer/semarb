@@ -215,6 +215,7 @@ fn decide_at(
         "decide": (t3 - t2).as_secs_f64(),
         "columns": joint.columns.len(),
         "scopes_kept": joint.problem.domain.scopes.len(),
+        "menu_stages": scoped.timing,
     });
     let requests = requests(&joint, &decision, &bankroll, menu, chain, cut, deadline_monotonic_ns)?;
     let mut record = record(&joint, &decision, &scoped, menu, chain, cut, &cash, &at_ns, &rate, &requests);

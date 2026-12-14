@@ -672,6 +672,17 @@ impl BankrollState {
                 if let Some(f) = &order.filled {
                     rem = rem.sub(f);
                 }
+                // An order working at a pool that is not funded is no act of this bankroll's:
+                // cancelling it frees nothing the desk can spend, and its fills post to no pool.
+                let funded = pools
+                    .iter()
+                    .any(|p| p.origin == *origin && p.account == *account && p.asset == scoped_key(reserve.asset.id()));
+                if !funded {
+                    *refusals
+                        .entry(format!("working order: no funded pool at its origin ({origin})"))
+                        .or_default() += 1;
+                    continue;
+                }
                 if rem.is_positive() {
                     working_orders.push(WorkingOrder {
                         origin: origin.clone(),

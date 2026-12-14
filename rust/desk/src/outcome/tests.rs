@@ -381,6 +381,7 @@ mod decision {
                 chain: [0; 32],
                 menus: vec![menu],
                 refusals: BTreeMap::new(),
+                timing: BTreeMap::new(),
             },
             bankroll,
             leg,
