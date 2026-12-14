@@ -48,8 +48,11 @@ impl Pending {
     pub fn wait(self) -> Option<Predecoded> {
         match self.0 {
             Answer::Now => None,
-            // A worker that could not answer leaves the frame to the fold.
-            Answer::Later(answer) => answer.recv().ok().flatten(),
+            Answer::Later(answer) => match answer.recv() {
+                Ok(decoded) => decoded,
+                // A worker that ended without answering leaves the frame to the fold.
+                Err(mpsc::RecvError) => None,
+            },
         }
     }
 }
@@ -144,10 +147,12 @@ fn decode_jobs(queue: &Mutex<Receiver<Job>>) {
         };
         // A decoder that panics here panics again when the fold decodes the frame itself, on
         // the fold's thread, where it stops the fold as it always has; this worker goes on.
-        let decoded = catch_unwind(AssertUnwindSafe(|| {
+        let decoded = match catch_unwind(AssertUnwindSafe(|| {
             Predecoded::of(&job.codecs, origin, channel, account, *stream_id, payload)
-        }))
-        .unwrap_or(None);
+        })) {
+            Ok(decoded) => decoded,
+            Err(_) => None,
+        };
         let _ = job.answer.send(decoded);
     }
 }
