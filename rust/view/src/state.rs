@@ -4978,7 +4978,21 @@ impl View {
                 &ledger.asset,
                 id,
             ) {
-                Ok(application) => application.check(),
+                Ok(application)
+                    if application.unresolved_scope.is_empty()
+                        || self.desk_submitted(ledger, &application.order_id) =>
+                {
+                    application.check()
+                }
+                // An order the desk did not send, whose record leaves a condition of the
+                // published fee terms unstated (PMUS states no entry channel, and its app and API
+                // coefficients differ): no published term can be applied to it, and the venue's
+                // statement of the fee it charged is the posting. Its cash counts as stated; its
+                // term check stays conditional (`unresolved_scope`), never passed. An order the
+                // desk sent is always held to its terms.
+                Ok(_) => Verdict::Established {
+                    checked: amount.clone(),
+                },
                 Err(reason) => Verdict::Rejected { reason },
             };
         }

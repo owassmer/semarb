@@ -267,12 +267,14 @@ fn pmus_71_page_capture_reconciles_end_to_end_to_zero_residual() {
         };
         actual_fees = actual_fees.sub(&application.posting.amount);
         published_fees = published_fees.add(&expected);
+        // None of these orders was sent by the desk, and the venue's record leaves their entry
+        // channel unstated, so no published term applies: the cash posting is the venue's own
+        // statement of the fee it charged and counts as stated, while the term check stays
+        // conditional on the unresolved order_entry above.
         assert!(matches!(
             fold.view()
                 .check_cash_posting("polymarket-us", "pmus-retail", &usd, id),
-            exact::certificate::Verdict::Rejected {
-                reason: exact::certificate::RejectReason::PostingTermMissing
-            }
+            exact::certificate::Verdict::Established { checked } if checked == application.posting.amount
         ));
         let check = application.check_amount();
         match check {

@@ -317,6 +317,18 @@ impl View {
     /// This is the statement for every account. An order is held to its own account's
     /// ([`View::check_account_fills`]): what one account's keeper reports says nothing of
     /// another's.
+    /// The desk sent this venue order: its client order id is one the desk recorded submitting
+    /// on this account.
+    pub fn desk_submitted(&self, ledger: &AccountLedger, order_id: &str) -> bool {
+        ledger.orders.get(order_id).is_some_and(|order| {
+            self.recoveries.submitted.contains_key(&(
+                ledger.origin.clone(),
+                ledger.account.clone(),
+                order.client_order_id.clone(),
+            ))
+        })
+    }
+
     pub fn check_own_fills(&self) -> Result<(), String> {
         let mut accounts = BTreeSet::new();
         for key in &self.recoveries.contradicted {
