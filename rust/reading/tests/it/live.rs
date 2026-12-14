@@ -57,6 +57,86 @@ fn folded_on(replies: &[(&str, &[u8])]) -> (view::Folded, SystemOne) {
     (view, one)
 }
 
+/// Kalshi's declarations as `rows/sources` states them, less its cash-history term: Kalshi read as
+/// an origin with no history of ours, whose ended listings retire at the next receipt
+/// (view::state::retire). Then the reply.
+fn folded_public(reply: &[u8]) -> (view::Folded, SystemOne) {
+    let mut view = view::Folded::default();
+    let mut one = SystemOne::new("system-one test").expect("a version");
+    let dir = codec::terms::locate_sources_dir().expect("rows/sources");
+    for f in codec::provenance::load_scoped_bundle(&dir, |_| false)
+        .expect("the declarations")
+        .frames
+    {
+        let payload = match serde_json::from_slice::<Value>(&f.payload) {
+            Ok(mut doc) if doc.get("origin") == Some(&json!("kalshi")) => {
+                if let Some(Value::Array(terms)) = doc.get_mut("terms") {
+                    terms.retain(|t| t.pointer("/rule/kind") != Some(&json!("cash_history_streams")));
+                }
+                serde_json::to_vec(&doc).expect("a document")
+            }
+            Ok(_) | Err(_) => f.payload.clone(),
+        };
+        frame(&mut view, &mut one, &f.origin, &f.channel, &payload);
+    }
+    frame(&mut view, &mut one, "kalshi", "rest/markets", reply);
+    (view, one)
+}
+
+/// A settled market retires from the view at the receipt after the one that ended it, and a crawl
+/// of settled events that declares it again changes nothing the view holds. It changes nothing
+/// System One read of it either: every market keeps its read, its trial and its construction's
+/// programs, and the relation lowers exactly as before the crawl.
+#[test]
+fn a_retired_listing_declared_again_keeps_what_the_fold_read_of_it() -> Result<(), String> {
+    let (mut view, mut one) = folded_public(REPLY.as_bytes());
+    let counts = |one: &SystemOne| {
+        let c = one.census();
+        (
+            c.listings,
+            c.determinations,
+            c.trials,
+            c.constructions,
+            c.explained_constructions,
+            c.readings,
+            c.declared_readings,
+        )
+    };
+    let before = counts(&one);
+    let lowered = one.lowered()?;
+    assert!(before.2 > 0, "the reply's determinations are trials");
+
+    // The same settled page again, as a crawl of settled events serves it.
+    let events = codec::declared_frame("kalshi", "rest/markets", "", 1, REPLY.as_bytes())
+        .map_err(|e| format!("{e:?}"))?;
+    let stamp = Stamp {
+        monotonic_ns: view.cut_u64(),
+        wall_ns: 1_797_134_400_000_000_000,
+    };
+    let seq = view.cut_u64();
+    for ev in &events {
+        view.apply(seq, stamp, ev);
+    }
+    // Every market retired, so the crawl reaches the fold with the view holding nothing of it.
+    let reply: Value = serde_json::from_str(REPLY).map_err(|e| e.to_string())?;
+    let claims = paid(&reply);
+    for claim in claims.keys() {
+        let agreement = exact::name::Agreement::of(exact::name::Scoped::of(
+            claim.registry.as_bytes(),
+            claim.code.as_bytes(),
+        ));
+        assert!(view.is_retired(&agreement) && view.listing(&agreement).is_none(), "{}", claim.code);
+        assert!(
+            events.iter().any(|e| matches!(e, view::Event::ListingDeclared { listing, .. } if *listing == agreement)),
+            "the crawl declares {} again",
+            claim.code
+        );
+    }
+    one.apply_transition(&view, &events)?;
+    assert_eq!(counts(&one), before, "what the fold read of the retired markets");
+    same_relation(&lowered, &one.lowered()?)
+}
+
 /// What one contract of each market paid, from the reply.
 fn paid(reply: &Value) -> BTreeMap<ClaimKey, Q> {
     reply["markets"]

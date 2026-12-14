@@ -1448,7 +1448,16 @@ impl SystemOne {
                     None
                 }
             },
-            None => None,
+            None => {
+                // Retired: it ended, and the view keeps its key and nothing it declared
+                // (`View::is_retired`). An event stating it again, a crawl of settled events
+                // declaring it, changes nothing the view holds, and nothing the fold read of it:
+                // its read, its trials and its determination stand as they were.
+                if view.is_retired(agreement) {
+                    return Ok(());
+                }
+                None
+            }
         };
         // The family learns what this listing declares.
         let mut newly: Vec<ClaimKey> = Vec::new();
