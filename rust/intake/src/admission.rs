@@ -435,10 +435,14 @@ fn native(
         else {
             return Err("requires a contract-limit funding witness".into());
         };
+        // The limit is held to the step of the price band it lies in.
+        let Some(price_tick) = t.tick_at(&limit_price) else {
+            return Err("off-grid execution".into());
+        };
         if !matches!(
             exact::funding::least_fills(&qty, &t.least_fill),
             Opt::Some { .. }
-        ) || exact::amount::Rounding::Up.apply(&t.price_tick, &limit_price) != limit_price
+        ) || exact::amount::Rounding::Up.apply(&price_tick, &limit_price) != limit_price
         {
             return Err("off-grid execution".into());
         }
@@ -499,8 +503,9 @@ fn native(
             quantity: qty.clone(),
             limit: limit_price.clone(),
             side: wire.side,
-            least_fill: t.least_fill,
-            price_tick: t.price_tick,
+            least_fill: t.least_fill.clone(),
+            // The grid the order's fills can land on, which its worst-case debit rounds over.
+            price_tick: t.finest_tick(),
         };
         let required = if let Some(law) = funding {
             let Opt::Some { value } = law.debit(&spec, &schedules, &t.balance_grid)

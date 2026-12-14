@@ -869,7 +869,12 @@ pub struct ResolvedVenueTerms {
     pub conditions: OrderConditions,
     pub contract_size: Q,
     pub least_fill: PosQ,
+    /// One step every price the listing admits is a multiple of: the listing's price_tick.
     pub price_tick: PosQ,
+    /// The venue's price bands, where the listing states them (Kalshi's price_ranges: "Use this
+    /// to determine valid order prices rather than hardcoding a tick size"); none where it
+    /// states one step for every price.
+    pub price_bands: Vec<PriceBand>,
     pub balance_grid: PosQ,
     pub taker_fee: FeeSchedule,
     pub maker_fee: Option<FeeSchedule>,
@@ -887,7 +892,43 @@ pub struct ResolvedVenueTerms {
     pub fee_term_roles: BTreeMap<String, TermRole>,
 }
 
+/// One band of a listing's price grid as the venue states it: prices from `start` through `end`
+/// move in steps of `step`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PriceBand {
+    pub start: Q,
+    pub end: Q,
+    pub step: PosQ,
+}
+
 impl ResolvedVenueTerms {
+    /// The step a price at `price` is held to: that of the band the venue states for it, where it
+    /// states bands, and the listing's price_tick where it states none. A price no stated band
+    /// holds has no step: it is off the grid.
+    pub fn tick_at(&self, price: &Q) -> Option<PosQ> {
+        if self.price_bands.is_empty() {
+            return Some(self.price_tick.clone());
+        }
+        self.price_bands
+            .iter()
+            .find(|band| !price.sub(&band.start).is_negative() && !band.end.sub(price).is_negative())
+            .map(|band| band.step.clone())
+    }
+
+    /// The finest step any price of the listing moves in: the least band step where the listing
+    /// states bands, its price_tick where it states none. An order's fills can land in any band
+    /// its limit reaches (a buy at 0.83 on a tapered market can fill at 0.095), so the grid of
+    /// its fill prices, and with it the per-fill rounding in its worst-case debit, is this step.
+    pub fn finest_tick(&self) -> PosQ {
+        let mut finest = self.price_tick.clone();
+        for band in &self.price_bands {
+            if matches!(band.step.to_q().compare(&finest.to_q()), exact::num::Cmp::Less) {
+                finest = band.step.clone();
+            }
+        }
+        finest
+    }
+
     fn reachable_fees(
         &self,
         immediate: bool,

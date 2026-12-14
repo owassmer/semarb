@@ -6560,6 +6560,22 @@ impl View {
                 None => return Err("missing_listing_terms"),
             },
         };
+        // The venue's price bands, each stated as the listing's "price range start", "price range
+        // end" and "price range step" parameters at one index.
+        let mut price_bands = Vec::new();
+        for index in 0usize.. {
+            let at = |name: &str| find_scalar(format!("{name}[{index}]").as_bytes());
+            match (at("price range start"), at("price range end"), at("price range step")) {
+                (Some(start), Some(end), Some(step)) => {
+                    let step = to_pos_q(step).ok_or("invalid_listing_price_band")?;
+                    price_bands.push(crate::terms::PriceBand { start, end, step });
+                }
+                (None, None, None) => break,
+                (Some(_) | None, Some(_) | None, Some(_) | None) => {
+                    return Err("incomplete_listing_price_band")
+                }
+            }
+        }
         let least_fill = match find_scalar(b"least_fill") {
             Some(q) => to_pos_q(q).ok_or("invalid_listing_least_fill")?,
             None => match venue_least_fill {
@@ -6680,6 +6696,7 @@ impl View {
             contract_size,
             least_fill,
             price_tick,
+            price_bands,
             balance_grid,
             taker_fee,
             maker_fee,

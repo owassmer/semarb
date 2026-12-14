@@ -331,12 +331,20 @@ pub fn recompute_wire_order_bounds_at(
                 } else {
                     return Err("unbounded_rfq_exposure");
                 };
+                // A bid lies on the step of the price band it is in; its fills can land on the
+                // finest step of any band, which the worst-case debit rounds over.
+                let on_grid = terms
+                    .tick_at(&bid)
+                    .is_some_and(|tick| exact::amount::Rounding::Up.apply(&tick, &bid) == bid);
+                if !on_grid {
+                    return Err("off_grid_quote_bid");
+                }
                 let spec = OrderSpec {
                     side: Side::Buy,
                     quantity: contracts,
                     limit: bid,
                     least_fill: terms.least_fill.clone(),
-                    price_tick: terms.price_tick.clone(),
+                    price_tick: terms.finest_tick(),
                 };
                 let Opt::Some { value } =
                     binary_order_debit(&spec, &full, &schedules, &terms.balance_grid)
@@ -360,12 +368,21 @@ pub fn recompute_wire_order_bounds_at(
         } => {
             if terms.cash_claim() {
                 let funding = terms.award_funding()?;
+                // A limit lies on the step of the price band it is in; its fills can land on the
+                // finest step of any band, which the worst-case debit rounds over.
+                let on_grid = terms.tick_at(&limit_price).is_some_and(|tick| {
+                    exact::amount::Rounding::Up.apply(&tick, &limit_price) == limit_price
+                });
+                if !on_grid {
+                    return Err("off_grid_limit");
+                }
+                let price_tick = terms.finest_tick();
                 let spec = OrderSpec {
                     side: wire.side,
                     quantity: qty,
                     limit: limit_price,
                     least_fill: terms.least_fill,
-                    price_tick: terms.price_tick,
+                    price_tick,
                 };
                 match funding.debit(&spec, &schedules, &terms.balance_grid) {
                     Opt::Some { value } => Ok((value.clone(), value)),

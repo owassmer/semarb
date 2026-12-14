@@ -614,9 +614,13 @@ fn replay_pmus_with_terms(pmus_terms_json: &[u8]) -> VenueReport {
                     fmt_q(&terms.least_fill.to_q())
                 ));
             }
-            if !is_whole_multiple(&fill_px, &terms.price_tick) {
+            // Each fill price is held to the step of the price band it lies in.
+            if !terms
+                .tick_at(&fill_px)
+                .is_some_and(|tick| is_whole_multiple(&fill_px, &tick))
+            {
                 rep.fill_grid_failures.push(format!(
-                    "order={oid} slug={slug} fill_px={} off view price_tick={}",
+                    "order={oid} slug={slug} fill_px={} off the view's price grid (price_tick={})",
                     fmt_q(&fill_px),
                     fmt_q(&terms.price_tick.to_q())
                 ));
@@ -972,9 +976,13 @@ fn replay_kalshi_with_terms(kalshi_terms_json: &[u8]) -> VenueReport {
                         fmt_q(&terms.least_fill.to_q())
                     ));
                 }
-                if !is_whole_multiple(&fpx, &terms.price_tick) {
+                // Each fill price is held to the step of the price band it lies in.
+                if !terms
+                    .tick_at(&fpx)
+                    .is_some_and(|tick| is_whole_multiple(&fpx, &tick))
+                {
                     rep.fill_grid_failures.push(format!(
-                        "order={oid} ticker={ticker} fill_px={} off view price_tick={}",
+                        "order={oid} ticker={ticker} fill_px={} off the view's price grid (price_tick={})",
                         fmt_q(&fpx),
                         fmt_q(&terms.price_tick.to_q())
                     ));

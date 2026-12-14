@@ -278,9 +278,13 @@ pub fn encode_order_submission(
         None => return Err("missing native settlement currency".into()),
     };
 
+    // The limit is held to the step of the price band it lies in.
+    let price_tick = terms
+        .tick_at(&intent.limit_price)
+        .ok_or_else(|| "off-grid execution".to_owned())?;
     if !intent.qty.is_positive()
         || Rounding::Up.apply(&terms.least_fill, &intent.qty) != intent.qty
-        || Rounding::Up.apply(&terms.price_tick, &intent.limit_price) != intent.limit_price
+        || Rounding::Up.apply(&price_tick, &intent.limit_price) != intent.limit_price
     {
         return Err("off-grid execution".into());
     }
@@ -292,7 +296,7 @@ pub fn encode_order_submission(
     let worst_debit_dec = wire_decimal(&intent.worst_debit, &terms.balance_grid, 2)?;
     let worst_loss_dec = wire_decimal(&intent.worst_loss, &terms.balance_grid, 2)?;
     let quantity = |padding| wire_decimal(&intent.qty, &terms.least_fill, padding);
-    let price = |padding| wire_decimal(&intent.limit_price, &terms.price_tick, padding);
+    let price = |padding| wire_decimal(&intent.limit_price, &price_tick, padding);
 
     let body: Value = match intent.origin.as_str() {
         "kalshi" => {
