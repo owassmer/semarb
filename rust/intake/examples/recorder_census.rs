@@ -13,11 +13,13 @@
 //! same way. The manifest speaks for the channels whose frames are kept only in rolling market
 //! segments, which this census does not read.
 //!
-//! `recorder_census declarations LEDGER_FILE` reads every source declaration the file records with
-//! the grammar this build reads: `began` for each run, then for each declaration its sequence
-//! number and origin, whether its terms are `read` (with how many) or `refused` (with why), and
-//! whether its readers are `bound` or `refused`. A declaration this build refuses was written in the
-//! grammar of the release that recorded it, and says which grammar change the tape predates.
+//! `recorder_census declarations LEDGER_FILE` reads every source declaration the file records:
+//! `began` for each run with its recorder binary, then for each declaration its sequence number and
+//! origin, and twice how it reads: in this build's grammar as recorded (`today`), which says which
+//! change to the grammar a declaration predates, and as the fold reads it (`as_of`), from the
+//! grammar the row of its recorder binary states (`codec::Codecs::declarations_as_of`). Each says
+//! whether its terms are `read` (with how many) or `refused` (with why), and whether its readers are
+//! `bound` or `refused`.
 //!
 //! `recorder_census table OUT [--spellings FILE] TAPE_ID=DIR...` reads those listings, one per ledger
 //! file and named so that they sort in tape order, attributes every line to the recorder binary
@@ -177,11 +179,26 @@ fn file(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// How one declaration reads: its terms, and its readers.
+fn reads(declaration: &[u8]) -> String {
+    let terms = match codec::terms::decode_venue_terms(declaration) {
+        Ok(events) => format!("read {}", events.len()),
+        Err(refusal) => format!("refused {}", refusal.detail),
+    };
+    let readers = match Codecs::default().declare(declaration) {
+        Ok(()) => "bound".to_owned(),
+        Err(refusal) => format!("refused {}", refusal.detail),
+    };
+    format!("{terms}\t{readers}")
+}
+
 fn declarations(path: &Path) -> Result<()> {
     let mut reader = SegmentReader::open(path)?;
+    let mut before: Option<usize> = None;
     while let Some(env) = reader.next_envelope()? {
         match &env.record {
             Record::Began { binary_sha256, .. } => {
+                before = Codecs::declarations_as_of(binary_sha256)?;
                 println!("began\t{}\t{}", env.seq.0, hex(binary_sha256));
             }
             Record::Frame {
@@ -193,15 +210,16 @@ fn declarations(path: &Path) -> Result<()> {
                 if channel != DECLARATIONS {
                     continue;
                 }
-                let terms = match codec::terms::decode_venue_terms(payload) {
-                    Ok(events) => format!("read\t{}", events.len()),
-                    Err(refusal) => format!("refused\t{}", refusal.detail),
+                let today = reads(payload);
+                let as_of = if let Some(first) = before {
+                    match codec::superseded::read_now(payload, first) {
+                        Ok(declaration) => reads(&declaration),
+                        Err(refusal) => format!("refused {}\t-", refusal.detail),
+                    }
+                } else {
+                    today.clone()
                 };
-                let readers = match Codecs::default().declare(payload) {
-                    Ok(()) => "bound".to_owned(),
-                    Err(refusal) => format!("refused {}", refusal.detail),
-                };
-                println!("declared\t{}\t{origin}\t{terms}\t{readers}", env.seq.0);
+                println!("declared\t{}\t{origin}\ttoday\t{today}\tas_of\t{as_of}", env.seq.0);
             }
             Record::OrderIntent { .. }
             | Record::OrderOutcome { .. }

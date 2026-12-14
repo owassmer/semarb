@@ -22,6 +22,7 @@ pub mod pmus;
 pub mod provenance;
 pub mod release;
 pub mod sources;
+pub mod superseded;
 pub mod terms;
 
 use std::fmt;
@@ -114,6 +115,11 @@ pub struct SessionDecoder {
     kalshi_use_yes_price: std::collections::BTreeMap<u64, bool>,
     kalshi_books: std::collections::BTreeMap<u64, (u64, u64)>,
     kalshi_removed: std::collections::BTreeMap<u64, std::collections::BTreeSet<String>>,
+    /// The first change to the declaration grammar that the run's declarations predate, by its
+    /// place in [`superseded::CHANGES`], as the row of the run's recorder binary states it
+    /// ([`Codecs::declarations_as_of`]); none for a run whose declarations are written in this
+    /// build's grammar.
+    declarations_before: Option<usize>,
 }
 
 impl SessionDecoder {
@@ -152,11 +158,13 @@ impl SessionDecoder {
     }
 
     /// A run began under the recorder binary with this digest. Where a record states what that
-    /// binary wrote, those bindings govern the run; the run's own declarations add to them.
+    /// binary wrote, those bindings govern the run; the run's own declarations add to them, each
+    /// read in this build's grammar from the grammar that binary wrote it in.
     pub fn began(&mut self, recorder_sha256: &[u8; 32]) -> Result<(), DecodeError> {
         if let Some(recorded) = Codecs::recorded(recorder_sha256)? {
             self.codecs = Arc::new(recorded);
         }
+        self.declarations_before = Codecs::declarations_as_of(recorder_sha256)?;
         Ok(())
     }
 
@@ -275,8 +283,15 @@ impl SessionDecoder {
         self.tws_v228.reportable = None;
         self.tws_v228.retired_subscription = None;
         if channel == DECLARATIONS {
-            let events = terms::decode_venue_terms(payload)?;
-            Arc::make_mut(&mut self.codecs).declare(payload)?;
+            let read_now;
+            let declaration = if let Some(first) = self.declarations_before {
+                read_now = superseded::read_now(payload, first)?;
+                read_now.as_slice()
+            } else {
+                payload
+            };
+            let events = terms::decode_venue_terms(declaration)?;
+            Arc::make_mut(&mut self.codecs).declare(declaration)?;
             return Ok((events, None));
         }
         let (reader, parameter) = self.codecs.reader(origin, channel)?;
@@ -1760,4 +1775,4 @@ mod tests {
 // ---- The byte form of this module's state (`view::encoding`), which the fold's snapshot is
 // made of. Each statement is checked against its type: a field or variant added and not
 // stated here stops the build at the statement that lacks it.
-view::encoded_record!(SessionDecoder { codecs, tws_v228, kalshi_use_yes_price, kalshi_books, kalshi_removed });
+view::encoded_record!(SessionDecoder { codecs, tws_v228, kalshi_use_yes_price, kalshi_books, kalshi_removed, declarations_before });
