@@ -1180,6 +1180,10 @@
   "tape-20261214T0536Z-first-ledger/ledger_00000000.zst": {
    "bytes": 7147920,
    "sha256": "650f8328d1ff50671c7cb7b8cf9386c5af5eec20f90a6f520f7e8aba4df0ef1d"
+  },
+  "tape-20261214T0615Z-cb-kalshi/records.bin": {
+   "bytes": 35164723,
+   "sha256": "5cf5cfeeacdd974d9630f4daf105d40a3ba76f328cbedf2d644f5ca70b183ea9"
   }
  }
 }

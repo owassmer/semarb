@@ -336,7 +336,7 @@ impl SessionDecoder {
         if reader == Reader::Kalshi(kalshi::Reader::Ws) {
             let use_yes_price = matches!(self.kalshi_use_yes_price.get(&stream_id), Some(true));
             let mut trade = None;
-            let events = kalshi::read(
+            let mut events = kalshi::read(
                 kalshi::Reader::Ws,
                 parameter,
                 channel,
@@ -346,6 +346,11 @@ impl SessionDecoder {
                 use_yes_price,
                 &mut trade,
             )?;
+            // A fill the session states is a fill: its principal's inputs and the position it
+            // moves are stated with it here, as they are for every other Kalshi reply
+            // (`Codecs::decode`). Without them the desk's own fill, which arrives here first,
+            // left its principal with no term and its position unposted until REST next listed it.
+            kalshi::record_fill_positions(&mut events);
             return Ok((
                 self.codecs
                     .relayed(origin, with_account_sources(origin, channel, account, payload, events)),
