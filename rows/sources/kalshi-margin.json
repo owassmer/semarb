@@ -70,8 +70,8 @@
           "doc_key": "kalshi_margin_openapi",
           "sha256": "133baf419a293529ed03ac48f42b950c7be8f44b3e4cd31be5e58d71d44c2eab",
           "file": "sources/133baf419a293529ed03ac48f42b950c7be8f44b3e4cd31be5e58d71d44c2eab.yaml",
-          "from": "/margin/markets:",
-          "through": "/margin/risk_parameters:"
+          "from": "/margin/risk_parameters:",
+          "through": "/margin/markets:"
         }
       ],
       "why": "Conservative read budget for Kalshi Margin REST discovery alongside live binary kalshi.margin.sbe.v1 streaming.",
