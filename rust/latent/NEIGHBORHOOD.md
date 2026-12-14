@@ -28,9 +28,9 @@ Each observation attends over a set of neighbours, each a token of its own.
 - **Retrieval** is kNN attention over an external memory (Memorizing Transformers, Wu et al. 2022).
   Every tracked subject has a key: the attention layer's own key projection of its token. A row's
   query is the same layer's query projection of the row's own features. The memory returns the `k`
-  subjects whose keys score highest against the query. Keys are computed with the weights of the
-  latest checkpoint, so the index is refreshed when the weights change, and a subject first tracked
-  since the refresh is keyed on arrival.
+  subjects whose keys score highest against the query, scored with the current weights (see
+  "Recall at the universe's scale": the memory indexes what keys are maps of, so new weights
+  rekey nothing).
 - **Causality.** Retrieval reads only subjects tracked at or before the row's cut, and each
   neighbour's features are copied into the observation at its cut, so a minibatch never sees a later
   state.
@@ -53,24 +53,52 @@ A key that reads only a subject's numeric state makes two unrelated markets at t
 size identical. Every subject that the tape states text about carries a **text code**: its own
 statements (a listing's declared texts, such as title and rules; a governing source's document)
 pooled through the reader and mapped to `C` dimensions by the network's learned `text_code`. The
-`text_code` map trains through each row's own language token; a neighbour's code is computed with
-the current weights when the subject first needs one, and again when the recall maps are refreshed.
-Subjects the tape states no text about (published series, the desk's own orders, the desk) carry
-none.
+`text_code` map trains through each row's own language token; a neighbour's code is computed once,
+by the coder current when the subject is first tracked (open: in training the coder moves, so stored
+codes go stale; see the end of the next section). Subjects the tape states no text about (published
+series, the desk's own orders, the desk) carry none.
 
 - key = A_kind · latest + T_kind · code + b_kind; query = Q · latest + T_q · own code + c. Both are
   learned, and both enter the cross-attention logits, so the text maps train with the attention.
-- A neighbour's token adds its kind's projection of its code.
+- A neighbour's token adds its kind's projecti## Recall at the universe's scale (reviewer, #2488; Owen, 2026-12-14)
 
-## Recall cost (reviewer, #2488): two stages
+Nothing a row, an event or an optimizer step does may cost time that grows with the number of
+tracked subjects n faster than √n. The first version broke this three ways: every optimizer step
+rebuilt the memory (rekeyed every subject, then a single-threaded k-means over every code, O(n^1.5)
+each step); coding a subject counted every code and scanned the uncoded list (O(n) each, so O(n²)
+over a catalog burst); and every subject without a code was scanned whole by every recall.
 
-`recall()` must not scan every tracked subject per observation. Candidates come from an inverted
-file over the *text part* of the keys (T_kind · code): centroids rebuilt deterministically when the
-maps are refreshed (k-means from subjects in first-tracked order), each subject appended to its
-nearest centroid's list as it arrives. A row probes a fixed number of lists nearest its text query
-(T_q · own code), so cost grows with √n, not n. Kinds with no text are few and are scanned whole.
-Candidates are then rescored with the full key (text and current state), and the top `neighbors`
-are kept. Measured cost per observation on the real tape is posted before anything lands.
+- **Index content, not keys.** A key is linear in the subject's content, its latest features and its
+  code: key = A_kind · latest + T_kind · code + b_kind. So the score q · key equals w_kind · content
+  + β_kind, with w_kind = [A_kindᵀ q; T_kindᵀ q] and β_kind = q · b_kind pulled back once per row.
+  The memory indexes content, which no learned map changes: the maps an optimizer step hands over
+  replace four small matrices per kind and move no subject.
+- **Lists hold exact sums.** Each kind's subjects are partitioned into inverted-file lists: by text
+  code where the subject has one (fixed once computed), and by latest features where it has none
+  (such a subject moves to its nearest list as it moves, at the cost of one distance per list of its partition). Every list
+  keeps the sum of its members' content as it stands, so its score under any query is exactly its
+  members' mean score, with no staleness.
+- **Two stages.** A row ranks every list by that mean score (about √n lists per partition), reads
+  the members of the best `probes` lists (about `probes` · √n subjects), rescores each exactly with
+  the current maps, and keeps the best `neighbors`. Ties go to the subject tracked first.
+- **Builds.** A partition is rebuilt (k-means from members evenly spaced in first-tracked order,
+  `ITERATIONS` Lloyd steps, assignment on every core and the same on any number of cores) once as
+  many subjects have arrived in it since its last build as that build placed, so its builds cost
+  O(n^1.5) per doubling of its members. New subjects are placed when the history next recalls, after
+  they are coded.
+- **Controls** (`memory.rs`): with every list probed, recall is the exhaustive ranking by the
+  network's own forward score (query times key), with and without the row's code; new maps move no
+  subject and the ranking under them is again exhaustive; every list's sum equals its members'
+  content after thousands of moves, and a state-placed subject is always in its nearest list;
+  partitions rebuild at 1, 2, 4, … 256 members; one probe reads exactly one list.
+- **Open: code staleness in training.** A stored code comes from the coder current when its subject
+  was first tracked. Serving holds one checkpoint, so its codes are exact; training moves the
+  reader, the pooling and `text_code` every step, so neighbours' codes drift from the row's own,
+  which is computed in the step. The faithful mechanism is REALM's (Guu et al. 2020): the stored
+  codes only propose candidates, and each recalled neighbour's code is recomputed from its
+  statements in the training forward, so the reader learns through neighbours too.
+
+anything lands.
 
 ## Training on the real tape (Owen, 2026-12-14)
 

@@ -1,26 +1,35 @@
 //! The memory an observation's neighbours are recalled from (`NEIGHBORHOOD.md`): every subject the
-//! history tracks, under a key with two parts. Its **state part** is a learned affine map of its
-//! latest features for its kind, recomputed whenever its track moves; its **text part** is a learned
-//! linear map of its text code (its own statements read by the reader), for the subjects the tape
-//! states text about. A row's query has the same two parts, from its own latest features and its
-//! own code. The network scores every neighbour with the same maps, so what the memory recalls is
-//! what the network's attention is trained on.
+//! history tracks, one row each, in the order subjects were first tracked.
 //!
-//! Recall is two-stage. Candidates are the subjects in the inverted-file lists whose centroids score
-//! highest against the text part of the query, plus every subject with no text code; candidates are
-//! then rescored with the full key and the best `neighbors` kept. The centroids are rebuilt
-//! deterministically whenever the maps change, and whenever the coded subjects have quadrupled since
-//! the last build, so a list holds about √n subjects and a row reads `probes` of them.
+//! A subject's recall key is a learned map of its **content**, its latest features and, where the
+//! tape states text about it, its text code: key = A_kind · latest + T_kind · code + b_kind. The
+//! score q · key of a row's query q is linear in the content, so it equals w_kind · content + β_kind,
+//! with w_kind = [A_kindᵀ q; T_kindᵀ q] and β_kind = q · b_kind pulled back once per row. The memory
+//! therefore indexes content, which no learned map changes: the maps an optimizer step hands over
+//! replace the maps and touch no subject.
+//!
+//! Each kind's subjects are partitioned into inverted-file lists: by text code where the subject has
+//! one (codes are fixed once computed), and by latest features where it has none (such a subject
+//! moves to its nearest list as it moves). Every list keeps the sum of its members' content as they
+//! stand, so its score under any query is exactly its members' mean score. Recall ranks the lists by
+//! that score, rescores the members of the best `probes` lists exactly, and keeps the best
+//! `neighbors`. A partition is rebuilt (deterministic k-means, about √n lists) once as many subjects
+//! have arrived in it since its last build as that build placed, so its builds cost O(n^1.5) per
+//! doubling of its subjects, and a recall reads about `probes` · √n subjects.
 use super::history::{Features, F};
 use crate::number::float_of_usize;
 use crate::subject::SUBJECT_KINDS;
+use burn::tensor::ElementConversion;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 
-/// Width of a subject's text code: its statements pooled by the reader, mapped by `text_code`.
 // classified(measured_machine): width of the text code each tracked subject keeps
+/// Width of a subject's text code: its statements pooled by the reader, mapped by `text_code`.
 pub(super) const CODE: usize = 64;
 pub(super) type Code = [f32; CODE];
+/// What a subject's key is a map of: its latest features, then its text code (zero where none).
+const CONTENT: usize = F + CODE;
+type Content = [f32; CONTENT];
 
 /// The learned recall maps, copied from the network: per subject kind a state key map and a text
 /// key map, and the row's state and text query maps.
@@ -53,25 +62,43 @@ impl Map {
         }
         Ok(Self { input, weight, bias })
     }
+    /// `out` = W x + b.
     fn apply(&self, x: &[f32], out: &mut [f32]) {
         let dims = out.len();
         match &self.bias {
             Some(bias) => out.copy_from_slice(bias),
             None => out.fill(0.),
         }
-        for (i, xi) in x.iter().enumerate().take(self.input) {
+        for (xi, row) in x.iter().zip(self.weight.chunks_exact(dims)).take(self.input) {
             if *xi == 0. {
                 continue;
             }
-            for (o, w) in out.iter_mut().zip(&self.weight[i * dims..(i + 1) * dims]) {
+            for (o, w) in out.iter_mut().zip(row) {
                 *o += xi * w;
             }
+        }
+    }
+    /// `out` = Wᵀ q, so that out · x = q · (W x) for every x; returns q · b, the offset's part.
+    fn pullback(&self, q: &[f32], out: &mut [f32]) -> f32 {
+        for (o, row) in out.iter_mut().zip(self.weight.chunks_exact(q.len())) {
+            *o = dot(row, q);
+        }
+        match &self.bias {
+            Some(bias) => dot(bias, q),
+            None => 0.,
         }
     }
 }
 
 /// A map's weights and offset as the network hands them over.
 pub(super) type Weights = (Vec<f32>, Option<Vec<f32>>);
+
+/// One row's query pulled back onto each kind's content: a subject of kind `k` scores
+/// `weights[k] · content + offsets[k]`, which is the query times its key.
+struct Pulled {
+    weights: Vec<Content>,
+    offsets: Vec<f32>,
+}
 
 impl Recall {
     pub(super) fn new(
@@ -101,258 +128,476 @@ impl Recall {
             text_query: Map::new(CODE, dims, text_query.0, text_query.1)?,
         })
     }
+    /// The query of a row with features `latest` and the asking listing's code `own`.
+    fn query_of(&self, latest: &Features, own: Option<&Code>) -> Vec<f32> {
+        let mut q = vec![0.; self.dims];
+        self.query.apply(latest, &mut q);
+        if let Some(own) = own {
+            let mut text = vec![0.; self.dims];
+            self.text_query.apply(own, &mut text);
+            for (a, b) in q.iter_mut().zip(&text) {
+                *a += b;
+            }
+        }
+        q
+    }
+    fn pull(&self, q: &[f32]) -> Pulled {
+        let mut weights = vec![[0.; CONTENT]; SUBJECT_KINDS];
+        let mut offsets = vec![0.; SUBJECT_KINDS];
+        for (((w, offset), key), text_key) in weights
+            .iter_mut()
+            .zip(&mut offsets)
+            .zip(&self.keys)
+            .zip(&self.text_keys)
+        {
+            let (state, text) = w.split_at_mut(F);
+            *offset = key.pullback(q, state) + text_key.pullback(q, text);
+        }
+        Pulled { weights, offsets }
+    }
 }
+
+/// What places a subject among its kind's lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Basis {
+    /// Its text code, fixed once computed.
+    Text,
+    /// Its latest features, for a subject the tape states no text about; it moves as they do.
+    State,
+}
+
+/// Where a placed subject is: its partition, its list, and its position among the list's members.
+#[derive(Clone, Copy)]
+struct Place {
+    basis: Basis,
+    list: usize,
+    position: usize,
+}
+
+#[derive(Default)]
+struct List {
+    members: Vec<usize>,
+    /// The sum of the members' content as it stands, so the list's score is their mean score.
+    sum: Vec<f64>,
+}
+
+/// One kind's subjects of one basis, in lists around centroids of that basis.
+#[derive(Default)]
+struct Partition {
+    /// Each list's centroid, `width` values each.
+    centroids: Vec<f32>,
+    lists: Vec<List>,
+    /// How many subjects the last build placed, and how many have been placed since.
+    built: usize,
+    arrived: usize,
+}
+
+#[derive(Default)]
+struct Kind {
+    text: Partition,
+    state: Partition,
+}
+impl Kind {
+    fn part(&self, basis: Basis) -> &Partition {
+        match basis {
+            Basis::Text => &self.text,
+            Basis::State => &self.state,
+        }
+    }
+    fn part_mut(&mut self, basis: Basis) -> &mut Partition {
+        match basis {
+            Basis::Text => &mut self.text,
+            Basis::State => &mut self.state,
+        }
+    }
+}
+
+fn width(basis: Basis) -> usize {
+    match basis {
+        Basis::Text => CODE,
+        Basis::State => F,
+    }
+}
+
+/// A row's latest features, read where the history keeps them.
+pub(super) type Latest<'a> = &'a (dyn Fn(usize) -> &'a Features + Sync);
 
 /// Every tracked subject, one row each, in the order subjects were first tracked.
-#[derive(Default)]
 pub(super) struct Memory {
     recall: Option<Recall>,
-    rows: BTreeMap<Vec<u8>, usize>,
-    subjects: Vec<Vec<u8>>,
     kinds: Vec<usize>,
-    codes: Vec<Option<Code>>,
-    /// Per row, `dims` values each: the state part and the text part of its key.
-    state: Vec<f32>,
-    text: Vec<f32>,
-    index: Index,
+    /// Per row, where its text code is in `codes`.
+    coded: Vec<Option<usize>>,
+    codes: Vec<Code>,
+    places: Vec<Option<Place>>,
+    partitions: Vec<Kind>,
+    /// Rows first tracked, or newly coded, since the last settle, in that order.
+    pending: Vec<usize>,
 }
 
-/// The inverted file over the text parts of coded subjects' keys.
-#[derive(Default)]
-struct Index {
-    centroids: Vec<f32>,
-    lists: Vec<Vec<usize>>,
-    /// Coded subjects not yet under a centroid (before the first build).
-    loose: Vec<usize>,
-    /// Subjects with no text code, read by every recall.
-    uncoded: Vec<usize>,
-    /// How many coded subjects the last build indexed.
-    built: usize,
+impl Default for Memory {
+    fn default() -> Self {
+        Self {
+            recall: None,
+            kinds: Vec::new(),
+            coded: Vec::new(),
+            codes: Vec::new(),
+            places: Vec::new(),
+            partitions: (0..SUBJECT_KINDS).map(|_| Kind::default()).collect(),
+            pending: Vec::new(),
+        }
+    }
 }
 
 // classified(measured_machine): Lloyd iterations of each deterministic centroid build
 const ITERATIONS: usize = 4;
-/// The index is rebuilt once the coded subjects have grown this many times since the last build, so
-/// a list stays about √n long while subjects arrive between refreshes.
-// classified(measured_machine): growth factor of the coded subjects that triggers a rebuild
-const REBUILD_GROWTH: usize = 4;
 
 impl Memory {
-    fn dims(&self) -> usize {
-        self.recall.as_ref().map(|r| r.dims).into_iter().sum()
-    }
-    fn row_of(&mut self, subject: &[u8], kind: usize) -> usize {
-        if let Some(&row) = self.rows.get(subject) {
-            return row;
-        }
-        let row = self.subjects.len();
-        let dims = self.dims();
-        self.rows.insert(subject.to_vec(), row);
-        self.subjects.push(subject.to_vec());
-        self.kinds.push(kind);
-        self.codes.push(None);
-        self.state.extend(std::iter::repeat_n(0., dims));
-        self.text.extend(std::iter::repeat_n(0., dims));
-        self.index.uncoded.push(row);
-        row
-    }
-    /// Key `subject`'s state from its latest features, adding it on its first track.
-    pub(super) fn update(&mut self, subject: &[u8], kind: usize, latest: &Features) -> Result<(), String> {
-        if self.recall.is_none() {
-            return Ok(());
-        }
-        let row = self.row_of(subject, kind);
-        let dims = self.dims();
-        let recall = self.recall.as_ref().ok_or("unkeyed memory")?;
-        recall
-            .keys
-            .get(kind)
-            .ok_or("unknown subject kind")?
-            .apply(latest, &mut self.state[row * dims..(row + 1) * dims]);
-        Ok(())
-    }
-    /// Give `subject` its text code, from its own statements.
-    pub(super) fn set_code(&mut self, subject: &[u8], code: Code) -> Result<(), String> {
-        let &row = self.rows.get(subject).ok_or("code for an untracked subject")?;
-        let dims = self.dims();
-        let recall = self.recall.as_ref().ok_or("unkeyed memory")?;
-        recall.text_keys[self.kinds[row]].apply(&code, &mut self.text[row * dims..(row + 1) * dims]);
-        let first = self.codes[row].is_none();
-        self.codes[row] = Some(code);
-        if first {
-            self.index.uncoded.retain(|r| *r != row);
-            match self.nearest(row) {
-                Some(list) => self.index.lists[list].push(row),
-                None => self.index.loose.push(row),
-            }
-            let coded = self.codes.iter().filter(|c| c.is_some()).count();
-            if coded >= self.index.built.max(1) * REBUILD_GROWTH {
-                self.build();
-            }
-        }
-        Ok(())
-    }
-    pub(super) fn code(&self, subject: &[u8]) -> Option<&Code> {
-        self.rows.get(subject).and_then(|&row| self.codes[row].as_ref())
-    }
-    /// The centroid list whose centroid is closest to `row`'s text part.
-    fn nearest(&self, row: usize) -> Option<usize> {
-        let dims = self.dims();
-        let x = &self.text[row * dims..(row + 1) * dims];
-        self.index
-            .centroids
-            .chunks_exact(dims)
-            .enumerate()
-            .min_by(|(_, a), (_, b)| distance(x, a).total_cmp(&distance(x, b)))
-            .map(|(list, _)| list)
-    }
-    /// Rebuild the centroids over every coded subject: √n of them, started from the first coded
-    /// subjects in first-tracked order, refined by a fixed number of Lloyd iterations.
-    fn build(&mut self) {
-        let dims = self.dims();
-        let coded: Vec<usize> = (0..self.subjects.len()).filter(|r| self.codes[*r].is_some()).collect();
-        self.index.built = coded.len();
-        let count = coded.len().isqrt().max(1);
-        if coded.is_empty() || dims == 0 {
-            return;
-        }
-        let mut centroids: Vec<f32> = coded
-            .iter()
-            .take(count)
-            .flat_map(|r| self.text[r * dims..(r + 1) * dims].iter().copied())
-            .collect();
-        let mut lists = vec![Vec::new(); count];
-        for _ in 0..ITERATIONS {
-            lists.iter_mut().for_each(Vec::clear);
-            for &r in &coded {
-                let x = &self.text[r * dims..(r + 1) * dims];
-                let list = centroids
-                    .chunks_exact(dims)
-                    .enumerate()
-                    .min_by(|(_, a), (_, b)| distance(x, a).total_cmp(&distance(x, b)))
-                    .map(|(list, _)| list)
-                    .expect("at least one centroid");
-                lists[list].push(r);
-            }
-            for (list, members) in lists.iter().enumerate() {
-                if members.is_empty() {
-                    continue;
-                }
-                let centroid = &mut centroids[list * dims..(list + 1) * dims];
-                centroid.fill(0.);
-                for &r in members {
-                    for (c, x) in centroid.iter_mut().zip(&self.text[r * dims..(r + 1) * dims]) {
-                        *c += x;
-                    }
-                }
-                let size = float_of_usize(members.len());
-                centroid.iter_mut().for_each(|c| *c /= size);
-            }
-        }
-        self.index.centroids = centroids;
-        self.index.lists = lists;
-        self.index.loose.clear();
-    }
-    /// Take new maps and rekey every subject in `tracked` (subject, kind, latest, code), in the
-    /// order the history first tracked them; the index is rebuilt under the new text maps.
-    pub(super) fn refresh<'a>(
-        &mut self,
-        recall: Recall,
-        tracked: impl Iterator<Item = (&'a [u8], usize, &'a Features, Option<Code>)>,
-    ) -> Result<(), String> {
-        *self = Memory {
-            recall: Some(recall),
-            ..Memory::default()
-        };
-        for (subject, kind, latest, code) in tracked {
-            self.update(subject, kind, latest)?;
-            if let Some(code) = code {
-                let row = self.rows[subject];
-                let dims = self.dims();
-                let recall = self.recall.as_ref().ok_or("unkeyed memory")?;
-                recall.text_keys[kind].apply(&code, &mut self.text[row * dims..(row + 1) * dims]);
-                self.codes[row] = Some(code);
-                self.index.uncoded.retain(|r| *r != row);
-            }
-        }
-        self.build();
-        Ok(())
+    /// Take the maps the model has learned. The index holds content, so nothing is rekeyed.
+    pub(super) fn set_maps(&mut self, recall: Recall) {
+        self.recall = Some(recall);
     }
     pub(super) fn maps(&self) -> Option<&Recall> {
         self.recall.as_ref()
     }
-    /// Every tracked subject's code, by subject, for a refresh.
-    pub(super) fn codes(&self) -> BTreeMap<Vec<u8>, Code> {
-        self.subjects
-            .iter()
-            .zip(&self.codes)
-            .filter_map(|(s, c)| c.map(|c| (s.clone(), c)))
-            .collect()
+    /// Take `row`, a subject first tracked, of `kind`; it is placed at the next settle.
+    pub(super) fn track(&mut self, row: usize, kind: usize) -> Result<(), String> {
+        if row != self.kinds.len() || kind >= SUBJECT_KINDS {
+            return Err("memory rows out of step with the history".into());
+        }
+        self.kinds.push(kind);
+        self.coded.push(None);
+        self.places.push(None);
+        self.pending.push(row);
+        Ok(())
     }
-    /// The subjects whose keys score highest against the query of `latest` and `own` (the asking
-    /// listing's code), best first, at most `neighbors`, none of `exclude`. Equal scores go to the
-    /// subject tracked first.
-    pub(super) fn recall(&self, latest: &Features, own: Option<&Code>, exclude: &[&[u8]]) -> Vec<&[u8]> {
+    pub(super) fn code(&self, row: usize) -> Option<&Code> {
+        self.coded
+            .get(row)
+            .copied()
+            .flatten()
+            .and_then(|at| self.codes.get(at))
+    }
+    fn content(&self, row: usize, latest: &Features) -> Content {
+        let mut content = [0.; CONTENT];
+        let (state, text) = content.split_at_mut(F);
+        state.copy_from_slice(latest);
+        if let Some(code) = self.code(row) {
+            text.copy_from_slice(code);
+        }
+        content
+    }
+    /// `row`'s latest features moved from `old` to `new`. Its list's sum follows; a subject placed
+    /// by its state moves to the list nearest its new state.
+    pub(super) fn moved(&mut self, row: usize, old: &Features, new: &Features) -> Result<(), String> {
+        let Some(place) = self.places.get(row).copied().flatten() else {
+            // Not placed yet: the next settle places it with its features as they are then.
+            return Ok(());
+        };
+        let kind = self.kinds[row];
+        let part = self.partitions[kind].part_mut(place.basis);
+        let list = part.lists.get_mut(place.list).ok_or("a place in no list")?;
+        for ((s, n), o) in list.sum.iter_mut().zip(new).zip(old) {
+            *s += f64::from(*n) - f64::from(*o);
+        }
+        if place.basis == Basis::State {
+            let target = nearest(new, &part.centroids, F).ok_or("a placed subject in an unbuilt partition")?;
+            if target != place.list {
+                let content = self.content(row, new);
+                self.remove(row, &content)?;
+                self.insert(row, Basis::State, target, &content);
+            }
+        }
+        Ok(())
+    }
+    /// Give `row` its text code, from its own statements. A subject already placed by its state is
+    /// taken out and placed by its text at the next settle.
+    pub(super) fn set_code(&mut self, row: usize, code: Code, latest: &Features) -> Result<(), String> {
+        if row >= self.kinds.len() {
+            return Err("code for an untracked subject".into());
+        }
+        if self.places[row].is_some() {
+            let content = self.content(row, latest);
+            self.remove(row, &content)?;
+            self.pending.push(row);
+        }
+        match self.coded[row] {
+            Some(at) => self.codes[at] = code,
+            None => {
+                self.coded[row] = Some(self.codes.len());
+                self.codes.push(code);
+            }
+        }
+        Ok(())
+    }
+    fn remove(&mut self, row: usize, content: &Content) -> Result<(), String> {
+        let place = self.places[row].take().ok_or("removing a subject not placed")?;
+        let part = self.partitions[self.kinds[row]].part_mut(place.basis);
+        let list = part.lists.get_mut(place.list).ok_or("a place in no list")?;
+        if list.members.get(place.position) != Some(&row) {
+            return Err("a place that does not hold its subject".into());
+        }
+        list.members.swap_remove(place.position);
+        for (s, c) in list.sum.iter_mut().zip(content) {
+            *s -= f64::from(*c);
+        }
+        if let Some(&moved) = list.members.get(place.position) {
+            if let Some(p) = self.places[moved].as_mut() {
+                p.position = place.position;
+            }
+        }
+        Ok(())
+    }
+    fn insert(&mut self, row: usize, basis: Basis, list: usize, content: &Content) {
+        let part = self.partitions[self.kinds[row]].part_mut(basis);
+        let target = &mut part.lists[list];
+        self.places[row] = Some(Place {
+            basis,
+            list,
+            position: target.members.len(),
+        });
+        target.members.push(row);
+        for (s, c) in target.sum.iter_mut().zip(content) {
+            *s += f64::from(*c);
+        }
+    }
+    /// The vector `row` is placed by under `basis`.
+    fn basis_vector<'s, 'l: 's>(&'s self, row: usize, basis: Basis, latest: Latest<'l>) -> Result<&'s [f32], String> {
+        match basis {
+            Basis::Text => Ok(self.code(row).ok_or("placing by text a subject with no code")?),
+            Basis::State => Ok(latest(row)),
+        }
+    }
+    /// Place every row first tracked or newly coded since the last settle: by its text code where it
+    /// has one, else by its latest features. A partition is rebuilt instead once as many subjects
+    /// have arrived in it since its last build as that build placed.
+    pub(super) fn settle(&mut self, latest: Latest) -> Result<(), String> {
+        let mut arriving: BTreeMap<(usize, Basis), Vec<usize>> = BTreeMap::new();
+        for row in std::mem::take(&mut self.pending) {
+            if self.places[row].is_some() {
+                continue;
+            }
+            let basis = match self.coded[row] {
+                Some(_) => Basis::Text,
+                None => Basis::State,
+            };
+            arriving.entry((self.kinds[row], basis)).or_default().push(row);
+        }
+        for ((kind, basis), rows) in arriving {
+            let part = self.partitions[kind].part(basis);
+            if part.arrived + rows.len() >= part.built {
+                self.rebuild(kind, basis, rows, latest)?;
+                continue;
+            }
+            for row in rows {
+                let list = nearest(
+                    self.basis_vector(row, basis, latest)?,
+                    &self.partitions[kind].part(basis).centroids,
+                    width(basis),
+                )
+                .ok_or("placing into an unbuilt partition")?;
+                let content = self.content(row, latest(row));
+                self.insert(row, basis, list, &content);
+                self.partitions[kind].part_mut(basis).arrived += 1;
+            }
+        }
+        Ok(())
+    }
+    /// Rebuild one partition over its members and `arriving`: about √n centroids, started from
+    /// members evenly spaced in first-tracked order, refined by Lloyd iterations; every member is
+    /// then in the list of its nearest centroid.
+    fn rebuild(&mut self, kind: usize, basis: Basis, arriving: Vec<usize>, latest: Latest) -> Result<(), String> {
+        let old = std::mem::take(self.partitions[kind].part_mut(basis));
+        let mut rows: Vec<usize> = old
+            .lists
+            .iter()
+            .flat_map(|l| l.members.iter().copied())
+            .chain(arriving)
+            .collect();
+        rows.sort_unstable();
+        let w = width(basis);
+        let count = rows.len().isqrt().max(1);
+        let (centroids, assigned) = {
+            let vectors = rows
+                .iter()
+                .map(|r| self.basis_vector(*r, basis, latest))
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut centroids: Vec<f32> = (0..count)
+                .flat_map(|i| vectors[i * rows.len() / count].iter().copied())
+                .collect();
+            let mut assigned = assign(&vectors, &centroids, w)?;
+            for _ in 0..ITERATIONS {
+                let mut sums = vec![0f64; count * w];
+                let mut sizes = vec![0usize; count];
+                for (v, &list) in vectors.iter().zip(&assigned) {
+                    sizes[list] += 1;
+                    for (s, x) in sums[list * w..(list + 1) * w].iter_mut().zip(v.iter()) {
+                        *s += f64::from(*x);
+                    }
+                }
+                for ((centroid, sum), size) in centroids.chunks_exact_mut(w).zip(sums.chunks_exact(w)).zip(&sizes) {
+                    if *size == 0 {
+                        continue;
+                    }
+                    let n = f64::from(float_of_usize(*size));
+                    for (c, s) in centroid.iter_mut().zip(sum) {
+                        *c = (s / n).elem::<f32>();
+                    }
+                }
+                assigned = assign(&vectors, &centroids, w)?;
+            }
+            (centroids, assigned)
+        };
+        let part = self.partitions[kind].part_mut(basis);
+        part.centroids = centroids;
+        part.lists = (0..count)
+            .map(|_| List {
+                members: Vec::new(),
+                sum: vec![0.; CONTENT],
+            })
+            .collect();
+        part.built = rows.len();
+        part.arrived = 0;
+        for (row, list) in rows.into_iter().zip(assigned) {
+            let content = self.content(row, latest(row));
+            self.insert(row, basis, list, &content);
+        }
+        Ok(())
+    }
+    /// The subjects whose keys score highest against the query of a row with features `latest` and
+    /// the asking listing's code `own`, best first, at most `neighbors`, none of `exclude`. Equal
+    /// scores go to the subject tracked first. Only placed subjects are recalled: settle first.
+    pub(super) fn recall(
+        &self,
+        latest: &Features,
+        own: Option<&Code>,
+        exclude: &[usize],
+        latest_of: Latest,
+    ) -> Vec<usize> {
         let Some(recall) = &self.recall else {
             return Vec::new();
         };
         if recall.neighbors == 0 {
             return Vec::new();
         }
-        let dims = recall.dims;
-        let mut q_state = vec![0.; dims];
-        recall.query.apply(latest, &mut q_state);
-        let mut q_text = vec![0.; dims];
-        if let Some(own) = own {
-            recall.text_query.apply(own, &mut q_text);
-        }
-        let query: Vec<f32> = q_state.iter().zip(&q_text).map(|(a, b)| a + b).collect();
-        // Stage one: the lists whose centroids score highest against the text query.
-        let mut lists: Vec<(Score, usize)> = self
-            .index
-            .centroids
-            .chunks_exact(dims)
-            .enumerate()
-            .map(|(list, c)| (Score(dot(c, &q_text)), list))
-            .collect();
-        lists.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        let candidates = lists
-            .iter()
-            .take(recall.probes)
-            .flat_map(|(_, list)| self.index.lists[*list].iter())
-            .chain(&self.index.loose)
-            .chain(&self.index.uncoded);
-        // Stage two: the full key against the full query.
-        let mut best: BinaryHeap<Reverse<(Score, Reverse<usize>)>> = BinaryHeap::new();
-        for &row in candidates {
-            let subject = &self.subjects[row];
-            if exclude.contains(&subject.as_slice()) {
-                continue;
+        let pulled = recall.pull(&recall.query_of(latest, own));
+        // Stage one: every list by its members' mean score under this query.
+        let mut lists: Vec<(Score, usize, Basis, usize)> = Vec::new();
+        for (kind, partitions) in self.partitions.iter().enumerate() {
+            for basis in [Basis::Text, Basis::State] {
+                for (i, list) in partitions.part(basis).lists.iter().enumerate() {
+                    if list.members.is_empty() {
+                        continue;
+                    }
+                    let total: f64 = pulled.weights[kind]
+                        .iter()
+                        .zip(&list.sum)
+                        .map(|(w, s)| f64::from(*w) * s)
+                        .sum();
+                    let mean = total.elem::<f32>() / float_of_usize(list.members.len());
+                    lists.push((Score(mean + pulled.offsets[kind]), kind, basis, i));
+                }
             }
-            let key = (0..dims).map(|d| self.state[row * dims + d] + self.text[row * dims + d]);
-            let score = Score(key.zip(&query).map(|(k, q)| k * q).sum());
-            let entry = Reverse((score, Reverse(row)));
-            if best.len() < recall.neighbors {
-                best.push(entry);
-            } else if best.peek().is_some_and(|worst| entry < *worst) {
-                best.pop();
-                best.push(entry);
+        }
+        lists.sort_by(|a, b| b.0.cmp(&a.0).then((a.1, a.2, a.3).cmp(&(b.1, b.2, b.3))));
+        // Stage two: each member of the best lists by its own score.
+        let mut best: BinaryHeap<Reverse<(Score, Reverse<usize>)>> = BinaryHeap::new();
+        for &(_, kind, basis, i) in lists.iter().take(recall.probes) {
+            let weights = &pulled.weights[kind];
+            let (state, text) = weights.split_at(F);
+            for &row in &self.partitions[kind].part(basis).lists[i].members {
+                if exclude.contains(&row) {
+                    continue;
+                }
+                let mut score = dot(state, latest_of(row)) + pulled.offsets[kind];
+                if let Some(code) = self.code(row) {
+                    score += dot(text, code);
+                }
+                let entry = Reverse((Score(score), Reverse(row)));
+                if best.len() < recall.neighbors {
+                    best.push(entry);
+                } else if best.peek().is_some_and(|worst| entry < *worst) {
+                    best.pop();
+                    best.push(entry);
+                }
             }
         }
         let mut ranked: Vec<(Score, Reverse<usize>)> = best.into_iter().map(|Reverse(e)| e).collect();
         ranked.sort_by(|a, b| b.cmp(a));
-        ranked
-            .into_iter()
-            .map(|(_, Reverse(row))| self.subjects[row].as_slice())
-            .collect()
+        ranked.into_iter().map(|(_, Reverse(row))| row).collect()
     }
 }
 
-fn dot(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
+/// Each vector's nearest centroid, computed on every available core; each answer depends only on
+/// its own vector, so the result is the same on any number of cores.
+fn assign(vectors: &[&[f32]], centroids: &[f32], width: usize) -> Result<Vec<usize>, String> {
+    let mut out: Vec<Option<usize>> = vec![None; vectors.len()];
+    let cores = match std::thread::available_parallelism() {
+        Ok(n) => n.get(),
+        Err(_) => 1,
+    };
+    let chunk = vectors.len().div_ceil(cores).max(1);
+    std::thread::scope(|scope| {
+        for (vs, os) in vectors.chunks(chunk).zip(out.chunks_mut(chunk)) {
+            scope.spawn(move || {
+                for (v, o) in vs.iter().zip(os) {
+                    *o = nearest(v, centroids, width);
+                }
+            });
+        }
+    });
+    out.into_iter()
+        .collect::<Option<Vec<usize>>>()
+        .ok_or_else(|| "assigning to no centroids".to_owned())
 }
+
+/// The list whose centroid is nearest `v` in squared distance, ties to the first; none when there
+/// are no centroids.
+fn nearest(v: &[f32], centroids: &[f32], width: usize) -> Option<usize> {
+    let mut best: Option<(f32, usize)> = None;
+    for (i, c) in centroids.chunks_exact(width).enumerate() {
+        let d = distance(v, c);
+        if best.is_none_or(|(b, _)| d < b) {
+            best = Some((d, i));
+        }
+    }
+    best.map(|(_, i)| i)
+}
+
+// classified(measured_machine): f32 lanes of one 256-bit vector register, the width each sum accumulates in
+const LANES: usize = 8;
+/// a · b, accumulated in `LANES` independent sums, so the loop vectorizes and the result is the same
+/// on every machine.
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    let (a_lanes, a_rest) = a.as_chunks::<LANES>();
+    let (b_lanes, b_rest) = b.as_chunks::<LANES>();
+    let mut acc = [0f32; LANES];
+    for (x, y) in a_lanes.iter().zip(b_lanes) {
+        for ((s, x), y) in acc.iter_mut().zip(x).zip(y) {
+            *s += x * y;
+        }
+    }
+    let mut sum: f32 = acc.iter().sum();
+    for (x, y) in a_rest.iter().zip(b_rest) {
+        sum += x * y;
+    }
+    sum
+}
+/// The squared distance between a and b, accumulated as `dot` is.
 fn distance(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum()
+    let (a_lanes, a_rest) = a.as_chunks::<LANES>();
+    let (b_lanes, b_rest) = b.as_chunks::<LANES>();
+    let mut acc = [0f32; LANES];
+    for (x, y) in a_lanes.iter().zip(b_lanes) {
+        for ((s, x), y) in acc.iter_mut().zip(x).zip(y) {
+            *s += (x - y) * (x - y);
+        }
+    }
+    let mut sum: f32 = acc.iter().sum();
+    for (x, y) in a_rest.iter().zip(b_rest) {
+        sum += (x - y) * (x - y);
+    }
+    sum
 }
 
 /// An inner product under the total order of IEEE-754, so ranking never depends on NaN handling.
@@ -374,134 +619,291 @@ impl Ord for Score {
 mod tests {
     use super::*;
 
-    /// One-dimensional maps: a subject's state key is its feature 0 times its kind's weight, its
-    /// text key is its code's entry 0; the query reads the row's feature 0 and its code's entry 0.
-    fn recall(neighbors: usize, probes: usize, kind_weights: [f32; SUBJECT_KINDS]) -> Recall {
-        let pick = |input: usize, w: f32| {
-            let mut weight = vec![0.; input];
-            weight[0] = w;
-            (weight, None)
-        };
-        Recall::new(
-            neighbors,
-            probes,
-            1,
-            kind_weights.iter().map(|w| pick(F, *w)).collect(),
-            (0..SUBJECT_KINDS).map(|_| pick(CODE, 1.)).collect(),
-            pick(F, 1.),
-            pick(CODE, 1.),
-        )
-        .expect("shapes")
-    }
-    fn features(x: f32) -> Features {
-        let mut f = [0.; F];
-        f[0] = x;
-        f
-    }
-    fn code(x: f32) -> Code {
-        let mut c = [0.; CODE];
-        c[0] = x;
-        c
-    }
-
-    /// Recall ranks every tracked subject by its full key, best first, at most `neighbors`, never
-    /// the asker; a subject that moves is re-ranked at once; a refresh rekeys every subject under new
-    /// maps; equal scores go to the subject tracked first.
-    #[test]
-    fn recall_ranks_every_tracked_subject_by_its_current_key() {
-        let mut memory = Memory::default();
-        memory
-            .refresh(recall(2, 1, [1.; SUBJECT_KINDS]), std::iter::empty())
-            .expect("refresh");
-        for (subject, x) in [(b"a", 0.5), (b"b", 2.), (b"c", 1.), (b"d", 3.)] {
-            memory.update(subject, 0, &features(x)).expect("update");
+    /// Deterministic test values in {-1, 0, 1} from a fixed integer sequence, so every product and
+    /// sum below is an integer that f32 holds exactly, and every comparison is by equality (ties
+    /// included, which both rankings break by row).
+    struct Values(u64);
+    impl Values {
+        fn next(&mut self) -> f32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            match self.0 >> 62 {
+                0 => -1.,
+                3 => 1.,
+                _ => 0.,
+            }
         }
-        let asking = features(1.);
-        assert_eq!(memory.recall(&asking, None, &[]), vec![b"d".as_slice(), b"b".as_slice()]);
-        assert_eq!(
-            memory.recall(&asking, None, &[b"d".as_slice()]),
-            vec![b"b".as_slice(), b"c".as_slice()]
-        );
-        memory.update(b"a", 0, &features(9.)).expect("update");
-        assert_eq!(memory.recall(&asking, None, &[]), vec![b"a".as_slice(), b"d".as_slice()]);
-        let mut kinds = [1.; SUBJECT_KINDS];
-        kinds[1] = -1.;
-        let tracked = [
-            (b"a".as_slice(), 0, features(0.5), None),
-            (b"b".as_slice(), 0, features(2.), None),
-            (b"c".as_slice(), 1, features(5.), None),
-            (b"d".as_slice(), 0, features(2.), None),
-        ];
-        memory
-            .refresh(recall(4, 1, kinds), tracked.iter().map(|(s, k, f, c)| (*s, *k, f, *c)))
-            .expect("refresh");
-        assert_eq!(
-            memory.recall(&asking, None, &[]),
-            vec![b"b".as_slice(), b"d".as_slice(), b"a".as_slice(), b"c".as_slice()]
-        );
-        let mut unkeyed = Memory::default();
-        unkeyed.update(b"a", 0, &features(1.)).expect("update");
-        assert!(unkeyed.recall(&asking, None, &[]).is_empty());
+        fn features(&mut self) -> Features {
+            std::array::from_fn(|_| self.next())
+        }
+        fn code(&mut self) -> Code {
+            std::array::from_fn(|_| self.next())
+        }
+        fn weights(&mut self, input: usize, dims: usize, bias: bool) -> Weights {
+            let w = (0..input * dims).map(|_| self.next()).collect();
+            let b = bias.then(|| (0..dims).map(|_| self.next()).collect());
+            (w, b)
+        }
+        fn recall(&mut self, neighbors: usize, probes: usize, dims: usize) -> Recall {
+            Recall::new(
+                neighbors,
+                probes,
+                dims,
+                (0..SUBJECT_KINDS).map(|_| self.weights(F, dims, true)).collect(),
+                (0..SUBJECT_KINDS).map(|_| self.weights(CODE, dims, false)).collect(),
+                self.weights(F, dims, true),
+                self.weights(CODE, dims, false),
+            )
+            .expect("shapes")
+        }
     }
 
-    /// Two subjects in the same state are told apart by their text, and the asking listing's own
-    /// code decides which it recalls.
+    /// The score the network computes: the query times the key, each by its forward map.
+    fn forward_score(recall: &Recall, latest: &Features, own: Option<&Code>, kind: usize, x: &Features, code: Option<&Code>) -> f32 {
+        let q = recall.query_of(latest, own);
+        let mut key = vec![0.; recall.dims];
+        recall.keys[kind].apply(x, &mut key);
+        if let Some(code) = code {
+            let mut text = vec![0.; recall.dims];
+            recall.text_keys[kind].apply(code, &mut text);
+            for (k, t) in key.iter_mut().zip(&text) {
+                *k += t;
+            }
+        }
+        q.iter().zip(&key).map(|(a, b)| a * b).sum()
+    }
+
+    /// A population of subjects of every kind, some coded, kept as the history would keep them.
+    struct Population {
+        memory: Memory,
+        latest: Vec<Features>,
+    }
+    impl Population {
+        fn new(recall: Recall, values: &mut Values, subjects: usize) -> Self {
+            let mut memory = Memory::default();
+            memory.set_maps(recall);
+            let mut latest = Vec::new();
+            for row in 0..subjects {
+                let kind = row % SUBJECT_KINDS;
+                memory.track(row, kind).expect("track");
+                let x = values.features();
+                if kind % 2 == 0 {
+                    memory.set_code(row, values.code(), &x).expect("code");
+                }
+                latest.push(x);
+            }
+            let mut population = Self { memory, latest };
+            population.settle();
+            population
+        }
+        fn settle(&mut self) {
+            let latest = &self.latest;
+            self.memory.settle(&|r| &latest[r]).expect("settle");
+        }
+        fn recall(&self, row: &Features, own: Option<&Code>, exclude: &[usize]) -> Vec<usize> {
+            let latest = &self.latest;
+            self.memory.recall(row, own, exclude, &|r| &latest[r])
+        }
+        /// Every subject ranked by the network's own score, best first, ties to the first tracked.
+        fn exhaustive(&self, row: &Features, own: Option<&Code>, exclude: &[usize]) -> Vec<usize> {
+            let recall = self.memory.maps().expect("maps");
+            let mut all: Vec<(Score, Reverse<usize>)> = (0..self.latest.len())
+                .filter(|r| !exclude.contains(r))
+                .map(|r| {
+                    let score = forward_score(recall, row, own, self.memory.kinds[r], &self.latest[r], self.memory.code(r));
+                    (Score(score), Reverse(r))
+                })
+                .collect();
+            all.sort_by(|a, b| b.cmp(a));
+            all.into_iter().take(recall.neighbors).map(|(_, Reverse(r))| r).collect()
+        }
+        fn lists(&self) -> usize {
+            self.memory
+                .partitions
+                .iter()
+                .map(|k| k.text.lists.len() + k.state.lists.len())
+                .sum()
+        }
+        /// Every list's sum equals the sum of its members' content as they stand.
+        fn sums_hold(&self) -> bool {
+            self.memory.partitions.iter().all(|k| {
+                [&k.text, &k.state].iter().all(|p| {
+                    p.lists.iter().all(|l| {
+                        let mut sum = vec![0f64; CONTENT];
+                        for &r in &l.members {
+                            for (s, c) in sum.iter_mut().zip(self.memory.content(r, &self.latest[r])) {
+                                *s += f64::from(c);
+                            }
+                        }
+                        sum == l.sum
+                    })
+                })
+            })
+        }
+    }
+
+    /// With every list probed, recall is the exhaustive ranking by the network's own score: the
+    /// pullback of the query onto content is the query times the key.
+    #[test]
+    fn recall_with_every_list_probed_is_the_exhaustive_ranking() {
+        let mut values = Values(7);
+        let recall = values.recall(9, usize::MAX, 4);
+        let population = Population::new(recall, &mut values, 300);
+        for _ in 0..20 {
+            let row = values.features();
+            let own = values.code();
+            let exclude = [3, 17];
+            assert_eq!(
+                population.recall(&row, Some(&own), &exclude),
+                population.exhaustive(&row, Some(&own), &exclude)
+            );
+            assert_eq!(population.recall(&row, None, &[]), population.exhaustive(&row, None, &[]));
+        }
+    }
+
+    /// New maps rekey nothing: every subject stays where it was placed, and recall under the new
+    /// maps is the exhaustive ranking under them.
+    #[test]
+    fn new_maps_move_no_subject() {
+        let mut values = Values(11);
+        let recall = values.recall(7, usize::MAX, 3);
+        let mut population = Population::new(recall, &mut values, 200);
+        let before: Vec<Vec<usize>> = population
+            .memory
+            .partitions
+            .iter()
+            .flat_map(|k| [&k.text, &k.state])
+            .flat_map(|p| p.lists.iter().map(|l| l.members.clone()))
+            .collect();
+        population.memory.set_maps(values.recall(7, usize::MAX, 3));
+        let after: Vec<Vec<usize>> = population
+            .memory
+            .partitions
+            .iter()
+            .flat_map(|k| [&k.text, &k.state])
+            .flat_map(|p| p.lists.iter().map(|l| l.members.clone()))
+            .collect();
+        assert_eq!(before, after);
+        let row = values.features();
+        let own = values.code();
+        assert_eq!(
+            population.recall(&row, Some(&own), &[]),
+            population.exhaustive(&row, Some(&own), &[])
+        );
+    }
+
+    /// Moves keep every list's sum exact, a subject placed by its state follows its state to the
+    /// nearest list, and a coded subject stays in its text list.
+    #[test]
+    fn lists_follow_their_members() {
+        let mut values = Values(13);
+        let recall = values.recall(5, usize::MAX, 2);
+        let mut population = Population::new(recall, &mut values, 400);
+        assert!(population.sums_hold());
+        for step in 0..2000 {
+            let row = step * 7 % 400;
+            let new = values.features();
+            let old = population.latest[row];
+            population.memory.moved(row, &old, &new).expect("move");
+            population.latest[row] = new;
+            let place = population.memory.places[row].expect("placed");
+            let kind = population.memory.kinds[row];
+            match place.basis {
+                Basis::State => {
+                    let centroids = &population.memory.partitions[kind].state.centroids;
+                    assert_eq!(Some(place.list), nearest(&new, centroids, F));
+                }
+                Basis::Text => assert!(population.memory.code(row).is_some()),
+            }
+        }
+        assert!(population.sums_hold());
+        let row = values.features();
+        assert_eq!(population.recall(&row, None, &[]), population.exhaustive(&row, None, &[]));
+    }
+
+    /// A partition is rebuilt once as many subjects have arrived in it since its last build as that
+    /// build placed; arrivals in between go to their nearest list.
+    #[test]
+    fn a_partition_rebuilds_once_its_subjects_double() {
+        let mut values = Values(17);
+        let mut memory = Memory::default();
+        memory.set_maps(values.recall(3, 2, 2));
+        let mut latest: Vec<Features> = Vec::new();
+        let mut builds = Vec::new();
+        for row in 0..256 {
+            memory.track(row, 3).expect("track");
+            latest.push(values.features());
+            let held = &latest;
+            memory.settle(&|r| &held[r]).expect("settle");
+            let part = &memory.partitions[3].state;
+            if part.arrived == 0 {
+                builds.push(part.built);
+            }
+            assert_eq!(part.lists.len(), part.built.isqrt().max(1));
+        }
+        assert_eq!(builds, vec![1, 2, 4, 8, 16, 32, 64, 128, 256]);
+    }
+
+    /// Text tells apart two subjects in the same state, and the asking listing's own code decides
+    /// which it recalls; a subject coded after it was placed by its state moves to the text lists.
     #[test]
     fn text_separates_subjects_with_the_same_state() {
-        let mut memory = Memory::default();
-        memory
-            .refresh(recall(1, 1, [0.; SUBJECT_KINDS]), std::iter::empty())
-            .expect("refresh");
-        for subject in [b"bitcoin-ladder".as_slice(), b"rain-ladder".as_slice()] {
-            memory.update(subject, 0, &features(1.)).expect("update");
+        let mut values = Values(19);
+        let mut recall = values.recall(1, usize::MAX, 1);
+        for map in &mut recall.keys {
+            map.weight.fill(0.);
+            map.bias = None;
         }
-        memory.set_code(b"bitcoin-ladder", code(1.)).expect("code");
-        memory.set_code(b"rain-ladder", code(-1.)).expect("code");
-        let asking = features(1.);
-        assert_eq!(memory.recall(&asking, Some(&code(1.)), &[]), vec![b"bitcoin-ladder".as_slice()]);
-        assert_eq!(memory.recall(&asking, Some(&code(-1.)), &[]), vec![b"rain-ladder".as_slice()]);
+        for map in &mut recall.text_keys {
+            map.weight.fill(0.);
+            map.weight[0] = 1.;
+        }
+        recall.query.weight.fill(0.);
+        recall.query.bias = None;
+        recall.text_query.weight.fill(0.);
+        recall.text_query.weight[0] = 1.;
+        let mut memory = Memory::default();
+        memory.set_maps(recall);
+        let same = values.features();
+        let latest = vec![same; 2];
+        let held = &latest;
+        for row in 0..2 {
+            memory.track(row, 0).expect("track");
+        }
+        memory.settle(&|r| &held[r]).expect("settle");
+        let mut bitcoin = [0.; CODE];
+        bitcoin[0] = 1.;
+        let mut rain = [0.; CODE];
+        rain[0] = -1.;
+        memory.set_code(0, bitcoin, &same).expect("code");
+        memory.set_code(1, rain, &same).expect("code");
+        memory.settle(&|r| &held[r]).expect("settle");
+        assert!((0..2).all(|r| memory.places[r].is_some_and(|p| p.basis == Basis::Text)));
+        assert_eq!(memory.recall(&same, Some(&bitcoin), &[], &|r| &held[r]), vec![0]);
+        assert_eq!(memory.recall(&same, Some(&rain), &[], &|r| &held[r]), vec![1]);
     }
 
-    /// Stage one reads only the probed lists: with the index built over many coded subjects and one
-    /// list probed, the recalled subject is the best in the list nearest the text query, and a
-    /// subject with no code is always a candidate.
+    /// With one list probed, recall reads only that list: the best list's best member, and nothing
+    /// from the others, even a member that would score higher alone.
     #[test]
-    fn the_index_probes_the_lists_nearest_the_text_query() {
-        let mut memory = Memory::default();
-        memory
-            .refresh(recall(1, 1, [0.; SUBJECT_KINDS]), std::iter::empty())
-            .expect("refresh");
-        // Two clusters of text: far negative and far positive.
-        let mut subjects = Vec::new();
-        for i in 0..64u8 {
-            let s = vec![b'p', i];
-            memory.update(&s, 0, &features(0.)).expect("update");
-            subjects.push(s);
-        }
-        for (i, s) in subjects.iter().enumerate() {
-            let x = if i % 2 == 0 { -10. - float_of_usize(i) } else { 10. + float_of_usize(i) };
-            memory.set_code(s, code(x)).expect("code");
-        }
-        assert!(memory.index.centroids.len() > 1, "the index is built");
-        let recalled = memory.recall(&features(0.), Some(&code(1.)), &[]);
-        assert_eq!(recalled.len(), 1);
-        assert_eq!(recalled[0], subjects[63].as_slice(), "the best of the positive cluster");
-        // A subject with no code competes in every recall.
-        memory.update(b"series", 3, &features(0.)).expect("update");
-        let mut series_wins = recall(1, 1, [0.; SUBJECT_KINDS]);
-        series_wins.keys[3].bias = Some(vec![1e9]);
-        let tracked: Vec<(Vec<u8>, usize, Features, Option<Code>)> = subjects
+    fn one_probe_reads_one_list() {
+        let mut values = Values(23);
+        let recall = values.recall(1_000, 1, 4);
+        let population = Population::new(recall, &mut values, 900);
+        assert!(population.lists() > 1);
+        let row = values.features();
+        let recalled = population.recall(&row, None, &[]);
+        let lists: Vec<(usize, Basis, usize)> = recalled
             .iter()
-            .enumerate()
-            .map(|(i, s)| {
-                let x = if i % 2 == 0 { -10. - float_of_usize(i) } else { 10. + float_of_usize(i) };
-                (s.clone(), 0, features(0.), Some(code(x)))
+            .map(|&r| {
+                let p = population.memory.places[r].expect("placed");
+                (population.memory.kinds[r], p.basis, p.list)
             })
-            .chain([(b"series".to_vec(), 3, features(0.), None)])
             .collect();
-        memory
-            .refresh(series_wins, tracked.iter().map(|(s, k, f, c)| (s.as_slice(), *k, f, *c)))
-            .expect("refresh");
-        assert_eq!(memory.recall(&features(0.), Some(&code(1.)), &[]), vec![b"series".as_slice()]);
+        assert!(lists.windows(2).all(|w| w[0] == w[1]), "one list read");
+        let (kind, basis, list) = lists[0];
+        assert_eq!(recalled.len(), population.memory.partitions[kind].part(basis).lists[list].members.len());
     }
 }

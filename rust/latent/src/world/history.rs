@@ -90,11 +90,11 @@ pub struct Learned {
     pub coder: Arc<Coder>,
 }
 
+/// One tracked subject, at the row the memory knows it by: rows are in the order subjects were
+/// first tracked, so ties in recall go to the earlier.
 struct Track {
     /// [`Subject::kind`] of the subject tracked.
     kind: usize,
-    /// When it was first tracked, in the order of first tracking: ties in recall go to the earlier.
-    order: u64,
     wall: u64,
     latest: Features,
     mean: Features,
@@ -111,13 +111,14 @@ pub struct History {
     rates: Vec<f32>,
     stamp: Option<Stamp>,
     next: u64,
-    tracks: BTreeMap<Vec<u8>, Track>,
-    tracked: u64,
+    /// Each tracked subject's row, by its key.
+    rows: BTreeMap<Vec<u8>, usize>,
+    tracks: Vec<Track>,
     memory: super::memory::Memory,
     coder: Option<Arc<Coder>>,
-    /// Subjects first tracked since the last coding, in that order, whose statements the tape may
-    /// state: listings and governing sources.
-    uncoded: Vec<Subject>,
+    /// Subjects first tracked since the last coding, with their rows, in that order, whose
+    /// statements the tape may state: listings and governing sources.
+    uncoded: Vec<(Subject, usize)>,
     last_scale: BTreeMap<Key, f32>,
     reported_by_quantity: BTreeMap<Key, BTreeSet<Vec<u8>>>,
     sources: BTreeMap<[u8; 32], Weak<Vec<u32>>>,
@@ -251,7 +252,7 @@ impl History {
     }
     /// Take what the model has learned that the history computes with, after every optimizer step
     /// and at every start: the positive continuous-time decay rates (in s^-1) from its `log_rates`,
-    /// and its recall maps, under which every tracked subject is rekeyed.
+    /// its recall maps and its coder. The memory indexes content, so new maps rekey nothing.
     pub fn set_learned(&mut self, learned: Learned) -> Result<(), String> {
         let Learned {
             rates,
@@ -264,7 +265,8 @@ impl History {
         Self::check_rates(&rates)?;
         self.rates = rates;
         self.coder = Some(coder);
-        self.set_recall(recall)
+        self.memory.set_maps(recall);
+        Ok(())
     }
     pub fn next(&self) -> u64 {
         self.next
@@ -284,21 +286,12 @@ impl History {
             ..Self::default()
         };
         if let Some(maps) = maps {
-            self.memory.refresh(maps, std::iter::empty())?;
+            self.memory.set_maps(maps);
         }
         Ok(())
     }
-    /// Rekey every tracked subject under `recall`, in the order the subjects were first tracked.
-    fn set_recall(&mut self, recall: Recall) -> Result<(), String> {
-        let codes = self.memory.codes();
-        let mut tracked: Vec<(&Vec<u8>, &Track)> = self.tracks.iter().collect();
-        tracked.sort_by_key(|(_, t)| t.order);
-        self.memory.refresh(
-            recall,
-            tracked
-                .into_iter()
-                .map(|(key, t)| (key.as_slice(), t.kind, &t.latest, codes.get(key).copied())),
-        )
+    fn track(&self, key: &[u8]) -> Option<&Track> {
+        self.rows.get(key).map(|&row| &self.tracks[row])
     }
     /// Code every subject first tracked since the last coding, from its own statements, before any
     /// recall reads the memory. Subjects the tape states no text about keep no code.
@@ -308,18 +301,18 @@ impl History {
         }
         let coder = Arc::clone(self.coder.as_ref().ok_or("subjects to code, and no coder")?);
         let uncoded = std::mem::take(&mut self.uncoded);
-        let mut stated: Vec<(Vec<u8>, Vec<Text>)> = Vec::new();
-        for subject in &uncoded {
+        let mut stated: Vec<(usize, Vec<Text>)> = Vec::new();
+        for (subject, row) in &uncoded {
             let texts = self.statements(view, subject, processor)?;
             if !texts.is_empty() {
-                stated.push((subject.key(), texts));
+                stated.push((*row, texts));
             }
         }
         for batch in stated.chunks(CODING_BATCH) {
             let groups: Vec<&[Text]> = batch.iter().map(|(_, t)| t.as_slice()).collect();
             let codes = coder.codes(&groups)?;
-            for ((key, _), code) in batch.iter().zip(codes) {
-                self.memory.set_code(key, code)?;
+            for ((row, _), code) in batch.iter().zip(codes) {
+                self.memory.set_code(*row, code, &self.tracks[*row].latest)?;
             }
         }
         Ok(())
@@ -413,7 +406,8 @@ impl History {
                         .or_default()
                         .insert(key.clone());
                 }
-                let old = self.tracks.get(&key);
+                let row = self.rows.get(&key).copied();
+                let old = row.map(|r| &self.tracks[r]);
                 let dt = old.map(|prev| since(&now, &Mag::from_u64(prev.wall)));
                 let encoded = encode::event(event, &subject, stamp, dt.as_ref(), view)
                     .map_err(|e| format!("event layout {} overflow", e.kind.index()))?
@@ -459,31 +453,31 @@ impl History {
                         }
                     }
                 }
-                let order = match old {
-                    Some(prev) => prev.order,
-                    None => {
-                        self.tracked += 1;
-                        if matches!(subject, Subject::Agreement(_) | Subject::Source(_)) {
-                            self.uncoded.push(subject.clone());
-                        }
-                        self.tracked
-                    }
+                let track = Track {
+                    kind: subject.kind(),
+                    wall: stamp.wall_ns,
+                    latest,
+                    mean,
+                    variance,
+                    samples,
+                    filtered,
+                    filtered_grad,
                 };
-                self.memory.update(&key, subject.kind(), &latest)?;
-                self.tracks.insert(
-                    key,
-                    Track {
-                        kind: subject.kind(),
-                        order,
-                        wall: stamp.wall_ns,
-                        latest,
-                        mean,
-                        variance,
-                        samples,
-                        filtered,
-                        filtered_grad,
-                    },
-                );
+                match row {
+                    Some(row) => {
+                        self.memory.moved(row, &self.tracks[row].latest, &latest)?;
+                        self.tracks[row] = track;
+                    }
+                    None => {
+                        let row = self.tracks.len();
+                        self.memory.track(row, subject.kind())?;
+                        if matches!(subject, Subject::Agreement(_) | Subject::Source(_)) {
+                            self.uncoded.push((subject.clone(), row));
+                        }
+                        self.rows.insert(key, row);
+                        self.tracks.push(track);
+                    }
+                }
             }
         }
         self.next = view.cut_u64();
@@ -598,6 +592,10 @@ impl History {
     ) -> Result<Observation, String> {
         let cut = self.next.checked_sub(1).ok_or("empty history")?;
         self.code_uncoded(view, processor)?;
+        {
+            let tracks = &self.tracks;
+            self.memory.settle(&|row| &tracks[row].latest)?;
+        }
         if self.stamp != Some(at)
             || view.cut_u64() != self.next
             || book_seq.is_some_and(|v| v > cut)
@@ -675,7 +673,7 @@ impl History {
         let mut variance = [0.; F];
         let mut filtered = vec![[0.; F]; scales];
         let mut filtered_grad = vec![[0.; F]; scales];
-        if let Some(t) = self.tracks.get(&Subject::Agreement(listing.clone()).key()) {
+        if let Some(t) = self.track(&Subject::Agreement(listing.clone()).key()) {
             latest = t.latest;
             variance = t.variance;
             filtered = t.filtered.clone();
@@ -683,10 +681,7 @@ impl History {
         }
         let mut declared: Vec<Vec<u8>> = Vec::new();
         let mut declaration = [0.; F];
-        let own = match self
-            .tracks
-            .get(&Subject::Intervention(listing.clone()).key())
-        {
+        let own = match self.track(&Subject::Intervention(listing.clone()).key()) {
             Some(t) => t.latest,
             None => [0.; F],
         };
@@ -816,48 +811,50 @@ impl History {
         let reference_scale = self.last_scale.get(&listing_key).copied();
         // The listing's declared links, each its own token, then what recall finds among every
         // tracked subject; never the listing itself or the desk's own orders on it.
-        let own_subjects = [
-            Subject::Agreement(listing.clone()).key(),
-            Subject::Intervention(listing.clone()).key(),
-        ];
         let own_subject = Subject::Agreement(listing.clone());
         let statements = self.statements(view, &own_subject, processor)?;
-        let memory = &self.memory;
         // A subject the history has no track of has no state to attend to.
-        let neighbor = |key: &[u8], declared: bool| -> Result<Option<Neighbor>, String> {
-            let Some(t) = self.tracks.get(key) else {
-                return Ok(None);
-            };
+        let own_rows: Vec<usize> = [
+            own_subject.key(),
+            Subject::Intervention(listing.clone()).key(),
+        ]
+        .iter()
+        .filter_map(|key| self.rows.get(key).copied())
+        .collect();
+        let declared_rows: Vec<usize> = declared
+            .iter()
+            .filter_map(|key| self.rows.get(key).copied())
+            .filter(|row| !own_rows.contains(row))
+            .collect();
+        let neighbor = |row: usize, declared: bool| -> Result<Neighbor, String> {
+            let t = &self.tracks[row];
             let since = at
                 .wall_ns
                 .checked_sub(t.wall)
                 .ok_or("a neighbour moved after the observation")?;
-            Ok(Some(Neighbor {
+            Ok(Neighbor {
                 kind: t.kind,
-                code: memory.code(key).copied(),
+                code: self.memory.code(row).copied(),
                 declared,
                 latest: t.latest,
                 age: count(&Mag::from_u64(since)),
-            }))
+            })
         };
         let mut neighbors: Vec<Neighbor> = Vec::new();
-        for key in declared.iter().filter(|key| !own_subjects.contains(key)) {
-            if let Some(n) = neighbor(key, true)? {
-                neighbors.push(n);
-            }
+        for &row in &declared_rows {
+            neighbors.push(neighbor(row, true)?);
         }
-        let exclude: Vec<&[u8]> = declared
-            .iter()
-            .chain(own_subjects.iter())
-            .map(Vec::as_slice)
-            .collect();
-        for key in self
+        let exclude: Vec<usize> = declared_rows.iter().chain(&own_rows).copied().collect();
+        let own_code = self
+            .rows
+            .get(&own_subject.key())
+            .and_then(|&row| self.memory.code(row));
+        let tracks = &self.tracks;
+        for row in self
             .memory
-            .recall(&latest, self.memory.code(&own_subject.key()), &exclude)
+            .recall(&latest, own_code, &exclude, &|r| &tracks[r].latest)
         {
-            if let Some(n) = neighbor(key, false)? {
-                neighbors.push(n);
-            }
+            neighbors.push(neighbor(row, false)?);
         }
         Ok(Observation {
             cut,
@@ -943,7 +940,7 @@ mod tests {
                 };
                 h.advance(&view, &transition).expect("advance");
             }
-            let t = &h.tracks[&Subject::Agreement(listing.clone()).key()];
+            let t = &h.tracks[h.rows[&Subject::Agreement(listing.clone()).key()]];
             (t.filtered[0], t.filtered_grad[0])
         };
 

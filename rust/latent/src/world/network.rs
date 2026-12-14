@@ -66,9 +66,9 @@ impl Default for Architecture {
         }
     }
 }
-/// A neighbour's context beside its features: how long since it moved, and whether the listing's
-/// declaration links it.
 // classified(measured_machine): a neighbour's context is its age, its declared-link flag and its coded flag
+/// A neighbour's context beside its features: how long since it moved, whether the listing's
+/// declaration links it, and whether it has a text code.
 const NEIGHBOR_CONTEXT: usize = 3;
 pub(super) fn softplus<const D: usize>(x: Tensor<D>) -> Tensor<D> {
     x.clone().clamp_min(0.) + x.abs().neg().exp().log1p()
