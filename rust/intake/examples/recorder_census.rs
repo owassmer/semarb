@@ -13,9 +13,14 @@
 //! same way. The manifest speaks for the channels whose frames are kept only in rolling market
 //! segments, which this census does not read.
 //!
-//! `recorder_census table OUT TAPE_ID=DIR...` reads those listings, one per ledger file and
-//! named so that they sort in tape order, attributes every line to the recorder binary whose run
-//! it falls in, and writes OUT. It writes nothing while any frame or manifest channel is unbound.
+//! `recorder_census table OUT [--spellings FILE] TAPE_ID=DIR...` reads those listings, one per ledger
+//! file and named so that they sort in tape order, attributes every line to the recorder binary
+//! whose run it falls in, and writes OUT. It writes nothing while any frame or manifest channel is
+//! unbound. A recorder that named its channels otherwise than today's declarations do (a tape of an
+//! older format names each by its URL) is stated by FILE: for each origin, each such channel family
+//! either bound to the reader today's declarations give that endpoint, with the channels that
+//! declare it, or unread, with why. The row's witness says how many frames each way covers, and
+//! its `unread` lists the families no declaration reads.
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -171,9 +176,37 @@ struct Recorder {
     runs: BTreeMap<String, Vec<u64>>,
     readers: BTreeMap<String, BTreeMap<String, String>>,
     frames: u64,
+    /// Frames bound through the spellings file.
+    spelled: u64,
+    /// Frames of families the spellings file states unread, by origin and family.
+    unread: BTreeMap<String, BTreeMap<String, u64>>,
 }
 
-fn table(out: &Path, tapes: &[String]) -> Result<()> {
+/// What the spellings file states of a channel family a recorder named otherwise than today.
+enum Spelling {
+    Reader(String),
+    Unread,
+}
+
+fn spellings(path: &Path) -> Result<BTreeMap<(String, String), Spelling>> {
+    let doc: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+    let mut out = BTreeMap::new();
+    for (origin, families) in doc.as_object().ok_or("spellings: a table of origins")? {
+        for (family, stated) in families.as_object().ok_or("spellings: a table of families per origin")? {
+            let spelling = match (stated.get("reader").and_then(Value::as_str), stated.get("unread").and_then(Value::as_str)) {
+                (Some(reader), None) => Spelling::Reader(reader.to_owned()),
+                (None, Some(why)) if !why.is_empty() => Spelling::Unread,
+                (Some(_), Some(_)) | (None, Some(_)) | (None, None) => {
+                    return Err(format!("spellings: {origin} {family} states neither one reader nor why it is unread").into())
+                }
+            };
+            out.insert((origin.clone(), family.clone()), spelling);
+        }
+    }
+    Ok(out)
+}
+
+fn table(out: &Path, tapes: &[String], spelled: &BTreeMap<(String, String), Spelling>) -> Result<()> {
     let mut recorders: BTreeMap<String, Recorder> = BTreeMap::new();
     let mut unbound: BTreeMap<String, u64> = BTreeMap::new();
     for spec in tapes {
@@ -205,6 +238,29 @@ fn table(out: &Path, tapes: &[String]) -> Result<()> {
                             .entry((*origin).to_owned())
                             .or_default()
                             .insert((*grammar).to_owned(), (*reader).to_owned());
+                    }
+                    ["unbound", origin, _way, family, _why, n, _channel]
+                        if spelled.contains_key(&((*origin).to_owned(), (*family).to_owned())) =>
+                    {
+                        let digest = binary
+                            .as_ref()
+                            .ok_or_else(|| format!("{}: frames before any run", listing.display()))?;
+                        let recorder = recorders.entry(digest.clone()).or_default();
+                        let n: u64 = n.parse()?;
+                        match spelled.get(&((*origin).to_owned(), (*family).to_owned())) {
+                            Some(Spelling::Reader(reader)) => {
+                                recorder.frames += n;
+                                recorder.spelled += n;
+                                recorder
+                                    .readers
+                                    .entry((*origin).to_owned())
+                                    .or_default()
+                                    .insert((*family).to_owned(), reader.clone());
+                            }
+                            Some(Spelling::Unread) | None => {
+                                *recorder.unread.entry((*origin).to_owned()).or_default().entry((*family).to_owned()).or_default() += n;
+                            }
+                        }
                     }
                     ["unbound", origin, way, family, why, n, channel] => {
                         let digest = match &binary {
@@ -242,17 +298,33 @@ fn table(out: &Path, tapes: &[String]) -> Result<()> {
                     format!("{tape} runs began at seq {}", seqs.join(", "))
                 })
                 .collect();
-            json!({
+            let unread: u64 = recorder.unread.values().flat_map(BTreeMap::values).sum();
+            let families: usize = recorder.unread.values().map(BTreeMap::len).sum();
+            let mut witness = format!(
+                "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): {}. \
+                 {} frames, each bound by a grammar below; the channels of each run's recorded feed \
+                 manifests are bound by them too.",
+                runs.join("; "),
+                recorder.frames
+            );
+            if recorder.spelled > 0 {
+                witness.push_str(&format!(
+                    " {} of them name their channel by its URL, each bound to the reader today's declarations give that endpoint.",
+                    recorder.spelled
+                ));
+            }
+            if unread > 0 {
+                witness.push_str(&format!(" {unread} frames in {families} channel families no declaration reads are listed under unread."));
+            }
+            let mut row = json!({
                 "binary_sha256": digest,
-                "witness": format!(
-                    "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): {}. \
-                     {} frames, each bound by a grammar below; the channels of each run's recorded feed \
-                     manifests are bound by them too.",
-                    runs.join("; "),
-                    recorder.frames
-                ),
+                "witness": witness,
                 "readers": recorder.readers,
-            })
+            });
+            if unread > 0 {
+                row["unread"] = json!(recorder.unread);
+            }
+            row
         })
         .collect();
     let mut text = serde_json::to_string_pretty(&json!({"schema_version": 1, "recorders": rows}))?;
@@ -266,9 +338,10 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.as_slice() {
         [mode, path] if mode == "file" => file(Path::new(path)),
-        [mode, out, tapes @ ..] if mode == "table" && !tapes.is_empty() => {
-            table(Path::new(out), tapes)
+        [mode, out, flag, file, tapes @ ..] if mode == "table" && flag == "--spellings" && !tapes.is_empty() => {
+            table(Path::new(out), tapes, &spellings(Path::new(file))?)
         }
-        _ => Err("usage: recorder_census file LEDGER_FILE | table OUT TAPE_ID=DIR...".into()),
+        [mode, out, tapes @ ..] if mode == "table" && !tapes.is_empty() => table(Path::new(out), tapes, &BTreeMap::new()),
+        _ => Err("usage: recorder_census file LEDGER_FILE | table OUT [--spellings FILE] TAPE_ID=DIR...".into()),
     }
 }
