@@ -1255,6 +1255,121 @@ fn update_span_hash(h: &mut Sha256, span: &CoordSpan) {
     h.update(span.bytes.end.to_le_bytes());
 }
 
+/// One component's spans partitioned by its unifications (all of them, or the certified ones
+/// alone), each part with how many of its unifications are stated at each stratum.
+struct Parts {
+    certified_only: bool,
+    part: BTreeMap<CoordSpan, usize>,
+    /// By part: the count of its unifications at each stratum, lowest first.
+    strata: Vec<[usize; STRATA]>,
+}
+
+/// How many strata there are.
+// classified(wire_fact): the five strata of `Stratum`
+const STRATA: usize = 5;
+
+const BY_RANK: [Stratum; STRATA] = [
+    Stratum::FactualRecord,
+    Stratum::CorpusDeclaration,
+    Stratum::DefinitionalEquality,
+    Stratum::NormativeConsequence,
+    Stratum::QueryHypothesis,
+];
+
+fn rank(stratum: Stratum) -> usize {
+    match stratum {
+        Stratum::FactualRecord => 0,
+        Stratum::CorpusDeclaration => 1,
+        // classified(wire_fact): a stratum's rank among the five
+        Stratum::DefinitionalEquality => 2,
+        // classified(wire_fact): a stratum's rank among the five
+        Stratum::NormativeConsequence => 3,
+        // classified(wire_fact): a stratum's rank among the five
+        Stratum::QueryHypothesis => 4,
+    }
+}
+
+impl Parts {
+    fn of(
+        graph: &CredalEGraph,
+        spans: &BTreeSet<CoordSpan>,
+        unifications: &BTreeSet<EdgeKey>,
+        certified_only: bool,
+    ) -> Self {
+        let index: BTreeMap<&CoordSpan, usize> = spans.iter().enumerate().map(|(i, s)| (s, i)).collect();
+        let mut parent: Vec<usize> = (0..spans.len()).collect();
+        fn root(parent: &mut [usize], mut i: usize) -> usize {
+            while parent[i] != i {
+                parent[i] = parent[parent[i]];
+                i = parent[i];
+            }
+            i
+        }
+        let mut joins: Vec<(usize, Stratum)> = Vec::new();
+        for key in unifications {
+            let Some(edge) = graph.edge(key) else {
+                continue;
+            };
+            let HyperEdgeKind::CoordinateUnify {
+                left,
+                right,
+                authority,
+            } = &edge.kind
+            else {
+                continue;
+            };
+            if certified_only && !authority.certified() {
+                continue;
+            }
+            let (Some(&a), Some(&b)) = (index.get(left), index.get(right)) else {
+                continue;
+            };
+            let (ra, rb) = (root(&mut parent, a), root(&mut parent, b));
+            parent[ra] = rb;
+            joins.push((a, edge.stratum));
+        }
+        let mut strata = vec![[0usize; STRATA]; spans.len()];
+        for (at, stratum) in joins {
+            let r = root(&mut parent, at);
+            strata[r][rank(stratum)] += 1;
+        }
+        let part = spans
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.clone(), root(&mut parent, i)))
+            .collect();
+        Self {
+            certified_only,
+            part,
+            strata,
+        }
+    }
+
+    /// A stratum above the edge's own among the unifications of the parts its coordinates lie
+    /// in, the edge itself left out where `counted` says it is one of them.
+    fn above(&self, edge: &HyperEdge, counted: bool) -> Option<Stratum> {
+        let roots: BTreeSet<usize> = edge
+            .touched_coords()
+            .into_iter()
+            .filter_map(|c| self.part.get(c).copied())
+            .collect();
+        let mut total = [0usize; STRATA];
+        for r in roots {
+            for (sum, n) in total.iter_mut().zip(&self.strata[r]) {
+                *sum += n;
+            }
+        }
+        if counted && total[rank(edge.stratum)] > 0 {
+            total[rank(edge.stratum)] -= 1;
+        }
+        BY_RANK
+            .into_iter()
+            .zip(total)
+            .find(|(stratum, n)| *n > 0 && *stratum > edge.stratum)
+            .map(|(stratum, _)| stratum)
+    }
+}
+
 impl CredalEGraph {
     fn edge(&self, key: &EdgeKey) -> Option<&HyperEdge> {
         self.clauses
@@ -1430,19 +1545,38 @@ impl CredalEGraph {
             self.clauses.insert(clause.clone(), edges);
         }
         let (spans_after, unifications) = self.component(&seeds);
-        // Every edge of the affected component must depend on no stratum above its own.
+        // Every edge of the affected component must depend on no stratum above its own. The
+        // component is partitioned once, by every unification and by the certified ones alone,
+        // with the highest stratum among each part's unifications and how many hold it; an
+        // edge's dependencies are then read from the parts its coordinates lie in, less itself.
         let mut affected: BTreeSet<EdgeKey> = BTreeSet::new();
         for span in &spans_after {
             if let Some(keys) = self.touching.get(span) {
                 affected.extend(keys.iter().cloned());
             }
         }
+        let any = Parts::of(self, &spans_after, &unifications, false);
+        let certified_parts = Parts::of(self, &spans_after, &unifications, true);
         let mut violation = None;
         for key in &affected {
             let Some(edge) = self.edge(key) else {
                 continue;
             };
-            if let Some(dep) = self.dependencies(edge).into_iter().find(|d| *d > edge.stratum) {
+            if !edge.reads_classes() {
+                continue;
+            }
+            let (certified, own) = match &edge.kind {
+                HyperEdgeKind::CoordinateUnify { authority, .. } => (authority.certified(), true),
+                HyperEdgeKind::SemanticWall { authority, .. } => (authority.certified(), false),
+                HyperEdgeKind::FactualObservation { .. }
+                | HyperEdgeKind::NormativeBranch { .. }
+                | HyperEdgeKind::NormativeReading { .. }
+                | HyperEdgeKind::ResolutionFactor { .. } => (false, false),
+            };
+            let parts = if certified { &certified_parts } else { &any };
+            // Its own unification counts among its part's only where the partition took it.
+            let counted = own && (certified || !parts.certified_only);
+            if let Some(dep) = parts.above(edge, counted) {
                 violation = Some(format!(
                     "provenance non-interference violation on `{}`: stratum {:?} would depend on higher stratum {:?}",
                     edge.id, edge.stratum, dep

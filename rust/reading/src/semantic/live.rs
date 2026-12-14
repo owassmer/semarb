@@ -62,7 +62,7 @@ use crate::semantic::determination::{
     number_text, port_name, ports, program_edges, Port, READING_TASK, TASK,
 };
 use crate::semantic::egraph::{
-    exact_credal_weights, ClaimKey, ClauseId, CoordSpan, CredalAlternative, CredalEGraph,
+    exact_credal_weights, Allowed, ClaimKey, ClauseId, CoordSpan, CredalAlternative, CredalEGraph,
     HyperEdge, HyperEdgeKind, LoweredJointRelation, Stratum, WallAuthority,
 };
 use crate::semantic::execution::{derive_supervision, CandidateInterpretation, ObservedHistory};
@@ -89,6 +89,9 @@ struct Read {
     numerals: Vec<(Q, Range<usize>)>,
     /// The governing documents it names, by registry and code.
     sources: Vec<(String, String)>,
+    /// The legs it declares it is a combination of, in the venue's order: each leg's listing,
+    /// and whether the combination takes its paying side.
+    legs: Vec<(ClaimKey, bool)>,
 }
 
 /// A declared number the governing text writes: the parameter, its value, and the first span
@@ -225,6 +228,17 @@ fn read(listing: &Listing) -> Result<Read, Unread> {
     }
     sources.sort();
     sources.dedup();
+    let mut legs = Vec::with_capacity(listing.legs.len());
+    for leg in &listing.legs {
+        let (leg_registry, leg_code) = scoped(leg.instrument.id())?;
+        legs.push((
+            ClaimKey {
+                registry: leg_registry,
+                code: leg_code,
+            },
+            leg.sign == Sign::Pos,
+        ));
+    }
     terms.sort();
     terms.dedup();
     parents.sort();
@@ -262,6 +276,67 @@ fn read(listing: &Listing) -> Result<Read, Unread> {
         scalars,
         numerals,
         sources,
+        legs,
+    })
+}
+
+/// The parameter a venue states a combination's allowed leg misses under.
+const ALLOWED_LEG_MISSES: &str = "allowed_leg_misses";
+
+/// What a combination pays as a function of its legs, where each leg pays a share of one: the
+/// product over its legs of the leg's payout where it takes the paying side and one less it
+/// where it takes the other, or, where the venue allows `misses` legs to miss, one when at most
+/// that many legs miss. The program reads `leg{i}`, the payout of leg `i`. Every one of 101,299
+/// settled Kalshi combinations with all legs settled paid by this law (14 December 2026), the
+/// 491 with a fractionally settled leg included.
+fn combination_program(legs: &[(ClaimKey, bool)], misses: &Q, key: FlowKey, evidence: Vec<PassageText>) -> Result<Graph, String> {
+    let c = |q: Q| E::Const { value: q };
+    let hit = |i: usize, yes: bool| -> ValueExpr {
+        let leg = E::Input {
+            name: format!("leg{i}"),
+        };
+        if yes {
+            leg
+        } else {
+            E::Add {
+                a: Box::new(c(Q::one())),
+                b: Box::new(E::Neg { a: Box::new(leg) }),
+            }
+        }
+    };
+    let mut hits = legs.iter().enumerate().map(|(i, (_, yes))| hit(i, *yes));
+    let first = hits.next().ok_or("a combination of no leg")?;
+    let amount = if misses.is_zero() {
+        hits.fold(first, |acc, h| E::Mul {
+            a: Box::new(acc),
+            b: Box::new(h),
+        })
+    } else {
+        let total = hits.fold(first, |acc, h| E::Add {
+            a: Box::new(acc),
+            b: Box::new(h),
+        });
+        let count = u64::try_from(legs.len()).map_err(|_| "a leg count")?;
+        let needed = Q::from_u64(count).sub(misses);
+        E::IfLe {
+            a: Box::new(c(needed)),
+            b: Box::new(total),
+            when_le: Box::new(c(Q::one())),
+            otherwise: Box::new(c(Q::zero())),
+        }
+    };
+    Ok(Graph {
+        requirements: vec![Requirement {
+            obligation: key.obligation.clone(),
+            when: c(Q::one()),
+            evidence: evidence.clone(),
+        }],
+        flows: vec![Flow {
+            key,
+            when: c(Q::one()),
+            amount,
+            evidence,
+        }],
     })
 }
 
@@ -530,6 +605,9 @@ struct Listed {
     governing: Vec<(String, String)>,
     /// The latest record its declaration and governing documents were stated at.
     evidence: Mag,
+    /// What it pays as a function of the legs it declares, where it declares any and its terms
+    /// compile its payout asset.
+    combination: Option<Graph>,
 }
 
 impl Listed {
@@ -568,6 +646,11 @@ impl Listed {
         let named: Vec<(&str, usize)> = layers.iter().map(|(l, n)| (l.as_str(), *n)).collect();
         program_edges(program, &named, &self.slots()?)
     }
+}
+
+/// The kind of inferred reading a tick-zero reading among an issuer's programs is.
+fn tick_zero_kind(pool: &str) -> String {
+    format!("tick-zero reading among the programs of {pool}")
 }
 
 /// Whether a program pays what a trial's determination paid.
@@ -642,6 +725,9 @@ pub struct LiveCensus {
     pub tick_zero_settled: BTreeMap<String, (u64, u64)>,
     /// Lessons taught, by task.
     pub lessons: BTreeMap<String, usize>,
+    /// Listings that declare legs, and those of them stated as a function of their legs.
+    pub combinations: usize,
+    pub combination_factors: usize,
     /// Listings whose construction no determination has reached yet.
     pub without_program: usize,
     /// Listings whose construction's determinations no program of the search language explains.
@@ -689,6 +775,9 @@ pub struct SystemOne {
     weighed: BTreeMap<String, Vec<Q>>,
     /// The constructions of each issuer.
     pools: BTreeMap<String, BTreeSet<String>>,
+    /// Every distinct program each issuer pays by, with how many of its constructions hold it:
+    /// kept as constructions' programs change, never recounted from them.
+    pool_programs: BTreeMap<String, Vec<(Graph, usize)>>,
     /// The pages of each governing document version the view holds, by digest: each page's
     /// layer name and text.
     pages: BTreeMap<String, Vec<(String, String)>>,
@@ -749,6 +838,7 @@ impl SystemOne {
             reader: None,
             weighed: BTreeMap::new(),
             pools: BTreeMap::new(),
+            pool_programs: BTreeMap::new(),
             pages: BTreeMap::new(),
             unreadable_governing: BTreeMap::new(),
             naming: BTreeMap::new(),
@@ -770,6 +860,14 @@ impl SystemOne {
         self
     }
 
+    /// Each construction and how many listings it has: what the listings' declarations group
+    /// them into.
+    pub fn constructions(&self) -> impl Iterator<Item = (&str, usize)> {
+        self.constructions
+            .iter()
+            .map(|(name, c)| (name.as_str(), c.members.len()))
+    }
+
     /// Every lesson taught since the last take, in the order the settlements came.
     pub fn take_lessons(&mut self) -> Vec<Lesson> {
         std::mem::take(&mut self.lessons)
@@ -781,7 +879,36 @@ impl SystemOne {
 
     /// The hypergraph lowered into the exact-core seam.
     pub fn lowered(&self) -> Result<LoweredJointRelation, String> {
-        self.graph.lower_joint_relation(&[], &Bindings::new())
+        let mut lowered = self.graph.lower_joint_relation(&[], &Bindings::new())?;
+        // A tick-zero kind's counts move with every settlement of a listing read under it. Each
+        // reading carries the counts it was last stated with; the relation states the current.
+        let current = |authority: &mut WallAuthority| {
+            if let WallAuthority::Inferred {
+                kind,
+                pairs,
+                disagreements,
+                ..
+            } = authority
+            {
+                for (pool, counts) in &self.tick_zero {
+                    if *kind == tick_zero_kind(pool) {
+                        *pairs = counts.0;
+                        *disagreements = counts.1;
+                    }
+                }
+            }
+        };
+        for claim in &mut lowered.claims {
+            if let Some(basis) = &mut claim.basis {
+                current(basis);
+            }
+        }
+        for factor in lowered.factors.iter_mut().chain(lowered.credal_factors.iter_mut()) {
+            for authority in &mut factor.authorities {
+                current(authority);
+            }
+        }
+        Ok(lowered)
     }
 
     /// Fold every event of one transition, already applied to `view`, and restate each clause
@@ -913,21 +1040,42 @@ impl SystemOne {
         out
     }
 
-    /// Every program its issuer pays by: the programs of each of its constructions whose
-    /// determinations left any, each once.
+    /// Every program its issuer pays by, each once.
     fn pool_programs(&self, pool: &str) -> Vec<Graph> {
-        let mut out: Vec<Graph> = Vec::new();
-        for name in self.pools.get(pool).into_iter().flatten() {
-            let Some(c) = self.constructions.get(name) else {
-                continue;
-            };
-            for g in c.programs() {
-                if !out.contains(g) {
-                    out.push(g.clone());
+        self.pool_programs
+            .get(pool)
+            .into_iter()
+            .flatten()
+            .map(|(g, _)| g.clone())
+            .collect()
+    }
+
+    /// A construction's programs went from `before` to `after`: keep its issuer's distinct
+    /// programs, and say whether that set changed (a program no construction of it held, or one
+    /// none holds any more).
+    fn pool_shift(&mut self, pool: &str, before: &[Graph], after: &[Graph]) -> bool {
+        let held = self.pool_programs.entry(pool.to_owned()).or_default();
+        let mut changed = false;
+        for g in before {
+            if let Some(i) = held.iter().position(|(h, _)| h == g) {
+                if held[i].1 > 1 {
+                    held[i].1 -= 1;
+                } else {
+                    held.remove(i);
+                    changed = true;
                 }
             }
         }
-        out
+        for g in after {
+            match held.iter().position(|(h, _)| h == g) {
+                Some(i) => held[i].1 += 1,
+                None => {
+                    held.push((g.clone(), 1));
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 
     /// The clauses of every listing of an issuer read at tick zero: those of its constructions
@@ -1139,9 +1287,13 @@ impl SystemOne {
                 let before = c.trials.len();
                 c.trials.retain(|(_, k), _| k != claim);
                 if c.members.is_empty() {
+                    let gone: Vec<Graph> = c.programs().to_vec();
                     self.constructions.remove(&previous.construction);
                     if let Some(set) = self.pools.get_mut(&previous.read.pool) {
                         set.remove(&previous.construction);
+                    }
+                    if self.pool_shift(&previous.read.pool, &gone, &[]) {
+                        touched.extend(self.tick_zero_clauses(&previous.read.pool)?);
                     }
                 } else if c.trials.len() != before {
                     rebuild.insert(previous.construction.clone());
@@ -1227,6 +1379,26 @@ impl SystemOne {
                 },
                 None => Err("retired".into()),
             };
+            let combination = if read.legs.is_empty() {
+                None
+            } else {
+                let misses = match read.scalars.iter().find(|(name, _)| name == ALLOWED_LEG_MISSES) {
+                    Some((_, m)) => m.clone(),
+                    None => Q::zero(),
+                };
+                match view.listing(agreement).map(|l| self.compiler.compile(view, &l)) {
+                    Some(Ok(settlement)) => match (payout_key(&settlement.asset), settlement.witnesses.first()) {
+                        (Ok(key), Some(witness)) => Some(combination_program(
+                            &read.legs,
+                            &misses,
+                            key,
+                            witness.passages.to_vec(),
+                        )?),
+                        (Ok(_), None) | (Err(_), Some(_) | None) => None,
+                    },
+                    Some(Err(_)) | None => None,
+                }
+            };
             let declared = match compiled {
                 Ok(program) => {
                     self.undeclared.remove(claim);
@@ -1251,6 +1423,7 @@ impl SystemOne {
                     declared,
                     governing,
                     evidence,
+                    combination,
                 },
             );
             touched.extend(self.reclassify(&skeleton)?);
@@ -1425,8 +1598,15 @@ impl SystemOne {
                 for skeleton in skeletons {
                     touched.extend(self.reclassify(&skeleton)?);
                 }
-                // Its issuer's tick-zero readings are among programs this changed.
-                touched.extend(self.tick_zero_clauses(&pool)?);
+                // Its issuer's tick-zero readings are among its programs: restated where this
+                // changed which programs those are.
+                let now: Vec<Graph> = match self.constructions.get(&construction) {
+                    Some(c) => c.programs().to_vec(),
+                    None => Vec::new(),
+                };
+                if self.pool_shift(&pool, &before, &now) {
+                    touched.extend(self.tick_zero_clauses(&pool)?);
+                }
             }
         }
         // What the settlement teaches, once per determination: within its construction, the
@@ -1443,11 +1623,16 @@ impl SystemOne {
             if let Some(read_as) = self.at_tick_zero.remove(&claim) {
                 let paid = read_as.iter().any(|g| pays(g, &new_trial));
                 let entry = self.tick_zero.entry(read.pool.clone()).or_insert((0, 0));
+                let first = entry.0 == 0;
                 entry.0 += 1;
                 if !paid {
                     entry.1 += 1;
                 }
-                touched.extend(self.tick_zero_clauses(&read.pool)?);
+                // The kind's first settled listing gives its readings a measure: they are
+                // restated with it. Later counts are stated at lowering ([`Self::lowered`]).
+                if first {
+                    touched.extend(self.tick_zero_clauses(&read.pool)?);
+                }
             }
         }
         for c in rebuild {
@@ -1499,6 +1684,7 @@ impl SystemOne {
         let Some(c) = self.constructions.get_mut(construction) else {
             return Ok(touched);
         };
+        let before: Vec<Graph> = c.programs().to_vec();
         c.space = None;
         c.unexplained = None;
         let mut first = true;
@@ -1537,7 +1723,13 @@ impl SystemOne {
         for skeleton in skeletons {
             touched.extend(self.reclassify(&skeleton)?);
         }
-        touched.extend(self.tick_zero_clauses(&pool)?);
+        let now: Vec<Graph> = match self.constructions.get(construction) {
+            Some(c) => c.programs().to_vec(),
+            None => Vec::new(),
+        };
+        if self.pool_shift(&pool, &before, &now) {
+            touched.extend(self.tick_zero_clauses(&pool)?);
+        }
         Ok(touched)
     }
 
@@ -1766,6 +1958,28 @@ impl SystemOne {
         let Some(listed) = self.listings.get(claim) else {
             return Ok(());
         };
+        // A combination: what it pays is a function of the legs it declares, by the venue's own
+        // declaration, whatever its texts are read as.
+        if let Some(program) = &listed.combination {
+            let mut claims: Vec<ClaimKey> = listed.read.legs.iter().map(|(leg, _)| leg.clone()).collect();
+            claims.push(claim.clone());
+            let distinct: BTreeSet<&ClaimKey> = claims.iter().collect();
+            if distinct.len() == claims.len() {
+                edges.push(HyperEdge {
+                    id: format!("combination {} {}", claim.registry, claim.code),
+                    stratum: Stratum::CorpusDeclaration,
+                    kind: HyperEdgeKind::ResolutionFactor {
+                        claims,
+                        allowed: Allowed::Function {
+                            program: program.clone(),
+                        },
+                        authority: WallAuthority::VenueEnforced {
+                            source: format!("{} declared legs", listed.read.pool),
+                        },
+                    },
+                });
+            }
+        }
         let construction = self.constructions.get(&listed.construction);
         let uncontradicted = construction.is_some_and(|c| c.contradicted.is_empty());
         // Its declared program where its terms compile one no settlement of its construction has
@@ -1810,10 +2024,7 @@ impl SystemOne {
                         Some(&(pairs, disagreements)) if pairs > 0 => {
                             Some(WallAuthority::Inferred {
                                 reader_version,
-                                kind: format!(
-                                    "tick-zero reading among the programs of {}",
-                                    listed.read.pool
-                                ),
+                                kind: tick_zero_kind(&listed.read.pool),
                                 pairs,
                                 disagreements,
                             })
@@ -1991,6 +2202,12 @@ impl SystemOne {
                 c.declared_readings += 1;
             }
             c.governing_pages += l.governing.len();
+            if !l.read.legs.is_empty() {
+                c.combinations += 1;
+            }
+            if l.combination.is_some() {
+                c.combination_factors += 1;
+            }
         }
         c.readings = self.reading_kind.len();
         for (tick_zero, weighed) in self.reading_kind.values() {

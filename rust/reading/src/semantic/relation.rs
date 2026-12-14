@@ -523,16 +523,35 @@ pub struct FactorCheck {
 pub fn check_factors(factors: &[JointFactor], paid: &BTreeMap<ClaimKey, Q>) -> FactorCheck {
     let mut check = FactorCheck::default();
     for f in factors {
-        let Allowed::Rows(rows) = &f.allowed else {
-            continue;
-        };
         let realized: Option<Vec<Q>> = f.claims.iter().map(|c| paid.get(c).cloned()).collect();
         let Some(realized) = realized else {
             continue;
         };
         check.checked += 1;
-        let row: Vec<NormativeOutcome> = realized.iter().cloned().map(NormativeOutcome::Cash).collect();
-        if !rows.contains(&row) {
+        let held = match &f.allowed {
+            Allowed::Rows(rows) => {
+                let row: Vec<NormativeOutcome> =
+                    realized.iter().cloned().map(NormativeOutcome::Cash).collect();
+                rows.contains(&row)
+            }
+            // The last claim paid what the program pays at what its legs paid.
+            Allowed::Function { program } => {
+                let mut legs = crate::formula::Bindings::new();
+                match realized.split_last() {
+                    Some((last, before)) => {
+                        for (i, leg) in before.iter().enumerate() {
+                            legs.insert(format!("leg{i}"), leg.clone());
+                        }
+                        match program.evaluate(&legs) {
+                            Ok(awards) => awards.len() == 1 && awards.values().all(|a| a == last),
+                            Err(_) => false,
+                        }
+                    }
+                    None => false,
+                }
+            }
+        };
+        if !held {
             check.violations.push((f.claims.clone(), realized));
         }
     }

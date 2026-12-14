@@ -47,6 +47,15 @@ fn main() -> Result<(), String> {
     let fold_seconds = started.elapsed().as_secs_f64();
     let started = std::time::Instant::now();
     let lowered = one.lowered()?;
+    let mut by_size: Vec<(usize, &str)> = one.constructions().map(|(name, n)| (n, name)).collect();
+    by_size.sort_by(|a, b| b.cmp(a));
+    let singles = by_size.iter().filter(|(n, _)| *n == 1).count();
+    let largest: Vec<Value> = by_size
+        .iter()
+        .take(EXAMPLES)
+        .map(|(n, name)| json!({ "listings": n, "construction": name }))
+        .collect();
+    let smallest: Vec<&str> = by_size.iter().rev().take(EXAMPLES).map(|(_, name)| *name).collect();
     let lower_seconds = started.elapsed().as_secs_f64();
     // What one contract of each determined listing paid, in its asset.
     let mut paid = BTreeMap::new();
@@ -176,6 +185,11 @@ fn main() -> Result<(), String> {
                 "unreadable_governing": census.unreadable_governing,
                 "tick_zero_settled": census.tick_zero_settled,
                 "lessons": census.lessons,
+                "largest_constructions": largest,
+                "single_listing_constructions": singles,
+                "single_listing_examples": smallest,
+                "combinations": census.combinations,
+                "combination_factors": census.combination_factors,
                 "undeclared": census.undeclared,
                 "declared_readings": census.declared_readings,
                 "contradicted": census.contradicted,

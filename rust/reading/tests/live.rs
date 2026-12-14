@@ -466,3 +466,48 @@ fn the_folds_lessons_train_the_reader_and_its_heads() -> Result<(), String> {
     assert!(after.is_finite() && after < before, "{before} -> {after}");
     Ok(())
 }
+
+const COMBINATIONS: &str = include_str!("fixtures/kalshi_combinations_reply.json");
+
+/// Two settled Kalshi combinations with their settled legs, every field as the venue served them
+/// on 14 December 2026: one of two legs that pays when every leg does, and one of the one-miss
+/// collection, three legs, that paid with exactly one leg missed. Each declares its legs and its
+/// allowed misses, so each is stated as a certified function of its legs, and what each paid is
+/// what its function pays at what its legs paid. A combination said to have paid otherwise is a
+/// violation of its factor.
+#[test]
+fn a_combination_is_a_certified_function_of_the_legs_it_declares() {
+    let (_, one) = folded(COMBINATIONS.as_bytes());
+    let census = one.census();
+    eprintln!("{census:?}");
+    assert_eq!(census.listings, 7);
+    assert_eq!(census.combinations, 2);
+    assert_eq!(census.combination_factors, 2);
+    let lowered = one.lowered().expect("lowered");
+    let functions: Vec<_> = lowered
+        .factors
+        .iter()
+        .filter(|f| matches!(f.allowed, Allowed::Function { .. }))
+        .collect();
+    assert_eq!(functions.len(), 2);
+    for f in &functions {
+        assert!(f.authorities.iter().all(WallAuthority::certified));
+        // The legs, then the combination itself.
+        assert!(f.claims.len() == 3 || f.claims.len() == 4, "{}", f.claims.len());
+    }
+    let reply: Value = serde_json::from_str(COMBINATIONS).expect("the reply");
+    let realized = paid(&reply);
+    let held = check_factors(&lowered.factors, &realized);
+    assert_eq!((held.checked, held.violations.len()), (2, 0));
+
+    // Adversarial: the plain combination, whose legs all paid, said to have paid nothing.
+    let mut wrong = realized.clone();
+    let plain = functions
+        .iter()
+        .find(|f| f.claims.len() == 3)
+        .and_then(|f| f.claims.last())
+        .expect("the two-leg combination");
+    wrong.insert(plain.clone(), Q::zero());
+    let refused = check_factors(&lowered.factors, &wrong);
+    assert_eq!((refused.checked, refused.violations.len()), (2, 1));
+}
