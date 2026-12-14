@@ -422,11 +422,8 @@ impl Checker {
         let family = field(v, "family")?;
         let by = field(family, "stated_by")?;
         let parameter = named(family, "parameter")?;
-        let parent = match field(family, "parent")? {
-            Value::Null => String::new(),
-            p @ Value::Object(_) => format!("{}\u{1f}{}", text(p, "registry")?, text(p, "code")?),
-            Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Array(_) => return Err("a family's parent is neither a name nor null".to_owned()),
-        };
+        let (parent_registry, parent_code) = named(family, "parent")?;
+        let parent = format!("{parent_registry}\u{1f}{parent_code}");
         let family_id = id(&["family", text(by, "origin")?, text(by, "grammar")?, parameter.0, parameter.1, &parent]);
         let skeleton = text(v, "skeleton")?;
         if id(&["template", &family_id, skeleton]) != tid {

@@ -3,8 +3,8 @@
 //!
 //! The issuer states which listings are siblings: the parents each is declared under (its event,
 //! its series, its collection). A family is one parameter of the statements one source makes
-//! under one declared parent, or under none; a text joins one family for each parent it is
-//! declared under. A family's texts are read in the order they were received, each cut into
+//! under one declared parent; a text joins one family for each parent it is declared under, and
+//! the text of a statement that names no parent joins none, as nothing states its siblings. A family's texts are read in the order they were received, each cut into
 //! tokens (`tokens`), and each is matched against the family's templates:
 //!
 //! - A template is a sequence of literal tokens with slots between some of them. A text matches it
@@ -485,10 +485,7 @@ impl Alignment {
         self.stats.members += 1;
         if !self.families.contains_key(key) {
             self.stats.families += 1;
-            let parent = match &key.parent {
-                Some(p) => format!("{}\u{1f}{}", p.registry, p.code),
-                None => String::new(),
-            };
+            let parent = format!("{}\u{1f}{}", key.parent.registry, key.parent.code);
             let family_id = id(&[
                 "family",
                 &key.stated_by.origin,
@@ -687,7 +684,7 @@ fn found(family: &mut Family, founding: Founding, fitting: &[&Member], parts: &m
     let slots = founding.pieces.iter().filter(|p| matches!(p, Piece::Slot)).count();
     let families = Families {
         sources: founding.source.iter().cloned().collect(),
-        parents: family.key.parent.iter().cloned().collect(),
+        parents: vec![family.key.parent.clone()],
         construction: Some(lineage.clone()),
     };
     let shape = Shape {

@@ -11,7 +11,8 @@
 //!   finalization that states no new values makes each preliminary case final in a new case. A
 //!   determination of a listing no public statement preceded has no case; it is counted.
 //! - Documents: every served source version, read into its page layers (`documents`).
-//! - Alignment: each new text joins the family of each parent its statement names (`family`).
+//! - Alignment: each new text joins the family of each parent its statement names (`family`); a
+//!   statement naming no parent has no declared siblings.
 //!
 //! An item repeating its subject's last content, from whichever tape, is a repeat, decided by the
 //! keys its spool line carries.
@@ -425,17 +426,18 @@ impl Ledger<'_> {
         Ok(())
     }
 
-    /// Each text not aligned before joins the family of each parent the statement names, or the
-    /// family of its source's statements under no parent.
+    /// Each text not aligned before joins the family of each parent the statement names; a
+    /// statement that names no parent has no declared siblings, and its texts join no family.
     fn align(&mut self, d: &Declared, statement_id: &str, texts: &[StatedText], parts: &mut Parts) -> Result<(), String> {
         let stated_by = d.frame.stated_by();
-        let parents: Vec<Option<Name>> =
-            if d.parents.is_empty() { vec![None] } else { d.parents.iter().cloned().map(Some).collect() };
+        if d.parents.is_empty() {
+            return Ok(());
+        }
         for (t, text) in texts.iter().zip(&d.texts) {
             if !self.aligned.insert(digest(&["aligned", &t.id])) {
                 continue;
             }
-            for parent in &parents {
+            for parent in &d.parents {
                 let key = FamilyKey { stated_by: stated_by.clone(), parameter: t.parameter.clone(), parent: parent.clone() };
                 let member = Member::new(
                     t.id.clone(),

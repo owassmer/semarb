@@ -18,8 +18,8 @@ A shard is built from the spools of the tapes it reads, one per tape (`corpus bu
 WORKERS BUCKETS SPOOL_DIR...`). What no part of a build may split is stated by the issuer: a
 listing's statements and determinations, and every sibling of each family its texts join. So the
 subjects are partitioned by the components of the listing–parent graph (each statement joins its
-subject to every parent it names, or, naming none, to its source's other statements under no
-parent), each component named by its least node; each part (`BUCKETS` of them) is read whole in
+subject to every parent it names; a statement naming none joins nothing), each component named by
+its least node; each part (`BUCKETS` of them) is read whole in
 receipt order across every tape, so an item one tape repeats from another is one item. The same
 spools and bucket count make the same shard, byte for byte, whatever the number of workers.
 
@@ -93,8 +93,9 @@ receipt of the latest evidence the record uses and of the observation that selec
 ## Alignment
 
 The issuer states which listings are siblings: the parents each is declared under. A family is one
-parameter of the statements one source makes under one declared parent, or under none; a text
-joins one family for each parent its statement names, once, when its id first appears. A family's
+parameter of the statements one source makes under one declared parent; a text joins one family
+for each parent its statement names, once, when its id first appears. A statement that names no
+parent has no declared siblings, and its texts join no family. A family's
 texts are read in the order they were received, each cut into tokens: whitespace separates tokens
 and is none; a run of other characters is cut into the characters before its first letter or digit
 (one token each), the stretch from its first letter or digit to its last (one token), and the

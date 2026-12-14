@@ -3,9 +3,8 @@
 //! What no part of a build may split is stated by the issuer: a listing's statements and
 //! determinations belong together, and so does every sibling of each family a listing's texts join
 //! (the listings declared under one parent). So the subjects are partitioned by the components of
-//! the listing–parent graph: each statement joins its subject to every parent it names, or, naming
-//! none, to its source's other statements under no parent, which are one family. A served source
-//! version is a node of its own.
+//! the listing–parent graph: each statement joins its subject to every parent it names. A statement
+//! that names no parent joins nothing; a served source version is a node of its own.
 //!
 //! 1. Graph: every spool is read once, each line keyed by its subject's node, and the graph's
 //!    components found. A component is named by its least node, so the partition depends on the
@@ -35,14 +34,7 @@ use crate::{count, digest, family, hex, spool, subject_key, Out, Sha, KINDS};
 /// which no channel reads.
 fn node(item: &Item) -> (Option<Sha>, Vec<Sha>) {
     match item {
-        Item::Declared(d) => {
-            let parents = if d.parents.is_empty() {
-                vec![digest(&["parentless", &d.frame.origin, &d.frame.grammar])]
-            } else {
-                d.parents.iter().map(subject_key).collect()
-            };
-            (Some(subject_key(&d.subject)), parents)
-        }
+        Item::Declared(d) => (Some(subject_key(&d.subject)), d.parents.iter().map(subject_key).collect()),
         Item::Determined(e) => (Some(subject_key(&e.listing)), Vec::new()),
         Item::Finalized(f) => (Some(subject_key(&f.listing)), Vec::new()),
         Item::Served(s) => (Some(digest(&["served", &s.source.registry, &s.source.code])), Vec::new()),
@@ -644,6 +636,32 @@ mod tests {
         assert_eq!(templates[1]["lineage"], templates[0]["id"]);
         assert_eq!(templates[1]["skeleton"], "If G is {0} on Monday , then Yes .");
         assert_eq!(manifest["read"]["alignment"]["generalized"], 1);
+        std::fs::remove_dir_all(root).expect("clean");
+    }
+
+    /// A statement of a listing as another source makes it: under no parent.
+    fn unparented(ticker: &str, series: &str, rules: &str, at: Receipt) -> Item {
+        let mut item = declared(ticker, series, rules, &[], at);
+        if let Item::Declared(d) = &mut item {
+            d.parents.clear();
+            d.frame = Frame { origin: "kalshi".to_owned(), channel: "ws/v2".to_owned(), grammar: "ws/v2".to_owned() };
+        }
+        item
+    }
+
+    #[test]
+    fn a_statement_naming_no_parent_joins_no_component_and_no_family() {
+        let root = fresh("parentless");
+        let items = vec![
+            declared("KXA-1", "KXA", "If A is above 5, then Yes.", &[], on("t", 1, 10)),
+            declared("KXB-1", "KXB", "If B is above 5, then Yes.", &[], on("t", 2, 20)),
+            unparented("KXA-1", "KXA", "Market A", on("t", 3, 30)),
+            unparented("KXB-1", "KXB", "Market B", on("t", 4, 40)),
+        ];
+        let (out, manifest) = shard(&root, "shard", &[("t", items)], 2, 7);
+        assert_eq!(manifest["partition"]["components"], 2, "the two series stay apart");
+        assert_eq!(lines(&out, "statements").len(), 4);
+        assert_eq!(manifest["read"]["alignment"]["members"], 2, "only the parented texts join a family");
         std::fs::remove_dir_all(root).expect("clean");
     }
 

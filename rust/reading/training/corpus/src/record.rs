@@ -160,12 +160,12 @@ pub struct Statement {
 }
 
 /// A family of sibling texts: one parameter of the statements one source makes under one declared
-/// parent, or under none.
+/// parent.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct FamilyKey {
     pub stated_by: StatedBy,
     pub parameter: Name,
-    pub parent: Option<Name>,
+    pub parent: Name,
 }
 
 /// The text a family's members share, with a slot wherever they differ.
