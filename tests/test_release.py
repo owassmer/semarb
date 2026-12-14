@@ -55,3 +55,40 @@ def test_the_remote_scripts_compile_and_the_gate_gets_this_manifest_definition()
     for name in ("ASSEMBLE", "UNPACK", "START", "UPGRADE", "STATUS", "RETIRE"):
         compile(getattr(release, name), name, "exec")
     compile(inspect.getsource(release.manifest) + release.ASSEMBLE, "assemble", "exec")
+
+
+def test_every_program_a_unit_starts_is_in_the_release_and_runs_there():
+    """A unit's ExecStart names a file under the release; the host file must ship it, and ship
+    it executable where the unit runs it directly. The desk unit was once shipped without its
+    binary and restart-looped; a script was once shipped without its bit."""
+    import json
+
+    repo = Path(__file__).resolve().parent.parent
+    host = json.loads((repo / "deploy/hosts/ashburn.json").read_text())
+    binaries = {b["name"] for b in host["binaries"]}
+    shipped = binaries | set(host["files"])
+    runnable = binaries | set(host["executable"])
+    assert set(host["executable"]) <= set(host["files"])
+    current = "/opt/semarb/current/"
+    started = set()
+    for unit in sorted((repo / "deploy/systemd").glob("*.service")):
+        for line in unit.read_text().splitlines():
+            if not line.startswith("ExecStart="):
+                continue
+            words = line.split("=", 1)[1].split()
+            names = [w.removeprefix(current) for w in words if w.startswith(current)]
+            assert names, f"{unit.name} starts nothing of the release"
+            assert set(names) <= shipped, f"{unit.name} starts {names}, not all in the release"
+            if words[0].startswith(current):
+                assert words[0].removeprefix(current) in runnable, f"{unit.name} runs {words[0]}, shipped without its bit"
+            started.update(names)
+    assert {"decide", "order_audit", "start_capture.py", "recorder.py"} <= started
+
+
+def test_the_desk_follows_the_ring_by_its_path_not_by_captures_bus_argument():
+    """capture takes its bus as PATH=BYTES; a follower takes the path. The start script states
+    both, and the desk unit reads the path."""
+    repo = Path(__file__).resolve().parent.parent
+    unit = (repo / "deploy/systemd/semarb-desk.service").read_text()
+    assert "--ring ${SEMARB_RING}" in unit and "SEMARB_BUS" not in unit
+    assert "'SEMARB_RING': ring," in release.START and "'SEMARB_BUS': bus," in release.START

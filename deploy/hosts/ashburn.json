@@ -38,6 +38,10 @@
       "package": "desk"
     },
     {
+      "name": "decide",
+      "package": "desk"
+    },
+    {
       "name": "quotes",
       "package": "desk",
       "example": true
@@ -48,6 +52,9 @@
     "recorder.py": ".agents/tools/recorder.py",
     "first_contact.sh": "deploy/first_contact.sh"
   },
+  "executable": [
+    "first_contact.sh"
+  ],
   "trees": {
     "rows/sources": "rows/sources",
     "rows/evidence": "rows/evidence",

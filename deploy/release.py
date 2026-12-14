@@ -113,7 +113,7 @@ for binary in host['binaries']:
         raise SystemExit(f'{built} is not the file its receipt names')
     files[binary['name']] = data
 lines = manifest(files)
-executable = {b['name'] for b in host['binaries']}
+executable = {b['name'] for b in host['binaries']} | set(host['executable'])
 for name, data in files.items():
     path = out / name
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -163,7 +163,7 @@ with tempfile.TemporaryDirectory(dir=releases) as scratch:
         path = root / name
         if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest() != want:
             raise SystemExit(f'not the file the manifest names: {name}')
-    executable = {b['name'] for b in host['binaries']}
+    executable = {b['name'] for b in host['binaries']} | set(host['executable'])
     for name in named:
         (root / name).chmod(0o700 if name in executable else 0o600)
     if final.exists():
@@ -204,7 +204,8 @@ if active('semarb-capture') == 'active':
     raise SystemExit('semarb-capture is already running; retire it or stop it first')
 tape = root / f'tape-{genesis}'
 tape.mkdir()
-bus = f"/dev/shm/semarb-{tape.name}.ring={host['bus']['bytes']}"
+ring = f"/dev/shm/semarb-{tape.name}.ring"
+bus = f"{ring}={host['bus']['bytes']}"
 mandate_path = config / 'mandate.json'
 def environment(mandate_args):
     return ''.join(f'{k}={v}\n' for k, v in {
@@ -213,6 +214,7 @@ def environment(mandate_args):
         'SEMARB_SOURCES_SHA256': sha256(config / 'sources.json'),
         'SEMARB_DISK_FLOOR_BYTES': host['disk_floor']['bytes'],
         'SEMARB_BUS': bus,
+        'SEMARB_RING': ring,
         'SEMARB_MANDATE_ARGS': mandate_args,
     }.items())
 (config / 'capture.env').write_text(environment(''))

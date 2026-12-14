@@ -15,7 +15,7 @@ Requires=semarb-capture.service
 [Service]
 UMask=0077
 EnvironmentFile=/data/operating/config/capture.env
-ExecStart=/opt/semarb/current/decide live --ring ${SEMARB_BUS} --tape ${SEMARB_TAPE} --report /data/operating/desk-decisions.jsonl
+ExecStart=/opt/semarb/current/decide live --ring ${SEMARB_RING} --tape ${SEMARB_TAPE} --report /data/operating/desk-decisions.jsonl
 Restart=on-failure
 RestartSec=10s
 StandardOutput=append:/data/operating/desk.log
