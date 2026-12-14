@@ -129,6 +129,17 @@ fn decimal(value: Value<'_>) -> Option<exact::num::Q> {
     }
 }
 
+/// The amount a token writes as a whole number of cents, exactly.
+fn cents(value: Value<'_>) -> Option<exact::num::Q> {
+    match value.kind() {
+        Kind::Number => match value.written().parse::<i64>() {
+            Ok(whole) => Some(num::cents_to_q(whole)),
+            Err(_) => None,
+        },
+        Kind::String | Kind::Object | Kind::Array | Kind::Flag(_) | Kind::Null => None,
+    }
+}
+
 /// A string token's text, where it has any.
 fn stated_text(value: Value<'_>) -> Option<std::borrow::Cow<'_, str>> {
     value.text().filter(|text| !text.is_empty())
@@ -143,7 +154,13 @@ pub struct Statement<'f> {
     subject: Option<(&'static str, String)>,
     params: Vec<Param>,
     spans: Vec<Vec<Span>>,
-    slots: Vec<(&'static str, SlotValue, Option<Span>)>,
+    /// Each slot's value as the record fills it, with its token and its rank: a slot declared as
+    /// the first of several places takes the value of the lowest-ranked place the record states.
+    slots: Vec<(&'static str, SlotValue, Option<Span>, usize)>,
+    /// The conditions under which the record states anything, in declared order: for each,
+    /// whether its token must be one of the declared values (true) or none of them (false), and
+    /// whether the record's token was one of them, where the record states the token.
+    conditions: Vec<(bool, Option<bool>)>,
     /// The decimal slots the record states as a sum of fields.
     sums: Vec<(&'static str, Addends)>,
     /// The values each reduced parameter is the coarsest of, with their tokens.
@@ -177,6 +194,7 @@ impl<'f> Statement<'f> {
             params: Vec::new(),
             spans: Vec::new(),
             slots: Vec::new(),
+            conditions: Vec::new(),
             sums: Vec::new(),
             reductions: Vec::new(),
             attached: Vec::new(),
@@ -194,6 +212,7 @@ impl<'f> Statement<'f> {
             params: Vec::new(),
             spans: Vec::new(),
             slots: Vec::new(),
+            conditions: Vec::new(),
             sums: Vec::new(),
             reductions: Vec::new(),
             attached: Vec::new(),
@@ -555,10 +574,32 @@ impl<'f> Statement<'f> {
         index: usize,
         value: Value<'_>,
     ) -> Result<(), DecodeError> {
+        let read = decimal(value);
+        self.addend(slot, index, value, read)
+    }
+
+    /// One addend of a slot stated as a sum, read as a whole number of cents.
+    pub fn addend_cents(
+        &mut self,
+        slot: &'static str,
+        index: usize,
+        value: Value<'_>,
+    ) -> Result<(), DecodeError> {
+        let read = cents(value);
+        self.addend(slot, index, value, read)
+    }
+
+    fn addend(
+        &mut self,
+        slot: &'static str,
+        index: usize,
+        value: Value<'_>,
+        read: Option<Q>,
+    ) -> Result<(), DecodeError> {
         if value.is_null() {
             return Ok(());
         }
-        let q = decimal(value)
+        let q = read
             .ok_or_else(|| self.refused(format!("states an addend of {slot} as {}", value.written())))?;
         let place = self
             .sums
@@ -582,25 +623,47 @@ impl<'f> Statement<'f> {
         )
     }
 
-    fn fill(&mut self, slot: &'static str, value: SlotValue, at: Option<Span>) {
-        self.slots.push((slot, value, at));
+    fn fill(&mut self, slot: &'static str, rank: usize, value: SlotValue, at: Option<Span>) {
+        self.slots.push((slot, value, at, rank));
     }
 
     /// A slot's token, read as a decimal. A null fills nothing; any other token that is not a
     /// decimal is refused, because a slot holds its kind of value or nothing.
-    pub fn slot_decimal(&mut self, slot: &'static str, value: Value<'_>) -> Result<(), DecodeError> {
+    pub fn slot_decimal(
+        &mut self,
+        slot: &'static str,
+        rank: usize,
+        value: Value<'_>,
+    ) -> Result<(), DecodeError> {
         if value.is_null() {
             return Ok(());
         }
         let q = decimal(value)
             .ok_or_else(|| self.refused(format!("states {slot} as {}", value.written())))?;
-        self.fill(slot, SlotValue::Decimal(q), Some(value.span()));
+        self.fill(slot, rank, SlotValue::Decimal(q), Some(value.span()));
+        Ok(())
+    }
+
+    /// A slot's token, read as a whole number of cents. A null fills nothing.
+    pub fn slot_cents(
+        &mut self,
+        slot: &'static str,
+        rank: usize,
+        value: Value<'_>,
+    ) -> Result<(), DecodeError> {
+        if value.is_null() {
+            return Ok(());
+        }
+        let q = cents(value)
+            .ok_or_else(|| self.refused(format!("states {slot} as {} cents", value.written())))?;
+        self.fill(slot, rank, SlotValue::Decimal(q), Some(value.span()));
         Ok(())
     }
 
     fn slot_instant(
         &mut self,
         slot: &'static str,
+        rank: usize,
         value: Value<'_>,
         read: Option<UtcInstant>,
     ) -> Result<(), DecodeError> {
@@ -609,60 +672,113 @@ impl<'f> Statement<'f> {
         }
         let instant =
             read.ok_or_else(|| self.refused(format!("states {slot} as {}", value.written())))?;
-        self.fill(slot, SlotValue::Instant(instant), Some(value.span()));
+        self.fill(slot, rank, SlotValue::Instant(instant), Some(value.span()));
         Ok(())
     }
 
     /// A slot's token, read as an RFC 3339 instant on the venue's clock.
-    pub fn slot_rfc3339(&mut self, slot: &'static str, value: Value<'_>) -> Result<(), DecodeError> {
+    pub fn slot_rfc3339(
+        &mut self,
+        slot: &'static str,
+        rank: usize,
+        value: Value<'_>,
+    ) -> Result<(), DecodeError> {
         let read = stated_text(value).and_then(|text| num::parse_rfc3339(self.venue, &text));
-        self.slot_instant(slot, value, read)
+        self.slot_instant(slot, rank, value, read)
     }
 
     /// A slot's token, read as whole seconds since the Unix epoch on the venue's clock.
     pub fn slot_unix_seconds(
         &mut self,
         slot: &'static str,
+        rank: usize,
         value: Value<'_>,
     ) -> Result<(), DecodeError> {
         let read = match value.number().map(str::parse::<i64>) {
             Some(Ok(seconds)) => Some(num::unix_secs_instant(self.venue, seconds)),
             Some(Err(_)) | None => None,
         };
-        self.slot_instant(slot, value, read)
+        self.slot_instant(slot, rank, value, read)
     }
 
     /// A slot's token, read as whole milliseconds since the Unix epoch on the venue's clock.
     pub fn slot_unix_millis(
         &mut self,
         slot: &'static str,
+        rank: usize,
         value: Value<'_>,
     ) -> Result<(), DecodeError> {
         let read = match value.number().map(str::parse::<i64>) {
             Some(Ok(millis)) => Some(num::unix_millis_instant(self.venue, millis)),
             Some(Err(_)) | None => None,
         };
-        self.slot_instant(slot, value, read)
+        self.slot_instant(slot, rank, value, read)
     }
 
     /// A slot's token, read as an asset by its code.
-    pub fn slot_asset(&mut self, slot: &'static str, value: Value<'_>) -> Result<(), DecodeError> {
+    pub fn slot_asset(
+        &mut self,
+        slot: &'static str,
+        rank: usize,
+        value: Value<'_>,
+    ) -> Result<(), DecodeError> {
         if value.is_null() {
             return Ok(());
         }
         let code = stated_text(value)
             .ok_or_else(|| self.refused(format!("states {slot} as {}", value.written())))?;
-        self.fill(slot, SlotValue::Asset(num::asset(&code)), Some(value.span()));
+        self.fill(slot, rank, SlotValue::Asset(num::asset(&code)), Some(value.span()));
         Ok(())
     }
 
     /// An asset slot the declaration states as a constant code, cited by the record.
     pub fn slot_asset_code(&mut self, slot: &'static str, code: &str) {
-        self.fill(slot, SlotValue::Asset(num::asset(code)), None);
+        self.fill(slot, 0, SlotValue::Asset(num::asset(code)), None);
+    }
+
+    /// A name slot the declaration states as a constant, cited by the record.
+    pub fn slot_name_code(&mut self, slot: &'static str, name: &str) {
+        self.fill(slot, 0, SlotValue::Name(name.to_owned()), None);
+    }
+
+    /// The conditions under which the record states anything, as its declaration lists them:
+    /// for each, whether its token must be one of the declared values (true) or none (false).
+    pub fn conditions(&mut self, kinds: &[bool]) {
+        self.conditions = kinds.iter().map(|must_be| (*must_be, None)).collect();
+    }
+
+    /// The token of one declared condition: whether it is one of the condition's values, as a
+    /// string's text or a number as written.
+    pub fn condition(&mut self, index: usize, value: Value<'_>, values: &[&str]) {
+        let text = match value.kind() {
+            Kind::Number => Some(value.written().to_owned()),
+            Kind::String => stated_text(value).map(std::borrow::Cow::into_owned),
+            Kind::Null | Kind::Object | Kind::Array | Kind::Flag(_) => None,
+        };
+        let listed = text.is_some_and(|text| values.contains(&text.as_str()));
+        if let Some((_, seen)) = self.conditions.get_mut(index) {
+            *seen = Some(listed);
+        }
+    }
+
+    /// Whether the record states anything: every condition whose token must be one of its
+    /// values has such a token, and no condition whose token must be none of them has one.
+    pub fn holds(&self) -> bool {
+        self.conditions.iter().all(|condition| match condition {
+            (true, Some(listed)) => *listed,
+            (true, None) => false,
+            (false, Some(listed)) => !*listed,
+            (false, None) => true,
+        })
     }
 
     /// A slot's token, read as a name: a string's text, or a number as written.
-    pub fn slot_name(&mut self, slot: &'static str, value: Value<'_>) -> Result<(), DecodeError> {
+    pub fn slot_name(
+        &mut self,
+        slot: &'static str,
+        rank: usize,
+        value: Value<'_>,
+    ) -> Result<(), DecodeError> {
         let name = match value.kind() {
             Kind::Null => return Ok(()),
             Kind::Number => value.written().to_owned(),
@@ -674,13 +790,25 @@ impl<'f> Statement<'f> {
                 return Err(self.refused(format!("states {slot} as {}", value.written())))
             }
         };
-        self.fill(slot, SlotValue::Name(name), Some(value.span()));
+        self.fill(slot, rank, SlotValue::Name(name), Some(value.span()));
         Ok(())
     }
 
+    /// The value of the lowest-ranked place that filled `slot`; every other filling is set aside.
     fn take(&mut self, slot: &str) -> Option<SlotValue> {
-        let at = self.slots.iter().position(|(name, _, _)| *name == slot)?;
-        Some(self.slots.remove(at).1)
+        let rank = self
+            .slots
+            .iter()
+            .filter(|(name, _, _, _)| *name == slot)
+            .map(|(_, _, _, rank)| *rank)
+            .min()?;
+        let at = self
+            .slots
+            .iter()
+            .position(|(name, _, _, held)| *name == slot && *held == rank)?;
+        let value = self.slots.remove(at).1;
+        self.slots.retain(|(name, _, _, _)| *name != slot);
+        Some(value)
     }
 
     fn take_decimal(&mut self, slot: &str) -> Result<Option<Q>, DecodeError> {
@@ -736,6 +864,14 @@ impl<'f> Statement<'f> {
     /// An exact decimal, written as a JSON number or inside a string.
     pub fn decimal(&mut self, name: &str, value: Value<'_>) {
         match decimal(value) {
+            Some(q) => self.push(name, ParamValue::Scalar { value: q }, value),
+            None => self.unlisted(name, value),
+        }
+    }
+
+    /// A figure written as a whole number of cents.
+    pub fn cents(&mut self, name: &str, value: Value<'_>) {
+        match cents(value) {
             Some(q) => self.push(name, ParamValue::Scalar { value: q }, value),
             None => self.unlisted(name, value),
         }
@@ -880,7 +1016,7 @@ impl<'f> Statement<'f> {
             slots: self
                 .slots
                 .iter()
-                .filter_map(|(slot, _, at)| at.map(|at| (*slot, at)))
+                .filter_map(|(slot, _, at, _)| at.map(|at| (*slot, at)))
                 .chain(self.sums.iter().flat_map(|(slot, addends)| {
                     addends.iter().flatten().map(move |(_, at)| (*slot, *at))
                 }))
@@ -938,6 +1074,103 @@ impl<'f> Statement<'f> {
             scope,
             params: self.params,
         });
+        Ok(())
+    }
+
+    /// End the statement as cash moved into or out of the frame's account by a transfer the
+    /// venue records: the cash posting, signed by its direction, and the inputs the declared
+    /// cash_transfer posting term reads (the instructed amount and the direction), both under the
+    /// posting id the declared prefix and the venue's record id make. Members the declaration
+    /// neither types nor withholds are kept as terms of that transfer.
+    pub fn cash_transfer(mut self, out: &mut Stated) -> Result<(), DecodeError> {
+        self.reduce()?;
+        let cited = self.cited();
+        let name = |this: &mut Self, slot: &str| match this.take(slot) {
+            Some(SlotValue::Name(name)) => Ok(name),
+            Some(SlotValue::Decimal(_) | SlotValue::Instant(_) | SlotValue::Asset(_)) | None => {
+                Err(this.refused(format!("states no {slot}")))
+            }
+        };
+        let id = name(&mut self, "id")?;
+        let kind = name(&mut self, "kind")?;
+        let prefix = name(&mut self, "posting")?;
+        let direction = match name(&mut self, "direction")?.as_str() {
+            "in" => Q::one(),
+            "out" => Q::one().neg(),
+            other => return Err(self.refused(format!("moves cash {other:?}, neither in nor out"))),
+        };
+        let amount = self
+            .take_decimal("amount")?
+            .ok_or_else(|| self.refused("states no amount".into()))?;
+        let asset = match self.take("asset") {
+            Some(SlotValue::Asset(asset)) => asset,
+            Some(SlotValue::Decimal(_) | SlotValue::Instant(_) | SlotValue::Name(_)) | None => {
+                return Err(self.refused("names no asset".into()))
+            }
+        };
+        let at = match self.take("at") {
+            None => None,
+            Some(SlotValue::Instant(instant)) => Some(instant),
+            Some(SlotValue::Decimal(_) | SlotValue::Asset(_) | SlotValue::Name(_)) => {
+                return Err(self.refused("fills at with another kind of value".into()))
+            }
+        };
+        let venue = self.venue;
+        let account = self.frame.account;
+        let posting_id = format!("{prefix}:{id}");
+        out.cited.push(cited.clone());
+        out.events.push(Event::CashPosting {
+            origin: venue.to_owned(),
+            account: account.to_owned(),
+            asset: asset.clone(),
+            posting_id: posting_id.clone(),
+            amount: amount.mul(&direction),
+            kind: kind.clone(),
+            effective_at: at.clone(),
+            order: None,
+        });
+        out.cited.push(cited.clone());
+        out.events.push(Event::AccountEvidence {
+            origin: venue.to_owned(),
+            account: account.to_owned(),
+            asset,
+            fact: view::AccountFact::PostingInputs {
+                posting: view::PostingInputs {
+                    occurrence_id: crate::accounting::identity(&[
+                        venue,
+                        account,
+                        kind.as_str(),
+                        id.as_str(),
+                    ]),
+                    record_id: id.clone(),
+                    posting_id,
+                    kind: "cash_transfer".to_owned(),
+                    listing: Agreement::of(Scoped::of(
+                        format!("{venue} account").as_bytes(),
+                        account.as_bytes(),
+                    )),
+                    inputs: vec![
+                        ("instructed_amount".to_owned(), amount),
+                        ("direction".to_owned(), direction),
+                    ],
+                    effective_at: at,
+                    order_id: None,
+                },
+            },
+        });
+        if !self.params.is_empty() {
+            out.cited.push(cited);
+            out.events.push(Event::AccountTerms {
+                replace_scope: false,
+                origin: venue.to_owned(),
+                account: account.to_owned(),
+                scope: Agreement::of(Scoped::of(
+                    format!("{venue} {}", self.record).as_bytes(),
+                    id.as_bytes(),
+                )),
+                params: std::mem::take(&mut self.params),
+            });
+        }
         Ok(())
     }
 

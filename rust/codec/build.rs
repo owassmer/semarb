@@ -66,6 +66,8 @@ fn path(text: &str) -> Result<Vec<Step>, String> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Encoding {
     Decimal,
+    /// A whole number of cents.
+    Cents,
     Flag,
     Rfc3339,
     UnixSeconds,
@@ -90,6 +92,7 @@ fn encoding(stated: &Value) -> Result<Encoding, String> {
     if let Some(name) = stated.as_str() {
         return match name {
             "decimal" => Ok(Encoding::Decimal),
+            "cents" => Ok(Encoding::Cents),
             "flag" => Ok(Encoding::Flag),
             "rfc3339" => Ok(Encoding::Rfc3339),
             "unix_seconds" => Ok(Encoding::UnixSeconds),
@@ -163,9 +166,14 @@ struct Shape {
     /// the unit its schema gives it.
     fields: Vec<Field>,
     /// The slot of the declared event this place fills, and how its token encodes the value.
-    slot: Option<(String, Encoding)>,
+    /// The slot of the declared event this place fills, how its token encodes the value, and
+    /// its rank among the places the slot is declared the first of (0 for a slot of one place).
+    slot: Option<(String, Encoding, usize)>,
     /// The decimal slots this place's token is an addend of, each with its place in the sum.
-    addends: Vec<(String, usize)>,
+    addends: Vec<(String, usize, Encoding)>,
+    /// The record's conditions this place's token decides: each by its index and the values
+    /// the declaration lists for it.
+    conditions: Vec<(usize, Vec<String>)>,
     /// The parameters this place's tokens are reduced into, across the arrays on the way.
     reductions: Vec<String>,
     /// The slots of events attached to the record that this place's token fills.
@@ -251,13 +259,14 @@ enum SlotType {
 impl SlotType {
     fn reads(self, encoding: &Encoding) -> bool {
         match (self, encoding) {
-            (SlotType::Decimal, Encoding::Decimal)
+            (SlotType::Decimal, Encoding::Decimal | Encoding::Cents)
             | (SlotType::Instant, Encoding::Rfc3339 | Encoding::UnixSeconds | Encoding::UnixMillis)
             | (SlotType::Asset, Encoding::Asset)
             | (SlotType::Name, Encoding::Name) => true,
             (
                 SlotType::Decimal | SlotType::Instant | SlotType::Asset | SlotType::Name,
                 Encoding::Decimal
+                | Encoding::Cents
                 | Encoding::Flag
                 | Encoding::Rfc3339
                 | Encoding::UnixSeconds
@@ -277,18 +286,36 @@ impl SlotType {
 
 /// The typed events a record can declare, each with its slots. A record that declares one
 /// states every slot: from a field, as a cited constant, or as one the venue states none of.
-const EVENTS: &[(&str, &[(&str, SlotType)])] = &[(
-    "balance",
-    &[
-        ("asset", SlotType::Asset),
-        ("total_cash", SlotType::Decimal),
-        ("available", SlotType::Decimal),
-        ("hold", SlotType::Decimal),
-        ("net_liquidation", SlotType::Decimal),
-        ("as_of", SlotType::Instant),
-        ("includes", SlotType::Name),
-    ],
-)];
+const EVENTS: &[(&str, &[(&str, SlotType)])] = &[
+    (
+        "balance",
+        &[
+            ("asset", SlotType::Asset),
+            ("total_cash", SlotType::Decimal),
+            ("available", SlotType::Decimal),
+            ("hold", SlotType::Decimal),
+            ("net_liquidation", SlotType::Decimal),
+            ("as_of", SlotType::Instant),
+            ("includes", SlotType::Name),
+        ],
+    ),
+    // Cash moved into or out of the account by a transfer the venue records (a deposit, a
+    // withdrawal, a credit, a fee on one): the venue's id of the record, the amount as the
+    // venue states it, which way it moved ("in" or "out"), the posting's kind and the prefix
+    // its id carries, the asset, and when it took effect.
+    (
+        "cash_transfer",
+        &[
+            ("id", SlotType::Name),
+            ("amount", SlotType::Decimal),
+            ("direction", SlotType::Name),
+            ("kind", SlotType::Name),
+            ("posting", SlotType::Name),
+            ("asset", SlotType::Asset),
+            ("at", SlotType::Instant),
+        ],
+    ),
+];
 
 impl Shape {
     fn at(&mut self, steps: &[Step]) -> &mut Shape {
@@ -309,11 +336,15 @@ impl Shape {
         if !self.fields.is_empty() && (self.slot.is_some() || !self.addends.is_empty()) {
             return Err(format!("{place} is both a field and a slot"));
         }
+        if self.withheld && !self.conditions.is_empty() {
+            return Err(format!("{place} is withheld and a condition"));
+        }
         let leaf = !self.fields.is_empty()
             || self.slot.is_some()
             || !self.addends.is_empty()
             || !self.reductions.is_empty()
-            || !self.attached.is_empty();
+            || !self.attached.is_empty()
+            || !self.conditions.is_empty();
         let ways = usize::from(leaf)
             + usize::from(self.withheld)
             + usize::from(!self.members.is_empty())
@@ -344,7 +375,7 @@ enum Declares {
     AccountTerms { whole: bool },
     /// A typed event of [`EVENTS`], with the slots stated as constants (by their code) and the
     /// slots stated as the sum of several fields (by how many).
-    Event { kind: String, constants: Vec<(String, String)>, sums: Vec<(String, usize)> },
+    Event { kind: String, constants: Vec<(String, String, SlotType)>, sums: Vec<(String, usize)> },
 }
 
 #[derive(Debug)]
@@ -359,6 +390,9 @@ struct Record {
     shape: Shape,
     /// Slots of attached events the declaration states, by event, slot and value.
     attached_constants: Vec<(String, String, String)>,
+    /// The conditions under which the record states anything, in declared order: for each,
+    /// whether its token must be one of the declared values (true) or none of them (false).
+    conditions: Vec<bool>,
 }
 
 /// A declaration's citation of the passages that define what it states: each a document by
@@ -424,6 +458,7 @@ fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Recor
                 | "provenance"
                 | "fields"
                 | "withheld"
+                | "when"
         ) {
             return Err(format!("unknown member {key:?}"));
         }
@@ -486,7 +521,7 @@ fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Recor
                     Some(Value::String(none)) if none == "none" => {}
                     Some(Value::Object(declared)) => {
                         for key in declared.keys() {
-                            if !matches!(key.as_str(), "at" | "value" | "sum" | "as") {
+                            if !matches!(key.as_str(), "at" | "value" | "sum" | "first_of" | "as") {
                                 return Err(within(&format!("unknown member {key:?}")));
                             }
                         }
@@ -509,9 +544,29 @@ fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Recor
                             }
                             for (index, addend) in addends.iter().enumerate() {
                                 let at = path(addend.as_str().ok_or(within("a path is text"))?)?;
-                                shape.at(&at).addends.push(((*slot).to_owned(), index));
+                                shape.at(&at).addends.push(((*slot).to_owned(), index, encoding.clone()));
                             }
                             sums.push(((*slot).to_owned(), addends.len()));
+                            continue;
+                        }
+                        if let Some(places) = declared.get("first_of") {
+                            // A value the venue states at the first of several places it states,
+                            // in the declared order.
+                            let places = places
+                                .as_array()
+                                .filter(|places| places.len() > 1)
+                                .ok_or(within("first_of is a list of two or more paths"))?;
+                            if declared.get("at").is_some() || declared.get("value").is_some() {
+                                return Err(within("first_of is a list of paths alone"));
+                            }
+                            for (rank, place) in places.iter().enumerate() {
+                                let at = path(place.as_str().ok_or(within("a path is text"))?)?;
+                                let node = shape.at(&at);
+                                if node.slot.is_some() {
+                                    return Err(within("its place fills another slot too"));
+                                }
+                                node.slot = Some(((*slot).to_owned(), encoding.clone(), rank));
+                            }
                             continue;
                         }
                         match (declared.get("at"), declared.get("value")) {
@@ -521,13 +576,15 @@ fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Recor
                                 if node.slot.is_some() {
                                     return Err(within("its place fills another slot too"));
                                 }
-                                node.slot = Some(((*slot).to_owned(), encoding));
+                                node.slot = Some(((*slot).to_owned(), encoding, 0));
                             }
-                            (None, Some(Value::String(code))) if *slot_type == SlotType::Asset => {
-                                constants.push(((*slot).to_owned(), code.clone()));
+                            (None, Some(Value::String(code)))
+                                if matches!(slot_type, SlotType::Asset | SlotType::Name) =>
+                            {
+                                constants.push(((*slot).to_owned(), code.clone(), *slot_type));
                             }
                             (None, Some(_)) => {
-                                return Err(within("only an asset slot is stated as a constant code"))
+                                return Err(within("only an asset or a name slot is stated as a constant"))
                             }
                             (Some(_), Some(_)) | (None, None) => {
                                 return Err(within("states a path or a value, one of them"))
@@ -679,6 +736,37 @@ fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Recor
             shape.at(&at).withheld = true;
         }
     }
+    // The conditions the venue's schema states for a record to mean what the declaration says
+    // (a deposit is in the balance once its status is applied): each a token that must be one
+    // of the listed values ("in"), or none of them ("not_in").
+    let mut conditions = Vec::new();
+    if let Some(when) = map.get("when") {
+        for stated in when.as_array().ok_or("when is not a list")? {
+            let condition = stated.as_object().ok_or("a condition is not an object")?;
+            for key in condition.keys() {
+                if !matches!(key.as_str(), "at" | "in" | "not_in") {
+                    return Err(format!("a condition states an unknown member {key:?}"));
+                }
+            }
+            let at = path(condition.get("at").and_then(Value::as_str).ok_or("a condition states no path")?)?;
+            let (must_be, values) = match (condition.get("in"), condition.get("not_in")) {
+                (Some(values), None) => (true, values),
+                (None, Some(values)) => (false, values),
+                (Some(_), Some(_)) | (None, None) => {
+                    return Err("a condition states \"in\" or \"not_in\", one of them".into())
+                }
+            };
+            let values: Vec<String> = values
+                .as_array()
+                .filter(|values| !values.is_empty())
+                .ok_or("a condition lists its values")?
+                .iter()
+                .map(|value| value.as_str().map(str::to_owned).ok_or("a condition's value is text"))
+                .collect::<Result<_, _>>()?;
+            shape.at(&at).conditions.push((conditions.len(), values));
+            conditions.push(must_be);
+        }
+    }
     shape.check("$")?;
     Ok(Record {
         venue: venue.to_owned(),
@@ -688,6 +776,7 @@ fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Recor
         subject,
         shape,
         attached_constants,
+        conditions,
     })
 }
 
@@ -720,6 +809,7 @@ fn name_expr(states: Option<&str>, place: &[String], indices: usize) -> String {
 fn read_field(out: &mut String, pad: &str, field: &Field, name: &str, var: &str) {
     let call = match &field.encoding {
         Encoding::Decimal => format!("st.decimal({name}, {var});"),
+        Encoding::Cents => format!("st.cents({name}, {var});"),
         Encoding::Flag => format!("st.flag({name}, {var});"),
         Encoding::Rfc3339 => format!("st.rfc3339({name}, {var});"),
         Encoding::UnixSeconds => format!("st.unix_seconds({name}, {var});"),
@@ -762,8 +852,29 @@ fn read_shape(
     if shape.withheld {
         return;
     }
-    for (slot, index) in &shape.addends {
-        let _ = writeln!(out, "{pad}st.addend_decimal({}, {index}, {var})?;", lit(slot));
+    for (index, values) in &shape.conditions {
+        let values = values.iter().map(|value| lit(value)).collect::<Vec<_>>().join(", ");
+        let _ = writeln!(out, "{pad}st.condition({index}, {var}, &[{values}]);");
+    }
+    for (slot, index, encoding) in &shape.addends {
+        let read = match encoding {
+            Encoding::Cents => "addend_cents",
+            // record() admits a sum only of decimals; every other encoding reads as one.
+            Encoding::Decimal
+            | Encoding::Flag
+            | Encoding::Rfc3339
+            | Encoding::UnixSeconds
+            | Encoding::UnixMillis
+            | Encoding::Asset
+            | Encoding::Name
+            | Encoding::Tree
+            | Encoding::Denomination(_)
+            | Encoding::Text(_)
+            | Encoding::Agreement(_)
+            | Encoding::Quantity(_)
+            | Encoding::Source(_) => "addend_decimal",
+        };
+        let _ = writeln!(out, "{pad}st.{read}({}, {index}, {var})?;", lit(slot));
     }
     for states in &shape.reductions {
         let _ = writeln!(out, "{pad}st.reduce_coarsest({}, {var})?;", lit(states));
@@ -792,7 +903,8 @@ fn read_shape(
             // record() admits only the encodings an attached slot's kind reads; were another
             // to reach here, the build stops.
             Attached::Read(
-                Encoding::Flag
+                Encoding::Cents
+                | Encoding::Flag
                 | Encoding::Asset
                 | Encoding::Tree
                 | Encoding::Denomination(_)
@@ -811,9 +923,10 @@ fn read_shape(
         }
         return;
     }
-    if let Some((slot, encoding)) = &shape.slot {
+    if let Some((slot, encoding, rank)) = &shape.slot {
         let read = match encoding {
             Encoding::Decimal => "slot_decimal",
+            Encoding::Cents => "slot_cents",
             Encoding::Rfc3339 => "slot_rfc3339",
             Encoding::UnixSeconds => "slot_unix_seconds",
             Encoding::UnixMillis => "slot_unix_millis",
@@ -832,7 +945,7 @@ fn read_shape(
                 return;
             }
         };
-        let _ = writeln!(out, "{pad}st.{read}({}, {var})?;", lit(slot));
+        let _ = writeln!(out, "{pad}st.{read}({}, {rank}, {var})?;", lit(slot));
         return;
     }
     if shape.members.is_empty() && shape.each.is_none() {
@@ -935,9 +1048,18 @@ fn write_record(out: &mut String, record: &Record) {
             );
         }
     }
+    if !record.conditions.is_empty() {
+        let kinds = record.conditions.iter().map(bool::to_string).collect::<Vec<_>>().join(", ");
+        let _ = writeln!(out, "    st.conditions(&[{kinds}]);");
+    }
     if let Declares::Event { constants, sums, .. } = &record.declares {
-        for (slot, code) in constants {
-            let _ = writeln!(out, "    st.slot_asset_code({}, {});", lit(slot), lit(code));
+        for (slot, code, slot_type) in constants {
+            let constant = match slot_type {
+                SlotType::Name => "slot_name_code",
+                // record() admits a constant only for an asset or a name slot.
+                SlotType::Asset | SlotType::Decimal | SlotType::Instant => "slot_asset_code",
+            };
+            let _ = writeln!(out, "    st.{constant}({}, {});", lit(slot), lit(code));
         }
         for (slot, addends) in sums {
             let _ = writeln!(out, "    st.sum_of({}, {addends});", lit(slot));
@@ -953,13 +1075,19 @@ fn write_record(out: &mut String, record: &Record) {
 
 /// The statement a record's reading ends in.
 fn finish(record: &Record) -> String {
-    match &record.declares {
+    let end = match &record.declares {
         Declares::Listing { registry, code } => {
             format!("st.listing({}, {}, out)?;", lit(registry), lit(code))
         }
         Declares::Agreement => "st.agreement_terms(out)?;".into(),
         Declares::AccountTerms { whole } => format!("st.account_terms({whole}, out)?;"),
         Declares::Event { kind, .. } => format!("st.{}(out)?;", ident(kind)),
+    };
+    // A record whose declared conditions do not hold states nothing.
+    if record.conditions.is_empty() {
+        end
+    } else {
+        format!("if st.holds() {{ {end} }}")
     }
 }
 

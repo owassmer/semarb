@@ -306,6 +306,98 @@
         {"at": "$.total_cost_dollars", "states": "total_cost", "as": "decimal"},
         {"at": "$.total_cost_shares_fp", "states": "total_cost_shares", "as": "decimal"}
       ]
+    },
+    "deposit": {
+      "declares": "cash_transfer",
+      "when": [
+        {"at": "$.status", "in": ["applied", "DepositStatusApplied"]}
+      ],
+      "slots": {
+        "id": {"at": "$.id", "as": "name"},
+        "amount": {"at": "$.amount_cents", "as": "cents"},
+        "direction": {"value": "in", "as": "name"},
+        "kind": {"value": "deposit", "as": "name"},
+        "posting": {"value": "dep", "as": "name"},
+        "asset": {"value": "USD", "as": "asset"},
+        "at": {"at": "$.finalized_ts", "as": "unix_seconds"}
+      },
+      "provenance": [
+        {"doc_key": "kalshi_openapi", "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3", "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml", "from": "    Deposit:", "through": "description: Unix timestamp of when the deposit was finalized (applied, failed, or returned)."}
+      ],
+      "fields": [
+        {"at": "$.type", "states": "payment type", "as": {"quantity": "kalshi payment type"}},
+        {"at": "$.created_ts", "states": "created", "as": "unix_seconds"}
+      ],
+      "withheld": [
+        "$.fee_cents"
+      ]
+    },
+    "deposit_fee": {
+      "declares": "cash_transfer",
+      "when": [
+        {"at": "$.status", "in": ["applied", "DepositStatusApplied"]},
+        {"at": "$.fee_cents", "not_in": ["0"]}
+      ],
+      "slots": {
+        "id": {"at": "$.id", "as": "name"},
+        "amount": {"at": "$.fee_cents", "as": "cents"},
+        "direction": {"value": "out", "as": "name"},
+        "kind": {"value": "deposit_fee", "as": "name"},
+        "posting": {"value": "dep_fee", "as": "name"},
+        "asset": {"value": "USD", "as": "asset"},
+        "at": {"at": "$.finalized_ts", "as": "unix_seconds"}
+      },
+      "provenance": [
+        {"doc_key": "kalshi_openapi", "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3", "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml", "from": "    Deposit:", "through": "description: Unix timestamp of when the deposit was finalized (applied, failed, or returned)."}
+      ],
+      "fields": [],
+      "withheld": [
+        "$.amount_cents",
+        "$.type",
+        "$.created_ts"
+      ]
+    },
+    "withdrawal": {
+      "declares": "cash_transfer",
+      "when": [
+        {"at": "$.status", "in": ["applied", "WithdrawalStatusApplied"]}
+      ],
+      "slots": {
+        "id": {"at": "$.id", "as": "name"},
+        "amount": {"sum": ["$.amount_cents", "$.fee_cents"], "as": "cents"},
+        "direction": {"value": "out", "as": "name"},
+        "kind": {"value": "withdrawal", "as": "name"},
+        "posting": {"value": "wd", "as": "name"},
+        "asset": {"value": "USD", "as": "asset"},
+        "at": {"first_of": ["$.finalized_ts", "$.created_ts"], "as": "unix_seconds"}
+      },
+      "provenance": [
+        {"doc_key": "kalshi_openapi", "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3", "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml", "from": "    Withdrawal:", "through": "description: Unix timestamp of when the withdrawal was finalized (applied, failed, or returned)."}
+      ],
+      "fields": [
+        {"at": "$.type", "states": "payment type", "as": {"quantity": "kalshi payment type"}}
+      ]
+    },
+    "credit": {
+      "declares": "cash_transfer",
+      "when": [
+        {"at": "$.status", "in": ["applied"]}
+      ],
+      "slots": {
+        "id": {"at": "$.credit_id", "as": "name"},
+        "amount": {"at": "$.amount_dollars", "as": "decimal"},
+        "direction": {"value": "in", "as": "name"},
+        "kind": {"value": "credit", "as": "name"},
+        "posting": {"value": "credit", "as": "name"},
+        "asset": {"value": "USD", "as": "asset"},
+        "at": {"at": "$.created_time", "as": "rfc3339"}
+      },
+      "provenance": [
+        {"doc_key": "kalshi_openapi", "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3", "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml", "from": "    CreditHistory:", "through": "description: Time the credit was created."}
+      ],
+      "fields": [
+        {"at": "$.type", "states": "credit type", "as": {"quantity": "kalshi credit type"}}
+      ]
     }
   },
   "messages": {
@@ -348,6 +440,31 @@
       ],
       "places": [
         {"each": "$.msg", "record": "event"}
+      ]
+    },
+    "kalshi.deposits": {
+      "provenance": [
+        {"doc_key": "kalshi_openapi", "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3", "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml", "from": "    GetDepositsResponse:", "through": "$ref: '#/components/schemas/Deposit'"}
+      ],
+      "places": [
+        {"each": "$.deposits[*]", "record": "deposit"},
+        {"each": "$.deposits[*]", "record": "deposit_fee"}
+      ]
+    },
+    "kalshi.withdrawals": {
+      "provenance": [
+        {"doc_key": "kalshi_openapi", "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3", "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml", "from": "    GetWithdrawalsResponse:", "through": "$ref: '#/components/schemas/Withdrawal'"}
+      ],
+      "places": [
+        {"each": "$.withdrawals[*]", "record": "withdrawal"}
+      ]
+    },
+    "kalshi.credit_history": {
+      "provenance": [
+        {"doc_key": "kalshi_openapi", "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3", "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml", "from": "    GetCreditHistoryResponse:", "through": "$ref: '#/components/schemas/CreditHistory'"}
+      ],
+      "places": [
+        {"each": "$.credits[*]", "record": "credit"}
       ]
     }
   },

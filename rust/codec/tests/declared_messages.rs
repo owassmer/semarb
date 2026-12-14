@@ -693,3 +693,86 @@ fn a_pmus_balance_change_attests_the_balance_after_it_and_posts_nothing() {
         assert!(names.iter().any(|n| n == stated), "{stated}");
     }
 }
+
+/// A cash transfer the venue records is stated by its declaration (kalshi.json, records
+/// deposit, deposit_fee, withdrawal and credit, cited to Kalshi's Deposit, Withdrawal and
+/// CreditHistory schemas): its posting signed by its direction and the inputs of its declared
+/// term, only once its status says the cash moved, under either spelling the schema gives
+/// "applied", and its fee only where the venue charged one.
+#[test]
+fn kalshi_cash_transfers_are_stated_by_their_declarations() {
+    fn postings(events: &[Event]) -> Vec<(String, exact::num::Q, String)> {
+        events
+            .iter()
+            .filter_map(|event| {
+                let Event::CashPosting { posting_id, amount, kind, .. } = event else {
+                    return None;
+                };
+                Some((posting_id.clone(), amount.clone(), kind.clone()))
+            })
+            .collect()
+    }
+    fn inputs(events: &[Event]) -> Vec<(String, Vec<(String, exact::num::Q)>)> {
+        events
+            .iter()
+            .filter_map(|event| {
+                let Event::AccountEvidence { fact: view::AccountFact::PostingInputs { posting }, .. } = event else {
+                    return None;
+                };
+                Some((posting.posting_id.clone(), posting.inputs.clone()))
+            })
+            .collect()
+    }
+    let q = |text: &str| exact::decimal::read(text.as_bytes(), exact::decimal::Exponents::None).expect("decimal");
+    let deposits = br#"{"deposits":[
+        {"id":"d1","status":"applied","type":"ach","amount_cents":12500,"fee_cents":0,"created_ts":1796000000,"finalized_ts":1796000600},
+        {"id":"d2","status":"DepositStatusApplied","type":"debit","amount_cents":5000,"fee_cents":150,"created_ts":1796001000,"finalized_ts":1796001060},
+        {"id":"d3","status":"pending","type":"ach","amount_cents":9900,"fee_cents":0,"created_ts":1796002000,"finalized_ts":null}
+    ],"cursor":""}"#;
+    let events = codec::declared_frame("kalshi", "rest/deposits", "kalshi-member", 1, deposits).expect("deposits");
+    assert!(
+        postings(&events) ==
+        [
+            ("dep:d1".to_owned(), q("125.00"), "deposit".to_owned()),
+            ("dep:d2".to_owned(), q("50.00"), "deposit".to_owned()),
+            ("dep_fee:d2".to_owned(), q("-1.50"), "deposit_fee".to_owned()),
+        ]
+    );
+    assert!(
+        inputs(&events) ==
+        [
+            ("dep:d1".to_owned(), vec![("instructed_amount".to_owned(), q("125.00")), ("direction".to_owned(), q("1"))]),
+            ("dep:d2".to_owned(), vec![("instructed_amount".to_owned(), q("50.00")), ("direction".to_owned(), q("1"))]),
+            ("dep_fee:d2".to_owned(), vec![("instructed_amount".to_owned(), q("1.50")), ("direction".to_owned(), q("-1"))]),
+        ]
+    );
+    // The deposit's own facts the schema states beside the transfer are its terms, not dropped.
+    assert!(events.iter().any(|event| matches!(event,
+        Event::AccountTerms { scope, params, .. }
+            if scope.id().code() == b"d1" && params.iter().any(|p| p.quantity.id().code() == b"payment type"))));
+    // Posting times are the venue's finalized instants.
+    assert!(events.iter().any(|event| matches!(event,
+        Event::CashPosting { posting_id, effective_at: Some(at), .. }
+            if posting_id == "dep:d1" && *at == codec::num::unix_secs_instant("kalshi", 1_796_000_600))));
+
+    // A withdrawal debits its amount and its fee, at its finalized instant, or its creation where
+    // the venue has not finalized it.
+    let withdrawals = br#"{"withdrawals":[
+        {"id":"w1","status":"WithdrawalStatusApplied","type":"ach","amount_cents":2000,"fee_cents":25,"created_ts":1796003000,"finalized_ts":null},
+        {"id":"w2","status":"failed","type":"ach","amount_cents":700,"fee_cents":0,"created_ts":1796004000,"finalized_ts":1796004100}
+    ]}"#;
+    let events = codec::declared_frame("kalshi", "rest/withdrawals", "kalshi-member", 1, withdrawals).expect("withdrawals");
+    assert!(postings(&events) == [("wd:w1".to_owned(), q("-20.25"), "withdrawal".to_owned())]);
+    assert!(events.iter().any(|event| matches!(event,
+        Event::CashPosting { effective_at: Some(at), .. } if *at == codec::num::unix_secs_instant("kalshi", 1_796_003_000))));
+
+    let credits = br#"{"credits":[
+        {"credit_id":"c1","type":"promotion","status":"applied","amount_dollars":"3.0000","reason":"KXTEST-1 refund","created_time":"2026-12-10T12:00:00Z"},
+        {"credit_id":"c2","type":"promotion","status":"pending","amount_dollars":"9.0000","reason":"x","created_time":"2026-12-10T12:00:00Z"}
+    ],"cursor":""}"#;
+    let events = codec::declared_frame("kalshi", "rest/credit_history", "kalshi-member", 1, credits).expect("credits");
+    assert!(postings(&events) == [("credit:c1".to_owned(), q("3.0000"), "credit".to_owned())]);
+
+    // A page that holds no list of the declared records is refused, never read as empty.
+    assert!(codec::declared_frame("kalshi", "rest/deposits", "kalshi-member", 1, br#"{"items":[]}"#).is_err());
+}

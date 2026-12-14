@@ -44,9 +44,6 @@ pub enum Reader {
     Balance,
     Fills,
     Settlements,
-    Deposits,
-    Withdrawals,
-    CreditHistory,
     Orders,
     /// Current positions: a mark on the live inventory.
     Positions,
@@ -81,9 +78,6 @@ impl Reader {
             "balance" => Self::Balance,
             "fills" => Self::Fills,
             "settlements" => Self::Settlements,
-            "deposits" => Self::Deposits,
-            "withdrawals" => Self::Withdrawals,
-            "credit_history" => Self::CreditHistory,
             "orders" => Self::Orders,
             "positions" => Self::Positions,
             "historical_cutoff" => Self::HistoricalCutoff,
@@ -115,9 +109,6 @@ impl Reader {
             Self::Balance => "balance",
             Self::Fills => "fills",
             Self::Settlements => "settlements",
-            Self::Deposits => "deposits",
-            Self::Withdrawals => "withdrawals",
-            Self::CreditHistory => "credit_history",
             Self::Orders => "orders",
             Self::Positions => "positions",
             Self::HistoricalCutoff => "historical_cutoff",
@@ -183,9 +174,6 @@ pub(crate) fn read(
         Reader::Balance => decode_balance(channel, account, &val),
         Reader::Fills => decode_fills(channel, account, &val),
         Reader::Settlements => decode_settlements(channel, account, &val),
-        Reader::Deposits => decode_deposits(channel, account, &val),
-        Reader::Withdrawals => decode_withdrawals(channel, account, &val),
-        Reader::CreditHistory => decode_credit_history(channel, account, &val),
         Reader::Orders => decode_orders(channel, account, &val, payload),
         Reader::Positions => decode_positions(channel, account, &val),
         Reader::HistoricalCutoff => decode_historical_cutoff(channel, &val),
@@ -340,244 +328,6 @@ fn decode_balance(channel: &str, account: &str, val: &Value) -> Result<Vec<Event
                 });
             }
         }
-    }
-    Ok(events)
-}
-
-fn decode_deposits(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
-    let mut events = Vec::new();
-    let Some(deposits) = val.get("deposits").and_then(Value::as_array) else {
-        return Err(DecodeError::new(ORIGIN, channel, "missing deposits array"));
-    };
-    for dep in deposits {
-        if dep.get("status").and_then(Value::as_str) != Some("applied") {
-            continue;
-        }
-        let id = dep
-            .get("id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| DecodeError::new(ORIGIN, channel, "deposit missing id"))?;
-        let cents = dep
-            .get("amount_cents")
-            .and_then(Value::as_i64)
-            .ok_or_else(|| DecodeError::new(ORIGIN, channel, "deposit missing amount_cents"))?;
-        let fee_cents = dep
-            .get("fee_cents")
-            .and_then(Value::as_i64)
-            .ok_or_else(|| DecodeError::new(ORIGIN, channel, "deposit missing fee_cents"))?;
-        let effective_at = dep
-            .get("finalized_ts")
-            .and_then(Value::as_i64)
-            .map(|ts| unix_secs_instant("kalshi", ts));
-        let dep_amount = cents_to_q(cents);
-        let dep_posting_id = format!("dep:{id}");
-        events.push(Event::CashPosting {
-            origin: ORIGIN.to_owned(),
-            account: account.to_owned(),
-            asset: usd_asset(),
-            posting_id: dep_posting_id.clone(),
-            amount: dep_amount.clone(),
-            kind: "deposit".to_owned(),
-            effective_at: effective_at.clone(),
-            order: None,
-        });
-        events.push(Event::AccountEvidence {
-            origin: ORIGIN.to_owned(),
-            account: account.to_owned(),
-            asset: usd_asset(),
-            fact: view::AccountFact::PostingInputs {
-                posting: view::PostingInputs {
-                    occurrence_id: crate::accounting::identity(&[ORIGIN, account, "deposit", id]),
-                    record_id: id.to_owned(),
-                    posting_id: dep_posting_id,
-                    kind: "cash_transfer".to_owned(),
-                    listing: Agreement::of(Scoped::of(b"kalshi account", account.as_bytes())),
-                    inputs: vec![
-                        ("instructed_amount".to_owned(), dep_amount),
-                        ("direction".to_owned(), Q::one()),
-                    ],
-                    effective_at: effective_at.clone(),
-                    order_id: None,
-                },
-            },
-        });
-        if fee_cents != 0 {
-            let fee_amount = cents_to_q(fee_cents);
-            let fee_posting_id = format!("dep_fee:{id}");
-            events.push(Event::CashPosting {
-                origin: ORIGIN.to_owned(),
-                account: account.to_owned(),
-                asset: usd_asset(),
-                posting_id: fee_posting_id.clone(),
-                amount: fee_amount.neg(),
-                kind: "deposit_fee".to_owned(),
-                effective_at: effective_at.clone(),
-                order: None,
-            });
-            events.push(Event::AccountEvidence {
-                origin: ORIGIN.to_owned(),
-                account: account.to_owned(),
-                asset: usd_asset(),
-                fact: view::AccountFact::PostingInputs {
-                    posting: view::PostingInputs {
-                        occurrence_id: crate::accounting::identity(&[
-                            ORIGIN,
-                            account,
-                            "deposit_fee",
-                            id,
-                        ]),
-                        record_id: id.to_owned(),
-                        posting_id: fee_posting_id,
-                        kind: "cash_transfer".to_owned(),
-                        listing: Agreement::of(Scoped::of(b"kalshi account", account.as_bytes())),
-                        inputs: vec![
-                            ("instructed_amount".to_owned(), fee_amount),
-                            ("direction".to_owned(), Q::one().neg()),
-                        ],
-                        effective_at,
-                        order_id: None,
-                    },
-                },
-            });
-        }
-    }
-    Ok(events)
-}
-
-fn decode_withdrawals(
-    channel: &str,
-    account: &str,
-    val: &Value,
-) -> Result<Vec<Event>, DecodeError> {
-    let mut events = Vec::new();
-    let Some(withdrawals) = val.get("withdrawals").and_then(Value::as_array) else {
-        return Err(DecodeError::new(
-            ORIGIN,
-            channel,
-            "missing withdrawals array",
-        ));
-    };
-    for wd in withdrawals {
-        if wd.get("status").and_then(Value::as_str) != Some("applied") {
-            continue;
-        }
-        let id = wd
-            .get("id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| DecodeError::new(ORIGIN, channel, "withdrawal missing id"))?;
-        let amount_cents = wd
-            .get("amount_cents")
-            .and_then(Value::as_i64)
-            .ok_or_else(|| DecodeError::new(ORIGIN, channel, "withdrawal missing amount_cents"))?;
-        let fee_cents = wd
-            .get("fee_cents")
-            .and_then(Value::as_i64)
-            .ok_or_else(|| DecodeError::new(ORIGIN, channel, "withdrawal missing fee_cents"))?;
-        let total_cents = amount_cents
-            .checked_add(fee_cents)
-            .ok_or_else(|| DecodeError::new(ORIGIN, channel, "withdrawal cents overflow"))?;
-        let effective_at = wd
-            .get("finalized_ts")
-            .and_then(Value::as_i64)
-            .or_else(|| wd.get("created_ts").and_then(Value::as_i64))
-            .map(|ts| unix_secs_instant("kalshi", ts));
-        let wd_amount = cents_to_q(total_cents);
-        let wd_posting_id = format!("wd:{id}");
-        events.push(Event::CashPosting {
-            origin: ORIGIN.to_owned(),
-            account: account.to_owned(),
-            asset: usd_asset(),
-            posting_id: wd_posting_id.clone(),
-            amount: wd_amount.neg(),
-            kind: "withdrawal".to_owned(),
-            effective_at: effective_at.clone(),
-            order: None,
-        });
-        events.push(Event::AccountEvidence {
-            origin: ORIGIN.to_owned(),
-            account: account.to_owned(),
-            asset: usd_asset(),
-            fact: view::AccountFact::PostingInputs {
-                posting: view::PostingInputs {
-                    occurrence_id: crate::accounting::identity(&[
-                        ORIGIN,
-                        account,
-                        "withdrawal",
-                        id,
-                    ]),
-                    record_id: id.to_owned(),
-                    posting_id: wd_posting_id,
-                    kind: "cash_transfer".to_owned(),
-                    listing: Agreement::of(Scoped::of(b"kalshi account", account.as_bytes())),
-                    inputs: vec![
-                        ("instructed_amount".to_owned(), wd_amount),
-                        ("direction".to_owned(), Q::one().neg()),
-                    ],
-                    effective_at,
-                    order_id: None,
-                },
-            },
-        });
-    }
-    Ok(events)
-}
-
-fn decode_credit_history(
-    channel: &str,
-    account: &str,
-    val: &Value,
-) -> Result<Vec<Event>, DecodeError> {
-    let mut events = Vec::new();
-    let Some(credits) = val.get("credits").and_then(Value::as_array) else {
-        return Err(DecodeError::new(ORIGIN, channel, "missing credits array"));
-    };
-    for cr in credits {
-        if cr.get("status").and_then(Value::as_str) != Some("applied") {
-            continue;
-        }
-        let id = cr
-            .get("credit_id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| DecodeError::new(ORIGIN, channel, "credit missing credit_id"))?;
-        let amount_v = cr
-            .get("amount_dollars")
-            .ok_or_else(|| DecodeError::new(ORIGIN, channel, "credit missing amount_dollars"))?;
-        let amount = parse_q_value(ORIGIN, channel, "credit.amount_dollars", amount_v)?;
-        let effective_at = cr
-            .get("created_time")
-            .and_then(Value::as_str)
-            .and_then(|t| parse_rfc3339("kalshi", t));
-        let cr_posting_id = format!("credit:{id}");
-        events.push(Event::CashPosting {
-            origin: ORIGIN.to_owned(),
-            account: account.to_owned(),
-            asset: usd_asset(),
-            posting_id: cr_posting_id.clone(),
-            amount: amount.clone(),
-            kind: "credit".to_owned(),
-            effective_at: effective_at.clone(),
-            order: None,
-        });
-        events.push(Event::AccountEvidence {
-            origin: ORIGIN.to_owned(),
-            account: account.to_owned(),
-            asset: usd_asset(),
-            fact: view::AccountFact::PostingInputs {
-                posting: view::PostingInputs {
-                    occurrence_id: crate::accounting::identity(&[ORIGIN, account, "credit", id]),
-                    record_id: id.to_owned(),
-                    posting_id: cr_posting_id,
-                    kind: "cash_transfer".to_owned(),
-                    listing: Agreement::of(Scoped::of(b"kalshi account", account.as_bytes())),
-                    inputs: vec![
-                        ("instructed_amount".to_owned(), amount),
-                        ("direction".to_owned(), Q::one()),
-                    ],
-                    effective_at,
-                    order_id: None,
-                },
-            },
-        });
     }
     Ok(events)
 }
