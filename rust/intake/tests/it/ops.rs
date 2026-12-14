@@ -145,13 +145,14 @@ struct Stop {
 }
 
 /// What a straight fold of the tape published: each step, its chain and the fold's count after
-/// it, the publisher's snapshot at each checkpoint and at each carried checkpoint of a store that
-/// keeps every one, and its snapshot at the end.
+/// it, the publisher's snapshot and the fold's carried state at each receipt any store takes a
+/// checkpoint of either kind at, and its snapshot at the end.
 struct Straight {
     steps: Vec<Step>,
     chains: Vec<[u8; 32]>,
     counts: Vec<Counted>,
     at: BTreeMap<usize, Vec<u8>>,
+    carried: BTreeMap<usize, Vec<u8>>,
     end: Vec<u8>,
 }
 
@@ -166,12 +167,19 @@ fn straight(records: &[Envelope], stops: &[Stop]) -> Straight {
         })
         .collect();
     let mut at = BTreeMap::new();
+    let mut carried_at = BTreeMap::new();
     let mut publisher = Publisher::new(Fold::new());
     let total = records.len();
     let (mut steps, mut chains, mut counts) = (Vec::with_capacity(total), Vec::with_capacity(total), Vec::with_capacity(total));
     for (position, env) in records.iter().enumerate() {
         let published = publisher.take(env).expect("fold and publish");
         let count = Counted::of(publisher.fold().count(), &published.step.receipt);
+        if stops.iter().any(|stop| stop.carries.contains(&position) || stop.checkpoints.contains(&position)) {
+            at.insert(position, publisher.snapshot().expect("the fold holds its session"));
+            let mut carried = Vec::new();
+            publisher.fold().carried(&mut carried).expect("the fold holds its session");
+            carried_at.insert(position, carried);
+        }
         for (store, stop) in stores.iter_mut().zip(stops) {
             if position > stop.last {
                 continue;
@@ -179,24 +187,17 @@ fn straight(records: &[Envelope], stops: &[Stop]) -> Straight {
             store.append(&published, count.clone()).expect("store the step");
             let built = stop.from_store && stop.checkpoints.contains(&position);
             if stop.carries.contains(&position) || built {
-                let mut carried = Vec::new();
-                publisher.fold().carried(&mut carried).expect("the fold holds its session");
-                store.carry(&published.chain, &carried).expect("a carried checkpoint");
+                store.carry(&published.chain, &carried_at[&position]).expect("a carried checkpoint");
             }
-            // The snapshot is encoded once at each receipt, for every store that reads it there.
-            let kept = stop.keep == Keep::Every && stop.carries.contains(&position);
-            if !(stop.checkpoints.contains(&position) || kept) {
-                continue;
-            }
-            let own = at.entry(position).or_insert_with(|| publisher.snapshot().expect("the fold holds its session"));
             if !stop.checkpoints.contains(&position) {
                 continue;
             }
+            let own = &at[&position];
             if built {
                 // Built from the store alone while it is written, it is the publisher's own
                 // snapshot, byte for byte.
                 let dir = store_dir(&stop.tape, &BUILD);
-                let written = advance(&dir, None, NonZeroU64::MIN, stop.keep).expect("the checkpointer builds a checkpoint");
+                let written = advance(&dir, None, NonZeroU64::MIN, stop.keep, &mut |_| {}).expect("the checkpointer builds a checkpoint");
                 assert_eq!(written.last().map(|built| built.cut), Some(env.seq.0), "the checkpointer built elsewhere than at {position}");
                 let file = fs::read(dir.join(format!("checkpoint_{:020}.snap", env.seq.0))).expect("the checkpoint is in the store");
                 assert!(
@@ -214,7 +215,7 @@ fn straight(records: &[Envelope], stops: &[Stop]) -> Straight {
     for store in &mut stores {
         store.flush().expect("flush");
     }
-    Straight { steps, chains, counts, at, end: publisher.snapshot().expect("the fold holds its session") }
+    Straight { steps, chains, counts, at, carried: carried_at, end: publisher.snapshot().expect("the fold holds its session") }
 }
 
 /// Restart from `stop`'s store and fold what it does not cover: the restart begins at the
@@ -359,7 +360,7 @@ fn a_store_crashed_inside_a_run_restarts_from_its_carried_checkpoint() {
     );
     // The checkpointer refuses it as well, naming the file, and builds no checkpoint there.
     let dir = store_dir(&stops[2].tape, &BUILD);
-    let built = match advance(&dir, None, NonZeroU64::MIN, Keep::Newest) {
+    let built = match advance(&dir, None, NonZeroU64::MIN, Keep::Newest, &mut |_| {}) {
         Ok(written) => panic!("a checkpoint was built at a carried checkpoint naming another chain: {written:?}"),
         Err(err) => err.to_string(),
     };
@@ -585,7 +586,7 @@ fn an_archive_store_keeps_every_checkpoint_and_a_shard_resumes_at_any() {
         }
     }
     assert!(due.len() >= 3, "the control builds too few checkpoints to say much: {due:?}");
-    let written = advance(&dir, None, every, Keep::Every).expect("the checkpointer builds the archive's checkpoints");
+    let written = advance(&dir, None, every, Keep::Every, &mut |_| {}).expect("the checkpointer builds the archive's checkpoints");
     let cuts: Vec<u64> = written.iter().map(|built| built.cut).collect();
     assert_eq!(cuts, due.iter().map(|&position| records[position].seq.0).collect::<Vec<_>>(), "the checkpoints built");
     for &position in &due {
@@ -601,7 +602,7 @@ fn an_archive_store_keeps_every_checkpoint_and_a_shard_resumes_at_any() {
     let stale = dir.join("writing").join(format!("checkpoint_{:020}.snap", records[total - 1].seq.0));
     fs::create_dir_all(dir.join("writing")).expect("the store's writing directory");
     fs::write(&stale, b"a checkpoint cut off").expect("leave an unfinished checkpoint");
-    let again = advance(&dir, None, every, Keep::Every).expect("the checkpointer runs again");
+    let again = advance(&dir, None, every, Keep::Every, &mut |_| {}).expect("the checkpointer runs again");
     assert!(again.is_empty(), "a checkpoint was due again: {again:?}");
     assert!(!stale.exists(), "the unfinished checkpoint was left in the store");
 
@@ -633,6 +634,130 @@ fn an_archive_store_keeps_every_checkpoint_and_a_shard_resumes_at_any() {
     assert!(ours == theirs, "the shard's state at the end is not the straight fold's");
     let before = resume_at(&dir, None, records[due[0]].seq.0 - 1).expect("resume before any checkpoint");
     assert!(before.is_none(), "a shard resumed before the store's first checkpoint");
+    for stop in stops {
+        let _ = fs::remove_dir_all(stop.tape);
+    }
+}
+
+#[test]
+fn the_checkpointer_goes_on_while_the_store_is_written_ahead_of_it() {
+    let records = records();
+    let (first, second) = (600, 1_400);
+    // A store written through `first`, with a carried checkpoint there and none full.
+    let stops = [Stop { tape: scratch("ahead"), last: first, checkpoints: vec![], carries: vec![first, second], from_store: false, keep: Keep::Newest }];
+    let folded = straight(&records, &stops);
+    let dir = store_dir(&stops[0].tape, &BUILD);
+    let mut store = Store::open(&stops[0].tape, &BUILD, true).expect("reopen the store");
+    assert_eq!(store.next(), records[first].seq.0 + 1, "the store ends elsewhere");
+
+    // While the checkpoint at `first` is built, the store's writer goes on to a carried checkpoint
+    // at `second`: the checkpointer goes on from the state it holds and builds that one too.
+    let mut written_at = Vec::new();
+    let written = advance(&dir, None, NonZeroU64::MIN, Keep::Newest, &mut |built| {
+        written_at.push(built.cut);
+        if written_at.len() == 1 {
+            for position in first + 1..=second {
+                let published = intake::bus::Published { step: folded.steps[position].clone(), chain: folded.chains[position] };
+                store.append(&published, folded.counts[position].clone()).expect("the store's writer goes on");
+            }
+            store.carry(&folded.chains[second], &folded.carried[&second]).expect("a carried checkpoint");
+        }
+    })
+    .expect("the checkpointer");
+    let cuts: Vec<u64> = written.iter().map(|built| built.cut).collect();
+    assert_eq!(cuts, vec![records[first].seq.0, records[second].seq.0], "the checkpoints built");
+    assert_eq!(cuts, written_at, "each checkpoint was reported as it was written");
+    assert_eq!(written[1].applied, u64::try_from(second - first).expect("a count"), "the second was not built on from the first");
+    let kept: Vec<String> = fs::read_dir(&dir)
+        .expect("store dir")
+        .map(|entry| entry.expect("entry").file_name().into_string().expect("a name"))
+        .filter(|name| name.split_once('_').is_some_and(|(kind, _)| kind == "checkpoint"))
+        .collect();
+    let name = format!("checkpoint_{:020}.snap", records[second].seq.0);
+    assert_eq!(kept, vec![name.clone()], "only the newest checkpoint is kept");
+    let file = fs::read(dir.join(&name)).expect("the second checkpoint");
+    let own = &folded.at[&second];
+    assert!(
+        file.len() > own.len() && file[file.len() - own.len()..] == own[..],
+        "the checkpoint built on from the first is not the publisher's snapshot"
+    );
+    for stop in stops {
+        let _ = fs::remove_dir_all(stop.tape);
+    }
+}
+
+/// The segment files of one stream of the store `dir`, by name.
+fn segment_names(dir: &Path, stream: &str) -> Vec<String> {
+    let mut found: Vec<String> = fs::read_dir(dir)
+        .expect("store dir")
+        .map(|entry| entry.expect("entry").file_name().into_string().expect("a name"))
+        .filter(|name| {
+            let segment = name.split_once('_').and_then(|(kind, rest)| Some((kind, rest.rsplit_once('.')?.1)));
+            segment.is_some_and(|(kind, extension)| kind == stream && extension == "zst")
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+#[test]
+fn a_live_store_keeps_only_what_a_restart_reads() {
+    let records = records();
+    let total = records.len();
+    // Checkpoints the fold writes itself at 500 and 1,200 end the store's segments there, so it
+    // holds three of each stream; a carried checkpoint at 1,800 falls in the third.
+    let stops = [Stop { tape: scratch("pruned"), last: total - 2, checkpoints: vec![500, 1_200], carries: vec![1_800], from_store: false, keep: Keep::Newest }];
+    let folded = straight(&records, &stops);
+    let tape = &stops[0].tape;
+    let dir = store_dir(tape, &BUILD);
+    let held = segment_names(&dir, "ledger");
+    assert!(held.len() >= 3, "the store holds {held:?}");
+
+    // The checkpointer builds at 1,800 and removes the segments wholly before the one holding it.
+    let written = advance(&dir, None, NonZeroU64::MIN, Keep::Newest, &mut |_| {}).expect("the checkpointer");
+    assert_eq!(written.iter().map(|built| built.cut).collect::<Vec<_>>(), vec![records[1_800].seq.0]);
+    let kept = segment_names(&dir, "ledger");
+    assert_eq!(kept, held[held.len() - 1..].to_vec(), "the ledger segments kept");
+    let market = segment_names(&dir, "market");
+    assert!(market.len() <= 1, "the market segments kept: {market:?}");
+
+    // A reader of the store's start is refused, naming the pruning; one reading a tape's history
+    // passes the store over, saying why.
+    let refused = match LedgerReader::open(&dir) {
+        Ok(_) => None,
+        Err(err) => Some(err.to_string()),
+    };
+    assert!(
+        refused.as_deref().is_some_and(|why| why.split_whitespace().any(|word| word == "pruned:")),
+        "the start of a pruned store was read: {refused:?}"
+    );
+    let found = Steps::open(tape).expect("open the tape's steps");
+    assert!(found.steps.is_none() && found.passed.len() == 1, "the pruned store was read as history: {:?}", found.passed);
+
+    // A restart from it publishes the straight chain and ends in the straight state; the store
+    // reopened where the restart stands keeps its records and goes on.
+    let restarted = restart(&records, &folded.chains, tape);
+    assert_eq!(restarted.checkpoint, records[1_800].seq.0, "restarted from another checkpoint");
+    assert_eq!(restarted.divergence, None, "the restarted chain differs");
+    assert!(restarted.end == folded.end, "the restarted state differs");
+    let mut store = Store::open_at(tape, &BUILD, true, restarted.taken).expect("reopen the pruned store");
+    assert_eq!(store.next(), restarted.taken, "the reopened store ends elsewhere");
+    for (published, count) in restarted.published {
+        store.append(&published, count).expect("continue the store");
+    }
+    store.flush().expect("flush");
+    drop(store);
+    let resumed = resume_at(&dir, None, u64::MAX).expect("resume").expect("the checkpoint");
+    let mut steps = resumed.steps;
+    let mut position = 1_801;
+    while let Some(published) = steps.next_step().expect("read a step") {
+        assert!(
+            published.step == folded.steps[position] && published.chain == folded.chains[position],
+            "the step at {position} is not the straight fold's"
+        );
+        position += 1;
+    }
+    assert!(position == total && steps.ended().is_none(), "read to {position} of {total}: {:?}", steps.ended());
     for stop in stops {
         let _ = fs::remove_dir_all(stop.tape);
     }

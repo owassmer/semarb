@@ -22,7 +22,10 @@
 //! machine can stop first when memory runs short. A process that stores the steps of a fold it
 //! holds itself (an archive's) writes one directly ([`Store::checkpoint`]). A store keeps its
 //! newest checkpoint and carried checkpoint, or every one ([`Keep`]) for readers that start
-//! anywhere ([`resume_at`]).
+//! anywhere ([`resume_at`]). Keeping the newest, the checkpointer also removes the segments
+//! before the one holding its checkpoint, since a restart reads nothing earlier: a live store is
+//! then about one checkpoint's spacing of records, however long its tape runs, and is read from a
+//! checkpoint, its start refused by name ([`PRUNED`]).
 //!
 //! A carried checkpoint ([`Store::carry`]) is the fold's carried state at a receipt (everything
 //! but the view and market: its count, session, closed streams, run, history compiler and
@@ -90,6 +93,15 @@ const SUPERSEDED: &str = "superseded";
 
 /// Where a checkpoint is written before it is renamed into the store.
 const WRITING: &str = "writing";
+
+/// The file whose presence says the store's first segments were removed ([`prune_before`]): its
+/// records begin after the stream's start, and a reader reads it from a checkpoint.
+const PRUNED: &str = "pruned";
+
+/// Whether the store `dir` was pruned ([`PRUNED`]).
+fn pruned(dir: &Path) -> bool {
+    dir.join(PRUNED).exists()
+}
 
 /// The file of a store that states its forms.
 const FORMS: &str = "forms";
@@ -441,6 +453,19 @@ struct Records {
 
 impl Records {
     fn open(dir: &Path, name: &str) -> io::Result<Records> {
+        if pruned(dir) {
+            let first = match Stream::segments(dir, name)?.first() {
+                Some((first, _)) => format!("receipt {first}"),
+                None => "its end".to_owned(),
+            };
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "{} was pruned: its {name} records begin at {first}, and it is read from a checkpoint (resume_at)",
+                    dir.display()
+                ),
+            ));
+        }
         Ok(Records {
             segments: Stream::segments(dir, name)?.into_iter(),
             reader: None,
@@ -453,11 +478,12 @@ impl Records {
     /// segment beginning at or before it, or the stream's first if none does.
     fn open_from(dir: &Path, name: &str, cut: u64) -> io::Result<Records> {
         let segments = Stream::segments(dir, name)?;
-        // From a later segment the links start at its first record; from the first, at the
-        // stream's start.
+        // From a later segment, or from the first a pruned store holds, the links start at its
+        // first record; from the stream's own first segment, at the stream's start.
+        let start = if pruned(dir) { None } else { Some([0; 32]) };
         let (skip, chain) = match segments.iter().rposition(|(first, _)| *first <= cut) {
             Some(index) if index > 0 => (index, None),
-            Some(_) | None => (0, Some([0; 32])),
+            Some(_) | None => (0, start),
         };
         Ok(Records {
             segments: segments.into_iter().skip(skip).collect::<Vec<_>>().into_iter(),
@@ -628,7 +654,7 @@ fn cut_stream(
         // The last segment that begins before `from`. The segment before it, if any, was ended
         // before this one began, so its records are linked to here; the first record here
         // starts the links that are checked.
-        let mut chain = if segments.is_empty() { Some([0u8; 32]) } else { None };
+        let mut chain = if segments.is_empty() && !pruned(dir) { Some([0u8; 32]) } else { None };
         let mut kept = 0usize;
         let mut last = None;
         let mut whole = true;
@@ -899,7 +925,8 @@ impl Store {
 /// What a store keeps of the files it writes over: its checkpoints and carried checkpoints.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Keep {
-    /// The newest of each, since a restart reads nothing older: a live tape's store.
+    /// The newest of each, and of the store's segments those a restart reads, from the one
+    /// holding the newest checkpoint on: a live tape's store.
     Newest,
     /// Every one, so a reader starts at any of them ([`resume_at`]): an archived tape's store,
     /// read in shards.
@@ -971,15 +998,28 @@ fn due(dir: &Path, from: Option<u64>, every: u64, keep: Keep) -> io::Result<Vec<
 /// a thread of its own their market halves, as the publisher's state is split. At a carried
 /// checkpoint the publisher's chain and each stream's chain must be the ones it names, and the
 /// segments holding its records are synced before the checkpoint is written, so a checkpoint
-/// never names a record the disk does not hold. The checkpoints written come back, oldest first;
-/// none when none is due.
+/// never names a record the disk does not hold. Each is passed to `each` as it is written, and
+/// they come back, oldest first; none when none is due.
+///
+/// It goes on while a checkpoint is due: the store's writer goes on storing while one is built,
+/// so once it is written the carried checkpoints are listed again from it, and the next due is
+/// built from the state as it stands, with nothing read twice. A store whose writer stores
+/// faster than this applies keeps it running; it exits once its checkpoint is the newest due.
+/// So the spacing of a live store's checkpoints is one build's, and not a build's plus the
+/// reading of the checkpoint before it plus the wait for the next run.
 ///
 /// The bytes are those the publisher's own snapshot at the receipt would be ([`snapshot_with`]).
 /// A store's writer may go on storing meanwhile: the records read are those the carried
 /// checkpoint names, written before it, and a market record cut off past them is not yet whole.
 /// One checkpointer runs on a store at a time; one stopped while it wrote leaves its unfinished
 /// file aside, and the next removes it.
-pub fn advance(dir: &Path, blobs: Option<BlobStore>, every: NonZeroU64, keep: Keep) -> Result<Vec<Advanced>, RestoreError> {
+pub fn advance(
+    dir: &Path,
+    blobs: Option<BlobStore>,
+    every: NonZeroU64,
+    keep: Keep,
+    each: &mut dyn FnMut(&Advanced),
+) -> Result<Vec<Advanced>, RestoreError> {
     restorable(dir)?;
     // A checkpoint a checkpointer stopped while writing was never renamed into the store; its
     // bytes go. The store's writer writes its carried checkpoints through the same directory,
@@ -992,24 +1032,7 @@ pub fn advance(dir: &Path, blobs: Option<BlobStore>, every: NonZeroU64, keep: Ke
         None => None,
     };
     let from = base.as_ref().map(|(checkpoint, _, _)| checkpoint.mark.cut);
-    // A carried checkpoint listed and then replaced by the store's writer before it is read is
-    // listed again, once.
-    let mut carried = due(dir, from, every.get(), keep)?;
-    let mut first = None;
-    if let Some((_, path)) = carried.first() {
-        first = match read_checkpoint(path) {
-            Ok(read) => Some(read),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                carried = due(dir, from, every.get(), keep)?;
-                match carried.first() {
-                    Some((_, path)) => Some(read_checkpoint(path)?),
-                    None => None,
-                }
-            }
-            Err(err) => return Err(err.into()),
-        };
-    }
-    let Some(first) = first else { return Ok(Vec::new()) };
+    let Some(batch) = due_read(dir, from, every.get(), keep)? else { return Ok(Vec::new()) };
 
     let (mark, mut replica) = match base {
         Some((checkpoint, file, at)) => {
@@ -1030,16 +1053,71 @@ pub fn advance(dir: &Path, blobs: Option<BlobStore>, every: NonZeroU64, keep: Ke
         }
         applying.end();
     })?;
-    let written = advance_to(dir, keep, &mut steps, &mut replica, &lane, &to_lane, carried, first);
+    let mut written = Vec::new();
+    let mut next = Some(batch);
+    let mut walked = Ok(());
+    while let Some(due) = next.take() {
+        let stands = match advance_to(dir, keep, &mut steps, &mut replica, &lane, &to_lane, due, each) {
+            Ok((built, stands)) => {
+                written.extend(built);
+                stands
+            }
+            Err(err) => {
+                walked = Err(err);
+                break;
+            }
+        };
+        // The store's writer went on while these were built, into records and segments the
+        // reader had not seen when it opened: what is due since is built on from the state here,
+        // at the last checkpoint written, with the reader opened again at its mark.
+        let last = written.last().map(|built| built.cut);
+        match due_read(dir, last, every.get(), keep) {
+            Ok(Some(due)) => match Steps::after(dir, Some(&stands)) {
+                Ok(reopened) => {
+                    steps = reopened;
+                    next = Some(due);
+                }
+                Err(err) => walked = Err(err),
+            },
+            Ok(None) => {}
+            Err(err) => walked = Err(err),
+        }
+    }
     drop(to_lane);
     if thread.join().is_err() {
         return Err(RestoreError::Diverged("the checkpointer's market lane panicked".to_owned()));
     }
-    written
+    walked.map(|()| written)
 }
 
-/// [`advance`]'s walk: apply the stored steps through each carried checkpoint in `carried`, the
-/// first of them already read as `first`, and write a checkpoint there.
+/// Carried checkpoints a full checkpoint is due at, oldest first, the first of them read.
+struct Due {
+    carried: Vec<(u64, PathBuf)>,
+    first: (Checkpoint, Vec<u8>, usize),
+}
+
+/// The carried checkpoints due after the checkpoint at `from` ([`due`]), the first of them read:
+/// one listed and then replaced by the store's writer before it is read is listed again, once.
+/// `None` when none is due.
+fn due_read(dir: &Path, from: Option<u64>, every: u64, keep: Keep) -> Result<Option<Due>, RestoreError> {
+    let mut carried = due(dir, from, every, keep)?;
+    let Some((_, path)) = carried.first() else { return Ok(None) };
+    let first = match read_checkpoint(path) {
+        Ok(read) => read,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            carried = due(dir, from, every, keep)?;
+            match carried.first() {
+                Some((_, path)) => read_checkpoint(path)?,
+                None => return Ok(None),
+            }
+        }
+        Err(err) => return Err(err.into()),
+    };
+    Ok(Some(Due { carried, first }))
+}
+
+/// [`advance`]'s walk: apply the stored steps through each carried checkpoint due, and write a
+/// checkpoint there. The checkpoints written come back with the mark of the last.
 #[allow(clippy::too_many_arguments)]
 fn advance_to(
     dir: &Path,
@@ -1048,10 +1126,12 @@ fn advance_to(
     replica: &mut Replica,
     lane: &MarketLane,
     to_lane: &mpsc::SyncSender<Arc<Step>>,
-    carried: Vec<(u64, PathBuf)>,
-    first: (Checkpoint, Vec<u8>, usize),
-) -> Result<Vec<Advanced>, RestoreError> {
+    due: Due,
+    each: &mut dyn FnMut(&Advanced),
+) -> Result<(Vec<Advanced>, Mark), RestoreError> {
+    let Due { carried, first } = due;
     let mut written = Vec::new();
+    let mut last = None;
     let mut read = Some(first);
     for (cut, path) in carried {
         let (light, bytes, at) = match read.take() {
@@ -1102,9 +1182,42 @@ fn advance_to(
         let mut head = Vec::new();
         stands.encode(&mut head);
         write_whole(dir, &format!("checkpoint_{cut:020}.snap"), &[&head, &snapshot], checkpoints, cut, keep)?;
-        written.push(Advanced { cut, applied });
+        if keep == Keep::Newest {
+            prune_before(dir, cut)?;
+        }
+        let built = Advanced { cut, applied };
+        each(&built);
+        written.push(built);
+        last = Some(stands);
     }
-    Ok(written)
+    match last {
+        Some(stands) => Ok((written, stands)),
+        None => Err(RestoreError::Diverged("no carried checkpoint was due".to_owned())),
+    }
+}
+
+/// Remove the segments of the store `dir` that hold only records before the segment holding
+/// receipt `cut`, its newest full checkpoint's: a restart reads from that segment on, and a store
+/// that keeps only its newest checkpoint ([`Keep::Newest`]) keeps only what a restart reads. Its
+/// size is then about one checkpoint's spacing of records, however long the tape runs; the store
+/// holds the steps decoded, about 2.5 times the tape's own bytes on tape 2002Z. The [`PRUNED`]
+/// mark is written first, so a reader that asks for the store's start is refused by name.
+fn prune_before(dir: &Path, cut: u64) -> io::Result<()> {
+    let mut removed = Vec::new();
+    for name in ["ledger", "market"] {
+        let segments = Stream::segments(dir, name)?;
+        if let Some(holding) = segments.iter().rposition(|(first, _)| *first <= cut) {
+            removed.extend(segments.into_iter().take(holding).map(|(_, path)| path));
+        }
+    }
+    let Some(last) = removed.last().cloned() else { return Ok(()) };
+    if !pruned(dir) {
+        write_whole(dir, PRUNED, &[], |_| Ok(Vec::new()), cut, Keep::Every)?;
+    }
+    for path in &removed {
+        fs::remove_file(path)?;
+    }
+    sync_parent_dir(&last)
 }
 
 /// Sync the segment of each stream of the store `dir` that holds receipt `cut`: the segments
@@ -1311,6 +1424,10 @@ impl Steps {
                 passed.push((dir, "it states no forms".to_owned()));
                 continue;
             };
+            if pruned(&dir) {
+                passed.push((dir, "it was pruned to what a restart reads, and holds no tape's whole history".to_owned()));
+                continue;
+            }
             if let Err(why) = own.reads_roots(&stated) {
                 passed.push((dir, format!("it holds records in forms this build does not read: {why}")));
                 continue;

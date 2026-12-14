@@ -264,13 +264,14 @@ pub fn checkpoint(
     blob_dir: Option<PathBuf>,
     every: std::num::NonZeroU64,
     keep: intake::ops::Keep,
+    each: &mut dyn FnMut(&intake::ops::Advanced),
 ) -> Result<Vec<intake::ops::Advanced>, String> {
     let dir = intake::ops::store_dir(tape, &current_exe_sha256());
     let blobs = match blob_dir {
         Some(dir) => tape::blob::BlobStore::new(dir),
         None => tape::blob::BlobStore::for_tape_dir(tape),
     };
-    intake::ops::advance(&dir, Some(blobs), every, keep).map_err(|err| format!("{}: {err}", dir.display()))
+    intake::ops::advance(&dir, Some(blobs), every, keep, each).map_err(|err| format!("{}: {err}", dir.display()))
 }
 
 fn current_exe_sha256() -> [u8; 32] {

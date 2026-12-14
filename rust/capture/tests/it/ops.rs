@@ -88,7 +88,7 @@ fn ops() -> Ops {
 /// full checkpoint at the newest carried one, once that is `every` receipts past the newest full
 /// one.
 fn checkpointer(dir: &Path, every: NonZeroU64) -> Vec<Advanced> {
-    advance(&store_dir(dir, &BUILD), Some(BlobStore::for_tape_dir(dir)), every, Keep::Newest)
+    advance(&store_dir(dir, &BUILD), Some(BlobStore::for_tape_dir(dir)), every, Keep::Newest, &mut |_| {})
         .expect("the checkpointer builds from the store")
 }
 

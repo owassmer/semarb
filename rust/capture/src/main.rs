@@ -13,10 +13,11 @@
 //! from the store's newest full checkpoint, and a carried checkpoint is taken every RECEIPTS
 //! receipts and at the run's end.
 //!
-//! `capture checkpoint` builds the store's next full checkpoint from the store alone, in a process
-//! of its own, and exits ([`intake::ops::advance`]): at the newest carried checkpoint once it is
-//! RECEIPTS past the newest full one, or with `--keep every` at each carried checkpoint RECEIPTS
-//! past the one before, keeping them all. It is the same binary as the capture whose store it
+//! `capture checkpoint` builds the store's next full checkpoints from the store alone, in a process
+//! of its own ([`intake::ops::advance`]): at the newest carried checkpoint once it is RECEIPTS
+//! past the newest full one, or with `--keep every` at each carried checkpoint RECEIPTS past the
+//! one before, keeping them all. It goes on from the state it holds while another is due, and
+//! exits once none is, printing each as it is written. It is the same binary as the capture whose store it
 //! reads, since a store is that build's. Run on a timer beside capture, it is the one process
 //! that holds a second copy of the state, and only while it builds.
 
@@ -235,17 +236,16 @@ fn checkpoint(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     }
     let every = every.ok_or_else(|| format!("capture checkpoint needs --ops RECEIPTS; {USAGE}"))?;
     let started = std::time::Instant::now();
-    let written = capture::checkpoint(&tape, blob_dir, every, keep)?;
-    if written.is_empty() {
-        println!("capture: no checkpoint is due in {} ({} ms)", tape.display(), started.elapsed().as_millis());
-    }
-    for advanced in written {
+    let written = capture::checkpoint(&tape, blob_dir, every, keep, &mut |advanced| {
         println!(
             "capture: checkpoint at {} written from {} stored receipts ({} ms since the start)",
             advanced.cut,
             advanced.applied,
             started.elapsed().as_millis()
         );
+    })?;
+    if written.is_empty() {
+        println!("capture: no checkpoint is due in {} ({} ms)", tape.display(), started.elapsed().as_millis());
     }
     Ok(())
 }
