@@ -916,7 +916,7 @@ impl Checkpointer {
         if sealed.mark.chain != self.chain {
             return Err(format!("a checkpoint at {cut} sealed on another chain than the replica's"));
         }
-        let snapshot = snapshot_of(cut + 1, &self.chain, self.replica.view(), carried);
+        let snapshot = snapshot_of(cut + 1, &self.chain, self.replica.folded(), carried);
         sealed.write(&snapshot).map_err(|err| format!("checkpoint at {cut}: {err}"))
     }
 }

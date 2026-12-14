@@ -22,7 +22,7 @@
 //! Integers are little-endian base-128, lengths included. A length is checked against the bytes
 //! that remain before anything is allocated for it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
@@ -728,6 +728,24 @@ impl<A: Encoded, B: Encoded, C: Encoded, D: Encoded> Encoded for (A, B, C, D) {
         form.of::<C>();
         form.word(", ");
         form.of::<D>();
+        form.word(")");
+    }
+}
+
+impl<T: Encoded> Encoded for VecDeque<T> {
+    fn encode(&self, out: &mut Vec<u8>) {
+        put_len(self.len(), out);
+        for item in self {
+            item.encode(out);
+        }
+    }
+    fn decode(input: &mut Input<'_>) -> Result<Self, Malformed> {
+        Ok(Vec::<T>::decode(input)?.into())
+    }
+    fn form(form: &mut Form) {
+        // The bytes of a `Vec` of the same items, in order.
+        form.word("seq(");
+        form.of::<T>();
         form.word(")");
     }
 }

@@ -1016,36 +1016,6 @@ impl Folded {
         }
     }
 
-    /// The ledger half of one event, with the market left as it is: a market event moves the
-    /// ledger's clock and nothing else. What a replica that keeps no market makes of an event.
-    pub fn apply_ledger_delivery(&mut self, cut: u64, stamp: Stamp, event: &Event) {
-        if event.is_market() {
-            self.view.advance(cut, stamp);
-        } else {
-            self.view.apply_ledger(cut, stamp, event);
-        }
-    }
-
-    /// The ledger half of the call `op` records ([`Self::apply_op`] without its market half).
-    pub fn apply_ledger_op(&mut self, cut: u64, stamp: Stamp, op: &Op) {
-        match op {
-            Op::Apply { event, .. } => self.apply_ledger_delivery(cut, stamp, event),
-            Op::RetireSubscription { .. } => {}
-            Op::RetireStreamBooks { origin, stream_id } => self.view.retire_stream_keeper(origin, *stream_id),
-            Op::RetireSessionBooks => self.view.retire_session(),
-            Op::Advance
-            | Op::DesignateAccount { .. }
-            | Op::Observation(_)
-            | Op::DecisionReceipt { .. }
-            | Op::OrderEntered { .. }
-            | Op::LiquidityReservation { .. }
-            | Op::BindEntry { .. }
-            | Op::RetireKeeperStream { .. }
-            | Op::KeeperDelivery(_)
-            | Op::HistoryRevision { .. } => self.view.apply_op(cut, stamp, op),
-        }
-    }
-
     /// Apply every op of `transition` in order.
     pub fn apply_transition(&mut self, transition: &Transition) {
         for op in &transition.ops {
@@ -1432,5 +1402,74 @@ mod tests {
         });
         let top = f.market.top("venue", &m).expect("the top stands");
         assert!(top.bids.first() == Some(BookLevel { price: ratio(1, 7), qty: Q::from_u64(u64::MAX) }));
+    }
+}
+
+// ---- The market's byte form ([`crate::encoding`]): a checkpoint is the whole fold, the market
+// beside the ledger view, so a fold resumed from one holds the books, ticks, prints and cells the
+// fold that wrote it held.
+
+crate::encoding::record!(Units { price, qty });
+crate::encoding::choice!(Levels {
+    0 => Scaled { price_scale, qty_scale, levels },
+    1 => Stated(f0),
+});
+crate::encoding::record!(Ladder { levels });
+crate::encoding::record!(SocketBook { stream_id, base, changes, dropped, bids, asks, last_sequence, sequence_run, sending_wall_ns, epoch, updated_at, cut });
+crate::encoding::record!(Top { stream_id, bids, asks, sequence, epoch, updated_at, cut });
+crate::encoding::record!(Cell { origin, listing, book, alternates, top });
+crate::encoding::record!(Folded { view, market });
+
+/// A market is its cells and what sits beside them. Its two indexes, each cell's slot by
+/// (origin, listing) and each origin's slots, are found from the cells, which are only ever
+/// appended (a cell's slot is its place), so they are rebuilt and never written.
+impl crate::encoding::Encoded for Market {
+    fn encode(&self, out: &mut Vec<u8>) {
+        let Market { slots: _, by_origin: _, cells, sockets, top_sockets, rfqs, ticks, trade_prints } = self;
+        cells.encode(out);
+        sockets.encode(out);
+        top_sockets.encode(out);
+        rfqs.encode(out);
+        ticks.encode(out);
+        trade_prints.encode(out);
+    }
+    fn decode(input: &mut crate::encoding::Input<'_>) -> Result<Self, crate::encoding::Malformed> {
+        let cells: Vec<Cell> = crate::encoding::Encoded::decode(input)?;
+        let mut slots = HashMap::with_capacity(cells.len());
+        let mut by_origin: HashMap<String, Vec<usize>> = HashMap::new();
+        for (slot, cell) in cells.iter().enumerate() {
+            if slots.insert((cell.origin.clone(), scoped_key(cell.listing.id())), slot).is_some() {
+                return crate::encoding::malformed("Market: two cells of one listing");
+            }
+            by_origin.entry(cell.origin.clone()).or_default().push(slot);
+        }
+        Ok(Market {
+            slots,
+            by_origin,
+            cells,
+            sockets: crate::encoding::Encoded::decode(input)?,
+            top_sockets: crate::encoding::Encoded::decode(input)?,
+            rfqs: crate::encoding::Encoded::decode(input)?,
+            ticks: crate::encoding::Encoded::decode(input)?,
+            trade_prints: crate::encoding::Encoded::decode(input)?,
+        })
+    }
+    fn form(form: &mut crate::encoding::Form) {
+        use crate::encoding::field;
+        // Every field is written or rebuilt: one added stops the build here.
+        let _ = |market: Market| {
+            let Market { slots: _, by_origin: _, cells: _, sockets: _, top_sockets: _, rfqs: _, ticks: _, trade_prints: _ } = market;
+        };
+        form.record(
+            std::any::type_name::<Self>(),
+            vec![
+                ("cells", field(|m: Market| m.cells)),
+                ("sockets", field(|m: Market| m.sockets)),
+                ("top_sockets", field(|m: Market| m.top_sockets)),
+                ("rfqs", field(|m: Market| m.rfqs)),
+                ("ticks", field(|m: Market| m.ticks)),
+                ("trade_prints", field(|m: Market| m.trade_prints)),
+            ],
+        );
     }
 }

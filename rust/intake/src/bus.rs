@@ -787,7 +787,7 @@ impl Publisher {
         } = self;
         let mut carried = Vec::new();
         fold.carried(&mut carried)?;
-        Ok(snapshot_of(*taken, chain, fold.view(), &carried))
+        Ok(snapshot_of(*taken, chain, fold.folded(), &carried))
     }
 
     /// The form of what [`Self::snapshot`] writes, in its order.
@@ -928,15 +928,16 @@ impl Publisher {
 }
 
 /// A publisher's snapshot ([`Publisher::snapshot`]) as a follower writes it: one past the last
-/// receipt, the chain through it, the follower's own view at that cut, and the fold's carried
-/// state at the same cut ([`Fold::carried`]). Where the follower's view is the publisher's (it
-/// is, at the same cut) the bytes are the publisher's own, so the fold's thread hands over only
-/// its carried state, and the view, nearly all of the bytes, is encoded off that thread.
-pub fn snapshot_of(taken: u64, chain: &[u8; 32], view: &View, carried: &[u8]) -> Vec<u8> {
+/// receipt, the chain through it, the follower's own fold state at that cut (its ledger view and
+/// market), and the fold's carried state at the same cut ([`Fold::carried`]). Where the follower's
+/// state is the publisher's (it is, at the same cut) the bytes are the publisher's own, so the
+/// fold's thread hands over only its carried state, and the view and market, nearly all of the
+/// bytes, are encoded off that thread.
+pub fn snapshot_of(taken: u64, chain: &[u8; 32], folded: &Folded, carried: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     taken.encode(&mut out);
     chain.encode(&mut out);
-    view.encode(&mut out);
+    folded.encode(&mut out);
     out.extend_from_slice(carried);
     out
 }
@@ -984,9 +985,6 @@ pub struct Replica {
     blobs: Option<BlobStore>,
     /// One past the last step applied: the replica holds every step before this one.
     next: u64,
-    /// Whether this replica keeps the market. One that does not applies each step's ledger half
-    /// and passes over its market ops, and its market stays empty.
-    market: bool,
 }
 
 impl Replica {
@@ -999,14 +997,7 @@ impl Replica {
     /// A world state someone else built that holds every step before `next`, to be continued by
     /// the steps from `next` on.
     pub fn of(folded: Folded, blobs: Option<BlobStore>, next: u64) -> Replica {
-        Replica { folded, blobs, next, market: true }
-    }
-
-    /// A ledger someone else built that holds every step before `next`, continued by the ledger
-    /// half of the steps from `next` on, with no market kept. A checkpoint is the ledger's, so
-    /// this is what its follower holds: no second copy of the books.
-    pub fn ledger(view: View, blobs: Option<BlobStore>, next: u64) -> Replica {
-        Replica { folded: Folded { view, market: view::Market::default() }, blobs, next, market: false }
+        Replica { folded, blobs, next }
     }
 
     /// The first step this replica does not hold.
@@ -1047,7 +1038,7 @@ impl Replica {
         let mut events = Vec::new();
         let mut observations = Vec::new();
         for op in ops {
-            if let Err(reason) = apply_recorded(&mut self.folded, *cut, *stamp, op, self.blobs.as_ref(), self.market) {
+            if let Err(reason) = apply_recorded(&mut self.folded, *cut, *stamp, op, self.blobs.as_ref()) {
                 return Err(Diverged::Source { cut: *cut, reason });
             }
             match op {

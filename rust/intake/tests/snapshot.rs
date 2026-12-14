@@ -32,14 +32,14 @@ fn forget_decoder(snapshot: &[u8]) -> Vec<u8> {
     let mut input = Input::new(snapshot);
     let taken = u64::decode(&mut input).expect("taken");
     let chain = <[u8; 32]>::decode(&mut input).expect("chain");
-    let view = view::View::decode(&mut input).expect("view");
+    let folded = view::Folded::decode(&mut input).expect("the fold's view and market");
     let count = intake::Count::decode(&mut input).expect("count");
     let _ = codec::SessionDecoder::decode(&mut input).expect("decoder");
     let rest = &snapshot[snapshot.len() - input.remaining()..];
     let mut out = Vec::new();
     taken.encode(&mut out);
     chain.encode(&mut out);
-    view.encode(&mut out);
+    folded.encode(&mut out);
     count.encode(&mut out);
     codec::SessionDecoder::new().encode(&mut out);
     out.extend_from_slice(rest);
@@ -54,7 +54,7 @@ fn forget_decoder(snapshot: &[u8]) -> Vec<u8> {
 fn straight(records: &[Envelope], positions: &[usize]) -> (Vec<[u8; 32]>, std::collections::BTreeMap<usize, Vec<u8>>) {
     let mut staged = Publisher::new(Fold::new());
     let mut session = staged.take_session();
-    let mut follower = intake::bus::Replica::of(staged.view().clone(), None, 0);
+    let mut follower = intake::bus::Replica::of(staged.folded().clone(), None, 0);
     let mut chains = Vec::with_capacity(records.len());
     let mut at = std::collections::BTreeMap::new();
     for (position, env) in records.iter().enumerate() {
@@ -72,7 +72,7 @@ fn straight(records: &[Envelope], positions: &[usize]) -> (Vec<[u8; 32]>, std::c
                 "a fold whose session a stage holds wrote its carried state without it"
             );
             staged.fold().carried_with(&stage, &mut carried).expect("the stage holds the session");
-            let written = intake::bus::snapshot_of(staged.taken(), &staged.chain(), follower.view(), &carried);
+            let written = intake::bus::snapshot_of(staged.taken(), &staged.chain(), follower.folded(), &carried);
             at.insert(position, written);
         }
     }
@@ -155,20 +155,20 @@ fn a_resumed_publisher_publishes_what_the_straight_one_does_on_the_recorded_oper
     assert!(Publisher::resume(&[], None).is_err());
 }
 
-/// The snapshot with every book of its view retired: what a snapshot that left the market out
-/// would give back.
+/// The snapshot with its market left out (an empty market in its place): what a checkpoint of
+/// the ledger view alone gives back.
 fn forget_books(snapshot: &[u8]) -> Vec<u8> {
     let mut input = Input::new(snapshot);
     let taken = u64::decode(&mut input).expect("taken");
     let chain = <[u8; 32]>::decode(&mut input).expect("chain");
-    let mut view = view::View::decode(&mut input).expect("view");
-    let retired = view.retire_all_session_books();
-    assert!(retired > 0, "the view at the cut holds no book to forget");
+    let mut folded = view::Folded::decode(&mut input).expect("the fold's view and market");
+    assert!(folded.market.book_count() > 0, "the market at the cut holds no book to forget");
+    folded.market = view::Market::default();
     let rest = &snapshot[snapshot.len() - input.remaining()..];
     let mut out = Vec::new();
     taken.encode(&mut out);
     chain.encode(&mut out);
-    view.encode(&mut out);
+    folded.encode(&mut out);
     out.extend_from_slice(rest);
     out
 }
@@ -187,20 +187,17 @@ fn a_resumed_publisher_publishes_what_the_straight_one_does_with_a_recorded_runs
     let (chains, at) = straight(&records, &positions);
     for cut in cuts {
         let resumed = Publisher::resume(&at[&cut], None).expect("the snapshot reads back");
-        let books = resumed.view().census().into_iter().find(|(name, _)| *name == "socket_books");
-        assert!(
-            books.is_some_and(|(_, held)| held > 1_000),
-            "the state at position {cut} holds too few books to say much: {books:?}"
-        );
+        let books = resumed.folded().market.book_count();
+        assert!(books > 1_000, "the state at position {cut} holds too few books to say much: {books}");
     }
     resumes_into_the_straight_fold(&records, &chains, &at, &cuts, window);
 
-    // Adversary: the same snapshot with its books forgotten must not come out the same.
+    // Adversary: the same snapshot with its market left out must not come out the same.
     let forgotten = forget_books(&at[&cuts[0]]);
     let (divergence, state) = resume_window(&records, &chains, &forgotten, cuts[0], window);
     assert!(
         divergence.is_some() || state != at[&(cuts[0] + window)],
-        "a publisher resumed without its books at position {} came out as the straight one: \
+        "a publisher resumed without its market at position {} came out as the straight one: \
          this excerpt does not exercise the books, so the control above could not fail on them",
         cuts[0]
     );

@@ -763,15 +763,13 @@ fn source_header(read: &Event) -> Event {
 }
 
 /// Apply one op of a transition as the fold that recorded it did, reading from `store` the
-/// body of a source the transition carries as a header. With `market` false only the op's
-/// ledger half is applied ([`Folded::apply_ledger_op`]).
+/// body of a source the transition carries as a header.
 pub(crate) fn apply_recorded(
     folded: &mut Folded,
     cut: u64,
     stamp: Stamp,
     op: &Op,
     store: Option<&BlobStore>,
-    market: bool,
 ) -> Result<(), String> {
     if let Op::Apply {
         event,
@@ -790,19 +788,11 @@ pub(crate) fn apply_recorded(
         ) {
             let mut whole = event.clone();
             hydrate_source(&mut whole, store)?;
-            if market {
-                folded.apply_delivery(cut, stamp, &whole, *sequenced, *sending_wall_ns);
-            } else {
-                folded.apply_ledger_delivery(cut, stamp, &whole);
-            }
+            folded.apply_delivery(cut, stamp, &whole, *sequenced, *sending_wall_ns);
             return Ok(());
         }
     }
-    if market {
-        folded.apply_op(cut, stamp, op);
-    } else {
-        folded.apply_ledger_op(cut, stamp, op);
-    }
+    folded.apply_op(cut, stamp, op);
     Ok(())
 }
 
@@ -1054,7 +1044,7 @@ impl Fold {
     }
 
     /// The state this fold carries from one receipt to the next, appended to `out` in
-    /// [`view::encoding`]'s form: its view, then [`Self::carried`]. [`Self::resume`] continues
+    /// [`view::encoding`]'s form: its ledger view and market ([`Folded`]), then [`Self::carried`]. [`Self::resume`] continues
     /// from those bytes as this fold would: it makes the same transition from every later
     /// receipt.
     ///
@@ -1063,11 +1053,11 @@ impl Fold {
     /// of the receipt being taken are made and handed out within that receipt, so between
     /// receipts there are none.
     pub fn snapshot(&self, out: &mut Vec<u8>) -> Result<(), SessionElsewhere> {
-        Encoded::encode(&self.folded.view, out);
+        Encoded::encode(&self.folded, out);
         self.carried(out)
     }
 
-    /// Everything [`Self::snapshot`] holds but the view, appended to `out`: the count, the
+    /// Everything [`Self::snapshot`] holds but the ledger view and market, appended to `out`: the count, the
     /// session (its decoder, run, closed streams and standing bindings), the fold's own closed
     /// streams and run, the history compiler and the publications mode. A follower holds a view
     /// equal to this fold's at the same cut, so it can write the snapshot from its own view and
@@ -1118,14 +1108,14 @@ impl Fold {
         Encoded::encode(publications, out);
     }
 
-    /// The form of what [`Self::snapshot`] writes, in its order: the view, then what
+    /// The form of what [`Self::snapshot`] writes, in its order: the view and market, then what
     /// [`Self::carried`] writes ([`view::encoding::Encoded::form`]).
     pub(crate) fn snapshot_form(form: &mut view::encoding::Form) {
         use view::encoding::field;
         form.record(
             "intake::fold::Fold::snapshot",
             vec![
-                ("view", field(|fold: Fold| fold.folded.view)),
+                ("folded", field(|fold: Fold| fold.folded)),
                 ("count", field(|fold: Fold| fold.count)),
                 ("session", field(|fold: Fold| fold.session)),
                 ("closed_streams", field(|fold: Fold| fold.closed_streams)),
@@ -1152,8 +1142,7 @@ impl Fold {
     /// the fold again ([`Self::take_session`]), as from a fold that began at the tape's start.
     pub(crate) fn resume_from(input: &mut Input<'_>, blob_store: Option<BlobStore>) -> Result<Self, Malformed> {
         Ok(Fold {
-            // The checkpoint is the ledger's: a run begins with no books, so its market starts empty.
-            folded: Folded { view: Encoded::decode(input)?, market: view::Market::default() },
+            folded: Encoded::decode(input)?,
             count: Encoded::decode(input)?,
             session: Encoded::decode(input)?,
             closed_streams: Encoded::decode(input)?,

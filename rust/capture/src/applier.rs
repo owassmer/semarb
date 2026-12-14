@@ -364,7 +364,7 @@ fn restored(
             publisher.taken()
         ));
     }
-    let replica = Replica::ledger(publisher.view().clone(), Some(blobs.clone()), publisher.taken());
+    let replica = Replica::of(publisher.folded().clone(), Some(blobs.clone()), publisher.taken());
     let checkpointer = Checkpointer::new(replica, publisher.chain());
     Ok((publisher, store, checkpointer, restart))
 }

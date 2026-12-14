@@ -78,20 +78,20 @@ fn survey(dir: &Path, blobs: &Option<PathBuf>, limit: Option<u64>) -> Result<(Ve
 }
 
 /// The snapshot `bytes` with the fold's session decoder replaced by a new one. The snapshot is
-/// `taken, chain` and then the fold's state, whose first three parts are the view, the count
-/// and the decoder.
+/// `taken, chain` and then the fold's state, whose first three parts are the ledger view and
+/// market, the count and the decoder.
 fn forget_decoder(bytes: &[u8]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let mut input = Input::new(bytes);
     let taken = u64::decode(&mut input)?;
     let chain = <[u8; 32]>::decode(&mut input)?;
-    let view = view::View::decode(&mut input)?;
+    let folded = view::Folded::decode(&mut input)?;
     let count = intake::Count::decode(&mut input)?;
     let _decoder = codec::SessionDecoder::decode(&mut input)?;
     let rest = &bytes[bytes.len() - input.remaining()..];
     let mut out = Vec::new();
     taken.encode(&mut out);
     chain.encode(&mut out);
-    view.encode(&mut out);
+    folded.encode(&mut out);
     count.encode(&mut out);
     codec::SessionDecoder::new().encode(&mut out);
     out.extend_from_slice(rest);
@@ -111,8 +111,11 @@ fn parts(file: &Path) -> Result<(), Box<dyn std::error::Error>> {
     u64::decode(&mut input)?;
     <[u8; 32]>::decode(&mut input)?;
     step("taken_and_chain", &input, &mut mark, &mut sizes);
+    // The fold's state is its ledger view, then its market.
     view::View::decode(&mut input)?;
     step("view", &input, &mut mark, &mut sizes);
+    view::Market::decode(&mut input)?;
+    step("market", &input, &mut mark, &mut sizes);
     intake::Count::decode(&mut input)?;
     step("count", &input, &mut mark, &mut sizes);
     codec::SessionDecoder::decode(&mut input)?;
