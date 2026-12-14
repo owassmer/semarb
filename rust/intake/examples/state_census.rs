@@ -3,23 +3,21 @@
 //!
 //!     state_census TAPE_DIR [blobs=DIR] [every=RECORDS]
 //!
-//! Every `every` records (and at the end) it prints the cut, the resident memory, and each map
-//! of the state with its size (`View::census`).
+//! Every `every` records (and at the end) it prints the cut, the resident memory in pages, and
+//! each map of the state with its size (`View::census`).
 use std::path::Path;
 
 use intake::Fold;
 use tape::store::TapeReader;
 
-fn resident_kib() -> u64 {
-    std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|status| {
-            status
-                .lines()
-                .find_map(|line| line.strip_prefix("VmRSS:"))
-                .and_then(|rest| rest.split_whitespace().next()?.parse().ok())
-        })
-        .unwrap_or(0)
+/// The process's resident memory in pages: the second number of `/proc/self/statm`.
+fn resident_pages() -> Result<u64, String> {
+    let statm = std::fs::read_to_string("/proc/self/statm").map_err(|err| err.to_string())?;
+    let resident = statm
+        .split_whitespace()
+        .nth(1)
+        .ok_or("statm states no resident size")?;
+    resident.parse::<u64>().map_err(|err| err.to_string())
 }
 
 fn report(fold: &Fold, records: u64) {
@@ -29,10 +27,13 @@ fn report(fold: &Fold, records: u64) {
         .filter(|(_, count)| *count > 0)
         .map(|(name, count)| format!("{name}={count}"))
         .collect();
+    let resident = match resident_pages() {
+        Ok(pages) => pages.to_string(),
+        Err(reason) => format!("unread({reason})"),
+    };
     println!(
-        "records={records} cut={} rss_kib={} {}",
+        "records={records} cut={} resident_pages={resident} {}",
         fold.view().cut_u64(),
-        resident_kib(),
         line.join(" ")
     );
 }
