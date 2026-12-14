@@ -1996,8 +1996,12 @@ fn nextest_config_file(paths: &Paths, scratch: &Path) -> Result<PathBuf, String>
 }
 
 /// The gate's test lane, in the release target the shipping binaries come from:
-/// 1. One build (`nextest list`, which builds what `nextest run` runs): every test binary, every
-///    example and every unit of the shipping binaries, scheduled by cargo across a slot per CPU.
+/// 1. One build (`nextest list`, which builds what `nextest run` runs): every test binary and
+///    every unit of the shipping binaries, scheduled by cargo across a slot per CPU. `--lib --bins
+///    --tests` leaves out the examples, whose release codegen was 279.9 of 1,672.7 CPU-s of
+///    255dad8b's test build: they are research programs nothing ships, clippy's `--all-targets`
+///    type-checks and lints every one of them, an example with tests of its own declares
+///    `test = true` and is built and run by `--tests`, and a build job builds any one in full.
 /// 2. The shipping binaries: all of their units are built by then, so this hashes them.
 /// 3. The tests (`nextest run` on the binaries the build listed, so it calls no cargo) and the
 ///    doctests (`cargo test --doc`, which takes cargo's target lock) side by side.
@@ -2027,6 +2031,9 @@ fn run_test_lane(
             "--workspace",
             "--exclude",
             "xtask",
+            "--lib",
+            "--bins",
+            "--tests",
             "--release",
             "--locked",
             "--offline",

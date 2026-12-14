@@ -1185,6 +1185,11 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
                     "--workspace",
                     "--exclude",
                     "xtask",
+                    # As the release gate builds them (xtask's run_test_lane): no example's release
+                    # codegen; clippy checks every example, and one with tests says test = true.
+                    "--lib",
+                    "--bins",
+                    "--tests",
                     "--no-fail-fast",
                     "--status-level",
                     "pass",
