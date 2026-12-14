@@ -199,6 +199,11 @@ pub(super) fn run(options: FitOptions) -> Result<(), String> {
         rows: Some((segments, set.extent().rows)),
         ..Report::default()
     };
+    // Every held-out row scored by the weights before any step, as the trained weights score
+    // them after: what training is measured against, on the same rows.
+    let mut before = Report::default();
+    score_held_out(&trainer, &set, &options, through, &mut before)?;
+    progress(&before)?;
     let started = Instant::now();
     for epoch in 0..options.epochs {
         // Rows waiting for a whole batch: a segment's last few step with the next segment's
@@ -255,6 +260,49 @@ pub(super) fn run(options: FitOptions) -> Result<(), String> {
     report.learned_tail_df = trainer.tail_df_base()?;
     progress(&report)?;
 
+    score_held_out(&trainer, &set, &options, through, &mut report)?;
+    report.wall_ns = started.elapsed().as_nanos();
+    // Rows a second of stepping: the rows over the nanoseconds the steps took.
+    let per_second = u64::try_from(
+        u128::from(report.training_examples) * 1_000_000_000
+            / report.backward_and_forward_ns.max(1),
+    )
+    .map_err(|_| "a rate past 64 bits")?;
+    let file = File::options()
+        .write(true)
+        .create_new(true)
+        .open(&options.report)
+        .map_err(|e| format!("{}: {e}", options.report.display()))?;
+    serde_json::to_writer_pretty(file, &report).map_err(|e| e.to_string())?;
+    println!(
+        "{}",
+        json!({
+            "trained_through": through,
+            "steps": report.steps,
+            "training_rows": report.training_examples,
+            "training_rows_per_second": per_second,
+            "training_loss_last": report.training_loss_last,
+            "grad_norm_max": report.grad_norm_max,
+            "scored_rows": report.predictions,
+            "held_out_before_training": { "lesson_nll": before.lesson_nll, "scored_rows": before.predictions, "test": before.test },
+            "held_out_after_training": { "lesson_nll": report.lesson_nll, "scored_rows": report.predictions, "test": report.test },
+            "observed_before_the_cut_and_labelled_after": report.overlap_with_training,
+            "checkpoint_sha256": report.checkpoint_sha256,
+        })
+    );
+    Ok(())
+}
+
+/// Read every row of the set's held-out segments observed strictly after `through` with
+/// `trainer`, and score it against what it came to, into `report`.
+fn score_held_out(
+    trainer: &Trainer,
+    set: &Reader,
+    options: &FitOptions,
+    through: u64,
+    report: &mut Report,
+) -> Result<(), String> {
+    let segments = set.extent().segments;
     for segment in options.train_segments..segments {
         let mut held = Vec::new();
         let mut lessons: Vec<Arc<Lesson>> = Vec::new();
@@ -335,33 +383,6 @@ pub(super) fn run(options: FitOptions) -> Result<(), String> {
                 entry.1 += f64::from(sum);
             }
         }
-        report.wall_ns = started.elapsed().as_nanos();
     }
-    // Rows a second of stepping: the rows over the nanoseconds the steps took.
-    let per_second = u64::try_from(
-        u128::from(report.training_examples) * 1_000_000_000
-            / report.backward_and_forward_ns.max(1),
-    )
-    .map_err(|_| "a rate past 64 bits")?;
-    let file = File::options()
-        .write(true)
-        .create_new(true)
-        .open(&options.report)
-        .map_err(|e| format!("{}: {e}", options.report.display()))?;
-    serde_json::to_writer_pretty(file, &report).map_err(|e| e.to_string())?;
-    println!(
-        "{}",
-        json!({
-            "trained_through": through,
-            "steps": report.steps,
-            "training_rows": report.training_examples,
-            "training_rows_per_second": per_second,
-            "training_loss_last": report.training_loss_last,
-            "grad_norm_max": report.grad_norm_max,
-            "scored_rows": report.predictions,
-            "observed_before_the_cut_and_labelled_after": report.overlap_with_training,
-            "checkpoint_sha256": report.checkpoint_sha256,
-        })
-    );
     Ok(())
 }
