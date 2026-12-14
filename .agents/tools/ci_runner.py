@@ -126,6 +126,13 @@ def base_env(
     env["SEMARB_PRIVATE_EVIDENCE"] = str(Path.home() / "private-evidence")
     env["SEMARB_LEAN_THREADS"] = str(lean_threads if lean_threads is not None else min(cpus, 16))
     env["SCCACHE_SERVER_PORT"] = CI_SCCACHE_PORT
+    # Freshness by content, not mtime. The runner moves one checkout between commits, so a file
+    # one job's commit changed and the next job's commit restored comes back with its old content
+    # and a new mtime, and by mtime every crate that reads it rebuilds in every target directory
+    # (0e0847bd's gate rebuilt view up to reading, 65.9 s, for content gate-test already had).
+    # A rebuilt dependency still rebuilds its dependents: cargo keeps output mtimes for that.
+    env["CARGO_UNSTABLE_CHECKSUM_FRESHNESS"] = "true"
+    env["CARGO_BUILD_FINGERPRINT"] = "content"
     if FAST_ROOT.is_dir():
         receipt_dir = FAST_ROOT / "ci-receipts"
         receipt_dir.mkdir(parents=True, exist_ok=True)

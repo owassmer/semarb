@@ -459,6 +459,9 @@ pub(crate) fn extract_crate_to(
         .env("PATH", &paths.path_env)
         .env_remove("RUSTC_WRAPPER")
         .env_remove("RUSTFLAGS")
+        // Charon's driver keeps cargo's default mtime freshness in its own target directory.
+        .env_remove("CARGO_UNSTABLE_CHECKSUM_FRESHNESS")
+        .env_remove("CARGO_BUILD_FINGERPRINT")
         .env("CARGO_INCREMENTAL", "0")
         .env("CARGO_TARGET_DIR", &charon_target)
         .arg("cargo")

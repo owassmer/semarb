@@ -474,3 +474,19 @@ def test_cargo_build_timings_reads_a_real_report_and_moves_it_into_the_log(tmp_p
     # A build that wrote no report says so instead of reporting nothing.
     missing = runner.cargo_build_timings(target, log_dir, "bins")
     assert "no timing report" in missing["error"]
+
+
+def test_every_job_environment_fingerprints_by_content_on_the_runners_own_sccache(tmp_path: Path) -> None:
+    runner = _load("ci_runner")
+    env = runner.base_env(
+        tmp_path / "work",
+        tmp_path / "target",
+        tmp_path / "tmp",
+        "--remap-path-prefix=x=/semarb",
+        use_sccache=False,
+        incremental=True,
+    )
+    # Both are needed: since cargo#17382 the -Z flag alone leaves mtime freshness in place.
+    assert env["CARGO_UNSTABLE_CHECKSUM_FRESHNESS"] == "true"
+    assert env["CARGO_BUILD_FINGERPRINT"] == "content"
+    assert env["SCCACHE_SERVER_PORT"] == runner.CI_SCCACHE_PORT != "4226"
