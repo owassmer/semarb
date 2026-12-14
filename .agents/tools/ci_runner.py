@@ -1642,6 +1642,8 @@ def run_land_batch(jobs: list[dict[str, Any]]) -> dict[str, dict[str, Any] | Non
     all_lanes = any(bool(job.get("all_lanes")) for job, _, _ in chain)
     gates: dict[int, dict[str, Any]] = {}
     gated: dict[str, dict[str, Any]] = {}
+    # The longest prefix already on integration, and the record of the move that put it there.
+    landed = {"k": 0, "integ": {}}
 
     def gate(k: int) -> bool:
         # Positions whose changes rode in with the one before share its commit and its gate.
@@ -1649,7 +1651,14 @@ def run_land_batch(jobs: list[dict[str, Any]]) -> dict[str, dict[str, Any] | Non
         if commit not in gated:
             gated[commit] = run_ci_job({"sha": commit, "mode": "release-gate", "merge": False, "all_lanes": all_lanes})
         gates[k] = gated[commit]
-        return gates[k].get("exit_code") == 0
+        green_here = gates[k].get("exit_code") == 0
+        # A green prefix lands at once, not after the bisection ends: every later candidate of
+        # the chain descends from it, so each later move is still a fast-forward.
+        if green_here and k > landed["k"]:
+            moved = advance_integration(commit)
+            if moved.get("advanced"):
+                landed["k"], landed["integ"] = k, moved
+        return green_here
 
     n = len(chain)
     if gate(n):
@@ -1663,8 +1672,8 @@ def run_land_batch(jobs: list[dict[str, Any]]) -> dict[str, dict[str, Any] | Non
             else:
                 red = mid
 
-    integ: dict[str, Any] = {}
-    if green > 0:
+    integ: dict[str, Any] = landed["integ"]
+    if green > landed["k"]:
         integ = advance_integration(chain[green - 1][1])
         if not integ.get("advanced"):
             # The tip moved under the batch (a push by hand): replay every change onto the new tip.

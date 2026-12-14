@@ -1229,3 +1229,27 @@ def test_a_unit_whose_compile_was_killed_between_its_outputs_and_its_fingerprint
     logged = [json.loads(line) for line in (tmp_path / "repairs.jsonl").read_text().splitlines()]
     assert logged[0]["removed"] == [str(torn)]
     assert runner.repair_torn_units([target]) == []
+
+
+def test_a_red_batchs_green_prefix_lands_before_the_bisection_gates_what_follows(tmp_path: Path, monkeypatch) -> None:
+    w = _land_world(tmp_path, monkeypatch)
+    runner, mirror = w["runner"], w["mirror"]
+    shas = [_branch(w, f"work/b{i}", {f"b{i}.txt": f"{i}\n"}) for i in range(5)]
+    gates: list[str] = []
+    tips_at_gate: list[str] = []
+    monkeypatch.setattr(
+        runner,
+        "run_ci_job",
+        _fake_gate(runner, mirror, gates, red_if_tree_has="b3.txt", on_gate=lambda: tips_at_gate.append(runner.integration_tip())),
+    )
+    out = runner.run_land_batch(_land_jobs(*shas))
+    # Gates: c5 red, c2 green, c3 green, c4 red. Each green prefix is on integration before the
+    # next gate starts: c3's gate runs with c2 landed, and c4's with c3 landed.
+    assert len(gates) == 4
+    assert tips_at_gate[0] == tips_at_gate[1] == w["tip"]
+    assert tips_at_gate[2] == gates[1] and tips_at_gate[3] == gates[2]
+    assert runner.integration_tip() == gates[2] == out[shas[0]]["landed_as"]
+    assert out[shas[0]]["integration"]["advanced"] is True
+    moves = [json.loads(line) for line in (tmp_path / "integration.jsonl").read_text().splitlines()]
+    assert [(m["from"], m["to"]) for m in moves] == [(w["tip"], gates[1]), (gates[1], gates[2])]
+    assert [out[s]["status"] if out[s] else None for s in shas] == ["PASS", "PASS", "PASS", "FAIL", None]
