@@ -930,8 +930,7 @@ pub fn serve_order_boundary(
     // The origins the standing word acts on, each with the order endpoint its venue declares
     // now, read once the fold holds everything sequenced before this thread started.
     let now = utc_from_wall_ns(clock::now().wall_ns);
-    let acting = ledger.now(move |folded| {
-        let view = &folded.view;
+    let acting = ledger.view_now(move |view| {
         view.word()
             .into_iter()
             .flat_map(|w| w.acting.iter())

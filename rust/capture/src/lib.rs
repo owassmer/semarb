@@ -359,8 +359,11 @@ impl AsyncTapeSink {
     /// judged (it is not all declarations, or the fold has ended) is news.
     pub(crate) fn page_is_news(&self,origin:&str,channel:&str,account:&str,stream_id:u64,body:&[u8])->bool {
         let Some(declared)=feeds::page_declarations(&self.codecs,origin,channel,account,stream_id,body) else {return true;};
-        let told=self.ledger.now(move |folded| {
-            declared.iter().all(|(entity,digest)| folded.view.last_declared(entity)==Some(digest))
+        // The view as the fold holds it, without waiting for the fold to reach the head and
+        // without the market lane: a page the fold has not reached yet is recorded once more,
+        // which costs bytes, where waiting would hold the crawl behind the fold.
+        let told=self.ledger.view_as_folded(move |view| {
+            declared.iter().all(|(entity,digest)| view.last_declared(entity)==Some(digest))
         });
         match told {
             Ok(all)=>!all,

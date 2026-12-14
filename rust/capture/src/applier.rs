@@ -134,7 +134,16 @@ pub struct Ended;
 
 struct Read {
     through: u64,
-    run: Box<dyn FnOnce(&view::Folded) + Send>,
+    run: Run,
+}
+
+/// What a read reads. The whole state's market is the market lane's while the fold runs, so a
+/// read of it is lent the lane's market once the lane holds every step the fold took, and the
+/// lane applies nothing while it runs. A read of the view alone needs none of that: it runs on
+/// the fold as it stands, and neither the fold nor the lane waits for the other.
+enum Run {
+    Folded(Box<dyn FnOnce(&view::Folded) + Send>),
+    View(Box<dyn FnOnce(&view::View) + Send>),
 }
 
 /// Where a fold restarted from its ops store stood when it started.
@@ -279,8 +288,13 @@ impl Ledger {
 
     /// Ask for `read` to be run against the world state once it holds every receipt before
     /// `through`. The state may hold later receipts too: `View::cut_u64` inside `read` says how
-    /// far it is. Reads are run in the order they were asked, each as soon as its cut is
-    /// reached.
+    /// far it is. Reads are run as soon as their cut is reached, in the order they were asked
+    /// among reads of the same kind; a read of the view alone ([`Ledger::ask_view`]) runs before
+    /// the reads of the whole state that fall due with it, on the same state.
+    ///
+    /// The whole state's market is the market lane's, so the fold lends it to the read once the
+    /// lane has applied every step the fold took, and the fold waits for that: a read that does
+    /// not read the market asks [`Ledger::ask_view`] instead.
     ///
     /// `read` runs on the fold's thread, between two receipts, and the fold takes nothing while
     /// it runs. It reads and computes; anything that waits (a disk, a socket) is done by the
@@ -291,18 +305,63 @@ impl Ledger {
         read: impl FnOnce(&view::Folded) -> R + Send + 'static,
     ) -> Result<Asked<R>, Ended> {
         let (reply, answer) = mpsc::sync_channel(1);
-        let run = Box::new(move |folded: &view::Folded| {
+        let run = Run::Folded(Box::new(move |folded: &view::Folded| {
             // A caller that stopped waiting is not an error of the fold's.
             let _ = reply.send(read(folded));
-        });
+        }));
+        self.send(through, run)?;
+        Ok(Asked { answer })
+    }
+
+    /// [`Ledger::ask`] a read of the view alone: run on the fold's view as it stands once it holds
+    /// every receipt before `through`, without the market and without waiting for the market
+    /// lane. A dedupe of a crawl's pages, or the word's endpoints, read only the view.
+    pub fn ask_view<R: Send + 'static>(
+        &self,
+        through: Seq,
+        read: impl FnOnce(&view::View) -> R + Send + 'static,
+    ) -> Result<Asked<R>, Ended> {
+        let (reply, answer) = mpsc::sync_channel(1);
+        let run = Run::View(Box::new(move |view: &view::View| {
+            // A caller that stopped waiting is not an error of the fold's.
+            let _ = reply.send(read(view));
+        }));
+        self.send(through, run)?;
+        Ok(Asked { answer })
+    }
+
+    /// Hand the fold a read due once it holds every receipt before `through`.
+    fn send(&self, through: Seq, run: Run) -> Result<(), Ended> {
         self.reads
-            .send(Read {
-                through: through.0,
-                run,
-            })
+            .send(Read { through: through.0, run })
             .map_err(|mpsc::SendError(_)| Ended)?;
         self.nudge.nudge();
-        Ok(Asked { answer })
+        Ok(())
+    }
+
+    /// [`Ledger::ask_view`], and wait for the answer.
+    pub fn view_at<R: Send + 'static>(
+        &self,
+        through: Seq,
+        read: impl FnOnce(&view::View) -> R + Send + 'static,
+    ) -> Result<R, Ended> {
+        self.ask_view(through, read)?.wait()
+    }
+
+    /// The view the fold holds when the read reaches it ([`Ledger::as_folded`]), read alone.
+    pub fn view_as_folded<R: Send + 'static>(
+        &self,
+        read: impl FnOnce(&view::View) -> R + Send + 'static,
+    ) -> Result<R, Ended> {
+        self.view_at(Seq(0), read)
+    }
+
+    /// [`Ledger::view_at`] everything sequenced before this call ([`Ledger::now`]).
+    pub fn view_now<R: Send + 'static>(
+        &self,
+        read: impl FnOnce(&view::View) -> R + Send + 'static,
+    ) -> Result<R, Ended> {
+        self.view_at(self.writer.next_seq(), read)
     }
 
     /// [`Ledger::ask`], and wait for the answer.
@@ -578,20 +637,33 @@ pub fn spawn(
     Ok((handle, ledger))
 }
 
-/// Run every waiting read whose cut the fold has reached, in the order they were asked, on the
-/// fold's state with the lane's market lent to it once the lane holds every step the fold took.
+/// Run every waiting read whose cut the fold has reached: each read of the view alone on the
+/// fold's view as it stands, then the reads of the whole state, in the order they were asked, with
+/// the lane's market lent to them once the lane holds every step the fold took.
 fn answer(waiting: &mut Vec<Read>, publisher: &mut Publisher, lane: &MarketLane) {
     let taken = publisher.taken();
     if waiting.iter().all(|read| read.through > taken) {
         return;
     }
+    // A read of the view alone runs on the fold's view as it stands; only reads of the whole
+    // state wait for the lane, and are lent its market together.
+    let mut lent = Vec::new();
+    for read in std::mem::take(waiting) {
+        if read.through > taken {
+            waiting.push(read);
+            continue;
+        }
+        match read.run {
+            Run::View(run) => run(&publisher.fold().folded().view),
+            Run::Folded(run) => lent.push(run),
+        }
+    }
+    if lent.is_empty() {
+        return;
+    }
     publisher.read_with_market(lane, |folded| {
-        for read in std::mem::take(waiting) {
-            if read.through <= taken {
-                (read.run)(folded);
-            } else {
-                waiting.push(read);
-            }
+        for run in lent {
+            run(folded);
         }
     });
 }
@@ -982,5 +1054,53 @@ mod tests {
             matches!(hand_to_store(&store, [carried(4)].into_iter(), 4), Err(StoreStopped::Ended)),
             "a store whose thread has gone took a step"
         );
+    }
+
+    /// A read of the view alone is answered on the fold as it stands while the market lane has
+    /// applied nothing the fold took; a read of the whole state does not run until the lane holds
+    /// every step the fold took, and then reads the same state.
+    #[test]
+    fn a_read_of_the_view_alone_is_answered_while_the_lane_is_behind() {
+        let mut publisher = Publisher::new(intake::Fold::new());
+        let began = Envelope {
+            seq: Seq(0),
+            stamp: Stamp { wall_ns: 0, monotonic_ns: 0 },
+            record: Record::Began {
+                run_id: 1,
+                monotonic_clock: tape::clock::MONOTONIC_CLOCK.to_owned(),
+                binary_sha256: [0; 32],
+            },
+        };
+        let published = publisher.take(&began).expect("fold the run's start");
+        let lane = MarketLane::new(view::Market::apart(), &publisher.fold().folded().view, 0);
+
+        let (viewed, view_answer) = mpsc::sync_channel(1);
+        let mut waiting = vec![Read {
+            through: 1,
+            run: Run::View(Box::new(move |view: &view::View| {
+                let _ = viewed.send(view.cut_u64());
+            })),
+        }];
+        answer(&mut waiting, &mut publisher, &lane);
+        assert!(waiting.is_empty(), "the view read is still waiting");
+        let cut = view_answer.try_recv().expect("the view read was answered with the lane behind");
+
+        let (whole, whole_answer) = mpsc::sync_channel(1);
+        waiting.push(Read {
+            through: 1,
+            run: Run::Folded(Box::new(move |folded: &view::Folded| {
+                let _ = whole.send(folded.view.cut_u64());
+            })),
+        });
+        thread::scope(|scope| {
+            let answering = scope.spawn(|| answer(&mut waiting, &mut publisher, &lane));
+            assert!(
+                matches!(whole_answer.recv_timeout(std::time::Duration::from_millis(200)), Err(mpsc::RecvTimeoutError::Timeout)),
+                "a read of the whole state ran before the lane held the fold's step"
+            );
+            lane.apply(&published.step.transition);
+            answering.join().expect("the fold's answer");
+        });
+        assert_eq!(whole_answer.try_recv(), Ok(cut), "the read of the whole state, once the lane held the step");
     }
 }
