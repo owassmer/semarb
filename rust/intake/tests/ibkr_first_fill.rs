@@ -288,3 +288,52 @@ fn the_law_steps_by_the_record_received_and_derives_only_where_a_step_does_not_d
         .expect("a count fits u64");
     assert!(law.derived < records);
 }
+
+#[test]
+fn a_desks_fee_term_whose_cited_document_is_not_retained_is_refused() {
+    // Load the checked-in venue terms and every cited document except `ibkr_commissions_fees`,
+    // which governs `ibkr.forecastex_taker_fee` (and not `ibkr.execution_principal`). The
+    // principal still reconciles, while the desk's commission posting fails with
+    // `PostingTermMissing`.
+    let dir = codec::terms::locate_sources_dir().expect("rows/sources");
+    let terms = codec::terms::load_venue_terms_dir(&dir).expect("checked-in venue terms");
+    let docs = codec::accounting::archived_documents(&dir, &terms).expect("cited documents");
+    let mut dropped = 0usize;
+    let mut fold = Fold::declared().expect("checked-in declarations");
+    let zero_stamp = view::Stamp {
+        wall_ns: 0,
+        monotonic_ns: 0,
+    };
+    for ev in &terms {
+        fold.folded_mut().apply(0, zero_stamp, ev);
+    }
+    for ev in &docs {
+        if matches!(
+            ev,
+            view::Event::SourceServed { source, .. }
+                if source.id().code() == b"ibkr_commissions_fees"
+        ) {
+            dropped += 1;
+            continue;
+        }
+        fold.folded_mut().apply(0, zero_stamp, ev);
+    }
+    assert_eq!(dropped, 1, "expected to withhold ibkr_commissions_fees once");
+    for envelope in &records() {
+        let _ = fold.take(envelope);
+    }
+    let view = fold.view();
+    let ledger = ledger(view);
+    assert!(matches!(
+        view.check_pool_conservation("ibkr", &ledger.account, &ledger.asset),
+        Verdict::Rejected {
+            reason: exact::certificate::RejectReason::PostingTermMissing
+        }
+    ));
+    let Some(view::PoolCause::Posting { id, .. }) =
+        view.pool_cause("ibkr", &ledger.account, &ledger.asset)
+    else {
+        panic!("expected PoolCause::Posting for the unretained fee term");
+    };
+    assert_eq!(id, format!("comm:{TRADE}"));
+}

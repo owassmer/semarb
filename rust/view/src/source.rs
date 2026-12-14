@@ -483,10 +483,42 @@ impl crate::View {
             .ok_or(RejectReason::PostingTermMissing)?;
         // A listing or term the terms need and the view lacks is, for this posting, a term not
         // there to hold it to.
-        match self.resolve_venue_terms(&ledger.origin, &ledger.account, code, None, &inputs.context, at) {
-            Ok(terms) => Ok(terms),
-            Err(_) => Err(RejectReason::PostingTermMissing),
+        let Ok(terms) =
+            self.resolve_venue_terms(&ledger.origin, &ledger.account, code, None, &inputs.context, at)
+        else {
+            return Err(RejectReason::PostingTermMissing);
+        };
+        // A fee is held to a term only while the publisher's bytes it cites are retained, as a
+        // posting formula is ([`Self::retained_governing_sources`]): the formula, the order's
+        // fold and any rebate the fill is charged by.
+        for id in &terms.term_ids_used {
+            let Some(term) = self.venue_terms().get(&(ledger.origin.clone(), id.clone())) else {
+                return Err(RejectReason::PostingTermMissing);
+            };
+            let charges = match &term.rule {
+                crate::VenueTermRule::FeeFormula(_)
+                | crate::VenueTermRule::OrderFeeFold(_)
+                | crate::VenueTermRule::Rebate(_) => true,
+                crate::VenueTermRule::PostingFormula(_)
+                | crate::VenueTermRule::BalancePrecision { .. }
+                | crate::VenueTermRule::LeastFill { .. }
+                | crate::VenueTermRule::PriceTick { .. }
+                | crate::VenueTermRule::TradingClose { .. }
+                | crate::VenueTermRule::ContractSpec(_)
+                | crate::VenueTermRule::OrderEndpoints(_)
+                | crate::VenueTermRule::RateQuota(_)
+                | crate::VenueTermRule::SharedBookMirror(_)
+                | crate::VenueTermRule::CashHistoryStreams(_)
+                | crate::VenueTermRule::FeedManifest(_)
+                | crate::VenueTermRule::CapitalEnvironment(_)
+                | crate::VenueTermRule::TransferEndpoint(_)
+                | crate::VenueTermRule::RestingReward(_) => false,
+            };
+            if charges && self.retained_governing_sources(term).is_none() {
+                return Err(RejectReason::PostingTermMissing);
+            }
         }
+        Ok(terms)
     }
 
 
