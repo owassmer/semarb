@@ -13,6 +13,9 @@ After=semarb-capture.service
 Requires=semarb-capture.service
 
 [Service]
+# Capture is the desk; what follows or archives it takes the processor only when capture leaves it.
+CPUWeight=100
+Nice=5
 UMask=0077
 EnvironmentFile=/data/operating/config/capture.env
 ExecStart=/opt/semarb/current/decide live --ring ${SEMARB_RING} --tape ${SEMARB_TAPE} --report /data/operating/desk-decisions.jsonl

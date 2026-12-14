@@ -151,6 +151,8 @@ struct Progress {
     sequenced_ns: AtomicU64,
     archived: AtomicU64,
     archived_ns: AtomicU64,
+    /// One past the last record this process appended durably itself: zero before any.
+    committed: AtomicU64,
 }
 impl Progress {
     fn sequenced(&self, stamp: Stamp) {
@@ -304,6 +306,14 @@ impl Hub {
                 }
             })?;
         Ok(Self { front, progress })
+    }
+    /// One past the last record this process appended durably itself, without taking any lock.
+    pub(crate) fn committed_next(&self) -> Seq {
+        Seq(self.progress.committed.load(Ordering::Acquire))
+    }
+    /// A durable append of this process's own reached the tape at the record before `next`.
+    pub(crate) fn note_committed(&self, next: Seq) {
+        self.progress.committed.fetch_max(next.0, Ordering::AcqRel);
     }
     /// How far the disk is behind the sequencer, without taking the sequencer's lock.
     pub(crate) fn archive_lag(&self) -> ArchiveLag {

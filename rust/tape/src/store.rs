@@ -1023,6 +1023,13 @@ impl TapeWriter {
     pub fn archive_lag(&self)->Option<crate::live::ArchiveLag>{
         self.live.as_ref().map(|live|live.archive_lag())
     }
+    /// One past the last record this process appended durably through this writer's sequencer
+    /// (an intent, an outcome, the word, a recorded decision, a run's first and last record):
+    /// `Seq(0)` before any. Read without a lock, so a caller on an order's path never waits on
+    /// the disk's thread to learn it.
+    pub fn committed_next(&self)->Seq{
+        match &self.live{Some(live)=>live.committed_next(),None=>Seq(0)}
+    }
     /// Every receipt this writer sequences from now on, in order, for a holder in this process.
     pub fn tap(&self)->io::Result<crate::live::Tap>{
         self.live.as_ref().ok_or_else(||io::Error::other("no live sequencer"))?.tap()
@@ -1316,6 +1323,9 @@ impl TapeWriter {
         let guard = self.inner.lock().expect("tape mutex poisoned");
         let env=Self::append_locked(guard, record, class, durable, evidence_seqs, prefix_start)?;
         if let Some(f)=&mut front {f.committed(&env)?;}
+        if durable {
+            if let Some(live)=&self.live {live.note_committed(env.seq.next());}
+        }
         Ok(env)
     }
 

@@ -1510,8 +1510,9 @@ fn handle_order(
         }
     };
     let (client_order_id, origin) = (client_order_id.as_str(), origin.as_str());
-    // One reading of the world state, at everything sequenced before this moment, decides the
-    // order. It runs on the fold's thread between two receipts; nothing here re-reads the tape.
+    // One reading of the world state, holding everything this process has committed to before
+    // this moment, decides the order. It runs on the fold's thread between two receipts; nothing
+    // here re-reads the tape, and nothing here waits for market data still to be folded.
     let asked_at = (clock::now(), Instant::now());
     let local = Local {
         wall_ns: asked_at.0.wall_ns,
@@ -1545,7 +1546,7 @@ fn handle_order(
         if cancel {
             ledger.as_folded(read)
         } else {
-            ledger.now(read)
+            ledger.committed(read)
         }
     };
     let (request, admitted) = match admission {

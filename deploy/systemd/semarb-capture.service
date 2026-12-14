@@ -18,6 +18,9 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
+# Capture is the desk; what follows or archives it takes the processor only when capture leaves it.
+CPUWeight=10000
+Nice=-10
 UMask=0077
 LimitNOFILE=65536
 LimitCORE=0

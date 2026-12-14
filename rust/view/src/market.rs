@@ -23,7 +23,7 @@ use exact::num::{Cmp, Mag, PosMag, Q, Sign};
 use exact::schema::{BookExtent, BookLevel, Side};
 
 use crate::event::{scoped_key, Event, LevelOp, LevelUpdate, RfqAction, RfqDetails, Stamp};
-use crate::state::{Key, RfqRecord, StreamTickKey, StreamTickState};
+use crate::state::{RfqRecord, StreamTickKey, StreamTickState};
 use crate::transition::{Op, Transition};
 use crate::View;
 
@@ -406,10 +406,15 @@ pub struct OriginState {
     pub in_maintenance: bool,
 }
 
+/// Each listing's slot, by origin, then registry, then code.
+type Slots = HashMap<String, HashMap<Vec<u8>, HashMap<Vec<u8>, usize>>>;
+
 /// The market: every listing's cell, by slot, and what sits beside the cells.
 #[derive(Clone, Default)]
 pub struct Market {
-    slots: HashMap<(String, Key), usize>,
+    /// Each listing's slot, by origin, then registry, then code. It is found by borrowed names,
+    /// so a book update allocates nothing to find its cell.
+    slots: Slots,
     /// Each origin's slots, so an origin's maintenance reaches only its cells.
     by_origin: HashMap<String, Vec<usize>>,
     cells: Vec<Cell>,
@@ -425,7 +430,8 @@ pub struct Market {
 impl Market {
     /// The slot of `(origin, listing)`, if any market event has named it.
     pub fn slot(&self, origin: &str, listing: &Agreement) -> Option<usize> {
-        self.slots.get(&(origin.to_owned(), scoped_key(listing.id()))).copied()
+        let id = listing.id();
+        self.slots.get(origin)?.get(id.registry())?.get(id.code()).copied()
     }
 
     pub fn cell(&self, slot: usize) -> Option<&Cell> {
@@ -454,9 +460,9 @@ impl Market {
     /// Every cell in the order of (origin, listing): an order that is the same for the same
     /// market whatever order its listings first appeared in.
     pub fn cells_by_listing(&self) -> Vec<&Cell> {
-        let mut slots: Vec<(&(String, Key), usize)> = self.slots.iter().map(|(key, slot)| (key, *slot)).collect();
-        slots.sort_unstable();
-        slots.into_iter().filter_map(|(_, slot)| self.cells.get(slot)).collect()
+        let mut cells: Vec<&Cell> = self.cells.iter().collect();
+        cells.sort_unstable_by_key(|cell| (cell.origin.as_str(), cell.listing.id().registry(), cell.listing.id().code()));
+        cells
     }
 
     /// Every published full book, cell by cell.
@@ -503,9 +509,8 @@ impl Market {
     }
 
     fn slot_for(&mut self, origin: &str, listing: &Agreement) -> usize {
-        let key = (origin.to_owned(), scoped_key(listing.id()));
-        if let Some(slot) = self.slots.get(&key) {
-            return *slot;
+        if let Some(slot) = self.slot(origin, listing) {
+            return slot;
         }
         let slot = self.cells.len();
         self.cells.push(Cell {
@@ -515,7 +520,13 @@ impl Market {
             alternates: Vec::new(),
             top: None,
         });
-        self.slots.insert(key, slot);
+        let id = listing.id();
+        self.slots
+            .entry(origin.to_owned())
+            .or_default()
+            .entry(id.registry().to_vec())
+            .or_default()
+            .insert(id.code().to_vec(), slot);
         self.by_origin.entry(origin.to_owned()).or_default().push(slot);
         slot
     }
@@ -1435,10 +1446,12 @@ impl crate::encoding::Encoded for Market {
     }
     fn decode(input: &mut crate::encoding::Input<'_>) -> Result<Self, crate::encoding::Malformed> {
         let cells: Vec<Cell> = crate::encoding::Encoded::decode(input)?;
-        let mut slots = HashMap::with_capacity(cells.len());
+        let mut slots = Slots::new();
         let mut by_origin: HashMap<String, Vec<usize>> = HashMap::new();
         for (slot, cell) in cells.iter().enumerate() {
-            if slots.insert((cell.origin.clone(), scoped_key(cell.listing.id())), slot).is_some() {
+            let id = cell.listing.id();
+            let of_registry = slots.entry(cell.origin.clone()).or_default().entry(id.registry().to_vec()).or_default();
+            if of_registry.insert(id.code().to_vec(), slot).is_some() {
                 return crate::encoding::malformed("Market: two cells of one listing");
             }
             by_origin.entry(cell.origin.clone()).or_default().push(slot);

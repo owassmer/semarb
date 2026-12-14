@@ -286,6 +286,20 @@ impl Ledger {
         self.at(self.writer.next_seq(), read)
     }
 
+    /// [`Ledger::at`] every record this process itself has made durable before this call: its
+    /// intents, outcomes, the word, its recorded decisions. That is everything the desk has
+    /// committed to, so a read here holds every reserve the desk has made. Receipts the venues
+    /// sent since, still on their way through the fold, are not waited for: a reserve is held
+    /// at its worst debit, so a fill not yet folded cannot leave the desk's cash below what
+    /// this read sees, and how far the state is (`View::cut_u64` inside `read`) is the caller's
+    /// to record with what it decides. An order therefore never waits behind market data.
+    pub fn committed<R: Send + 'static>(
+        &self,
+        read: impl FnOnce(&view::Folded) -> R + Send + 'static,
+    ) -> Result<R, Ended> {
+        self.at(self.writer.committed_next(), read)
+    }
+
     /// Where the fold started from its ops store, when it did: `None` for a fold that read the
     /// tape from its first record.
     pub fn restart(&self) -> Option<Restart> {
@@ -680,7 +694,11 @@ fn follow(
                         eprintln!("capture: pool {line}");
                     }
                     // Every read whose cut the fold has reached is answered before anything
-                    // waits: a read collected earlier may need no receipt not yet folded.
+                    // waits: a read collected earlier may need no receipt not yet folded. Reads
+                    // asked since the last receipt are collected here too, so one is answered
+                    // within a receipt of being asked however long the fold has been without
+                    // a nudge (a restart's catch-up, a stream that never pauses).
+                    waiting.extend(asked.try_iter());
                     answer(&mut waiting, publisher);
                 }
                 Ok(Staged::Nudged) => {

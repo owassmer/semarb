@@ -7,6 +7,9 @@ Description=SemArb order auditor on the operating tape
 After=semarb-capture.service
 
 [Service]
+# Capture is the desk; what follows or archives it takes the processor only when capture leaves it.
+CPUWeight=20
+Nice=10
 UMask=0077
 Nice=10
 IOSchedulingClass=idle
