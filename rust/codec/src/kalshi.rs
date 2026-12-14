@@ -396,6 +396,10 @@ pub(crate) fn record_fill_positions(events: &mut Vec<Event>) {
             origin:origin.clone(),account:account.clone(),asset:asset.clone(),
             fact:view::AccountFact::ExecutionPosting{order_id:order_id.clone(),trade_id:trade_id.clone(),posting_id:format!("fill_f:{trade_id}")},
         });
+        let execution_price = match side {
+            Side::Buy => price.clone(),
+            Side::Sell => Q::one().sub(price),
+        };
         positions.push(Event::AccountEvidence {
             origin: origin.clone(),
             account: account.clone(),
@@ -409,7 +413,7 @@ pub(crate) fn record_fill_positions(events: &mut Vec<Event>) {
                     listing: listing.clone(),
                     inputs: vec![
                         ("quantity".to_owned(), qty.clone()),
-                        ("execution_price".to_owned(), price.clone()),
+                        ("execution_price".to_owned(), execution_price),
                     ],
                     effective_at: effective_at.clone(),
                     order_id: Some(order_id.clone()),
@@ -503,6 +507,35 @@ fn resolve_kalshi_side(
     }
 }
 
+/// Canonical YES-book price (`yes_price_dollars`) for a Kalshi order or fill whose leg outlay
+/// price is `outlay_price` (`yes_price_dollars` for `Side::Buy`, `no_price_dollars` for
+/// `Side::Sell`). Where both `yes_price_dollars` and `no_price_dollars` are present on a sell,
+/// they must sum to 1 (Kalshi binary contract identity).
+fn kalshi_yes_price(
+    channel: &str,
+    obj: &Value,
+    side: Side,
+    outlay_price: &Q,
+) -> Result<Q, DecodeError> {
+    match side {
+        Side::Buy => Ok(outlay_price.clone()),
+        Side::Sell => match obj.get("yes_price_dollars").filter(|v| !v.is_null()) {
+            Some(v) => {
+                let yes_price = parse_q_value(ORIGIN, channel, "yes_price_dollars", v)?;
+                if yes_price.add(outlay_price) != Q::one() {
+                    return Err(DecodeError::new(
+                        ORIGIN,
+                        channel,
+                        "yes_price_dollars and no_price_dollars do not sum to 1",
+                    ));
+                }
+                Ok(yes_price)
+            }
+            None => Ok(Q::one().sub(outlay_price)),
+        },
+    }
+}
+
 fn decode_fills(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
     let mut events = Vec::new();
     let Some(fills) = val.get("fills").and_then(Value::as_array) else {
@@ -535,7 +568,8 @@ fn decode_fills(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>,
         let px_val = f
             .get(px_field)
             .ok_or_else(|| DecodeError::new(ORIGIN, channel, format!("fill missing {px_field}")))?;
-        let price = parse_q_value(ORIGIN, channel, px_field, px_val)?;
+        let outlay_price = parse_q_value(ORIGIN, channel, px_field, px_val)?;
+        let yes_price = kalshi_yes_price(channel, f, side, &outlay_price)?;
         let fee = match f.get("fee_cost") {
             Some(v) if !v.is_null() => parse_q_value(ORIGIN, channel, "fee_cost", v)?,
             _ => return Err(DecodeError::new(ORIGIN, channel, "fill missing fee_cost")),
@@ -556,12 +590,14 @@ fn decode_fills(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>,
             account: account.to_owned(),
             asset: usd_asset(),
             posting_id: format!("fill_p:{fill_id}"),
-            amount: qty.mul(&price).neg(),
+            amount: qty.mul(&outlay_price).neg(),
             kind: "fill_principal".to_owned(),
             effective_at: effective_at.clone(),
             order: None,
         });
-        if let Some(inputs) = fee_inputs(channel, &account, fill_id, order_id, ticker, &qty, &price, f, &effective_at)? {
+        if let Some(inputs) =
+            fee_inputs(channel, &account, fill_id, order_id, ticker, &qty, &outlay_price, f, &effective_at)?
+        {
             events.push(inputs);
         }
         events.push(Event::CashPosting {
@@ -583,7 +619,7 @@ fn decode_fills(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>,
             trade_id: fill_id.to_owned(),
             side,
             intent: order_intent,
-            price,
+            price: yes_price,
             qty,
             fee,
         });
@@ -807,7 +843,7 @@ fn decode_orders(
             .and_then(Value::as_str)
             .ok_or_else(|| DecodeError::new(ORIGIN, channel, "order missing ticker"))?;
         let (side, order_intent, limit_field) = resolve_kalshi_side(channel, o)?;
-        let limit = match o.get(limit_field) {
+        let outlay_limit = match o.get(limit_field) {
             Some(v) if !v.is_null() => parse_q_value(ORIGIN, channel, limit_field, v)?,
             _ => {
                 return Err(DecodeError::new(
@@ -817,6 +853,7 @@ fn decode_orders(
                 ))
             }
         };
+        let limit = kalshi_yes_price(channel, o, side, &outlay_limit)?;
         let qty = match o.get("initial_count_fp").or_else(|| o.get("initial_count")) {
             Some(v) if !v.is_null() => parse_q_value(ORIGIN, channel, "initial_count", v)?,
             _ => {
@@ -2081,7 +2118,8 @@ fn decode_ws(
                 .get(px_field)
                 .or_else(|| m.get("yes_price_dollars"))
                 .ok_or_else(|| DecodeError::new(ORIGIN, channel, "ws fill missing price"))?;
-            let price = parse_q_value(ORIGIN, channel, px_field, px_v)?;
+            let outlay_price = parse_q_value(ORIGIN, channel, px_field, px_v)?;
+            let yes_price = kalshi_yes_price(channel, m, side, &outlay_price)?;
             let fee = match m.get("fee_cost").filter(|v| !v.is_null()) {
                 Some(v) => parse_q_value(ORIGIN, channel, "fee_cost", v)?,
                 None => Q::zero(),
@@ -2097,9 +2135,17 @@ fn decode_ws(
                 });
             let mut events = Vec::new();
             if m.get("fee_cost").is_some_and(|v| !v.is_null()) {
-                if let Some(inputs) =
-                    fee_inputs(channel, &account, fill_id, order_id, ticker, &qty, &price, m, &effective_at)?
-                {
+                if let Some(inputs) = fee_inputs(
+                    channel,
+                    &account,
+                    fill_id,
+                    order_id,
+                    ticker,
+                    &qty,
+                    &outlay_price,
+                    m,
+                    &effective_at,
+                )? {
                     events.push(inputs);
                 }
                 events.push(Event::CashPosting {
@@ -2107,7 +2153,7 @@ fn decode_ws(
                     account: account.to_owned(),
                     asset: usd_asset(),
                     posting_id: format!("fill_p:{fill_id}"),
-                    amount: qty.mul(&price).neg(),
+                    amount: qty.mul(&outlay_price).neg(),
                     kind: "fill_principal".to_owned(),
                     effective_at: effective_at.clone(),
                     order: None,
@@ -2132,7 +2178,7 @@ fn decode_ws(
                 trade_id: fill_id.to_owned(),
                 side,
                 intent: order_intent,
-                price,
+                price: yes_price,
                 qty,
                 fee,
             });
@@ -2187,13 +2233,15 @@ fn decode_ws(
                 .and_then(Value::as_str)
                 .ok_or_else(|| DecodeError::new(ORIGIN, channel, "user_order missing ticker"))?;
             let (side, order_intent, px_field) = resolve_kalshi_side(channel, m)?;
-            let limit = match m
-                .get(px_field)
-                .or_else(|| m.get("yes_price_dollars"))
-                .filter(|v| !v.is_null())
-            {
-                Some(v) => parse_q_value(ORIGIN, channel, px_field, v)?,
-                None => Q::zero(),
+            let limit = match m.get(px_field).filter(|v| !v.is_null()) {
+                Some(v) => {
+                    let outlay = parse_q_value(ORIGIN, channel, px_field, v)?;
+                    kalshi_yes_price(channel, m, side, &outlay)?
+                }
+                None => match m.get("yes_price_dollars").filter(|v| !v.is_null()) {
+                    Some(v) => parse_q_value(ORIGIN, channel, "yes_price_dollars", v)?,
+                    None => Q::zero(),
+                },
             };
             let fill_cnt = match m
                 .get("fill_count_fp")
@@ -3929,5 +3977,90 @@ mod live_data_and_overflow_tests {
         );
 
         assert!(decode("rest/live_data_game_stats", "", 1, b"[]").is_err());
+    }
+
+    #[test]
+    fn kalshi_sell_orders_and_fills_state_yes_book_price_while_preserving_no_outlay() {
+        use exact::num::{PosMag, Sign};
+        let q = |n, d| Q::from_u64_ratio(Sign::Pos, n, PosMag::from_u64(d).expect("nz"));
+        let order_payload = br#"{"orders":[{"order_id":"o-ask","client_order_id":"c-ask","ticker":"KXTEST","action":"sell","side":"yes","outcome_side":"no","yes_price_dollars":"0.8000","no_price_dollars":"0.2000","initial_count_fp":"5.00","fill_count_fp":"0.00","status":"resting"}]}"#;
+        let order_evs = decode("rest/orders", "acct", 1, order_payload).expect("decode order");
+        let order = order_evs
+            .iter()
+            .find_map(|ev| {
+                if let Event::OrderState {
+                    side,
+                    intent,
+                    limit,
+                    ..
+                } = ev
+                {
+                    Some((*side, *intent, limit.clone()))
+                } else {
+                    None
+                }
+            })
+            .expect("OrderState");
+        assert!(order.0 == Side::Sell);
+        assert_eq!(order.1, OrderIntent::SellLong);
+        assert!(order.2 == q(80, 100));
+
+        let fill_payload = br#"{"fills":[{"fill_id":"f-ask","order_id":"o-ask","market_ticker":"KXTEST","action":"sell","side":"yes","outcome_side":"no","yes_price_dollars":"0.8000","no_price_dollars":"0.2000","count_fp":"5.00","fee_cost":"0.0500","is_taker":false,"created_time":"2026-12-14T18:00:00Z"}]}"#;
+        let mut fill_evs = decode("rest/fills", "acct", 1, fill_payload).expect("decode fill");
+        record_fill_positions(&mut fill_evs);
+        let fill_price = fill_evs
+            .iter()
+            .find_map(|ev| {
+                if let Event::Fill { price, side, .. } = ev {
+                    Some((*side, price.clone()))
+                } else {
+                    None
+                }
+            })
+            .expect("Fill");
+        assert!(fill_price.0 == Side::Sell);
+        assert!(fill_price.1 == q(80, 100));
+        let principal = fill_evs
+            .iter()
+            .find_map(|ev| {
+                if let Event::CashPosting {
+                    posting_id, amount, ..
+                } = ev
+                {
+                    (posting_id == "fill_p:f-ask").then(|| amount.clone())
+                } else {
+                    None
+                }
+            })
+            .expect("principal posting");
+        // Outlay is 5 * no_price (0.20) = -1.00.
+        assert!(principal == Q::from_u64(1).neg());
+        let exec_price = fill_evs
+            .iter()
+            .find_map(|ev| {
+                if let Event::AccountEvidence {
+                    fact: AccountFact::PostingInputs { posting },
+                    ..
+                } = ev
+                {
+                    (posting.posting_id == "fill_p:f-ask")
+                        .then(|| {
+                            posting
+                                .inputs
+                                .iter()
+                                .find(|(k, _)| k == "execution_price")
+                                .map(|(_, v)| v.clone())
+                        })
+                        .flatten()
+                } else {
+                    None
+                }
+            })
+            .expect("execution_price input");
+        assert!(exec_price == q(20, 100));
+
+        // Adversarial: mismatched yes_price + no_price != 1 must be refused.
+        let bad_payload = br#"{"orders":[{"order_id":"o-bad","client_order_id":"c-bad","ticker":"KXTEST","action":"sell","side":"yes","outcome_side":"no","yes_price_dollars":"0.8000","no_price_dollars":"0.3000","initial_count_fp":"1.00","fill_count_fp":"0.00","status":"resting"}]}"#;
+        assert!(decode("rest/orders", "acct", 1, bad_payload).is_err());
     }
 }

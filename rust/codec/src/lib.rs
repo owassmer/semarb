@@ -741,7 +741,9 @@ mod tests {
 
     #[test]
     fn kalshi_orders_respect_action_and_side_and_pmus_short_side_inverts() {
-        // Kalshi buy NO == sell YES outcome (NO price 0.40); sell NO == buy YES outcome (YES price 0.60)
+        // Kalshi buy NO == sell YES outcome (`Side::Sell`), sell NO == buy YES outcome (`Side::Buy`);
+        // both state their canonical YES-book limit (`yes_price_dollars`, 0.60) so OrderState,
+        // OrderEntered, matches_limit, held_orders, and resting_orders share one price coordinate.
         let k_orders = br#"{"orders":[
             {"order_id":"o1","ticker":"KX-1","action":"buy","side":"no","yes_price_dollars":"0.60","no_price_dollars":"0.40","initial_count_fp":"5","fill_count_fp":"0","status":"resting"},
             {"order_id":"o2","ticker":"KX-1","action":"sell","side":"no","yes_price_dollars":"0.60","no_price_dollars":"0.40","initial_count_fp":"5","fill_count_fp":"2","status":"executed"}
@@ -751,7 +753,7 @@ mod tests {
         assert!(matches!(
             &evs[0],
             Event::OrderState { side: Side::Sell, limit, filled: Some(f), terminal: false, .. }
-            if *limit == q("0.40") && *f == Q::zero()
+            if *limit == q("0.60") && *f == Q::zero()
         ));
         assert!(matches!(
             &evs[1],

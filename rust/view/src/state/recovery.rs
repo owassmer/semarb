@@ -358,11 +358,9 @@ impl View {
     }
 
     /// Every open order of the desk's, entered or held, that rests on a book: where, and how much
-    /// of it the venue has not filled. An order the desk entered rests on its listing's own book
-    /// on its own side at its limit, as its write-ahead record states them. An order custody
-    /// holds is read from the venue's record of it, and only a buy: a venue's record of a sell
-    /// states its limit on the listing's book at one venue and on the complementary side at
-    /// another, so it names no level here.
+    /// of it the venue has not filled. Both desk-entered orders (from their write-ahead record)
+    /// and held orders (from the venue's open-order state) state their side and limit on the
+    /// listing's own book (`OrderIntent::yes_side()` and YES/listing price).
     pub fn resting_orders(&self) -> Vec<Resting> {
         let mut resting = Vec::new();
         for (key, reserve) in &self.open_reserves {
@@ -379,10 +377,8 @@ impl View {
             }
             let (side, price, quantity) = if self.recoveries.held.contains(key) {
                 match stated {
-                    Some(order) if order.side == Side::Buy => {
-                        (Side::Buy, order.limit.clone(), order.qty.clone())
-                    }
-                    Some(_) | None => continue,
+                    Some(order) => (order.side, order.limit.clone(), order.qty.clone()),
+                    None => continue,
                 }
             } else {
                 let (Some(intent), Some((quantity, limit))) =
@@ -390,11 +386,7 @@ impl View {
                 else {
                     continue;
                 };
-                let side = match intent {
-                    OrderIntent::BuyLong | OrderIntent::BuyShort => Side::Buy,
-                    OrderIntent::SellLong | OrderIntent::SellShort => Side::Sell,
-                };
-                (side, limit.clone(), quantity.clone())
+                (intent.yes_side(), limit.clone(), quantity.clone())
             };
             let remaining = match stated.and_then(|order| order.filled.as_ref()) {
                 Some(filled) => quantity.sub(filled),

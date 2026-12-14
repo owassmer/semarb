@@ -1515,8 +1515,9 @@ mod tests {
         let uses = reserved_uses(&view, &inventory).expect("uses");
         let bid_route = inventory.route(&bid).expect("the bid level").id;
         assert!(uses == vec![RouteUse { route_id: bid_route, quantity: q("2") }]);
-        // A sale opening a short rests in the asks at its limit, whatever its intent.
-        rest(&mut view, "offer", OrderIntent::SellShort, "0.7", 31);
+        // Buying NO (`BuyShort`) at YES price 0.7 rests as a YES ask (Side::Sell) at 0.7;
+        // selling NO (`SellShort`) at YES price 0.6 rests as a YES bid (Side::Buy) at 0.6.
+        rest(&mut view, "offer", OrderIntent::BuyShort, "0.7", 31);
         let uses = reserved_uses(&view, &inventory).expect("uses");
         let offer_route = inventory.route(&offer).expect("the ask level").id;
         assert!(uses.contains(&RouteUse { route_id: offer_route, quantity: q("2") }));
@@ -1529,6 +1530,55 @@ mod tests {
         stated(&mut view, "bid", "1", true, 33);
         let uses = reserved_uses(&view, &inventory).expect("uses");
         assert!(uses == vec![RouteUse { route_id: offer_route, quantity: q("2") }]);
+        // A held sell order (custody-adopted from the venue's open-order state) also excludes its
+        // resting ask size from displayed depth.
+        let mut held_view = setup(false);
+        let usd = Asset::of(Scoped::of(b"asset", b"USD"));
+        held_view.apply(
+            30,
+            stamp(30),
+            &Event::OrderState {
+                origin: "venue".to_owned(),
+                account: "account".to_owned(),
+                asset: usd.clone(),
+                listing: agreement("X_YES"),
+                order_id: "venue-held-ask".to_owned(),
+                client_order_id: "held-ask".to_owned(),
+                side: Side::Sell,
+                intent: OrderIntent::SellLong,
+                limit: q("0.7"),
+                qty: q("3"),
+                filled: Some(q("1")),
+                terminal: false,
+                status: "resting".to_owned(),
+            },
+        );
+        held_view.apply(
+            31,
+            stamp(31),
+            &Event::AccountEvidence {
+                origin: "venue".to_owned(),
+                account: "account".to_owned(),
+                asset: usd,
+                fact: crate::AccountFact::HeldOrder {
+                    client_order_id: "held-ask".to_owned(),
+                    order_id: "venue-held-ask".to_owned(),
+                    order_intent: OrderIntent::SellLong,
+                    listing: agreement("X_YES"),
+                    qty: q("3"),
+                    limit: q("0.7"),
+                    worst_debit: q("0.9"),
+                    worst_loss: q("0.9"),
+                },
+            },
+        );
+        let held_uses = reserved_uses(&held_view, &inventory).expect("held sell uses");
+        assert!(held_uses == vec![RouteUse { route_id: offer_route, quantity: q("2") }]);
+        // Selling NO (`SellShort`) rests on the YES bid side at its limit.
+        let mut short_close = setup(false);
+        rest(&mut short_close, "close-no", OrderIntent::SellShort, "0.6", 30);
+        let short_uses = reserved_uses(&short_close, &inventory).expect("sell-short uses");
+        assert!(short_uses == vec![RouteUse { route_id: bid_route, quantity: q("2") }]);
         // An order resting where the book displays no level excludes nothing.
         let mut elsewhere = setup(false);
         rest(&mut elsewhere, "deep", OrderIntent::BuyLong, "0.55", 30);
