@@ -385,29 +385,63 @@ impl Forms {
             let Some(ours) = self.named.get(name) else {
                 return Err(format!("{name} is not among this build's types"));
             };
-            match (ours, theirs) {
-                (Stated::Choice { variants: ours }, Stated::Choice { variants: theirs }) => {
-                    for (tag, variant) in theirs {
-                        match ours.get(tag) {
-                            Some(our) if our == variant => {}
-                            Some(our) => {
-                                return Err(format!("{name}'s variant {tag} is {our:?} here and {variant:?} in the bytes' forms"));
-                            }
-                            None => return Err(format!("{name} has no variant {tag} here; the bytes' forms have {variant:?}")),
-                        }
-                    }
-                }
-                (
-                    Stated::Record { .. } | Stated::Words { .. } | Stated::Choice { .. },
-                    Stated::Record { .. } | Stated::Words { .. } | Stated::Choice { .. },
-                ) => {
-                    if ours != theirs {
-                        return Err(format!("{name} is {ours:?} here and {theirs:?} in the bytes' forms"));
-                    }
-                }
+            reads_type(name, ours, theirs)?;
+        }
+        Ok(())
+    }
+
+    /// Whether every value of these forms' roots that `older`'s forms write reads back, the same,
+    /// through these, where `older` states other roots too: each root here is one of `older`'s,
+    /// and every named type within these roots that `older` states has the same form here,
+    /// except that a choice may have variants `older` lacks. A reader of some of what a writer
+    /// wrote checks these: the forms of the rest do not reach the bytes it reads.
+    ///
+    /// A type within these roots that `older` does not state is one `older` never writes within
+    /// them. From a root down, each type `older` writes there has its form here, so the types it
+    /// holds are among these, and a type held only by a variant `older` lacks is never written.
+    /// The check is the stricter where `older` states a type within these roots only under
+    /// another of its roots: that type's form is compared though these roots never hold it.
+    pub fn reads_roots(&self, older: &Forms) -> Result<(), String> {
+        for root in &self.roots {
+            if !older.roots.contains(root) {
+                return Err(format!("{root} is not among the roots {:?} of the bytes' forms", older.roots));
+            }
+        }
+        for (name, ours) in &self.named {
+            if let Some(theirs) = older.named.get(name) {
+                reads_type(name, ours, theirs)?;
             }
         }
         Ok(())
+    }
+}
+
+/// Whether every value of the type `name` written in the form `theirs` reads back, the same,
+/// through `ours`: the same form, except that a choice may have variants `theirs` lacks.
+fn reads_type(name: &str, ours: &Stated, theirs: &Stated) -> Result<(), String> {
+    match (ours, theirs) {
+        (Stated::Choice { variants: ours }, Stated::Choice { variants: theirs }) => {
+            for (tag, variant) in theirs {
+                match ours.get(tag) {
+                    Some(our) if our == variant => {}
+                    Some(our) => {
+                        return Err(format!("{name}'s variant {tag} is {our:?} here and {variant:?} in the bytes' forms"));
+                    }
+                    None => return Err(format!("{name} has no variant {tag} here; the bytes' forms have {variant:?}")),
+                }
+            }
+            Ok(())
+        }
+        (
+            Stated::Record { .. } | Stated::Words { .. } | Stated::Choice { .. },
+            Stated::Record { .. } | Stated::Words { .. } | Stated::Choice { .. },
+        ) => {
+            if ours == theirs {
+                Ok(())
+            } else {
+                Err(format!("{name} is {ours:?} here and {theirs:?} in the bytes' forms"))
+            }
+        }
     }
 }
 
@@ -1828,6 +1862,53 @@ mod tests {
         }
         assert!(ours.reads(&changed).is_err_and(|why| why.split_whitespace().next() == Some(stamp)));
         assert!(changed.reads(&ours).is_err());
+    }
+
+    #[test]
+    fn a_reader_of_some_roots_reads_a_writer_whose_other_roots_changed() {
+        // The writer states two roots; the reader reads one of them.
+        let writer = Forms::of(&[Transition::form, Probe::form]);
+        let reader = Forms::of(&[Transition::form]);
+        assert!(reader.reads_roots(&writer).is_ok());
+
+        // The writer's other root changed: read by a reader of the first root, refused by a
+        // reader of both, with the type named.
+        let probe = std::any::type_name::<Probe>();
+        assert!(!reader.named.contains_key(probe));
+        let mut other = writer.clone();
+        match other.named.get_mut(probe) {
+            Some(Stated::Record { fields }) => fields.reverse(),
+            found => panic!("{probe} is not a record: {found:?}"),
+        }
+        assert!(reader.reads_roots(&other).is_ok());
+        assert!(writer.reads(&other).is_err_and(|why| why.split_whitespace().next() == Some(probe)));
+        assert!(writer.reads_roots(&other).is_err_and(|why| why.split_whitespace().next() == Some(probe)));
+
+        // A type within the reader's root changed: refused, with the type named.
+        let stamp = std::any::type_name::<Stamp>();
+        let mut within = writer.clone();
+        match within.named.get_mut(stamp) {
+            Some(Stated::Record { fields }) => fields[0].1 = "string".to_owned(),
+            found => panic!("{stamp} is not a record: {found:?}"),
+        }
+        assert!(reader.reads_roots(&within).is_err_and(|why| why.split_whitespace().next() == Some(stamp)));
+
+        // Within the reader's root a choice may have fewer variants in the writer, not more.
+        let op = std::any::type_name::<Op>();
+        let mut fewer = writer.clone();
+        let mut reader_fewer = reader.clone();
+        for forms in [&mut fewer, &mut reader_fewer] {
+            match forms.named.get_mut(op) {
+                Some(Stated::Choice { variants }) => assert!(variants.remove(&14).is_some()),
+                found => panic!("{op} is not a choice: {found:?}"),
+            }
+        }
+        assert!(reader.reads_roots(&fewer).is_ok());
+        assert!(reader_fewer.reads_roots(&writer).is_err_and(|why| why.split_whitespace().any(|word| word == "14")));
+
+        // A writer that does not state the reader's root.
+        let probe_only = Forms::of(&[Probe::form]);
+        assert!(reader.reads_roots(&probe_only).is_err());
     }
 
     #[test]

@@ -367,6 +367,48 @@ fn a_torn_store_is_repaired_and_one_in_other_forms_or_corrupted_is_refused() {
     view::encoding::Encoded::encode(&stated, &mut bytes);
     fs::write(dir.join("forms"), &bytes).expect("restore the forms");
 
+    // A store written by a build whose state had a field this one lacks in a type only the
+    // checkpoints' snapshots hold (here codec's Readers, as 0436Z's store had before Readers
+    // gained its relays): a reader of the steps reads it, and a restart, which reads the
+    // checkpoints, refuses it with the type named.
+    let readers = stated
+        .named
+        .keys()
+        .find(|name| name.rsplit_once("::").is_some_and(|(_, last)| last == "Readers"))
+        .expect("the store's forms state codec's Readers")
+        .clone();
+    assert!(
+        !intake::ops::stream_forms().named.contains_key(&readers),
+        "{readers} is within the stream records' forms, so this control is not of a snapshot-only type"
+    );
+    let mut gained = stated.clone();
+    match gained.named.get_mut(&readers) {
+        Some(view::encoding::Stated::Record { fields }) => fields.push(("retired".to_owned(), "u64".to_owned())),
+        other => panic!("{readers} is not stated as a record: {other:?}"),
+    }
+    let mut bytes = Vec::new();
+    view::encoding::Encoded::encode(&gained, &mut bytes);
+    fs::write(dir.join("forms"), &bytes).expect("write the forms of a build whose state differs");
+    LedgerReader::open(&dir).expect("a reader of the steps reads a store whose snapshots' forms differ");
+    let found = Steps::open(tape).expect("open the tape's steps");
+    assert!(
+        found.steps.as_ref().is_some_and(|steps| steps.dir() == dir.as_path()) && found.passed.is_empty(),
+        "the store was passed over for its snapshots' forms: {:?}",
+        found.passed
+    );
+    let tape_next = records[total - 1].seq.0 + 1;
+    let refused = match restore(tape, &BUILD, None, tape_next, |_| Ok(false)) {
+        Ok(_) => None,
+        Err(err) => Some(err.to_string()),
+    };
+    assert!(
+        refused.as_deref().is_some_and(|why| why.split_whitespace().any(|word| word == readers)),
+        "a restart read checkpoints in forms this build does not read: {refused:?}"
+    );
+    let mut bytes = Vec::new();
+    view::encoding::Encoded::encode(&stated, &mut bytes);
+    fs::write(dir.join("forms"), &bytes).expect("restore the forms");
+
     // A byte changed in a ledger segment stops the reader there, and says why.
     let segment = ledger_segments().into_iter().next().expect("a ledger segment");
     let mut bytes = fs::read(&segment).expect("segment");

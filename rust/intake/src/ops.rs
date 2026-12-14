@@ -24,10 +24,13 @@
 //! [`Steps`] reads a tape's published steps back from its store, at disk speed and without
 //! decoding the tape: what a reader of history (System One's fold, Z*, decide) folds instead of the
 //! tape. A store states the forms of everything it holds ([`forms`]) in its `forms` file, written
-//! when the store is made. A reader of another build reads a store whose forms its own read
-//! ([`view::encoding::Forms::reads`]), so history written by one release is read by the next
-//! without decoding the tape again, and a store written in forms it does not read is refused
-//! with the type that differs named. [`identity`] is the forms' SHA-256.
+//! when the store is made. A reader of another build's steps reads a store whose stream records'
+//! forms its own read ([`stream_forms`], [`view::encoding::Forms::reads_roots`]): the forms of
+//! the checkpoints' snapshots, which change with every field the state gains, do not reach the
+//! records it reads. So history written by one release is read by the next without decoding the
+//! tape again, and a store whose records it does not read is refused with the type that differs
+//! named. A restart reads the checkpoints too, and checks the whole of the store's forms
+//! ([`view::encoding::Forms::reads`]). [`identity`] is the forms' SHA-256.
 //!
 //! A store is opened at the receipt it continues from ([`Store::open_at`]): every record and
 //! checkpoint at or after it, and any record a crash left torn, is moved to
@@ -80,6 +83,12 @@ pub fn forms() -> Forms {
     Forms::of(&[Entry::form, MarketEntry::form, Mark::form, Publisher::snapshot_form])
 }
 
+/// The forms of the records a store's two streams hold: what a reader of its steps reads, and all
+/// that a store of another build must share with this one to be read by it ([`Steps`]).
+pub fn stream_forms() -> Forms {
+    Forms::of(&[Entry::form, MarketEntry::form])
+}
+
 /// The SHA-256 of this build's [`forms`]: two builds with the same identity write the same store
 /// for the same steps.
 pub fn identity() -> [u8; 32] {
@@ -98,8 +107,20 @@ pub fn stored_forms(dir: &Path) -> io::Result<Option<Forms>> {
         .map_err(|err| invalid(format!("{}: {err}", path.display())))
 }
 
-/// Refuse the store `dir` unless this build's forms read the forms it states.
+/// Refuse the store `dir` unless this build reads the records its streams hold, in the forms it
+/// states ([`stream_forms`]).
 fn readable(dir: &Path) -> io::Result<()> {
+    let Some(stated) = stored_forms(dir)? else {
+        return Err(invalid(format!("{} states no forms", dir.display())));
+    };
+    stream_forms()
+        .reads_roots(&stated)
+        .map_err(|why| invalid(format!("{} holds records in forms this build does not read: {why}", dir.display())))
+}
+
+/// Refuse the store `dir` unless this build reads everything it holds, its checkpoints included,
+/// in the forms it states ([`forms`]).
+fn restorable(dir: &Path) -> io::Result<()> {
     let Some(stated) = stored_forms(dir)? else {
         return Err(invalid(format!("{} states no forms", dir.display())));
     };
@@ -1002,7 +1023,7 @@ impl Steps {
     /// forms this build reads (a tape has one store for each build that folded it); `None` when it
     /// has none. Each store passed over comes back beside it, with why.
     pub fn open(tape_dir: &Path) -> io::Result<Found> {
-        let own = forms();
+        let own = stream_forms();
         let mut passed = Vec::new();
         let mut best: Option<(u64, PathBuf)> = None;
         for (dir, stated) in stores(tape_dir)? {
@@ -1010,8 +1031,8 @@ impl Steps {
                 passed.push((dir, "it states no forms".to_owned()));
                 continue;
             };
-            if let Err(why) = own.reads(&stated) {
-                passed.push((dir, format!("it is written in forms this build does not read: {why}")));
+            if let Err(why) = own.reads_roots(&stated) {
+                passed.push((dir, format!("it holds records in forms this build does not read: {why}")));
                 continue;
             }
             let Some(end) = stored_end(&dir)? else {
@@ -1208,6 +1229,7 @@ pub fn restore(
 ) -> Result<Option<Restored>, RestoreError> {
     let dir = store_dir(tape_dir, build);
     let Some((_, newest)) = checkpoints(&dir)?.pop() else { return Ok(None) };
+    restorable(&dir)?;
     let (checkpoint, file, snapshot_at) = read_checkpoint(&newest)?;
     let from = checkpoint.mark.cut;
 
