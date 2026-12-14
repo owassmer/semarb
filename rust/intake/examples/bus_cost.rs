@@ -240,6 +240,14 @@ impl ArrivalWindow {
 }
 
 /// `count` per second over `span_ns`, in whole units.
+/// `part` as a percentage of `whole` to two decimals, rounded down.
+fn basis_points(part: u128, whole: u128) -> String {
+    // classified(objective_output): a share is reported in basis points, 10000 to the whole
+    let bp = part * 10_000 / whole.max(1);
+    // classified(objective_output): 100 basis points to the percent
+    format!("{}.{:02}%", bp / 100, bp % 100)
+}
+
 fn per_second(count: u128, span_ns: u128) -> u64 {
     let rate = count * 1_000_000_000 / span_ns.max(1);
     u64::try_from(rate).expect("a rate fits u64")
@@ -483,7 +491,7 @@ fn main() {
     );
     let mut reasons: Vec<_> = refused.into_iter().collect();
     reasons.sort_by_key(|(_, count)| Reverse(*count));
-    for ((origin, channel, detail), count) in reasons.iter().take(24) {
+    for ((origin, channel, detail), count) in &reasons {
         println!("  refused {count:>8}  {origin} {channel}: {detail}");
     }
     println!();
@@ -505,9 +513,18 @@ fn main() {
             classes.push((origin.clone(), channel, hist));
         }
     }
-    classes.sort_by_key(|(_, _, hist)| Reverse(hist.count()));
-    for (origin, channel, hist) in classes.iter().take(16) {
+    // Ranked by the fold's wall time each class took, since that is what blocks what queues
+    // behind it; every class is listed.
+    classes.sort_by_key(|(_, _, hist)| Reverse(hist.sum()));
+    let fold_wall = fold_service.sum();
+    for (origin, channel, hist) in &classes {
         line(&format!("  {origin} {channel}"), hist);
+        println!(
+            "{:<44} total={} ns  share={}",
+            "",
+            hist.sum(),
+            basis_points(hist.sum(), fold_wall),
+        );
     }
     println!();
     let steps = follow_service.count();
