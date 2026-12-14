@@ -493,7 +493,8 @@ def test_every_job_environment_fingerprints_by_content_on_the_runners_own_sccach
     assert env["CARGO_UNSTABLE_CHECKSUM_FRESHNESS"] == "true"
     assert env["CARGO_BUILD_FINGERPRINT"] == "content"
     assert env["SCCACHE_SERVER_PORT"] == runner.CI_SCCACHE_PORT != "4226"
-    assert env["SEMARB_TEST_READER"].endswith("/ci-models/gliner2.5-7274094de2e0")
+    # The reader-backed tests run on the 2-layer cut of the production reader.
+    assert env["SEMARB_TEST_READER"].endswith("/ci-models/gliner2.5-cut2-047d4d6b21c3")
     assert env["SEMARB_PRIOR"].endswith("/ci-pins/libertas-pin-3e61cfe9")
 
 

@@ -65,11 +65,16 @@ ACTIVE_JOB = CI_ROOT / "active.json"
 # The runner's own sccache server, apart from the default port (4226) that builds run by hand on
 # gate-1 share: stopping it never interrupts someone else's compile, and theirs never serves CI.
 CI_SCCACHE_PORT = "4227"
-# The reader model reading's model tests run (GLiNER2.5, model.safetensors sha256 7274094d...):
-# CI's own read-only copy, named by that digest, with SHA256SUMS for all three files. Copied from
-# /work/libertas/checkpoint and checked against gs://semarb-desk-1211-tapes/scratch/system-one/
-# gliner2.5-7274094d/. Without it those tests fail by design, as with SEMARB_PRIVATE_EVIDENCE.
-CI_TEST_READER = FAST_ROOT / "ci-models" / "gliner2.5-7274094de2e0"
+# The reader the reader-backed tests run on (SEMARB_TEST_READER): alkaid's cut of the production
+# reader, GLiNER2.5 model.safetensors sha256 7274094d... (room #2616, #2627): its first 2 layers
+# and the vocabulary pieces the test texts use, each of which tokenizes as under the production
+# reader; manifest.json names the source digests. Weights sha256 047d4d6b21c3..., a read-only
+# copy of gate-1:/work/alkaid/reader-cut checked against its SHA256SUMS. A test on it checks
+# mechanics (a step is taken, gradients reach every tensor at the depth the checkpoint holds, a
+# checkpoint round-trips), never the production reader's outputs. The production copy stays at
+# /fast/ci-models/gliner2.5-7274094de2e0 for what needs its weights. Without a reader those tests
+# fail by design, as with SEMARB_PRIVATE_EVIDENCE.
+CI_TEST_READER = FAST_ROOT / "ci-models" / "gliner2.5-cut2-047d4d6b21c3"
 # The pre-tape archive reading's outcome test reads (pin.json: commit 3e61cfe9, registry
 # governing-document, manifest.json sha256 ab8665af...): CI's own read-only copy of
 # gate-1:/work/data/libertas/pin-3e61cfe9, every content-named file checked against its name,
