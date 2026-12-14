@@ -27,10 +27,13 @@ Sampling draws (listing, instant) pairs from it with a stated chance; nothing is
 busy.
 
 - **One clock per horizon.** For a horizon `h`, ticks fall once in each interval of `h / k` of the
-  run's monotonic receipt clock (the clock markout's delays use), at an offset inside the interval
-  drawn from a digest of the tape, the run, the horizon and the interval. A tick is observed at the
-  first transition at or after it, as of that cut: nothing after the cut enters the observation and
-  the label window starts there. `k` windows overlap each instant.
+  monotonic receipt clock itself (the clock markout's delays use), at an offset inside the interval
+  drawn from a digest of the tape, the run (named by its `Began` record's cut), the horizon and the
+  interval. A tick is observed at the first transition at or after it, as of that cut: nothing
+  after the cut enters the observation and the label window starts there. `k` windows overlap each
+  instant. A tick's instant depends on the clock, the tape and the run alone, not on where a reading
+  of the tape began, so a shard of a tape that warms from its start and labels from its cut draws
+  exactly what one pass draws there (`zstar-state/sample.rs`, its control).
 - **Listings at a tick.** Every listing with a standing book is in one stratum, named by its origin
   and by whether its book changed within the last `h`. A stratum with `n` listings and a budget of
   `b` observations a tick draws each listing with chance one in `ceil(n / b)`, by a digest of the

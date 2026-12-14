@@ -1,9 +1,11 @@
 //! Which (listing, instant) pairs Z* reads at each horizon (`latent/HORIZONS.md`, section 1).
 //!
 //! Every listing with a standing book, at every instant of a run, is the population. For each
-//! horizon `h` a clock ticks once in each interval of `h / k` of the run's monotonic receipt clock,
-//! at an offset drawn by digest, and is observed at the first transition at or after its instant,
-//! as of that transition's cut. At a tick, each stratum (an origin, and whether a book changed
+//! horizon `h` a clock ticks once in each interval of `h / k` of the monotonic receipt clock
+//! itself, at an offset drawn by digest from the tape, the run (its `Began` record's cut) and the
+//! interval, and is observed at the first transition at or after its instant, as of that
+//! transition's cut. A tick's instant is a function of the clock, the tape and the run alone, not
+//! of where a reading of the tape began, so a shard of a tape draws what one pass over it draws. At a tick, each stratum (an origin, and whether a book changed
 //! within the last `h`) of `n` books with an hourly budget of `b` draws each book with chance one
 //! in `m = ceil(n · hour / (b · spacing))`: one block of `m` consecutive books at a time, the book
 //! drawn in a block at a digest's offset, so every book's chance is exactly one in `m` and the work
@@ -105,9 +107,11 @@ pub(super) struct Sampler {
     budget: u64,
     declared_one_in: u64,
     clocks: Vec<Clock>,
-    /// The run's first transition's monotonic instant: ticks are laid from it.
-    start: Option<u64>,
-    runs: u64,
+    /// The run being read, named by its `Began` record's cut: every draw's digest names it.
+    run: u64,
+    /// Whether this run's clocks are laid: at its first transition, each from its first interval
+    /// whose tick falls at or after that transition.
+    laid: bool,
     books: BTreeMap<String, Books>,
     pub census: Census,
 }
@@ -159,21 +163,24 @@ impl Sampler {
             budget,
             declared_one_in,
             clocks,
-            start: None,
-            runs: 0,
+            run: 0,
+            laid: false,
             books: BTreeMap::new(),
             census: Census::default(),
         })
     }
-    /// A run ended: its books are gone and its clocks start again with the next run.
-    pub(super) fn interrupt(&mut self) {
+    /// A run began or ended at `cut`: its books are gone, and the clocks are laid again at the next
+    /// run's first transition, under the name of the run that cut begins.
+    pub(super) fn interrupt(&mut self, cut: u64) {
         self.books.clear();
-        self.start = None;
+        self.run = cut;
+        self.laid = false;
     }
-    fn due(&self, clock: &Clock, start: u64, index: u64) -> Result<u64, String> {
+    /// The instant of a clock's tick in interval `index` of the monotonic clock.
+    fn due(&self, clock: &Clock, index: u64) -> Result<u64, String> {
         let offset = digest_u64(&[
             &self.seed,
-            &self.runs.to_le_bytes(),
+            &self.run.to_le_bytes(),
             &clock.horizon.to_le_bytes(),
             &index.to_le_bytes(),
             b"offset",
@@ -181,7 +188,6 @@ impl Sampler {
         index
             .checked_mul(clock.spacing)
             .and_then(|from| from.checked_add(offset))
-            .and_then(|from| from.checked_add(start))
             .ok_or_else(|| "a tick past the clock's range".to_owned())
     }
     /// Whether a declaration of `listing` is read at tick zero, with its chance.
@@ -249,10 +255,19 @@ impl Sampler {
                 }
             }
         }
-        let start = *self.start.get_or_insert_with(|| {
-            self.runs += 1;
-            now
-        });
+        if !self.laid {
+            for c in 0..self.clocks.len() {
+                let index = now / self.clocks[c].spacing;
+                let first = if self.due(&self.clocks[c], index)? < now {
+                    index + 1
+                } else {
+                    index
+                };
+                self.clocks[c].next = first;
+                self.clocks[c].due = self.due(&self.clocks[c], first)?;
+            }
+            self.laid = true;
+        }
         let mut draws = Vec::new();
         let mut fired = false;
         for c in 0..self.clocks.len() {
@@ -260,7 +275,7 @@ impl Sampler {
                 let clock = &self.clocks[c];
                 (clock.horizon, clock.spacing, clock.next)
             };
-            let mut due = self.due(&self.clocks[c], start, index)?;
+            let mut due = self.due(&self.clocks[c], index)?;
             if now < due {
                 self.clocks[c].due = due;
                 continue;
@@ -271,7 +286,7 @@ impl Sampler {
             }
             // The last tick at or before now is observed; the ones it passes over are counted.
             loop {
-                let later = self.due(&self.clocks[c], start, index + 1)?;
+                let later = self.due(&self.clocks[c], index + 1)?;
                 if later > now {
                     break;
                 }
@@ -283,7 +298,7 @@ impl Sampler {
             *self.census.ticks.entry(horizon).or_default() += 1;
             draws.extend(self.draw(horizon, spacing, index, due)?);
             self.clocks[c].next = index + 1;
-            self.clocks[c].due = self.due(&self.clocks[c], start, index + 1)?;
+            self.clocks[c].due = self.due(&self.clocks[c], index + 1)?;
         }
         Ok(draws)
     }
@@ -323,7 +338,7 @@ impl Sampler {
                     let block_u = u64::try_from(block).map_err(|_| "a block's index")?;
                     let offset = digest_u64(&[
                         &self.seed,
-                        &self.runs.to_le_bytes(),
+                        &self.run.to_le_bytes(),
                         &horizon.to_le_bytes(),
                         &index.to_le_bytes(),
                         origin.as_bytes(),
@@ -382,6 +397,56 @@ mod tests {
             }
             assert!(drawn.iter().all(|&times| times == 1), "n={n} m={m}: {drawn:?}");
         }
+    }
+
+    /// A tick's instant is a function of the clock, the tape and the run, not of where a reading
+    /// began: a sampler that starts reading later ticks at exactly the transitions an earlier one
+    /// does, once both are past one of its longest intervals. So a shard of a tape draws what one
+    /// pass over it draws. Started from another run's name, the same reading ticks elsewhere.
+    #[test]
+    fn a_later_start_ticks_where_an_earlier_one_does() {
+        let horizons = [1_000, 60_000];
+        let fired = |s: &mut Sampler, t: &Transition| -> Vec<u64> {
+            let before = s.census.ticks.clone();
+            s.step(t).unwrap();
+            s.census
+                .ticks
+                .iter()
+                .filter(|(h, n)| before.get(*h).is_none_or(|b| b < *n))
+                .map(|(h, _)| *h)
+                .collect()
+        };
+        let at = |step: u64| Transition {
+            cut: step,
+            stamp: view::Stamp {
+                wall_ns: step * 50,
+                monotonic_ns: step * 50,
+            },
+            ops: Vec::new(),
+        };
+        let mut early = Sampler::new([7; 32], &horizons, 1, 4, 1).unwrap();
+        let mut late = Sampler::new([7; 32], &horizons, 1, 4, 1).unwrap();
+        let mut other = Sampler::new([7; 32], &horizons, 1, 4, 1).unwrap();
+        early.interrupt(3);
+        late.interrupt(3);
+        other.interrupt(4);
+        // The late reader starts at 50,000 ns; the longest interval is 15,000 ns.
+        let (start, settled) = (1_000u64, 1_300u64);
+        let (mut compared, mut differ) = (0, 0);
+        for step in 0..4_000u64 {
+            let a = fired(&mut early, &at(step));
+            if step >= start {
+                let b = fired(&mut late, &at(step));
+                let c = fired(&mut other, &at(step));
+                if step >= settled {
+                    assert_eq!(a, b, "at transition {step}");
+                    compared += u64::from(!a.is_empty());
+                    differ += u64::from(a != c);
+                }
+            }
+        }
+        assert!(compared > 100, "{compared}");
+        assert!(differ > 0, "another run's name draws other instants");
     }
 
     /// The clocks: a tick is observed at the first transition at or after its instant, a quiet

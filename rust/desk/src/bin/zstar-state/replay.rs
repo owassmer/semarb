@@ -772,7 +772,7 @@ impl Run {
             u64::try_from(self.next_print_drawn.len()).map_err(|_| "pending count")?;
         self.next_print_drawn.clear();
         if let Some(sampler) = &mut self.sampler {
-            sampler.interrupt();
+            sampler.interrupt(seq);
         }
         self.snapshots.clear();
         self.history.reset(seq)?;
