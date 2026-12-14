@@ -62,6 +62,8 @@ pub struct Report {
     pub gpu_wait_ns: u128,
     pub first_seq: Option<u64>,
     pub timing: serde_json::Value,
+    /// What recall cost and how near the exhaustive ranking it came (`latent::world::RecallCensus`).
+    pub recall: serde_json::Value,
     pub changes: u64,
     pub last_seq: Option<u64>,
     pub training_examples: u64,

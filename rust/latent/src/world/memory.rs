@@ -222,6 +222,35 @@ fn width(basis: Basis) -> usize {
 /// A row's latest features, read where the history keeps them.
 pub(super) type Latest<'a> = &'a (dyn Fn(usize) -> &'a Features + Sync);
 
+/// What recall has cost and how near the exhaustive ranking it came, counted as it happened
+/// (`NEIGHBORHOOD.md`, "Recall at the universe's scale").
+#[derive(Clone, Debug, Default)]
+pub struct RecallCensus {
+    /// Per subject kind, the subjects placed by their text code and by their state.
+    pub placed_by_text: Vec<usize>,
+    pub placed_by_state: Vec<usize>,
+    /// Per subject kind, the lists of each partition.
+    pub text_lists: Vec<usize>,
+    pub state_lists: Vec<usize>,
+    /// Partition builds: how many, the members they placed, their time, and the slowest and largest.
+    pub builds: u64,
+    pub built: u64,
+    pub build_ns: u128,
+    pub slowest_build_ns: u128,
+    pub largest_build: usize,
+    /// Recalls: how many, the subjects they scored in their second stage, the most one scored, and
+    /// their time.
+    pub recalls: u64,
+    pub scored: u64,
+    pub most_scored: u64,
+    pub recall_ns: u128,
+    /// Recalls also ranked exhaustively: how many, the subjects the exhaustive rankings returned,
+    /// and how many of those recall returned too.
+    pub audits: u64,
+    pub audited: u64,
+    pub found: u64,
+}
+
 /// Every tracked subject, one row each, in the order subjects were first tracked.
 pub(super) struct Memory {
     recall: Option<Recall>,
@@ -233,6 +262,7 @@ pub(super) struct Memory {
     partitions: Vec<Kind>,
     /// Rows first tracked, or newly coded, since the last settle, in that order.
     pending: Vec<usize>,
+    census: RecallCensus,
 }
 
 impl Default for Memory {
@@ -245,6 +275,7 @@ impl Default for Memory {
             places: Vec::new(),
             partitions: (0..SUBJECT_KINDS).map(|_| Kind::default()).collect(),
             pending: Vec::new(),
+            census: RecallCensus::default(),
         }
     }
 }
@@ -257,8 +288,13 @@ impl Memory {
     pub(super) fn set_maps(&mut self, recall: Recall) {
         self.recall = Some(recall);
     }
-    pub(super) fn maps(&self) -> Option<&Recall> {
-        self.recall.as_ref()
+    /// Forget every subject, keeping the maps and the census, for a history that starts again.
+    pub(super) fn clear(&mut self) {
+        *self = Memory {
+            recall: self.recall.take(),
+            census: std::mem::take(&mut self.census),
+            ..Memory::default()
+        };
     }
     /// Take `row`, a subject first tracked, of `kind`; it is placed at the next settle.
     pub(super) fn track(&mut self, row: usize, kind: usize) -> Result<(), String> {
@@ -407,6 +443,7 @@ impl Memory {
     /// members evenly spaced in first-tracked order, refined by Lloyd iterations; every member is
     /// then in the list of its nearest centroid.
     fn rebuild(&mut self, kind: usize, basis: Basis, arriving: Vec<usize>, latest: Latest) -> Result<(), String> {
+        let started = std::time::Instant::now();
         let old = std::mem::take(self.partitions[kind].part_mut(basis));
         let mut rows: Vec<usize> = old
             .lists
@@ -458,27 +495,55 @@ impl Memory {
             .collect();
         part.built = rows.len();
         part.arrived = 0;
+        let members = rows.len();
         for (row, list) in rows.into_iter().zip(assigned) {
             let content = self.content(row, latest(row));
             self.insert(row, basis, list, &content);
         }
+        let ns = started.elapsed().as_nanos();
+        let census = &mut self.census;
+        census.builds += 1;
+        census.built += u64::try_from(members).map_err(|_| "build size")?;
+        census.build_ns += ns;
+        census.slowest_build_ns = census.slowest_build_ns.max(ns);
+        census.largest_build = census.largest_build.max(members);
         Ok(())
+    }
+    /// The census as it stands, with each partition's subjects and lists as they are now.
+    pub(super) fn census(&self) -> RecallCensus {
+        let mut census = self.census.clone();
+        let count = |basis: Basis| -> (Vec<usize>, Vec<usize>) {
+            self.partitions
+                .iter()
+                .map(|k| {
+                    let part = k.part(basis);
+                    (part.lists.iter().map(|l| l.members.len()).sum::<usize>(), part.lists.len())
+                })
+                .unzip()
+        };
+        (census.placed_by_text, census.text_lists) = count(Basis::Text);
+        (census.placed_by_state, census.state_lists) = count(Basis::State);
+        census
     }
     /// The subjects whose keys score highest against the query of a row with features `latest` and
     /// the asking listing's code `own`, best first, at most `neighbors`, none of `exclude`. Equal
     /// scores go to the subject tracked first. Only placed subjects are recalled: settle first.
+    /// With `audit`, every placed subject is also ranked exhaustively and the census counts how many
+    /// of the exhaustive ranking's subjects recall returned.
     pub(super) fn recall(
-        &self,
+        &mut self,
         latest: &Features,
         own: Option<&Code>,
         exclude: &[usize],
         latest_of: Latest,
-    ) -> Vec<usize> {
+        audit: bool,
+    ) -> Result<Vec<usize>, String> {
+        let started = std::time::Instant::now();
         let Some(recall) = &self.recall else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         if recall.neighbors == 0 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let pulled = recall.pull(&recall.query_of(latest, own));
         // Stage one: every list by its members' mean score under this query.
@@ -501,20 +566,61 @@ impl Memory {
         }
         lists.sort_by(|a, b| b.0.cmp(&a.0).then((a.1, a.2, a.3).cmp(&(b.1, b.2, b.3))));
         // Stage two: each member of the best lists by its own score.
+        let probed = lists
+            .iter()
+            .take(recall.probes)
+            .map(|&(_, kind, basis, i)| (kind, basis, i));
+        let (recalled, scored) = self.best(&pulled, probed, exclude, latest_of, recall.neighbors);
+        let census = &mut self.census;
+        census.recalls += 1;
+        census.scored += scored;
+        census.most_scored = census.most_scored.max(scored);
+        census.recall_ns += started.elapsed().as_nanos();
+        if audit {
+            let every = self.partitions.iter().enumerate().flat_map(|(kind, k)| {
+                [Basis::Text, Basis::State]
+                    .into_iter()
+                    .flat_map(move |basis| (0..k.part(basis).lists.len()).map(move |i| (kind, basis, i)))
+            });
+            let neighbors = match &self.recall {
+                Some(recall) => recall.neighbors,
+                None => return Err("recall maps went away".into()),
+            };
+            let (exhaustive, _) = self.best(&pulled, every, exclude, latest_of, neighbors);
+            let census = &mut self.census;
+            census.audits += 1;
+            census.audited += u64::try_from(exhaustive.len()).map_err(|_| "audit size")?;
+            census.found += u64::try_from(exhaustive.iter().filter(|r| recalled.contains(r)).count())
+                .map_err(|_| "audit size")?;
+        }
+        Ok(recalled)
+    }
+    /// The best `neighbors` members of `lists` by their own scores under `pulled`, best first, ties
+    /// to the subject tracked first, none of `exclude`; and how many subjects were scored.
+    fn best(
+        &self,
+        pulled: &Pulled,
+        lists: impl Iterator<Item = (usize, Basis, usize)>,
+        exclude: &[usize],
+        latest_of: Latest,
+        neighbors: usize,
+    ) -> (Vec<usize>, u64) {
         let mut best: BinaryHeap<Reverse<(Score, Reverse<usize>)>> = BinaryHeap::new();
-        for &(_, kind, basis, i) in lists.iter().take(recall.probes) {
+        let mut scored = 0;
+        for (kind, basis, i) in lists {
             let weights = &pulled.weights[kind];
             let (state, text) = weights.split_at(F);
             for &row in &self.partitions[kind].part(basis).lists[i].members {
                 if exclude.contains(&row) {
                     continue;
                 }
+                scored += 1;
                 let mut score = dot(state, latest_of(row)) + pulled.offsets[kind];
                 if let Some(code) = self.code(row) {
                     score += dot(text, code);
                 }
                 let entry = Reverse((Score(score), Reverse(row)));
-                if best.len() < recall.neighbors {
+                if best.len() < neighbors {
                     best.push(entry);
                 } else if best.peek().is_some_and(|worst| entry < *worst) {
                     best.pop();
@@ -524,7 +630,7 @@ impl Memory {
         }
         let mut ranked: Vec<(Score, Reverse<usize>)> = best.into_iter().map(|Reverse(e)| e).collect();
         ranked.sort_by(|a, b| b.cmp(a));
-        ranked.into_iter().map(|(_, Reverse(row))| row).collect()
+        (ranked.into_iter().map(|(_, Reverse(row))| row).collect(), scored)
     }
 }
 
@@ -702,13 +808,15 @@ mod tests {
             let latest = &self.latest;
             self.memory.settle(&|r| &latest[r]).expect("settle");
         }
-        fn recall(&self, row: &Features, own: Option<&Code>, exclude: &[usize]) -> Vec<usize> {
+        fn recall(&mut self, row: &Features, own: Option<&Code>, exclude: &[usize]) -> Vec<usize> {
             let latest = &self.latest;
-            self.memory.recall(row, own, exclude, &|r| &latest[r])
+            self.memory
+                .recall(row, own, exclude, &|r| &latest[r], true)
+                .expect("recall")
         }
         /// Every subject ranked by the network's own score, best first, ties to the first tracked.
         fn exhaustive(&self, row: &Features, own: Option<&Code>, exclude: &[usize]) -> Vec<usize> {
-            let recall = self.memory.maps().expect("maps");
+            let recall = self.memory.recall.as_ref().expect("maps");
             let mut all: Vec<(Score, Reverse<usize>)> = (0..self.latest.len())
                 .filter(|r| !exclude.contains(r))
                 .map(|r| {
@@ -750,7 +858,7 @@ mod tests {
     fn recall_with_every_list_probed_is_the_exhaustive_ranking() {
         let mut values = Values(7);
         let recall = values.recall(9, usize::MAX, 4);
-        let population = Population::new(recall, &mut values, 300);
+        let mut population = Population::new(recall, &mut values, 300);
         for _ in 0..20 {
             let row = values.features();
             let own = values.code();
@@ -761,6 +869,14 @@ mod tests {
             );
             assert_eq!(population.recall(&row, None, &[]), population.exhaustive(&row, None, &[]));
         }
+        // The census agrees: every audited subject found, every subject placed and scored.
+        let census = population.memory.census();
+        assert_eq!((census.audits, census.recalls), (40, 40));
+        assert_eq!(census.found, census.audited);
+        assert_eq!(census.audited, 40 * 9);
+        let placed: usize = census.placed_by_text.iter().chain(&census.placed_by_state).sum();
+        assert_eq!(placed, 300);
+        assert_eq!(census.most_scored, 300);
     }
 
     /// New maps rekey nothing: every subject stays where it was placed, and recall under the new
@@ -881,8 +997,9 @@ mod tests {
         memory.set_code(1, rain, &same).expect("code");
         memory.settle(&|r| &held[r]).expect("settle");
         assert!((0..2).all(|r| memory.places[r].is_some_and(|p| p.basis == Basis::Text)));
-        assert_eq!(memory.recall(&same, Some(&bitcoin), &[], &|r| &held[r]), vec![0]);
-        assert_eq!(memory.recall(&same, Some(&rain), &[], &|r| &held[r]), vec![1]);
+        let mut recall = |own: &Code| memory.recall(&same, Some(own), &[], &|r| &held[r], false).expect("recall");
+        assert_eq!(recall(&bitcoin), vec![0]);
+        assert_eq!(recall(&rain), vec![1]);
     }
 
     /// With one list probed, recall reads only that list: the best list's best member, and nothing
@@ -891,7 +1008,7 @@ mod tests {
     fn one_probe_reads_one_list() {
         let mut values = Values(23);
         let recall = values.recall(1_000, 1, 4);
-        let population = Population::new(recall, &mut values, 900);
+        let mut population = Population::new(recall, &mut values, 900);
         assert!(population.lists() > 1);
         let row = values.features();
         let recalled = population.recall(&row, None, &[]);
@@ -904,6 +1021,11 @@ mod tests {
             .collect();
         assert!(lists.windows(2).all(|w| w[0] == w[1]), "one list read");
         let (kind, basis, list) = lists[0];
-        assert_eq!(recalled.len(), population.memory.partitions[kind].part(basis).lists[list].members.len());
+        let members = population.memory.partitions[kind].part(basis).lists[list].members.len();
+        assert_eq!(recalled.len(), members);
+        // It scored that list alone; the exhaustive ranking holds subjects of other lists too.
+        let census = population.memory.census();
+        assert_eq!(census.scored, u64::try_from(members).expect("count"));
+        assert!(census.found < census.audited);
     }
 }

@@ -13,7 +13,7 @@ pub use checkpoint::Lineage;
 use exact::num::{Mag, Q};
 use exact::schema::Side;
 pub use history::{value, History, Learned, Observation, Text};
-pub use memory::Recall;
+pub use memory::{Recall, RecallCensus};
 pub use network::{Architecture, Coder};
 pub use reading::processor::Processor;
 use std::sync::Arc;

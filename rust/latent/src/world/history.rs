@@ -115,6 +115,10 @@ pub struct History {
     rows: BTreeMap<Vec<u8>, usize>,
     tracks: Vec<Track>,
     memory: super::memory::Memory,
+    /// Whether recall is also ranked exhaustively, at every observation whose ordinal is a power
+    /// of two, and how many observations there have been.
+    audit: bool,
+    observations: u64,
     coder: Option<Arc<Coder>>,
     /// Subjects first tracked since the last coding, with their rows, in that order, whose
     /// statements the tape may state: listings and governing sources.
@@ -275,23 +279,34 @@ impl History {
         let loader = self.loader.take();
         let prior = self.prior.take();
         let rates = std::mem::take(&mut self.rates);
-        let maps = self.memory.maps().cloned();
+        let mut memory = std::mem::take(&mut self.memory);
+        memory.clear();
         let coder = self.coder.take();
         *self = Self {
             next,
             loader,
             prior,
             rates,
+            memory,
+            audit: self.audit,
+            observations: self.observations,
             coder,
             ..Self::default()
         };
-        if let Some(maps) = maps {
-            self.memory.set_maps(maps);
-        }
         Ok(())
     }
     fn track(&self, key: &[u8]) -> Option<&Track> {
         self.rows.get(key).map(|&row| &self.tracks[row])
+    }
+    /// Also rank every placed subject exhaustively at observations 1, 2, 4, 8, … and count in the
+    /// census how many of that ranking's subjects recall returned: about 20 audits in a million
+    /// observations, each a scan of every subject. For replay; serving never stalls on one.
+    pub fn audit_recall(&mut self) {
+        self.audit = true;
+    }
+    /// What recall has cost, and how near the exhaustive ranking it came where audited.
+    pub fn recall_census(&self) -> super::memory::RecallCensus {
+        self.memory.census()
     }
     /// Code every subject first tracked since the last coding, from its own statements, before any
     /// recall reads the memory. Subjects the tape states no text about keep no code.
@@ -826,6 +841,24 @@ impl History {
             .filter_map(|key| self.rows.get(key).copied())
             .filter(|row| !own_rows.contains(row))
             .collect();
+        let exclude: Vec<usize> = declared_rows.iter().chain(&own_rows).copied().collect();
+        self.observations += 1;
+        let audit = self.audit && self.observations.is_power_of_two();
+        let recalled = {
+            let own_code = self
+                .rows
+                .get(&own_subject.key())
+                .and_then(|&row| self.memory.code(row))
+                .copied();
+            let tracks = &self.tracks;
+            self.memory.recall(
+                &latest,
+                own_code.as_ref(),
+                &exclude,
+                &|r| &tracks[r].latest,
+                audit,
+            )?
+        };
         let neighbor = |row: usize, declared: bool| -> Result<Neighbor, String> {
             let t = &self.tracks[row];
             let since = at
@@ -844,16 +877,7 @@ impl History {
         for &row in &declared_rows {
             neighbors.push(neighbor(row, true)?);
         }
-        let exclude: Vec<usize> = declared_rows.iter().chain(&own_rows).copied().collect();
-        let own_code = self
-            .rows
-            .get(&own_subject.key())
-            .and_then(|&row| self.memory.code(row));
-        let tracks = &self.tracks;
-        for row in self
-            .memory
-            .recall(&latest, own_code, &exclude, &|r| &tracks[r].latest)
-        {
+        for row in recalled {
             neighbors.push(neighbor(row, false)?);
         }
         Ok(Observation {

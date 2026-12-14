@@ -786,11 +786,12 @@ pub(super) fn run(options: Options) -> Result<(), String> {
         Some(p) => Compiler::historical(Arc::clone(p)),
         None => Compiler::default(),
     };
-    let history = History::with_blobs(
+    let mut history = History::with_blobs(
         initial,
         move |digest| blobs.get_verified(digest).map_err(|e| e.to_string()),
         prior,
     )?;
+    history.audit_recall();
     let mut run = Run {
         panel,
         table: Table::default(),
@@ -873,6 +874,7 @@ pub(super) fn run(options: Options) -> Result<(), String> {
         }
         run.report.wall_ns = start.elapsed().as_nanos();
         if run.options.inspect && desk.view().cut_u64().is_power_of_two() {
+            run.report.recall = recall_census(&run.history)?;
             eprintln!(
                 "{}",
                 serde_json::to_string(&run.report).map_err(|e| e.to_string())?
@@ -884,6 +886,7 @@ pub(super) fn run(options: Options) -> Result<(), String> {
     }
     run.interrupt(run.options.end)?;
     run.report.timing = run.panel.routes_mut().report();
+    run.report.recall = recall_census(&run.history)?;
     run.report.unpriced = run.panel.unpriced;
     run.report.action_refusals = run.panel.refusals;
     run.report.censored +=
@@ -898,4 +901,29 @@ pub(super) fn run(options: Options) -> Result<(), String> {
         serde_json::to_string(&run.report).map_err(|e| e.to_string())?
     );
     Ok(())
+}
+
+/// The history's recall census as the report states it (`latent/NEIGHBORHOOD.md`, "Recall at the
+/// universe's scale").
+fn recall_census(history: &History) -> Result<serde_json::Value, String> {
+    let c = history.recall_census();
+    let ns = |n: u128| u64::try_from(n).map_err(|_| "recall time past u64 nanoseconds".to_owned());
+    Ok(json!({
+        "placed_by_text": c.placed_by_text,
+        "placed_by_state": c.placed_by_state,
+        "text_lists": c.text_lists,
+        "state_lists": c.state_lists,
+        "builds": c.builds,
+        "built": c.built,
+        "build_ns": ns(c.build_ns)?,
+        "slowest_build_ns": ns(c.slowest_build_ns)?,
+        "largest_build": c.largest_build,
+        "recalls": c.recalls,
+        "scored": c.scored,
+        "most_scored": c.most_scored,
+        "recall_ns": ns(c.recall_ns)?,
+        "audits": c.audits,
+        "audited": c.audited,
+        "found": c.found,
+    }))
 }
