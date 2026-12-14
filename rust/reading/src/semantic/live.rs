@@ -209,9 +209,9 @@ struct Read {
     /// The legs it declares it is a combination of, in the venue's order: each leg's listing,
     /// and whether the combination takes its paying side.
     legs: Vec<(ClaimKey, bool)>,
-    /// Every value it declares that is no categorical term, agreement or text, by parameter: what
-    /// a slot of one of its texts may write.
-    fields: Arc<BTreeMap<String, Vec<Declared>>>,
+    /// Every value it declares that is no categorical term, agreement or text, by parameter, as
+    /// the id the fold holds it under ([`intern`]): what a slot of one of its texts may write.
+    fields: Arc<BTreeMap<String, usize>>,
 }
 
 /// A declared number the governing text writes: the parameter, its value, and the first span
@@ -326,8 +326,16 @@ fn scoped(id: &exact::name::Scoped) -> Result<(String, String), Unread> {
     Ok((utf8(id.registry())?, utf8(id.code())?))
 }
 
-/// Read a listing's declaration.
-fn read(listing: &Listing) -> Result<Read, Unread> {
+/// The id a declared value is held under: the same value, the same id, whichever listing declares
+/// it. A family pairs ids and compares them only for equality, so each value is held once however
+/// many listings declare it and however many slots it pairs with.
+fn intern(values: &mut BTreeMap<Vec<Declared>, usize>, value: Vec<Declared>) -> usize {
+    let next = values.len();
+    *values.entry(value).or_insert(next)
+}
+
+/// Read a listing's declaration, its declared values held under their ids by `intern`.
+fn read(listing: &Listing, intern: &mut dyn FnMut(Vec<Declared>) -> usize) -> Result<Read, Unread> {
     let (registry, code) = scoped(listing.agreement.id())?;
     let (source_registry, source_code) = scoped(listing.constituting_source.id())?;
     let mut terms = Vec::new();
@@ -438,7 +446,12 @@ fn read(listing: &Listing) -> Result<Read, Unread> {
         numerals,
         sources,
         legs,
-        fields: Arc::new(fields),
+        fields: Arc::new(
+            fields
+                .into_iter()
+                .map(|(name, value)| (name, intern(value)))
+                .collect(),
+        ),
     })
 }
 
@@ -881,7 +894,9 @@ pub struct SystemOne {
     /// The listings whose governing text is each clause.
     by_clause: BTreeMap<ClauseId, BTreeSet<ClaimKey>>,
     /// Every declared text, filed in its family: one text of the listings of one form.
-    aligned: Families<TextFamily, ClaimKey, Vec<Declared>>,
+    aligned: Families<TextFamily, ClaimKey, usize>,
+    /// Every value a listing has declared, by the id its families pair ([`intern`]).
+    values: BTreeMap<Vec<Declared>, usize>,
     /// For each text family, which of its slots name what its listings observe.
     observing: BTreeMap<TextFamily, Vec<bool>>,
     /// The listings under each agreement.
@@ -976,6 +991,7 @@ impl SystemOne {
             constructions: BTreeMap::new(),
             by_clause: BTreeMap::new(),
             aligned: Families::new(ALIGNMENT_CELLS),
+            values: BTreeMap::new(),
             observing: BTreeMap::new(),
             under: BTreeMap::new(),
             verbatim: BTreeMap::new(),
@@ -1406,7 +1422,7 @@ impl SystemOne {
             }
         };
         let fresh = match view.listing(agreement) {
-            Some(listing) => match read(&listing) {
+            Some(listing) => match read(&listing, &mut |value| intern(&mut self.values, value)) {
                 Ok(r) => Some(r),
                 Err(why) => {
                     self.unread.insert(claim.clone(), why);
