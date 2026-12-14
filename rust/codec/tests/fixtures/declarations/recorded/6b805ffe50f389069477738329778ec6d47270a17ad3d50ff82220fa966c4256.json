@@ -1,0 +1,1137 @@
+{
+  "schema_version": 1,
+  "origin": "ibkr",
+  "terms": [
+    {
+      "id": "ibkr.ecnfp_call",
+      "effective_from": "2026-02-17T00:00:00Z",
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "cme_25_401",
+          "sha256": "60d62dec78a7fce189a255bc96d285a204a50d179a56476dc31232ff06ec0699",
+          "file": "sources/60d62dec78a7fce189a255bc96d285a204a50d179a56476dc31232ff06ec0699.pdf",
+          "from": "ECNFP",
+          "through": "Contract Size"
+        },
+        {
+          "doc_key": "cme_25_401",
+          "sha256": "60d62dec78a7fce189a255bc96d285a204a50d179a56476dc31232ff06ec0699",
+          "file": "sources/60d62dec78a7fce189a255bc96d285a204a50d179a56476dc31232ff06ec0699.pdf",
+          "from": "Due to the fixed payout feature,",
+          "through": "covering the maximum exposure under the position."
+        },
+        {
+          "doc_key": "cme_25_401",
+          "sha256": "60d62dec78a7fce189a255bc96d285a204a50d179a56476dc31232ff06ec0699",
+          "file": "sources/60d62dec78a7fce189a255bc96d285a204a50d179a56476dc31232ff06ec0699.pdf",
+          "from": "Prices shall be quoted in U.S. dollars and cents per Contract.",
+          "through": "Contract shall be equal to $0.01."
+        },
+        {
+          "doc_key": "cme_25_401_appendix_b",
+          "sha256": "280f3d42d9c4e9f23b1f40bd319451c36bc500c077086dbf28c2a6556539f8cd",
+          "file": "sources/280f3d42d9c4e9f23b1f40bd319451c36bc500c077086dbf28c2a6556539f8cd.xlsx",
+          "cells": { "sheet": "Economic", "from": "E5", "through": "E14" },
+          "from": "ECNFP",
+          "through": "meets or exceeds [#] (as reported by the BLS) for [Month Year]?"
+        },
+        {
+          "doc_key": "cme_25_401_appendix_b",
+          "sha256": "280f3d42d9c4e9f23b1f40bd319451c36bc500c077086dbf28c2a6556539f8cd",
+          "file": "sources/280f3d42d9c4e9f23b1f40bd319451c36bc500c077086dbf28c2a6556539f8cd.xlsx",
+          "cells": { "sheet": "Economic", "from": "E10", "through": "E12" },
+          "from": "Trading is extended to the rescheduled statement release date",
+          "through": "A - All strikes resolve to \"no\""
+        },
+        {
+          "doc_key": "cme_2203_a_feb_2026",
+          "sha256": "30529d724417bbac611411be6eef57a64461039cb1d085d0f530e367eec6220d",
+          "file": "sources/30529d724417bbac611411be6eef57a64461039cb1d085d0f530e367eec6220d.pdf",
+          "from": "If an Event does not occur, is delayed, is rescheduled, or is canceled prior to Termination of Trading,",
+          "through": "based on all available information."
+        },
+        {
+          "doc_key": "ibkr_api_event_contracts",
+          "sha256": "04b7a8801af501dfc5a81701b7be3e62e2e3ce51d72cebf4bea16bc4f3ea1dda",
+          "file": "sources/04b7a8801af501dfc5a81701b7be3e62e2e3ce51d72cebf4bea16bc4f3ea1dda.html",
+          "from": "“Yes” or “No” contracts are “Call” and “Put” respectively.",
+          "through": "“Yes” or “No” contracts are “Call” and “Put” respectively."
+        },
+        {
+          "doc_key": "ibkr_api_event_orders",
+          "sha256": "7dc6987f864ad6591ee394525801d44292e2f3e7d74cf1c4712a112455cc6c43",
+          "file": "sources/7dc6987f864ad6591ee394525801d44292e2f3e7d74cf1c4712a112455cc6c43.html",
+          "from": "CME Group instruments can be bought and sold and function as normal futures options.",
+          "through": "CME Group instruments can be bought and sold and function as normal futures options."
+        }
+      ],
+      "why": "CME 25-401 Appendix B, Economic E5 and E10 through E15. The first BLS report controls the inclusive jobs threshold. Rule 2203.A permits an exchange determination as well as the contingency payment. The issued strike supplies the threshold.",
+      "scope": {
+        "role": null,
+        "when": [
+          { "term": "exchange", "in": ["CME"] },
+          { "term": "symbol", "in": ["ECNFP"] },
+          { "term": "sec_type", "in": ["OPT"] },
+          { "term": "under_symbol", "in": ["ECNFP"] },
+          { "term": "under_sec_type", "in": ["IND"] },
+          { "term": "settlement_method", "in": ["Binary"] },
+          { "term": "right", "in": ["C"] }
+        ]
+      },
+      "rule": {
+        "kind": "contract_spec",
+        "is_binary": true,
+        "full_payout": "1",
+        "contract_size": "1",
+        "settlement_currency": "USD",
+        "short_unbounded": false,
+        "admits_sell": true,
+        "measured": {
+          "reference": "BLS Non-Farm Payroll employment change",
+          "unit_registry": "ibkr event measurement",
+          "domain": "rational",
+          "scale": "1",
+          "below_slope": "0",
+          "below": "0",
+          "at": "1",
+          "above": "1",
+          "above_slope": "0",
+          "delayed": [
+            10,
+            "0"
+          ],
+          "determination": [
+            "0",
+            "1"
+          ]
+        }
+      }
+    },
+    {
+      "id": "ibkr.ecnfp_put",
+      "effective_from": "2026-02-17T00:00:00Z",
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "cme_25_401",
+          "sha256": "60d62dec78a7fce189a255bc96d285a204a50d179a56476dc31232ff06ec0699",
+          "file": "sources/60d62dec78a7fce189a255bc96d285a204a50d179a56476dc31232ff06ec0699.pdf",
+          "from": "ECNFP",
+          "through": "Contract Size"
+        },
+        {
+          "doc_key": "cme_25_401",
+          "sha256": "60d62dec78a7fce189a255bc96d285a204a50d179a56476dc31232ff06ec0699",
+          "file": "sources/60d62dec78a7fce189a255bc96d285a204a50d179a56476dc31232ff06ec0699.pdf",
+          "from": "Due to the fixed payout feature,",
+          "through": "covering the maximum exposure under the position."
+        },
+        {
+          "doc_key": "cme_25_401",
+          "sha256": "60d62dec78a7fce189a255bc96d285a204a50d179a56476dc31232ff06ec0699",
+          "file": "sources/60d62dec78a7fce189a255bc96d285a204a50d179a56476dc31232ff06ec0699.pdf",
+          "from": "Prices shall be quoted in U.S. dollars and cents per Contract.",
+          "through": "Contract shall be equal to $0.01."
+        },
+        {
+          "doc_key": "cme_25_401_appendix_b",
+          "sha256": "280f3d42d9c4e9f23b1f40bd319451c36bc500c077086dbf28c2a6556539f8cd",
+          "file": "sources/280f3d42d9c4e9f23b1f40bd319451c36bc500c077086dbf28c2a6556539f8cd.xlsx",
+          "cells": { "sheet": "Economic", "from": "E5", "through": "E14" },
+          "from": "ECNFP",
+          "through": "meets or exceeds [#] (as reported by the BLS) for [Month Year]?"
+        },
+        {
+          "doc_key": "cme_25_401_appendix_b",
+          "sha256": "280f3d42d9c4e9f23b1f40bd319451c36bc500c077086dbf28c2a6556539f8cd",
+          "file": "sources/280f3d42d9c4e9f23b1f40bd319451c36bc500c077086dbf28c2a6556539f8cd.xlsx",
+          "cells": { "sheet": "Economic", "from": "E10", "through": "E12" },
+          "from": "Trading is extended to the rescheduled statement release date",
+          "through": "A - All strikes resolve to \"no\""
+        },
+        {
+          "doc_key": "cme_2203_a_feb_2026",
+          "sha256": "30529d724417bbac611411be6eef57a64461039cb1d085d0f530e367eec6220d",
+          "file": "sources/30529d724417bbac611411be6eef57a64461039cb1d085d0f530e367eec6220d.pdf",
+          "from": "If an Event does not occur, is delayed, is rescheduled, or is canceled prior to Termination of Trading,",
+          "through": "based on all available information."
+        },
+        {
+          "doc_key": "ibkr_api_event_contracts",
+          "sha256": "04b7a8801af501dfc5a81701b7be3e62e2e3ce51d72cebf4bea16bc4f3ea1dda",
+          "file": "sources/04b7a8801af501dfc5a81701b7be3e62e2e3ce51d72cebf4bea16bc4f3ea1dda.html",
+          "from": "“Yes” or “No” contracts are “Call” and “Put” respectively.",
+          "through": "“Yes” or “No” contracts are “Call” and “Put” respectively."
+        },
+        {
+          "doc_key": "ibkr_api_event_orders",
+          "sha256": "7dc6987f864ad6591ee394525801d44292e2f3e7d74cf1c4712a112455cc6c43",
+          "file": "sources/7dc6987f864ad6591ee394525801d44292e2f3e7d74cf1c4712a112455cc6c43.html",
+          "from": "CME Group instruments can be bought and sold and function as normal futures options.",
+          "through": "CME Group instruments can be bought and sold and function as normal futures options."
+        }
+      ],
+      "why": "CME 25-401 Appendix B, Economic E5 and E10 through E15. The first BLS report controls the inclusive jobs threshold. Rule 2203.A permits an exchange determination as well as the contingency payment. The issued strike supplies the threshold.",
+      "scope": {
+        "role": null,
+        "when": [
+          { "term": "exchange", "in": ["CME"] },
+          { "term": "symbol", "in": ["ECNFP"] },
+          { "term": "sec_type", "in": ["OPT"] },
+          { "term": "under_symbol", "in": ["ECNFP"] },
+          { "term": "under_sec_type", "in": ["IND"] },
+          { "term": "settlement_method", "in": ["Binary"] },
+          { "term": "right", "in": ["P"] }
+        ]
+      },
+      "rule": {
+        "kind": "contract_spec",
+        "is_binary": true,
+        "full_payout": "1",
+        "contract_size": "1",
+        "settlement_currency": "USD",
+        "short_unbounded": false,
+        "admits_sell": true,
+        "measured": {
+          "reference": "BLS Non-Farm Payroll employment change",
+          "unit_registry": "ibkr event measurement",
+          "domain": "rational",
+          "scale": "1",
+          "below_slope": "0",
+          "below": "1",
+          "at": "0",
+          "above": "0",
+          "above_slope": "0",
+          "delayed": [
+            10,
+            "1"
+          ],
+          "determination": [
+            "0",
+            "1"
+          ]
+        }
+      }
+    },
+    {
+      "id": "ibkr.xsp_call",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "cboe_xsp_fact_sheet",
+          "sha256": "68c1ff3128c178eaee12645c8a5f933b285d0860d412139ece70dce66643fcca",
+          "file": "sources/68c1ff3128c178eaee12645c8a5f933b285d0860d412139ece70dce66643fcca.pdf",
+          "from": "Ticker: XSP",
+          "through": "Contract Multiplier $100"
+        },
+        {
+          "doc_key": "cboe_xsp_fact_sheet",
+          "sha256": "68c1ff3128c178eaee12645c8a5f933b285d0860d412139ece70dce66643fcca",
+          "file": "sources/68c1ff3128c178eaee12645c8a5f933b285d0860d412139ece70dce66643fcca.pdf",
+          "from": "Exercise will result in delivery of cash on the business day following expiration.",
+          "through": "exercise price of the option, multiplied by $100."
+        },
+        {
+          "doc_key": "cboe_xsp_specification",
+          "sha256": "4df876757b16ee38d60fafdb09f9464ce1c61764e2a7ec8930bf2ad075d1fdea",
+          "file": "sources/4df876757b16ee38d60fafdb09f9464ce1c61764e2a7ec8930bf2ad075d1fdea.html",
+          "from": "The Standard & Poor's 500 Index is a capitalization-weighted index",
+          "through": "The minimum tick for XSP options is 0.01 ($1.00) for all series, including LEAPS."
+        },
+        {
+          "doc_key": "cboe_xsp_specification",
+          "sha256": "4df876757b16ee38d60fafdb09f9464ce1c61764e2a7ec8930bf2ad075d1fdea",
+          "file": "sources/4df876757b16ee38d60fafdb09f9464ce1c61764e2a7ec8930bf2ad075d1fdea.html",
+          "from": "Purchases of puts or calls with 9 months or less until expiration",
+          "through": "must be paid for in full."
+        },
+        {
+          "doc_key": "occ_index_exercise",
+          "sha256": "d82a4e557b6ad91876a61bc7823205fc795b9242610b9a7e3bf6db497edd3b07",
+          "file": "sources/d82a4e557b6ad91876a61bc7823205fc795b9242610b9a7e3bf6db497edd3b07.html",
+          "from": "This amount is calculated as the difference between the strike price of the option",
+          "through": "In the case of a put, if the underlying index value is below the strike price, the holder may exercise the option and receive the exercise settlement amount."
+        }
+      ],
+      "why": "Cboe Mini-SPX European call. The exercise settlement level in strike points is one tenth of the official closing S&P 500 Index. Each positive point of intrinsic value settles in USD at the contract multiplier.",
+      "scope": {
+        "role": null,
+        "when": [
+          { "term": "symbol", "in": ["XSP"] },
+          { "term": "sec_type", "in": ["OPT"] },
+          { "term": "under_symbol", "in": ["XSP"] },
+          { "term": "under_sec_type", "in": ["IND"] },
+          { "term": "settlement_method", "in": ["Cash"] },
+          { "term": "right", "in": ["C"] }
+        ]
+      },
+      "rule": {
+        "kind": "contract_spec",
+        "is_binary": false,
+        "contract_size": "100",
+        "settlement_currency": "USD",
+        "short_unbounded": true,
+        "admits_sell": true,
+        "measured": {
+          "reference": "Standard & Poor’s S&P 500 Index official close",
+          "unit_registry": "ibkr underlier price",
+          "domain": "nonnegative",
+          "scale": "0.1",
+          "below_slope": "0",
+          "below": "0",
+          "at": "0",
+          "above": "0",
+          "above_slope": "1",
+          "payment_business_days": 1
+        }
+      }
+    },
+    {
+      "id": "ibkr.xsp_put",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "cboe_xsp_fact_sheet",
+          "sha256": "68c1ff3128c178eaee12645c8a5f933b285d0860d412139ece70dce66643fcca",
+          "file": "sources/68c1ff3128c178eaee12645c8a5f933b285d0860d412139ece70dce66643fcca.pdf",
+          "from": "Ticker: XSP",
+          "through": "Contract Multiplier $100"
+        },
+        {
+          "doc_key": "cboe_xsp_fact_sheet",
+          "sha256": "68c1ff3128c178eaee12645c8a5f933b285d0860d412139ece70dce66643fcca",
+          "file": "sources/68c1ff3128c178eaee12645c8a5f933b285d0860d412139ece70dce66643fcca.pdf",
+          "from": "Exercise will result in delivery of cash on the business day following expiration.",
+          "through": "exercise price of the option, multiplied by $100."
+        },
+        {
+          "doc_key": "cboe_xsp_specification",
+          "sha256": "4df876757b16ee38d60fafdb09f9464ce1c61764e2a7ec8930bf2ad075d1fdea",
+          "file": "sources/4df876757b16ee38d60fafdb09f9464ce1c61764e2a7ec8930bf2ad075d1fdea.html",
+          "from": "The Standard & Poor's 500 Index is a capitalization-weighted index",
+          "through": "The minimum tick for XSP options is 0.01 ($1.00) for all series, including LEAPS."
+        },
+        {
+          "doc_key": "cboe_xsp_specification",
+          "sha256": "4df876757b16ee38d60fafdb09f9464ce1c61764e2a7ec8930bf2ad075d1fdea",
+          "file": "sources/4df876757b16ee38d60fafdb09f9464ce1c61764e2a7ec8930bf2ad075d1fdea.html",
+          "from": "Purchases of puts or calls with 9 months or less until expiration",
+          "through": "must be paid for in full."
+        },
+        {
+          "doc_key": "occ_index_exercise",
+          "sha256": "d82a4e557b6ad91876a61bc7823205fc795b9242610b9a7e3bf6db497edd3b07",
+          "file": "sources/d82a4e557b6ad91876a61bc7823205fc795b9242610b9a7e3bf6db497edd3b07.html",
+          "from": "This amount is calculated as the difference between the strike price of the option",
+          "through": "In the case of a put, if the underlying index value is below the strike price, the holder may exercise the option and receive the exercise settlement amount."
+        }
+      ],
+      "why": "Cboe Mini-SPX European put. The exercise settlement level in strike points is one tenth of the official closing S&P 500 Index. The nonnegative index bounds the award by the strike times the USD contract multiplier.",
+      "scope": {
+        "role": null,
+        "when": [
+          { "term": "symbol", "in": ["XSP"] },
+          { "term": "sec_type", "in": ["OPT"] },
+          { "term": "under_symbol", "in": ["XSP"] },
+          { "term": "under_sec_type", "in": ["IND"] },
+          { "term": "settlement_method", "in": ["Cash"] },
+          { "term": "right", "in": ["P"] }
+        ]
+      },
+      "rule": {
+        "kind": "contract_spec",
+        "is_binary": false,
+        "contract_size": "100",
+        "settlement_currency": "USD",
+        "short_unbounded": false,
+        "admits_sell": true,
+        "measured": {
+          "reference": "Standard & Poor’s S&P 500 Index official close",
+          "unit_registry": "ibkr underlier price",
+          "domain": "nonnegative",
+          "scale": "0.1",
+          "below_slope": "-1",
+          "below": "0",
+          "at": "0",
+          "above": "0",
+          "above_slope": "0",
+          "payment_business_days": 1
+        }
+      }
+    },
+    {
+      "id": "ibkr.ecnfp_lot",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "ibkr_api_event_orders",
+          "sha256": "7dc6987f864ad6591ee394525801d44292e2f3e7d74cf1c4712a112455cc6c43",
+          "file": "sources/7dc6987f864ad6591ee394525801d44292e2f3e7d74cf1c4712a112455cc6c43.html",
+          "from": "Orders must be submitted as whole-share values.",
+          "through": "CME Group instruments can be bought and sold and function as normal futures options."
+        }
+      ],
+      "why": "Whole-contract order quantities on this broker route.",
+      "scope": {
+        "role": null,
+        "when": [
+          { "term": "exchange", "in": ["CME"] },
+          { "term": "symbol", "in": ["ECNFP"] },
+          { "term": "sec_type", "in": ["OPT"] },
+          { "term": "under_symbol", "in": ["ECNFP"] },
+          { "term": "under_sec_type", "in": ["IND"] },
+          { "term": "settlement_method", "in": ["Binary"] }
+        ]
+      },
+      "rule": {
+        "kind": "least_fill",
+        "quantum": "1"
+      }
+    },
+    {
+      "id": "ibkr.ecnfp_maker_fee",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "ibkr_commissions_events",
+          "sha256": "4b37e43a791677a59ec11c1d0b1107cf08981c619d1ef3e5c266cf094010b29f",
+          "file": "sources/4b37e43a791677a59ec11c1d0b1107cf08981c619d1ef3e5c266cf094010b29f.html",
+          "from": "class=\"tier-set\">CME Event Contracts</td>",
+          "through": "<p>USD <span class=\"text-price\"> 0.01</span>/contract</p>"
+        }
+      ],
+      "why": "The US schedule lists a cent of commission and a cent of exchange fee on each CME event contract. The tariff is independent of the liquidity role.",
+      "scope": {
+        "role": "maker",
+        "when": [
+          { "term": "exchange", "in": ["CME"] },
+          { "term": "symbol", "in": ["ECNFP"] },
+          { "term": "sec_type", "in": ["OPT"] },
+          { "term": "under_symbol", "in": ["ECNFP"] },
+          { "term": "under_sec_type", "in": ["IND"] },
+          { "term": "settlement_method", "in": ["Binary"] }
+        ]
+      },
+      "rule": {
+        "kind": "fee_formula",
+        "formula": "per_contract",
+        "rate": {
+          "source": "const",
+          "value": "0.02"
+        },
+        "rounding": "up",
+        "quantum": "0.01"
+      }
+    },
+    {
+      "id": "ibkr.ecnfp_taker_fee",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "ibkr_commissions_events",
+          "sha256": "4b37e43a791677a59ec11c1d0b1107cf08981c619d1ef3e5c266cf094010b29f",
+          "file": "sources/4b37e43a791677a59ec11c1d0b1107cf08981c619d1ef3e5c266cf094010b29f.html",
+          "from": "class=\"tier-set\">CME Event Contracts</td>",
+          "through": "<p>USD <span class=\"text-price\"> 0.01</span>/contract</p>"
+        }
+      ],
+      "why": "The US schedule lists a cent of commission and a cent of exchange fee on each CME event contract. The tariff is independent of the liquidity role.",
+      "scope": {
+        "role": "taker",
+        "when": [
+          { "term": "exchange", "in": ["CME"] },
+          { "term": "symbol", "in": ["ECNFP"] },
+          { "term": "sec_type", "in": ["OPT"] },
+          { "term": "under_symbol", "in": ["ECNFP"] },
+          { "term": "under_sec_type", "in": ["IND"] },
+          { "term": "settlement_method", "in": ["Binary"] }
+        ]
+      },
+      "rule": {
+        "kind": "fee_formula",
+        "formula": "per_contract",
+        "rate": {
+          "source": "const",
+          "value": "0.02"
+        },
+        "rounding": "up",
+        "quantum": "0.01"
+      }
+    },
+    {
+      "id": "ibkr.ecnfp_order_fee_fold",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "ibkr_commissions_events",
+          "sha256": "4b37e43a791677a59ec11c1d0b1107cf08981c619d1ef3e5c266cf094010b29f",
+          "file": "sources/4b37e43a791677a59ec11c1d0b1107cf08981c619d1ef3e5c266cf094010b29f.html",
+          "from": "class=\"tier-set\">CME Event Contracts</td>",
+          "through": "<p>USD <span class=\"text-price\"> 0.01</span>/contract</p>"
+        }
+      ],
+      "why": "The per-contract commission and exchange fee sum over executed whole contracts under any partition of fills.",
+      "scope": {
+        "role": null,
+        "when": [
+          { "term": "exchange", "in": ["CME"] },
+          { "term": "symbol", "in": ["ECNFP"] },
+          { "term": "sec_type", "in": ["OPT"] },
+          { "term": "under_symbol", "in": ["ECNFP"] },
+          { "term": "under_sec_type", "in": ["IND"] },
+          { "term": "settlement_method", "in": ["Binary"] }
+        ]
+      },
+      "rule": {
+        "kind": "order_fee_fold",
+        "mode": "per_fill"
+      }
+    },
+    {
+      "id": "ibkr.ecnfp_balance_precision",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "cme_25_401",
+          "sha256": "60d62dec78a7fce189a255bc96d285a204a50d179a56476dc31232ff06ec0699",
+          "file": "sources/60d62dec78a7fce189a255bc96d285a204a50d179a56476dc31232ff06ec0699.pdf",
+          "from": "Prices shall be quoted in U.S. dollars and cents per Contract.",
+          "through": "Contract shall be equal to $0.01."
+        },
+        {
+          "doc_key": "ibkr_commissions_events",
+          "sha256": "4b37e43a791677a59ec11c1d0b1107cf08981c619d1ef3e5c266cf094010b29f",
+          "file": "sources/4b37e43a791677a59ec11c1d0b1107cf08981c619d1ef3e5c266cf094010b29f.html",
+          "from": "class=\"tier-set\">CME Event Contracts</td>",
+          "through": "<p>USD <span class=\"text-price\"> 0.01</span>/contract</p>"
+        }
+      ],
+      "why": "Whole contracts, USD cent quotes and exact whole-cent execution fees give cent-denominated cash postings.",
+      "scope": {
+        "role": null,
+        "when": [
+          { "term": "exchange", "in": ["CME"] },
+          { "term": "symbol", "in": ["ECNFP"] },
+          { "term": "sec_type", "in": ["OPT"] },
+          { "term": "under_symbol", "in": ["ECNFP"] },
+          { "term": "under_sec_type", "in": ["IND"] },
+          { "term": "settlement_method", "in": ["Binary"] }
+        ]
+      },
+      "rule": {
+        "kind": "balance_precision",
+        "asset": "USD",
+        "quantum": "0.01"
+      }
+    },
+    {
+      "id": "ibkr.forecastex_taker_fee",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "forecastex_faq_html",
+          "sha256": "a0a5373ead9857c309361ec153e1d51463df5d6eac3592cf6d78cbc21f5df5b5",
+          "file": "sources/a0a5373ead9857c309361ec153e1d51463df5d6eac3592cf6d78cbc21f5df5b5.html",
+          "from": "ForecastEx uses a simple, explicit transaction fee: $0.01 per contract, charged to each side at execution.",
+          "through": "ForecastEx uses a simple, explicit transaction fee: $0.01 per contract, charged to each side at execution."
+        },
+        {
+          "doc_key": "ibkr_commissions_fees",
+          "sha256": "ac0c23fd0bf22afb45535d70be9f1257a573e19863bbf8355527665839677bc3",
+          "file": "sources/ac0c23fd0bf22afb45535d70be9f1257a573e19863bbf8355527665839677bc3.html",
+          "from": "Prediction Markets Commissions",
+          "through": "USD 0.01</span> per contract"
+        }
+      ],
+      "why": "ForecastEx event contracts traded through IBKR charge a flat $0.01 per contract execution fee on each side (verified against live Paper DUR416015 whatIfOrder commissionAndFees=$0.10 on 10 CFBTC contracts).",
+      "scope": {
+        "role": "taker",
+        "when": [
+          { "term": "exchange", "in": ["FORECASTX"] }
+        ]
+      },
+      "rule": {
+        "kind": "fee_formula",
+        "formula": "per_contract",
+        "rate": { "source": "const", "value": "0.01" },
+        "rounding": "up",
+        "quantum": "0.01"
+      }
+    },
+    {
+      "id": "ibkr.forecastex_maker_fee",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "forecastex_faq_html",
+          "sha256": "a0a5373ead9857c309361ec153e1d51463df5d6eac3592cf6d78cbc21f5df5b5",
+          "file": "sources/a0a5373ead9857c309361ec153e1d51463df5d6eac3592cf6d78cbc21f5df5b5.html",
+          "from": "ForecastEx uses a simple, explicit transaction fee: $0.01 per contract, charged to each side at execution.",
+          "through": "ForecastEx uses a simple, explicit transaction fee: $0.01 per contract, charged to each side at execution."
+        }
+      ],
+      "why": "ForecastEx charges the same $0.01 per contract fee to each side at execution (both liquidity-adding and liquidity-taking bids).",
+      "scope": {
+        "role": "maker",
+        "when": [
+          { "term": "exchange", "in": ["FORECASTX"] }
+        ]
+      },
+      "rule": {
+        "kind": "fee_formula",
+        "formula": "per_contract",
+        "rate": { "source": "const", "value": "0.01" },
+        "rounding": "up",
+        "quantum": "0.01"
+      }
+    },
+    {
+      "id": "ibkr.order_fee_fold",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "forecastex_faq_html",
+          "sha256": "a0a5373ead9857c309361ec153e1d51463df5d6eac3592cf6d78cbc21f5df5b5",
+          "file": "sources/a0a5373ead9857c309361ec153e1d51463df5d6eac3592cf6d78cbc21f5df5b5.html",
+          "from": "ForecastEx uses a simple, explicit transaction fee: $0.01 per contract, charged to each side at execution.",
+          "through": "ForecastEx uses a simple, explicit transaction fee: $0.01 per contract, charged to each side at execution."
+        },
+        {
+          "doc_key": "ibkr_twsapi_1053_01_proto_Execution",
+          "sha256": "23c892542aba3c3548cfb8fc5dcf3a5b8a18db6295f3b8a253c03fad6673408b",
+          "file": "sources/23c892542aba3c3548cfb8fc5dcf3a5b8a18db6295f3b8a253c03fad6673408b.proto",
+          "from": "Each partial fill has a separate ExecId.",
+          "through": "Each partial fill has a separate ExecId."
+        }
+      ],
+      "why": "IBKR reports commissions per execution (`CommissionAndFeesReport` keyed by `execId`) and ForecastEx charges its $0.01/contract fee independently on each execution.",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "order_fee_fold",
+        "mode": "per_fill"
+      }
+    },
+    {
+      "id": "ibkr.balance_precision",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "forecastex_rulebook_pdf",
+          "sha256": "0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a",
+          "file": "sources/0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a.pdf",
+          "from": "(h) The minimum Bid increment for each Forecast Contract is $0.01.",
+          "through": "(h) The minimum Bid increment for each Forecast Contract is $0.01."
+        }
+      ],
+      "why": "USD cash postings for IBKR ForecastEx contracts settle and debit in whole cents ($0.01, verified against live AccountSummary $59.00 and whatIfOrder equityWithLoanChange -$5.10).",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "balance_precision",
+        "asset": "USD",
+        "quantum": "0.01"
+      }
+    },
+    {
+      "id": "ibkr.forecastex_least_fill",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "forecastex_rulebook_pdf",
+          "sha256": "0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a",
+          "file": "sources/0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a.pdf",
+          "from": "(f) The minimum unit of trading is one Forecast Contract.",
+          "through": "(f) The minimum unit of trading is one Forecast Contract."
+        }
+      ],
+      "why": "ForecastEx Rule 401(f) establishes whole-contract trading with a minimum unit of 1 Forecast Contract.",
+      "scope": {
+        "role": null,
+        "when": [
+          { "term": "exchange", "in": ["FORECASTX"] }
+        ]
+      },
+      "rule": {
+        "kind": "least_fill",
+        "quantum": "1"
+      }
+    },
+    {
+      "id": "ibkr.forecastex_price_tick",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "forecastex_rulebook_pdf",
+          "sha256": "0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a",
+          "file": "sources/0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a.pdf",
+          "from": "(h) The minimum Bid increment for each Forecast Contract is $0.01.",
+          "through": "(h) The minimum Bid increment for each Forecast Contract is $0.01."
+        }
+      ],
+      "why": "ForecastEx Rule 401(h) fixes the minimum bid price increment at $0.01 (matches live IBKR reqMarketRule 32 increment=0.01 across FORECASTX contracts when ContractDetails minTick is not carried on OpenOrder frames).",
+      "scope": {
+        "role": null,
+        "when": [
+          { "term": "exchange", "in": ["FORECASTX"] }
+        ]
+      },
+      "rule": {
+        "kind": "price_tick",
+        "quantum": "0.01"
+      }
+    },
+    {
+      "id": "ibkr.forecastex_contract_spec",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "forecastex_rulebook_pdf",
+          "sha256": "0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a",
+          "file": "sources/0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a.pdf",
+          "from": "Settlement Value of $1.00 per",
+          "through": "Settlement Value of $1.00 per"
+        },
+        {
+          "doc_key": "forecastex_rulebook_pdf",
+          "sha256": "0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a",
+          "file": "sources/0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a.pdf",
+          "from": "(d) Inverse Pricing.",
+          "through": "Market Participants Bid prices between $0.01 and $0.99."
+        },
+        {
+          "doc_key": "forecastex_faq_html",
+          "sha256": "a0a5373ead9857c309361ec153e1d51463df5d6eac3592cf6d78cbc21f5df5b5",
+          "file": "sources/a0a5373ead9857c309361ec153e1d51463df5d6eac3592cf6d78cbc21f5df5b5.html",
+          "from": "At the contract&#x27;s expiration, it will settle at either $1.00",
+          "through": "or $0 if the contract&#x27;s answer is not correct."
+        },
+        {
+          "doc_key": "ibkr_api_event_contracts",
+          "sha256": "04b7a8801af501dfc5a81701b7be3e62e2e3ce51d72cebf4bea16bc4f3ea1dda",
+          "file": "sources/04b7a8801af501dfc5a81701b7be3e62e2e3ce51d72cebf4bea16bc4f3ea1dda.html",
+          "from": "SecType should be set to “OPT”",
+          "through": "“Yes” or “No” contracts are “Call” and “Put” respectively."
+        }
+      ],
+      "why": "ForecastEx Rule 603(a), Rule 401(i), and Rule 401(d) define fully collateralized buy-only binary contracts settling at $1.00 or $0.00 (multiplier=1, direct SELL prohibited — IBKR Error 10343; short exposure is entered by buying the complementary NO contract).",
+      "scope": {
+        "role": null,
+        "when": [
+          { "term": "exchange", "in": ["FORECASTX"] }
+        ]
+      },
+      "rule": {
+        "kind": "contract_spec",
+        "is_binary": true,
+        "full_payout": "1",
+        "contract_size": "1",
+        "answer_side": [
+          { "value": "YES", "when": [
+            { "term": "sec_type", "in": ["OPT"] },
+            { "term": "right", "in": ["C"] }
+          ] },
+          { "value": "NO", "when": [
+            { "term": "sec_type", "in": ["OPT"] },
+            { "term": "right", "in": ["P"] }
+          ] }
+        ],
+        "short_unbounded": false,
+        "admits_sell": false
+      }
+    },
+    {
+      "id": "ibkr.cfbtc_trading_close",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "forecastex_cfbtc",
+          "sha256": "d0918abfc43ad458efb40ffb72b0b1c8cc8b08d9343fc6590430121d62e1a40d",
+          "file": "sources/d0918abfc43ad458efb40ffb72b0b1c8cc8b08d9343fc6590430121d62e1a40d.pdf",
+          "from": "Underlying: The Bitcoin Price Forecast Contract",
+          "through": "immediately preceding the Resolution Time specified in the Contract."
+        },
+        {
+          "doc_key": "forecastex_cfbtc",
+          "sha256": "d0918abfc43ad458efb40ffb72b0b1c8cc8b08d9343fc6590430121d62e1a40d",
+          "file": "sources/d0918abfc43ad458efb40ffb72b0b1c8cc8b08d9343fc6590430121d62e1a40d.pdf",
+          "from": "Last Trading Time: Same as Resolution Time.",
+          "through": "Resolution Time: The time listed in the Contract."
+        }
+      ],
+      "why": "ForecastEx CFBTC terms, page 2. The time in the issued question sets scheduled resolution and the end of order entry.",
+      "scope": {
+        "role": null,
+        "when": [
+          { "term": "exchange", "in": ["FORECASTX"] },
+          { "term": "sec_type", "in": ["OPT"] },
+          { "term": "symbol", "in": ["CFBTC"] }
+        ]
+      },
+      "rule": {
+        "kind": "trading_close",
+        "field": "question_time",
+        "fixing_underlier": "underlying_conid"
+      }
+    },
+    {
+      "id": "ibkr.order_endpoints",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "ibkr_twsapi_1053_01_proto_PlaceOrderRequest",
+          "sha256": "6800802fc62086c053ee322d6bc1213efdb7b8910d629545fe73d2b7ad92ac85",
+          "file": "sources/6800802fc62086c053ee322d6bc1213efdb7b8910d629545fe73d2b7ad92ac85.proto",
+          "from": "message PlaceOrderRequest {",
+          "through": "optional Order order = 3;"
+        },
+        {
+          "doc_key": "ibkr_twsapi_1053_01_proto_CancelOrderRequest",
+          "sha256": "437ec6f15e0ebccc4640eaaee5ebd65937beacf614b8b54e3f1532b9500d3acf",
+          "file": "sources/437ec6f15e0ebccc4640eaaee5ebd65937beacf614b8b54e3f1532b9500d3acf.proto",
+          "from": "message CancelOrderRequest {",
+          "through": "optional int32 orderId = 1;"
+        }
+      ],
+      "why": "Native IBKR TWS protobuf PlaceOrder (canonical msgId=3, wire=203) and CancelOrder (canonical msgId=4, wire=204) operations dispatched over persistent TCP (`tws_proto`, default 127.0.0.1:4001 live / overridden to 127.0.0.1:4002 for paper).",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "order_endpoints",
+        "transport": "tws_proto",
+        "default_host": "127.0.0.1:4001",
+        "ack_channel": "ibkr/tws-api",
+        "idempotency_body_keys": ["order_ref"],
+        "endpoints": [
+          {
+            "method": "TWS",
+            "path": "PlaceOrder",
+            "is_cancel": false,
+            "allowed_query_keys": []
+          },
+          {
+            "method": "TWS",
+            "path": "CancelOrder/{id}",
+            "is_cancel": true,
+            "allowed_query_keys": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "ibkr.rate_quota",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "ibkr_tws_market_depth",
+          "sha256": "94f46e18a56ea79337a4aedb440f752a197005735a6af78fc4a3846829f19e94",
+          "file": "sources/94f46e18a56ea79337a4aedb440f752a197005735a6af78fc4a3846829f19e94.html",
+          "from": "amount of active depth requests is related to the amount of market data lines, with a minimum of three and maximum of 60:",
+          "through": "<td>0 - 399</td><td>3 </td>"
+        }
+      ],
+      "why": "IBKR TWS API outbound pacing budget (40 msg/s inside the 50 msg/s TWS client ceiling with +PACEAPI enabled, reserving 10 emergency cancel/order tokens; concurrent reqMktDepth subscriptions capped at 3 on 0-399 market data lines).",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "rate_quota",
+        "permits_per_sec": 40,
+        "burst": 45,
+        "cancel_reserve": 10
+      }
+    },
+    {
+      "id": "ibkr.forecastex_shared_book_mirror",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "forecastex_rulebook_pdf",
+          "sha256": "0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a",
+          "file": "sources/0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a.pdf",
+          "from": "(d) Inverse Pricing.",
+          "through": "Market Participants Bid prices between $0.01 and $0.99."
+        }
+      ],
+      "why": "ForecastEx Rule 401(d) Inverse Pricing explicitly establishes shared-liquidity matching between paired *_YES and *_NO orderbooks (a bid on *_NO at $p is the identical resting order as an ask on *_YES at $1 - p). Separate from payoff complementarity (A + B = $1), this source-backed matching-engine rule authorizes View to deduplicate mirrored *_NO depth onto canonical *_YES without double-counting executable capacity.",
+      "scope": {
+        "role": null,
+        "when": [
+          { "term": "exchange", "in": ["FORECASTX"] }
+        ]
+      },
+      "rule": {
+        "kind": "shared_book_mirror",
+        "canonical_suffix": "_YES",
+        "mirror_suffix": "_NO",
+        "full_payout": "1"
+      }
+    },
+    {
+      "id": "ibkr.capital_environment",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "ibkr_tws_managed_accounts",
+          "sha256": "3007e5e6d9b5854cb4f45edeeb5183a4c474986a4bf394d8741f5f9b7776e45b",
+          "file": "sources/3007e5e6d9b5854cb4f45edeeb5183a4c474986a4bf394d8741f5f9b7776e45b.html",
+          "from": "the TWS will automatically send a list of managed accounts",
+          "through": "once the connection is established."
+        }
+      ],
+      "why": "Match the account and carrying entity in the authenticated Activity statement to the current managed account roster. Neither a socket address nor a balance supplies this correspondence.",
+      "scope": { "role": null, "when": [] },
+      "rule": {
+        "kind": "capital_environment",
+        "domain": "Interactive Brokers LLC",
+        "statement_entity": "IBLLC-US"
+      }
+    },
+    {
+      "id": "ibkr.cash_history_streams",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "ibkr_tws_accounts_summary",
+          "sha256": "775a989559b798e8798e2376a9c84eca8f8162bab111de8fd6f1e264eee1764e",
+          "file": "sources/775a989559b798e8798e2376a9c84eca8f8162bab111de8fd6f1e264eee1764e.md",
+          "from": "AvailableFunds",
+          "through": "NetLiquidation"
+        }
+      ],
+      "why": "Interactive Brokers Activity Flex Web Service (`flex/statement`) reports keeper-signed account opening date (`AccountInformation dateOpened`), complete open positions (`OpenPositions`), and full cash/trade/transfer/interest postings; inception coverage holds strictly when `fromDate <= dateOpened` (or `period=Inception`) and statement `toDate` covers the attestation date.",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "cash_history_streams",
+        "supports_genesis_from_api": true,
+        "required_streams": ["flex/statement"],
+        "unfiltered_paths": {
+          "flex/statement": "/AccountManagement/FlexWebService/GetStatement"
+        },
+        "position_inventory_stream": "flex/statement"
+      }
+    },
+    {
+      "id": "ibkr.feed_manifest",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "ibkr_tws_market_depth",
+          "sha256": "94f46e18a56ea79337a4aedb440f752a197005735a6af78fc4a3846829f19e94",
+          "file": "sources/94f46e18a56ea79337a4aedb440f752a197005735a6af78fc4a3846829f19e94.html",
+          "from": "amount of active depth requests is related to the amount of market data lines, with a minimum of three and maximum of 60:",
+          "through": "<td>0 - 399</td><td>3 </td>"
+        },
+        {
+          "doc_key": "ibkr_tws_market_data_type",
+          "sha256": "cc91997cb6b85286b8ebbea1cecf39f2b59fba95dabb485861fc5ba4c55d2ec7",
+          "file": "sources/cc91997cb6b85286b8ebbea1cecf39f2b59fba95dabb485861fc5ba4c55d2ec7.html",
+          "from": "Delayed",
+          "through": "reqMarketDataType"
+        }
+      ],
+      "why": "Declarative IBKR TWS v228 brokerage session configuration driving contract discovery, full L2 depth (up to 3 concurrent streams on 0-399 lines), L1 RTVolume quotes, and read-only whatIfOrder funding/margin inquiries across ForecastEx, CME Event Contracts, and OPRA/XSP atomic BAG verticals purely from data.",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "feed_manifest",
+        "rest_host": null,
+        "public_rest_host": null,
+        "poll_interval_secs": 60,
+        "rest_endpoints": [],
+        "ws_streams": [],
+        "brokerage_session": {
+          "channel": "tws/v228",
+          "max_depth_subs": 3,
+          "max_top_subs": 95,
+          "market_data_type": 1,
+          "account_summary_tags": "AvailableFunds,TotalCashValue,NetLiquidation,BuyingPower",
+          "execution_lookback_days": 7,
+          "refresh_interval_secs": 60,
+          "discovery_queries": [
+            {
+              "symbol": "FF",
+              "sec_type": "OPT",
+              "exchange": "FORECASTX",
+              "currency": "USD",
+              "right": "C",
+              "expand_options": false,
+              "canonical_suffix_filter": "_YES",
+              "subscribe_depth": true,
+              "subscribe_top": true,
+              "whatif_preview": true,
+              "whatif_bag_spread": false
+            },
+            {
+              "symbol": "CPIY",
+              "sec_type": "OPT",
+              "exchange": "FORECASTX",
+              "currency": "USD",
+              "right": "C",
+              "expand_options": false,
+              "canonical_suffix_filter": "_YES",
+              "subscribe_depth": true,
+              "subscribe_top": true,
+              "whatif_preview": false,
+              "whatif_bag_spread": false
+            },
+            {
+              "symbol": "UNR",
+              "sec_type": "OPT",
+              "exchange": "FORECASTX",
+              "currency": "USD",
+              "right": "C",
+              "expand_options": false,
+              "canonical_suffix_filter": "_YES",
+              "subscribe_depth": false,
+              "subscribe_top": true,
+              "whatif_preview": false,
+              "whatif_bag_spread": false
+            },
+            {
+              "symbol": "PREMP",
+              "sec_type": "OPT",
+              "exchange": "FORECASTX",
+              "currency": "USD",
+              "right": "C",
+              "expand_options": false,
+              "canonical_suffix_filter": "_YES",
+              "subscribe_depth": false,
+              "subscribe_top": true,
+              "whatif_preview": false,
+              "whatif_bag_spread": false
+            },
+            {
+              "symbol": "ECNFP",
+              "sec_type": "OPT",
+              "exchange": "CME",
+              "currency": "USD",
+              "right": "C",
+              "expand_options": false,
+              "canonical_suffix_filter": null,
+              "subscribe_depth": false,
+              "subscribe_top": true,
+              "whatif_preview": true,
+              "whatif_bag_spread": false
+            },
+            {
+              "symbol": "ECBT",
+              "sec_type": "OPT",
+              "exchange": "CME",
+              "currency": "USD",
+              "right": "C",
+              "expand_options": false,
+              "canonical_suffix_filter": null,
+              "subscribe_depth": false,
+              "subscribe_top": true,
+              "whatif_preview": false,
+              "whatif_bag_spread": false
+            },
+            {
+              "symbol": "ECNQ",
+              "sec_type": "OPT",
+              "exchange": "CME",
+              "currency": "USD",
+              "right": "C",
+              "expand_options": false,
+              "canonical_suffix_filter": null,
+              "subscribe_depth": false,
+              "subscribe_top": true,
+              "whatif_preview": false,
+              "whatif_bag_spread": false
+            },
+            {
+              "symbol": "XSP",
+              "sec_type": "IND",
+              "exchange": "CBOE",
+              "currency": "USD",
+              "right": null,
+              "expand_options": true,
+              "canonical_suffix_filter": null,
+              "subscribe_depth": false,
+              "subscribe_top": true,
+              "whatif_preview": false,
+              "whatif_bag_spread": true
+            },
+            {
+              "symbol": "CFBTC",
+              "sec_type": "OPT",
+              "exchange": "FORECASTX",
+              "currency": "USD",
+              "right": "C",
+              "expand_options": false,
+              "canonical_suffix_filter": "_YES",
+              "subscribe_depth": true,
+              "subscribe_top": true,
+              "whatif_preview": true,
+              "whatif_bag_spread": false
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ibkr.flex_cash_posting",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "ibkr_tws_accounts_summary",
+          "sha256": "775a989559b798e8798e2376a9c84eca8f8162bab111de8fd6f1e264eee1764e",
+          "file": "sources/775a989559b798e8798e2376a9c84eca8f8162bab111de8fd6f1e264eee1764e.md",
+          "from": "Total cash balance recognized at the time of trade + futures PNL",
+          "through": "Cash recognized at the time of settlement"
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "why": "Each IBKR Flex statement cash transaction, execution cash flow, transfer, or interest accrual posts its signed currency amount.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "flex_cash_posting",
+        "inputs": [
+          "instructed_amount"
+        ],
+        "expression": {
+          "input": "instructed_amount"
+        }
+      }
+    }
+  ]
+}

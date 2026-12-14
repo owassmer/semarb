@@ -1,0 +1,3620 @@
+{
+  "schema_version": 1,
+  "origin": "ibkr-public",
+  "readers": {
+    "rest/prediction/catalog:{url..}": "ibkr-public.catalog_index",
+    "rest/prediction/contract/list:FORECASTX:{product}": "ibkr-public.contract_list"
+  },
+  "public": {
+    "frames": [
+      "rest/prediction/catalog:{url..}",
+      "rest/prediction/contract/list:FORECASTX:{product}"
+    ],
+    "envelopes": {}
+  },
+  "terms": [
+    {
+      "id": "ibkr-public.rate_quota",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "ibkr_public_marketing",
+          "sha256": "3a3e7f3cace2545b02452fab48df20546015ee25436946084630b7e63e9dc61b",
+          "file": "sources/3a3e7f3cace2545b02452fab48df20546015ee25436946084630b7e63e9dc61b.json",
+          "from": "{\"contracts\":[",
+          "through": "\"product_name\":"
+        },
+        {
+          "doc_key": "ibkr_public_search",
+          "sha256": "c4e707286654f3addfd73a586e624457b896c8920e64f1bebe8ac2244f1c517c",
+          "file": "sources/c4e707286654f3addfd73a586e624457b896c8920e64f1bebe8ac2244f1c517c.json",
+          "from": "\"complex_products\":[",
+          "through": "\"strike_count\":"
+        },
+        {
+          "doc_key": "ibkr_public_contracts",
+          "sha256": "a8675efa6fb939fc283a8066cb43b40cdb87532691ff3c9364f48caff7c080e0",
+          "file": "sources/a8675efa6fb939fc283a8066cb43b40cdb87532691ff3c9364f48caff7c080e0.json",
+          "from": "\"complex_contracts\":[",
+          "through": "\"last_trade_time\":"
+        }
+      ],
+      "why": "Local public calendar pacing only, not a broker grant or an account limit.",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "rate_quota",
+        "permits_per_sec": 2,
+        "burst": 1,
+        "cancel_reserve": 0,
+        "default_backoff_ms": 2000
+      }
+    },
+    {
+      "id": "ibkr-public.feed_manifest",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "ibkr_public_marketing",
+          "sha256": "3a3e7f3cace2545b02452fab48df20546015ee25436946084630b7e63e9dc61b",
+          "file": "sources/3a3e7f3cace2545b02452fab48df20546015ee25436946084630b7e63e9dc61b.json",
+          "from": "{\"contracts\":[",
+          "through": "\"product_name\":"
+        },
+        {
+          "doc_key": "ibkr_public_search",
+          "sha256": "c4e707286654f3addfd73a586e624457b896c8920e64f1bebe8ac2244f1c517c",
+          "file": "sources/c4e707286654f3addfd73a586e624457b896c8920e64f1bebe8ac2244f1c517c.json",
+          "from": "\"complex_products\":[",
+          "through": "\"strike_count\":"
+        },
+        {
+          "doc_key": "ibkr_public_contracts",
+          "sha256": "a8675efa6fb939fc283a8066cb43b40cdb87532691ff3c9364f48caff7c080e0",
+          "file": "sources/a8675efa6fb939fc283a8066cb43b40cdb87532691ff3c9364f48caff7c080e0.json",
+          "from": "\"complex_contracts\":[",
+          "through": "\"last_trade_time\":"
+        }
+      ],
+      "why": "Retain the broker public product indexes and walk their native components. Observed product locators are additional roots, not a closed universe. No marketing prices or merged quotes enter the native book.",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "feed_manifest",
+        "rest_host": null,
+        "public_rest_host": "www.interactivebrokers.com",
+        "poll_interval_secs": 1,
+        "rest_endpoints": [
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=New%20Home%20Sales",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/marketing",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:573166959",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=573166959&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:582530260",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=582530260&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:658663562",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=658663562&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:658663579",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=658663579&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:712856687",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=712856687&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:712856692",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=712856692&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:712856702",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=712856702&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:712856725",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=712856725&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:712856735",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=712856735&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:723432952",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=723432952&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:723434356",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=723434356&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:725452873",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=725452873&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:725452888",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=725452888&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:725452907",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=725452907&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:726203925",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=726203925&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:726203942",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=726203942&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:726203948",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=726203948&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:727520257",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=727520257&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:727520272",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=727520272&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:727981265",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=727981265&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:732764726",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=732764726&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:732764732",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=732764732&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:745923967",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=745923967&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:745923973",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=745923973&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:745923983",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=745923983&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:751047542",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=751047542&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:751047548",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=751047548&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:752108863",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=752108863&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:752108871",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=752108871&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:758853987",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=758853987&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:772194420",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=772194420&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:773080468",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=773080468&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:773080478",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=773080478&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:773080487",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=773080487&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:776339247",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=776339247&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:776339252",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=776339252&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:781673003",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=781673003&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:781673008",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=781673008&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:782972571",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=782972571&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:782972574",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=782972574&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:783895016",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=783895016&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:786030237",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=786030237&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:787272478",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=787272478&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:788713834",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=788713834&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:788713841",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=788713841&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:788713857",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=788713857&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:791099724",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=791099724&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:791099735",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=791099735&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:791099758",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=791099758&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:791099796",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=791099796&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:791099806",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=791099806&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:794909274",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=794909274&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:796080000",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=796080000&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:798491025",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=798491025&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:800591714",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=800591714&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:802470043",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=802470043&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:804725709",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=804725709&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:806002108",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=806002108&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:806285275",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=806285275&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:808613970",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=808613970&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:808613976",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=808613976&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:808613985",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=808613985&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:808613995",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=808613995&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:808614000",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=808614000&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:813720015",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=813720015&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:813720020",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=813720020&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:813720030",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=813720030&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:815813257",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=815813257&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:816868671",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=816868671&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:819396937",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=819396937&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:831071937",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=831071937&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:831071962",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=831071962&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:831071971",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=831071971&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:831071977",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=831071977&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:831072003",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=831072003&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:831072018",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=831072018&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:831072024",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=831072024&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:831072048",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=831072048&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:831072089",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=831072089&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:831072106",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=831072106&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:831072113",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=831072113&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:831072163",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=831072163&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:831072178",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=831072178&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:831072192",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=831072192&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:831072202",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=831072202&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:831072209",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=831072209&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:831072219",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=831072219&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:831072226",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=831072226&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:831072249",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=831072249&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:831072265",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=831072265&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:831072280",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=831072280&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:831072289",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=831072289&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:831072304",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=831072304&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:831072328",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=831072328&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:831072362",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=831072362&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:831072369",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=831072369&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:831072379",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=831072379&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:831072385",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=831072385&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:832451484",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=832451484&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:841510382",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=841510382&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:843873802",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=843873802&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:845634812",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=845634812&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:845634823",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=845634823&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:845634829",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=845634829&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:845634838",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=845634838&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:845634844",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=845634844&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:845634853",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=845634853&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:845634863",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=845634863&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:845634868",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=845634868&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:845634878",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=845634878&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:845634886",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=845634886&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:848765479",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=848765479&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:848765877",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=848765877&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:848767966",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=848767966&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:850023001",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=850023001&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:850023008",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=850023008&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:850023035",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=850023035&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:850321165",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=850321165&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:851184529",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=851184529&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:851184539",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=851184539&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:851184577",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=851184577&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:851524353",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=851524353&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:851524363",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=851524363&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:851808894",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=851808894&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:851808900",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=851808900&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:851808910",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=851808910&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:851808917",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=851808917&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:851808927",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=851808927&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:851808934",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=851808934&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:851808951",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=851808951&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:851808957",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=851808957&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:851808965",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=851808965&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:851808975",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=851808975&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:851816037",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=851816037&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:853047310",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=853047310&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:853047317",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=853047317&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:853047327",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=853047327&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:853400751",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=853400751&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:853400766",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=853400766&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:853400774",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=853400774&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:853400780",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=853400780&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:853400791",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=853400791&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:853400797",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=853400797&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:853400804",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=853400804&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:853400814",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=853400814&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:853400821",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=853400821&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:854083867",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=854083867&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:854083874",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=854083874&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:854083891",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=854083891&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:854083897",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=854083897&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:854083920",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=854083920&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:854083930",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=854083930&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:854925879",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=854925879&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:854925885",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=854925885&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:854925893",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=854925893&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:854925908",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=854925908&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:854925918",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=854925918&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:854925933",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=854925933&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:854925942",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=854925942&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:854925948",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=854925948&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:854925958",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=854925958&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:854925964",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=854925964&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:854925975",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=854925975&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:854925981",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=854925981&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:854925988",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=854925988&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:854925998",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=854925998&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:854926005",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=854926005&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:854926015",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=854926015&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:854926023",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=854926023&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:854926029",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=854926029&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:854926038",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=854926038&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:854926044",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=854926044&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:854926053",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=854926053&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:854926063",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=854926063&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:860825105",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=860825105&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:860825115",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=860825115&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:860934986",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=860934986&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:866500901",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=866500901&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:877307280",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=877307280&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:879591668",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=879591668&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:882758857",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=882758857&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:895511887",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=895511887&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:899378177",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=899378177&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:899378187",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=899378187&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:899378192",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=899378192&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:901308106",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=901308106&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:901309508",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=901309508&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:902544362",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=902544362&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:916539158",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=916539158&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:927345029",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=927345029&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:927345039",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=927345039&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:928521415",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=928521415&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:928521421",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=928521421&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:928524447",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=928524447&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/contract/list:FORECASTX:928524454",
+            "path": "/tws.proxy/public/forecasttrader/prediction/contract/list?conid=928524454&exchange=FORECASTX",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Annual%20Global%20Temperature%20Thresh",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Any%20FOMC%20Members%20Dissent",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Atlanta%20CPI",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Australia%20GDP",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Baltic%20Dry%20Index%20Value",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Best%20AI%20Base%20Model",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Bitcoin%20Highest%20Price",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Bitcoin%20Lowest%20Price",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Bitcoin%20Price",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Bitcoin%20to%20Exceed%20%24100%2C000",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Bitcoin%20to%20Exceed%20%24125%2C000",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Bitcoin%20to%20Exceed%20%24150%2C000",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Bitcoin%20to%20Exceed%20%2475%2C000",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Bitcoin%20to%20Fall%20Below%20%2450%2C000",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Bitcoin%20vs.%20Gold",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Brent%20Crude%20Oil%20Price",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=California%20GDP",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Canada%20Consumer%20Price%20Index",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Canada%20New%20Housing%20Price%20Index",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Canada%20Overnight%20Rate",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Canada%20Real%20GDP",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Canada%20Recession",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Canada%20Unemployment%20Rate",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Canadian%20Dollar%20to%20US%20Dollar%20Exc",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Chicago%20Average%20Monthly%20Temperat",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Chicago%20CPI",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Chicago%20Mayoral%20General%20Election",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Company%20Added%20to%20S%26P%20500",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Consumer%20Price%20Index%20of%20Germany",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Consumer%20Price%20Index%20of%20India",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Consumer%20Price%20Index%20of%20Japan",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Consumer%20Price%20Index%20of%20Spain",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Copper%20Price",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Daily%20High%20Temperature%20in%20Atlant",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Daily%20High%20Temperature%20in%20Austin",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Daily%20High%20Temperature%20in%20Boston",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Daily%20High%20Temperature%20in%20Charlo",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Daily%20High%20Temperature%20in%20Chicag",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Daily%20High%20Temperature%20in%20Dallas",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Daily%20High%20Temperature%20in%20Detroi",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Daily%20High%20Temperature%20in%20Housto",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Daily%20High%20Temperature%20in%20Jackso",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Daily%20High%20Temperature%20in%20Las%20Ve",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Daily%20High%20Temperature%20in%20Los%20An",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Daily%20High%20Temperature%20in%20Miami",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Daily%20High%20Temperature%20in%20Minnea",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Daily%20High%20Temperature%20in%20Nashvi",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Daily%20High%20Temperature%20in%20New%20Yo",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Daily%20High%20Temperature%20in%20Oklaho",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Daily%20High%20Temperature%20in%20Philad",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Daily%20High%20Temperature%20in%20Phoeni",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Daily%20High%20Temperature%20in%20San%20An",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Daily%20High%20Temperature%20in%20San%20Fr",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Daily%20High%20Temperature%20in%20Seattl",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Daily%20High%20Temperature%20in%20Washin",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Daily%20Low%20Temperature%20in%20Atlanta",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Daily%20Low%20Temperature%20in%20Austin",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Daily%20Low%20Temperature%20in%20Boston",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Daily%20Low%20Temperature%20in%20Charlot",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Daily%20Low%20Temperature%20in%20Chicago",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Daily%20Low%20Temperature%20in%20Dallas",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Daily%20Low%20Temperature%20in%20Detroit",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Daily%20Low%20Temperature%20in%20Houston",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Daily%20Low%20Temperature%20in%20Jackson",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Daily%20Low%20Temperature%20in%20Las%20Veg",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Daily%20Low%20Temperature%20in%20Los%20Ang",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Daily%20Low%20Temperature%20in%20Miami",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Daily%20Low%20Temperature%20in%20Minneap",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Daily%20Low%20Temperature%20in%20Nashvil",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Daily%20Low%20Temperature%20in%20New%20Yor",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Daily%20Low%20Temperature%20in%20Oklahom",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Daily%20Low%20Temperature%20in%20Philade",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Daily%20Low%20Temperature%20in%20Phoenix",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Daily%20Low%20Temperature%20in%20San%20Ant",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Daily%20Low%20Temperature%20in%20San%20Fra",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Daily%20Low%20Temperature%20in%20Seattle",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Daily%20Low%20Temperature%20in%20Washing",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Detroit%20CPI",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Directional%20Change%20in%20US%20Home%20Pr",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Dogecoin%20Highest%20Price",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Dogecoin%20Lowest%20Price",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=DoorDash%20Orders",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Dow%20Futures%20Price",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=EU%20AI%20Act%20Enforcement",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Ethereum%20Highest%20Price",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Ethereum%20Lowest%20Price",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Ethereum%20Price",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Euro%20to%20US%20Dollar%20Exchange%20Rate",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Eurozone%20Real%20GDP",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Eurozone%20Unemployment%20Rate",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Farmers%20Egg%20Price%20Change",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Fed%20Decision",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Fed%20Decision%20Combo",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Federal%20Legalization%20Decision",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Federal%20Race%20Outcomes",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Florida%20GDP",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Frankfurt%20Daily%20Temperature%20High",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Georgia%20GDP",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Germany%20GDP",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Global%20Carbon%20Dioxide%20Emissions",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Global%20Crop%20Yield%20Rice",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Global%20Sea%20Level",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Global%20Temperature",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Gold%20Price",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Hong%20Kong%20Real%20GDP",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Hormuz%20Normalization%20Impact%20on%20U",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Illinois%20GDP",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Inflation%20Compared%20to%20Last%20Month",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Japan%20GDP",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=LA-05%20General%20Election",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=LA-06%20General%20Election",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Los%20Angeles%20Average%20Monthly%20Temp",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Los%20Angeles%20CPI",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Median%20New%20Home%20Sales%20Price",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Midwestern%20US%20CPI",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Monthly%20Average%20Global%20Temperatu",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Monthly%20Average%20United%20States%20Te",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Monthly%20CPI%20Change",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Monthly%20Global%20Temperature%20Thres",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Montreal%20Daily%20Temperature%20High",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=NYC%20Average%20Monthly%20Temperature",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Nasdaq%20100%20Futures%20Price",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=New%20Jersey%20GDP",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=New%20York%20CPI",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=New%20York%20City%20Rent%20Price%20Change",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=New%20York%20GDP",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Next%20Fed%20Cut",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Northeastern%20US%20CPI",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Number%20of%20Dissenting%20FOMC%20Member",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Number%20of%20Fed%20Rate%20Cuts",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Ohio%20GDP",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Paris%20Daily%20Temperature%20High",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Pennsylvania%20GDP",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Percentage%20Change%20in%20US%20Home%20Pri",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Philadelphia%20CPI",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Pound%20Sterling%20to%20US%20Dollar%20Exch",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Presidential%20Declaration",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Presidential%20Nomination%20for%20Fed%20",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Reserve%20Bank%20of%20Australia%20Decisi",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=S%26P%20500%20Futures%20Price",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=S%26P%20500%20Materials%20Revenue",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Seattle%20CPI",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Senate%20Majority%20Impact%20on%20S%26P%2050",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Senate%20Majority%20Impact%20on%20US%20Rec",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Silver%20Price",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Singapore%20Consumer%20Price%20Index",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Singapore%20Daily%20Temperature%20High",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Singapore%20Real%20GDP",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Social%20Security%20Retirement%20Age",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Solana%20Highest%20Price",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Solana%20Lowest%20Price",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Solana%20Price",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Southern%20US%20CPI",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Sovereignty%20Transfer%20of%20Alberta",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Sovereignty%20Transfer%20of%20Canada",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Sovereignty%20Transfer%20of%20Greenlan",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Sovereignty%20Transfer%20of%20Panama",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Sydney%20Daily%20Temperature%20High",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Texas%20GDP",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Tokyo%20Daily%20Temperature%20High",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Top%20Overall%20College",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Toronto%20Daily%20Temperature%20High",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=US%2015%20Year%20Mortgage%20Rate",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=US%2030%20Year%20Mortgage%20Rate",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=US%20Building%20Permits%20Initial",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=US%20Consumer%20Confidence%20Index",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=US%20Consumer%20Price%20Index%20Yearly",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=US%20Core%20CPI",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=US%20Debt%20Ceiling",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=US%20Dollar%20to%20Hong%20Kong%20Dollar%20Ex",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=US%20Dollar%20to%20Japanese%20Yen%20Exchan",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=US%20Fed%20Funds%20Target%20Rate",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=US%20Gasoline%20Prices",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=US%20Housing%20Starts",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=US%20Oil%20Production",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=US%20Payroll%20Employment",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=US%20Presidential%20Candidate%20Democr",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=US%20Presidential%20Candidate%20Republ",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=US%20Presidential%20Election",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=US%20Presidential%20Party",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=US%20Real%20GDP",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=US%20Recession",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=US%20Tariffs%20Enacted%20Via%20Executive",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=US%20Temperature",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=US%20Top%20Marginal%20Income%20Tax",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=US%20Unemployment%20Rate",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Unemployment%20Rate%20Impact%20on%20US%20R",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=WTI%20Crude%20Oil%20Price",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Washington%20GDP",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Weekly%20Economic%20Index",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=Western%20US%20CPI",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=XRP%20Highest%20Price",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=XRP%20Lowest%20Price",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          },
+          {
+            "channel": "rest/prediction/catalog",
+            "path": "/tws.proxy/public/forecasttrader/prediction/product/search?prefix=XRP%20Price",
+            "host_kind": "public",
+            "pagination": {
+              "kind": "single"
+            },
+            "priority": "live_discovery"
+          }
+        ],
+        "ws_streams": [],
+        "brokerage_session": null,
+        "governing_roots": []
+      }
+    }
+  ]
+}

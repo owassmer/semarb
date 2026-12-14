@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "origin": "issuer_document",
+  "readers": {
+    "https:{url..}": "issuer.document"
+  },
+  "public": {
+    "frames": [
+      "https:{url..}"
+    ],
+    "envelopes": {}
+  },
+  "terms": []
+}

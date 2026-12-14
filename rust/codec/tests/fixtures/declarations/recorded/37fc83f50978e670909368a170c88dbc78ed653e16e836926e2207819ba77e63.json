@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "origin": "governing-document",
+  "readers": {
+    "{document}": "bundle.document",
+    "archive-manifest/{digest}": "bundle.document"
+  },
+  "public": {
+    "frames": [],
+    "envelopes": {},
+    "bundle": [
+      "archive-manifest/{digest}",
+      "{document}"
+    ]
+  },
+  "terms": []
+}

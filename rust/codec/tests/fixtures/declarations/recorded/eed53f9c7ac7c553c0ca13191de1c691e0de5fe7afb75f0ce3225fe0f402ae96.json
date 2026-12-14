@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "origin": "issuer",
+  "readers": {
+    "http/governing": "issuer.envelope",
+    "https:{url..}": "issuer.digest"
+  },
+  "public": {
+    "frames": [
+      "http/governing",
+      "https:{url..}"
+    ],
+    "envelopes": {}
+  },
+  "terms": []
+}

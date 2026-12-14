@@ -1,0 +1,87 @@
+{
+  "schema_version": 1,
+  "origin": "twc",
+  "readers": {
+    "http/governing_root": "governing.root_summary"
+  },
+  "public": {
+    "frames": [
+      "http/governing_root"
+    ],
+    "envelopes": {}
+  },
+  "terms": [
+    {
+      "id": "twc.rate_quota",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "twc_climate_primary",
+          "sha256": "fdaac34e03f60aaeefd3e3f0721700e4db052636f2c9217bc1183cfb7ff5239e",
+          "file": "sources/fdaac34e03f60aaeefd3e3f0721700e4db052636f2c9217bc1183cfb7ff5239e.json",
+          "from": "\"date\":\"2026-10-31\"",
+          "through": "\"results\":["
+        }
+      ],
+      "why": "One shared polite read per second for the climate portal. This is a local limit, not an entitlement.",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "rate_quota",
+        "permits_per_sec": 1,
+        "burst": 1,
+        "cancel_reserve": 0,
+        "default_backoff_ms": 1000
+      }
+    },
+    {
+      "id": "twc.feed_manifest",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "twc_climate_primary",
+          "sha256": "fdaac34e03f60aaeefd3e3f0721700e4db052636f2c9217bc1183cfb7ff5239e",
+          "file": "sources/fdaac34e03f60aaeefd3e3f0721700e4db052636f2c9217bc1183cfb7ff5239e.json",
+          "from": "\"date\":\"2026-10-31\"",
+          "through": "\"results\":["
+        }
+      ],
+      "why": "Retrieve original published daily climate reports for every station and report status. Start the backfill at the earliest locally witnessed report label, not an assertion of external archive inception. UTC enumerates request labels, not the observation timezone.",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "feed_manifest",
+        "rest_host": null,
+        "public_rest_host": null,
+        "poll_interval_secs": 60,
+        "rest_endpoints": [],
+        "ws_streams": [],
+        "brokerage_session": null,
+        "governing_roots": [
+          {
+            "name": "domestic_daily",
+            "kind": "daily_documents",
+            "url_template": "https://weather.com/kalshi/api/climate/primary?date={date}",
+            "first_unix_day": 20757,
+            "every_n_cycles": 1,
+            "min_interval_ms": 1000
+          },
+          {
+            "name": "international_daily",
+            "kind": "daily_documents",
+            "url_template": "https://weather.com/kalshi/api/climate/international?date={date}",
+            "first_unix_day": 20757,
+            "every_n_cycles": 1,
+            "min_interval_ms": 1000
+          }
+        ]
+      }
+    }
+  ]
+}

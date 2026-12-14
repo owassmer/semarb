@@ -1,0 +1,162 @@
+{
+  "schema_version": 1,
+  "origin": "cftc",
+  "terms": [
+    {
+      "id": "cftc.rate_quota",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "cftc_industry_filings_index",
+          "sha256": "76df3f78ae818c6b236bf5251ae2e4783e90cb784dfa21fd9f6313bba9bd93c9",
+          "file": "sources/76df3f78ae818c6b236bf5251ae2e4783e90cb784dfa21fd9f6313bba9bd93c9.html",
+          "from": "The Industry Filings search tool provides access to information about, and submissions by, trading and clearing organizations",
+          "through": "Commission Orders and Other Actions"
+        }
+      ],
+      "why": "Polite host-wide request budget (1 req/s, burst 2, 15 s backoff) shared across all five CFTC Industry Filings indexes and attachment downloads on www.cftc.gov (measured live limit ~100 req/min).",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "rate_quota",
+        "permits_per_sec": 1,
+        "burst": 2,
+        "cancel_reserve": 0,
+        "default_backoff_ms": 15000
+      }
+    },
+    {
+      "id": "cftc.feed_manifest",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "cftc_industry_filings_index",
+          "sha256": "76df3f78ae818c6b236bf5251ae2e4783e90cb784dfa21fd9f6313bba9bd93c9",
+          "file": "sources/76df3f78ae818c6b236bf5251ae2e4783e90cb784dfa21fd9f6313bba9bd93c9.html",
+          "from": "/IndustryOversight/IndustryFilings/ClearingOrganizationRules",
+          "through": "/IndustryOversight/IndustryFilings/CommissionOrdersandOtherActions"
+        }
+      ],
+      "why": "Declarative CFTC Industry Filings archive roots covering all US DCM products & rules (51 DCMs incl. KEX, QCEX, FEX, CME, CBOT, NYMEX, COMEX, CDE, COIN, CDNA, LEX, REX, ROTHDCM, GMNI), DCO clearing rules & products, and Commission §40.11 review/stay/void orders with ordered revision tracking and full referring-page provenance.",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "feed_manifest",
+        "rest_host": null,
+        "public_rest_host": null,
+        "poll_interval_secs": 60,
+        "rest_endpoints": [],
+        "ws_streams": [],
+        "brokerage_session": null,
+        "governing_roots": [
+          {
+            "name": "commission_orders",
+            "kind": "html_index",
+            "index_url": "https://www.cftc.gov/IndustryOversight/IndustryFilings/CommissionOrdersandOtherActions",
+            "allowed_hosts": ["www.cftc.gov"],
+            "allowed_path_prefixes": [
+              "/IndustryOversight/IndustryFilings/CommissionOrdersandOtherActions",
+              "/filings/",
+              "/media/",
+              "/sites/default/files/"
+            ],
+            "attachment_path_prefixes": [
+              "/filings/",
+              "/media/",
+              "/sites/default/files/"
+            ],
+            "max_depth": 1,
+            "every_n_cycles": 360,
+            "min_interval_ms": 1000
+          },
+          {
+            "name": "dco_products",
+            "kind": "html_index",
+            "index_url": "https://www.cftc.gov/IndustryOversight/IndustryFilings/ClearingOrganizationProducts",
+            "allowed_hosts": ["www.cftc.gov"],
+            "allowed_path_prefixes": [
+              "/IndustryOversight/IndustryFilings/ClearingOrganizationProducts",
+              "/filings/",
+              "/media/",
+              "/sites/default/files/"
+            ],
+            "attachment_path_prefixes": [
+              "/filings/",
+              "/media/",
+              "/sites/default/files/"
+            ],
+            "max_depth": 1,
+            "every_n_cycles": 360,
+            "min_interval_ms": 1000
+          },
+          {
+            "name": "dco_rules",
+            "kind": "html_index",
+            "index_url": "https://www.cftc.gov/IndustryOversight/IndustryFilings/ClearingOrganizationRules",
+            "allowed_hosts": ["www.cftc.gov"],
+            "allowed_path_prefixes": [
+              "/IndustryOversight/IndustryFilings/ClearingOrganizationRules",
+              "/filings/",
+              "/media/",
+              "/sites/default/files/"
+            ],
+            "attachment_path_prefixes": [
+              "/filings/",
+              "/media/",
+              "/sites/default/files/"
+            ],
+            "max_depth": 1,
+            "every_n_cycles": 360,
+            "min_interval_ms": 1000
+          },
+          {
+            "name": "dcm_rules",
+            "kind": "html_index",
+            "index_url": "https://www.cftc.gov/IndustryOversight/IndustryFilings/TradingOrganizationRules",
+            "allowed_hosts": ["www.cftc.gov"],
+            "allowed_path_prefixes": [
+              "/IndustryOversight/IndustryFilings/TradingOrganizationRules",
+              "/filings/",
+              "/media/",
+              "/sites/default/files/"
+            ],
+            "attachment_path_prefixes": [
+              "/filings/",
+              "/media/",
+              "/sites/default/files/"
+            ],
+            "max_depth": 1,
+            "every_n_cycles": 360,
+            "min_interval_ms": 1000
+          },
+          {
+            "name": "dcm_products",
+            "kind": "html_index",
+            "index_url": "https://www.cftc.gov/IndustryOversight/IndustryFilings/TradingOrganizationProducts",
+            "allowed_hosts": ["www.cftc.gov"],
+            "allowed_path_prefixes": [
+              "/IndustryOversight/IndustryFilings/TradingOrganizationProducts",
+              "/filings/",
+              "/media/",
+              "/sites/default/files/"
+            ],
+            "attachment_path_prefixes": [
+              "/filings/",
+              "/media/",
+              "/sites/default/files/"
+            ],
+            "max_depth": 1,
+            "every_n_cycles": 360,
+            "min_interval_ms": 1000
+          }
+        ]
+      }
+    }
+  ]
+}

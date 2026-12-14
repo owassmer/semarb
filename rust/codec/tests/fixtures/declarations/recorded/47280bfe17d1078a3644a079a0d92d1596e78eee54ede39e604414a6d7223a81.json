@@ -1,0 +1,81 @@
+{
+  "schema_version": 1,
+  "origin": "nws",
+  "readers": {
+    "http/governing_root": "governing.root_summary"
+  },
+  "public": {
+    "frames": [
+      "http/governing_root"
+    ],
+    "envelopes": {}
+  },
+  "terms": [
+    {
+      "id": "nws.rate_quota",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "nws_api_openapi",
+          "sha256": "ae478b69cdac6449e3b834dca636300f830dde552ac6abc180b1d5e82e2f1d35",
+          "file": "sources/ae478b69cdac6449e3b834dca636300f830dde552ac6abc180b1d5e82e2f1d35.json",
+          "from": "Returns a list of text products of a given type for a given issuance location",
+          "through": "\"operationId\":\"products_type_location\""
+        }
+      ],
+      "why": "Local per-publisher pacing for public text product reads. Not an assertion of server entitlement.",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "rate_quota",
+        "permits_per_sec": 1,
+        "burst": 1,
+        "cancel_reserve": 0,
+        "default_backoff_ms": 1000
+      }
+    },
+    {
+      "id": "nws.feed_manifest",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "nws_api_openapi",
+          "sha256": "ae478b69cdac6449e3b834dca636300f830dde552ac6abc180b1d5e82e2f1d35",
+          "file": "sources/ae478b69cdac6449e3b834dca636300f830dde552ac6abc180b1d5e82e2f1d35.json",
+          "from": "Returns a list of text products of a given type for a given issuance location",
+          "through": "\"operationId\":\"products_type_location\""
+        }
+      ],
+      "why": "Retain original issuer text products and the complete listing index for the Central Park CLI. Product ids are links supplied by the publisher, not derived from guessed dates.",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "feed_manifest",
+        "rest_host": null,
+        "public_rest_host": null,
+        "poll_interval_secs": 60,
+        "rest_endpoints": [],
+        "ws_streams": [],
+        "brokerage_session": null,
+        "governing_roots": [
+          {
+            "name": "clinyc",
+            "kind": "json_index",
+            "index_url": "https://api.weather.gov/products/types/CLI/locations/NYC",
+            "entries": "/@graph",
+            "link": "/@id",
+            "document_prefix": "https://api.weather.gov/products/",
+            "every_n_cycles": 1,
+            "min_interval_ms": 1000
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -15,6 +15,7 @@ mod native_currency;
 mod okx_messages;
 mod pmus_market_types;
 mod polymarket_intl_messages;
+mod recorded_declarations;
 mod relays;
 mod source_documents;
 mod statement;

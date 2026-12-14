@@ -1,0 +1,501 @@
+{
+  "schema_version": 1,
+  "origin": "ibkr",
+  "terms": [
+    {
+      "id": "ibkr.forecastex_taker_fee",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "forecastex_faq_html",
+          "sha256": "a0a5373ead9857c309361ec153e1d51463df5d6eac3592cf6d78cbc21f5df5b5",
+          "file": "sources/a0a5373ead9857c309361ec153e1d51463df5d6eac3592cf6d78cbc21f5df5b5.html",
+          "from": "ForecastEx uses a simple, explicit transaction fee: $0.01 per contract, charged to each side at execution.",
+          "through": "ForecastEx uses a simple, explicit transaction fee: $0.01 per contract, charged to each side at execution."
+        },
+        {
+          "doc_key": "ibkr_commissions_fees",
+          "sha256": "ac0c23fd0bf22afb45535d70be9f1257a573e19863bbf8355527665839677bc3",
+          "file": "sources/ac0c23fd0bf22afb45535d70be9f1257a573e19863bbf8355527665839677bc3.html",
+          "from": "Prediction Markets Commissions",
+          "through": "USD 0.01</span> per contract"
+        }
+      ],
+      "why": "ForecastEx event contracts traded through IBKR charge a flat $0.01 per contract execution fee on each side (verified against live Paper DUR416015 whatIfOrder commissionAndFees=$0.10 on 10 CFBTC contracts).",
+      "scope": {
+        "role": "taker",
+        "when": [
+          { "term": "exchange", "in": ["FORECASTX"] }
+        ]
+      },
+      "rule": {
+        "kind": "fee_formula",
+        "formula": "per_contract",
+        "rate": { "source": "const", "value": "0.01" },
+        "rounding": "up",
+        "quantum": "0.01"
+      }
+    },
+    {
+      "id": "ibkr.forecastex_maker_fee",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "forecastex_faq_html",
+          "sha256": "a0a5373ead9857c309361ec153e1d51463df5d6eac3592cf6d78cbc21f5df5b5",
+          "file": "sources/a0a5373ead9857c309361ec153e1d51463df5d6eac3592cf6d78cbc21f5df5b5.html",
+          "from": "ForecastEx uses a simple, explicit transaction fee: $0.01 per contract, charged to each side at execution.",
+          "through": "ForecastEx uses a simple, explicit transaction fee: $0.01 per contract, charged to each side at execution."
+        }
+      ],
+      "why": "ForecastEx charges the same $0.01 per contract fee to each side at execution (both liquidity-adding and liquidity-taking bids).",
+      "scope": {
+        "role": "maker",
+        "when": [
+          { "term": "exchange", "in": ["FORECASTX"] }
+        ]
+      },
+      "rule": {
+        "kind": "fee_formula",
+        "formula": "per_contract",
+        "rate": { "source": "const", "value": "0.01" },
+        "rounding": "up",
+        "quantum": "0.01"
+      }
+    },
+    {
+      "id": "ibkr.order_fee_fold",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "forecastex_faq_html",
+          "sha256": "a0a5373ead9857c309361ec153e1d51463df5d6eac3592cf6d78cbc21f5df5b5",
+          "file": "sources/a0a5373ead9857c309361ec153e1d51463df5d6eac3592cf6d78cbc21f5df5b5.html",
+          "from": "ForecastEx uses a simple, explicit transaction fee: $0.01 per contract, charged to each side at execution.",
+          "through": "ForecastEx uses a simple, explicit transaction fee: $0.01 per contract, charged to each side at execution."
+        },
+        {
+          "doc_key": "ibkr_twsapi_1053_01_proto_Execution",
+          "sha256": "23c892542aba3c3548cfb8fc5dcf3a5b8a18db6295f3b8a253c03fad6673408b",
+          "file": "sources/23c892542aba3c3548cfb8fc5dcf3a5b8a18db6295f3b8a253c03fad6673408b.proto",
+          "from": "Each partial fill has a separate ExecId.",
+          "through": "Each partial fill has a separate ExecId."
+        }
+      ],
+      "why": "IBKR reports commissions per execution (`CommissionAndFeesReport` keyed by `execId`) and ForecastEx charges its $0.01/contract fee independently on each execution.",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "order_fee_fold",
+        "mode": "per_fill"
+      }
+    },
+    {
+      "id": "ibkr.balance_precision",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "forecastex_rulebook_pdf",
+          "sha256": "0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a",
+          "file": "sources/0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a.pdf",
+          "from": "(h) The minimum Bid increment for each Forecast Contract is $0.01.",
+          "through": "(h) The minimum Bid increment for each Forecast Contract is $0.01."
+        }
+      ],
+      "why": "USD cash postings for IBKR ForecastEx contracts settle and debit in whole cents ($0.01, verified against live AccountSummary $59.00 and whatIfOrder equityWithLoanChange -$5.10).",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "balance_precision",
+        "asset": "USD",
+        "quantum": "0.01"
+      }
+    },
+    {
+      "id": "ibkr.forecastex_least_fill",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "forecastex_rulebook_pdf",
+          "sha256": "0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a",
+          "file": "sources/0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a.pdf",
+          "from": "(f) The minimum unit of trading is one Forecast Contract.",
+          "through": "(f) The minimum unit of trading is one Forecast Contract."
+        }
+      ],
+      "why": "ForecastEx Rule 401(f) establishes whole-contract trading with a minimum unit of 1 Forecast Contract.",
+      "scope": {
+        "role": null,
+        "when": [
+          { "term": "exchange", "in": ["FORECASTX"] }
+        ]
+      },
+      "rule": {
+        "kind": "least_fill",
+        "quantum": "1"
+      }
+    },
+    {
+      "id": "ibkr.forecastex_price_tick",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "forecastex_rulebook_pdf",
+          "sha256": "0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a",
+          "file": "sources/0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a.pdf",
+          "from": "(h) The minimum Bid increment for each Forecast Contract is $0.01.",
+          "through": "(h) The minimum Bid increment for each Forecast Contract is $0.01."
+        }
+      ],
+      "why": "ForecastEx Rule 401(h) fixes the minimum bid price increment at $0.01 (matches live IBKR reqMarketRule 32 increment=0.01 across FORECASTX contracts when ContractDetails minTick is not carried on OpenOrder frames).",
+      "scope": {
+        "role": null,
+        "when": [
+          { "term": "exchange", "in": ["FORECASTX"] }
+        ]
+      },
+      "rule": {
+        "kind": "price_tick",
+        "quantum": "0.01"
+      }
+    },
+    {
+      "id": "ibkr.forecastex_contract_spec",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "forecastex_rulebook_pdf",
+          "sha256": "0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a",
+          "file": "sources/0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a.pdf",
+          "from": "Settlement Value of $1.00 per",
+          "through": "Settlement Value of $1.00 per"
+        },
+        {
+          "doc_key": "forecastex_rulebook_pdf",
+          "sha256": "0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a",
+          "file": "sources/0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a.pdf",
+          "from": "(d) Inverse Pricing.",
+          "through": "Market Participants Bid prices between $0.01 and $0.99."
+        },
+        {
+          "doc_key": "forecastex_faq_html",
+          "sha256": "a0a5373ead9857c309361ec153e1d51463df5d6eac3592cf6d78cbc21f5df5b5",
+          "file": "sources/a0a5373ead9857c309361ec153e1d51463df5d6eac3592cf6d78cbc21f5df5b5.html",
+          "from": "At the contract&#x27;s expiration, it will settle at either $1.00",
+          "through": "or $0 if the contract&#x27;s answer is not correct."
+        }
+      ],
+      "why": "ForecastEx Rule 603(a), Rule 401(i), and Rule 401(d) define fully collateralized buy-only binary contracts settling at $1.00 or $0.00 (multiplier=1, direct SELL prohibited — IBKR Error 10343; short exposure is entered by buying the complementary NO contract).",
+      "scope": {
+        "role": null,
+        "when": [
+          { "term": "exchange", "in": ["FORECASTX"] }
+        ]
+      },
+      "rule": {
+        "kind": "contract_spec",
+        "is_binary": true,
+        "full_payout": "1",
+        "contract_size": "1",
+        "short_unbounded": false,
+        "admits_sell": false
+      }
+    },
+    {
+      "id": "ibkr.order_endpoints",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "ibkr_twsapi_1053_01_proto_PlaceOrderRequest",
+          "sha256": "6800802fc62086c053ee322d6bc1213efdb7b8910d629545fe73d2b7ad92ac85",
+          "file": "sources/6800802fc62086c053ee322d6bc1213efdb7b8910d629545fe73d2b7ad92ac85.proto",
+          "from": "message PlaceOrderRequest {",
+          "through": "optional Order order = 3;"
+        },
+        {
+          "doc_key": "ibkr_twsapi_1053_01_proto_CancelOrderRequest",
+          "sha256": "437ec6f15e0ebccc4640eaaee5ebd65937beacf614b8b54e3f1532b9500d3acf",
+          "file": "sources/437ec6f15e0ebccc4640eaaee5ebd65937beacf614b8b54e3f1532b9500d3acf.proto",
+          "from": "message CancelOrderRequest {",
+          "through": "optional int32 orderId = 1;"
+        }
+      ],
+      "why": "Native IBKR TWS protobuf PlaceOrder (canonical msgId=3, wire=203) and CancelOrder (canonical msgId=4, wire=204) operations dispatched over persistent TCP (`tws_proto`, default 127.0.0.1:4001 live / overridden to 127.0.0.1:4002 for paper).",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "order_endpoints",
+        "transport": "tws_proto",
+        "default_host": "127.0.0.1:4001",
+        "ack_channel": "ibkr/tws-api",
+        "idempotency_body_keys": ["order_ref"],
+        "endpoints": [
+          {
+            "method": "TWS",
+            "path": "PlaceOrder",
+            "is_cancel": false,
+            "allowed_query_keys": []
+          },
+          {
+            "method": "TWS",
+            "path": "CancelOrder/{id}",
+            "is_cancel": true,
+            "allowed_query_keys": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "ibkr.rate_quota",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "ibkr_tws_market_depth",
+          "sha256": "94f46e18a56ea79337a4aedb440f752a197005735a6af78fc4a3846829f19e94",
+          "file": "sources/94f46e18a56ea79337a4aedb440f752a197005735a6af78fc4a3846829f19e94.html",
+          "from": "amount of active depth requests is related to the amount of market data lines, with a minimum of three and maximum of 60:",
+          "through": "<td>0 - 399</td><td>3 </td>"
+        }
+      ],
+      "why": "IBKR TWS API outbound pacing budget (40 msg/s inside the 50 msg/s TWS client ceiling with +PACEAPI enabled, reserving 10 emergency cancel/order tokens; concurrent reqMktDepth subscriptions capped at 3 on 0-399 market data lines).",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "rate_quota",
+        "permits_per_sec": 40,
+        "burst": 45,
+        "cancel_reserve": 10
+      }
+    },
+    {
+      "id": "ibkr.forecastex_shared_book_mirror",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "forecastex_rulebook_pdf",
+          "sha256": "0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a",
+          "file": "sources/0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a.pdf",
+          "from": "(d) Inverse Pricing.",
+          "through": "Market Participants Bid prices between $0.01 and $0.99."
+        }
+      ],
+      "why": "ForecastEx Rule 401(d) Inverse Pricing explicitly establishes shared-liquidity matching between paired *_YES and *_NO orderbooks (a bid on *_NO at $p is the identical resting order as an ask on *_YES at $1 - p). Separate from payoff complementarity (A + B = $1), this source-backed matching-engine rule authorizes View to deduplicate mirrored *_NO depth onto canonical *_YES without double-counting executable capacity.",
+      "scope": {
+        "role": null,
+        "when": [
+          { "term": "exchange", "in": ["FORECASTX"] }
+        ]
+      },
+      "rule": {
+        "kind": "shared_book_mirror",
+        "canonical_suffix": "_YES",
+        "mirror_suffix": "_NO",
+        "full_payout": "1"
+      }
+    },
+    {
+      "id": "ibkr.cash_history_streams",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "ibkr_tws_accounts_summary",
+          "sha256": "775a989559b798e8798e2376a9c84eca8f8162bab111de8fd6f1e264eee1764e",
+          "file": "sources/775a989559b798e8798e2376a9c84eca8f8162bab111de8fd6f1e264eee1764e.md",
+          "from": "AvailableFunds",
+          "through": "NetLiquidation"
+        }
+      ],
+      "why": "Live TWS v228 AccountSummary attests orthogonal live balances without full-inception cash postings; complete inception tie-out requires Flex/statement ingestion rather than TWS stream EOF.",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "cash_history_streams",
+        "supports_genesis_from_api": false,
+        "required_streams": []
+      }
+    },
+    {
+      "id": "ibkr.feed_manifest",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "ibkr_tws_market_depth",
+          "sha256": "94f46e18a56ea79337a4aedb440f752a197005735a6af78fc4a3846829f19e94",
+          "file": "sources/94f46e18a56ea79337a4aedb440f752a197005735a6af78fc4a3846829f19e94.html",
+          "from": "amount of active depth requests is related to the amount of market data lines, with a minimum of three and maximum of 60:",
+          "through": "<td>0 - 399</td><td>3 </td>"
+        },
+        {
+          "doc_key": "ibkr_tws_market_data_type",
+          "sha256": "cc91997cb6b85286b8ebbea1cecf39f2b59fba95dabb485861fc5ba4c55d2ec7",
+          "file": "sources/cc91997cb6b85286b8ebbea1cecf39f2b59fba95dabb485861fc5ba4c55d2ec7.html",
+          "from": "Delayed",
+          "through": "reqMarketDataType"
+        }
+      ],
+      "why": "Declarative IBKR TWS v228 brokerage session configuration driving contract discovery, full L2 depth (up to 3 concurrent streams on 0-399 lines), L1 RTVolume quotes, and read-only whatIfOrder funding/margin inquiries across ForecastEx, CME Event Contracts, and OPRA/XSP atomic BAG verticals purely from data.",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "feed_manifest",
+        "rest_host": null,
+        "public_rest_host": null,
+        "poll_interval_secs": 60,
+        "rest_endpoints": [],
+        "ws_streams": [],
+        "brokerage_session": {
+          "channel": "tws/v228",
+          "max_depth_subs": 3,
+          "max_top_subs": 95,
+          "market_data_type": 3,
+          "account_summary_tags": "AvailableFunds,TotalCashValue,NetLiquidation,BuyingPower",
+          "execution_lookback_days": 7,
+          "refresh_interval_secs": 60,
+          "discovery_queries": [
+            {
+              "symbol": "FF",
+              "sec_type": "OPT",
+              "exchange": "FORECASTX",
+              "currency": "USD",
+              "right": "C",
+              "expand_options": false,
+              "canonical_suffix_filter": "_YES",
+              "subscribe_depth": true,
+              "subscribe_top": true,
+              "whatif_preview": true,
+              "whatif_bag_spread": false
+            },
+            {
+              "symbol": "CPIY",
+              "sec_type": "OPT",
+              "exchange": "FORECASTX",
+              "currency": "USD",
+              "right": "C",
+              "expand_options": false,
+              "canonical_suffix_filter": "_YES",
+              "subscribe_depth": true,
+              "subscribe_top": true,
+              "whatif_preview": false,
+              "whatif_bag_spread": false
+            },
+            {
+              "symbol": "UNR",
+              "sec_type": "OPT",
+              "exchange": "FORECASTX",
+              "currency": "USD",
+              "right": "C",
+              "expand_options": false,
+              "canonical_suffix_filter": "_YES",
+              "subscribe_depth": false,
+              "subscribe_top": true,
+              "whatif_preview": false,
+              "whatif_bag_spread": false
+            },
+            {
+              "symbol": "PREMP",
+              "sec_type": "OPT",
+              "exchange": "FORECASTX",
+              "currency": "USD",
+              "right": "C",
+              "expand_options": false,
+              "canonical_suffix_filter": "_YES",
+              "subscribe_depth": false,
+              "subscribe_top": true,
+              "whatif_preview": false,
+              "whatif_bag_spread": false
+            },
+            {
+              "symbol": "ECNFP",
+              "sec_type": "OPT",
+              "exchange": "CME",
+              "currency": "USD",
+              "right": "C",
+              "expand_options": false,
+              "canonical_suffix_filter": null,
+              "subscribe_depth": false,
+              "subscribe_top": true,
+              "whatif_preview": true,
+              "whatif_bag_spread": false
+            },
+            {
+              "symbol": "ECBT",
+              "sec_type": "OPT",
+              "exchange": "CME",
+              "currency": "USD",
+              "right": "C",
+              "expand_options": false,
+              "canonical_suffix_filter": null,
+              "subscribe_depth": false,
+              "subscribe_top": true,
+              "whatif_preview": false,
+              "whatif_bag_spread": false
+            },
+            {
+              "symbol": "ECNQ",
+              "sec_type": "OPT",
+              "exchange": "CME",
+              "currency": "USD",
+              "right": "C",
+              "expand_options": false,
+              "canonical_suffix_filter": null,
+              "subscribe_depth": false,
+              "subscribe_top": true,
+              "whatif_preview": false,
+              "whatif_bag_spread": false
+            },
+            {
+              "symbol": "XSP",
+              "sec_type": "IND",
+              "exchange": "CBOE",
+              "currency": "USD",
+              "right": null,
+              "expand_options": true,
+              "canonical_suffix_filter": null,
+              "subscribe_depth": false,
+              "subscribe_top": true,
+              "whatif_preview": false,
+              "whatif_bag_spread": true
+            },
+            {
+              "symbol": "CFBTC",
+              "sec_type": "OPT",
+              "exchange": "FORECASTX",
+              "currency": "USD",
+              "right": "C",
+              "expand_options": false,
+              "canonical_suffix_filter": "_YES",
+              "subscribe_depth": true,
+              "subscribe_top": true,
+              "whatif_preview": true,
+              "whatif_bag_spread": false
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

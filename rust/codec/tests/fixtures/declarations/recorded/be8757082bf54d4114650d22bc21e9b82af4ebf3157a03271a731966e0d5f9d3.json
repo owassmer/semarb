@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "origin": "cloudflare_ntp",
+  "readers": {
+    "ntp/v4": "ntp.reply"
+  },
+  "public": {
+    "frames": [
+      "ntp/v4"
+    ],
+    "envelopes": {}
+  },
+  "terms": [
+    {
+      "id": "cloudflare_ntp.feed_manifest",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "cloudflare_time_services_ntp_usage",
+          "sha256": "2c66631a15d1a8f52c2eaad8e9693a4a46aa2521e275cb9bc2c2850c1c68cd7a",
+          "file": "sources/2c66631a15d1a8f52c2eaad8e9693a4a46aa2521e275cb9bc2c2850c1c68cd7a.html",
+          "from": "To use our NTP server, change the time configuration in your device to point to <code>",
+          "through": "time.cloudflare.com</code>."
+        }
+      ],
+      "why": "Cloudflare's public NTP service is the clock authority every run reads its wall-clock offset and uncertainty from.",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "feed_manifest",
+        "rest_host": null,
+        "public_rest_host": null,
+        "poll_interval_secs": 30,
+        "rest_endpoints": [],
+        "ws_streams": [],
+        "brokerage_session": null,
+        "ntp_servers": [
+          {
+            "channel": "ntp/v4",
+            "host": "time.cloudflare.com"
+          }
+        ]
+      }
+    }
+  ]
+}
