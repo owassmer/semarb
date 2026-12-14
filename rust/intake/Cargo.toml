@@ -16,6 +16,10 @@ serde_json = "1"
 
 [dev-dependencies]
 evidence = { path = "../evidence" }
+# The tape tools among the examples (ops_archive, ops_advance, checkpoint_census) fold and hold a
+# tape's whole state as capture does, so they allocate as capture does: on glibc's malloc,
+# ops_archive spent about 30% of its fold thread in the allocator (perf, tape 2002Z).
+mimalloc = "0.1.52"
 
 # bus_cost carries unit tests of its own histogram, arrival window and decode pipeline. An example
 # is built by `cargo test` but its tests are not run unless it says so.

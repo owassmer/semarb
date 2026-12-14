@@ -1043,6 +1043,20 @@ impl Publisher {
         Ok((receipt, outcome))
     }
 
+    /// Fold one receipt whose frame was decoded off this thread, without publishing its step: the
+    /// receipt and the fold's outcome, for a [`Publication`] on another thread to publish in this
+    /// order ([`Self::take_predecoded`] publishes it here). The fold counts the receipt as taken.
+    pub fn take_predecoded_unpublished(
+        &mut self,
+        env: &Envelope,
+        predecoded: Option<codec::Predecoded>,
+    ) -> (Receipt, FoldOutcome) {
+        let receipt = Receipt::of(&env.record);
+        let outcome = self.fold.take_predecoded(env, predecoded);
+        self.taken = outcome.transition.cut + 1;
+        (receipt, outcome)
+    }
+
     /// Hand the fold's market to a lane that applies the market halves of every step published
     /// from the next one on ([`Fold::hand_market_to_lane`]).
     pub fn hand_market_to_lane(&mut self) -> Arc<crate::lane::MarketLane> {
