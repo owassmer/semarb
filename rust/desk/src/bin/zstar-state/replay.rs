@@ -949,7 +949,9 @@ pub(super) fn run(options: Options) -> Result<(), String> {
             run.freeze(seq, prefix.clone().finalize().into())?;
         }
         run.report.wall_ns = start.elapsed().as_nanos();
-        if run.options.inspect && desk.view().cut_u64().is_power_of_two() {
+        // Every run states its progress at each power-of-two cut: a long training run that dies
+        // has said what it had learned and what it had cost up to then.
+        if desk.view().cut_u64().is_power_of_two() {
             run.report.recall = recall_census(&run.history)?;
             eprintln!(
                 "{}",
