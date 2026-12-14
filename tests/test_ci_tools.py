@@ -1254,3 +1254,19 @@ def test_a_red_batchs_green_prefix_lands_before_the_bisection_gates_what_follows
     moves = [json.loads(line) for line in (tmp_path / "integration.jsonl").read_text().splitlines()]
     assert [(m["from"], m["to"]) for m in moves] == [(w["tip"], gates[1]), (gates[1], gates[2])]
     assert [out[s]["status"] if out[s] else None for s in shas] == ["PASS", "PASS", "PASS", "FAIL", None]
+
+
+def test_every_verdict_names_the_quarantine_the_tree_states() -> None:
+    import tomllib
+
+    runner = _load("ci_runner")
+    stated = runner.quarantine(ROOT)
+    config = tomllib.loads((ROOT / "rust" / ".config" / "nextest.toml").read_text(encoding="utf-8"))
+    assert stated == config["profile"]["default"].get("default-filter", "")
+    # Each quarantined test is named exactly, by its binary, with its owner beside it.
+    text = (ROOT / "rust" / ".config" / "nextest.toml").read_text(encoding="utf-8")
+    for name in ("the_folds_lessons_train_the_reader_and_its_heads", "tests::settlement_lessons_train_the_reader_in_the_one_step"):
+        assert f"test(={name})" in stated
+        assert f"{name.split('::')[-1]}" in text.split("default-filter")[0]
+    assert "Owner bharani" in text
+    assert runner.quarantine(ROOT / "absent") == ""

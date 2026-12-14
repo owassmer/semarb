@@ -725,6 +725,21 @@ def _select_lake_build_dir_locked(
     return {"exact_digest": digest, "dir": str(chosen), "seeded_from": seeded_from}
 
 
+def quarantine(work_dir: Path) -> str:
+    """The tree's quarantine: the default filter its nextest config states, which skips by name
+    the tests that decide differently on one tree (their owners and reasons stand beside it in
+    rust/.config/nextest.toml), or "" when it states none. Every verdict carries it, so a skip is
+    seen wherever a verdict is read."""
+    path = work_dir / "rust" / ".config" / "nextest.toml"
+    try:
+        import tomllib
+
+        config = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    return str(((config.get("profile") or {}).get("default") or {}).get("default-filter", ""))
+
+
 def checkout_commit(sha: str, log_dir: Path) -> dict[str, Any]:
     t0 = monotonic_ms()
     ensure_ssd_work_and_ram_lake()
@@ -975,6 +990,7 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
                 "load_end": Path("/proc/loadavg").read_text(encoding="utf-8").strip() if Path("/proc/loadavg").is_file() else "",
                 "checkout_ms": checkout["elapsed_ms"],
                 "repaired_torn_units": repaired,
+                "quarantine": quarantine(WORK_DIR),
                 "lake_build": checkout.get("lake_build", {}),
                 "published_bins": published_bins,
                 "lanes": gate_lanes,
@@ -1276,6 +1292,7 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
             "load_end": Path("/proc/loadavg").read_text(encoding="utf-8").strip() if Path("/proc/loadavg").is_file() else "",
             "checkout_ms": checkout["elapsed_ms"],
             "repaired_torn_units": repaired,
+            "quarantine": quarantine(WORK_DIR),
             "lake_build": checkout.get("lake_build", {}),
             "lanes": lanes,
             **{k: v for k, v in outcome.items() if k != "exit_code"},
@@ -1686,7 +1703,7 @@ def run_land_batch(jobs: list[dict[str, Any]]) -> dict[str, dict[str, Any] | Non
                     finish(job, {"status": "FAIL", "exit_code": 1, "base_tip": tip, "reason": f"integration kept moving: {integ.get('reason', '')}"})
             return results
 
-    gate_fields = ("lanes", "red_lanes", "stopped_lanes", "stopped_by", "log_dir", "linker", "load_start", "load_end", "wall_ms", "lake_build")
+    gate_fields = ("lanes", "red_lanes", "stopped_lanes", "stopped_by", "log_dir", "linker", "load_start", "load_end", "wall_ms", "lake_build", "quarantine")
     for position, (job, candidate, replayed) in enumerate(chain, start=1):
         if position <= green:
             g = gates[green]
