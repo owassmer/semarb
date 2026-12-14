@@ -10,10 +10,18 @@
 //! declarations bound them, and the grammar each recorder wrote its declarations in
 //! (`codec::Codecs::declarations_as_of`).
 //!
-//! `ops_archive TAPE_DIR BLOB_DIR` writes the store of TAPE_DIR from its first record, with the
-//! governing bodies its receipts name read from BLOB_DIR, and prints what it stored: the build, the
-//! receipts, how many of them are public, the publisher's chain through the last, and every origin
-//! with receipts the fold could not read, with how many and the first reason.
+//! `ops_archive TAPE_DIR BLOB_DIR whole|ledger` writes the store of TAPE_DIR from its first record,
+//! with the governing bodies its receipts name read from BLOB_DIR:
+//! - `whole` reads every record of the tape, the permanent ledger and the rolling market segments,
+//!   and refuses a tape with a gap, so the store holds the tape entire.
+//! - `ledger` reads every record of the permanent ledger and none of the rolling segments, for a
+//!   tape whose market segments were pruned before they were archived: those records no longer
+//!   exist, the store's market stream holds none, and the sequence numbers the read passed over are
+//!   counted.
+//!
+//! It prints what it stored: the build, the mode, the receipts, how many of them are public, the
+//! sequence numbers passed over, the publisher's chain through the last, and every origin with
+//! receipts the fold could not read, with how many and the first reason.
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -33,12 +41,18 @@ fn hex(bytes: &[u8]) -> String {
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let [tape, blobs] = args.as_slice() else {
-        return Err("usage: ops_archive TAPE_DIR BLOB_DIR".into());
+    let usage = "usage: ops_archive TAPE_DIR BLOB_DIR whole|ledger";
+    let [tape, blobs, mode] = args.as_slice() else {
+        return Err(usage.into());
     };
     let tape = Path::new(tape);
     let (build, _) = tape::sha256::hash_file(&std::env::current_exe()?)?;
-    let mut reader = TapeReader::open(tape)?.with_blob_dir(PathBuf::from(blobs));
+    let reader = match mode.as_str() {
+        "whole" => TapeReader::open(tape)?,
+        "ledger" => TapeReader::open_with_rolling_limit(tape, 0)?,
+        _ => return Err(usage.into()),
+    };
+    let mut reader = reader.with_blob_dir(PathBuf::from(blobs));
     let mut publisher = Publisher::new(Fold::with_blob_store(reader.blob_store()));
     let mut store = Store::open(tape, &build, true)?;
     if store.next() != 0 {
@@ -52,8 +66,9 @@ fn main() -> Result<()> {
     let pool = Pool::new()?;
     let mut window: VecDeque<(Arc<Envelope>, Pending)> = VecDeque::new();
     let mut unread: BTreeMap<String, (u64, String)> = BTreeMap::new();
-    let (mut receipts, mut public) = (0u64, 0u64);
+    let (mut receipts, mut public, mut passed) = (0u64, 0u64, 0u64);
     let mut chain = None;
+    let mut next: Option<u64> = None;
     let mut ended = false;
     loop {
         while window.len() < pool.width() && !ended {
@@ -69,6 +84,10 @@ fn main() -> Result<()> {
         let Some((env, pending)) = window.pop_front() else {
             break;
         };
+        if let Some(expected) = next {
+            passed += env.seq.0 - expected;
+        }
+        next = Some(env.seq.0 + 1);
         let published = publisher.take_predecoded(&env, pending.wait())?;
         store.append(&published, intake::ops::Counted::of(publisher.fold().count(), &published.step.receipt))?;
         receipts += 1;
@@ -86,7 +105,8 @@ fn main() -> Result<()> {
     store.flush()?;
     println!("store\t{}", store.dir().display());
     println!("build\t{}", hex(&build));
-    println!("receipts\t{receipts}\tpublic\t{public}");
+    println!("mode\t{mode}");
+    println!("receipts\t{receipts}\tpublic\t{public}\tpassed_over\t{passed}");
     match chain {
         Some(chain) => println!("chain\t{}", hex(&chain)),
         None => println!("chain\t-"),
