@@ -8,7 +8,7 @@
 //!
 //! Rows are written in the order their labels matured, in segments. A segment is one file,
 //! whole in itself: a header naming the weights whose recall and codes its observations carry,
-//! then each text once, each observation once, each row, and a seal over all of it. A segment
+//! then each text's tokens once, each observation once, each row, and a seal over all of it. A segment
 //! exists under its name only once sealed, so a run that stops leaves a prefix of whole
 //! segments and says so; [`Writer::finish`] states the set complete.
 //!
@@ -521,7 +521,9 @@ fn take_origin(c: &mut Cursor<'_>) -> Result<(Origin, u64), String> {
 /// A segment being written: each text and each observation once, by the place it first came.
 struct Open {
     body: Vec<u8>,
-    texts: BTreeMap<[u8; 32], (u64, Text)>,
+    /// A text's tokens by its key, which is its content's: many sources state the same words,
+    /// so the tokens are written once and each use states its own source version.
+    texts: BTreeMap<[u8; 32], (u64, Arc<Vec<u32>>)>,
     /// By address. Each observation is held here while the segment is open, so no other can
     /// come to stand at its address.
     observations: BTreeMap<usize, (u64, Arc<Observation>)>,
@@ -538,31 +540,38 @@ impl Open {
             rows: 0,
         })
     }
-    /// The text's place in the segment, written at its first use. One key is one text: a
-    /// second text under a key already written is refused.
+    /// The place of the text's tokens in the segment, written at their first use. One key is
+    /// one run of tokens: other tokens under a key already written are refused.
     fn text(&mut self, text: &Text) -> Result<u64, String> {
         if let Some((place, held)) = self.texts.get(&text.key) {
-            if held.version != text.version || held.tokens != text.tokens {
+            if held != &text.tokens {
                 return Err("two texts under one key".into());
             }
             return Ok(*place);
         }
         let place = len(self.texts.len())?;
         self.body.push(1);
-        let id = text.version.source.id();
-        put_bytes(&mut self.body, id.registry())?;
-        put_bytes(&mut self.body, id.code())?;
-        self.body.extend_from_slice(text.version.digest.bytes());
         self.body.extend_from_slice(&text.key);
         put_len(&mut self.body, text.tokens.len())?;
         for token in text.tokens.iter() {
             self.body.extend_from_slice(&token.to_le_bytes());
         }
-        self.texts.insert(text.key, (place, text.clone()));
+        self.texts.insert(text.key, (place, Arc::clone(&text.tokens)));
         Ok(place)
     }
-    fn texts(&mut self, texts: &[Text]) -> Result<Vec<u64>, String> {
-        texts.iter().map(|t| self.text(t)).collect()
+    /// Each text as an observation uses it: the place of its tokens, and the source version
+    /// this use states them of.
+    fn texts(&mut self, texts: &[Text]) -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        put_len(&mut out, texts.len())?;
+        for text in texts {
+            put_u64(&mut out, self.text(text)?);
+            let id = text.version.source.id();
+            put_bytes(&mut out, id.registry())?;
+            put_bytes(&mut out, id.code())?;
+            out.extend_from_slice(text.version.digest.bytes());
+        }
+        Ok(out)
     }
     /// The observation's place in the segment, written at its first use.
     fn observation(&mut self, o: &Arc<Observation>) -> Result<u64, String> {
@@ -582,12 +591,8 @@ impl Open {
         put_bytes(out, &o.listing.1)?;
         put_bytes(out, o.origin.as_bytes())?;
         put_opt_u64(out, o.book_seq)?;
-        for places in [&sources, &statements] {
-            put_len(out, places.len())?;
-            for place in places {
-                put_u64(out, *place);
-            }
-        }
+        out.extend(sources);
+        out.extend(statements);
         put_len(out, o.missing_sources)?;
         for quote in [
             o.bid,
@@ -708,22 +713,30 @@ fn place<T: Clone>(held: &[T], c: &mut Cursor<'_>, what: &str) -> Result<T, Stri
         .cloned()
         .ok_or_else(|| format!("{what} the segment has not given"))
 }
-fn take_text(c: &mut Cursor<'_>) -> Result<Text, String> {
-    let registry = c.bytes()?;
-    let code = c.bytes()?;
-    let digest = Digest::from_bytes(&c.array::<32>()?).ok_or("a digest of the wrong width")?;
+type Tokens = ([u8; 32], Arc<Vec<u32>>);
+fn take_tokens(c: &mut Cursor<'_>) -> Result<Tokens, String> {
     let key = c.array()?;
     let tokens = c.list(|c| Ok(u32::from_le_bytes(c.array()?)))?;
-    Ok(Text {
-        version: SourceVersion {
-            source: Source::of(Scoped::of(registry, code)),
-            digest,
-        },
-        key,
-        tokens: Arc::new(tokens),
+    Ok((key, Arc::new(tokens)))
+}
+fn take_texts(c: &mut Cursor<'_>, held: &[Tokens]) -> Result<Vec<Text>, String> {
+    c.list(|c| {
+        let (key, tokens) = place(held, c, "a text")?;
+        let registry = c.bytes()?;
+        let code = c.bytes()?;
+        let digest =
+            Digest::from_bytes(&c.array::<32>()?).ok_or("a digest of the wrong width")?;
+        Ok(Text {
+            version: SourceVersion {
+                source: Source::of(Scoped::of(registry, code)),
+                digest,
+            },
+            key,
+            tokens,
+        })
     })
 }
-fn take_observation(c: &mut Cursor<'_>, texts: &[Text]) -> Result<Observation, String> {
+fn take_observation(c: &mut Cursor<'_>, texts: &[Tokens]) -> Result<Observation, String> {
     let cut = c.u64()?;
     let at = Stamp {
         wall_ns: c.u64()?,
@@ -732,8 +745,8 @@ fn take_observation(c: &mut Cursor<'_>, texts: &[Text]) -> Result<Observation, S
     let listing = (c.bytes()?.to_vec(), c.bytes()?.to_vec());
     let origin = c.string()?;
     let book_seq = c.opt(Cursor::u64)?;
-    let sources = c.list(|c| place(texts, c, "a text"))?;
-    let statements = c.list(|c| place(texts, c, "a text"))?;
+    let sources = take_texts(c, texts)?;
+    let statements = take_texts(c, texts)?;
     let missing_sources = c.usize()?;
     let bid = c.opt(Cursor::f32)?;
     let ask = c.opt(Cursor::f32)?;
@@ -849,7 +862,7 @@ fn open_segment(bytes: &[u8]) -> Result<(Origin, u64, [u8; 32], Vec<Row>), Strin
     loop {
         match c.u8()? {
             0 => break,
-            1 => texts.push(take_text(&mut c)?),
+            1 => texts.push(take_tokens(&mut c)?),
             2 => observations.push(Arc::new(take_observation(&mut c, &texts)?)),
             3 => rows.push(take_row(&mut c, &observations)?),
             other => return Err(format!("{other} where a record's kind stands")),
@@ -1079,9 +1092,12 @@ mod tests {
         }
     }
     fn text(key: u8, tokens: &[u32]) -> Text {
+        stated_by(b"code", key, tokens)
+    }
+    fn stated_by(source: &[u8], key: u8, tokens: &[u32]) -> Text {
         Text {
             version: SourceVersion {
-                source: Source::of(Scoped::of(b"registry", b"code")),
+                source: Source::of(Scoped::of(b"registry", source)),
                 digest: Digest::from_bytes(&[key; 32]).expect("32 bytes"),
             },
             key: [key; 32],
@@ -1202,7 +1218,8 @@ mod tests {
     fn examples() -> Vec<(Example, Option<f32>)> {
         let shared = text(1, &[7, 8, 9]);
         let first = observation(3, vec![shared.clone(), text(2, &[1])], vec![shared.clone()]);
-        let second = observation(4, vec![shared], Vec::new());
+        // Another source stating the same words: the same key and tokens, its own version.
+        let second = observation(4, vec![stated_by(b"another", 1, &[7, 8, 9])], Vec::new());
         let query = |o: &Arc<Observation>, measure, action| Query {
             observation: Arc::clone(o),
             measure,
@@ -1349,9 +1366,17 @@ mod tests {
         assert!(Arc::ptr_eq(&observation_of(&again[0].0), &observation_of(&again[1].0)));
         assert!(Arc::ptr_eq(&observation_of(&again[0].0), &observation_of(&again[3].0)));
         assert!(!Arc::ptr_eq(&observation_of(&again[0].0), &observation_of(&again[2].0)));
-        // Three texts are used five times in two observations; the segment holds each once.
+        // The same words are used three times, by two sources: the segment holds their tokens
+        // once, and each use comes back under the source that stated it.
         let texts = bytes.windows(12).filter(|w| *w == [7, 0, 0, 0, 8, 0, 0, 0, 9, 0, 0, 0]).count();
         assert_eq!(texts, 1);
+        let stated = |example: &Example| {
+            let o = observation_of(example);
+            assert_eq!(o.sources[0].tokens.as_slice(), [7, 8, 9]);
+            o.sources[0].version.source.id().code().to_vec()
+        };
+        assert_eq!(stated(&again[0].0), b"code");
+        assert_eq!(stated(&again[2].0), b"another");
     }
 
     /// A set is its sealed segments in order; finishing states it complete, and the rows come
@@ -1448,7 +1473,7 @@ mod tests {
         fs::remove_dir_all(&dir).expect("clear");
     }
 
-    /// One key names one text: a different text under a key the segment already holds is
+    /// One key names one run of tokens: other tokens under a key the segment already holds are
     /// refused, never written over or silently taken as the first.
     #[test]
     fn a_second_text_under_one_key_is_refused() {
