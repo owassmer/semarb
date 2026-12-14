@@ -171,6 +171,8 @@ fn main() -> Result<(), String> {
                 "unexplained_constructions": census.unexplained_constructions.len(),
                 "unexplained_by_why": census.unexplained_constructions,
                 "readings": census.readings,
+                "declared_readings": census.declared_readings,
+                "contradicted": census.contradicted,
                 "without_program": census.without_program,
                 "unexplained": census.unexplained,
                 "refuted_kinds": census.refuted_kinds,

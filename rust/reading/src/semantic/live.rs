@@ -31,6 +31,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::Arc;
 
+use exact::amount::ScalarExpr as E;
 use exact::num::{Cmp, Mag, PosMag, Q, Sign};
 use exact::schema::ParamValue;
 use exact::unit::{Denominator, Dimension};
@@ -40,7 +41,8 @@ use view::{Event, Listing, PayoutFix, View};
 use crate::align::tokens;
 use crate::corpus::Document;
 use crate::formula::synthesis::{Narrowing, Source, Trial, VersionSpace};
-use crate::formula::{Awards, Bindings, Clock, FlowKey, Graph};
+use crate::formula::{Awards, Bindings, Clock, Flow, FlowKey, Graph, Requirement, ValueExpr};
+use crate::outcome::{Compiler, Settlement};
 use crate::quantity::quantity;
 use crate::safetensors::hex;
 use crate::semantic::determination::{number_text, port_name, ports, Port};
@@ -322,6 +324,83 @@ fn source_of(
     Source::read_outside(&[&text], &varying)
 }
 
+/// The program a listing's declared terms compile, where they compile one over the value it pays
+/// on: one contract's award as the declared measured shape pays it at each value, cited to the
+/// term's passages, with the term as its authority. An award the venue may substitute within its
+/// limits, or that a rescheduling past its last date replaces, is not a function of that value
+/// alone, so it compiles no program here.
+fn declared_program(settlement: &Settlement) -> Result<Option<(Graph, WallAuthority)>, String> {
+    let Some(m) = settlement.measurement() else {
+        return Ok(None);
+    };
+    if m.determination.is_some() || m.delayed.is_some() {
+        return Ok(None);
+    }
+    let Some(witness) = settlement.witnesses.first() else {
+        return Ok(None);
+    };
+    let evidence: Vec<PassageText> = witness.passages.to_vec();
+    let key = match payout_key(&settlement.asset) {
+        Ok(k) => k,
+        Err(_) => return Ok(None),
+    };
+    let x = || E::Input {
+        name: port_name(Port::Stated),
+    };
+    let c = |q: &Q| E::Const { value: q.clone() };
+    let n = &m.normal;
+    let knot = &n.piece.start_knot;
+    let from_knot = || E::Add {
+        a: Box::new(x()),
+        b: Box::new(c(&knot.neg())),
+    };
+    let left: ValueExpr = E::Add {
+        a: Box::new(c(&n.left_limit)),
+        b: Box::new(E::Mul {
+            a: Box::new(c(&n.left_slope)),
+            b: Box::new(from_knot()),
+        }),
+    };
+    let right: ValueExpr = E::Add {
+        a: Box::new(c(&n.piece.right_limit)),
+        b: Box::new(E::Mul {
+            a: Box::new(c(&n.piece.slope)),
+            b: Box::new(from_knot()),
+        }),
+    };
+    // At most the knot: at it, or to its left; above it, to its right.
+    let amount: ValueExpr = E::IfLe {
+        a: Box::new(x()),
+        b: Box::new(c(knot)),
+        when_le: Box::new(E::IfLe {
+            a: Box::new(c(knot)),
+            b: Box::new(x()),
+            when_le: Box::new(c(&n.piece.at_knot)),
+            otherwise: Box::new(left),
+        }),
+        otherwise: Box::new(right),
+    };
+    let program = Graph {
+        requirements: vec![Requirement {
+            obligation: key.obligation.clone(),
+            when: E::Const { value: Q::one() },
+            evidence: evidence.clone(),
+        }],
+        flows: vec![Flow {
+            key,
+            when: E::Const { value: Q::one() },
+            amount,
+            evidence,
+        }],
+    };
+    Ok(Some((
+        program,
+        WallAuthority::VenueEnforced {
+            source: format!("{} {}", settlement.origin, settlement.term_id),
+        },
+    )))
+}
+
 /// One construction as its determinations met it.
 struct Construction {
     space: Option<VersionSpace>,
@@ -332,6 +411,9 @@ struct Construction {
     literals: Option<BTreeSet<String>>,
     /// Its determinations, by record, for a rebuild when one is revised.
     trials: BTreeMap<(Record, ClaimKey), Trial>,
+    /// Its listings whose declared program a recorded settlement contradicted: while any is, no
+    /// listing of it is read as its declared program (D4).
+    contradicted: BTreeSet<ClaimKey>,
 }
 
 impl Construction {
@@ -354,6 +436,8 @@ struct Listed {
     skeleton: String,
     /// Its determination: the record it came in, its trial, and the stated value's text.
     determined: Option<(Mag, Trial, String)>,
+    /// The program its declared terms compile, with the term as its authority.
+    declared: Option<(Graph, WallAuthority)>,
 }
 
 /// What the fold has read, by why: nothing is dropped silently.
@@ -368,8 +452,12 @@ pub struct LiveCensus {
     pub constructions: usize,
     pub explained_constructions: usize,
     pub unexplained_constructions: BTreeMap<String, usize>,
-    /// Listings read as their construction's programs.
+    /// Listings read: as their declared program, or as their construction's induced programs.
     pub readings: usize,
+    /// Listings read as the program their declared terms compile (certified).
+    pub declared_readings: usize,
+    /// Listings whose declared program a recorded settlement contradicted.
+    pub contradicted: usize,
     /// Listings whose construction no determination has reached yet.
     pub without_program: usize,
     /// Listings whose construction's determinations no program of the search language explains.
@@ -404,6 +492,8 @@ pub struct SystemOne {
     /// Each family: the first value each declared number took, and the numbers its listings
     /// declare differently, which are its coordinates.
     families: BTreeMap<(String, Vec<(String, String)>), Family>,
+    /// The declared path's compiler: each listing's terms as the desk compiles them.
+    compiler: Compiler,
 }
 
 /// What a family's listings declare: each number's first value, and which numbers differ.
@@ -435,6 +525,7 @@ impl SystemOne {
             kinds: BTreeMap::new(),
             untried: BTreeMap::new(),
             families: BTreeMap::new(),
+            compiler: Compiler::default(),
         })
     }
 
@@ -618,6 +709,13 @@ impl SystemOne {
             }
             if let Some(c) = self.constructions.get_mut(&previous.construction) {
                 c.members.remove(claim);
+                if c.contradicted.remove(claim) {
+                    for m in &c.members {
+                        if let Some(l) = self.listings.get(m) {
+                            touched.insert(l.read.clause()?);
+                        }
+                    }
+                }
                 let before = c.trials.len();
                 c.trials.retain(|(_, k), _| k != claim);
                 if c.members.is_empty() {
@@ -651,6 +749,7 @@ impl SystemOne {
                     members: BTreeSet::new(),
                     literals: None,
                     trials: BTreeMap::new(),
+                    contradicted: BTreeSet::new(),
                 });
             let numerals: BTreeSet<String> =
                 read.numerals.iter().map(|(q, _)| number_text(q)).collect();
@@ -678,6 +777,16 @@ impl SystemOne {
                     touched.insert(l.read.clause()?);
                 }
             }
+            let declared = match view.listing(agreement) {
+                Some(listing) => match self.compiler.compile(view, &listing) {
+                    Ok(settlement) => declared_program(&settlement)?,
+                    Err(_) => None,
+                },
+                None => None,
+            };
+            if let Some(c) = self.constructions.get_mut(&construction) {
+                c.contradicted.remove(claim);
+            }
             self.listings.insert(
                 claim.clone(),
                 Listed {
@@ -686,6 +795,7 @@ impl SystemOne {
                     construction,
                     skeleton,
                     determined: None,
+                    declared,
                 },
             );
             // A determination already folded for it is tried again under what it now declares.
@@ -770,6 +880,31 @@ impl SystemOne {
         }
         if let Some(l) = self.listings.get_mut(&claim) {
             l.determined = Some((fix.record.clone(), new_trial.clone(), stated.clone()));
+        }
+        // D4 on the declared path: the listing's declared program must pay what the venue paid.
+        // One that does not is contradicted, and its construction is read by no declared program
+        // until no listing of it is.
+        let declared_holds = match self.listings.get(&claim).and_then(|l| l.declared.as_ref()) {
+            Some((program, _)) => Some(program.evaluate(&new_trial.history)? == new_trial.awards),
+            None => None,
+        };
+        if let Some(holds) = declared_holds {
+            let c = self
+                .constructions
+                .get_mut(&construction)
+                .ok_or("a listing's construction not held")?;
+            let changed = if holds {
+                c.contradicted.remove(&claim)
+            } else {
+                c.contradicted.insert(claim.clone())
+            };
+            if changed {
+                for member in c.members.clone() {
+                    if let Some(l) = self.listings.get(&member) {
+                        touched.insert(l.read.clause()?);
+                    }
+                }
+            }
         }
         let c = self
             .constructions
@@ -989,14 +1124,34 @@ impl SystemOne {
         let Some(listed) = self.listings.get(claim) else {
             return Ok(());
         };
-        let (programs, trials): (Vec<Graph>, u64) = match self.constructions.get(&listed.construction) {
-            Some(c) => (
-                c.programs().to_vec(),
-                u64::try_from(c.trials.len()).map_err(|_| "a trial count")?,
-            ),
-            None => (Vec::new(), 0),
-        };
-        if programs.is_empty() {
+        let construction = self.constructions.get(&listed.construction);
+        let uncontradicted = construction.is_some_and(|c| c.contradicted.is_empty());
+        // Its declared program where its terms compile one no settlement of its construction has
+        // contradicted: certified, its own, shared with no other listing. Otherwise its
+        // construction's programs induced from settlements: credal, one choice for all of them.
+        let (programs, shared, basis): (Vec<Graph>, Option<String>, WallAuthority) =
+            match (&listed.declared, uncontradicted) {
+                (Some((program, authority)), true) => {
+                    (vec![program.clone()], None, authority.clone())
+                }
+                (Some(_), false) | (None, true | false) => match construction {
+                    Some(c) => (
+                        c.programs().to_vec(),
+                        Some(listed.construction.clone()),
+                        WallAuthority::Inferred {
+                            reader_version: self.version.clone(),
+                            kind: format!(
+                                "programs induced from the settled determinations of {}",
+                                listed.construction
+                            ),
+                            pairs: u64::try_from(c.trials.len()).map_err(|_| "a trial count")?,
+                            disagreements: 0,
+                        },
+                    ),
+                    None => return Ok(()),
+                },
+            };
+        if programs.is_empty() || basis.validate().is_err() {
             return Ok(());
         }
         let coords = listed.read.coords(&listed.written)?;
@@ -1012,16 +1167,8 @@ impl SystemOne {
             stratum: Stratum::NormativeConsequence,
             kind: HyperEdgeKind::NormativeReading {
                 claim: claim.clone(),
-                construction: Some(listed.construction.clone()),
-                basis: Some(WallAuthority::Inferred {
-                    reader_version: self.version.clone(),
-                    kind: format!(
-                        "programs induced from the settled determinations of {}",
-                        listed.construction
-                    ),
-                    pairs: trials,
-                    disagreements: 0,
-                }),
+                construction: shared,
+                basis: Some(basis),
                 coords: coords.clone(),
                 alternatives: programs
                     .into_iter()
@@ -1126,14 +1273,23 @@ impl SystemOne {
             *c.untried.entry(format!("{why:?}")).or_default() += 1;
         }
         c.determinations = self.untried.len();
+        for l in self.listings.values() {
+            let k = self.constructions.get(&l.construction);
+            if l.declared.is_some() && k.is_some_and(|k| k.contradicted.is_empty()) {
+                c.declared_readings += 1;
+                c.readings += 1;
+            } else if k.is_some_and(|k| !k.programs().is_empty()) {
+                c.readings += 1;
+            }
+        }
         for k in self.constructions.values() {
             c.constructions += 1;
             c.trials += k.trials.len();
             c.determinations += k.trials.len();
+            c.contradicted += k.contradicted.len();
             match (&k.space, &k.unexplained) {
                 (Some(_), None) => {
                     c.explained_constructions += 1;
-                    c.readings += k.members.len();
                 }
                 (Some(_) | None, Some(why)) => {
                     *c.unexplained_constructions.entry(why.clone()).or_default() += 1;

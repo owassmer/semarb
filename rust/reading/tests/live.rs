@@ -193,3 +193,85 @@ fn a_settlement_no_program_explains_leaves_its_construction_unread_and_counted()
     assert!(lowered.credal_factors.iter().all(|f| f.observation.is_none()));
     assert_eq!(lowered.claims.len(), 40);
 }
+
+const LADDER: &str = include_str!("fixtures/kalshi_kxbtcd_event_reply.json");
+
+/// One settled hour of Kalshi series KXBTCD, every field the venue served: 188 markets, each
+/// "above" one strike, all on "the simple average of the sixty seconds of CF Benchmarks' Bitcoin
+/// Real-Time Index (BRTI) before 12 AM EST ... on Dec 14, 2026". Kalshi's declared strike terms
+/// (kalshi.strike_greater: one dollar when the value it settles on exceeds the floor strike)
+/// compile each market's program from its declaration, so each is read as that program, certified.
+/// Their texts are the same words with only the strike differing, so they read one observation,
+/// certified. The ladder's rows are then certified: wherever a strike pays, every lower strike
+/// pays. The hour's 188 determinations reproduce every declared program and realize one of those
+/// rows.
+#[test]
+fn an_hours_ladder_on_one_observation_is_certified_by_its_declared_programs() {
+    let (_, one) = folded(LADDER.as_bytes());
+    let census = one.census();
+    eprintln!("{census:?}");
+    assert_eq!(census.listings, 188);
+    assert_eq!(census.declared_readings, 188);
+    assert_eq!(census.contradicted, 0);
+    let lowered = one.lowered().expect("lowered");
+    let (sizes, certified, _) = shape(&lowered);
+    assert_eq!(sizes, vec![188]);
+    assert_eq!(certified, 1);
+    let f = &lowered.factors[0];
+    assert_eq!(f.claims.len(), 188);
+    assert!(f.authorities.iter().all(WallAuthority::certified));
+    assert!(f
+        .authorities
+        .iter()
+        .any(|a| matches!(a, WallAuthority::VenueEnforced { .. })));
+    let reply: Value = serde_json::from_str(LADDER).expect("the reply");
+    let strikes: BTreeMap<ClaimKey, Q> = reply["markets"]
+        .as_array()
+        .expect("markets")
+        .iter()
+        .map(|m| {
+            (
+                ClaimKey {
+                    registry: "kalshi market".into(),
+                    code: m["ticker"].as_str().expect("ticker").into(),
+                },
+                reading::quantity::quantity(&m["floor_strike"].to_string()).expect("a strike"),
+            )
+        })
+        .collect();
+    // A staircase: 189 rows, and in each, a strike pays only if every lower strike does.
+    let r = rows(&f.allowed);
+    assert_eq!(r.len(), 189);
+    let one_dollar = NormativeOutcome::Cash(Q::one());
+    for row in r {
+        for (i, a) in f.claims.iter().enumerate() {
+            for (j, b) in f.claims.iter().enumerate() {
+                if strikes[a].compare(&strikes[b]) == exact::num::Cmp::Less && row[j] == one_dollar {
+                    assert_eq!(row[i], one_dollar, "{} pays where the lower {} does not", b.code, a.code);
+                }
+            }
+        }
+    }
+    let realized = paid(&reply);
+    let held = check_factors(&lowered.factors, &realized);
+    assert_eq!((held.checked, held.violations.len()), (1, 0));
+
+    // Adversarial: one strike below the settled value says it paid nothing. Its declared program
+    // is contradicted, so the hour's markets are read by no declared program and no certified
+    // factor stands.
+    let mut wrong: Value = serde_json::from_str(LADDER).expect("the reply");
+    let m = wrong["markets"]
+        .as_array_mut()
+        .expect("markets")
+        .iter_mut()
+        .find(|m| m["settlement_value_dollars"] == "1.0000")
+        .expect("a strike that paid");
+    m["settlement_value_dollars"] = Value::from("0.0000");
+    m["result"] = Value::from("no");
+    let (_, one) = folded(&serde_json::to_vec(&wrong).expect("bytes"));
+    let census = one.census();
+    eprintln!("{census:?}");
+    assert_eq!(census.contradicted, 1);
+    assert_eq!(census.declared_readings, 0);
+    assert!(one.lowered().expect("lowered").factors.is_empty());
+}
