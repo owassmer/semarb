@@ -864,3 +864,21 @@ fn a_kalshi_settlement_is_stated_by_its_declaration() {
     let odd = br#"{"settlements":[{"ticker":"KXT-2","market_result":"void","yes_count_fp":"1.00","no_count_fp":"0.00","revenue_dollars":"0","settled_time":"2026-12-03T20:15:04Z"}]}"#;
     assert!(codec::declared_frame("kalshi", "rest/settlements", "kalshi-member", 1, odd).is_err());
 }
+
+/// Kalshi's reply to a transfer between exchange shards is one record that is the whole payload:
+/// the id Kalshi gave the transfer, stated for the account that asked. No transfer has been
+/// made, so no reply is recorded; this is the shape its OpenAPI schema states
+/// (IntraExchangeInstanceTransferResponse), and a body without the id is refused.
+#[test]
+fn a_kalshi_transfer_reply_states_the_transfers_id() {
+    let reply = br#"{"transfer_id":"3f2b7c0e-5d1a-4c8e-9b6f-0a1d2e3f4a5b"}"#;
+    let events = codec::declared_frame("kalshi", "rest/intra_exchange_instance_transfer", "kalshi-member", 1, reply)
+        .expect("reply");
+    let [Event::AccountTerms { account, scope, .. }] = events.as_slice() else {
+        panic!("one statement about the transfer");
+    };
+    assert!(account == "kalshi-member");
+    assert!(scope.id().registry() == b"kalshi exchange transfer");
+    assert!(scope.id().code() == b"3f2b7c0e-5d1a-4c8e-9b6f-0a1d2e3f4a5b");
+    assert!(codec::declared_frame("kalshi", "rest/intra_exchange_instance_transfer", "kalshi-member", 1, br#"{"error":{"code":"insufficient_balance"}}"#).is_err());
+}

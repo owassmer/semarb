@@ -1619,12 +1619,20 @@ fn generate(sources: &[(String, Value)]) -> Result<String, String> {
                 .and_then(Value::as_array)
                 .filter(|places| !places.is_empty())
                 .ok_or(within("states no places".into()))?;
+            // A message whose whole payload is one record, whatever it holds, has nothing to
+            // look for: it is found wherever it is read, so it has that one place and no other.
+            let mut whole = false;
             for stated in places {
                 let stated = place(stated, false).map_err(within)?;
                 if stated.on.is_empty() == dispatch.is_some() {
                     return Err(within("a message that tells its frames apart names the tokens of each place, and only it".into()));
                 }
-                write_place(&mut body, 1, &mut counter, &records, &stated, "root", true)
+                let is_whole = stated.each.is_empty() && stated.on.is_empty();
+                if is_whole && places.len() != 1 {
+                    return Err(within("a record that is the whole payload is its message's only place".into()));
+                }
+                whole |= is_whole;
+                write_place(&mut body, 1, &mut counter, &records, &stated, "root", !is_whole)
                     .map_err(within)?;
                 let mut pending = vec![&stated];
                 while let Some(next) = pending.pop() {
@@ -1661,7 +1669,9 @@ fn generate(sources: &[(String, Value)]) -> Result<String, String> {
                 out,
                 "fn {one}(frame: Frame<'_>, root: Value<'_>, out: &mut Stated) -> Result<(), DecodeError> {{"
             );
-            let _ = writeln!(out, "    let mut found = false;");
+            if !whole {
+                let _ = writeln!(out, "    let mut found = false;");
+            }
             // Frames that are the session's own (a subscription's acknowledgement), by a token
             // the declaration lists, state nothing.
             if let Some(stated) = map.get("session") {
@@ -1703,15 +1713,19 @@ fn generate(sources: &[(String, Value)]) -> Result<String, String> {
                 let _ = writeln!(out, "    }};");
             }
             out.push_str(&body);
-            let _ = writeln!(out, "    if found {{");
-            let _ = writeln!(out, "        Ok(())");
-            let _ = writeln!(out, "    }} else {{");
-            let _ = writeln!(
-                out,
-                "        Err(DecodeError::new(frame.origin, frame.channel, {}))",
-                lit(&format!("the payload holds none of the places a {name} message states its records at"))
-            );
-            let _ = writeln!(out, "    }}");
+            if whole {
+                let _ = writeln!(out, "    Ok(())");
+            } else {
+                let _ = writeln!(out, "    if found {{");
+                let _ = writeln!(out, "        Ok(())");
+                let _ = writeln!(out, "    }} else {{");
+                let _ = writeln!(
+                    out,
+                    "        Err(DecodeError::new(frame.origin, frame.channel, {}))",
+                    lit(&format!("the payload holds none of the places a {name} message states its records at"))
+                );
+                let _ = writeln!(out, "    }}");
+            }
             let _ = writeln!(out, "}}");
             if messages.insert(name.clone(), function).is_some() {
                 return Err(within("declared twice".into()));

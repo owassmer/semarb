@@ -34,6 +34,7 @@
     "rest/subaccount_balances": "kalshi.subaccount_balances",
     "rest/subaccount_transfers": "kalshi.subaccount_transfers",
     "rest/intra_exchange_instance_transfers": "kalshi.exchange_transfers",
+    "rest/intra_exchange_instance_transfer": "kalshi.exchange_transfer_reply",
     "rest/account_limits": "kalshi.account_limits",
     "rest/order_groups": "kalshi.order_groups",
     "rest/markets": "kalshi.markets_or_events",
@@ -489,6 +490,15 @@
         "$.destination_exchange_shard"
       ]
     },
+    "exchange_transfer_reply": {
+      "declares": "account_terms",
+      "subject": {"at": "$.transfer_id", "registry": "kalshi exchange transfer"},
+      "whole": false,
+      "provenance": [
+        {"doc_key": "kalshi_openapi", "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3", "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml", "from": "    IntraExchangeInstanceTransferResponse:", "through": "description: The ID of the transfer that was created"}
+      ],
+      "fields": []
+    },
     "credit": {
       "declares": "cash_transfer",
       "when": [
@@ -601,6 +611,14 @@
         {"each": "$.transfers[*]", "record": "exchange_transfer"},
         {"each": "$.transfers[*]", "record": "exchange_transfer_to_margin"},
         {"each": "$.transfers[*]", "record": "exchange_transfer_from_margin"}
+      ]
+    },
+    "kalshi.exchange_transfer_reply": {
+      "provenance": [
+        {"doc_key": "kalshi_openapi", "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3", "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml", "from": "    IntraExchangeInstanceTransferResponse:", "through": "description: The ID of the transfer that was created"}
+      ],
+      "places": [
+        {"each": "$", "record": "exchange_transfer_reply"}
       ]
     },
     "kalshi.credit_history": {
