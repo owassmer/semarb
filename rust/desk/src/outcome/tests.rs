@@ -104,8 +104,10 @@ fn an_exchange_posts_both_assets_at_execution_and_an_unfilled_order_posts_nothin
     assert!(Leg::delivery(none, venue.clone()).is_err());
 }
 
-#[test]
-fn a_claim_pays_its_award_at_settlement_and_closing_it_returns_its_collateral() {
+/// The recorded Kalshi fifteen-minute ETH market under its own fee schedule and contract terms:
+/// the fold holding them, the listing's name, its venue and settlement terms, its least fill,
+/// and the yes ask and bid it was declared with.
+fn eth_market() -> (intake::Fold, Agreement, Arc<Venue>, Arc<reading::outcome::Settlement>, exact::num::PosQ, Q, Q) {
     let mut f = intake::Fold::new();
     // Kalshi's own declarations and the governing documents they cite: the
     // fee schedule an order trades under and the contract terms it pays under.
@@ -161,9 +163,16 @@ fn a_claim_pays_its_award_at_settlement_and_closing_it_returns_its_collateral() 
             .compile(f.view(), &listing)
             .unwrap(),
     );
-    let quantity = lot.to_q();
     let ask = number(market["yes_ask_dollars"].as_str().unwrap()).unwrap();
     let bid = number(market["yes_bid_dollars"].as_str().unwrap()).unwrap();
+    (f, name, venue, settlement, lot, ask, bid)
+}
+
+#[test]
+fn a_claim_pays_its_award_at_settlement_and_closing_it_returns_its_collateral() {
+    let (f, name, venue, settlement, lot, ask, bid) = eth_market();
+    let _ = &f;
+    let quantity = lot.to_q();
     let order = |side, limit: &Q, closing| Order {
         origin: "kalshi".into(),
         listing: scoped_key(name.id()),
@@ -263,4 +272,191 @@ fn a_claim_pays_its_award_at_settlement_and_closing_it_returns_its_collateral() 
     other.listing = (b"kalshi market".to_vec(), b"another".to_vec());
     assert!(Leg::claim(other, venue.clone(), settlement.clone()).is_err());
     assert!(Leg::delivery(order(Side::Buy, &ask, false), venue).is_err());
+}
+
+/// The decision on the recorded market: one take of its yes ask against holding, under no
+/// evidence, under a conditional read with an edge, and under a rate of capital that its
+/// lockup to the latest declared expiration does not repay.
+mod decision {
+    use super::super::{
+        credal::{CredalSet, JointRead, OrderRef},
+        joint::{after_business_days, assemble, decide, exp_neg, Tier},
+        menu::{declared_release, ActKind, Alternative, Menu, Scoped},
+        world::{BankrollState, ClaimEntry, PoolAccount, WorldDomain},
+    };
+    use super::*;
+    use exact::{
+        instant::UtcInstant,
+        logarithm::log_interval,
+        num::{PosMag, Sign},
+    };
+    use std::collections::BTreeMap;
+    use view::liquidity::LiquidityInventory;
+
+    fn q(n: u64, d: u64) -> Q {
+        Q::from_u64_ratio(Sign::Pos, n, PosMag::from_u64(d).unwrap())
+    }
+
+    fn some<T>(o: exact::opt::Opt<T>) -> T {
+        match o {
+            exact::opt::Opt::Some { value } => value,
+            exact::opt::Opt::None => panic!("a value was stated"),
+        }
+    }
+
+    /// The market's menu: holding, and buying `lots` least fills at its yes ask at once; a
+    /// bankroll of $100 in one Kalshi pool; the clock ten minutes before the market's close.
+    fn one_take(lots: u64) -> (Scoped, BankrollState, Leg) {
+        let (f, name, venue, settlement, lot, ask, _) = eth_market();
+        let numeraire = scoped_key(settlement.asset.id());
+        let bankroll = BankrollState::new(
+            numeraire.clone(),
+            vec![PoolAccount {
+                origin: "kalshi".into(),
+                account: "control".into(),
+                asset: numeraire.clone(),
+                available_cash: Q::from_u64(100),
+                numeraire_rate: Q::one(),
+                maintenance_floor: Q::zero(),
+            }],
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        let view::state::ScheduledTradingClose::Declared(close) =
+            f.view().scheduled_trading_close(&name)
+        else {
+            panic!("the recorded market declares its close")
+        };
+        let ten_minutes = Q::from_u64(600 * 1_000_000_000);
+        let now = UtcInstant::on(
+            close.clock().clone(),
+            close.ticks_ns().to_q().sub(&ten_minutes).floored().floor,
+            close.precision().clone(),
+        );
+        let key = scoped_key(name.id());
+        let claim = ClaimEntry {
+            origin: "kalshi".into(),
+            listing: key.clone(),
+            venue: venue.clone(),
+            settlement: settlement.clone(),
+            admits_void_refund: true,
+            close: declared_release(f.view(), &name),
+        };
+        assert!(claim.close.is_some(), "the market declares its latest expiration");
+        let domain = WorldDomain::compile(vec![claim], &[], &[]).unwrap();
+        let leg = Leg::claim(
+            Order {
+                origin: "kalshi".into(),
+                listing: key,
+                side: Side::Buy,
+                mode: LimitMode::IOC,
+                limit: ask,
+                quantity: lot.to_q().mul(&Q::from_u64(lots)),
+                closing: false,
+            },
+            venue,
+            settlement,
+        )
+        .unwrap();
+        let take = Alternative::orders(ActKind::Take, vec![leg.clone()], vec![lot], Vec::new()).unwrap();
+        let menu = Menu::build(
+            1,
+            f.view().last_stamp().unwrap(),
+            now.clone(),
+            [0; 32],
+            numeraire,
+            domain,
+            Arc::new(LiquidityInventory::at(f.view(), &now)),
+            Arc::new(Vec::new()),
+            vec![Alternative::hold(), take],
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        (
+            Scoped {
+                cut: 1,
+                chain: [0; 32],
+                menus: vec![menu],
+                refusals: BTreeMap::new(),
+            },
+            bankroll,
+            leg,
+        )
+    }
+
+    /// A read of the take: filled and paid 0.90, filled and unpaid 0.05, unfilled and paid
+    /// 0.03, unfilled and unpaid 0.02, within 1/100 in total variation.
+    fn edge(leg: &Leg) -> CredalSet {
+        let read = JointRead {
+            cut: 1,
+            orders: vec![OrderRef::of(leg)],
+            cells: vec![
+                (vec![(true, true)], q(90, 100)),
+                (vec![(true, false)], q(5, 100)),
+                (vec![(false, true)], q(3, 100)),
+                (vec![(false, false)], q(2, 100)),
+            ],
+            radius: q(1, 100),
+        };
+        CredalSet::from_reads(&[read], 1).unwrap()
+    }
+
+    #[test]
+    fn a_lone_take_under_no_evidence_never_beats_holding() {
+        let (scoped, bankroll, _) = one_take(10);
+        let joint = assemble(&scoped, &bankroll, &CredalSet::vacuous(), &BTreeMap::new()).unwrap();
+        let decision = decide(&joint).unwrap();
+        // The adversary fills the take exactly where it loses: no certificate beats holding.
+        assert!(decision.tier.is_none());
+        assert!(decision.units == joint.hold);
+    }
+
+    #[test]
+    fn a_conditional_read_with_an_edge_makes_the_take_beat_holding_certified() {
+        let (scoped, bankroll, leg) = one_take(10);
+        let joint = assemble(&scoped, &bankroll, &edge(&leg), &BTreeMap::new()).unwrap();
+        let decision = decide(&joint).unwrap();
+        assert!(decision.tier == Some(Tier::CredalGrowth));
+        assert!(decision.units[0].is_positive());
+        assert!(decision.chosen.lower.lower.compare(&decision.holding.upper) == Cmp::Greater);
+    }
+
+    #[test]
+    fn capital_locked_to_the_latest_expiration_at_a_high_rate_holds_instead() {
+        let (scoped, bankroll, leg) = one_take(10);
+        let numeraire = bankroll.numeraire.clone();
+        // A dollar freed earns 1/100000 a second: a week's lock costs it about e^-6.
+        let rates = BTreeMap::from([(("kalshi".to_string(), numeraire), q(1, 100_000))]);
+        let joint = assemble(&scoped, &bankroll, &edge(&leg), &rates).unwrap();
+        let decision = decide(&joint).unwrap();
+        assert!(decision.tier.is_none());
+    }
+
+    #[test]
+    fn the_exponential_enclosure_holds_its_bracket_and_precision() {
+        let precision = q(1, 1_000_000_000);
+        for x in [q(0, 1), q(1, 1000), q(1, 2), q(3, 1), q(25, 1)] {
+            let (lo, hi) = exp_neg(&x, &precision).unwrap();
+            assert!(lo.compare(&hi) != Cmp::Greater);
+            if lo.is_positive() {
+                // log(lo) <= -x <= log(hi)
+                assert!(some(log_interval(&lo, 40)).upper.compare(&x.neg()) != Cmp::Greater);
+            }
+            assert!(some(log_interval(&hi, 40)).lower.compare(&x.neg()) != Cmp::Less);
+            assert!(hi.sub(&lo).compare(&precision.add(&precision)) != Cmp::Greater);
+        }
+    }
+
+    #[test]
+    fn a_business_day_after_a_friday_ends_on_the_monday() {
+        // 2026-12-11 was a Friday, day 20798 of the UTC clock; noon on it.
+        let per_day = Q::from_u64(86_400 * 1_000_000_000);
+        let friday_noon = Q::from_u64(20_798).mul(&per_day).add(&Q::from_u64(43_200 * 1_000_000_000));
+        let end = after_business_days(&friday_noon, 1).unwrap();
+        // The end of Monday 2026-12-14 is the start of day 20802.
+        assert!(end == Q::from_u64(20_802).mul(&per_day));
+        assert!(after_business_days(&friday_noon, 0).unwrap() == friday_noon);
+    }
 }

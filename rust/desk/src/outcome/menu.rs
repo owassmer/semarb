@@ -1,0 +1,1355 @@
+//! Content-addressed decision menus at one cut: every venue-legal act on every coupled scope's
+//! books, the scope's admissible worlds, its held claims and working orders, and the shared
+//! displayed depth each act takes.
+use super::{
+    opposite,
+    world::{BankrollState, ClaimEntry, WorldDomain},
+    Course, Leg, Order, Position, Posting, Resolution,
+};
+use crate::markout::{cash::Venue, field, sweep, Fold, Sha256};
+use exact::{
+    amount::Rounding,
+    funding::least_fills,
+    funding::{transfer::Conversion, LotRange},
+    liquidity::RouteUse,
+    name::Agreement,
+    num::{Cmp, PosMag, PosQ, Q},
+    opt::Opt,
+    schema::ParamValue,
+    schema::{BookLevel, Side},
+};
+use intake::{admission::LimitMode, order_wire::format_ratio};
+use proposer::growth::conversion::{separate_conversions, size_circuit, Arc as ConvArc};
+use reading::outcome::{Compiler, Settlement};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+use view::Stamp;
+use view::{
+    liquidity::{reserved_uses, LiquidityInventory, NativeRouteKey},
+    scoped_key, Key, LifecycleKind, TermRole, View,
+};
+
+pub type MenuId = [u8; 32];
+pub type AlternativeId = [u8; 32];
+
+/// Every act kind a menu offers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActKind {
+    Hold,
+    Take,
+    PassiveQuote,
+    CancelOrder,
+    UnwindPosition,
+    CoupledBasket,
+    ConversionCircuit,
+}
+
+impl ActKind {
+    fn tag(self) -> u8 {
+        match self {
+            Self::Hold => 0,
+            Self::Take => 1,
+            // classified(wire_fact): stable enum tags 2..=6 for content-addressed AlternativeId
+            Self::PassiveQuote => 2,
+            // classified(wire_fact): stable enum tag 3 for CancelOrder
+            Self::CancelOrder => 3,
+            // classified(wire_fact): stable enum tag 4 for UnwindPosition
+            Self::UnwindPosition => 4,
+            // classified(wire_fact): stable enum tag 5 for CoupledBasket
+            Self::CoupledBasket => 5,
+            // classified(wire_fact): stable enum tag 6 for ConversionCircuit
+            Self::ConversionCircuit => 6,
+        }
+    }
+}
+
+/// One act in a [`Menu`]: orders sent together. No orders is [`ActKind::Hold`].
+#[derive(Clone)]
+pub struct Alternative {
+    pub kind: ActKind,
+    pub legs: Vec<Leg>,
+    /// Least fill (`lot`) per leg in `legs`.
+    pub lots: Vec<PosQ>,
+    /// Shared-liquidity route consumptions for `exact::liquidity::check_shared_liquidity`.
+    pub route_uses: Vec<RouteUse>,
+}
+
+/// A working order of the bankroll, as the order it is.
+#[derive(Clone)]
+pub struct Working {
+    /// Index into the bankroll's working orders.
+    pub order: usize,
+    pub leg: Leg,
+}
+
+fn at_limit(leg: &Leg, quantity: &Q) -> [BookLevel; 1] {
+    [BookLevel {
+        price: leg.limit.clone(),
+        qty: quantity.clone(),
+    }]
+}
+
+/// Worst-case postings over every liquidity role the order mode admits, for
+/// `quantity` executed at `leg.limit` under `resolution`.
+pub(crate) fn least_role_course(
+    leg: &Leg,
+    quantity: &Q,
+    resolution: &Resolution,
+) -> Result<(Vec<Posting>, Position), String> {
+    let slices = at_limit(leg, quantity);
+    let mut worst: Option<(Vec<Posting>, Position)> = None;
+    for &role in leg.roles() {
+        let outcome = leg.cash_resolved(&slices, role, resolution)?;
+        worst = Some(match worst {
+            None => (outcome.postings, outcome.position),
+            Some((mut postings, position)) => {
+                if position != outcome.position || postings.len() != outcome.postings.len() {
+                    return Err("an order's roles leave different positions".into());
+                }
+                for (kept, other) in postings.iter_mut().zip(&outcome.postings) {
+                    if kept.origin != other.origin
+                        || kept.asset != other.asset
+                        || kept.due != other.due
+                    {
+                        return Err("an order's roles post to different accounts".into());
+                    }
+                    kept.amount = kept.amount.min(&other.amount);
+                }
+                (postings, position)
+            }
+        });
+    }
+    worst.ok_or_else(|| "an order executes in some role".to_owned())
+}
+
+impl Alternative {
+    pub fn hold() -> Self {
+        Self {
+            kind: ActKind::Hold,
+            legs: Vec::new(),
+            lots: Vec::new(),
+            route_uses: Vec::new(),
+        }
+    }
+
+    pub fn orders(
+        kind: ActKind,
+        legs: Vec<Leg>,
+        lots: Vec<PosQ>,
+        route_uses: Vec<RouteUse>,
+    ) -> Result<Self, String> {
+        if legs.is_empty() {
+            return Err("an act sends at least one order".into());
+        }
+        if legs.len() != lots.len() {
+            return Err("legs and lots must have matching length".into());
+        }
+        for (leg, lot) in legs.iter().zip(&lots) {
+            match least_fills(&leg.quantity, lot) {
+                Opt::Some { .. } => {}
+                Opt::None => return Err("order quantity off its least-fill grid".into()),
+            }
+        }
+        Ok(Self {
+            kind,
+            legs,
+            lots,
+            route_uses,
+        })
+    }
+
+    pub fn id(&self) -> AlternativeId {
+        let mut h = Sha256::new();
+        h.update(b"semarb:alternative:v2");
+        h.update([self.kind.tag()]);
+        h.update(self.legs.len().to_le_bytes());
+        for (leg, lot) in self.legs.iter().zip(&self.lots) {
+            field(&mut h, leg.origin.as_bytes());
+            field(&mut h, &leg.listing.0);
+            field(&mut h, &leg.listing.1);
+            h.update([
+                u8::from(leg.side == Side::Buy),
+                u8::from(leg.mode.immediate()),
+                u8::from(leg.mode.post_only),
+                u8::from(leg.closing),
+            ]);
+            for q in [&leg.limit, &leg.quantity, &lot.to_q()] {
+                field(&mut h, format_ratio(q).as_bytes());
+            }
+        }
+        h.finalize()
+    }
+}
+
+/// Content-addressed menu of one scope's acts at a single decision cut, bound to the bus
+/// chain digest and the cut's deduplicated [`LiquidityInventory`].
+pub struct Menu {
+    pub id: MenuId,
+    pub cut: u64,
+    pub at: Stamp,
+    pub chain: [u8; 32],
+    pub numeraire: Key,
+    pub domain: WorldDomain,
+    pub inventory: Arc<LiquidityInventory>,
+    pub reserved_uses: Arc<Vec<RouteUse>>,
+    /// `alternatives[0]` is always [`Alternative::hold`].
+    pub alternatives: Vec<Alternative>,
+    /// The bankroll's held claims in this scope (indices into its holdings), each in exactly
+    /// one scope of the cut.
+    pub holdings: Vec<usize>,
+    /// The bankroll's working orders on this scope's listings.
+    pub working: Vec<Working>,
+    /// The view's clock at the cut: what every release time is counted from.
+    pub now: exact::instant::UtcInstant,
+}
+
+fn listing_active(view: &View, origin: &str, listing: &Agreement) -> bool {
+    if view.payout_fix(listing).is_some() {
+        return false;
+    }
+    let Some(rec) = view.lifecycle(origin, listing) else {
+        return true;
+    };
+    if !matches!(
+        rec.kind,
+        LifecycleKind::Halted | LifecycleKind::Closed | LifecycleKind::Finalized
+    ) {
+        return true;
+    }
+    match (&rec.effective_at, view.current_utc()) {
+        (Some(eff), Some(now)) => eff.ticks_ns().compare(now.ticks_ns()) == Cmp::Greater,
+        (Some(_), None) => true,
+        (None, _) => false,
+    }
+}
+
+fn compute_menu_id(
+    cut: u64,
+    chain: &[u8; 32],
+    numeraire: &Key,
+    alternatives: &[Alternative],
+) -> MenuId {
+    let mut h = Sha256::new();
+    h.update(b"semarb:menu:v1");
+    h.update(cut.to_le_bytes());
+    h.update(chain);
+    field(&mut h, &numeraire.0);
+    field(&mut h, &numeraire.1);
+    h.update(alternatives.len().to_le_bytes());
+    for alt in alternatives {
+        h.update(alt.id());
+    }
+    h.finalize()
+}
+
+impl Menu {
+    /// Assemble a content-addressed [`Menu`] (`alternatives[0]` must be [`ActKind::Hold`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn build(
+        cut: u64,
+        at: Stamp,
+        now: exact::instant::UtcInstant,
+        chain: [u8; 32],
+        numeraire: Key,
+        domain: WorldDomain,
+        inventory: Arc<LiquidityInventory>,
+        reserved_uses: Arc<Vec<RouteUse>>,
+        alternatives: Vec<Alternative>,
+        holdings: Vec<usize>,
+        working: Vec<Working>,
+    ) -> Result<Self, String> {
+        if alternatives.is_empty() || alternatives[0].kind != ActKind::Hold {
+            return Err("menu must start with Alternative::hold() at index 0".into());
+        }
+        let id = compute_menu_id(cut, &chain, &numeraire, &alternatives);
+        Ok(Self {
+            id,
+            cut,
+            at,
+            now,
+            chain,
+            numeraire,
+            domain,
+            inventory,
+            reserved_uses,
+            alternatives,
+            holdings,
+            working,
+        })
+    }
+}
+
+/// A market the desk can act on at this cut: its displayed book, the terms it
+/// trades under and, for a claim, the settlement terms it pays under.
+struct LiveBook {
+    origin: String,
+    agreement: Agreement,
+    key: Key,
+    listing: view::state::Listing,
+    bids: Vec<BookLevel>,
+    asks: Vec<BookLevel>,
+    venue: Arc<Venue>,
+    settlement: Option<Arc<Settlement>>,
+    lot: PosQ,
+    tick: PosQ,
+    units: Q,
+    admits_sell: bool,
+}
+
+/// One market's book as the desk can act on it, or why it cannot.
+fn live_book(
+    view: &View,
+    compiler: &mut Compiler,
+    origin: &str,
+    agreement: &Agreement,
+    bids: Vec<BookLevel>,
+    asks: Vec<BookLevel>,
+) -> Result<LiveBook, String> {
+    if !listing_active(view, origin, agreement) {
+        return Err("book: listing not open for trading".into());
+    }
+    if bids.is_empty() && asks.is_empty() {
+        return Err("book: nothing displayed".into());
+    }
+    let listing = view
+        .listing(agreement)
+        .ok_or("book: no listing declaration")?;
+    let (venue, lot, tick, units, admits_sell) =
+        Fold::venue(view, origin, agreement).map_err(|e| format!("book: venue terms: {e}"))?;
+    let venue = venue.map_err(|e| format!("book: venue terms: {e}"))?;
+    let settlement = match &venue {
+        Venue::Claim(_) => Some(Arc::new(
+            compiler
+                .compile(view, &listing)
+                .map_err(|e| format!("book: settlement terms: {e}"))?,
+        )),
+        Venue::Delivery(..) => None,
+    };
+    Ok(LiveBook {
+        origin: origin.to_owned(),
+        agreement: agreement.clone(),
+        key: scoped_key(agreement.id()),
+        listing,
+        bids,
+        asks,
+        venue: Arc::new(venue),
+        settlement,
+        lot,
+        tick,
+        units,
+        admits_sell,
+    })
+}
+
+/// One order bound to a live book: the leg, its least fill, and the displayed levels it takes.
+type BoundLeg = (Leg, PosQ, Vec<RouteUse>);
+
+fn bind_leg(
+    m: &LiveBook,
+    side: Side,
+    mode: LimitMode,
+    limit: Q,
+    qty: Q,
+    closing: bool,
+    routes: &BTreeMap<NativeRouteKey, u64>,
+) -> Result<BoundLeg, String> {
+    let order = Order {
+        origin: m.origin.clone(),
+        listing: m.key.clone(),
+        side,
+        mode,
+        limit: limit.clone(),
+        quantity: qty.clone(),
+        closing,
+    };
+    let leg = match &m.settlement {
+        Some(s) => Leg::claim(order, m.venue.clone(), s.clone()),
+        None => Leg::delivery(order, m.venue.clone()),
+    }?;
+    let mut uses = Vec::new();
+    if mode.immediate() {
+        let levels = if side == Side::Buy { &m.asks } else { &m.bids };
+        let (_, slices) = sweep(levels, side == Side::Buy, &limit, &qty);
+        let book_side = opposite(side);
+        for sl in slices {
+            let rk = NativeRouteKey {
+                origin: m.origin.clone(),
+                listing: m.agreement.clone(),
+                side: book_side,
+                price: sl.price,
+            };
+            if let Some(&route_id) = routes.get(&rk) {
+                uses.push(RouteUse {
+                    route_id,
+                    quantity: sl.qty,
+                });
+            }
+        }
+    }
+    Ok((leg, m.lot.clone(), uses))
+}
+
+/// Disjoint sets over market indices.
+struct Components {
+    parent: Vec<usize>,
+}
+
+impl Components {
+    fn new(n: usize) -> Self {
+        Self {
+            parent: (0..n).collect(),
+        }
+    }
+    fn find(&mut self, mut i: usize) -> usize {
+        while self.parent[i] != i {
+            self.parent[i] = self.parent[self.parent[i]];
+            i = self.parent[i];
+        }
+        i
+    }
+    fn union(&mut self, a: usize, b: usize) {
+        let (ra, rb) = (self.find(a), self.find(b));
+        if ra != rb {
+            self.parent[ra.max(rb)] = ra.min(rb);
+        }
+    }
+}
+
+/// Every coupled scope's menu at one cut, and what was left out and why.
+pub struct Scoped {
+    pub cut: u64,
+    pub chain: [u8; 32],
+    pub menus: Vec<Menu>,
+    /// Books, listings, alternatives and scopes no menu holds, by reason.
+    pub refusals: BTreeMap<String, u64>,
+}
+
+/// The settlement asset award of one long unit of a claim at a world, for
+/// the Tier-1 bracket's payoff rows.
+fn unit_payoff(settlement: &Settlement, resolution: &Resolution) -> Result<Q, String> {
+    match resolution {
+        Resolution::Determined(unit) => settlement.pay(Side::Buy, &Q::one(), unit),
+        Resolution::VoidRefund => Err("a void world pays back what was paid, not a fixed award".into()),
+        Resolution::Pending => Err("a pending claim has no award at the epoch".into()),
+    }
+}
+
+/// The least any fill of a take at `price` can be charged per contract on top of its principal,
+/// from the venue's taker schedule (`exact::fees::fee_floor_per_unit`): a candidate priced at it
+/// is never shown dead by a fee no fill would charge. The exact cash at the chosen size decides.
+fn fee_floor(m: &LiveBook, price: &Q) -> Result<Q, String> {
+    let terms = m.venue.terms();
+    let full = match terms.award_funding()? {
+        exact::funding::AwardFunding::Complement { full } => full,
+        exact::funding::AwardFunding::Premium { .. } => price.clone(),
+    };
+    match exact::fees::fee_floor_per_unit(&terms.taker_fee, price, &full) {
+        Opt::Some { value } => Ok(value),
+        Opt::None => Err("the taker schedule is malformed at the price".into()),
+    }
+}
+
+/// The scope's Tier-1 surplus basket: the exact primal-dual bracket over its claim books at full
+/// displayed depth and its admissible worlds (`proposer::bracket`, checked in `exact`), each
+/// level charged its fee floor. Where the bracket's lower bound is positive, the plan gains in
+/// every world if every leg fills whole; it is offered as one act and valued like any other,
+/// its fills and their joint law included. `None` where the books admit no surplus.
+fn surplus_basket(
+    domain: &WorldDomain,
+    claim_books: &[&LiveBook],
+    routes: &BTreeMap<NativeRouteKey, u64>,
+) -> Result<Option<Alternative>, String> {
+    use proposer::bracket::{solve_tier1_bracket, BookLevel as BracketLevel, InstrumentBook};
+    if claim_books.is_empty() {
+        return Ok(None);
+    }
+    let mut books = Vec::with_capacity(claim_books.len());
+    let mut columns = Vec::with_capacity(claim_books.len());
+    for m in claim_books {
+        let ci = domain
+            .claim_index(&m.origin, &m.key)
+            .ok_or("bracket book's claim is not in its scope's worlds")?;
+        columns.push(ci);
+        let mut asks = Vec::with_capacity(m.asks.len());
+        for l in &m.asks {
+            asks.push(
+                BracketLevel::new(l.price.clone(), l.qty.clone(), fee_floor(m, &l.price)?)
+                    .map_err(|e| e.to_string())?,
+            );
+        }
+        let mut bids = Vec::new();
+        if m.admits_sell {
+            for l in &m.bids {
+                bids.push(
+                    BracketLevel::new(l.price.clone(), l.qty.clone(), fee_floor(m, &l.price)?)
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+        }
+        books.push(InstrumentBook::new(asks, bids));
+    }
+    // A world where a claim is voided returns what each level paid, which is no fixed payoff
+    // per unit, so the bracket (candidate generation only) leaves it out; the decision prices
+    // every world, voids included, with the exact cash of the basket it proposes.
+    let mut payoffs = Vec::with_capacity(domain.worlds.len());
+    for world in &domain.worlds {
+        if columns
+            .iter()
+            .any(|&ci| matches!(world.resolutions[ci], Resolution::VoidRefund))
+        {
+            continue;
+        }
+        let mut row = Vec::with_capacity(claim_books.len());
+        for (m, &ci) in claim_books.iter().zip(&columns) {
+            let settlement = m.settlement.as_ref().ok_or("a bracket instrument is a claim")?;
+            row.push(unit_payoff(settlement, &world.resolutions[ci])?);
+        }
+        payoffs.push(row);
+    }
+    let bracket = solve_tier1_bracket(&books, &payoffs, &[], None).map_err(|e| e.to_string())?;
+    if !bracket.is_certified_surplus() {
+        return Ok(None);
+    }
+    let mut legs = Vec::new();
+    let mut lots = Vec::new();
+    let mut uses = Vec::new();
+    for (n, m) in claim_books.iter().enumerate() {
+        let weight = &bracket.primal.weights[n];
+        if weight.is_zero() {
+            continue;
+        }
+        let side = if weight.is_positive() { Side::Buy } else { Side::Sell };
+        let levels = if side == Side::Buy { &m.asks } else { &m.bids };
+        // The order's limit is the last level the plan takes on its book.
+        let mut limit: Option<Q> = None;
+        for f in bracket.primal.fills.iter().filter(|f| f.instrument == n) {
+            let price = &levels
+                .get(f.level_index)
+                .ok_or("bracket fill outside the displayed book")?
+                .price;
+            limit = Some(match (limit, side) {
+                (None, _) => price.clone(),
+                (Some(l), Side::Buy) => l.max(price),
+                (Some(l), Side::Sell) => l.min(price),
+            });
+        }
+        let limit = limit.ok_or("bracket weight without a fill")?;
+        let count = Rounding::Down.apply(&PosQ::one(), &weight.abs().over(exact::num::Sign::Pos, &m.lot));
+        if !count.is_positive() {
+            return Err("surplus basket smaller than one least fill of a leg".into());
+        }
+        let (leg, lot, leg_uses) = bind_leg(
+            m,
+            side,
+            LimitMode::IOC,
+            limit,
+            lot_mul(&m.lot, &count),
+            false,
+            routes,
+        )?;
+        legs.push(leg);
+        lots.push(lot);
+        uses.extend(leg_uses);
+    }
+    Alternative::orders(ActKind::CoupledBasket, legs, lots, uses).map(Some)
+}
+
+/// What a claim node of the cut is: a displayed book, a held claim with no book at the cut, or
+/// a working order with no book at the cut.
+enum Node {
+    Book(usize),
+    Held(usize),
+    Working(usize),
+}
+
+/// A working order of the bankroll as a leg under its listing's terms.
+fn working_leg(
+    view: &View,
+    compiler: &mut Compiler,
+    order: &super::world::WorkingOrder,
+) -> Result<(Leg, Option<Arc<Settlement>>), String> {
+    let (venue, ..) = Fold::venue(view, &order.origin, &order.listing)
+        .map_err(|e| format!("working order: venue terms: {e}"))?;
+    let venue = Arc::new(venue.map_err(|e| format!("working order: venue terms: {e}"))?);
+    let listing = view
+        .listing(&order.listing)
+        .ok_or("working order: no listing declaration")?;
+    let o = Order {
+        origin: order.origin.clone(),
+        listing: scoped_key(order.listing.id()),
+        side: order.side,
+        mode: LimitMode::GTC,
+        limit: order.limit.clone(),
+        quantity: order.remaining_qty.clone(),
+        closing: false,
+    };
+    match &*venue {
+        Venue::Claim(_) => {
+            let settlement = Arc::new(
+                compiler
+                    .compile(view, &listing)
+                    .map_err(|e| format!("working order: settlement terms: {e}"))?,
+            );
+            Ok((Leg::claim(o, venue.clone(), settlement.clone())?, Some(settlement)))
+        }
+        Venue::Delivery(..) => Ok((Leg::delivery(o, venue.clone())?, None)),
+    }
+}
+
+/// The latest instant a listing's award can be determined at, as its declaration states it: the
+/// latest expiration it declares, or else its declared trading close. In `Γ` a claim's award can
+/// come any time up to it, so its release is counted from it. `None` where it declares neither,
+/// or more than one of either.
+pub(crate) fn declared_release(view: &View, agreement: &Agreement) -> Option<exact::instant::UtcInstant> {
+    let listing = view.listing(agreement)?;
+    let mut latest: Vec<exact::instant::UtcInstant> = Vec::new();
+    for p in &listing.params {
+        if p.quantity.id().registry() == b"term"
+            && p.quantity.id().code() == b"latest_expiration_time"
+        {
+            if let ParamValue::Instant { value } = &p.value {
+                if !latest.contains(value) {
+                    latest.push(value.clone());
+                }
+            }
+        }
+    }
+    match latest.as_slice() {
+        [one] => return Some(one.clone()),
+        [] => {}
+        _ => return None,
+    }
+    match view.scheduled_trading_close(agreement) {
+        view::state::ScheduledTradingClose::Declared(close) => Some(close),
+        view::state::ScheduledTradingClose::Conflicting(_)
+        | view::state::ScheduledTradingClose::Absent => None,
+    }
+}
+
+fn claim_entry(
+    view: &View,
+    origin: &str,
+    key: &Key,
+    venue: &Arc<Venue>,
+    settlement: &Arc<Settlement>,
+) -> ClaimEntry {
+    let agreement = Agreement::of(exact::name::Scoped::of(&key.0, &key.1));
+    ClaimEntry {
+        origin: origin.to_owned(),
+        listing: key.clone(),
+        venue: venue.clone(),
+        settlement: settlement.clone(),
+        admits_void_refund: true,
+        close: declared_release(view, &agreement),
+    }
+}
+
+impl Scoped {
+    /// Every coupled scope's menu at the view's cut. A claim node is a displayed book, a held
+    /// claim with no book, or a working order with no book; a scope is the nodes a declared or
+    /// compiled relation joins (a shared fixing, an exclusive event, one listing naming another,
+    /// spot books sharing an asset), so a cut with thousands of listings has thousands of small
+    /// world domains rather than one product of them all. Every held claim and working order is
+    /// in exactly one scope. Every book, listing and scope left out is counted by reason.
+    pub fn from_view(
+        view: &View,
+        compiler: &mut Compiler,
+        chain: [u8; 32],
+        bankroll: &BankrollState,
+    ) -> Result<Self, String> {
+        let now = view.current_utc().ok_or("missing view clock")?;
+        let at = view.last_stamp().ok_or("missing view stamp")?;
+        let cut = view.cut_u64();
+        let inventory = Arc::new(LiquidityInventory::at(view, &now));
+        let reserved = Arc::new(reserved_uses(view, &inventory).map_err(|e| format!("{e:?}"))?);
+        let acting: BTreeSet<&str> = bankroll.pools.iter().map(|p| p.origin.as_str()).collect();
+        let mut refusals: BTreeMap<String, u64> = BTreeMap::new();
+        let mut routes: BTreeMap<NativeRouteKey, u64> = BTreeMap::new();
+        for rb in &inventory.route_bindings {
+            routes.insert(rb.key.clone(), rb.id);
+        }
+
+        // Every displayed book at an origin a pool can act at, once: a full
+        // book and the same listing's top quote are one market, full first.
+        let mut markets: Vec<LiveBook> = Vec::new();
+        let mut seen: BTreeSet<(String, Key)> = BTreeSet::new();
+        let mut take = |origin: &str, agreement: &Agreement, bids: Vec<BookLevel>, asks: Vec<BookLevel>| {
+            if !acting.contains(origin) {
+                *refusals
+                    .entry(format!("book: no funded pool at its origin ({origin})"))
+                    .or_default() += 1;
+                return;
+            }
+            if !seen.insert((origin.to_owned(), scoped_key(agreement.id()))) {
+                return;
+            }
+            match live_book(view, compiler, origin, agreement, bids, asks) {
+                Ok(m) => markets.push(m),
+                Err(reason) => *refusals.entry(reason).or_default() += 1,
+            }
+        };
+        for ((origin, _), book) in view.books() {
+            take(
+                origin,
+                &book.listing,
+                book.bids.iter().cloned().collect(),
+                book.asks.iter().cloned().collect(),
+            );
+        }
+        for ((origin, _), top) in view.top_quotes() {
+            take(origin, &top.listing, top.bids.clone(), top.asks.clone());
+        }
+
+        // Claim nodes: books first, then held claims and working orders with no book.
+        let mut nodes: Vec<Node> = (0..markets.len()).map(Node::Book).collect();
+        let book_of = |origin: &str, key: &Key| {
+            markets.iter().position(|m| m.origin == origin && &m.key == key)
+        };
+        let mut holding_node = Vec::with_capacity(bankroll.holdings.len());
+        for (h, held) in bankroll.holdings.iter().enumerate() {
+            match book_of(&held.origin, &held.holding.listing) {
+                Some(i) => holding_node.push(i),
+                None => {
+                    nodes.push(Node::Held(h));
+                    holding_node.push(nodes.len() - 1);
+                }
+            }
+        }
+        let mut working: Vec<(usize, Working, Option<Arc<Settlement>>)> = Vec::new();
+        for (o, order) in bankroll.working_orders.iter().enumerate() {
+            let (leg, settlement) = match working_leg(view, compiler, order) {
+                Ok(bound) => bound,
+                Err(reason) => {
+                    *refusals.entry(reason).or_default() += 1;
+                    continue;
+                }
+            };
+            let node = match book_of(&leg.origin, &leg.listing) {
+                Some(i) => i,
+                None => {
+                    nodes.push(Node::Working(o));
+                    nodes.len() - 1
+                }
+            };
+            working.push((node, Working { order: o, leg }, settlement));
+        }
+
+        // What each node's coupling reads: its settlement terms, its listing's declaration, and
+        // the assets a delivery exchanges.
+        let mut couple_settlement: Vec<Option<Arc<Settlement>>> = Vec::with_capacity(nodes.len());
+        let mut couple_listing: Vec<Option<view::state::Listing>> = Vec::with_capacity(nodes.len());
+        let mut couple_assets: Vec<Vec<Key>> = Vec::with_capacity(nodes.len());
+        for node in &nodes {
+            match node {
+                Node::Book(i) => {
+                    let m = &markets[*i];
+                    couple_settlement.push(m.settlement.clone());
+                    couple_listing.push(Some(m.listing.clone()));
+                    couple_assets.push(match &*m.venue {
+                        Venue::Delivery(_, exch) => vec![scoped_key(exch.base.id()), scoped_key(exch.quote.id())]
+                            .into_iter()
+                            .filter(|a| *a != bankroll.numeraire)
+                            .collect(),
+                        Venue::Claim(_) => Vec::new(),
+                    });
+                }
+                Node::Held(h) => {
+                    let held = &bankroll.holdings[*h];
+                    let agreement = Agreement::of(exact::name::Scoped::of(
+                        &held.holding.listing.0,
+                        &held.holding.listing.1,
+                    ));
+                    couple_settlement.push(Some(held.settlement.clone()));
+                    couple_listing.push(view.listing(&agreement));
+                    couple_assets.push(Vec::new());
+                }
+                Node::Working(o) => {
+                    let (_, w, settlement) = working
+                        .iter()
+                        .find(|(_, w, _)| w.order == *o)
+                        .ok_or("a working node without its order")?;
+                    couple_settlement.push(settlement.clone());
+                    couple_listing.push(view.listing(&bankroll.working_orders[w.order].listing));
+                    couple_assets.push(Vec::new());
+                }
+            }
+        }
+
+        // Join the nodes a relation couples.
+        let n = nodes.len();
+        let mut comps = Components::new(n);
+        let mut by_fixing: Vec<(view::terms::Fixing, usize)> = Vec::new();
+        let mut by_event: BTreeMap<Key, usize> = BTreeMap::new();
+        let mut by_listing: BTreeMap<Key, usize> = BTreeMap::new();
+        let mut by_asset: BTreeMap<Key, usize> = BTreeMap::new();
+        for i in 0..n {
+            if let (Some(_), Some(listing)) = (&couple_settlement[i], &couple_listing[i]) {
+                let _ = listing;
+                let key = match &nodes[i] {
+                    Node::Book(b) => markets[*b].key.clone(),
+                    Node::Held(h) => bankroll.holdings[*h].holding.listing.clone(),
+                    Node::Working(o) => scoped_key(bankroll.working_orders[*o].listing.id()),
+                };
+                by_listing.entry(key).or_insert(i);
+            }
+        }
+        for i in 0..n {
+            if let Some(settlement) = &couple_settlement[i] {
+                if let Some(measure) = settlement.measurement() {
+                    match by_fixing.iter().find(|(f, _)| *f == measure.fixing).map(|(_, j)| *j) {
+                        Some(j) => comps.union(i, j),
+                        None => by_fixing.push((measure.fixing.clone(), i)),
+                    }
+                }
+            }
+            if let Some(listing) = &couple_listing[i] {
+                if couple_settlement[i].is_some() {
+                    if let Some(event) = super::world::exclusive_event(listing) {
+                        match by_event.get(&event) {
+                            Some(&j) => comps.union(i, j),
+                            None => {
+                                by_event.insert(event, i);
+                            }
+                        }
+                    }
+                    for p in &listing.params {
+                        if let ParamValue::Agreement { agreement } = &p.value {
+                            if let Some(&j) = by_listing.get(&scoped_key(agreement.id())) {
+                                if j != i {
+                                    comps.union(i, j);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for asset in &couple_assets[i] {
+                match by_asset.get(asset) {
+                    Some(&j) => comps.union(i, j),
+                    None => {
+                        by_asset.insert(asset.clone(), i);
+                    }
+                }
+            }
+        }
+        let mut members: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for i in 0..n {
+            let root = comps.find(i);
+            members.entry(root).or_default().push(i);
+        }
+
+        let mut menus = Vec::new();
+        for scope in members.into_values() {
+            let books: Vec<usize> = scope
+                .iter()
+                .filter_map(|&i| match nodes[i] {
+                    Node::Book(b) => Some(b),
+                    Node::Held(_) | Node::Working(_) => None,
+                })
+                .collect();
+            let holdings: Vec<usize> = (0..bankroll.holdings.len())
+                .filter(|&h| scope.contains(&holding_node[h]))
+                .collect();
+            let scope_working: Vec<(Working, Option<Arc<Settlement>>)> = working
+                .iter()
+                .filter(|(node, _, _)| scope.contains(node))
+                .map(|(_, w, s)| (w.clone(), s.clone()))
+                .collect();
+            match Self::scope_menu(
+                view,
+                bankroll,
+                &markets,
+                &books,
+                holdings,
+                scope_working,
+                &routes,
+                &now,
+                cut,
+                &at,
+                chain,
+                &inventory,
+                &reserved,
+                &mut refusals,
+            ) {
+                Ok(menu) => menus.push(menu),
+                Err(reason) => *refusals.entry(format!("scope: {reason}")).or_default() += 1,
+            }
+        }
+        Ok(Self {
+            cut,
+            chain,
+            menus,
+            refusals,
+        })
+    }
+
+    /// Bounds on each non-numeraire asset's value in the numeraire at the decision's horizon,
+    /// over `Γ`: from nothing to the bid displayed now. An asset held to the horizon can be worth
+    /// anything down to nothing, and no declaration bounds it above zero; only evidence values
+    /// it higher. Its upper end is the bid where a book displays one, and its pool's rate else.
+    fn asset_bounds<'a>(
+        bankroll: &BankrollState,
+        markets: impl Iterator<Item = &'a LiveBook>,
+    ) -> Vec<(Key, [Q; 2])> {
+        let mut bounds: BTreeMap<Key, [Q; 2]> = BTreeMap::new();
+        for m in markets {
+            if let Venue::Delivery(_, exch) = &*m.venue {
+                let base = scoped_key(exch.base.id());
+                if scoped_key(exch.quote.id()) == bankroll.numeraire && base != bankroll.numeraire {
+                    if let Some(bid) = m.bids.first() {
+                        bounds.entry(base).or_insert([Q::zero(), bid.price.clone()]);
+                    }
+                }
+            }
+        }
+        for p in &bankroll.pools {
+            if p.asset != bankroll.numeraire {
+                bounds
+                    .entry(p.asset.clone())
+                    .or_insert([Q::zero(), p.numeraire_rate.clone()]);
+            }
+        }
+        bounds.into_iter().collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scope_menu(
+        view: &View,
+        bankroll: &BankrollState,
+        markets: &[LiveBook],
+        scope: &[usize],
+        holdings: Vec<usize>,
+        working: Vec<(Working, Option<Arc<Settlement>>)>,
+        routes: &BTreeMap<NativeRouteKey, u64>,
+        now: &exact::instant::UtcInstant,
+        cut: u64,
+        at: &Stamp,
+        chain: [u8; 32],
+        inventory: &Arc<LiquidityInventory>,
+        reserved: &Arc<Vec<RouteUse>>,
+        refusals: &mut BTreeMap<String, u64>,
+    ) -> Result<Menu, String> {
+        let books: Vec<&LiveBook> = scope.iter().map(|&i| &markets[i]).collect();
+        let mut claims: Vec<ClaimEntry> = Vec::new();
+        let add = |claims: &mut Vec<ClaimEntry>, entry: ClaimEntry| {
+            if !claims.iter().any(|c| c.origin == entry.origin && c.listing == entry.listing) {
+                claims.push(entry);
+            }
+        };
+        for m in &books {
+            if let Some(s) = &m.settlement {
+                add(&mut claims, claim_entry(view, &m.origin, &m.key, &m.venue, s));
+            }
+        }
+        for &h in &holdings {
+            let held = &bankroll.holdings[h];
+            add(
+                &mut claims,
+                claim_entry(view, &held.origin, &held.holding.listing, &held.venue, &held.settlement),
+            );
+        }
+        for (w, settlement) in &working {
+            if let (Some(s), Some(venue)) = (settlement, w.leg.venue()) {
+                add(&mut claims, claim_entry(view, &w.leg.origin, &w.leg.listing, venue, s));
+            }
+        }
+        let constraints = super::world::declared_exclusivity(view, &claims);
+        let bounds = Self::asset_bounds(bankroll, books.iter().copied());
+        let domain = WorldDomain::compile(claims, &constraints, &bounds)
+            .map_err(|e| format!("world domain: {e}"))?;
+        let mut refuse = |reason: String| *refusals.entry(reason).or_default() += 1;
+
+        let mut alternatives = vec![Alternative::hold()];
+        for m in &books {
+            let conditions = match view::terms::OrderConditions::read(&m.listing, &m.units) {
+                Ok(c) => c,
+                Err(reason) => {
+                    refuse(format!("book: order conditions: {reason}"));
+                    continue;
+                }
+            };
+            // Unwinds of what is held here, into the displayed opposite depth.
+            for held in holdings
+                .iter()
+                .map(|&h| &bankroll.holdings[h])
+                .filter(|h| h.origin == m.origin && h.holding.listing == m.key)
+            {
+                let exit = opposite(held.holding.side);
+                if exit == Side::Sell && !m.admits_sell {
+                    refuse("unwind: the venue takes no sale here".into());
+                    continue;
+                }
+                let levels = if exit == Side::Buy { &m.asks } else { &m.bids };
+                let mut available = Q::zero();
+                for level in levels {
+                    available = available.add(&level.qty);
+                    let qty = held.holding.quantity.min(&available);
+                    let Opt::Some { value: count } = least_fills(&qty, &m.lot) else {
+                        refuse("unwind: off the least-fill grid".into());
+                        break;
+                    };
+                    if !count.is_positive() {
+                        continue;
+                    }
+                    match bind_leg(m, exit, LimitMode::IOC, level.price.clone(), lot_mul(&m.lot, &count), true, routes)
+                        .and_then(|(leg, lot, uses)| {
+                            Alternative::orders(ActKind::UnwindPosition, vec![leg], vec![lot], uses)
+                        }) {
+                        Ok(alt) => alternatives.push(alt),
+                        Err(reason) => refuse(format!("unwind: {reason}")),
+                    }
+                    if qty == held.holding.quantity {
+                        break;
+                    }
+                }
+            }
+            for side in [Side::Buy, Side::Sell] {
+                if side == Side::Sell && !m.admits_sell {
+                    continue;
+                }
+                // Takes at every displayed level: the order at each level's
+                // price for everything displayed up to it. The decision sizes
+                // each and walks them from the touch.
+                if conditions.limit_mode(false, true).is_ok() {
+                    let (levels, round) = if side == Side::Buy {
+                        (&m.asks, Rounding::Up)
+                    } else {
+                        (&m.bids, Rounding::Down)
+                    };
+                    let mut available = Q::zero();
+                    let mut iter = levels.iter().peekable();
+                    while let Some(level) = iter.next() {
+                        available = available.add(&level.qty);
+                        let limit = round.apply(&m.tick, &level.price);
+                        if iter
+                            .peek()
+                            .is_some_and(|next| round.apply(&m.tick, &next.price) == limit)
+                        {
+                            continue;
+                        }
+                        let range = match conditions.lots(&m.lot, &limit, &available) {
+                            Ok(range) => range,
+                            Err(reason) => {
+                                refuse(format!("take: lot range: {reason}"));
+                                continue;
+                            }
+                        };
+                        if !range.contains(&range.last) {
+                            continue;
+                        }
+                        match bind_leg(m, side, LimitMode::IOC, limit, lot_mul(&m.lot, &range.last), false, routes)
+                            .and_then(|(leg, lot, uses)| {
+                                Alternative::orders(ActKind::Take, vec![leg], vec![lot], uses)
+                            }) {
+                            Ok(alt) => alternatives.push(alt),
+                            Err(reason) => refuse(format!("take: {reason}")),
+                        }
+                    }
+                }
+                // Resting quotes at the own-side touch and one tick inside
+                // it, sized to what the order's pool could reserve.
+                let passive = if conditions.limit_mode(true, false).is_ok() {
+                    Some(LimitMode::POST_ONLY)
+                } else if conditions.limit_mode(false, false).is_ok() {
+                    Some(LimitMode::GTC)
+                } else {
+                    None
+                };
+                let Some(mode) = passive else {
+                    continue;
+                };
+                let (own, opp, round, inward) = if side == Side::Buy {
+                    (&m.bids, &m.asks, Rounding::Down, m.tick.to_q())
+                } else {
+                    (&m.asks, &m.bids, Rounding::Up, m.tick.to_q().neg())
+                };
+                let Some(front) = own.first() else {
+                    continue;
+                };
+                let touch = round.apply(&m.tick, &front.price);
+                for limit in [touch.clone(), touch.add(&inward)] {
+                    if !limit.is_positive() {
+                        continue;
+                    }
+                    let crosses = match (side, opp.first()) {
+                        (Side::Buy, Some(a)) => limit.compare(&a.price) != Cmp::Less,
+                        (Side::Sell, Some(b)) => limit.compare(&b.price) != Cmp::Greater,
+                        (_, None) => false,
+                    };
+                    if crosses {
+                        continue;
+                    }
+                    let one = match bind_leg(m, side, mode, limit.clone(), m.lot.to_q(), false, routes) {
+                        Ok(bound) => bound,
+                        Err(reason) => {
+                            refuse(format!("quote: {reason}"));
+                            continue;
+                        }
+                    };
+                    // What one least fill reserves, and how many the pool covers.
+                    let mut per_lot = Q::zero();
+                    let mut pool_cash = None;
+                    for p in one.0.reserve()? {
+                        if p.amount.is_negative() {
+                            per_lot = per_lot.add(&p.amount.neg());
+                            pool_cash = bankroll
+                                .pools
+                                .iter()
+                                .find(|pool| pool.origin == p.origin && pool.asset == p.asset)
+                                .map(|pool| pool.available_cash.sub(&pool.maintenance_floor));
+                        }
+                    }
+                    let (Some(cash), true) = (pool_cash, per_lot.is_positive()) else {
+                        refuse("quote: no pool reserves it".into());
+                        continue;
+                    };
+                    let most = Rounding::Down.apply(
+                        &PosQ::one(),
+                        &proposer::qmath::q_div(&cash, &per_lot).map_err(|e| e.to_string())?,
+                    );
+                    let range = match conditions.lots(&m.lot, &limit, &lot_mul(&m.lot, &most)) {
+                        Ok(range) => range,
+                        Err(reason) => {
+                            refuse(format!("quote: lot range: {reason}"));
+                            continue;
+                        }
+                    };
+                    if !most.is_positive() || !range.contains(&range.last) {
+                        continue;
+                    }
+                    match bind_leg(m, side, mode, limit, lot_mul(&m.lot, &range.last), false, routes)
+                        .and_then(|(leg, lot, uses)| {
+                            Alternative::orders(ActKind::PassiveQuote, vec![leg], vec![lot], uses)
+                        }) {
+                        Ok(alt) => alternatives.push(alt),
+                        Err(reason) => refuse(format!("quote: {reason}")),
+                    }
+                }
+            }
+        }
+        // The scope's Tier-1 surplus, where its books admit one.
+        let claim_books: Vec<&LiveBook> = books
+            .iter()
+            .copied()
+            .filter(|m| m.settlement.is_some())
+            .collect();
+        match surplus_basket(&domain, &claim_books, routes) {
+            Ok(Some(alt)) => alternatives.push(alt),
+            Ok(None) => {}
+            Err(reason) => refuse(format!("surplus: {reason}")),
+        }
+        // Conversion circuits across the scope's spot books.
+        let spot: Vec<&LiveBook> = books
+            .iter()
+            .copied()
+            .filter(|m| matches!(&*m.venue, Venue::Delivery(..)))
+            .collect();
+        alternatives.extend(circuits(&spot, bankroll, routes, refusals));
+        Menu::build(
+            cut,
+            *at,
+            now.clone(),
+            chain,
+            bankroll.numeraire.clone(),
+            domain,
+            inventory.clone(),
+            reserved.clone(),
+            alternatives,
+            holdings,
+            working.into_iter().map(|(w, _)| w).collect(),
+        )
+    }
+}
+
+fn lot_mul(lot: &PosQ, count: &Q) -> Q {
+    lot.to_q().mul(count)
+}
+
+fn max_lots_posmag(q: &Q) -> Opt<PosMag> {
+    let Q::Of {
+        sign: exact::num::Sign::Pos,
+        size,
+    } = q
+    else {
+        return Opt::None;
+    };
+    if size.denom() != &PosMag::one() {
+        return Opt::None;
+    }
+    Opt::Some {
+        value: size.numer().clone(),
+    }
+}
+
+fn vertex(vertices: &mut Vec<(String, Key)>, origin: &str, asset: Key) -> usize {
+    match vertices.iter().position(|(o, a)| o == origin && *a == asset) {
+        Some(idx) => idx,
+        None => {
+            vertices.push((origin.to_owned(), asset));
+            vertices.len() - 1
+        }
+    }
+}
+
+/// Conversion circuits across spot books: a closed walk of exchanges at the
+/// displayed touch that returns more of its first asset than it spends, by
+/// `proposer::growth::conversion` (the exact best per-transfer factor), sized
+/// to its first pool's cash. Every book or arc left out is counted.
+fn circuits(
+    markets: &[&LiveBook],
+    bankroll: &BankrollState,
+    routes: &BTreeMap<NativeRouteKey, u64>,
+    refusals: &mut BTreeMap<String, u64>,
+) -> Vec<Alternative> {
+    let mut refuse = |reason: String| *refusals.entry(reason).or_default() += 1;
+    let mut vertices: Vec<(String, Key)> = Vec::new();
+    let mut arcs: Vec<ConvArc> = Vec::new();
+    let mut arc_legs: Vec<(Leg, PosQ, Vec<RouteUse>)> = Vec::new();
+    for (res_idx, m) in markets.iter().enumerate() {
+        let Venue::Delivery(_, exch) = &*m.venue else {
+            continue;
+        };
+        let base_v = vertex(&mut vertices, &m.origin, scoped_key(exch.base.id()));
+        let quote_v = vertex(&mut vertices, &m.origin, scoped_key(exch.quote.id()));
+        for (side, level, from, to) in [
+            (Side::Buy, m.asks.first(), quote_v, base_v),
+            (Side::Sell, m.bids.first(), base_v, quote_v),
+        ] {
+            if side == Side::Sell && !m.admits_sell {
+                continue;
+            }
+            let Some(level) = level else {
+                refuse("circuit: no displayed level on a side".into());
+                continue;
+            };
+            let max_lots = match least_fills(&level.qty, &m.lot) {
+                Opt::Some { value } => value,
+                Opt::None => {
+                    refuse("circuit: touch depth off the least-fill grid".into());
+                    continue;
+                }
+            };
+            let one = m.lot.to_q();
+            let (leg, lot, uses) = match bind_leg(m, side, LimitMode::IOC, level.price.clone(), one.clone(), false, routes) {
+                Ok(bound) => bound,
+                Err(reason) => {
+                    refuse(format!("circuit: {reason}"));
+                    continue;
+                }
+            };
+            let slice = [BookLevel {
+                price: level.price.clone(),
+                qty: one,
+            }];
+            let out = match leg.cash(&Course {
+                slices: &slice,
+                role: TermRole::Taker,
+                unit: None,
+            }) {
+                Ok(out) => out,
+                Err(reason) => {
+                    refuse(format!("circuit: {reason}"));
+                    continue;
+                }
+            };
+            let mut spend = Q::zero();
+            let mut receive = Q::zero();
+            for p in &out.postings {
+                if p.amount.is_negative() {
+                    spend = p.amount.neg();
+                } else if p.amount.is_positive() {
+                    receive = p.amount.clone();
+                }
+            }
+            let (
+                Q::Of {
+                    sign: exact::num::Sign::Pos,
+                    size: spend,
+                },
+                Q::Of {
+                    sign: exact::num::Sign::Pos,
+                    size: receive,
+                },
+                Opt::Some { value: most },
+            ) = (spend, receive, max_lots_posmag(&max_lots))
+            else {
+                refuse("circuit: an exchange that spends or receives nothing".into());
+                continue;
+            };
+            arcs.push(ConvArc {
+                from,
+                to,
+                resource: res_idx,
+                exchange: Conversion {
+                    spend,
+                    receive,
+                    lots: LotRange {
+                        first: Q::one(),
+                        last: Q::from_ratio(exact::num::Sign::Pos, most.into_mag(), PosMag::one()),
+                    },
+                },
+            });
+            arc_legs.push((leg, lot, uses));
+        }
+    }
+    if arcs.is_empty() {
+        return Vec::new();
+    }
+    let envelope = match separate_conversions(vertices.len(), &arcs) {
+        Ok(envelope) => envelope,
+        Err(reason) => {
+            refuse(format!("circuit: {reason}"));
+            return Vec::new();
+        }
+    };
+    // An empty circuit is the certified absence of any improving walk.
+    let Some(&first) = envelope.circuit.first() else {
+        return Vec::new();
+    };
+    let (start_origin, start_asset) = &vertices[arcs[first].from];
+    let available = bankroll
+        .pools
+        .iter()
+        .find(|p| &p.origin == start_origin && &p.asset == start_asset)
+        .map(|p| p.available_cash.clone());
+    let sized = match size_circuit(&arcs, &envelope.circuit, available.as_ref()) {
+        Ok(Some(sized)) => sized,
+        Ok(None) => {
+            refuse("circuit: no funded size of the improving circuit".into());
+            return Vec::new();
+        }
+        Err(reason) => {
+            refuse(format!("circuit: {reason}"));
+            return Vec::new();
+        }
+    };
+    let mut legs = Vec::with_capacity(envelope.circuit.len());
+    let mut lots = Vec::with_capacity(envelope.circuit.len());
+    let mut uses = Vec::new();
+    for (&slot, step) in envelope.circuit.iter().zip(&sized.steps) {
+        let (base_leg, lot, base_uses) = &arc_legs[slot];
+        match base_leg.with_quantity(lot.to_q().mul(&step.lots)) {
+            Ok(leg) => legs.push(leg),
+            Err(reason) => {
+                refuse(format!("circuit: {reason}"));
+                return Vec::new();
+            }
+        }
+        lots.push(lot.clone());
+        for u in base_uses {
+            uses.push(RouteUse {
+                route_id: u.route_id,
+                quantity: u.quantity.mul(&step.lots),
+            });
+        }
+    }
+    match Alternative::orders(ActKind::ConversionCircuit, legs, lots, uses) {
+        Ok(alt) => vec![alt],
+        Err(reason) => {
+            refuse(format!("circuit: {reason}"));
+            Vec::new()
+        }
+    }
+}
