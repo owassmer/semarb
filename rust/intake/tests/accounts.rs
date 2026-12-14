@@ -329,8 +329,9 @@ fn pmus_71_page_capture_reconciles_end_to_end_to_zero_residual() {
                 fee_ids.contains(posting_id)
             }
             view::ConservationRequirement::KeeperAttestation
-            | view::ConservationRequirement::HistoryScopeDeclaration
-            | view::ConservationRequirement::InceptionCoverage { .. }
+            | view::ConservationRequirement::Custody
+            | view::ConservationRequirement::Opening { .. }
+            | view::ConservationRequirement::UnexplainedChange { .. }
             | view::ConservationRequirement::CompletePositionInventory
             | view::ConservationRequirement::OccurrenceEffectiveTime { .. }
             | view::ConservationRequirement::ApplicablePostingTerm { .. }
@@ -3115,8 +3116,6 @@ fn session_environment_stream_book_retirement_and_flex_cash_report_controls() {
     );
     let coverage = intake::admission::keeper_receipt(fold.view(), base_ledger);
     assert_eq!(coverage["history"]["bound_total"], 14);
-    assert_eq!(coverage["covered"]["total"], 14);
-    assert!(coverage["covered"]["available"].is_null());
 
     // 6. Session-stop book retirement control (`delta` #423): live session books active before
     //    `Record::Stopped` MUST retire immediately on `Record::Stopped` while accounts persist.
@@ -3184,10 +3183,6 @@ fn session_environment_stream_book_retirement_and_flex_cash_report_controls() {
         if seq == 18 {
             assert_eq!(receipt["observed"]["total"], 18);
             assert!(receipt["covered"]["total"].is_null());
-            // The later callback states the same total with no posting since: it neither renews
-            // the bound statement nor voids it, so the account's history still conserves.
-            assert_eq!(receipt["conserved"], true);
-            assert_eq!(receipt["required_for_funding"][0], "cash postings and revisions through newer total cash");
         }
     }
     let repeated = Envelope {

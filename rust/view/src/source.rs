@@ -251,10 +251,16 @@ pub enum ConservationSubject {
 #[derive(Clone, PartialEq, Eq)]
 pub enum ConservationRequirement {
     KeeperAttestation,
-    HistoryScopeDeclaration,
-    InceptionCoverage {
-        attestation_cut: Option<u64>,
-        required_streams: Vec<String>,
+    /// No word names the origin as acting: the desk holds no custody of its accounts.
+    Custody,
+    /// No statement received since custody began places every posting received so far, so the
+    /// account has no opening yet (ACCEPTANCE B2).
+    Opening {
+        custody_start: u64,
+    },
+    /// A statement received since the opening is not the opening plus the postings since.
+    UnexplainedChange {
+        opening: u64,
     },
     CompletePositionInventory,
     RecordedOccurrence {
@@ -399,17 +405,9 @@ impl crate::View {
                 obligations.push(obligation);
             }
         };
-        let spec = self
-            .current_utc()
-            .and_then(|at| self.cash_history_spec(origin, &at));
-        let streams = match spec {
-            Some(spec) => spec.required_streams.clone(),
-            None => Vec::new(),
-        };
-        if spec
-            .is_none_or(|spec| !spec.supports_genesis_from_api || spec.required_streams.is_empty())
-        {
-            push(Subject::Account, Need::HistoryScopeDeclaration);
+        let custody = self.custody_start(origin).map(|(cut, _)| cut);
+        if custody.is_none() {
+            push(Subject::Account, Need::Custody);
         }
         let mut found_cash = false;
         for ledger in self
@@ -430,20 +428,33 @@ impl crate::View {
                     },
                 );
             }
-            if matches!(
-                self.check_inception_cash(ledger),
-                Verdict::Rejected {
-                    reason: RejectReason::IncompleteHistory
+            let (_, own, clock) = self.placement_context(ledger);
+            let opening = custody.and_then(|custody| ledger.opening(custody, &own, clock));
+            match (custody, opening) {
+                (Some(custody_start), None) => {
+                    push(subject.clone(), Need::Opening { custody_start })
                 }
-            ) {
-                push(
-                    subject.clone(),
-                    Need::InceptionCoverage {
-                        attestation_cut: ledger.attested_cut,
-                        required_streams: streams.clone(),
-                    },
-                );
+                (_, Some(opening))
+                    if matches!(
+                        self.check_opening_cash(ledger),
+                        Verdict::Rejected {
+                            reason: RejectReason::IncompleteHistory
+                        }
+                    ) =>
+                {
+                    push(subject.clone(), Need::UnexplainedChange { opening })
+                }
+                (Some(_) | None, Some(_)) | (None, None) => {}
             }
+            // Only the postings after the opening are conditions of the account.
+            let after: std::collections::BTreeSet<&String> = match opening {
+                Some(opening) => ledger
+                    .after(opening, &own, clock)
+                    .into_iter()
+                    .map(|(id, _)| id)
+                    .collect(),
+                None => std::collections::BTreeSet::new(),
+            };
             if let Some(cut) = ledger.attested_cut {
                 match ledger.attestation_sources.get(&cut) {
                     None => push(subject.clone(), Need::KeeperAttestation),
@@ -456,22 +467,7 @@ impl crate::View {
                     Some(_) => {}
                 }
             }
-            if let Some(completion) = ledger
-                .active_inception_completion
-                .and_then(|id| ledger.inception_completions.get(&id))
-            {
-                for source in &completion.sources {
-                    if !self.has_retained_source(source) {
-                        push(
-                            subject.clone(),
-                            Need::RetainedDocument {
-                                source: source.clone(),
-                            },
-                        );
-                    }
-                }
-            }
-            for (id, posting) in &ledger.postings {
+            for (id, posting) in ledger.postings.iter().filter(|(id, _)| after.contains(id)) {
                 if let Some(inputs) = ledger.order_fee_inputs.get(id) {
                     // A fee on an order the desk did not send is taken as the venue states it
                     // (`View::check_recorded_posting`): it needs the fill it is the fee of, and
@@ -691,16 +687,25 @@ impl crate::View {
                 if ledger.inventory.is_none() {
                     push(Subject::Account, Need::CompletePositionInventory);
                 }
-                if ledger.coverage_sources.is_empty()
-                    || self.covered_inventory_receipt(origin, account) != ledger.inventory_cut
-                {
-                    push(
-                        Subject::Account,
-                        Need::InceptionCoverage {
-                            attestation_cut: ledger.inventory_cut,
-                            required_streams: streams,
-                        },
-                    );
+                // The positions open at the first inventory kept since custody began.
+                let opening = custody
+                    .and_then(|custody| ledger.snapshots.range(custody..).next())
+                    .map(|(cut, _)| *cut);
+                if matches!(
+                    self.check_account_positions(origin, account),
+                    Verdict::Rejected {
+                        reason: RejectReason::IncompleteHistory
+                    }
+                ) {
+                    match (custody, opening) {
+                        (Some(custody_start), None) => {
+                            push(Subject::Account, Need::Opening { custody_start })
+                        }
+                        (_, Some(opening)) => {
+                            push(Subject::Account, Need::UnexplainedChange { opening })
+                        }
+                        (None, None) => {}
+                    }
                 }
                 if !ledger.conflicts.is_empty() {
                     push(
@@ -709,16 +714,6 @@ impl crate::View {
                             details: ledger.conflicts.clone(),
                         },
                     );
-                }
-                for source in &ledger.coverage_sources {
-                    if !self.has_retained_source(source) {
-                        push(
-                            Subject::Account,
-                            Need::RetainedDocument {
-                                source: source.clone(),
-                            },
-                        );
-                    }
                 }
                 for (key, position) in &ledger.positions {
                     let subject = Subject::Position(position.listing.clone());
@@ -730,7 +725,12 @@ impl crate::View {
                     {
                         push(subject.clone(), Need::KeeperAttestation);
                     }
-                    for id in position.postings.keys() {
+                    // Only the postings received after the opening are conditions of the account.
+                    for id in position.postings.keys().filter(|id| {
+                        opening.is_some_and(|opening| {
+                            position.received.get(*id).is_some_and(|received| *received > opening)
+                        })
+                    }) {
                         let inputs = ledger.posting_inputs.get(id);
                         let evidence = ledger.posting_terms.get(&(key.clone(), id.clone()));
                         let occurrence_id = inputs

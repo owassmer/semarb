@@ -159,15 +159,16 @@ fn main() -> Result<(), String> {
             .and_then(|id| ledger.inception_completions.get(&id));
         let missing = if let Err(reason) = view.physical_delivery(ledger) {
             json!({ "physical_delivery": reason })
-        } else if !matches!(view.check_inception_cash(ledger), Verdict::Established { .. }) {
+        } else if !matches!(view.check_opening_cash(ledger), Verdict::Established { .. }) {
             json!({
-                "inception_cash": match view.check_inception_cash(ledger) {
+                "opening_cash": match view.check_opening_cash(ledger) {
                     Verdict::Established { .. } => "established",
                     Verdict::Refuted { kind, .. } => witness_kind_name(kind),
                     Verdict::Rejected { reason } => reject_reason_name(reason),
                 },
+                "custody_start": view.custody_start(&ledger.origin).map(|(cut, _)| cut),
+                "opening": view.opening(ledger),
                 "total_cash_attested_at": ledger.attested_cut,
-                "statement_confirms": view.statement_confirmation(ledger).is_some(),
             })
         } else if let Some(completion) = completion {
             let unretained: Vec<_> = completion

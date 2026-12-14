@@ -2,11 +2,11 @@
 //! evidence states; real exchange arithmetic is exercised by exact/tests/conservation.rs.
 
 use exact::amount::ScalarExpr;
-use exact::certificate::{RejectReason, Verdict, WitnessKind};
+use exact::certificate::{RejectReason, Verdict};
 use exact::conservation::{CoverageRequirement, HistoryCoverage, Occurrence, PostingTerm};
 use exact::decimal::{read, Exponents};
 use exact::funding::{Funded, FundingInvalid};
-use exact::name::{Agreement, Asset, Scoped, Source};
+use exact::name::{Agreement, Asset, Party, Scoped, Source};
 use exact::num::Q;
 use view::{AccountFact, Event, PositionFact, RetainedSourceDocument, Stamp, View};
 
@@ -178,8 +178,53 @@ fn posting_at(
         },
     );
 }
+/// `posting_at`, booked at `booked_ns` on the venue's clock.
+fn posting_booked(view: &mut View, cut: u64, id: &str, occurrence_id: u64, amount: Q, booked_ns: u64) {
+    fact_at(
+        view,
+        cut,
+        AccountFact::Occurrence {
+            occurrence: Occurrence {
+                id: occurrence_id,
+                inputs: vec![amount.clone()],
+            },
+        },
+    );
+    view.apply(
+        cut,
+        stamp(),
+        &Event::CashPosting {
+            origin: "control".to_owned(),
+            account: "account".to_owned(),
+            asset: usd(),
+            posting_id: id.to_owned(),
+            amount,
+            kind: "payment".to_owned(),
+            effective_at: Some(view::terms::utc_from_wall_ns(booked_ns)),
+            order: None,
+        },
+    );
+    fact_at(
+        view,
+        cut,
+        AccountFact::PostingCause {
+            posting_id: id.to_owned(),
+            occurrence_id,
+            term_id: 1,
+            order_id: None,
+        },
+    );
+}
 fn account_with_source(retain_body: bool) -> View {
     let mut view = View::new();
+    // Custody of the control origin begins here: its trading inception (ACCEPTANCE B2).
+    view.apply(
+        0,
+        stamp(),
+        &Event::WordStated {
+            acting: vec!["control".to_owned()],
+        },
+    );
     let document = source();
     let source = document.version().clone();
     if retain_body {
@@ -263,217 +308,54 @@ fn admitted_account() -> View {
 }
 
 #[test]
-fn split_funds_require_history_covering_each_reported_coordinate() {
-    use view::state::keeper::{Delivery,Record,Report,Summary,Window};
-    let mut view=admitted_account();
-    let funds=RetainedSourceDocument::from_bytes(Source::of(Scoped::of(b"control",b"available")),b"AvailableFunds=7".to_vec());
-    let version=funds.version().clone();
-    balance_at(&mut view,4,q("10"));
-    view.apply(5,stamp(),&funds.into_account_event("control","account"));
-    fact_at(&mut view,5,AccountFact::AttestationSource{source:version.clone()});
-    let available=Event::BalanceAttested{origin:"control".into(),account:"account".into(),asset:usd(),total_cash:None,available:Some(q("7")),hold:None,net_liquidation:None,as_of:None,includes:None,params:Vec::new()};
-    view.apply(5,stamp(),&available);
-    let total=coverage_source().version().clone();
-    let r=|seq|Record{seq,stamp:stamp(),digest:total.digest.clone()};
-    view.advance(6,stamp());
-    view.record_keeper_delivery(Delivery{origin:"control".into(),account:"account".into(),report:Report::Summary{asset:view::scoped_key(usd().id()),summary:Box::new(Summary{
-        window:Window{run_id:1,began:0,stream:1,roster:r(2),request:r(3),id:Some(9),end:r(6)},
-        total:r(4),available:Record{digest:version.digest.clone(),..r(5)},net_liquidation:None,fields:std::collections::BTreeMap::new(),
-    })}});
-    let completion=|completion_id,sources|AccountFact::InceptionCoverage{sources,completion_id,attestation_cut:4,required:vec![CoverageRequirement{stream:1,through:4}],observed:vec![HistoryCoverage{stream:1,from_inception:true,through:4}]};
-    fact_at(&mut view,7,completion(2,vec![total.clone()]));
-    assert!(matches!(view.check_account_conservation("control","account"),Verdict::Established{..}));
-    // The available stated with the bound total (10, at 4) is covered with it; the keeper's
-    // later available (7, at 5) is no history's, but it is the keeper's own statement and the
-    // lower, so it bounds what funds: 7 less a debit of 1 leaves 6.
-    assert!(matches!(view.check_funded("control","account",&usd(),&Q::one()),Funded::Admits{left} if left==q("6")));
-    fact_at(&mut view,8,completion(3,vec![total,version]));
-    assert!(matches!(view.check_funded("control","account",&usd(),&Q::one()),Funded::Admits{left} if left==q("6")));
-    view.apply(9,stamp(),&available);
-    assert!(matches!(view.check_funded("control","account",&usd(),&Q::one()),Funded::Admits{left} if left==q("6")));
-    // A later available above the bound one does not raise what funds.
-    let higher=Event::BalanceAttested{origin:"control".into(),account:"account".into(),asset:usd(),total_cash:None,available:Some(q("12")),hold:None,net_liquidation:None,as_of:None,includes:None,params:Vec::new()};
-    view.apply(10,stamp(),&higher);
-    assert!(matches!(view.check_funded("control","account",&usd(),&Q::one()),Funded::Admits{left} if left==q("9")));
-}
-
-#[test]
-fn source_bytes_and_the_same_attestation_cut_are_required_without_erasing_old_versions() {
+fn source_bytes_are_required_for_a_posting_after_the_opening_and_old_versions_stay_retained() {
+    // A posting after the opening is held to its term, which needs its source's bytes.
+    let mut unretained = account_with_source(false);
+    measured_clock(&mut unretained, 2, T0);
+    posting_booked(&mut unretained, 3, "payment-after", 2, q("1"), T0 + SECOND);
     assert!(matches!(
-        account_with_source(false).check_account_conservation("control", "account"),
+        unretained.check_account_conservation("control", "account"),
         Verdict::Rejected {
             reason: RejectReason::PostingTermMissing
         }
     ));
     let mut view = admitted_account();
-    let updated = RetainedSourceDocument::from_bytes(
-        source().version().source.clone(),
-        b"A subsequently amended payment term, effective only for new instructions.".to_vec(),
-    );
-    view.apply(2, stamp(), &updated.into_event());
-    assert!(
-        matches!(
-            view.check_account_conservation("control", "account"),
-            Verdict::Established { .. }
-        ),
-        "the old recorded occurrence remains governed by its retained historical version"
-    );
-    view.apply(
-        3,
-        stamp(),
-        &Event::BalanceAttested {
-            origin: "control".to_owned(),
-            account: "account".to_owned(),
-            asset: usd(),
-            total_cash: Some(q("10")),
-            available: Some(q("10")),
-            hold: Some(Q::zero()),
-            net_liquidation: None,
-            as_of: None,
-            includes: None,
-            params: Vec::new(),
-        },
-    );
-    assert!(
-        matches!(
-            view.check_account_conservation("control", "account"),
-            Verdict::Established { .. }
-        ),
-        "an unchanged later balance neither renews the coverage nor voids it: the anchored \
-         balance stands, and the later one is explained by the postings since (none)"
-    );
-    assert_eq!(
-        view.account("control", "account", &usd())
-            .expect("cash account")
-            .cash_anchor(None),
-        Some(1),
-        "the later balance is not the one the history binds"
-    );
-    fact_at(
-        &mut view,
-        3,
-        AccountFact::AttestationSource {
-            source: coverage_source().version().clone(),
-        },
-    );
-    fact_at(
-        &mut view,
-        4,
-        AccountFact::InceptionCoverage {
-            sources: vec![coverage_source().version().clone()],
-            completion_id: 2,
-            required: vec![CoverageRequirement {
-                stream: 1,
-                through: 11,
-            }],
-            observed: vec![HistoryCoverage {
-                stream: 1,
-                from_inception: true,
-                through: 11,
-            }],
-            attestation_cut: 3,
-        },
-    );
+    measured_clock(&mut view, 2, T0);
+    posting_booked(&mut view, 3, "payment-after", 2, q("1"), T0 + SECOND);
+    balance_at(&mut view, 4, q("11"));
     assert!(matches!(
         view.check_account_conservation("control", "account"),
         Verdict::Established { .. }
     ));
+    // An amended document later governs new instructions; the recorded occurrence keeps the
+    // version retained when it was recorded.
+    let updated = RetainedSourceDocument::from_bytes(
+        source().version().source.clone(),
+        b"A subsequently amended payment term, effective only for new instructions.".to_vec(),
+    );
+    view.apply(5, stamp(), &updated.into_event());
+    assert!(matches!(
+        view.check_account_conservation("control", "account"),
+        Verdict::Established { .. }
+    ));
+    assert_eq!(
+        view.opening(view.account("control", "account", &usd()).expect("cash account")),
+        Some(1),
+        "a later balance is not the opening"
+    );
 }
 
 #[test]
 fn distinct_keeper_ids_cannot_post_one_term_on_one_occurrence_twice() {
     let mut view = admitted_account();
-    posting(&mut view, "duplicate-payment", 1, q("10"), None);
-    balance(&mut view, q("20"));
+    measured_clock(&mut view, 2, T0);
+    posting_booked(&mut view, 3, "payment", 2, q("10"), T0 + SECOND);
+    posting_booked(&mut view, 4, "duplicate-payment", 2, q("10"), T0 + 2 * SECOND);
+    balance_at(&mut view, 5, q("30"));
     assert!(matches!(
         view.check_account_conservation("control", "account"),
         Verdict::Rejected {
             reason: RejectReason::DuplicatePosting
-        }
-    ));
-}
-
-#[test]
-fn positive_admission_needs_every_evidence_coordinate_and_detects_both_residual_signs() {
-    let view = admitted_account();
-    assert!(matches!(
-        view.check_account_conservation("control", "account"),
-        Verdict::Established { .. }
-    ));
-    assert!(
-        matches!(view.check_funded("control", "account", &usd(), &q("2.61")),
-        Funded::Admits { left } if left == q("7.39"))
-    );
-    for wrong in [q("9.9999"), q("10.0001")] {
-        let mut changed = view.clone();
-        balance(&mut changed, wrong);
-        assert!(
-            matches!(changed.check_account_conservation("control", "account"),
-            Verdict::Refuted { kind: WitnessKind::CashResidual, violation, .. } if violation == q("0.0001"))
-        );
-        assert!(matches!(
-            changed.check_funded("control", "account", &usd(), &Q::zero()),
-            Funded::Invalid {
-                reason: FundingInvalid::ConservationRefused
-            }
-        ));
-    }
-    let mut missing = view.clone();
-    fact(
-        &mut missing,
-        AccountFact::InceptionCoverage {
-            sources: vec![coverage_source().version().clone()],
-            completion_id: 2,
-            required: vec![],
-            observed: vec![],
-            attestation_cut: 1,
-        },
-    );
-    assert!(matches!(
-        missing.check_account_conservation("control", "account"),
-        Verdict::Rejected {
-            reason: RejectReason::IncompleteHistory
-        }
-    ));
-    let mut wrong_cause = view;
-    // Even if a new cash posting and its balance offset agree, an absent cause cannot be invented.
-    wrong_cause.apply(
-        2,
-        stamp(),
-        &Event::CashPosting {
-            origin: "control".to_owned(),
-            account: "account".to_owned(),
-            asset: usd(),
-            posting_id: "unbound".to_owned(),
-            amount: q("1"),
-            kind: "payment".to_owned(),
-            effective_at: None,
-            order: None,
-        },
-    );
-    balance_at(&mut wrong_cause, 3, q("11"));
-    fact_at(
-        &mut wrong_cause,
-        4,
-        AccountFact::InceptionCoverage {
-            sources: vec![coverage_source().version().clone()],
-            completion_id: 2,
-            attestation_cut: 3,
-            required: vec![CoverageRequirement {
-                stream: 1,
-                through: 20,
-            }],
-            observed: vec![HistoryCoverage {
-                stream: 1,
-                from_inception: true,
-                through: 20,
-            }],
-        },
-    );
-    assert!(matches!(
-        wrong_cause.check_account_conservation("control", "account"),
-        Verdict::Rejected {
-            reason: RejectReason::PostingTermMissing
         }
     ));
 }
@@ -530,116 +412,6 @@ fn closure_is_retained_until_reconciliation_and_never_omits_a_linked_posting() {
 }
 
 #[test]
-fn native_position_inventory_pins_each_attestation_and_has_separate_coverage() {
-    let mut view = admitted_account();
-    let listing = Agreement::of(Scoped::of(b"control instrument", b"native-quantity"));
-    // A new native position fact invalidates the old complete inventory, even if its number is zero.
-    position_fact(
-        &mut view,
-        2,
-        PositionFact::Attestation {
-            listing: listing.clone(),
-            quantity: Q::zero(),
-        },
-    );
-    assert!(matches!(
-        view.check_account_conservation("control", "account"),
-        Verdict::Rejected {
-            reason: RejectReason::IncompleteHistory
-        }
-    ));
-    position_fact(
-        &mut view,
-        2,
-        PositionFact::Inventory {
-            attestations: vec![(listing.clone(), 2)],
-        },
-    );
-    assert!(
-        matches!(
-            view.check_account_conservation("control", "account"),
-            Verdict::Rejected {
-                reason: RejectReason::IncompleteHistory
-            }
-        ),
-        "inventory needs its own coverage"
-    );
-    position_fact(
-        &mut view,
-        2,
-        PositionFact::InceptionCoverage {
-            sources: vec![coverage_source().version().clone()],
-            required: vec![CoverageRequirement {
-                stream: 2,
-                through: 12,
-            }],
-            observed: vec![HistoryCoverage {
-                stream: 2,
-                from_inception: true,
-                through: 12,
-            }],
-            inventory_cut: 2,
-        },
-    );
-    assert!(matches!(
-        view.check_account_conservation("control", "account"),
-        Verdict::Established { .. }
-    ));
-    position_fact(
-        &mut view,
-        3,
-        PositionFact::Attestation {
-            listing: listing.clone(),
-            quantity: Q::zero(),
-        },
-    );
-    position_fact(
-        &mut view,
-        3,
-        PositionFact::Inventory {
-            attestations: vec![(listing.clone(), 2)],
-        },
-    );
-    position_fact(
-        &mut view,
-        3,
-        PositionFact::InceptionCoverage {
-            sources: vec![coverage_source().version().clone()],
-            required: vec![CoverageRequirement {
-                stream: 2,
-                through: 13,
-            }],
-            observed: vec![HistoryCoverage {
-                stream: 2,
-                from_inception: true,
-                through: 13,
-            }],
-            inventory_cut: 3,
-        },
-    );
-    assert!(
-        matches!(
-            view.check_account_conservation("control", "account"),
-            Verdict::Rejected {
-                reason: RejectReason::IncompleteHistory
-            }
-        ),
-        "old constituent cut is not the latest reading"
-    );
-    position_fact(
-        &mut view,
-        3,
-        PositionFact::Inventory {
-            attestations: vec![(listing, 3)],
-        },
-    );
-    assert!(matches!(
-        view.check_account_conservation("control", "account"),
-        Verdict::Established { .. }
-    ));
-}
-
-#[test]
 fn a_refuted_continuation_transition_halts_affected_admission_without_releasing_reserve() {
     let mut view = admitted_account();
     view.apply(
@@ -686,154 +458,6 @@ fn a_refuted_continuation_transition_halts_affected_admission_without_releasing_
         Funded::Invalid {
             reason: FundingInvalid::ConservationRefused
         }
-    ));
-}
-
-#[test]
-fn cash_coverage_follows_backfill_and_is_invalidated_by_new_offsetting_postings() {
-    let mut view = admitted_account();
-    // Keeper balance was received at cut 1. Older history may arrive afterward while its
-    // inception traversal is still in progress; its completed assertion is received at cut 4.
-    posting_at(&mut view, 2, "historical-credit", 2, q("0.01"), None);
-    posting_at(&mut view, 3, "historical-debit", 3, q("-0.01"), None);
-    assert!(matches!(
-        view.check_account_conservation("control", "account"),
-        Verdict::Rejected {
-            reason: RejectReason::IncompleteHistory
-        }
-    ));
-    let completion = AccountFact::InceptionCoverage {
-        sources: vec![coverage_source().version().clone()],
-        completion_id: 2,
-        attestation_cut: 1,
-        required: vec![CoverageRequirement {
-            stream: 1,
-            through: 20,
-        }],
-        observed: vec![HistoryCoverage {
-            stream: 1,
-            from_inception: true,
-            through: 20,
-        }],
-    };
-    fact_at(&mut view, 4, completion.clone());
-    assert!(
-        matches!(
-            view.check_account_conservation("control", "account"),
-            Verdict::Established { .. }
-        ),
-        "backfill before completion is admitted against its earlier keeper attestation"
-    );
-    // Receipt of the same keeper fact is not new history and cannot invalidate complete evidence.
-    posting_at(&mut view, 5, "historical-credit", 2, q("0.01"), None);
-    assert!(matches!(
-        view.check_account_conservation("control", "account"),
-        Verdict::Established { .. }
-    ));
-    assert!(matches!(
-        view.check_funded("control", "account", &usd(), &q("1")),
-        Funded::Admits { .. }
-    ));
-
-    // These distinct new postings sum to zero, but were absent when the traversal completed.
-    posting_at(&mut view, 6, "new-credit", 4, q("0.01"), None);
-    posting_at(&mut view, 7, "new-debit", 5, q("-0.01"), None);
-    assert!(matches!(
-        view.check_account_conservation("control", "account"),
-        Verdict::Rejected {
-            reason: RejectReason::IncompleteHistory
-        }
-    ));
-    assert!(matches!(
-        view.check_funded("control", "account", &usd(), &q("1")),
-        Funded::Invalid {
-            reason: FundingInvalid::ConservationRefused
-        }
-    ));
-    fact_at(&mut view, 8, completion.clone());
-    assert!(
-        matches!(
-            view.check_account_conservation("control", "account"),
-            Verdict::Rejected {
-                reason: RejectReason::IncompleteHistory
-            }
-        ),
-        "redelivery of the old completion cannot cover later postings"
-    );
-    assert!(matches!(
-        view.check_funded("control", "account", &usd(), &q("1")),
-        Funded::Invalid {
-            reason: FundingInvalid::ConservationRefused
-        }
-    ));
-    let ledger = view
-        .account("control", "account", &usd())
-        .expect("cash account");
-    assert_eq!(ledger.active_inception_completion, Some(2));
-    assert_eq!(
-        ledger
-            .inception_completions
-            .get(&2)
-            .expect("completion")
-            .first_received_cut,
-        4
-    );
-
-    fact_at(
-        &mut view,
-        9,
-        AccountFact::InceptionCoverage {
-            sources: vec![coverage_source().version().clone()],
-            completion_id: 3,
-            attestation_cut: 1,
-            required: vec![CoverageRequirement {
-                stream: 1,
-                through: 30,
-            }],
-            observed: vec![HistoryCoverage {
-                stream: 1,
-                from_inception: true,
-                through: 30,
-            }],
-        },
-    );
-    assert!(matches!(
-        view.check_account_conservation("control", "account"),
-        Verdict::Established { .. }
-    ));
-    assert!(matches!(
-        view.check_funded("control", "account", &usd(), &q("1")),
-        Funded::Admits { .. }
-    ));
-    fact_at(&mut view, 10, completion);
-    let ledger = view
-        .account("control", "account", &usd())
-        .expect("cash account");
-    assert_eq!(
-        ledger.active_inception_completion,
-        Some(3),
-        "old completion replay cannot replace a newer completion"
-    );
-    assert_eq!(ledger.inception_completions.len(), 3);
-    assert_eq!(
-        ledger
-            .inception_completions
-            .get(&2)
-            .expect("old completion")
-            .first_received_cut,
-        4
-    );
-    assert_eq!(
-        ledger
-            .inception_completions
-            .get(&3)
-            .expect("new completion")
-            .first_received_cut,
-        9
-    );
-    assert!(matches!(
-        view.check_account_conservation("control", "account"),
-        Verdict::Established { .. }
     ));
 }
 
@@ -1003,120 +627,310 @@ fn completion_identities_are_scoped_to_origin_account_and_asset() {
     assert_eq!(completion.attestation_cut, 1);
     assert_eq!(completion.first_received_cut, 1);
     assert!(matches!(
-        view.check_inception_cash(original),
+        view.check_opening_cash(original),
         Verdict::Established { .. }
     ));
 }
 
-#[test]
-fn keeper_snapshots_share_the_native_conservation_attestation() {
-    let mut view = admitted_account();
-    let listing = Agreement::of(Scoped::of(b"control", b"native-position"));
+// Controls for the conservation law from trading inception (ACCEPTANCE B2): custody of an origin
+// begins at the first word naming it; the account opens at the venue's first statement after
+// that; every later statement is the opening plus every posting since; nothing before the
+// opening is a condition.
+
+const T0: u64 = 1_797_200_000_000_000_000;
+const SECOND: u64 = 1_000_000_000;
+
+fn at(wall_ns: u64) -> Stamp {
+    Stamp {
+        wall_ns,
+        monotonic_ns: wall_ns,
+    }
+}
+fn custody(view: &mut View, cut: u64, wall_ns: u64) {
     view.apply(
-        2,
-        stamp(),
-        &Event::PositionAttested {
+        cut,
+        at(wall_ns),
+        &Event::WordStated {
+            acting: vec!["control".to_owned()],
+        },
+    );
+}
+/// A time authority measured this desk's clock at offset zero within one millisecond.
+fn measured_clock(view: &mut View, cut: u64, wall_ns: u64) {
+    view.apply(
+        cut,
+        at(wall_ns),
+        &Event::ClockReading {
+            authority: Party::of(Scoped::of(b"party", b"control-time")),
+            server_utc: view::terms::utc_from_wall_ns(wall_ns),
+            offset_ns: Some(0),
+            uncertainty_ns: Some(1_000_000),
+        },
+    );
+}
+fn stated(view: &mut View, cut: u64, wall_ns: u64, total: &str) {
+    view.apply(
+        cut,
+        at(wall_ns),
+        &Event::BalanceAttested {
             origin: "control".to_owned(),
             account: "account".to_owned(),
-            asset: Some(usd()),
-            listing: listing.clone(),
-            qty: q("5"),
-            cost_basis: Some(q("2.50")),
-            realized_pnl: Some(q("0.25")),
-            unrealized_pnl: Some(q("-0.50")),
+            asset: usd(),
+            total_cash: Some(q(total)),
+            available: Some(q(total)),
+            hold: Some(Q::zero()),
+            net_liquidation: None,
+            as_of: None,
+            includes: None,
+            params: Vec::new(),
         },
     );
-    assert!(
-        matches!(
-            view.check_account_conservation("control", "account"),
-            Verdict::Rejected {
-                reason: RejectReason::IncompleteHistory
-            }
-        ),
-        "a new keeper snapshot cannot live outside the conservation inventory"
+}
+fn booked(view: &mut View, cut: u64, wall_ns: u64, id: &str, amount: &str, booked_ns: Option<u64>) {
+    view.apply(
+        cut,
+        at(wall_ns),
+        &Event::CashPosting {
+            origin: "control".to_owned(),
+            account: "account".to_owned(),
+            asset: usd(),
+            posting_id: id.to_owned(),
+            amount: q(amount),
+            kind: "payment".to_owned(),
+            effective_at: booked_ns.map(view::terms::utc_from_wall_ns),
+            order: None,
+        },
     );
-    assert!(matches!(
-        view.check_funded("control", "account", &usd(), &q("1")),
-        Funded::Invalid {
-            reason: FundingInvalid::ConservationRefused
+}
+fn opening(view: &View) -> Option<u64> {
+    view.opening(view.account("control", "account", &usd()).expect("cash ledger"))
+}
+fn opening_cash(view: &View) -> Verdict<Q> {
+    view.check_opening_cash(view.account("control", "account", &usd()).expect("cash ledger"))
+}
+fn pending(verdict: &Verdict<Q>) -> bool {
+    matches!(
+        verdict,
+        Verdict::Rejected {
+            reason: RejectReason::IncompleteHistory
         }
-    ));
-    let snapshots = view.positions();
-    assert_eq!(snapshots.len(), 1);
-    let recorded = snapshots.values().next().expect("keeper snapshot");
-    assert!(recorded.qty == q("5"));
-    assert!(recorded.asset == Some(usd()));
-    assert!(recorded.cost_basis == Some(q("2.50")));
-    assert!(recorded.realized_pnl == Some(q("0.25")));
-    assert!(recorded.unrealized_pnl == Some(q("-0.50")));
-    assert_eq!(recorded.cut, 2);
+    )
+}
 
-    // A native quantity without a currency replaces that same attestation, without inventing
-    // a currency or retaining stale valuation metadata from the earlier snapshot.
-    position_fact(
-        &mut view,
-        3,
-        PositionFact::Attestation {
-            listing: listing.clone(),
-            quantity: Q::zero(),
+/// The account opens at the first statement received after the word that names its origin; a
+/// statement before it opens nothing. History delivered after the opening but booked before
+/// custody began, by the measured clock, is within it. Activity booked after the opening's
+/// receipt explains each later total, and a total it does not explain leaves the account
+/// pending, never refuted.
+#[test]
+fn the_account_opens_at_the_first_statement_after_custody_and_each_later_total_is_explained() {
+    let mut view = View::new();
+    measured_clock(&mut view, 1, T0);
+    stated(&mut view, 2, T0 + SECOND, "7");
+    assert_eq!(opening(&view), None, "no word names the origin");
+    custody(&mut view, 3, T0 + 2 * SECOND);
+    assert_eq!(opening(&view), None, "the only statement is from before custody");
+    assert!(pending(&opening_cash(&view)));
+    stated(&mut view, 4, T0 + 3 * SECOND, "10");
+    assert_eq!(opening(&view), Some(4));
+    assert!(matches!(opening_cash(&view), Verdict::Established { .. }));
+    // A deposit from before custody, delivered now: within the opening, not a change.
+    booked(&mut view, 5, T0 + 4 * SECOND, "old-deposit", "10", Some(T0 - 3600 * SECOND));
+    // A fee booked after the opening was received: a change of the account.
+    booked(&mut view, 6, T0 + 5 * SECOND, "fee", "-2", Some(T0 + 5 * SECOND));
+    assert_eq!(opening(&view), Some(4));
+    stated(&mut view, 7, T0 + 6 * SECOND, "8");
+    assert!(matches!(opening_cash(&view), Verdict::Established { checked } if checked == q("8")));
+    // A total that the postings since do not explain.
+    stated(&mut view, 8, T0 + 7 * SECOND, "7");
+    assert!(pending(&opening_cash(&view)));
+}
+
+/// A posting booked between custody's start and the opening's receipt, by the measured clock, may
+/// or may not be in the opening, so it is placed on neither side: the account opens at the next
+/// statement, received after it. A posting with no booking instant is placed only by receipt.
+#[test]
+fn a_posting_nothing_places_moves_the_opening_to_the_next_statement() {
+    let mut view = View::new();
+    measured_clock(&mut view, 1, T0);
+    custody(&mut view, 2, T0 + 2 * SECOND);
+    stated(&mut view, 3, T0 + 3 * SECOND, "10");
+    assert_eq!(opening(&view), Some(3));
+    booked(&mut view, 4, T0 + 4 * SECOND, "between", "-1", Some(T0 + 2 * SECOND + SECOND / 2));
+    assert_eq!(opening(&view), None);
+    stated(&mut view, 5, T0 + 5 * SECOND, "9");
+    assert_eq!(opening(&view), Some(5));
+    assert!(matches!(opening_cash(&view), Verdict::Established { .. }));
+    // With no measured clock, a posting received after a statement states nothing of its side.
+    let mut unmeasured = View::new();
+    custody(&mut unmeasured, 1, T0);
+    stated(&mut unmeasured, 2, T0 + SECOND, "10");
+    booked(&mut unmeasured, 3, T0 + 2 * SECOND, "late", "10", Some(T0 - 3600 * SECOND));
+    assert_eq!(opening(&unmeasured), None);
+    stated(&mut unmeasured, 4, T0 + 3 * SECOND, "10");
+    assert_eq!(opening(&unmeasured), Some(4));
+}
+
+/// Nothing before the opening is a condition: a posting with no governing term that is within the
+/// opening leaves the account conserved, and the same posting after it refuses the account.
+#[test]
+fn a_posting_within_the_opening_is_no_condition_and_one_after_it_is_held_to_its_term() {
+    let mut view = admitted_account();
+    view.apply(
+        2,
+        at(T0),
+        &Event::CashPosting {
+            origin: "control".to_owned(),
+            account: "account".to_owned(),
+            asset: usd(),
+            posting_id: "termless".to_owned(),
+            amount: q("1"),
+            kind: "payment".to_owned(),
+            effective_at: None,
+            order: None,
         },
     );
-    let snapshots = view.positions();
-    assert_eq!(snapshots.len(), 1);
-    let recorded = snapshots.values().next().expect("native snapshot");
-    assert!(recorded.qty.is_zero());
-    assert!(recorded.asset.is_none());
-    assert!(recorded.cost_basis.is_none());
-    assert!(recorded.realized_pnl.is_none());
-    assert!(recorded.unrealized_pnl.is_none());
-    assert_eq!(recorded.cut, 3);
-    position_fact(
-        &mut view,
-        4,
-        PositionFact::Inventory {
-            attestations: vec![(listing.clone(), 3)],
-        },
-    );
-    position_fact(
-        &mut view,
-        4,
-        PositionFact::InceptionCoverage {
-            sources: vec![coverage_source().version().clone()],
-            inventory_cut: 4,
-            required: vec![CoverageRequirement {
-                stream: 2,
-                through: 20,
-            }],
-            observed: vec![HistoryCoverage {
-                stream: 2,
-                from_inception: true,
-                through: 20,
-            }],
-        },
-    );
+    balance_at(&mut view, 3, q("11"));
+    // The opening is cut 1; "termless" arrived after it with no booking instant, so the account
+    // opens at cut 3, which it precedes: within the opening, no condition.
+    assert_eq!(opening(&view), Some(3));
     assert!(matches!(
         view.check_account_conservation("control", "account"),
         Verdict::Established { .. }
     ));
-
-    view.apply(
+    // The same posting by a desk order is placed after the opening and held to its term.
+    let mut own = admitted_account();
+    for (cut, event) in [
+        (
+            2,
+            Event::OrderSubmitted {
+                client_order_id: "desk-1".to_owned(),
+                origin: "control".to_owned(),
+                account: "account".to_owned(),
+                asset: usd(),
+                worst_debit: q("1"),
+                worst_loss: q("1"),
+                order_intent: None,
+                listing: None,
+                body_sha256: None,
+                body_bytes: 0,
+                governing_term_sources: Vec::new(),
+            },
+        ),
+        (
+            3,
+            Event::OrderDispatched {
+                client_order_id: "desk-1".to_owned(),
+                origin: "control".to_owned(),
+                account: "account".to_owned(),
+                outcome: view::DispatchOutcome::Accepted,
+            },
+        ),
+        (
+            4,
+            Event::OrderState {
+                origin: "control".to_owned(),
+                account: "account".to_owned(),
+                asset: usd(),
+                listing: Agreement::of(Scoped::of(b"control", b"listing")),
+                order_id: "venue-1".to_owned(),
+                client_order_id: "desk-1".to_owned(),
+                side: exact::schema::Side::Buy,
+                intent: view::OrderIntent::BuyLong,
+                limit: q("1"),
+                qty: q("1"),
+                filled: Some(q("1")),
+                terminal: true,
+                status: "executed".to_owned(),
+            },
+        ),
+    ] {
+        own.apply(cut, at(T0), &event);
+    }
+    own.apply(
         5,
-        stamp(),
-        &Event::PositionAttested {
+        at(T0),
+        &Event::CashPosting {
             origin: "control".to_owned(),
             account: "account".to_owned(),
-            asset: None,
-            listing,
-            qty: q("1"),
-            cost_basis: None,
-            realized_pnl: None,
-            unrealized_pnl: None,
+            asset: usd(),
+            posting_id: "desk-fill".to_owned(),
+            amount: q("-1"),
+            kind: "payment".to_owned(),
+            effective_at: None,
+            order: None,
         },
     );
+    fact_at(
+        &mut own,
+        5,
+        AccountFact::PostingCause {
+            posting_id: "desk-fill".to_owned(),
+            occurrence_id: 77,
+            term_id: 1,
+            order_id: Some("venue-1".to_owned()),
+        },
+    );
+    assert_eq!(opening(&own), Some(1), "the desk's own posting is after the opening");
     assert!(matches!(
-        view.check_account_conservation("control", "account"),
+        own.check_account_conservation("control", "account"),
         Verdict::Rejected {
-            reason: RejectReason::IncompleteHistory
+            reason: RejectReason::PostingTermMissing
         }
     ));
+}
+
+/// A run boundary drops a process's sessions, not the account's statements: what an account
+/// opened at and what it funds are the same after a restart as before it.
+#[test]
+fn a_restart_keeps_the_opening_and_what_it_funds() {
+    let mut view = admitted_account();
+    let before = view.check_funded("control", "account", &usd(), &q("1"));
+    assert!(matches!(before, Funded::Admits { .. }));
+    view.retire_all_session_books();
+    let after = view.check_funded("control", "account", &usd(), &q("1"));
+    assert!(before == after);
+    assert_eq!(opening(&view), Some(1));
+}
+
+
+/// Positions open at the first complete inventory received since custody began; an inventory
+/// from before opens nothing. A later inventory that states the opening's quantities is
+/// explained; one that changes with no position posting since is pending.
+#[test]
+fn positions_open_at_the_first_inventory_after_custody_and_each_later_one_is_explained() {
+    let listing = Agreement::of(Scoped::of(b"control", b"native-position"));
+    let inventory = |view: &mut View, cut: u64, quantity: &str| {
+        position_fact(
+            view,
+            cut,
+            PositionFact::Attestation {
+                listing: listing.clone(),
+                quantity: q(quantity),
+            },
+        );
+        position_fact(
+            view,
+            cut,
+            PositionFact::Inventory {
+                attestations: vec![(listing.clone(), cut)],
+            },
+        );
+    };
+    let mut view = View::new();
+    inventory(&mut view, 1, "2");
+    custody(&mut view, 2, T0);
+    assert!(pending(&view.check_account_positions("control", "account")));
+    inventory(&mut view, 3, "3");
+    assert!(matches!(
+        view.check_account_positions("control", "account"),
+        Verdict::Established { .. }
+    ));
+    inventory(&mut view, 4, "3");
+    assert!(matches!(
+        view.check_account_positions("control", "account"),
+        Verdict::Established { .. }
+    ));
+    inventory(&mut view, 5, "4");
+    assert!(pending(&view.check_account_positions("control", "account")));
 }

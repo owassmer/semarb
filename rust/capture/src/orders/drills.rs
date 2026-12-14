@@ -140,6 +140,21 @@ fn loopback_sources() -> PathBuf {
 /// Constructed issuer evidence for the loopback custodian. Production codec builds do not
 /// include this channel. The bank instruction, posted amount, keeper snapshot and complete
 /// inception/position assertion are separately represented so each can fail independently.
+/// The word that begins custody of the drill's origin, written before anything the venue states
+/// for the drill account, as a trading tape's first start writes it: its trading inception
+/// (ACCEPTANCE B2).
+fn seed_custody(writer: &TapeWriter) {
+    writer
+        .append_durable(Record::Word {
+            said: "Drill custody begins".to_owned(),
+            at: "2026-12-11T03:00:00Z".to_owned(),
+            given_in: "drill".to_owned(),
+            acting: vec!["kalshi".to_owned()],
+            withdrawn_bound: None,
+        })
+        .expect("seed the word");
+}
+
 fn seed_conserved_drill_account(
     writer: &TapeWriter,
     balance_cut: tape::record::Seq,
@@ -168,6 +183,20 @@ fn seed_conserved_drill_account(
             .expect("fixture JSON"),
         })
         .expect("seed constructed conservation evidence");
+    // The statement's transfer arrives after the first balance and states no booking instant, so
+    // nothing places it relative to that balance; the account opens at the venue's next
+    // statement, which it precedes.
+    writer
+        .append(Record::Frame {
+            stream_id: 1,
+            origin: "kalshi".to_owned(),
+            channel: "rest/balance".to_owned(),
+            account: "drill-key".to_owned(),
+            direction: tape::record::Direction::In,
+            kind: 200,
+            payload: balance_payload.to_vec(),
+        })
+        .expect("seed the opening balance");
 }
 
 fn seed_drill_book(writer: &TapeWriter, ticker: &str) {
@@ -177,76 +206,6 @@ fn seed_drill_book(writer: &TapeWriter, ticker: &str) {
             "market_ticker":ticker,"yes_dollars_fp":[["0.49","1000.00"]],"no_dollars_fp":[["0.50","1000.00"]]
         }})).expect("book JSON"),
     }).expect("seed actual full liquidity");
-}
-
-#[test]
-fn constructed_loopback_statement_requires_inception_scope_and_the_real_balance_source() {
-    let dir = scratch("conservation-statement-control");
-    let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("writer");
-    intake::fixture::declare(&writer, &["kalshi", "loopback-test-issuer"]);
-    let payload = br#"{"balance":5000,"balance_dollars":"50.0000"}"#.to_vec();
-    let balance = writer
-        .append(Record::Frame {
-            stream_id: 1,
-            origin: "kalshi".to_owned(),
-            channel: "rest/balance".to_owned(),
-            account: "drill-key".to_owned(),
-            direction: tape::record::Direction::In,
-            kind: 200,
-            payload: payload.clone(),
-        })
-        .expect("balance");
-    seed_conserved_drill_account(&writer, balance.seq, &payload, "50.0000");
-    writer.close("control complete").expect("close");
-    let mut reader = TapeReader::open(&dir).expect("reader");
-    let mut records = Vec::new();
-    while let Some(record) = reader.read_next().expect("record") {
-        records.push(record);
-    }
-    for control in [
-        "positive",
-        "missing_inception",
-        "wrong_balance_source",
-        "wrong_keeper_posting",
-    ] {
-        let mut fold = intake::Fold::declared().expect("checked-in declarations");
-        let mut errors = 0;
-        for original in &records {
-            let mut record = original.clone();
-            if let Record::Frame {
-                origin, payload, ..
-            } = &mut record.record
-            {
-                if origin == "loopback-test-issuer" {
-                    let mut statement: serde_json::Value =
-                        serde_json::from_slice(payload).expect("statement");
-                    match control {
-                        "missing_inception" => {
-                            statement
-                                .as_object_mut()
-                                .expect("object")
-                                .remove("from_account_opening");
-                        }
-                        "wrong_balance_source" => {
-                            statement["balance_sha256"] = json!("00".repeat(32))
-                        }
-                        "wrong_keeper_posting" => statement["cash_posting"] = json!("51"),
-                        _ => {}
-                    }
-                    *payload = serde_json::to_vec(&statement).expect("statement");
-                }
-            }
-            errors += usize::from(fold.take(&record).decode_error.is_some());
-        }
-        let admitted = exact::conservation::conservation_admits(
-            &fold
-                .view()
-                .check_account_conservation("kalshi", "drill-key"),
-        );
-        assert_eq!(admitted, control == "positive", "{control}");
-        assert_eq!(errors > 0, control == "missing_inception", "{control}");
-    }
-    let _ = fs::remove_dir_all(dir);
 }
 
 fn scratch(label: &str) -> PathBuf {
@@ -716,6 +675,7 @@ fn loopback_order_boundary_fault_injection_drill() {
         let w = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("seed open");
         intake::fixture::declare(&w, &["kalshi", "loopback-test-issuer"]);
         let balance_payload = br#"{"balance":5000,"balance_dollars":"50.0000"}"#.to_vec();
+        seed_custody(&w);
         let balance_cut = w
             .append(Record::Frame {
                 stream_id: 1,
@@ -1446,6 +1406,7 @@ fn seed_with(
         let sources_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../rows/sources");
         let kalshi_terms = fs::read(sources_dir.join("kalshi.json")).expect("read kalshi.json");
         let balance_payload = br#"{"balance":10000,"portfolio_value":0}"#.to_vec();
+        seed_custody(&writer);
         writer
             .append(Record::Frame {
                 stream_id: 0,

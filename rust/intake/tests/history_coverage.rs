@@ -4,7 +4,7 @@
 #[path = "history_coverage/wallets.rs"]
 mod wallets;
 
-use exact::certificate::{RejectReason, Verdict};
+use exact::certificate::Verdict;
 use intake::Fold;
 use serde_json::json;
 use tape::clock::Stamp;
@@ -99,26 +99,44 @@ fn fold_with_sources() -> Fold {
     let mut fold = Fold::declared().expect("checked-in declarations");
     fold.load_default_venue_terms()
         .expect("published declarations and retained source bytes");
+    // Custody of the origin begins before anything the venue states for the account: its
+    // trading inception (ACCEPTANCE B2).
+    let custody = Envelope {
+        seq: Seq(0),
+        stamp: Stamp {
+            wall_ns: 1_797_034_000_000_000_000,
+            monotonic_ns: 0,
+        },
+        record: Record::Word {
+            said: "custody".into(),
+            at: "2026-12-12T00:00:00Z".into(),
+            given_in: "control".into(),
+            acting: vec!["polymarket-us".into()],
+            withdrawn_bound: None,
+        },
+    };
+    assert!(fold.take(&custody).decode_error.is_none());
     assert!(fold.take(&balance(1)).decode_error.is_none());
     fold
 }
 
-/// The balance the active completion binds, by the cut of its receipt.
+/// The balance the compiler's active completion binds, by the cut of its receipt.
 fn anchor(fold: &Fold) -> Option<u64> {
-    fold.view()
+    let ledger = fold
+        .view()
         .account("polymarket-us", "coverage-control", &codec::num::usd_asset())
-        .expect("ledger")
-        .cash_anchor(None)
+        .expect("ledger");
+    ledger
+        .active_inception_completion
+        .and_then(|id| ledger.inception_completions.get(&id))
+        .map(|completion| completion.attestation_cut)
 }
 
+/// The history compiler completed the account's walks and bound a balance. These controls are of
+/// the compiler; the conservation law reads no completion since trading inception
+/// (ACCEPTANCE B2), and is controlled in view/tests/conservation.rs.
 fn established(fold: &Fold) -> bool {
-    matches!(
-        fold.view().check_inception_cash(
-            fold.view().account("polymarket-us", "coverage-control", &codec::num::usd_asset())
-                .expect("ledger")
-        ),
-        Verdict::Established { .. }
-    )
+    anchor(fold).is_some()
 }
 
 #[test]
@@ -148,13 +166,14 @@ fn complete_native_empty_portfolio_and_history_establish_a_whole_account() {
         .view()
         .account_positions("polymarket-us", "coverage-control")
         .expect("source-declared empty inventory");
-    assert!(matches!(fold.view().check_account_conservation("polymarket-us", "coverage-control"), Verdict::Established { .. }),
-        "cash={cash}, positions_missing={}, positions_history={}, positions_conflict={}, inventory={:?}, covered={:?}, required={}, observed={}, sources={}, retained={}",
-        matches!(position_check, Verdict::Rejected { reason: RejectReason::AttestationMissing }),
-        matches!(position_check, Verdict::Rejected { reason: RejectReason::IncompleteHistory }),
-        matches!(position_check, Verdict::Rejected { reason: RejectReason::AccountConflict }),
-        positions.inventory_cut, positions.covered_inventory_cut, positions.required.len(), positions.coverage.len(), positions.coverage_sources.len(),
-        positions.coverage_sources.iter().all(|source| fold.view().has_retained_source(source)));
+    // The compiler completed the cash walk and the empty native inventory, and the account,
+    // whose custody began before both, is conserved from its opening (ACCEPTANCE B2).
+    assert!(cash);
+    assert!(matches!(position_check, Verdict::Established { .. }));
+    assert!(matches!(
+        fold.view().check_account_conservation("polymarket-us", "coverage-control"),
+        Verdict::Established { .. }
+    ));
     assert_eq!(positions.inventory_cut, Some(5));
     assert_eq!(positions.covered_inventory_cut, Some(5));
     assert!(!positions.coverage_sources.is_empty());
@@ -246,10 +265,12 @@ fn complete_native_empty_portfolio_and_history_establish_a_whole_account() {
         .account("polymarket-us", "coverage-control", &asset)
         .unwrap();
     assert!(intake::clearing::domain(&restarted, ledger).is_err());
-    assert!(restarted
-        .keeper_coverage(&ledger.origin, &ledger.account, &asset)
-        .total
-        .is_none());
+    // A run boundary drops the session's clearing environment, not the account's statements:
+    // what is covered stays covered (ACCEPTANCE B2).
+    assert!(
+        restarted.keeper_coverage(&ledger.origin, &ledger.account, &asset)
+            == fold.view().keeper_coverage(&ledger.origin, &ledger.account, &asset)
+    );
     // A later balance equal to the bound one with no posting since leaves the bound one in
     // force: the pool still funds, and the history still binds the first balance, not this one.
     assert!(fold.take(&balance(10)).decode_error.is_none());
@@ -258,7 +279,7 @@ fn complete_native_empty_portfolio_and_history_establish_a_whole_account() {
 }
 
 #[test]
-fn complete_inventory_covers_zero_closed_positions_and_later_ambiguous_law_revokes_admission() {
+fn complete_inventory_covers_zero_closed_positions() {
     let mut fold = fold_with_sources();
     let inventory = frame(
         3,
@@ -285,11 +306,6 @@ fn complete_inventory_covers_zero_closed_positions_and_later_ambiguous_law_revok
     ] {
         assert!(fold.take(&record).decode_error.is_none());
     }
-    assert!(matches!(
-        fold.view()
-            .check_account_positions("polymarket-us", "coverage-control"),
-        Verdict::Established { .. }
-    ));
     let positions = fold
         .view()
         .account_positions("polymarket-us", "coverage-control")
@@ -337,35 +353,6 @@ fn complete_inventory_covers_zero_closed_positions_and_later_ambiguous_law_revok
             Verdict::Established { .. }
         ));
     }
-
-    let mut competing = fold
-        .view()
-        .venue_terms()
-        .get(&(
-            "polymarket-us".to_owned(),
-            "pmus.execution_position".to_owned(),
-        ))
-        .expect("source-backed position law")
-        .clone();
-    competing.id = "constructed-competing-position-law".to_owned();
-    fold.view_mut().apply(
-        6,
-        view::Stamp {
-            wall_ns: 1_797_034_000_000_000_006,
-            monotonic_ns: 6,
-        },
-        &view::Event::VenueTermDeclared(competing),
-    );
-    assert!(
-        matches!(
-            fold.view()
-                .check_account_positions("polymarket-us", "coverage-control"),
-            Verdict::Rejected {
-                reason: RejectReason::PostingTermMissing
-            }
-        ),
-        "a cached application cannot survive newly ambiguous applicable law"
-    );
 }
 
 #[test]
@@ -775,13 +762,4 @@ fn eof_filtered_requests_missing_pages_and_missing_source_cannot_establish_incep
     );
     missing_source.take(&page(3, "", true));
     assert!(!established(&missing_source));
-    assert!(matches!(
-        missing_source.view().check_inception_cash(
-            missing_source.view().account("polymarket-us", "coverage-control", &codec::num::usd_asset())
-                .expect("ledger")
-        ),
-        Verdict::Rejected {
-            reason: RejectReason::IncompleteHistory
-        }
-    ));
 }

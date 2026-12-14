@@ -432,19 +432,11 @@ impl View {
         Some(summary)
     }
 
+    /// The current inventory, once the account's positions are established from their opening
+    /// ([`View::check_account_positions`]).
     pub(crate) fn covered_inventory_receipt(&self, origin: &str, account: &str) -> Option<u64> {
-        let positions = self.account_positions(origin, account)?;
-        let cut = positions.inventory_cut?;
-        if positions.covered_inventory_cut == Some(cut) || positions.unchanged_since_covered() {
-            return Some(cut);
-        }
-        self.accounts
-            .values()
-            .any(|ledger| {
-                ledger.origin == origin
-                    && ledger.account == account
-                    && self.statement_confirmation(ledger).is_some()
-            })
+        let cut = self.account_positions(origin, account)?.inventory_cut?;
+        exact::conservation::conservation_admits(&self.check_account_positions(origin, account))
             .then_some(cut)
     }
     /// The operator's selection of a live account expires at the run boundary.

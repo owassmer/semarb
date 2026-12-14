@@ -16,15 +16,13 @@ pub use recovery::{CapitalRelease, ClaimCash};
 
 use exact::certificate::{check_cancel_relief, RejectReason, Verdict};
 use exact::conservation::{
-    check_attestation_binding, check_conservation, check_explained, check_inception_coverage,
-    check_posting_term,
+    check_explained, check_posting_term,
     check_posting_uniqueness, conservation_admits, releasable_after_reconciliation, sum_postings,
     Coordinate, CoverageRequirement, HistoryCoverage, Occurrence, PostingKey, PostingTerm,
     TermPosting,
 };
 use exact::cumulative::{cumulative, Cumulative};
 use exact::fees::{reconcile_cash, CashCheck};
-use exact::conservation::attested::{check_attested_cash, BookedPosting, CashAttestation, StreamOrder};
 use exact::funding::{established_or_lower, funded, less_debits, Funded, FundingInvalid};
 use exact::instant::UtcInstant;
 use exact::name::{Agreement, Asset, Party, Quantity, Scoped, Source};
@@ -455,6 +453,8 @@ pub struct CashAttested {
     pub hold: Option<Q>,
     pub as_of: Option<UtcInstant>,
     pub includes: Option<String>,
+    /// When the statement was received, on this desk's wall clock.
+    pub received_wall_ns: u64,
 }
 
 /// One deduplicated confirmed execution fill.
@@ -535,6 +535,8 @@ pub enum OrderCancellationObligation {
 pub struct PositionLedger {
     pub listing: Agreement,
     pub postings: BTreeMap<String, Q>,
+    /// The cut at which each posting was first received.
+    pub received: BTreeMap<String, u64>,
     pub attestation: Option<PositionRecord>,
 }
 
@@ -550,6 +552,9 @@ pub struct AccountPositions {
     /// received since is explained by it.
     pub covered_inventory: Option<BTreeMap<Key, Q>>,
     pub covered_at: Option<u64>,
+    /// Every complete inventory received since custody began whose quantities differ from the
+    /// one kept before it, by its cut: its receipt on the wall clock and its quantities.
+    pub snapshots: BTreeMap<u64, (u64, BTreeMap<Key, Q>)>,
     pub latest_posting_cut: Option<u64>,
     last_quantity_change: u64,
     execution_span: Option<keeper::ExecutionSpan>,
@@ -609,6 +614,7 @@ impl AccountPositions {
             .or_insert_with(|| PositionLedger {
                 listing: record.listing.clone(),
                 postings: BTreeMap::new(),
+                received: BTreeMap::new(),
                 attestation: None,
             });
         let changed = match &position.attestation {
@@ -972,211 +978,232 @@ impl AccountLedger {
         self.hold_cut.is_none() || coverage.hold.is_some()
     }
 
-    /// The total-cash attestation the conservation law checks: a statement confirmation's, or
-    /// the active inception completion's anchor. It need not be the latest; a later statement
-    /// neither establishes nor voids it, and funding is bounded by both.
-    pub fn cash_anchor(&self, confirmation: Option<u64>) -> Option<u64> {
-        match confirmation {
-            Some(cut) => Some(cut),
-            None => self
-                .active_inception_completion
-                .and_then(|id| self.inception_completions.get(&id))
-                .map(|completion| completion.attestation_cut),
+    /// The order a posting is of, where the record links one: its fee inputs, its posting
+    /// inputs, the cause its term is applied to, or the execution it posts.
+    pub fn posting_order_id(&self, id: &str) -> Option<&str> {
+        if let Some(inputs) = self.order_fee_inputs.get(id) {
+            return Some(inputs.order_id.as_str());
+        }
+        if let Some(order) = self.posting_inputs.get(id).and_then(|inputs| inputs.order_id.as_deref()) {
+            return Some(order);
+        }
+        if let Some(order) = self.posting_terms.get(id).and_then(|evidence| evidence.order_id.as_deref()) {
+            return Some(order);
+        }
+        self.execution_postings.get(id).map(|(order, _)| order.as_str())
+    }
+
+    /// The statement of total cash received at `cut`, as placement reads it.
+    fn stated(&self, cut: u64) -> Option<Stated<'_>> {
+        let attested = self.cash_attestations.get(&cut)?;
+        Some(Stated {
+            cut,
+            received_wall_ns: attested.received_wall_ns,
+            as_of: attested.as_of.as_ref(),
+        })
+    }
+
+    fn placeable<'a>(
+        &'a self,
+        id: &str,
+        posting: &'a PostingRecord,
+        own: &BTreeSet<String>,
+    ) -> Placeable<'a> {
+        Placeable {
+            cut: posting.cut,
+            booked: posting.effective_at.as_ref(),
+            own: own.contains(id),
         }
     }
 
-    /// The postings as the keeper books them, in posting-id order, for the conservation law:
-    /// amount, booking instant and place in a numbered stream (streams numbered by first
-    /// appearance in that order). A chained place states its neighbours, not a number, and
-    /// places nothing here.
-    fn booked_postings(&self) -> Vec<BookedPosting> {
-        let mut streams: BTreeMap<&str, u64> = BTreeMap::new();
-        let mut next: u64 = 0;
-        self.postings
-            .values()
-            .map(|posting| {
-                let order = match &posting.order {
-                    Some(crate::event::PostingOrder::Numbered { stream, number }) => {
-                        let stream = match streams.get(stream.as_str()) {
-                            Some(named) => *named,
-                            None => {
-                                streams.insert(stream.as_str(), next);
-                                next += 1;
-                                next - 1
-                            }
-                        };
-                        Opt::Some {
-                            value: StreamOrder {
-                                stream,
-                                sequence: number.clone(),
-                            },
-                        }
-                    }
-                    Some(crate::event::PostingOrder::Chained { .. }) | None => Opt::None,
-                };
-                BookedPosting {
-                    amount: posting.amount.clone(),
-                    booked: match &posting.effective_at {
-                        Some(at) => Opt::Some { value: at.clone() },
-                        None => Opt::None,
-                    },
-                    order,
+    /// The account's opening (ACCEPTANCE B2): the first statement of total cash received at or
+    /// after custody began, relative to which every posting received so far is placed
+    /// ([`place`]). A posting nothing places moves the opening to a later statement; it is never
+    /// taken as part of the account's change.
+    pub fn opening(
+        &self,
+        custody: u64,
+        own: &BTreeSet<String>,
+        clock: Option<ClockBound>,
+    ) -> Option<u64> {
+        'statements: for (cut, attested) in self.cash_attestations.range(custody..) {
+            let stated = Stated {
+                cut: *cut,
+                received_wall_ns: attested.received_wall_ns,
+                as_of: attested.as_of.as_ref(),
+            };
+            for (id, posting) in &self.postings {
+                if !posting.amount.is_zero()
+                    && place(&self.placeable(id, posting, own), &stated, clock)
+                        == Placement::Unplaced
+                {
+                    continue 'statements;
                 }
+            }
+            return Some(*cut);
+        }
+        None
+    }
+
+    /// The postings after the statement at `cut`, in posting-id order.
+    pub fn after(
+        &self,
+        cut: u64,
+        own: &BTreeSet<String>,
+        clock: Option<ClockBound>,
+    ) -> Vec<(&String, &PostingRecord)> {
+        let Some(stated) = self.stated(cut) else {
+            return Vec::new();
+        };
+        self.postings
+            .iter()
+            .filter(|(id, posting)| {
+                place(&self.placeable(id, posting, own), &stated, clock) == Placement::After
             })
             .collect()
     }
 
-    /// The signed amounts of the postings received after the history that bound the anchor:
-    /// what the anchored balance may not yet reflect. Receipt order is used, which can only
-    /// count a posting twice (once in the balance, once here), never miss one.
-    pub fn received_after_anchor(&self, confirmation: Option<u64>) -> Vec<Q> {
-        let Some(anchor) = self.cash_anchor(confirmation) else {
-            return Vec::new();
-        };
-        let bound = match confirmation {
-            Some(cut) => cut,
-            None => match self
-                .active_inception_completion
-                .and_then(|id| self.inception_completions.get(&id))
-            {
-                Some(completion) => completion.first_received_cut,
-                None => anchor,
-            },
-        };
-        self.postings
-            .values()
-            .filter(|posting| posting.cut > bound)
-            .map(|posting| posting.amount.clone())
-            .collect()
-    }
-
-    fn check_cash_binding(&self, confirmation: Option<u64>) -> Verdict<Q> {
+    /// The conservation law from the account's opening (ACCEPTANCE B2): each total stated after
+    /// it is the one before plus the postings after the opening received between the two, so
+    /// every total is the opening's plus every posting since. A total they do not explain
+    /// leaves the account pending (the posting that explains it has not arrived, or the account
+    /// moved without one), never refuted, since nothing states the postings are complete. Nothing
+    /// before the opening is a condition.
+    fn check_opening_cash(
+        &self,
+        custody: Option<u64>,
+        own: &BTreeSet<String>,
+        clock: Option<ClockBound>,
+    ) -> Verdict<Q> {
         if !self.conflicts.is_empty() {
             return Verdict::Rejected {
                 reason: RejectReason::AccountConflict,
             };
         }
-        let Some(completion) = self
-            .active_inception_completion
-            .and_then(|id| self.inception_completions.get(&id))
-        else {
+        let Some(opening) = custody.and_then(|custody| self.opening(custody, own, clock)) else {
             return Verdict::Rejected {
                 reason: RejectReason::IncompleteHistory,
             };
         };
-        if completion.sources.is_empty() {
-            return Verdict::Rejected {
-                reason: RejectReason::IncompleteHistory,
-            };
-        }
-        let anchor = match confirmation {
-            Some(confirmed) => confirmed,
-            None => completion.attestation_cut,
-        };
-        let Some(attested) = self.cash_attestations.get(&anchor) else {
+        let Some(attested) = self.cash_attestations.get(&opening) else {
             return Verdict::Rejected {
                 reason: RejectReason::AttestationMissing,
             };
         };
-        let placed = attested.as_of.is_some() || attested.includes.is_some();
-        if placed {
-            // The keeper places this balance: which postings it includes is its own statement,
-            // and every posting, whenever received, is checked against it on its clock.
-            let postings = self.booked_postings();
-            let last_included = match &attested.includes {
-                None => Opt::None,
-                Some(id) => match self.postings.keys().position(|key| key == id) {
-                    Some(index) => Opt::Some { value: index },
-                    // The balance names a posting this ledger has not received: the history it
-                    // stands on is not all here yet.
-                    None => {
-                        return Verdict::Rejected {
-                            reason: RejectReason::IncompleteHistory,
-                        }
-                    }
-                },
-            };
-            let attestation = CashAttestation {
-                amount: attested.total_cash.clone(),
-                as_of: match &attested.as_of {
-                    Some(at) => Opt::Some { value: at.clone() },
-                    None => Opt::None,
-                },
-                last_included,
-            };
-            let held = check_attested_cash(
-                &completion.required,
-                &completion.observed,
-                &postings,
-                &attestation,
-                false,
-            );
-            return self.still_explained(anchor, attested, completion, held);
-        }
-        // A balance the keeper places at no instant and by no posting includes the history the
-        // completion's walks found, which began after it was read. A posting received after the
-        // completion may belong before it (history delivered late) or after it (new activity),
-        // and nothing says which, so the balance is pending until a completion that follows it.
-        // A later balance alone is no reason to void it: see `still_explained`.
-        if self
-            .postings
-            .values()
-            .any(|posting| posting.cut > completion.first_received_cut)
-        {
-            return Verdict::Rejected {
-                reason: RejectReason::IncompleteHistory,
-            };
-        }
-        let amounts: Vec<Q> = self.postings.values().map(|p| p.amount.clone()).collect();
-        let held = check_conservation(
-            Coordinate::Cash,
-            &completion.required,
-            &completion.observed,
-            &amounts,
-            &Opt::Some {
-                value: attested.total_cash.clone(),
-            },
-            false,
-        );
-        self.still_explained(anchor, attested, completion, held)
-    }
-
-    /// An established anchor describes the account now only while every total stated since it
-    /// is the anchored one plus the postings received between the completion and that total. A
-    /// later total no posting explains, even one that a still later total undoes, leaves the
-    /// anchor pending (the history that explains it has not arrived, or the account moved
-    /// without a posting), never refuted, since the interval is not covered.
-    fn still_explained(
-        &self,
-        anchor: u64,
-        attested: &CashAttested,
-        completion: &InceptionCompletion,
-        held: Verdict<Q>,
-    ) -> Verdict<Q> {
-        if !conservation_admits(&held) {
-            return held;
-        }
-        for (cut, later) in self.cash_attestations.range(anchor + 1..) {
-            // The postings received after the completion and before this total: those it can
-            // reflect. One received after it is not yet in it, and funding counts it as a debit.
-            let since: Vec<Q> = self
-                .postings
-                .values()
-                .filter(|posting| posting.cut > completion.first_received_cut && posting.cut < *cut)
-                .map(|posting| posting.amount.clone())
-                .collect();
+        let mut after: Vec<&PostingRecord> = self
+            .after(opening, own, clock)
+            .into_iter()
+            .map(|(_, posting)| posting)
+            .collect();
+        after.sort_by_key(|posting| posting.cut);
+        let mut previous = attested.total_cash.clone();
+        let mut next = 0;
+        for (cut, later) in self.cash_attestations.range(opening + 1..) {
+            let mut between = Vec::new();
+            while let Some(posting) = after.get(next).filter(|posting| posting.cut < *cut) {
+                between.push(posting.amount.clone());
+                next += 1;
+            }
             if !conservation_admits(&check_explained(
                 Coordinate::Cash,
-                &attested.total_cash,
-                &since,
+                &previous,
+                &between,
                 &later.total_cash,
             )) {
                 return Verdict::Rejected {
                     reason: RejectReason::IncompleteHistory,
                 };
             }
+            previous = later.total_cash.clone();
         }
-        held
+        Verdict::Established { checked: previous }
+    }
+}
+
+/// Where a posting stands relative to a statement of an account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Placement {
+    /// The statement reflects it.
+    Within,
+    /// It came after the statement, which does not reflect it.
+    After,
+    /// Nothing stated places it on either side.
+    Unplaced,
+}
+
+/// The measured distance between this desk's wall clock and UTC, and where on that clock custody
+/// of the origin began.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClockBound {
+    pub custody_wall_ns: u64,
+    /// The largest distance from UTC that a reading of the wall clock has, as measured: the
+    /// offset's magnitude plus its uncertainty, from the tightest time authority.
+    pub bound_ns: u64,
+}
+
+/// A posting as placement reads it: its receipt, the venue's booking instant where stated, and
+/// whether it is of an order the desk sent.
+pub struct Placeable<'a> {
+    pub cut: u64,
+    pub booked: Option<&'a UtcInstant>,
+    pub own: bool,
+}
+
+/// A statement as placement reads it: its receipt, on the cut and on the desk's wall clock, and
+/// the venue's instant for its figures where it states one.
+pub struct Stated<'a> {
+    pub cut: u64,
+    pub received_wall_ns: u64,
+    pub as_of: Option<&'a UtcInstant>,
+}
+
+/// Where `posting` stands relative to `stated`.
+///
+/// On one clock the venue's own instants decide: booked strictly before the statement's instant,
+/// the posting is within it; strictly after, after it; otherwise nothing places it. Off that
+/// clock, receipt decides what it can. A posting received before the statement, or in the same
+/// reply, was booked before the venue served the statement, so it is within. A posting of an order the desk sent came after
+/// the statement: the desk orders only on a statement it holds. Of the rest, a booking instant
+/// before custody began, by the measured bound, is within any statement received since, and one
+/// after the statement's receipt, by the bound, is after it. Nothing else places a posting.
+pub fn place(posting: &Placeable, stated: &Stated, clock: Option<ClockBound>) -> Placement {
+    if let (Some(at), Some(booked)) = (stated.as_of, posting.booked) {
+        if at.clock() == booked.clock() {
+            return if booked.strictly_before(at) {
+                Placement::Within
+            } else if at.strictly_before(booked) {
+                Placement::After
+            } else {
+                Placement::Unplaced
+            };
+        }
+    }
+    if posting.cut <= stated.cut {
+        return Placement::Within;
+    }
+    if posting.own {
+        return Placement::After;
+    }
+    match (posting.booked, clock) {
+        (Some(booked), Some(clock)) => {
+            // A bound past either end of the wall clock's range places nothing on that side.
+            let begun = clock
+                .custody_wall_ns
+                .checked_sub(clock.bound_ns)
+                .map(utc_from_wall_ns);
+            let received = stated
+                .received_wall_ns
+                .checked_add(clock.bound_ns)
+                .map(utc_from_wall_ns);
+            if begun.is_some_and(|begun| booked.strictly_before(&begun)) {
+                Placement::Within
+            } else if received.is_some_and(|received| received.strictly_before(booked)) {
+                Placement::After
+            } else {
+                Placement::Unplaced
+            }
+        }
+        (Some(_), None) | (None, _) => Placement::Unplaced,
     }
 }
 
@@ -1414,6 +1441,9 @@ pub enum SourceResolution {
 pub struct WordState {
     pub acting: Vec<String>,
     pub started_cut: u64,
+    /// Where custody of each origin began: the cut and wall instant of the first word that named
+    /// it as acting. That instant is the origin's trading inception (ACCEPTANCE B2).
+    pub custody: BTreeMap<String, (u64, u64)>,
 }
 
 /// Active worst-case cash & loss reserve held against an open, unproven, or filled-awaiting-balance
@@ -2461,6 +2491,7 @@ impl View {
                             hold: hold.clone(),
                             as_of: as_of.clone(),
                             includes: includes.clone(),
+                            received_wall_ns: stamp.wall_ns,
                         },
                     );
                 }
@@ -3012,14 +3043,16 @@ impl View {
                 // The first word starts the mandate. Each later word restates the acting
                 // origins. Reserves and exposure are ledger state and are untouched by a word.
                 if !acting.is_empty() {
-                    match &mut self.word {
-                        None => {
-                            self.word = Some(WordState {
-                                acting: acting.clone(),
-                                started_cut: cut,
-                            });
-                        }
-                        Some(existing) => existing.acting = acting.clone(),
+                    let word = self.word.get_or_insert_with(|| WordState {
+                        acting: Vec::new(),
+                        started_cut: cut,
+                        custody: BTreeMap::new(),
+                    });
+                    word.acting = acting.clone();
+                    for origin in acting {
+                        word.custody
+                            .entry(origin.clone())
+                            .or_insert((cut, stamp.wall_ns));
                     }
                 }
             }
@@ -4331,6 +4364,7 @@ impl View {
             | PositionFact::PostingTerm { .. }
             | PositionFact::PostingCause { .. } => true,
         };
+        let custody = self.custody_start(origin);
         let ledger = self
             .account_positions
             .entry((origin.to_owned(), account.to_owned()))
@@ -4408,6 +4442,7 @@ impl View {
                     .or_insert_with(|| PositionLedger {
                         listing: listing.clone(),
                         postings: BTreeMap::new(),
+                        received: BTreeMap::new(),
                         attestation: None,
                     });
                 match position.postings.get(posting_id) {
@@ -4419,6 +4454,7 @@ impl View {
                         position
                             .postings
                             .insert(posting_id.clone(), quantity.clone());
+                        position.received.insert(posting_id.clone(), cut);
                         ledger.latest_posting_cut = Some(cut);
                     }
                 }
@@ -4456,6 +4492,20 @@ impl View {
                 }
                 ledger.inventory = Some(inventory);
                 ledger.inventory_cut = Some(cut);
+                // A complete inventory since custody began states the account's positions; one
+                // equal to the last kept states nothing new.
+                if custody.is_some_and(|(start, _)| cut >= start) {
+                    if let Some(quantities) = ledger.inventory_quantities(cut) {
+                        if ledger
+                            .snapshots
+                            .values()
+                            .next_back()
+                            .is_none_or(|(_, last)| *last != quantities)
+                        {
+                            ledger.snapshots.insert(cut, (stamp.wall_ns, quantities));
+                        }
+                    }
+                }
             }
             PositionFact::InceptionCoverage {
                 required,
@@ -4528,6 +4578,12 @@ impl View {
         &self.account_positions
     }
 
+    /// The account's positions from their opening (ACCEPTANCE B2): the first complete inventory
+    /// received since custody began relative to which every position posting received so far is
+    /// placed ([`place`]). Every inventory kept after it, and the current one, states for each
+    /// listing the opening's quantity plus the position postings after the opening received
+    /// before it; one they do not explain leaves the account pending. Each posting after the
+    /// opening is held to the term that governs it. Nothing before the opening is a condition.
     pub fn check_account_positions(&self, origin: &str, account: &str) -> Verdict<Q> {
         let Some(ledger) = self.account_positions(origin, account) else {
             return Verdict::Rejected {
@@ -4539,119 +4595,114 @@ impl View {
                 reason: RejectReason::AccountConflict,
             };
         }
-        if ledger.coverage_sources.is_empty()
-            || ledger
-                .coverage_sources
-                .iter()
-                .any(|source| !self.has_retained_source(source))
-        {
+        let Some((custody, custody_wall_ns)) = self.custody_start(origin) else {
             return Verdict::Rejected {
                 reason: RejectReason::IncompleteHistory,
             };
-        }
-        let covered = match self.covered_inventory_receipt(origin, account) {
-            Some(value) => Opt::Some { value },
-            None => Opt::None,
         };
-        let inventory_cut = match ledger.inventory_cut {
-            Some(value) => Opt::Some { value },
-            None => Opt::None,
+        let clock = self.clock_bound_ns().map(|bound_ns| ClockBound {
+            custody_wall_ns,
+            bound_ns,
+        });
+        let placeable = |id: &str, cut: u64| {
+            let inputs = ledger.posting_inputs.get(id);
+            Placeable {
+                cut,
+                booked: inputs.and_then(|inputs| inputs.effective_at.as_ref()),
+                own: inputs
+                    .and_then(|inputs| inputs.order_id.as_deref())
+                    .is_some_and(|order| self.desk_order(origin, account, order)),
+            }
         };
-        match check_attestation_binding(&covered, &inventory_cut) {
-            Verdict::Established { .. } => {}
-            Verdict::Rejected { reason } => return Verdict::Rejected { reason },
-            Verdict::Refuted {
-                kind,
-                loc,
-                violation,
-            } => {
-                return Verdict::Refuted {
-                    kind,
-                    loc,
-                    violation,
-                }
+        // Every position posting with the cut it was received at.
+        let mut postings = Vec::new();
+        for (key, position) in &ledger.positions {
+            for (id, quantity) in &position.postings {
+                postings.push((key, id, quantity, position.received.get(id).copied()));
             }
         }
-        match check_inception_coverage(&ledger.required, &ledger.coverage) {
-            Verdict::Established { .. } => {}
-            Verdict::Rejected { reason } => return Verdict::Rejected { reason },
-            Verdict::Refuted {
-                kind,
-                loc,
-                violation,
-            } => {
-                return Verdict::Refuted {
-                    kind,
-                    loc,
-                    violation,
-                }
-            }
-        }
-        let (Some(inventory), Some(inventory_at)) = (&ledger.inventory, ledger.inventory_cut)
-        else {
+        let opening = ledger.snapshots.range(custody..).find(|(cut, (wall, _))| {
+            let stated = Stated {
+                cut: **cut,
+                received_wall_ns: *wall,
+                as_of: None,
+            };
+            postings.iter().all(|(_, id, quantity, received)| {
+                quantity.is_zero()
+                    || received.is_some_and(|received| {
+                        place(&placeable(id, received), &stated, clock) != Placement::Unplaced
+                    })
+            })
+        });
+        let Some((opening_cut, (opening_wall_ns, opened))) = opening else {
+            return Verdict::Rejected {
+                reason: RejectReason::IncompleteHistory,
+            };
+        };
+        let stated = Stated {
+            cut: *opening_cut,
+            received_wall_ns: *opening_wall_ns,
+            as_of: None,
+        };
+        let after: Vec<(&Key, &String, &Q, u64)> = postings
+            .iter()
+            .filter_map(|(key, id, quantity, received)| {
+                let received = (*received)?;
+                (place(&placeable(id, received), &stated, clock) == Placement::After)
+                    .then_some((*key, *id, *quantity, received))
+            })
+            .collect();
+        let Some(current_cut) = ledger.inventory_cut else {
             return Verdict::Rejected {
                 reason: RejectReason::AttestationMissing,
             };
         };
-        if ledger
-            .latest_posting_cut
-            .is_some_and(|cut| cut > inventory_at)
-        {
+        let Some(current) = ledger.inventory_quantities(current_cut) else {
             return Verdict::Rejected {
                 reason: RejectReason::IncompleteHistory,
             };
-        }
-        for (key, pinned) in inventory {
-            let Some(position) = ledger.positions.get(key) else {
-                return Verdict::Rejected {
-                    reason: RejectReason::AttestationMissing,
+        };
+        let mut statements: Vec<(u64, &BTreeMap<Key, Q>)> = ledger
+            .snapshots
+            .range(opening_cut + 1..)
+            .map(|(cut, (_, quantities))| (*cut, quantities))
+            .collect();
+        statements.push((current_cut, &current));
+        for (cut, quantities) in statements {
+            let mut keys: BTreeSet<&Key> = opened.keys().collect();
+            keys.extend(quantities.keys());
+            keys.extend(after.iter().map(|(key, ..)| *key));
+            for key in keys {
+                let since: Vec<Q> = after
+                    .iter()
+                    .filter(|(posted, _, _, received)| *posted == key && *received < cut)
+                    .map(|(_, _, quantity, _)| (*quantity).clone())
+                    .collect();
+                let open = match opened.get(key) {
+                    Some(quantity) => quantity.clone(),
+                    None => Q::zero(),
                 };
-            };
-            if *pinned > inventory_at
-                || position
-                    .attestation
-                    .as_ref()
-                    .is_none_or(|record| record.cut != *pinned)
-            {
-                return Verdict::Rejected {
-                    reason: RejectReason::IncompleteHistory,
+                let held = match quantities.get(key) {
+                    Some(quantity) => quantity.clone(),
+                    None => Q::zero(),
                 };
-            }
-        }
-        for (key, position) in &ledger.positions {
-            if position
-                .attestation
-                .as_ref()
-                .is_some_and(|record| record.cut > inventory_at)
-            {
-                return Verdict::Rejected {
-                    reason: RejectReason::IncompleteHistory,
-                };
-            }
-            let amounts: Vec<_> = position.postings.values().cloned().collect();
-            let attested = if inventory.contains_key(key) {
-                match &position.attestation {
-                    Some(record) => Opt::Some {
-                        value: record.qty.clone(),
-                    },
-                    None => Opt::None,
+                if !conservation_admits(&check_explained(
+                    Coordinate::Position,
+                    &open,
+                    &since,
+                    &held,
+                )) {
+                    return Verdict::Rejected {
+                        reason: RejectReason::IncompleteHistory,
+                    };
                 }
-            } else {
-                Opt::Some { value: Q::zero() }
-            };
-            let conservation = check_conservation(
-                Coordinate::Position,
-                &ledger.required,
-                &ledger.coverage,
-                &amounts,
-                &attested,
-                false,
-            );
-            if !conservation_admits(&conservation) {
-                return conservation;
             }
+        }
+        let after_ids: BTreeSet<(&Key, &String)> =
+            after.iter().map(|(key, id, ..)| (*key, *id)).collect();
+        for (key, position) in &ledger.positions {
             let mut applications = Vec::new();
-            for (id, quantity) in &position.postings {
+            for (id, quantity) in position.postings.iter().filter(|(id, _)| after_ids.contains(&(key, *id))) {
                 let Some(evidence) = ledger.posting_terms.get(&(key.clone(), id.clone())) else {
                     return Verdict::Rejected {
                         reason: RejectReason::PostingTermMissing,
@@ -4846,67 +4897,136 @@ impl View {
         self.check_conserved_ledgers(origin, account, self.account(origin, account, asset))
     }
 
-    pub fn check_inception_cash(&self, ledger: &AccountLedger) -> Verdict<Q> {
-        ledger.check_cash_binding(self.statement_confirmation(ledger).map(|s| s.total.seq))
+    /// Where custody of `origin` began: the cut and wall instant of the first word that named it
+    /// as acting, its trading inception (ACCEPTANCE B2).
+    pub fn custody_start(&self, origin: &str) -> Option<(u64, u64)> {
+        self.word.as_ref()?.custody.get(origin).copied()
     }
 
-    /// The total-cash proof cannot migrate to a later unrelated coordinate.
-    /// Join a split coordinate only when the licensed closing history
-    /// also retained the complete report and its matching source.
+    /// The measured distance between this desk's wall clock and UTC: of the time authorities
+    /// that measured both, the least offset magnitude plus uncertainty.
+    pub fn clock_bound_ns(&self) -> Option<u64> {
+        self.clock_truths
+            .values()
+            .filter_map(|truth| {
+                let offset = truth.offset_ns?;
+                let uncertainty = truth.uncertainty_ns?;
+                offset.unsigned_abs().checked_add(uncertainty)
+            })
+            .min()
+    }
+
+    /// An order of the desk's in `(origin, account)`: one it entered under a client id it
+    /// submitted.
+    fn desk_order(&self, origin: &str, account: &str, order_id: &str) -> bool {
+        self.accounts.values().any(|ledger| {
+            ledger.origin == origin
+                && ledger.account == account
+                && self.desk_submitted(ledger, order_id)
+        })
+    }
+
+    /// What placement reads for a cash ledger: where custody began, the postings of orders the
+    /// desk sent, and the clock bound from custody.
+    pub(crate) fn placement_context(
+        &self,
+        ledger: &AccountLedger,
+    ) -> (Option<u64>, BTreeSet<String>, Option<ClockBound>) {
+        let custody = self.custody_start(&ledger.origin);
+        let own = ledger
+            .postings
+            .keys()
+            .filter(|id| {
+                ledger
+                    .posting_order_id(id)
+                    .is_some_and(|order| self.desk_submitted(ledger, order))
+            })
+            .cloned()
+            .collect();
+        let clock = custody.and_then(|(_, custody_wall_ns)| {
+            self.clock_bound_ns().map(|bound_ns| ClockBound {
+                custody_wall_ns,
+                bound_ns,
+            })
+        });
+        (custody.map(|(cut, _)| cut), own, clock)
+    }
+
+    /// The account's opening (ACCEPTANCE B2), by [`AccountLedger::opening`].
+    pub fn opening(&self, ledger: &AccountLedger) -> Option<u64> {
+        let (custody, own, clock) = self.placement_context(ledger);
+        ledger.opening(custody?, &own, clock)
+    }
+
+    /// The account's cash from its opening ([`AccountLedger::check_opening_cash`]).
+    pub fn check_opening_cash(&self, ledger: &AccountLedger) -> Verdict<Q> {
+        let (custody, own, clock) = self.placement_context(ledger);
+        ledger.check_opening_cash(custody, &own, clock)
+    }
+
+    /// The debits a statement received at `cut` cannot reflect: every posting it does not
+    /// place within it.
+    fn unreflected(&self, ledger: &AccountLedger, cut: u64) -> Vec<Q> {
+        let (_, own, clock) = self.placement_context(ledger);
+        let received_wall_ns = match (ledger.cash_attestations.get(&cut), ledger.available_stamp) {
+            (Some(attested), _) => attested.received_wall_ns,
+            (None, Some(stamp)) if ledger.available_cut == Some(cut) => stamp.wall_ns,
+            (None, Some(_) | None) => {
+                return ledger
+                    .postings
+                    .values()
+                    .filter(|posting| posting.cut > cut)
+                    .map(|posting| posting.amount.clone())
+                    .collect()
+            }
+        };
+        let stated = Stated {
+            cut,
+            received_wall_ns,
+            as_of: ledger
+                .cash_attestations
+                .get(&cut)
+                .and_then(|attested| attested.as_of.as_ref()),
+        };
+        ledger
+            .postings
+            .iter()
+            .filter(|(id, posting)| {
+                place(&ledger.placeable(id, posting, &own), &stated, clock) != Placement::Within
+            })
+            .map(|(_, posting)| posting.amount.clone())
+            .collect()
+    }
+
+    /// The statements funding reads, each the latest the keeper made since custody began and
+    /// each retained: once the account's cash is established from its opening, its total and
+    /// its available, hold and net-liquidation figures; and the inventory once its positions are
+    /// established from theirs. A run boundary changes none of them.
     pub fn keeper_coverage(&self, origin: &str, account: &str, asset: &Asset) -> KeeperCoverage {
         let Some(ledger) = self.account(origin, account, asset) else {
             return KeeperCoverage::default();
         };
-        let inventory = self.covered_inventory_receipt(origin, account).filter(|cut| {
-                *cut >= self.session_start
-                    && conservation_admits(&self.check_account_positions(origin, account))
-        });
-        let confirmed = self.statement_confirmation(ledger);
-        // The total covered is the one the conservation law establishes: the anchor of the
-        // active completion (or a statement's confirmation), whichever later totals arrived.
-        let total = ledger.cash_anchor(confirmed.map(|s| s.total.seq)).filter(|cut| {
-            *cut >= self.session_start
-                && !self.is_in_maintenance(origin)
-                && *cut < self.cut_u64()
-                && conservation_admits(&ledger.check_cash_binding(confirmed.map(|s| s.total.seq)))
-                && ledger.active_inception_completion
-                    .and_then(|id| ledger.inception_completions.get(&id))
-                    .is_some_and(|completion| {
-                        completion.first_received_cut < self.cut_u64()
-                            && completion.sources.iter().all(|s| self.has_retained_source(s))
-                            && ledger.attestation_sources.get(&completion.attestation_cut)
-                                .is_some_and(|s| completion.sources.contains(s))
-                    })
-        });
-        // A report identifies split observations, not a joint ledger
-        // horizon. Require that the independent history evidence itself
-        // includes the coordinate's original and closes after the report.
-        let report = self.summary_delivery(ledger).filter(|s| Some(s.total.seq) == total);
-        let completion=ledger.active_inception_completion.and_then(|id|ledger.inception_completions.get(&id));
-        let covered = |seq:Option<u64>, row:Option<&keeper::Record>| seq.filter(|&cut| {
-            if Some(cut)==total {return true;}
-            let (Some(batch),Some(field),Some(history))=(report,row,completion) else{return false};
-            field.seq == cut && ledger.attestation_sources.get(&cut).is_some_and(|source|
-                source.digest == field.digest && self.retained_account_evidence(source).is_some()
-                    && (confirmed.is_some() || (history.first_received_cut >= batch.window.end.seq
-                        && history.sources.contains(source))))
-        });
-        // A figure stated in the same reply as the covered total is covered with it; one stated
-        // apart from it is covered only by a report, as before.
-        let anchored = total.and_then(|cut| ledger.cash_attestations.get(&cut).map(|reply| (cut, reply)));
-        let beside = |stated: bool, latest: Option<u64>| match anchored {
-            Some((cut, _)) if stated => Some(cut),
-            Some(_) | None => latest,
+        let Some((custody, _)) = self.custody_start(origin) else {
+            return KeeperCoverage::default();
+        };
+        let established = !self.is_in_maintenance(origin)
+            && conservation_admits(&self.check_opening_cash(ledger));
+        let latest = |cut: Option<u64>| {
+            cut.filter(|cut| {
+                established
+                    && *cut >= custody
+                    && ledger
+                        .attestation_sources
+                        .get(cut)
+                        .is_some_and(|source| self.has_retained_source(source))
+            })
         };
         KeeperCoverage {
-            total,
-            available: covered(
-                beside(anchored.is_some_and(|(_, r)| r.available.is_some()), ledger.available_cut),
-                report.map(|s| &s.available),
-            ),
-            hold: covered(beside(anchored.is_some_and(|(_, r)| r.hold.is_some()), ledger.hold_cut), None),
-            net_liquidation: covered(ledger.net_liquidation_cut, report.and_then(|s|s.net_liquidation.as_ref())),
-            inventory,
+            total: latest(ledger.cash_attestations.keys().next_back().copied()),
+            available: latest(ledger.available_cut),
+            hold: latest(ledger.hold_cut),
+            net_liquidation: latest(ledger.net_liquidation_cut),
+            inventory: self.covered_inventory_receipt(origin, account),
         }
     }
 
@@ -4921,54 +5041,45 @@ impl View {
                     reason: RejectReason::IncompleteHistory,
                 };
             }
-            let cash = self.check_inception_cash(ledger);
+            let cash = self.check_opening_cash(ledger);
             if !conservation_admits(&cash) {
                 return cash;
             }
-            let Some(completion) = ledger
-                .active_inception_completion
-                .and_then(|id| ledger.inception_completions.get(&id))
+            let (custody, own, clock) = self.placement_context(ledger);
+            let Some(opening) = custody.and_then(|custody| ledger.opening(custody, &own, clock))
             else {
                 return Verdict::Rejected {
                     reason: RejectReason::IncompleteHistory,
                 };
             };
-            if completion
-                .sources
-                .iter()
-                .any(|source| !self.has_retained_source(source))
+            if !ledger
+                .attestation_sources
+                .get(&opening)
+                .is_some_and(|source| self.has_retained_source(source))
             {
-                return Verdict::Rejected {
-                    reason: RejectReason::IncompleteHistory,
-                };
-            }
-            let Some(attestation_source) =
-                ledger.attestation_sources.get(&completion.attestation_cut)
-            else {
                 return Verdict::Rejected {
                     reason: RejectReason::AttestationMissing,
                 };
-            };
-            if !completion.sources.contains(attestation_source) {
-                return Verdict::Rejected {
-                    reason: RejectReason::IncompleteHistory,
-                };
             }
-            let mut applications: Vec<_> = ledger
-                .posting_terms
-                .values()
-                .map(|evidence| PostingKey {
-                    occurrence_id: evidence.occurrence_id,
-                    term_id: evidence.term_id,
-                })
-                .collect();
-            for id in ledger.order_fee_inputs.keys() {
-                match self.order_fee_application(origin, account, &ledger.asset, id) {
-                    Ok(application) => applications.push(PostingKey {
-                        occurrence_id: application.posting.occurrence_id,
-                        term_id: application.posting.term_id,
-                    }),
-                    Err(reason) => return Verdict::Rejected { reason },
+            // What the law checks is the account's change since its opening: every posting after
+            // it, each by the term that governs it. Nothing before the opening is a condition.
+            let after = ledger.after(opening, &own, clock);
+            let mut applications = Vec::new();
+            for (id, _) in &after {
+                if let Some(evidence) = ledger.posting_terms.get(*id) {
+                    applications.push(PostingKey {
+                        occurrence_id: evidence.occurrence_id,
+                        term_id: evidence.term_id,
+                    });
+                }
+                if ledger.order_fee_inputs.contains_key(*id) && own.contains(*id) {
+                    match self.order_fee_application(origin, account, &ledger.asset, id) {
+                        Ok(application) => applications.push(PostingKey {
+                            occurrence_id: application.posting.occurrence_id,
+                            term_id: application.posting.term_id,
+                        }),
+                        Err(reason) => return Verdict::Rejected { reason },
+                    }
                 }
             }
             match check_posting_uniqueness(&applications) {
@@ -4986,7 +5097,7 @@ impl View {
                     }
                 }
             }
-            for (id, posting) in &ledger.postings {
+            for (id, posting) in &after {
                 let check = self.check_recorded_posting(ledger, id, &posting.amount);
                 if !conservation_admits(&check) {
                     return check;
@@ -4995,7 +5106,7 @@ impl View {
             if ledger
                 .settlement_claims
                 .values()
-                .any(|claim| claim.applied_cash.is_none())
+                .any(|claim| claim.applied_cash.is_none() && claim.received_cut > opening)
             {
                 return Verdict::Rejected {
                     reason: RejectReason::PostingTermMissing,
@@ -5410,19 +5521,20 @@ impl View {
             };
         }
         let coverage=self.keeper_coverage(origin,account,asset);
-        // The balance an order is funded from: the available figure of the established
-        // attestation less every debit received since the history that bound it, or the
-        // keeper's latest available figure, whichever is lower.
+        // The balance an order is funded from: the latest available figure, less every debit
+        // its statement cannot reflect, or the figure itself, whichever is lower.
         let attested = match self.account(origin,account,asset) {
-            Some(ledger) if ledger.holds_covered(&coverage) => match coverage.available.and_then(|cut| ledger.available_at(cut)) {
-                Some(held) => {
-                    let confirmation = self.statement_confirmation(ledger).map(|s| s.total.seq);
+            Some(ledger) if ledger.holds_covered(&coverage) => match coverage
+                .available
+                .and_then(|cut| ledger.available_at(cut).map(|held| (cut, held)))
+            {
+                Some((cut, held)) => {
                     let latest = match &ledger.attested_available {
                         Some(avail) => Opt::Some { value: avail.clone() },
                         None => Opt::None,
                     };
                     established_or_lower(
-                        &less_debits(&Opt::Some { value: held.clone() }, &ledger.received_after_anchor(confirmation)),
+                        &less_debits(&Opt::Some { value: held.clone() }, &self.unreflected(ledger, cut)),
                         &latest,
                     )
                 }

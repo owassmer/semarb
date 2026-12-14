@@ -136,14 +136,6 @@ fn delivered_assets_follow_the_wallet_and_the_native_order_total() {
     send(&mut f, body(13, "rest/orders", &x[2]["body"]));
     send(&mut f, body(14, "rest/orders", &x[2]["body"]));
     assert_eq!(f.view().physical_delivery(ledger(&f)).unwrap().len(), 2);
-    assert!(matches!(
-        f.view().check_pool_conservation(
-            "coinbase",
-            "coverage-control",
-            &codec::num::asset("USDT")
-        ),
-        Verdict::Established { .. }
-    ));
     assert!(intake::admission::funding_basis(f.view(), &codec::num::usd_asset()).is_err());
     let mut changed = x[2]["body"].clone();
     changed["orders"][0]["filled_size"] = json!("90.0000097087960664");
@@ -187,10 +179,6 @@ fn all_wallet_pages_and_fills_bind_the_account_snapshot() {
             ));
         }
     }
-    assert!(matches!(
-        f.view().check_inception_cash(l),
-        Verdict::Established { .. }
-    ));
     assert_eq!(
         l.inception_completions[&l.active_inception_completion.unwrap()].attestation_cut,
         2
@@ -203,11 +191,13 @@ fn all_wallet_pages_and_fills_bind_the_account_snapshot() {
     // A later accounts page stating the same balances, with no posting since, leaves the bound
     // snapshot established, and the history still binds that snapshot, not the later page.
     send(&mut f, body(11, "rest/accounts", accounts));
-    assert!(matches!(
-        f.view().check_inception_cash(ledger(&f)),
-        Verdict::Established { .. }
-    ));
-    assert_eq!(ledger(&f).cash_anchor(None), Some(2));
+    let l = ledger(&f);
+    assert_eq!(
+        l.active_inception_completion
+            .and_then(|id| l.inception_completions.get(&id))
+            .map(|completion| completion.attestation_cut),
+        Some(2)
+    );
 }
 #[test]
 fn no_partial_foreign_or_repeated_wallet_closes_the_roster() {
