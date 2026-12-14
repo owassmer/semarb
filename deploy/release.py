@@ -342,8 +342,15 @@ former_store = None
 if first is not None and former is not None and former != tape and (former / 'ops').is_dir():
     former_store = str(former / 'ops')
     shutil.rmtree(former / 'ops')
+# The former tape's ring and book cells live in shared memory, which a closed tape only holds.
+former_shm = []
+if first is not None and former is not None and former != tape and former_env.get('SEMARB_RING'):
+    for kept in (Path(former_env['SEMARB_RING']), Path(former_env['SEMARB_RING']).with_suffix('.cells')):
+        if kept.exists() and kept != Path(ring) and kept != Path(ring).with_suffix('.cells'):
+            kept.unlink()
+            former_shm.append(str(kept))
 print(json.dumps({'tape': str(tape), 'first_envelope': first, 'bus': bus, 'word': word, 'refusal': refusal,
-                  'memory_ceiling': ceiling if others else None, 'former_store_removed': former_store,
+                  'memory_ceiling': ceiling if others else None, 'former_store_removed': former_store, 'former_shared_memory_removed': former_shm,
                   'units': {unit: active(unit) for unit in ['semarb-capture', *followers]}}))
 """
 

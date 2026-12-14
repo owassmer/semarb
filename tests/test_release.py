@@ -172,6 +172,8 @@ def test_a_new_tape_removes_the_former_tapes_ops_store_once_its_capture_is_up():
     removal = release.START.split("former_store = None")[1]
     assert "first is not None and former is not None and former != tape" in removal
     assert "shutil.rmtree(former / 'ops')" in removal
+    assert "Path(former_env['SEMARB_RING']).with_suffix('.cells')" in removal
+    assert "kept != Path(ring)" in removal
 
 
 def test_a_decide_only_release_moves_decide_alone_and_switches_back_on_a_refused_ring():
