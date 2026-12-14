@@ -1290,6 +1290,77 @@ fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
                 domain,
             }))
         }
+        "transfer_endpoint" => {
+            let refuse = |why: &str| DecodeError::new(origin, "venue/terms", format!("transfer_endpoint: {why}"));
+            if let Some(key) = obj.keys().find(|k| {
+                !matches!(
+                    k.as_str(),
+                    "kind" | "method" | "path" | "scope_registry" | "body" | "amount_per_unit" | "asset"
+                        | "reply_channel" | "history_stream"
+                )
+            }) {
+                return Err(refuse(&format!("unknown field {key:?}")));
+            }
+            let text = |field: &str| {
+                obj.get(field)
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .ok_or_else(|| refuse(&format!("{field} is not a non-empty string")))
+            };
+            // Each slot the venue's request needs is stated once, and no slot object names
+            // anything else: a body that leaves the amount or either scope out moves nothing the
+            // desk chose.
+            fn slots(v: &Value, seen: &mut Vec<view::TransferSlot>) -> Result<(), String> {
+                match v {
+                    Value::Object(fields) => match fields.get(view::CANCEL_SLOT_KEY) {
+                        Some(name) => {
+                            if fields.len() != 1 {
+                                return Err("a slot object holds only its $slot".to_owned());
+                            }
+                            let name = name.as_str().ok_or("a $slot names its slot by a string")?;
+                            let slot = view::TransferSlot::slot(name)
+                                .ok_or_else(|| format!("no slot is named {name:?}"))?;
+                            if seen.contains(&slot) {
+                                return Err(format!("slot {name:?} is stated twice"));
+                            }
+                            seen.push(slot);
+                            Ok(())
+                        }
+                        None => fields.values().try_for_each(|field| slots(field, seen)),
+                    },
+                    Value::Array(items) => items.iter().try_for_each(|item| slots(item, seen)),
+                    Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => Ok(()),
+                }
+            }
+            let body = obj.get("body").filter(|b| b.is_object()).ok_or_else(|| refuse("body is not an object"))?;
+            let mut seen = Vec::new();
+            slots(body, &mut seen).map_err(|why| refuse(&why))?;
+            for (slot, name) in [
+                (view::TransferSlot::Amount, "amount"),
+                (view::TransferSlot::Source, "source"),
+                (view::TransferSlot::Destination, "destination"),
+            ] {
+                if !seen.contains(&slot) {
+                    return Err(refuse(&format!("body states no {name} slot")));
+                }
+            }
+            let amount_per_unit = parse_pos_q(
+                origin,
+                "transfer_endpoint amount_per_unit",
+                obj.get("amount_per_unit").ok_or_else(|| refuse("missing amount_per_unit"))?,
+            )?;
+            Ok(VenueTermRule::TransferEndpoint(view::TransferEndpointSpec {
+                method: text("method")?,
+                path: text("path")?,
+                scope_registry: text("scope_registry")?,
+                body: body.to_string(),
+                amount_per_unit,
+                asset: text("asset")?,
+                reply_channel: text("reply_channel")?,
+                history_stream: text("history_stream")?,
+            }))
+        }
         other => Err(DecodeError::new(
             origin,
             "venue/terms",

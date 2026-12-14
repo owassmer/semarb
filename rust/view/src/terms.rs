@@ -596,6 +596,54 @@ impl CancelValue {
     }
 }
 
+/// A venue's request that moves the account's own cash between two of the scopes the venue keeps
+/// it in (Kalshi: between two exchange shards). It is no order: nothing is bought, no reserve is
+/// taken, and the account's total is the same before and after.
+#[derive(Clone, PartialEq, Eq)]
+pub struct TransferEndpointSpec {
+    pub method: String,
+    pub path: String,
+    /// The registry the scopes are named in, as the venue's balance read attests them.
+    pub scope_registry: String,
+    /// The request body's JSON text with its slot objects (`{"$slot": name}`), each replaced by
+    /// the transfer's own value; every other JSON value is sent as it is declared.
+    pub body: String,
+    /// What the body's amount counts per one unit of the asset (Kalshi: 10000, centicents of a
+    /// dollar). The amount slot is the transfer's amount times this, a whole number.
+    pub amount_per_unit: PosQ,
+    pub asset: String,
+    /// The channel the venue's reply to the request is recorded on.
+    pub reply_channel: String,
+    /// The walk that states every transfer the venue holds for the account.
+    pub history_stream: String,
+}
+
+/// A value of a transfer that enters its request body by slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferSlot {
+    /// The amount in the body's own count, a JSON integer.
+    Amount,
+    /// The code of the scope the cash leaves, a JSON integer.
+    Source,
+    /// The code of the scope the cash enters, a JSON integer.
+    Destination,
+    /// The identity the desk gives the transfer, a JSON string.
+    ClientId,
+}
+
+impl TransferSlot {
+    /// The slot a body slot object names, by its whole name.
+    pub fn slot(name: &str) -> Option<TransferSlot> {
+        match name {
+            "amount" => Some(TransferSlot::Amount),
+            "source" => Some(TransferSlot::Source),
+            "destination" => Some(TransferSlot::Destination),
+            "client_id" => Some(TransferSlot::ClientId),
+            _ => None,
+        }
+    }
+}
+
 /// Declarative per-venue order transport, host, ack-recording channel, idempotency body keys, and
 /// allowlisted submit/cancel endpoints.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1006,6 +1054,7 @@ pub enum VenueTermRule {
     CashHistoryStreams(CashHistorySpec),
     FeedManifest(FeedManifestSpec),
     CapitalEnvironment(CapitalEnvironmentSpec),
+    TransferEndpoint(TransferEndpointSpec),
 }
 
 /// A published posting law evaluated on named, independently recorded occurrence values.

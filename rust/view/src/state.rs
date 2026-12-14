@@ -6183,7 +6183,8 @@ impl View {
                 | VenueTermRule::CashHistoryStreams(_)
                 | VenueTermRule::FeedManifest(_)
                 | VenueTermRule::PostingFormula(_)
-                | VenueTermRule::CapitalEnvironment(_) => {}
+                | VenueTermRule::CapitalEnvironment(_)
+                | VenueTermRule::TransferEndpoint(_) => {}
             }
         }
 

@@ -33,6 +33,7 @@
     "rest/rfqs": "kalshi.rfqs",
     "rest/subaccount_balances": "kalshi.subaccount_balances",
     "rest/subaccount_transfers": "kalshi.subaccount_transfers",
+    "rest/intra_exchange_instance_transfers": "kalshi.exchange_transfers",
     "rest/account_limits": "kalshi.account_limits",
     "rest/order_groups": "kalshi.order_groups",
     "rest/markets": "kalshi.markets_or_events",
@@ -379,6 +380,76 @@
         {"at": "$.type", "states": "payment type", "as": {"quantity": "kalshi payment type"}}
       ]
     },
+    "exchange_transfer": {
+      "declares": "account_terms",
+      "subject": {"at": "$.transfer_id", "registry": "kalshi exchange transfer"},
+      "whole": true,
+      "provenance": [
+        {"doc_key": "kalshi_openapi", "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3", "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml", "from": "    IntraExchangeInstanceTransfer:", "through": "description: Unix timestamp when the transfer was created"}
+      ],
+      "fields": [
+        {"at": "$.client_transfer_id", "states": "client_transfer_id", "as": {"quantity": "kalshi client transfer"}},
+        {"at": "$.source", "states": "source", "as": {"quantity": "kalshi exchange instance"}},
+        {"at": "$.destination", "states": "destination", "as": {"quantity": "kalshi exchange instance"}},
+        {"at": "$.source_exchange_shard", "states": "source_exchange_shard", "as": "decimal"},
+        {"at": "$.destination_exchange_shard", "states": "destination_exchange_shard", "as": "decimal"},
+        {"at": "$.amount", "states": "amount", "as": "decimal"},
+        {"at": "$.status", "states": "status", "as": {"quantity": "kalshi exchange transfer status"}},
+        {"at": "$.created_ts", "states": "created", "as": "unix_seconds"}
+      ]
+    },
+    "exchange_transfer_to_margin": {
+      "declares": "cash_transfer",
+      "when": [
+        {"at": "$.status", "in": ["complete"]},
+        {"at": "$.source", "in": ["event_contract"]},
+        {"at": "$.destination", "in": ["margined"]}
+      ],
+      "slots": {
+        "id": {"at": "$.transfer_id", "as": "name"},
+        "amount": {"at": "$.amount", "as": "decimal"},
+        "direction": {"value": "out", "as": "name"},
+        "kind": {"value": "exchange_transfer", "as": "name"},
+        "posting": {"value": "xfr", "as": "name"},
+        "asset": {"value": "USD", "as": "asset"},
+        "at": {"at": "$.created_ts", "as": "unix_seconds"}
+      },
+      "provenance": [
+        {"doc_key": "kalshi_openapi", "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3", "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml", "from": "    IntraExchangeInstanceTransfer:", "through": "description: Unix timestamp when the transfer was created"}
+      ],
+      "fields": [],
+      "withheld": [
+        "$.client_transfer_id",
+        "$.source_exchange_shard",
+        "$.destination_exchange_shard"
+      ]
+    },
+    "exchange_transfer_from_margin": {
+      "declares": "cash_transfer",
+      "when": [
+        {"at": "$.status", "in": ["complete"]},
+        {"at": "$.source", "in": ["margined"]},
+        {"at": "$.destination", "in": ["event_contract"]}
+      ],
+      "slots": {
+        "id": {"at": "$.transfer_id", "as": "name"},
+        "amount": {"at": "$.amount", "as": "decimal"},
+        "direction": {"value": "in", "as": "name"},
+        "kind": {"value": "exchange_transfer", "as": "name"},
+        "posting": {"value": "xfr", "as": "name"},
+        "asset": {"value": "USD", "as": "asset"},
+        "at": {"at": "$.created_ts", "as": "unix_seconds"}
+      },
+      "provenance": [
+        {"doc_key": "kalshi_openapi", "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3", "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml", "from": "    IntraExchangeInstanceTransfer:", "through": "description: Unix timestamp when the transfer was created"}
+      ],
+      "fields": [],
+      "withheld": [
+        "$.client_transfer_id",
+        "$.source_exchange_shard",
+        "$.destination_exchange_shard"
+      ]
+    },
     "credit": {
       "declares": "cash_transfer",
       "when": [
@@ -481,6 +552,16 @@
       ],
       "places": [
         {"each": "$.withdrawals[*]", "record": "withdrawal"}
+      ]
+    },
+    "kalshi.exchange_transfers": {
+      "provenance": [
+        {"doc_key": "kalshi_openapi", "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3", "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml", "from": "    GetIntraExchangeInstanceTransfersResponse:", "through": "$ref: '#/components/schemas/IntraExchangeInstanceTransfer'"}
+      ],
+      "places": [
+        {"each": "$.transfers[*]", "record": "exchange_transfer"},
+        {"each": "$.transfers[*]", "record": "exchange_transfer_to_margin"},
+        {"each": "$.transfers[*]", "record": "exchange_transfer_from_margin"}
       ]
     },
     "kalshi.credit_history": {
@@ -1375,6 +1456,7 @@
           "rest/fills",
           "rest/historical_fills",
           "rest/subaccount_transfers",
+          "rest/intra_exchange_instance_transfers",
           "rest/settlements",
           "rest/deposits",
           "rest/withdrawals",
@@ -1391,7 +1473,8 @@
           "rest/deposits": "/trade-api/v2/portfolio/deposits",
           "rest/withdrawals": "/trade-api/v2/portfolio/withdrawals",
           "rest/credit_history": "/trade-api/v2/portfolio/credit_history",
-          "rest/subaccount_transfers": "/trade-api/v2/portfolio/subaccounts/transfers"
+          "rest/subaccount_transfers": "/trade-api/v2/portfolio/subaccounts/transfers",
+          "rest/intra_exchange_instance_transfers": "/trade-api/v2/portfolio/intra_exchange_instance_transfers"
         },
         "position_inventory_stream": "rest/positions"
       }
@@ -1672,6 +1755,7 @@
             "every_n_cycles": 1,
             "phase_offset": 0
           },
+          {"channel": "rest/intra_exchange_instance_transfers", "path": "/trade-api/v2/portfolio/intra_exchange_instance_transfers", "host_kind": "primary", "require_auth": true, "auth_only": true, "priority": "history_backfill", "pagination": {"kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 100, "full_walk_once": false, "stamp_genesis": false}, "every_n_cycles": 1, "phase_offset": 0},
           {
             "channel": "rest/fills",
             "path": "/trade-api/v2/portfolio/fills",
@@ -2411,6 +2495,36 @@
             }
           ]
         }
+      }
+    },
+    {
+      "id": "kalshi.shard_transfer",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {"doc_key": "kalshi_openapi", "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3", "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml", "from": "  /portfolio/intra_exchange_instance_transfer:", "through": "at the default cost of 10 tokens that is 60 transfers per minute. A request over the limit returns 429."},
+        {"doc_key": "kalshi_openapi", "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3", "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml", "from": "    IntraExchangeInstanceTransferRequest:", "through": "description: Destination exchange shard index (default 0)"},
+        {"doc_key": "kalshi_openapi", "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3", "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml", "from": "  /portfolio/intra_exchange_instance_transfers:", "through": "operationId: GetIntraExchangeInstanceTransfers"}
+      ],
+      "why": "Kalshi keeps an account's cash per exchange shard and funds an order only from its market's shard. This request moves the account's own cash from one shard to another: the amount is a whole number of centicents (10000 is $1.00), the client id makes a retry the same transfer (a repeat returns 409), and the account's total is unchanged. The reply states the transfer's id, and the transfers walk states every transfer with both shards, its amount in dollars and its status.",
+      "scope": {"role": null, "when": []},
+      "rule": {
+        "kind": "transfer_endpoint",
+        "method": "POST",
+        "path": "/trade-api/v2/portfolio/intra_exchange_instance_transfer",
+        "scope_registry": "shard",
+        "body": {
+          "client_transfer_id": {"$slot": "client_id"},
+          "source": "event_contract",
+          "destination": "event_contract",
+          "source_exchange_shard": {"$slot": "source"},
+          "destination_exchange_shard": {"$slot": "destination"},
+          "amount": {"$slot": "amount"}
+        },
+        "amount_per_unit": "10000",
+        "asset": "USD",
+        "reply_channel": "rest/intra_exchange_instance_transfer",
+        "history_stream": "rest/intra_exchange_instance_transfers"
       }
     },
     {
