@@ -249,7 +249,8 @@ impl Read {
         (self.pool.clone(), self.terms.clone())
     }
 
-    /// The family's coordinates this listing's governing text writes, in parameter order.
+    /// The coordinates of its family's constructions ([`Family::layout`]) its governing text
+    /// writes, in parameter order.
     fn written(&self, coordinates: &BTreeSet<String>) -> Vec<Written> {
         let mut out: Vec<Written> = Vec::new();
         for (name, value) in &self.scalars {
@@ -1014,12 +1015,61 @@ pub struct SystemOne {
     observed: Observed,
 }
 
-/// What a family's listings declare: each number's first value, and which numbers differ.
+/// What a family's listings declare: each number's first value, which numbers differ, and how
+/// many of its listings declare each number and how many of those write its value in their text.
 #[derive(Default)]
 struct Family {
     first: BTreeMap<String, Q>,
     coordinates: BTreeSet<String>,
     members: BTreeSet<ClaimKey>,
+    declaring: BTreeMap<String, usize>,
+    writing: BTreeMap<String, usize>,
+}
+
+impl Family {
+    /// The coordinates its constructions name: those every listing that declares one writes in
+    /// its text. A number one listing writes by coincidence (an hour that equals a declared
+    /// constant) is written by that listing alone, so it names no construction, and a family's
+    /// listings are one construction whatever their texts happen to contain.
+    fn layout(&self) -> BTreeSet<String> {
+        self.coordinates
+            .iter()
+            .filter(|name| {
+                self.declaring
+                    .get(*name)
+                    .is_some_and(|declares| self.writing.get(*name) == Some(declares))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Count what a listing declares and writes in (`add`), or out.
+    fn tally(&mut self, read: &Read, add: bool) {
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        for (name, value) in &read.scalars {
+            if !seen.insert(name.as_str()) {
+                continue;
+            }
+            bump(&mut self.declaring, name, add);
+            if read.numerals.iter().any(|(q, _)| q == value) {
+                bump(&mut self.writing, name, add);
+            }
+        }
+    }
+}
+
+/// One more (`add`) or one fewer of `name` in `counts`, none being no entry.
+fn bump(counts: &mut BTreeMap<String, usize>, name: &str, add: bool) {
+    if add {
+        *counts.entry(name.to_owned()).or_default() += 1;
+        return;
+    }
+    if let Some(count) = counts.get_mut(name) {
+        *count -= 1;
+        if *count == 0 {
+            counts.remove(name);
+        }
+    }
 }
 
 impl SystemOne {
@@ -1469,8 +1519,9 @@ impl SystemOne {
     }
 
     /// A listing declared, amended or withdrawn: read it again and restate what changed. A number
-    /// its family's listings now declare differently becomes a coordinate of the family, and every
-    /// listing of it is read again under its new construction.
+    /// its family's listings now declare differently becomes a coordinate of the family; where
+    /// that, or what the family's listings write, changes which coordinates its constructions
+    /// name, every listing of it is read again under its new construction.
     fn declared(&mut self, view: &View, agreement: &exact::name::Agreement) -> Result<(), String> {
         let claim = match scoped(agreement.id()) {
             Ok((registry, code)) => ClaimKey { registry, code },
@@ -1501,35 +1552,54 @@ impl SystemOne {
                 None
             }
         };
-        // The family learns what this listing declares.
-        let mut newly: Vec<ClaimKey> = Vec::new();
+        // The family learns what this listing declares, in place of what it declared before.
+        let mut moved: Vec<(String, Vec<(String, String)>)> = Vec::new();
+        if let Some(previous) = self.listings.get(&claim) {
+            let key = previous.read.family();
+            if let Some(family) = self.families.get_mut(&key) {
+                let before = family.layout();
+                family.tally(&previous.read, false);
+                family.members.remove(&claim);
+                if family.layout() != before {
+                    moved.push(key);
+                }
+            }
+        }
         if let Some(read) = &fresh {
-            let family = self.families.entry(read.family()).or_default();
+            let key = read.family();
+            let family = self.families.entry(key.clone()).or_default();
+            let before = family.layout();
             family.members.insert(claim.clone());
-            let mut grew = false;
             for (name, value) in &read.scalars {
                 match family.first.get(name) {
                     None => {
                         family.first.insert(name.clone(), value.clone());
                     }
                     Some(first) => {
-                        if first != value && family.coordinates.insert(name.clone()) {
-                            grew = true;
+                        if first != value {
+                            family.coordinates.insert(name.clone());
                         }
                     }
                 }
             }
-            if grew {
-                newly = family.members.iter().filter(|m| **m != claim).cloned().collect();
+            family.tally(read, true);
+            if family.layout() != before && !moved.contains(&key) {
+                moved.push(key);
+            }
+        }
+        let mut newly: BTreeSet<ClaimKey> = BTreeSet::new();
+        for key in &moved {
+            if let Some(family) = self.families.get(key) {
+                newly.extend(family.members.iter().filter(|m| **m != claim).cloned());
             }
         }
         let fresh = match fresh {
             Some(read) => {
-                let coordinates = match self.families.get(&read.family()) {
-                    Some(f) => f.coordinates.clone(),
+                let layout = match self.families.get(&read.family()) {
+                    Some(f) => f.layout(),
                     None => BTreeSet::new(),
                 };
-                let written = read.written(&coordinates);
+                let written = read.written(&layout);
                 Some((read, written))
             }
             None => None,
@@ -1541,7 +1611,8 @@ impl SystemOne {
         if old != fresh {
             self.restate_listing(view, agreement, &claim, fresh, held)?;
         }
-        // Every other listing of a family that gained a coordinate, read again.
+        // Every other listing of a family whose constructions name other coordinates now, read
+        // again.
         for member in newly {
             let Some(agreement) = self.agreement_of(view, &member) else {
                 continue;
