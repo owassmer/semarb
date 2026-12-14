@@ -22,7 +22,7 @@ use std::path::Path;
 use crate::record::{decode_body, encode_envelope, Envelope};
 use crate::sha256::Sha256;
 
-const NAME: &str = "custody";
+const NAME: &str = "write_ahead";
 
 /// The digest that closes each record: over its framed envelope.
 fn digest(framed: &[u8]) -> [u8; 32] {
@@ -36,6 +36,16 @@ pub(crate) struct Custody {
 }
 
 impl Custody {
+    /// The custody file of the tape at `dir` and the records it holds, where the tape has one:
+    /// `None` for a tape no live writer has written.
+    pub(crate) fn held(dir: &Path) -> io::Result<Option<(Custody, Vec<Envelope>)>> {
+        if dir.join(NAME).try_exists()? {
+            Self::open(dir).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Open the custody file of the tape at `dir`, and every whole record it holds, in the order
     /// they were written. A torn last record (one whose caller was never answered) is not one.
     pub(crate) fn open(dir: &Path) -> io::Result<(Custody, Vec<Envelope>)> {

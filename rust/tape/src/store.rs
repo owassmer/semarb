@@ -1008,20 +1008,22 @@ impl TapeWriter {
             guard.compactor_tx = Some(tx);
             guard.compactor_handle = Some(jh);
         }
-        Ok(Self { inner,live:None,custody:None })
+        let writer=Self { inner,live:None,custody:None };
+        writer.take_custody(dir)?;
+        Ok(writer)
     }
 
-    /// A single sequencer owns both the asynchronous archive and the live IPC stream.
-    pub fn open_live(dir:&Path,config:TapeConfig)->io::Result<Self>{
-        let mut writer=Self::open(dir,config)?;
-        // A durable record whose caller was answered and which the disk's thread never reached:
-        // the tape takes it now, before anything is sequenced, and the custody file is emptied.
-        let (mut custody,held)=crate::custody::Custody::open(dir)?;
-        let next=writer.next_seq();
+    /// Whoever opens a tape to write takes what its custody file holds first: a durable record
+    /// whose caller was answered and which the disk's thread never reached is appended before
+    /// anything else, and the file is emptied. The tape then holds every record that was ever
+    /// reported durable, whichever way it is opened.
+    fn take_custody(&self,dir:&Path)->io::Result<()>{
+        let Some((mut custody,held))=crate::custody::Custody::held(dir)? else {return Ok(());};
+        let next=self.next_seq();
         let mut taken=0u64;
         for env in held {
             if env.seq>=next {
-                writer.append_inner(env.record,StorageClass::Permanent,true,&[],None)?;
+                self.append_inner(env.record,StorageClass::Permanent,true,&[],None)?;
                 taken+=1;
             }
         }
@@ -1029,6 +1031,14 @@ impl TapeWriter {
         if taken>0 {
             eprintln!("tape: {taken} durable record(s) the tape had not received were taken from its custody file");
         }
+        Ok(())
+    }
+
+    /// A single sequencer owns both the asynchronous archive and the live IPC stream.
+    pub fn open_live(dir:&Path,config:TapeConfig)->io::Result<Self>{
+        // `open` has taken whatever the custody file held, so it is empty here.
+        let mut writer=Self::open(dir,config)?;
+        let (custody,_)=crate::custody::Custody::open(dir)?;
         let hub=crate::live::Hub::start(dir,writer.clone())?;
         writer.live=Some(Arc::new(hub));
         writer.custody=Some(Arc::new(Mutex::new(custody)));
