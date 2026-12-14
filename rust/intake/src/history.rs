@@ -331,16 +331,15 @@ impl HistoryCompiler {
         let path = text("base_path")?;
         let target = text("target")?;
         let walk_id = text("walk_id")?;
-        let cursor_param = text("cursor_param")?;
+        // A walk that follows a cursor states its parameter and page size; one reply of a
+        // single-document endpoint has neither.
+        let cursor_param = value.get("cursor_param").and_then(Value::as_str).filter(|s| !s.is_empty());
         let page = value
             .get("page")
             .and_then(Value::as_u64)
             .filter(|n| *n > 0)
             .ok_or_else(|| error("invalid history page"))?;
-        let limit = value
-            .get("limit")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| error("missing history limit"))?;
+        let limit = value.get("limit").and_then(Value::as_u64);
         let cursor = match value.get("cursor") {
             Some(Value::Null) => None,
             Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
@@ -463,6 +462,9 @@ impl HistoryCompiler {
                      follow, so no traversal of it can complete"
                 )));
             }
+        };
+        let (Some(cursor_param), Some(limit)) = (cursor_param, limit) else {
+            return Err(error("a walk's request states no cursor parameter or page size"));
         };
         if declared_param != cursor_param || u64::from(declared_limit) != limit {
             return Err(error("history request changes declared unfiltered scope"));

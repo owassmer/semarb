@@ -530,7 +530,8 @@
             "priority": "live_discovery",
             "pagination": { "kind": "single" },
             "every_n_cycles": 1,
-            "phase_offset": 0
+            "phase_offset": 0,
+            "states_whole_set": "open order"
           },
           {
             "channel": "rest/positions",

@@ -9,6 +9,7 @@
     "rest/product": "coinbase.products",
     "rest/fills": "coinbase.fills",
     "rest/orders": "coinbase.orders",
+    "rest/orders_open": "coinbase.orders",
     "rest/order": "coinbase.orders",
     "rest/transactions": "coinbase.transactions",
     "rest/transaction_summary": "coinbase.transaction_summary",
@@ -464,6 +465,7 @@
             "every_n_cycles": 1,
             "phase_offset": 0
           },
+          {"channel": "rest/orders_open", "path": "/api/v3/brokerage/orders/historical/batch?order_status=OPEN", "host_kind": "primary", "require_auth": true, "auth_only": true, "priority": "live_discovery", "pagination": {"kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 100, "has_next_field": "has_next", "full_walk_once": false, "stamp_genesis": false}, "every_n_cycles": 1, "phase_offset": 0, "states_whole_set": "open order"},
           {
             "channel": "rest/balance_summary",
             "path": "/api/v3/brokerage/cfm/balance_summary",

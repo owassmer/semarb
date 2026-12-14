@@ -838,12 +838,36 @@ pub(crate) fn run_rest_manifest_poller(
 
             match &ep.pagination {
                 PaginationSpec::Single => {
+                    // One reply of an endpoint that states a whole set is a complete walk of it:
+                    // its request is recorded as a walk's first, and its reply stamped complete.
+                    let whole_set = ep.states_whole_set.is_some();
                     for target in paths {
                         let Ok(hdrs) =
                             sign_headers(&creds, &origin, "GET", host, &target, ep.require_auth)
                         else {
                             continue;
                         };
+                        if whole_set
+                            && !append_or_stop(
+                                &writer,
+                                &stop,
+                                Record::Frame {
+                                    stream_id,
+                                    origin: "capture".to_owned(),
+                                    channel: "history/request".to_owned(),
+                                    account: account.clone(),
+                                    direction: Direction::Out,
+                                    kind: 1,
+                                    payload: serde_json::to_vec(&json!({ "schema": 1, "origin": origin,
+                                        "channel": ep.channel, "target": target, "base_path": target,
+                                        "cursor": null, "walk_id": format!("{origin}:{stream_id}:{ep_idx}:{}", clock::now().wall_ns),
+                                        "page": 1 }))
+                                    .expect("history request JSON"),
+                                },
+                            )
+                        {
+                            return;
+                        }
                         let Ok(resp) = pool.get(
                             &rate_key, priority, &governor, host, 443, &target, &hdrs, &trust, &stop,
                         ) else {
@@ -882,7 +906,9 @@ pub(crate) fn run_rest_manifest_poller(
                                 &ep.channel,
                             );
                         }
-                        if (!ep.dedup_unchanged
+                        let kind = if whole_set { FRAME_KIND_HISTORY_COMPLETE } else { status };
+                        if (whole_set
+                            || !ep.dedup_unchanged
                             || writer.page_is_news(&origin, &ep.channel, &account, stream_id, &body)) && !record_http_body(pool.arrived(), 
                             &writer,
                             &stop,
@@ -890,7 +916,7 @@ pub(crate) fn run_rest_manifest_poller(
                             &origin,
                             &ep.channel,
                             &account,
-                            status,
+                            kind,
                             body,
                         ) {
                             return;

@@ -11,6 +11,7 @@
     "rest/withdrawals": "kalshi.withdrawals",
     "rest/credit_history": "kalshi.credit_history",
     "rest/orders": "kalshi.orders",
+    "rest/orders_open": "kalshi.orders",
     "rest/order": "kalshi.orders",
     "rest/historical_orders": "kalshi.orders",
     "rest/orders/batched": "kalshi.orders",
@@ -1142,6 +1143,7 @@
             "every_n_cycles": 1,
             "phase_offset": 0
           },
+          {"channel": "rest/orders_open", "path": "/trade-api/v2/portfolio/orders?status=resting", "host_kind": "primary", "require_auth": true, "auth_only": true, "priority": "live_discovery", "pagination": {"kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": false, "stamp_genesis": false}, "every_n_cycles": 1, "phase_offset": 0, "states_whole_set": "open order"},
           {
             "channel": "rest/order_groups",
             "path": "/trade-api/v2/portfolio/order_groups",
