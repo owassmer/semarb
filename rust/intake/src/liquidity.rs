@@ -47,6 +47,17 @@ pub fn admit_wire_liquidity_with_overlay(
     let listing = view
         .resolved_listing_by_code(origin, &wire.listing_code)
         .ok_or("liquidity_listing_unestablished")?;
+    if wire.post_only {
+        // A post-only order may only rest passively (the venue refuses it if it would cross the
+        // spread), so it consumes no displayed liquidity and requires no market book read.
+        return Ok(CheckedLiquidity {
+            reservation: RecordedLiquidityReservation {
+                cut: view.cut_u64(),
+                uses: Vec::new(),
+            },
+            evidence_seqs: Vec::new(),
+        });
+    }
     let inventory = view::liquidity::LiquidityInventory::for_orders(
         folded,
         at,
@@ -88,6 +99,20 @@ pub(crate) fn project(
     let listing = view
         .resolved_listing_by_code(origin, &wire.listing_code)
         .ok_or("liquidity_listing_unestablished")?;
+    if wire.post_only {
+        // A post-only order may only rest passively (the venue refuses it if it would cross the
+        // spread), so it consumes no displayed liquidity and requires no market book read.
+        return Ok((
+            Vec::new(),
+            CheckedLiquidity {
+                reservation: RecordedLiquidityReservation {
+                    cut: view.cut_u64(),
+                    uses: Vec::new(),
+                },
+                evidence_seqs: Vec::new(),
+            },
+        ));
+    }
     let mut routes: Vec<_> = inventory
         .routes_for(origin, &listing.agreement)
         .filter(|r| r.key.side == wire.side)

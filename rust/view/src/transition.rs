@@ -253,10 +253,14 @@ impl View {
             Op::DecisionReceipt { valuation } => self.record_decision_receipt(cut, *valuation),
             Op::OrderEntered {
                 key,
+                listing,
                 quantity,
                 limit,
                 ..
             } => {
+                if let Some(listing) = listing {
+                    self.pin_listing(listing);
+                }
                 let _ = self.record_order_limit(key.clone(), cut, quantity.clone(), limit.clone());
             }
             Op::LiquidityReservation { key, reservation } => {

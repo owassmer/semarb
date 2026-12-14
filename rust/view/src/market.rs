@@ -1412,6 +1412,15 @@ impl std::ops::DerefMut for Folded {
 }
 
 impl Folded {
+    /// Plane 1 Custody fold state: custody-only [`View`] paired with an apart [`Market`] so zero
+    /// unpinned catalog listings and zero public books enter memory.
+    pub fn custody() -> Self {
+        Self {
+            view: View::custody(),
+            market: Market::apart(),
+        }
+    }
+
     /// Apply one event at `cut` and `stamp`.
     pub fn apply(&mut self, cut: u64, stamp: Stamp, event: &Event) {
         self.apply_delivery(cut, stamp, event, false, None);

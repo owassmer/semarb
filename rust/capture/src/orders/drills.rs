@@ -215,7 +215,7 @@ fn seed_drill_book(writer: &TapeWriter, ticker: &str) {
 }
 
 fn scratch(label: &str) -> PathBuf {
-    PathBuf::from("/tmp").join(format!(
+    std::env::temp_dir().join(format!(
         "sa-cap-{label}-{}-{}",
         std::process::id(),
         tape::clock::now().monotonic_ns % 1_000_000
@@ -2672,17 +2672,8 @@ mod guard_cancel_drills {
 
     #[test]
     fn guard_cancel_fires_under_5ms_with_frozen_fold_handles_cancel_on_ack_and_passes_auditor() {
-        let dir = if std::path::Path::new("/dev/shm").is_dir() {
-            let d = PathBuf::from("/dev/shm").join(format!(
-                "sa-guard-m3-{}-{}",
-                std::process::id(),
-                tape::clock::now().monotonic_ns
-            ));
-            let _ = fs::remove_dir_all(&d);
-            d
-        } else {
-            scratch("guard-cancel-m3")
-        };
+        let dir = scratch("guard-cancel-m3");
+        let _ = fs::remove_dir_all(&dir);
         let (cfg, listener, server_cfg) = seed(&dir);
         let run_id = tape::clock::now().wall_ns;
         let writer =
@@ -3081,17 +3072,8 @@ mod guard_cancel_drills {
         use exact::num::{PosMag, PosQ, Sign, Q};
         use view::{Act, GuardSource, OrderIntent, OrderRequest, QuoteGuard};
 
-        let dir = if std::path::Path::new("/dev/shm").is_dir() {
-            let d = PathBuf::from("/dev/shm").join(format!(
-                "sa-guard-lane-{}-{}",
-                std::process::id(),
-                tape::clock::now().monotonic_ns
-            ));
-            let _ = fs::remove_dir_all(&d);
-            d
-        } else {
-            scratch("guard-lane-m3")
-        };
+        let dir = scratch("guard-lane-m3");
+        let _ = fs::remove_dir_all(&dir);
         let (cfg, listener, server_cfg) = seed(&dir);
         let run_id = tape::clock::now().wall_ns;
         let writer =

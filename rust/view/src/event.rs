@@ -756,7 +756,66 @@ pub fn scoped_key(id: &Scoped) -> (Vec<u8>, Vec<u8>) {
     (id.registry().to_vec(), id.code().to_vec())
 }
 
+/// Whether a domain event enters Plane 1 Custody ([`crate::View::custody`]).
+///
+/// Exhaustive over every [`Event`] variant (zero wildcards), so any new event variant must state
+/// explicitly whether custody always keeps it, keeps it only when its target agreement is pinned
+/// (directly named by our accounts/orders or an ancestor of a pinned listing), or never keeps it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CustodyScope<'a> {
+    /// Always applied in custody mode: authority/word, clocks, venue terms, maintenance, governing
+    /// sources, and all account, order, position, fill, cash, and evidence records.
+    Always,
+    /// Applied in custody mode only when the named agreement (a listing or a parent agreement in a
+    /// pinned listing's inheritance chain) is pinned.
+    IfPinned(&'a Agreement),
+    /// Never applied in custody mode: public market data, streams, official releases, forecasts.
+    Never,
+}
+
 impl Event {
+    /// Whether Plane 1 Custody keeps this event ([`CustodyScope`]).
+    ///
+    /// Reuses [`Event::pins`] as the single source of truth for account-referenced listings:
+    /// every `Always` event is folded (and pins every listing it names), every `IfPinned(a)` event
+    /// is applied only when `a` is already pinned (skipping unpinned catalog declarations in O(1)
+    /// without interning names or digests), and every `Never` event is dropped before touching
+    /// ledger or market state.
+    pub fn custody_scope(&self) -> CustodyScope<'_> {
+        match self {
+            Event::WordStated { .. }
+            | Event::ClockReading { .. }
+            | Event::VenueTermDeclared(_)
+            | Event::Maintenance { .. }
+            | Event::SourceServed { .. }
+            | Event::SourceUnavailable { .. }
+            | Event::AccountSourceServed { .. }
+            | Event::BalanceAttested { .. }
+            | Event::PositionAttested { .. }
+            | Event::CashPosting { .. }
+            | Event::Fill { .. }
+            | Event::OrderState { .. }
+            | Event::OrderSubmitted { .. }
+            | Event::OrderDispatched { .. }
+            | Event::AccountTerms { .. }
+            | Event::AccountLifecycle { .. }
+            | Event::AccountEvidence { .. }
+            | Event::PositionEvidence { .. } => CustodyScope::Always,
+            Event::ListingDeclared { listing, .. }
+            | Event::Determination { listing, .. }
+            | Event::SettlementFinalized { listing } => CustodyScope::IfPinned(listing),
+            Event::AgreementTerms { agreement, .. } => CustodyScope::IfPinned(agreement),
+            Event::LifecycleSignal { target, .. } => CustodyScope::IfPinned(target),
+            Event::BookSnapshot { .. }
+            | Event::BookUpdates { .. }
+            | Event::TradePrint { .. }
+            | Event::RfqSignal { .. }
+            | Event::StreamTick { .. }
+            | Event::OfficialRelease { .. }
+            | Event::ForecastIssued { .. } => CustodyScope::Never,
+        }
+    }
+
     /// The listings this event names on behalf of one of our accounts or orders: a position, a
     /// fill, an order, a posting's or a fee's inputs, a held order, a settlement claim. Our custody
     /// may need any of their terms at a later step (a settlement's posting, a fee's terms), so a

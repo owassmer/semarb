@@ -481,3 +481,233 @@ fn ibkr_kalshi_and_coinbase_recorded_corpora_reconcile_with_bounded_step_cost() 
     );
     assert_step_costs_bounded(KALSHI_FIRST_FILL, view, "kalshi", clocks, 8, 8);
 }
+
+#[test]
+fn plane1_custody_mode_matches_full_fold_on_all_four_venues_while_dropping_unpinned_catalog() {
+    let corpora = [
+        (IBKR_FIRST_FILL, "ibkr"),
+        (IBKR_PERIOD, "ibkr"),
+        (COINBASE_FUTURES, "coinbase"),
+        (KALSHI_FIRST_FILL, "kalshi"),
+        (PMUS_RESTING_WEDGE, "polymarket-us"),
+    ];
+
+    let mut dropped_any_catalog = false;
+    for (name, origin) in corpora {
+        let records = load_records(name);
+
+        // 1. Full-universe fold reference.
+        let mut full = Fold::declared().expect("checked-in declarations");
+        full.load_default_venue_terms()
+            .expect("published declarations and their documents");
+        for envelope in &records {
+            let _ = full.take(envelope);
+        }
+        if let Err(e) = full.view().check_laws() {
+            panic!("{name} full check_laws: {e}");
+        }
+
+        // 2. Cold unpinned custody fold: drops 100% of catalog listings & books and surfaces
+        //    every account-referenced listing whose declaration is missing.
+        let mut cold = Fold::declared_custody().expect("checked-in declarations");
+        cold.load_default_venue_terms()
+            .expect("published declarations and their documents");
+        for envelope in &records {
+            let _ = cold.take(envelope);
+        }
+        assert!(cold.view().is_custody_only());
+        for listing in cold.view().listings() {
+            assert!(
+                cold.view().is_pinned(&listing.agreement),
+                "{name}: unpinned custody fold held an unpinned catalog listing: {:?}",
+                String::from_utf8_lossy(listing.agreement.id().code())
+            );
+        }
+        assert_eq!(
+            cold.market().book_count(),
+            0,
+            "{name}: custody fold must hold 0 market books"
+        );
+        let cold_unpinned = cold.view().unpinned_account_listings();
+        for (item_origin, _) in &cold_unpinned {
+            assert!(!item_origin.is_empty(), "{name}: empty origin in unpinned list");
+        }
+        let mut account_listings: Vec<(String, exact::name::Agreement)> = cold_unpinned.clone();
+        for listing in cold.view().listings() {
+            if !account_listings.iter().any(|(_, a)| a == &listing.agreement) {
+                account_listings.push((origin.to_owned(), listing.agreement));
+            }
+        }
+
+        // 3. Pinned custody fold: pre-pin ONLY the account's referenced listings and their
+        //    declared parent-agreement lineage, then fold the exact same raw multi-venue stream.
+        let mut custody = Fold::declared_custody().expect("checked-in declarations");
+        custody
+            .load_default_venue_terms()
+            .expect("published declarations and their documents");
+        for (_, listing) in &account_listings {
+            for ancestor in full.view().agreement_lineage(listing) {
+                custody.folded_mut().pin_listing(&ancestor);
+            }
+        }
+        for envelope in &records {
+            let _ = custody.take(envelope);
+        }
+        if let Err(e) = custody.view().check_laws() {
+            panic!("{name} custody check_laws: {e}");
+        }
+        assert!(
+            custody.view().never_explained().is_empty(),
+            "{name}: custody fold left unexplained figures"
+        );
+        assert_eq!(custody.market().book_count(), 0);
+        assert!(
+            custody.view().listings().len() <= full.view().listings().len(),
+            "{name}: custody listings exceeded full"
+        );
+        if custody.view().listings().len() < full.view().listings().len() {
+            dropped_any_catalog = true;
+        }
+        // Every account listing declared in the full fold must now be pinned and present in custody.
+        for (_, listing) in custody.view().unpinned_account_listings() {
+            assert!(
+                full.view().listing(&listing).is_none(),
+                "{name}: account listing declared in full fold stayed unpinned in custody: {:?}",
+                String::from_utf8_lossy(listing.id().code())
+            );
+        }
+
+        // Exact parity on accounts, check_opening_cash, check_pool_conservation, check_funded.
+        assert_eq!(
+            full.view().accounts().len(),
+            custody.view().accounts().len(),
+            "{name}: account ledger count mismatch"
+        );
+        for (key, full_ledger) in full.view().accounts() {
+            let Some(cust_ledger) = custody.view().accounts().get(key) else {
+                panic!("{name}: missing custody ledger for {:?}", key.1);
+            };
+            assert!(
+                full.view().check_opening_cash(full_ledger)
+                    == custody.view().check_opening_cash(cust_ledger),
+                "{name}: check_opening_cash mismatch on {}",
+                full_ledger.account
+            );
+            assert!(
+                full.view().check_pool_conservation(
+                    &full_ledger.origin,
+                    &full_ledger.account,
+                    &full_ledger.asset,
+                ) == custody.view().check_pool_conservation(
+                    &cust_ledger.origin,
+                    &cust_ledger.account,
+                    &cust_ledger.asset,
+                ),
+                "{name}: check_pool_conservation mismatch on {}",
+                full_ledger.account
+            );
+            assert!(
+                full.view().check_funded(
+                    &full_ledger.origin,
+                    &full_ledger.account,
+                    &full_ledger.asset,
+                    &Q::zero(),
+                ) == custody.view().check_funded(
+                    &cust_ledger.origin,
+                    &cust_ledger.account,
+                    &cust_ledger.asset,
+                    &Q::zero(),
+                ),
+                "{name}: check_funded mismatch on {}",
+                full_ledger.account
+            );
+        }
+
+        // Exact parity on open_reserves.
+        assert_eq!(
+            full.view().open_reserves().len(),
+            custody.view().open_reserves().len(),
+            "{name}: open_reserves count mismatch"
+        );
+        for (rk, full_res) in full.view().open_reserves() {
+            let Some(cust_res) = custody.view().open_reserves().get(rk) else {
+                panic!("{name}: missing reserve {:?}", rk.2);
+            };
+            assert!(full_res.worst_debit == cust_res.worst_debit);
+            assert!(full_res.worst_loss == cust_res.worst_loss);
+            assert!(full_res.original_debit == cust_res.original_debit);
+            assert!(full_res.listing == cust_res.listing);
+        }
+
+        // Exact parity on account positions & resolve_venue_terms for every pinned account listing.
+        let accounts: BTreeSet<String> = full
+            .view()
+            .accounts()
+            .values()
+            .filter(|l| l.origin == origin)
+            .map(|l| l.account.clone())
+            .collect();
+        let at = full
+            .view()
+            .current_utc()
+            .expect("corpus has a UTC timestamp");
+        for account in &accounts {
+            let full_pos = full.view().account_positions(origin, account);
+            let cust_pos = custody.view().account_positions(origin, account);
+            assert_eq!(full_pos.is_some(), cust_pos.is_some());
+            if let (Some(fp), Some(cp)) = (full_pos, cust_pos) {
+                assert_eq!(fp.positions.len(), cp.positions.len());
+                for (pk, fpl) in &fp.positions {
+                    let Some(cpl) = cp.positions.get(pk) else {
+                        panic!("{name}: missing position ledger");
+                    };
+                    assert!(
+                        fpl.attestation.as_ref().map(|a| &a.qty)
+                            == cpl.attestation.as_ref().map(|a| &a.qty),
+                        "{name}: position quantity mismatch"
+                    );
+                }
+            }
+            for (item_origin, listing) in &account_listings {
+                if item_origin != origin || full.view().listing(listing).is_none() {
+                    continue;
+                }
+                let code = String::from_utf8_lossy(listing.id().code()).into_owned();
+                let f_terms = full
+                    .view()
+                    .resolve_venue_terms(origin, account, &code, None, &[], &at);
+                let c_terms = custody
+                    .view()
+                    .resolve_venue_terms(origin, account, &code, None, &[], &at);
+                match (f_terms, c_terms) {
+                    (Ok(ft), Ok(ct)) => {
+                        assert_eq!(ft.term_ids_used, ct.term_ids_used, "{name} {code}: term_ids_used");
+                        assert!(ft.contract_size == ct.contract_size, "{name} {code}: contract_size");
+                        assert!(ft.full_payout == ct.full_payout, "{name} {code}: full_payout");
+                        assert!(ft.price_tick == ct.price_tick, "{name} {code}: price_tick");
+                        assert!(ft.taker_fee == ct.taker_fee, "{name} {code}: taker_fee");
+                        assert!(ft.maker_fee == ct.maker_fee, "{name} {code}: maker_fee");
+                        assert_eq!(ft.is_binary, ct.is_binary, "{name} {code}: is_binary");
+                        assert_eq!(ft.admits_sell, ct.admits_sell, "{name} {code}: admits_sell");
+                    }
+                    (Err(fe), Err(ce)) => assert_eq!(fe, ce, "{name} {code}: refusal mismatch"),
+                    (Ok(_), Err(ce)) => panic!("{name} {code}: full resolved terms but custody failed: {ce}"),
+                    (Err(fe), Ok(_)) => panic!("{name} {code}: custody resolved terms but full failed: {fe}"),
+                }
+            }
+        }
+
+        eprintln!(
+            "plane1_custody_parity {name} ({origin}): full_listings={} custody_listings={} unpinned_discovered={} accounts={} reserves={}",
+            full.view().listings().len(),
+            custody.view().listings().len(),
+            cold_unpinned.len(),
+            custody.view().accounts().len(),
+            custody.view().open_reserves().len(),
+        );
+    }
+    assert!(
+        dropped_any_catalog,
+        "expected real multi-venue corpora to drop unpinned catalog listings in custody mode"
+    );
+}

@@ -39,7 +39,7 @@ use exact::schema::{
 use exact::unit::UnitSpec;
 
 use crate::event::{
-    scoped_key, AccountFact, DispatchOutcome, Event, LifecycleKind,
+    scoped_key, AccountFact, CustodyScope, DispatchOutcome, Event, LifecycleKind,
     OrderIntent, PositionFact, RfqAction, RfqDetails, SettlementClaimInput,
     Stamp, StatedValue,
 };
@@ -1573,6 +1573,9 @@ pub struct View {
     account_changes: BTreeMap<(String, String), u64>,
     /// Ended listings leave the state, except those our records name ([`retire`]).
     retirement: retire::Retirement,
+    /// Plane 1 Custody mode: drops public market data, forecasts, official releases, and unpinned
+    /// catalog listings/agreements in O(1) before interning names or digests.
+    custody_only: bool,
 }
 
 fn upsert_params(target: &mut Vec<Param>, incoming: &[Param]) {
@@ -1681,6 +1684,110 @@ fn valid_probabilities(probs: &[Q]) -> bool {
 impl View {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Plane 1 Custody view: folds only authority, clocks, venue terms, governing sources,
+    /// account/order/position/fill/cash/evidence events, and pinned listings + their parent chains.
+    pub fn custody() -> Self {
+        Self {
+            custody_only: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether this view runs in Plane 1 Custody mode (dropping unpinned catalog and market data).
+    pub fn is_custody_only(&self) -> bool {
+        self.custody_only
+    }
+
+    /// Switch Plane 1 Custody mode on or off.
+    pub fn set_custody_only(&mut self, custody_only: bool) {
+        self.custody_only = custody_only;
+    }
+
+    /// Whether Plane 1 Custody keeps `event`: always for `CustodyScope::Always`, only when its
+    /// agreement is pinned for `CustodyScope::IfPinned`, and never for `CustodyScope::Never`.
+    pub fn keeps_in_custody(&self, event: &Event) -> bool {
+        match event.custody_scope() {
+            CustodyScope::Always => true,
+            CustodyScope::IfPinned(agreement) => self.is_pinned(agreement),
+            CustodyScope::Never => false,
+        }
+    }
+
+    /// Pin `listing` and every transitive parent agreement currently known for it in this view so
+    /// custody keeps its declaration, parent chain, lifecycle, determinations, and settlement.
+    pub fn pin_listing(&mut self, listing: &Agreement) {
+        for key in self.agreement_lineage_keys(listing) {
+            self.pin_key(&key);
+        }
+    }
+
+    /// Every agreement in `agreement`'s current inheritance lineage (itself plus every transitive
+    /// `ParamValue::Agreement` parent currently held in `self.listings` or `self.agreements`).
+    pub fn agreement_lineage(&self, agreement: &Agreement) -> Vec<Agreement> {
+        self.agreement_lineage_keys(agreement)
+            .into_iter()
+            .map(|(reg, code)| Agreement::of(Scoped::of(&reg, &code)))
+            .collect()
+    }
+
+    /// Every `(origin, listing)` referenced by our accounts, positions, fills, orders, settlement
+    /// claims, open reserves, or liquidity reservations whose declaration (`ListingDeclared`) is
+    /// not yet held in this view.
+    ///
+    /// Custody uses this to trigger immediate Plane 3 pinning for adopted held orders, fills, or
+    /// positions on restart so no listing rests unpinned.
+    pub fn unpinned_account_listings(&self) -> Vec<(String, Agreement)> {
+        let mut referenced: BTreeSet<(String, Key)> = BTreeSet::new();
+        for ledger in self.accounts.values() {
+            for fill in ledger.fills.values() {
+                referenced.insert((ledger.origin.clone(), scoped_key(fill.listing.id())));
+            }
+            for order in ledger.orders.values() {
+                referenced.insert((ledger.origin.clone(), scoped_key(order.listing.id())));
+            }
+            for inputs in ledger.order_fee_inputs.values() {
+                referenced.insert((ledger.origin.clone(), scoped_key(inputs.listing.id())));
+            }
+            for claim in ledger.settlement_claims.values() {
+                referenced.insert((ledger.origin.clone(), scoped_key(claim.listing.id())));
+            }
+            for leg in ledger.wallet_legs.values() {
+                referenced.insert((ledger.origin.clone(), scoped_key(leg.listing.id())));
+            }
+        }
+        for ((origin, _), positions) in &self.account_positions {
+            for key in positions.positions.keys() {
+                referenced.insert((origin.clone(), key.clone()));
+            }
+            if let Some(inventory) = &positions.inventory {
+                for key in inventory.keys() {
+                    referenced.insert((origin.clone(), key.clone()));
+                }
+            }
+            for inputs in positions.posting_inputs.values() {
+                referenced.insert((origin.clone(), scoped_key(inputs.listing.id())));
+            }
+        }
+        for reserve in self.open_reserves.values() {
+            if let Some(listing) = &reserve.listing {
+                referenced.insert((reserve.origin.clone(), scoped_key(listing.id())));
+            }
+        }
+        for reservation in self.liquidity_reservations.values() {
+            for route in &reservation.uses {
+                referenced.insert((
+                    route.native.origin.clone(),
+                    scoped_key(route.native.listing.id()),
+                ));
+            }
+        }
+        referenced
+            .into_iter()
+            .filter(|(_, key)| !self.listings.contains_key(key))
+            .map(|(origin, (reg, code))| (origin, Agreement::of(Scoped::of(&reg, &code))))
+            .collect()
     }
 
     pub fn cut(&self) -> Mag {
@@ -1873,6 +1980,9 @@ impl View {
     /// market's ([`crate::Folded::apply_delivery`] sends each to its side).
     pub(crate) fn apply_ledger(&mut self, cut: u64, stamp: Stamp, event: &Event) {
         self.advance_clock(cut, stamp);
+        if self.custody_only && !self.keeps_in_custody(event) {
+            return;
+        }
         self.retire_ended(cut);
         // Recorded for a retired listing too, so a crawl restating it is told apart from news.
         if let Some((entity, digest)) = event.declares() {
@@ -1930,6 +2040,13 @@ impl View {
                         );
                     }
                 }
+                if self.is_pinned(listing) {
+                    for p in params {
+                        if let ParamValue::Agreement { agreement } = &p.value {
+                            self.pin(agreement);
+                        }
+                    }
+                }
             }
             Event::AgreementTerms { agreement, params } => {
                 let key = scoped_key(agreement.id());
@@ -1948,6 +2065,13 @@ impl View {
                 stored::upsert(&mut entry.params, stated);
                 if changed || entry.records.is_empty() {
                     push_unique_record(&mut entry.records, rec_mag);
+                }
+                if self.is_pinned(agreement) {
+                    for p in params {
+                        if let ParamValue::Agreement { agreement: parent } = &p.value {
+                            self.pin(parent);
+                        }
+                    }
                 }
             }
             Event::AccountTerms {
@@ -3467,6 +3591,9 @@ impl View {
         &mut self,
         obs: std::sync::Arc<crate::release::Observation>,
     ) -> Result<(), String> {
+        if self.custody_only {
+            return Ok(());
+        }
         let version = &obs.value.version;
         if obs.seq.checked_add(1) != Some(self.cut_u64())
             || self.retained_governing_document(version).is_none()
@@ -9583,6 +9710,169 @@ mod tests {
         );
         assert!(view.holds_listing(&mkt("T78")) && !view.holds_listing(&event), "holds_listing is listing() being Some");
     }
+
+    #[test]
+    fn custody_mode_drops_unpinned_catalog_and_books_while_keeping_pinned_lineage_and_reporting_unpinned_account_listings() {
+        use exact::schema::{BookExtent, BookLevel};
+        use crate::encoding::{decode_all, Encoded};
+        use crate::Folded;
+
+        let m_kept = Agreement::of(Scoped::of(b"kalshi market", b"KX-KEPT"));
+        let ev_kept = Agreement::of(Scoped::of(b"kalshi event", b"EV-KEPT"));
+        let ser_kept = Agreement::of(Scoped::of(b"kalshi series", b"SER-KEPT"));
+        let m_noise = Agreement::of(Scoped::of(b"kalshi market", b"KX-NOISE"));
+        let ev_noise = Agreement::of(Scoped::of(b"kalshi event", b"EV-NOISE"));
+        let m_unpinned = Agreement::of(Scoped::of(b"kalshi market", b"KX-ADOPTED"));
+        let src = Source::of(Scoped::of(b"source", b"kalshi_markets"));
+
+        let mut folded = Folded::custody();
+        assert!(folded.is_custody_only() && folded.market.is_apart());
+
+        // Pin m_kept before declarations arrive; noise is NOT pinned.
+        folded.pin_listing(&m_kept);
+
+        // Unpinned noise declaration + book + forecast must be dropped in O(1) without interning
+        // into `listings`, `agreements`, `declared`, or `market`.
+        folded.apply(
+            1,
+            stamp(1),
+            &Event::ListingDeclared {
+                listing: m_noise.clone(),
+                constituting_source: src.clone(),
+                params: vec![Param {
+                    quantity: Quantity::of(Scoped::of(b"term", b"event")),
+                    value: ParamValue::Agreement { agreement: ev_noise.clone() },
+                }],
+                legs: Vec::new(),
+            },
+        );
+        folded.apply(
+            2,
+            stamp(2),
+            &Event::AgreementTerms {
+                agreement: ev_noise.clone(),
+                params: vec![Param {
+                    quantity: Quantity::of(Scoped::of(b"term", b"title")),
+                    value: ParamValue::Flag { value: true },
+                }],
+            },
+        );
+        folded.apply(
+            3,
+            stamp(3),
+            &Event::BookSnapshot {
+                origin: "kalshi".to_owned(),
+                stream_id: 1,
+                listing: m_kept.clone(),
+                extent: BookExtent::Full,
+                bids: vec![BookLevel { price: ratio(50, 100), qty: Q::from_u64(10) }],
+                asks: Vec::new(),
+                sequence: Some(1),
+            },
+        );
+        assert!(folded.listing(&m_noise).is_none());
+        assert!(folded.agreement_params(&ev_noise).is_none());
+        assert!(folded.market.book("kalshi", &m_kept).is_none());
+        assert_eq!(folded.listings().len(), 0);
+        assert!(folded.declared.is_empty(), "unpinned declarations must not bloat self.declared");
+
+        // Pinned listing declaration transitively pins ev_kept, whose terms transitively pin ser_kept.
+        folded.apply(
+            4,
+            stamp(4),
+            &Event::ListingDeclared {
+                listing: m_kept.clone(),
+                constituting_source: src.clone(),
+                params: vec![Param {
+                    quantity: Quantity::of(Scoped::of(b"term", b"event")),
+                    value: ParamValue::Agreement { agreement: ev_kept.clone() },
+                }],
+                legs: Vec::new(),
+            },
+        );
+        assert!(folded.is_pinned(&ev_kept));
+        folded.apply(
+            5,
+            stamp(5),
+            &Event::AgreementTerms {
+                agreement: ev_kept.clone(),
+                params: vec![Param {
+                    quantity: Quantity::of(Scoped::of(b"term", b"series")),
+                    value: ParamValue::Agreement { agreement: ser_kept.clone() },
+                }],
+            },
+        );
+        assert!(folded.is_pinned(&ser_kept));
+        folded.apply(
+            6,
+            stamp(6),
+            &Event::AgreementTerms {
+                agreement: ser_kept.clone(),
+                params: vec![Param {
+                    quantity: Quantity::of(Scoped::of(b"term", b"category")),
+                    value: ParamValue::Flag { value: true },
+                }],
+            },
+        );
+        let resolved = folded.listing(&m_kept).expect("pinned listing kept");
+        assert!(
+            resolved.params.iter().any(|p| p.quantity.id().code() == b"category"),
+            "pinned listing inherits transitive parent series params"
+        );
+        assert_eq!(folded.listings().len(), 1);
+
+        // An account position referencing an undeclared listing immediately surfaces in
+        // `unpinned_account_listings()` (and never surfaces account-scope AccountTerms).
+        folded.apply(
+            7,
+            stamp(7),
+            &Event::AccountTerms {
+                replace_scope: false,
+                origin: "kalshi".to_owned(),
+                account: "acct".to_owned(),
+                scope: Agreement::of(Scoped::of(b"kalshi account", b"acct")),
+                params: Vec::new(),
+            },
+        );
+        folded.apply(
+            8,
+            stamp(8),
+            &Event::PositionAttested {
+                origin: "kalshi".to_owned(),
+                account: "acct".to_owned(),
+                asset: None,
+                listing: m_unpinned.clone(),
+                qty: Q::from_u64(2),
+                cost_basis: None,
+                realized_pnl: None,
+                unrealized_pnl: None,
+            },
+        );
+        assert!(
+            folded.unpinned_account_listings() == vec![("kalshi".to_owned(), m_unpinned.clone())],
+            "expected m_unpinned in unpinned_account_listings"
+        );
+        // Once declared, m_unpinned leaves `unpinned_account_listings()`.
+        folded.apply(
+            9,
+            stamp(9),
+            &Event::ListingDeclared {
+                listing: m_unpinned.clone(),
+                constituting_source: src,
+                params: Vec::new(),
+                legs: Vec::new(),
+            },
+        );
+        assert!(folded.unpinned_account_listings().is_empty());
+
+        // Checkpoint round-trip preserves `custody_only == true` automatically.
+        let mut bytes = Vec::new();
+        folded.view.encode(&mut bytes);
+        let restored: View = decode_all(&bytes).expect("decode custody view");
+        assert!(restored.is_custody_only());
+        assert_eq!(restored.listings().len(), 2);
+        assert!(restored.listing(&m_noise).is_none());
+    }
 }
 
 // ---- The byte form of this module's state (`view::encoding`), which the fold's snapshot is
@@ -9617,4 +9907,4 @@ crate::encoding::record!(WordState { acting, started_cut, custody });
 crate::encoding::record!(Reserve { client_order_id, origin, account, asset, worst_debit, original_debit, worst_loss, order_intent, listing, body_sha256, body_bytes, governing_term_sources, dispatch_status, terminal_filled_cut });
 crate::encoding::record!(OrderPostingClosure { asset, posting_ids, remaining_debit });
 crate::encoding::record!(ForecastRecord { cut, model_training_cut, listing, probabilities, stamp });
-crate::encoding::record!(View { cut, session_start, declared, decision_receipt, last_stamp, names, listings, listing_codes, agreements, account_terms, keeper_reports, account_lifecycles, venue_terms, structural_venue_terms, venue_term_records, liquidity_reservations, liquidity_reservation_conflicts, liquidity_dispatches, origin_epoch, maintenance_active, payout_fixes, official_releases, observations, lifecycle_signals, clock_truths, accounts, account_positions, source_lineages, account_evidence_lineages, word, open_reserves, order_posting_closures, recoveries, order_id_to_client, order_addresses, released_zero_fill_reserves, committed_filled_loss, forecasts, history_revisions, account_changes, retirement });
+crate::encoding::record!(View { cut, session_start, declared, decision_receipt, last_stamp, names, listings, listing_codes, agreements, account_terms, keeper_reports, account_lifecycles, venue_terms, structural_venue_terms, venue_term_records, liquidity_reservations, liquidity_reservation_conflicts, liquidity_dispatches, origin_epoch, maintenance_active, payout_fixes, official_releases, observations, lifecycle_signals, clock_truths, accounts, account_positions, source_lineages, account_evidence_lineages, word, open_reserves, order_posting_closures, recoveries, order_id_to_client, order_addresses, released_zero_fill_reserves, committed_filled_loss, forecasts, history_revisions, account_changes, retirement, custody_only });

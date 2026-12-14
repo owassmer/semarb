@@ -370,3 +370,112 @@ fn every_cde_future_is_priced_by_one_law_at_the_boundary_and_the_desk() {
     assert!(priced.iter().any(|code| code == CDE_PRODUCT));
     assert!(priced.iter().any(|code| code == "BIP-20DEC30-CDE"));
 }
+
+#[test]
+fn coinbase_cde_custody_mode_matches_full_fold_bounds_while_dropping_other_products() {
+    let records = records();
+    let last_wall = records.last().expect("at least one record").stamp.wall_ns;
+    let last_mono = records.last().expect("at least one record").stamp.monotonic_ns;
+
+    let mut full = Fold::declared().expect("checked-in declarations");
+    full.load_default_venue_terms()
+        .expect("published declarations and their documents");
+    for envelope in &records {
+        let _ = full.take(envelope);
+    }
+    let full_listings = full.view().listings().len();
+    assert!(full_listings > 1, "expected multiple Coinbase products in recorded extract");
+
+    let cde_listing = full
+        .view()
+        .resolved_listing_by_code("coinbase", CDE_PRODUCT)
+        .expect("recorded CDE product")
+        .agreement;
+    let mut custody = Fold::declared_custody().expect("checked-in declarations");
+    custody
+        .load_default_venue_terms()
+        .expect("published declarations and their documents");
+    for ancestor in full.view().agreement_lineage(&cde_listing) {
+        custody.folded_mut().pin_listing(&ancestor);
+    }
+    for envelope in &records {
+        let _ = custody.take(envelope);
+    }
+    assert!(
+        custody.view().listing(&cde_listing).is_some(),
+        "pinned CDE product must be held in custody mode"
+    );
+    assert!(
+        custody.view().listings().len() <= 2 && custody.view().listings().len() < full_listings,
+        "custody mode must drop unpinned Coinbase products (held {} vs full {full_listings})",
+        custody.view().listings().len()
+    );
+    for l in custody.view().listings() {
+        assert!(custody.view().is_pinned(&l.agreement), "every kept listing must be pinned");
+    }
+    assert_eq!(custody.market().book_count(), 0);
+    custody.view().check_laws().expect("custody check_laws");
+
+    let spot_account = custody
+        .view()
+        .accounts()
+        .values()
+        .find(|ledger| {
+            ledger.origin == "coinbase" && ledger.attested_total_cash == Some(q(104_827_161, 1_000_000))
+        })
+        .expect("Coinbase spot ledger")
+        .account
+        .clone();
+    let fcm_account = custody
+        .view()
+        .accounts()
+        .values()
+        .find(|ledger| ledger.origin == "coinbase" && ledger.account != spot_account)
+        .expect("Coinbase FCM ledger")
+        .account
+        .clone();
+
+    let stamp = Stamp { wall_ns: last_wall, monotonic_ns: last_mono };
+    seed_fee_tier(&mut full, &fcm_account, stamp, "0.001", "0.00095");
+    seed_fee_tier(&mut custody, &fcm_account, stamp, "0.001", "0.00095");
+    let local = Local {
+        wall_ns: last_wall,
+        monotonic_ns: last_mono,
+        host: None,
+        credential_account: spot_account,
+        credentialed: true,
+        sessions: BTreeMap::new(),
+    };
+
+    let req = OrderRequest {
+        client_order_id: "cde-custody-buy-1".to_owned(),
+        origin: "coinbase".to_owned(),
+        account: Some(fcm_account),
+        act: Act::Enter {
+            listing: cde_listing.clone(),
+            intent: OrderIntent::BuyLong,
+            quantity: dec("1"),
+            limit: dec("0.0033"),
+            immediate: false,
+            post_only: true,
+        },
+        deadline_monotonic_ns: last_mono + 60_000_000_000,
+        decision: None,
+        guards: Vec::new(),
+    };
+    let wire_full = wire_request(full.folded(), &req, &local).expect("full wire_request");
+    let wire_cust = wire_request(custody.folded(), &req, &local).expect("custody wire_request");
+    assert_eq!(wire_full, wire_cust);
+
+    // Resting post-only orders need no market book; admit on full vs custody must agree exactly.
+    let admit_full = admit(full.folded(), &wire_full, &local).expect("full admit");
+    let admit_cust = admit(custody.folded(), &wire_cust, &local).expect("custody admit");
+    assert_eq!(admit_full.account, admit_cust.account);
+    assert!(admit_full.effective_debit == admit_cust.effective_debit);
+    assert!(admit_full.worst_debit == admit_cust.worst_debit);
+    assert!(admit_full.worst_loss == admit_cust.worst_loss);
+    assert!(
+        full.view().current_utc() == custody.view().current_utc(),
+        "stamp parity at {last_wall}"
+    );
+}

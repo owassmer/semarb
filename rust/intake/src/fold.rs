@@ -1071,10 +1071,25 @@ impl Fold {
         }
     }
 
+    /// Plane 1 Custody fold: keeps only authority, clocks, venue terms, governing sources,
+    /// accounts, orders, positions, fills, cash, evidence, and pinned listings + parent chains;
+    /// drops public books and unpinned catalog listings in O(1).
+    pub fn custody() -> Self {
+        Self {
+            folded: Folded::custody(),
+            ..Self::new()
+        }
+    }
+
     /// A fold of standalone frames read under the build's checked-in declarations
     /// ([`codec::declared`]). A tape's own declarations add to them as they arrive.
     pub fn declared() -> Result<Self, DecodeError> {
         Ok(Self::new().with_codecs(codec::declared()?))
+    }
+
+    /// A Plane 1 Custody fold seeded with the build's checked-in declarations.
+    pub fn declared_custody() -> Result<Self, DecodeError> {
+        Ok(Self::custody().with_codecs(codec::declared()?))
     }
 
     /// Read every run under these bindings, plus what each run declares.
@@ -1648,17 +1663,21 @@ impl Fold {
                         } else if let Some(frame) = prepared {
                             match frame {
                                 Ok(books) => {
-                                    let decoded = books.publish(&mut self.folded, cut, stamp);
-                                    if decoded.is_empty() {
-                                        self.ops.push(Op::Advance);
+                                    if self.folded.view.is_custody_only() {
+                                        advance(&mut self.folded.view, &mut self.ops, cut, stamp);
+                                    } else {
+                                        let decoded = books.publish(&mut self.folded, cut, stamp);
+                                        if decoded.is_empty() {
+                                            self.ops.push(Op::Advance);
+                                        }
+                                        self.ops.extend(decoded.iter().map(|event| Op::Apply {
+                                            event: event.clone(),
+                                            sequenced: false,
+                                            sending_wall_ns: None,
+                                        }));
+                                        stats.events += u64::try_from(decoded.len()).expect("len fits u64");
+                                        if events.is_empty() { events = decoded; } else { events.extend(decoded); }
                                     }
-                                    self.ops.extend(decoded.iter().map(|event| Op::Apply {
-                                        event: event.clone(),
-                                        sequenced: false,
-                                        sending_wall_ns: None,
-                                    }));
-                                    stats.events += u64::try_from(decoded.len()).expect("len fits u64");
-                                    if events.is_empty() { events = decoded; } else { events.extend(decoded); }
                                 }
                                 Err(err) => {
                                     retire_stream_books(&mut self.folded, &mut self.ops, cut, stamp, origin, *stream_id);
@@ -1750,7 +1769,7 @@ impl Fold {
                                 let mut applied_any = false;
                                 let mut numbered = Vec::new();
                                 for (ev, header) in decoded.iter().zip(headers) {
-                                    if keep(ev) {
+                                    if keep(ev) && (!self.folded.view.is_custody_only() || self.folded.view.keeps_in_custody(ev)) {
                                         self.folded.apply_delivery(cut, stamp, ev, delivery.sequenced, delivery.sending_wall_ns);
                                         self.ops.push(Op::Apply {
                                             event: if header { source_header(ev) } else { ev.clone() },
@@ -1758,7 +1777,7 @@ impl Fold {
                                             sending_wall_ns: delivery.sending_wall_ns,
                                         });
                                         applied_any = true;
-                                        if self.publications && account.is_empty() && matches!(ev, Event::SourceServed { .. }) && decode_error.is_none() {
+                                        if self.publications && !self.folded.view.is_custody_only() && account.is_empty() && matches!(ev, Event::SourceServed { .. }) && decode_error.is_none() {
                                             let result=decode_publication(ev,cut,stamp).and_then(|release| {
                                                 for row in release.observations {
                                                     let row=std::sync::Arc::new(row);
@@ -1778,7 +1797,12 @@ impl Fold {
                                         }
                                     }
                                 }
-                                for event in &numbered {if keep(event){apply(&mut self.folded, &mut self.ops, cut, stamp, event);}}
+                                for event in &numbered {
+                                    if keep(event) && (!self.folded.view.is_custody_only() || self.folded.view.keeps_in_custody(event)) {
+                                        apply(&mut self.folded, &mut self.ops, cut, stamp, event);
+                                        applied_any = true;
+                                    }
+                                }
                                 stats.events+=u64::try_from(numbered.len()).expect("release count");
                                 decoded.extend(numbered);
                                 if compile_accounting {
@@ -1786,7 +1810,7 @@ impl Fold {
                                     stats.events +=
                                         u64::try_from(compiled.len()).expect("len fits u64");
                                     for event in &compiled {
-                                        if keep(event) {
+                                        if keep(event) && (!self.folded.view.is_custody_only() || self.folded.view.keeps_in_custody(event)) {
                                             apply(&mut self.folded, &mut self.ops, cut, stamp, event);
                                             applied_any = true;
                                         }
@@ -1798,7 +1822,7 @@ impl Fold {
                                 match held_orders(&self.folded, &decoded, stamp) {
                                     Ok(held) => {
                                         for event in &held {
-                                            if keep(event) {
+                                            if keep(event) && (!self.folded.view.is_custody_only() || self.folded.view.keeps_in_custody(event)) {
                                                 apply(&mut self.folded, &mut self.ops, cut, stamp, event);
                                                 applied_any = true;
                                             }
