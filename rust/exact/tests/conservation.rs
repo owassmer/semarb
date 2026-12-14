@@ -8,6 +8,7 @@ use exact::amount::ScalarExpr;
 use exact::certificate::{RejectReason, Verdict, WitnessKind};
 use exact::conservation::{
     binary_execution_claim, check_cash_path, check_continuation_transition, check_explained,
+    explained_from, explained_posting, explained_statement,
     check_posting_term, check_principal_claim, claim_after, claim_value, compare_amounts,
     releasable_after_reconciliation, remaining_commitment, sum_postings, unsettled_cash,
     ClaimPosition, Coordinate, Occurrence, PostingTerm, TermPosting,
@@ -796,6 +797,37 @@ fn a_later_statement_is_explained_only_by_an_exact_sum_and_a_residual_fails_in_b
     assert!(matches!(
         check_explained(Coordinate::Position, &q("3"), &[q("-1")], &q("1")),
         Verdict::Refuted { kind: WitnessKind::PositionResidual, violation, .. } if violation == q("1")
+    ));
+}
+
+#[test]
+fn the_law_stepped_one_record_at_a_time_is_the_law_over_every_posting_since() {
+    // The desk's first IBKR fill as tape-20261214T0436Z recorded it: 59.00 stated, then the
+    // principal and the commission, then 58.43 stated. A penny either way is the negative control.
+    let postings = [q("-0.56"), q("-0.01")];
+    let opening = q("59");
+    let mut state = explained_from(&opening);
+    assert!(state.stated == opening && state.since.is_zero());
+    for (received, amount) in postings.iter().enumerate() {
+        state = explained_posting(&state, amount);
+        assert!(state.stated == opening);
+        assert!(state.since == sum_postings(&postings[..=received]));
+    }
+    for stated in [q("58.43"), q("58.42"), q("58.44")] {
+        let stepped = explained_statement(Coordinate::Cash, &state, &stated);
+        let whole = check_explained(Coordinate::Cash, &opening, &postings, &stated);
+        assert!(stepped == whole);
+        assert!(matches!(stepped, Verdict::Established { .. }) == (stated == q("58.43")));
+    }
+    // An explained statement is where the next one starts from, with nothing since.
+    let next = explained_from(&q("58.43"));
+    assert!(matches!(
+        explained_statement(Coordinate::Cash, &next, &q("58.43")),
+        Verdict::Established { checked } if checked == q("58.43")
+    ));
+    assert!(matches!(
+        explained_statement(Coordinate::Position, &next, &q("58")),
+        Verdict::Refuted { kind: WitnessKind::PositionResidual, violation, .. } if violation == q("0.43")
     ));
 }
 

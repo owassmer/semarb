@@ -338,6 +338,42 @@ pub fn check_explained(
     compare_amounts(coordinate, &established.add(&sum_postings(since)), stated)
 }
 
+/// One coordinate of an account between two of its keeper's statements, as the conservation law
+/// holds it from the opening: the last figure the keeper stated that the postings explained (the
+/// opening itself, before any), and the sum of the postings received since. The law is this
+/// state and its two steps: a posting ([`explained_posting`]) and a statement
+/// ([`explained_statement`]). A step reads the state and the one thing received, never the
+/// account's history.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Explained {
+    pub stated: Q,
+    pub since: Q,
+}
+
+/// The state at a figure nothing received since conditions: the opening, or a statement the
+/// postings explained.
+pub fn explained_from(stated: &Q) -> Explained {
+    Explained {
+        stated: stated.clone(),
+        since: Q::zero(),
+    }
+}
+
+/// A posting received since the last explained statement joins the sum the next one must show.
+pub fn explained_posting(state: &Explained, amount: &Q) -> Explained {
+    Explained {
+        stated: state.stated.clone(),
+        since: state.since.add(amount),
+    }
+}
+
+/// The next statement of the coordinate is explained when it is the last explained figure plus
+/// the postings since. It is [`check_explained`] on the state: the postings enter `since` in
+/// the order received, from zero, as `sum_postings` adds them.
+pub fn explained_statement(coordinate: Coordinate, state: &Explained, stated: &Q) -> Verdict<Q> {
+    compare_amounts(coordinate, &state.stated.add(&state.since), stated)
+}
+
 fn inputs_covered(expression: &ScalarExpr<usize>, count: usize) -> bool {
     match expression {
         ScalarExpr::Const { value: _ } => true,

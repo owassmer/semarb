@@ -63,6 +63,10 @@ fn a_period_statements_closing_cash_is_no_later_total_of_the_account() {
         .expect("published declarations and their documents");
     for envelope in &records {
         let _ = fold.take(envelope);
+        // The law's stepped state is the law over each ledger, after every record.
+        if let Err(behind) = fold.view().check_cash_laws() {
+            panic!("at record {}: {behind}", envelope.seq.0);
+        }
     }
     let view = fold.view();
     let ledger = view

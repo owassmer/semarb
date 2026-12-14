@@ -623,8 +623,7 @@ impl crate::View {
                     },
                 );
             }
-            let (_, own, clock) = self.placement_context(ledger);
-            let opening = custody.and_then(|custody| ledger.opening(custody, &own, clock));
+            let opening = self.opening(ledger);
             match (custody, opening) {
                 (Some(custody_start), None) => {
                     push(subject.clone(), Need::Opening { custody_start })
@@ -642,14 +641,11 @@ impl crate::View {
                 (Some(_) | None, Some(_)) | (None, None) => {}
             }
             // Only the postings after the opening are conditions of the account.
-            let after: std::collections::BTreeSet<&String> = match opening {
-                Some(opening) => ledger
-                    .after(opening, &own, clock)
-                    .into_iter()
-                    .map(|(id, _)| id)
-                    .collect(),
-                None => std::collections::BTreeSet::new(),
-            };
+            let after: std::collections::BTreeSet<&String> = self
+                .cash_after(ledger)
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect();
             if let Some(cut) = ledger.attested_cut {
                 match ledger.attestation_sources.get(&cut) {
                     None => push(subject.clone(), Need::KeeperAttestation),

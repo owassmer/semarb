@@ -927,6 +927,13 @@ inductive schema.Side where
 | Buy : schema.Side
 | Sell : schema.Side
 
+/-- [exact::conservation::Explained]
+    Source: 'exact/src/conservation.rs', lines 348:0-351:1
+    Visibility: public -/
+structure conservation.Explained where
+  stated : num.Q
+  since : num.Q
+
 /-- [exact::fees::PriceLevelAccum]
     Source: 'exact/src/fees.rs', lines 553:0-557:1 -/
 structure fees.PriceLevelAccum where
@@ -935,14 +942,14 @@ structure fees.PriceLevelAccum where
   prev_rounded : num.Q
 
 /-- [exact::conservation::QuotedOccurrence]
-    Source: 'exact/src/conservation.rs', lines 676:0-680:1 -/
+    Source: 'exact/src/conservation.rs', lines 712:0-716:1 -/
 structure conservation.QuotedOccurrence where
   occurrence : conservation.Occurrence
   price_input : Std.Usize
   price : num.Q
 
 /-- [exact::conservation::LiabilityEdge]
-    Source: 'exact/src/conservation.rs', lines 866:0-869:1
+    Source: 'exact/src/conservation.rs', lines 902:0-905:1
     Visibility: public -/
 structure conservation.LiabilityEdge where
   pool : Std.Usize

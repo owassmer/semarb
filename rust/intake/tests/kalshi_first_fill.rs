@@ -46,6 +46,10 @@ fn the_first_kalshi_fill_is_explained_by_its_principal_and_fee_and_the_pool_stay
         .expect("published declarations and their documents");
     for envelope in &records() {
         let _ = fold.take(envelope);
+        // The law's stepped state is the law over each ledger, after every record.
+        if let Err(behind) = fold.view().check_cash_laws() {
+            panic!("at record {}: {behind}", envelope.seq.0);
+        }
     }
     let view = fold.view();
     let (ledger, fill) = view

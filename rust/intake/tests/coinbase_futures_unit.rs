@@ -45,6 +45,10 @@ fn funds(records: &[Envelope]) -> (Funded, Funded, Option<Q>) {
         .expect("published declarations and their documents");
     for envelope in records {
         let _ = fold.take(envelope);
+        // The law's stepped state is the law over each ledger, after every record.
+        if let Err(behind) = fold.view().check_cash_laws() {
+            panic!("at record {}: {behind}", envelope.seq.0);
+        }
     }
     let view = fold.view();
     let usdc = view
@@ -152,6 +156,10 @@ fn a_buying_power_stated_before_a_posting_elsewhere_in_the_component_funds_nothi
         }
         let before = funds(&fold);
         let _ = fold.take(envelope);
+        // The law's stepped state is the law over each ledger, after every record.
+        if let Err(behind) = fold.view().check_cash_laws() {
+            panic!("at record {}: {behind}", envelope.seq.0);
+        }
         if summary && summaries == 2 {
             restated = Some((before, funds(&fold)));
             break;

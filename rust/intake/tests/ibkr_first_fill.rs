@@ -123,6 +123,10 @@ fn fold(records: &[Envelope]) -> Fold {
         .expect("published declarations and their documents");
     for envelope in records {
         let _ = fold.take(envelope);
+        // The law's stepped state is the law over each ledger, after every record.
+        if let Err(behind) = fold.view().check_cash_laws() {
+            panic!("at record {}: {behind}", envelope.seq.0);
+        }
     }
     fold
 }
@@ -267,4 +271,20 @@ fn the_law_names_where_it_stops_with_the_figures_it_compared() {
     };
     assert_eq!(id, commission);
     assert!(amount == q(2, 100).neg());
+}
+
+#[test]
+fn the_law_steps_by_the_record_received_and_derives_only_where_a_step_does_not_decide_it() {
+    // The state the fold kept is the law over the ledger as it stands (under debug assertions
+    // the fold holds that after every account event), and it got there by steps: the times it
+    // was derived over the whole ledger are few against the records it read.
+    let fold = fold(&records());
+    let view = fold.view();
+    let ledger = ledger(view);
+    let law = &ledger.law;
+    assert!(law.opening.is_some());
+    assert!(view.opening(ledger) == law.opening);
+    let records = u64::try_from(ledger.postings.len() + ledger.cash_attestations.len())
+        .expect("a count fits u64");
+    assert!(law.derived < records);
 }

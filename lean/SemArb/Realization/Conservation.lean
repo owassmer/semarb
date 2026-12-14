@@ -315,6 +315,123 @@ theorem check_explained_spec (coordinate : conservation.Coordinate) (established
   rw [hsv, htv] at hverdict
   exact hverdict
 
+/-- The conservation law's state between two statements of a coordinate (ACCEPTANCE B2), read in
+the rationals: the last figure the postings explained, and the sum of the postings since. -/
+def ExplainedIs (state : conservation.Explained) (stated since : ℚ) : Prop :=
+  QWF state.stated ∧ QWF state.since ∧ absQ state.stated = stated ∧ absQ state.since = since
+
+/-- The state at a figure nothing since conditions: that figure, and zero since. -/
+theorem explained_from_spec (stated : num.Q) (hs : QWF stated) :
+    conservation.explained_from stated ⦃ state =>
+      ExplainedIs state (absQ stated) 0 ∧ state.stated = stated ∧ qLimbs state.since = 0 ⦄ := by
+  unfold conservation.explained_from
+  rw [q_clone_eq, ok_bind]
+  apply WP.spec_bind q_zero_spec
+  intro z ⟨hz, hzwf, hzl⟩
+  rw [spec_ok]
+  exact ⟨⟨hs, hzwf, rfl, hz⟩, rfl, hzl⟩
+
+/-- A posting received joins the sum since; the explained figure stands. -/
+theorem explained_posting_spec (state : conservation.Explained) (amount : num.Q)
+    (stated since : ℚ) (h : ExplainedIs state stated since) (ha : QWF amount)
+    (hcap : 2 * (qLimbs state.since + qLimbs amount) + 4 < Usize.max) :
+    conservation.explained_posting state amount ⦃ next =>
+      ExplainedIs next stated (since + absQ amount) ∧ next.stated = state.stated ∧
+        qLimbs next.since ≤ qLimbs state.since + qLimbs amount + 1 ⦄ := by
+  obtain ⟨hswf, hnwf, hsv, hnv⟩ := h
+  unfold conservation.explained_posting
+  rw [q_clone_eq, ok_bind]
+  apply WP.spec_bind (q_add_spec state.since amount hnwf ha hcap)
+  intro sum ⟨hv, hwf, hl⟩
+  rw [spec_ok]
+  exact ⟨⟨hswf, hwf, hsv, by rw [hv, hnv]⟩, rfl, hl⟩
+
+/-- The law's statement step (ACCEPTANCE B2): the next statement is established exactly when it
+is the last explained figure plus the postings since, and a residual in either direction is
+refuted with its magnitude. -/
+theorem explained_statement_spec (coordinate : conservation.Coordinate)
+    (state : conservation.Explained) (total : num.Q) (stated since : ℚ)
+    (h : ExplainedIs state stated since) (ht : QWF total)
+    (hcap : 2 * (qLimbs state.stated + qLimbs state.since + 1 + qLimbs total) + 4 < Usize.max) :
+    conservation.explained_statement coordinate state total ⦃ verdict =>
+      AmountComparisonSpec coordinate (stated + since) (absQ total) verdict ⦄ := by
+  obtain ⟨hswf, hnwf, hsv, hnv⟩ := h
+  unfold conservation.explained_statement
+  apply WP.spec_bind (q_add_spec state.stated state.since hswf hnwf (by omega))
+  intro sum ⟨hv, hwf, hl⟩
+  refine spec_mono (compare_amounts_spec coordinate sum total hwf ht (by omega)) ?_
+  intro verdict hverdict
+  rw [hv, hsv, hnv] at hverdict
+  exact hverdict
+
+/-- The law stepped: each posting received since the last explained statement, one at a time. -/
+def explainedPostings (state : conservation.Explained) :
+    List num.Q → Result conservation.Explained
+  | [] => ok state
+  | amount :: rest => do
+    let next ← conservation.explained_posting state amount
+    explainedPostings next rest
+
+/-- Stepping the postings one at a time leaves the state at the explained figure and the sum of
+every posting received since. -/
+theorem explainedPostings_spec (amounts : List num.Q) (B : Nat) :
+    ∀ (state : conservation.Explained) (stated since : ℚ),
+      ExplainedIs state stated since →
+      (∀ q ∈ amounts, QWF q ∧ qLimbs q ≤ B) →
+      2 * (qLimbs state.since + amounts.length * (B + 1) + B) + 4 < Usize.max →
+      explainedPostings state amounts ⦃ next =>
+        ExplainedIs next stated (since + (amounts.map absQ).sum) ∧
+          next.stated = state.stated ∧
+          qLimbs next.since ≤ qLimbs state.since + amounts.length * (B + 1) ⦄ := by
+  induction amounts with
+  | nil =>
+    intro state stated since h _ _
+    simp only [explainedPostings, List.map_nil, List.sum_nil, add_zero, List.length_nil,
+      Nat.zero_mul, Nat.add_zero]
+    rw [spec_ok]
+    exact ⟨h, rfl, le_refl _⟩
+  | cons amount rest ih =>
+    intro state stated since h hall hcap
+    obtain ⟨hawf, hab⟩ := hall amount (List.mem_cons_self ..)
+    have hlen : (amount :: rest).length = rest.length + 1 := List.length_cons ..
+    rw [hlen, Nat.add_mul, Nat.one_mul] at hcap
+    simp only [explainedPostings]
+    apply WP.spec_bind (explained_posting_spec state amount stated since h hawf (by omega))
+    intro next ⟨hnext, hstated, hlimbs⟩
+    refine spec_mono (ih next stated (since + absQ amount) hnext
+      (fun q hq => hall q (List.mem_cons_of_mem _ hq)) (by omega)) ?_
+    rintro last ⟨hlast, hls, hll⟩
+    refine ⟨?_, hls.trans hstated, ?_⟩
+    · simpa [List.map_cons, List.sum_cons, add_assoc] using hlast
+    · rw [hlen, Nat.add_mul, Nat.one_mul]
+      omega
+
+/-- The law as a state and its steps is the law over the account's history (ACCEPTANCE B2):
+from an explained figure, each posting stepped as it is received and the next statement stepped
+after them is judged exactly as `check_explained` judges that figure, every posting since, and
+that statement together. -/
+theorem explained_steps_spec (coordinate : conservation.Coordinate) (established : num.Q)
+    (since : List num.Q) (stated : num.Q) (B : Nat)
+    (he : QWF established) (hs : QWF stated) (hp : ∀ q ∈ since, QWF q ∧ qLimbs q ≤ B)
+    (hcap : 2 * (qLimbs established + since.length * (B + 1) + B + 1 + qLimbs stated) + 4
+      < Usize.max) :
+    (do
+      let opened ← conservation.explained_from established
+      let state ← explainedPostings opened since
+      conservation.explained_statement coordinate state stated) ⦃ verdict =>
+      AmountComparisonSpec coordinate (absQ established + (since.map absQ).sum)
+        (absQ stated) verdict ⦄ := by
+  apply WP.spec_bind (explained_from_spec established he)
+  intro opened ⟨hopened, hfigure, hzero⟩
+  apply WP.spec_bind (explainedPostings_spec since B opened (absQ established) 0 hopened hp
+    (by omega))
+  intro state ⟨hstate, hstated, hlimbs⟩
+  rw [zero_add] at hstate
+  refine explained_statement_spec coordinate state stated (absQ established)
+    ((since.map absQ).sum) hstate hs ?_
+  rw [hstated, hfigure]
+  omega
+
 /-- Once all obligations on one economic position are extinguished, charge its
 net cash shortfall once, never a negative loss. Completeness and exclusive
 membership of the signed postings are separate keeper obligations. -/

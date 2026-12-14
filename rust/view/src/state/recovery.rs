@@ -760,16 +760,16 @@ impl View {
         cash: ClaimCash,
         cut: u64,
         order_ids: &BTreeSet<String>,
+        coverage: &KeeperCoverage,
     ) -> Option<CapitalRelease> {
         if !cash.without_principal.is_empty() || !cash.without_matching_commission.is_empty() {
             return None;
         }
         let origin = &ledger.origin;
         let account = &ledger.account;
-        let coverage = self.keeper_coverage(origin, account, &ledger.asset);
         let available = coverage.available?;
         let total = coverage.total?;
-        if !ledger.holds_covered(&coverage)
+        if !ledger.holds_covered(coverage)
             || available > cut
             || total > cut
             || !ledger.attestation_sources.contains_key(&available)
@@ -907,11 +907,27 @@ impl View {
         let mut new = Vec::new();
         let mut revoked = BTreeSet::new();
 
+        // A reserve is released only for an order the desk holds one for, and a release is
+        // revoked only while it stands: with neither in the account, nothing here can change.
+        let outstanding = self
+            .open_reserves
+            .keys()
+            .chain(self.committed_filled_loss.keys())
+            .any(|key| key.0 == origin && key.1 == account);
         for (pool, ledger) in self
             .accounts
             .iter()
             .filter(|((o, a, _), _)| o == origin && a == account)
         {
+            if !outstanding
+                && !self
+                    .recoveries
+                    .history
+                    .iter()
+                    .any(|r| &r.pool == pool && r.retracted_at.is_none())
+            {
+                continue;
+            }
             let groups = ledger.claim_cash();
             for (i, r) in self
                 .recoveries
@@ -954,17 +970,30 @@ impl View {
             if !conservation_admits(&self.check_pool_conservation(origin, account, &ledger.asset)) {
                 continue;
             }
-            for order in ledger
-                .orders
-                .values()
+            // What the keeper's statements cover is one reading for the ledger, whichever
+            // group is asked about.
+            let coverage = self.keeper_coverage(origin, account, &ledger.asset);
+            // An order closes a reserve only while the desk holds one for it (`closed_group`),
+            // so the orders read are those of the account's outstanding reserves, not every
+            // order the venue ever stated in it.
+            let mut unfilled: Vec<&OrderRecord> = self
+                .open_reserves
+                .keys()
+                .chain(self.committed_filled_loss.keys())
+                .filter(|key| key.0 == origin && key.1 == account)
+                .filter_map(|key| ledger.orders.get(self.posting_order(key)?))
                 .filter(|o| o.terminal && o.filled.as_ref().is_some_and(Q::is_zero))
-            {
+                .collect();
+            unfilled.sort_by(|a, b| a.order_id.cmp(&b.order_id));
+            unfilled.dedup_by(|a, b| a.order_id == b.order_id);
+            for order in unfilled {
                 if let Some(r) = self.closed_group(
                     ledger,
                     &scoped_key(order.listing.id()),
                     ClaimCash::default(),
                     cut,
                     &BTreeSet::from([order.order_id.clone()]),
+                    &coverage,
                 ) {
                     new.push(r);
                 }
@@ -972,7 +1001,8 @@ impl View {
             if let Ok(groups) = groups {
                 for (listing, cash) in groups {
                     let ids = cash.orders.keys().cloned().collect();
-                    if let Some(r) = self.closed_group(ledger, &listing, cash, cut, &ids) {
+                    if let Some(r) = self.closed_group(ledger, &listing, cash, cut, &ids, &coverage)
+                    {
                         new.push(r);
                     }
                 }
