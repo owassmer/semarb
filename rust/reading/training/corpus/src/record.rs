@@ -1,24 +1,29 @@
 //! What a corpus shard holds, record by record. `SCHEMA.md` states the shard whole.
 //!
 //! - A **body** is the exact UTF-8 bytes of one page's text layer, once per SHA-256.
-//! - A **text** is one subject's reference to one version of one source, page by page.
-//! - An **occurrence** is a span of one text, addressed whole. Its id derives from its address,
-//!   so two subjects that reference one body share no occurrence.
-//! - A **proposition** is an observed fact: `rendered_value_equals` (an occurrence's written value
-//!   equals a declared field's value under a stated rendering; an equality, never an attachment)
-//!   or `fills_slot` (an occurrence's place in a template).
-//! - A **choice** is a question the evidence narrows: its full candidates, the compatible subset,
-//!   and each candidate's support, deviations and refuting pairs.
-//! - A **template** is a typed skeleton seen in two or more distinct observations.
+//! - A **statement** is one source's statement of one subject at one receipt: its texts (each a
+//!   page whose layer is a body), its fields, its parents and its legs. A subject's statements by
+//!   one source are its versions.
+//! - A **template** is the text a family of sibling texts shares (one parameter of the statements
+//!   one source makes under one declared parent), with a slot wherever they differ.
+//! - A **site** is where one text fills the slots of one template: byte ranges on its page.
+//! - A **choice** is a question the evidence narrows: which declared field a template's slot
+//!   writes, with its full candidates, the compatible subset, and each candidate's support.
+//! - A **case** is a public determination joined to one source's statement of its listing in
+//!   force when it was determined.
+//! - A **revision** is what changed between two versions of one source's statements of a subject.
+//! - A **document** is a served version of a governing source, read into its page layers.
 //!
 //! Every record that may train carries `usable_from`: the receipt of the latest evidence it uses
 //! and of the observation that selected it. What no evidence speaks to has no record.
 
 use serde::{Deserialize, Serialize};
 
+use crate::harvest::LegRecord;
+
 // classified(wire_fact): the shard schema these records serialize, stated in SCHEMA.md
 /// The shard schema these records follow.
-pub const SCHEMA: u32 = 4;
+pub const SCHEMA: u32 = 5;
 
 /// A receipt on a tape: the frame's place on its tape (`seq`), the recorder's stamp (`wall_ns`),
 /// and the tape's cut clock (`cut_ns`), the greatest stamp on the tape through `seq`. A recorder
@@ -50,7 +55,7 @@ pub struct Name {
 }
 
 /// One version of a source: the scoped source, and the SHA-256 of the version's exact bytes.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceVersion {
     pub source: Name,
     pub sha256: String,
@@ -58,68 +63,22 @@ pub struct SourceVersion {
 
 /// One page of a text: its number from 1, the SHA-256 of its text layer (the key of its body in
 /// `bodies.jsonl`), and the layer's length in bytes.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Page {
     pub number: u32,
     pub layer: String,
     pub bytes: u64,
     /// The workbook cell the layer is, as `{sheet}!{coordinate}`, where the layer is a cell.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cell: Option<String>,
 }
 
-/// The agreement a text is declared for (a listing, or a parent agreement such as an event), and
-/// the parameter it fills.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct Subject {
-    pub agreement: Name,
-    pub parameter: Name,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct Text {
-    pub id: String,
-    pub version: SourceVersion,
-    /// How the version's bytes became the text layer.
-    pub extraction: String,
-    pub pages: Vec<Page>,
-    pub subject: Subject,
-    /// The source whose statements of the subject carry this text.
-    pub stated_by: StatedBy,
-    /// The source that constitutes the listing (its issuer's rulebook); none for a parent
-    /// agreement's terms.
-    pub constituting_source: Option<Name>,
-    /// The agreements the subject is declared under (its event, its series).
-    pub parents: Vec<Name>,
-    pub received: Receipt,
-    /// The receipt of the first declaration that carried this text: it is usable from there.
-    pub usable_from: Receipt,
-}
-
 /// The exact bytes of one page layer.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Body {
     pub sha256: String,
     pub bytes: u64,
     pub text: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct Occurrence {
-    pub id: String,
-    pub text: String,
-    pub version: SourceVersion,
-    pub extraction: String,
-    pub page: u32,
-    pub layer: String,
-    pub start: u64,
-    pub end: u64,
-    pub quote: String,
-    /// A workbook cell's address on the page, where the layer is a workbook's.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cell: Option<String>,
-    /// The earliest receipt from which any record about this occurrence is usable.
-    pub usable_from: Receipt,
 }
 
 /// A declared value, exactly.
@@ -144,34 +103,7 @@ impl Value {
     }
 }
 
-/// How an occurrence renders a value: the form it is written in, the pattern of the writing, and
-/// the relation that holds between the written value and the declared one.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct Rendering {
-    pub form: String,
-    pub written: String,
-    pub relation: String,
-}
-
-/// What establishes a proposition.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(tag = "channel", rename_all = "snake_case")]
-pub enum Evidence {
-    /// The issuer's own structured declaration of a field, in the same receipt as the text.
-    StructuredField { subject: Name, field: Name, value: String, received: Receipt },
-    /// The text's typed skeleton is the template's.
-    TypedSkeleton { template: String },
-}
-
-/// What the evidence establishes of a proposition. Nothing is negated; questions the evidence
-/// narrows are choices.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Status {
-    Affirmed,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Generator {
     pub name: String,
     /// SHA-256 of the generator binary that produced the record.
@@ -179,78 +111,133 @@ pub struct Generator {
 }
 
 /// The families a record's evidence belongs to, for partitions that keep them apart.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Families {
     /// The constituting sources: who wrote the evidence.
     pub sources: Vec<Name>,
-    /// The agreements the subject is declared under; empty on template-level records.
+    /// The agreements the subject is declared under.
     pub parents: Vec<Name>,
-    /// The template whose construction the evidence instantiates.
+    /// The construction the evidence instantiates: its template's lineage.
     pub construction: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(tag = "claim", rename_all = "snake_case")]
-pub enum Claim {
-    /// The occurrence's written value equals the field's declared value under `rendering`.
-    RenderedValueEquals { occurrence: String, field: Name, value: Value, rendering: Rendering },
-    /// The occurrence fills slot `slot` of the template.
-    FillsSlot { occurrence: String, template: String, slot: u32 },
+/// One field a declaration states, exactly.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeclaredField {
+    pub name: Name,
+    pub value: Value,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct Proposition {
+/// One text a statement carries: the parameter it fills, the source version it is, how its bytes
+/// became its page, and that one page.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatedText {
+    /// The text's id: its subject, the source stating it, its parameter, its source version.
     pub id: String,
-    #[serde(flatten)]
-    pub claim: Claim,
-    pub status: Status,
-    pub evidence: Vec<Evidence>,
-    /// The source whose statement the evidence is.
+    pub parameter: Name,
+    pub version: SourceVersion,
+    pub extraction: String,
+    pub page: Page,
+}
+
+/// One source's statement of one subject at one receipt.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Statement {
+    pub id: String,
+    /// The listing, or the parent agreement whose terms these are.
+    pub subject: Name,
     pub stated_by: StatedBy,
+    pub constituting_source: Option<Name>,
+    /// The agreements the subject is declared under (its event, its series), sorted.
+    pub parents: Vec<Name>,
+    pub legs: Vec<LegRecord>,
+    pub texts: Vec<StatedText>,
+    pub fields: Vec<DeclaredField>,
+    /// The same source's previous statement of the subject, which this one restates.
+    pub previous: Option<String>,
+    pub received: Receipt,
     pub usable_from: Receipt,
-    /// Propositions with one observation key are one piece of evidence (one body, one value),
-    /// whatever number of subjects reference the body.
-    pub observation: String,
-    pub generator: Generator,
+}
+
+/// A family of sibling texts: one parameter of the statements one source makes under one declared
+/// parent, or under none.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct FamilyKey {
+    pub stated_by: StatedBy,
+    pub parameter: Name,
+    pub parent: Option<Name>,
+}
+
+/// The text a family's members share, with a slot wherever they differ.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Template {
+    pub id: String,
+    pub family: FamilyKey,
+    /// The template's pieces in order: its literal text, and `{k}` for slot `k`; a literal brace
+    /// is doubled.
+    pub skeleton: String,
+    pub slots: u32,
+    /// The template this one generalizes: a member differed where it had literal text.
+    pub generalizes: Option<String>,
+    /// The first template of its line of generalizations, which names the construction.
+    pub lineage: String,
+    /// The texts whose alignment founded it, in the order they were received.
+    pub founders: Vec<String>,
+    pub usable_from: Receipt,
     pub families: Families,
 }
 
-/// How many observations a relation held in.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct Relation {
-    pub relation: String,
-    pub observations: u64,
+/// One slot filled in one text: a byte range on the text's page, half-open.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fill {
+    pub slot: u32,
+    pub start: u64,
+    pub end: u64,
 }
 
-/// An observation in which no rendering relation held between the slot and the field.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct Deviation {
-    pub occurrence: String,
+/// Where one text fills each slot of one template.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Site {
+    pub id: String,
+    pub text: String,
+    pub statement: String,
+    pub template: String,
+    /// The text's page layer the ranges address.
+    pub layer: String,
+    pub fills: Vec<Fill>,
+    pub usable_from: Receipt,
+}
+
+/// One written value that met two declared values.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WrittenConflict {
     pub written: String,
+    pub values: (String, String),
+}
+
+/// One declared value written two ways.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValueConflict {
     pub value: String,
+    pub written: (String, String),
 }
 
-/// A candidate field's evidence across the template's observations.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+/// A candidate field's evidence across the slot's distinct observations: the distinct pairs of
+/// the slot's written value and the field's declared value, in the members that declare it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Support {
-    /// Distinct pairs of a body and the field's value.
     pub observations: u64,
-    pub renders: Vec<Relation>,
-    /// The relations that held in every observation.
-    pub consistent_relations: Vec<String>,
+    pub distinct_written: u64,
     pub distinct_values: u64,
-    /// Written value and declared value determine each other across every observation.
-    pub one_to_one: bool,
-    /// The first ten deviations, and how many there are.
-    pub deviations: Vec<Deviation>,
-    pub deviation_count: u64,
-    /// The first ten pairs of occurrences whose written-to-declared or declared-to-written
-    /// mapping conflicts, and how many observations conflict.
-    pub refuting_pairs: Vec<(String, String)>,
-    pub refuting_pair_count: u64,
+    /// Observations whose written value met a second declared value, and the first of them.
+    pub written_conflicts: u64,
+    pub first_written_conflict: Option<WrittenConflict>,
+    /// Observations whose declared value met a second written value, and the first of them.
+    pub value_conflicts: u64,
+    pub first_value_conflict: Option<ValueConflict>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Alternative {
     pub id: String,
     /// The field the slot writes; none for "the slot writes no declared field's value".
@@ -258,14 +245,7 @@ pub struct Alternative {
     pub support: Option<Support>,
 }
 
-/// One value written in more than one way across the slot's observations.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct PrecisionChange {
-    pub value: String,
-    pub written: Vec<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Choice {
     /// The shared choice's identity (template and slot), the same in every version.
     pub id: String,
@@ -273,7 +253,6 @@ pub struct Choice {
     pub question: String,
     pub template: String,
     pub slot: u32,
-    pub form: String,
     /// Why exactly one candidate holds.
     pub partition: String,
     /// How the compatible subset is decided.
@@ -282,54 +261,8 @@ pub struct Choice {
     /// Ids of the candidates the evidence leaves compatible, always fewer than the candidates.
     pub compatible: Vec<String>,
     pub observations: u64,
-    pub precision_changes: Vec<PrecisionChange>,
-    pub precision_change_count: u64,
     pub usable_from: Receipt,
-    pub generator: Generator,
     pub families: Families,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct Count {
-    pub written: String,
-    pub observations: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct TemplateSlot {
-    pub slot: u32,
-    /// number, date or time.
-    pub form: String,
-    /// How the slot's fillers are written, by pattern, over distinct observations.
-    pub written: Vec<Count>,
-}
-
-/// A template: the invariant text of a construction, with its typed slots.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct Template {
-    pub id: String,
-    pub parameter: Name,
-    /// Literal tokens and `{k:form}` slots, in order.
-    pub skeleton: String,
-    pub slots: Vec<TemplateSlot>,
-    /// Distinct observations, subject references, and distinct parent sets, as of
-    /// `counted_through`; these counts are not training inputs.
-    pub observations: u64,
-    pub texts: u64,
-    pub parents: u64,
-    pub first_received: Receipt,
-    /// The receipt of the second distinct observation.
-    pub usable_from: Receipt,
-    pub counted_through: Receipt,
-    pub generator: Generator,
-    pub families: Families,
-}
-
-/// One field a declaration states, exactly.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DeclaredField {
-    pub name: Name,
-    pub value: Value,
 }
 
 /// A dimension a unit is stated in.
@@ -399,9 +332,9 @@ pub struct Outcome {
     pub frame: Frame,
 }
 
-/// A worked example the world published: a listing's declaration in force, and what its issuer
-/// determined it pays.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+/// A worked example the world published: one source's statement of a listing in force when its
+/// issuer determined it, and what the issuer determined it pays.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Case {
     pub id: String,
     /// The determination this case is one source's statement in force for: every case of one
@@ -410,55 +343,53 @@ pub struct Case {
     pub listing: Name,
     /// The source whose statement of the listing was in force.
     pub stated_by: StatedBy,
-    pub constituting_source: Option<Name>,
-    /// The agreements the listing is declared under: the issuer's construction.
-    pub parents: Vec<Name>,
-    /// The receipt of the declaration version in force at the determination.
+    /// That statement (in `statements.jsonl`), its receipt, and its texts' ids.
+    pub statement: String,
     pub declared: Receipt,
-    /// That version's texts, by id in `texts.jsonl`, and its fields.
     pub texts: Vec<String>,
-    pub fields: Vec<DeclaredField>,
     pub outcome: Outcome,
-    /// The earlier case of this listing that this one revises (a preliminary made final, a
-    /// corrected determination).
+    /// The earlier case of this listing by this source that this one revises (a preliminary made
+    /// final, a corrected determination).
     pub supersedes: Option<String>,
     pub usable_from: Receipt,
-    pub generator: Generator,
     pub families: Families,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TextChange {
     pub parameter: Name,
     pub before: Option<String>,
     pub after: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FieldChange {
     pub name: Name,
     pub before: Option<Value>,
     pub after: Option<Value>,
 }
 
-/// A declaration's amendment: what changed from one version to the next.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+/// A declaration's amendment: what changed from one version of a source's statements of a subject
+/// to the next.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Revision {
     pub id: String,
     pub subject: Name,
     /// The source that restated the subject; both versions are its statements.
     pub stated_by: StatedBy,
+    /// The two statements, and their receipts.
+    pub before_statement: String,
+    pub after_statement: String,
     pub before: Receipt,
     pub after: Receipt,
     pub texts: Vec<TextChange>,
     pub fields: Vec<FieldChange>,
     pub usable_from: Receipt,
-    pub generator: Generator,
     pub families: Families,
 }
 
 /// One served version of a governing source, read into its text layers, with its lineage.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Document {
     pub id: String,
     pub version: SourceVersion,

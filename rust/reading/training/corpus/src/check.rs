@@ -1,23 +1,26 @@
 //! A shard read back whole and held to what it claims: each file's digest, line and byte count;
-//! each body's digest; each occurrence's address and quote; every reference; every
-//! `rendered_value_equals` re-read from its own quote; every choice's compatible subset, version
-//! order and gradient; no record usable before what it rests on; every statement-derived record's
-//! texts its own source's; and every receipt on a tape the manifest names, within its span, cut no
-//! earlier than it was stamped, with the cut clock never decreasing along the tape.
+//! each body's digest; every reference; every id derived from what it names; each text's page and
+//! each site's ranges on its body (within it, in order, on character boundaries, one per slot of
+//! its template); every choice's candidates, compatible subset, version order and gradient, and
+//! its supports agreeing with the criterion; every case's statement in force and every revision's
+//! two statements one source's; no record usable before what it rests on; and every receipt on a
+//! tape the manifest names, within its span, cut no earlier than it was stamped, with the cut
+//! clock never decreasing along the tape.
 //!
-//! What it compares it holds compactly: ids as their 32 bytes, tapes and sources by index, and a
-//! body by its place in `bodies.jsonl`, read back when an occurrence's quote is compared. What it
-//! holds grows with the shard's ids, not with its text.
+//! What it compares it holds compactly: ids as their 32 bytes, tapes by index, and a body by its
+//! place in `bodies.jsonl`, read back when a site's ranges are held to it. What it holds grows
+//! with the shard's ids, not with its text.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::{align, civil, count, hex, tokens, values};
+use crate::ledger::INLINE;
+use crate::{count, digest, hex, id};
 
 /// A SHA-256, the shape of every id, digest and layer in a shard.
 // classified(wire_fact): a SHA-256 digest is 32 bytes (FIPS 180-4)
@@ -125,21 +128,6 @@ impl Clocks {
     }
 }
 
-/// The sources statement-derived records name, by index.
-#[derive(Default)]
-struct Sources {
-    index: HashMap<(String, String), u32>,
-}
-
-impl Sources {
-    fn of(&mut self, v: &Value) -> Result<u32, String> {
-        let by = field(v, "stated_by")?;
-        let key = (text(by, "origin")?.to_owned(), text(by, "grammar")?.to_owned());
-        let next = u32::try_from(self.index.len()).map_err(|_| "more sources than 32 bits count")?;
-        Ok(*self.index.entry(key).or_insert(next))
-    }
-}
-
 /// The bodies, by where each line of `bodies.jsonl` starts and how long its text is, and the last
 /// body read back.
 struct Bodies {
@@ -163,18 +151,6 @@ impl Bodies {
     }
 }
 
-fn each(path: &Path, mut f: impl FnMut(&Value) -> Result<(), String>) -> Result<u64, String> {
-    let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut n: u64 = 0;
-    for line in BufReader::new(file).lines() {
-        let line = line.map_err(|e| format!("{}: {e}", path.display()))?;
-        n += 1;
-        let v: Value = serde_json::from_str(&line).map_err(|e| format!("{}:{n}: {e}", path.display()))?;
-        f(&v)?;
-    }
-    Ok(n)
-}
-
 /// A file's SHA-256, lines and bytes, read as a stream.
 fn stream(path: &Path) -> Result<(String, u64, u64), String> {
     let mut file = BufReader::new(File::open(path).map_err(|e| format!("{}: {e}", path.display()))?);
@@ -195,68 +171,78 @@ fn stream(path: &Path) -> Result<(String, u64, u64), String> {
     Ok((hex(&hash.finalize()), lines, bytes))
 }
 
-/// Read a quote alone and hold it to the value and the relation a proposition states.
-fn reread(quote: &str, rendering: &Value, value: &Value) -> Result<(), String> {
-    let toks = tokens::tokens(quote);
-    let runs = values::runs(quote, &toks);
-    let [run] = runs.as_slice() else {
-        return Err(format!("{quote:?} reads as {} values", runs.len()));
-    };
-    if run.start != 0 || run.end != quote.len() {
-        return Err(format!("{quote:?} is not one whole value"));
+/// A text or field that is a string or null.
+fn optional<'a>(v: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
+    match field(v, key)? {
+        Value::Null => Ok(None),
+        Value::String(s) => Ok(Some(s)),
+        Value::Bool(_) | Value::Number(_) | Value::Array(_) | Value::Object(_) => Err(format!("{key} is neither text nor null")),
     }
-    let form = text(rendering, "form")?;
-    if run.form.name() != form {
-        return Err(format!("{quote:?} is a {}, not a {form}", run.form.name()));
-    }
-    let relation = text(rendering, "relation")?;
-    match text(value, "kind")? {
-        "number" => {
-            let exact = text(value, "exact")?;
-            if relation == "equals" && run.written.key() == exact {
-                Ok(())
-            } else {
-                Err(format!("{quote:?} is not {exact} under {relation}"))
-            }
-        }
-        "instant" => {
-            let written = text(value, "utc_ns")?;
-            let declared = crate::record::Value::Instant { utc_ns: written.to_owned() };
-            let (_, zone_name) = relation.split_once(':').ok_or_else(|| format!("{relation} names no zone"))?;
-            let zone = civil::zone(zone_name).ok_or_else(|| format!("{relation} names no known zone"))?;
-            if align::relations(&run.written, &declared, &[zone]).iter().any(|r| r == relation) {
-                Ok(())
-            } else {
-                Err(format!("{quote:?} does not render {written} under {relation}"))
-            }
-        }
-        other => Err(format!("no rendering of a {other} value")),
-    }
+}
+
+fn list<'a>(v: &'a Value, key: &str) -> Result<&'a Vec<Value>, String> {
+    field(v, key)?.as_array().ok_or_else(|| format!("{key} is not a list"))
+}
+
+/// A named thing's registry and code.
+fn named<'a>(v: &'a Value, key: &str) -> Result<(&'a str, &'a str), String> {
+    let n = field(v, key)?;
+    Ok((text(n, "registry")?, text(n, "code")?))
+}
+
+/// A receipt's four fields, as text, in the order a digest takes them.
+fn receipt_parts(v: &Value, key: &str) -> Result<[String; 4], String> {
+    let r = field(v, key)?;
+    Ok([number(r, "cut_ns")?.to_string(), text(r, "tape")?.to_owned(), number(r, "seq")?.to_string(), number(r, "wall_ns")?.to_string()])
+}
+
+/// A statement as later records name it.
+struct HeldStatement {
+    /// The subject and the source stating it.
+    lineage: Id,
+    /// What a case in force agrees with: the subject, the source, the receipt and the texts.
+    agrees: Id,
+    at: At,
 }
 
 struct HeldText {
     layer: Id,
-    version: Id,
-    usable: At,
-    stated_by: u32,
+    bytes: u64,
+}
+
+struct HeldTemplate {
+    slots: u64,
+    at: At,
+    lineage: Id,
+}
+
+/// The digest a statement and every case in force of it agree on.
+fn agreement(subject: (&str, &str), by: (&str, &str), receipt: &[String; 4], texts: &[&str]) -> Id {
+    let mut parts: Vec<&str> = vec!["agrees", subject.0, subject.1, by.0, by.1];
+    parts.extend(receipt.iter().map(String::as_str));
+    parts.extend(texts.iter().copied());
+    digest(&parts)
+}
+
+fn lineage(subject: (&str, &str), by: (&str, &str)) -> Id {
+    digest(&["lineage", subject.0, subject.1, by.0, by.1])
 }
 
 /// What the check holds while it reads a shard's files in order, each against the ones before.
 struct Checker {
-    dir: std::path::PathBuf,
+    dir: PathBuf,
     fails: Failures,
     clocks: Clocks,
-    sources: Sources,
     bodies: Bodies,
     texts: HashMap<Id, HeldText>,
-    documents: u64,
-    templates: HashMap<Id, (u64, At)>,
-    occurrences: HashMap<Id, (Box<str>, At)>,
-    claims: BTreeMap<String, u64>,
-    versions: HashMap<Id, (u64, At)>,
-    choice_versions: u64,
-    cases: HashMap<Id, (Id, At)>,
-    revisions: u64,
+    statements: HashMap<Id, HeldStatement>,
+    templates: HashMap<Id, HeldTemplate>,
+    documents: HashSet<Id>,
+    sites: HashSet<Id>,
+    choices: HashMap<Id, u64>,
+    cases: HashMap<Id, Id>,
+    revisions: HashSet<Id>,
+    counts: BTreeMap<&'static str, u64>,
 }
 
 impl Checker {
@@ -285,17 +271,16 @@ impl Checker {
             dir: dir.to_path_buf(),
             fails,
             clocks,
-            sources: Sources::default(),
             bodies: Bodies { file, at: HashMap::new(), last: None },
             texts: HashMap::new(),
-            documents: 0,
+            statements: HashMap::new(),
             templates: HashMap::new(),
-            occurrences: HashMap::new(),
-            claims: BTreeMap::new(),
-            versions: HashMap::new(),
-            choice_versions: 0,
+            documents: HashSet::new(),
+            sites: HashSet::new(),
+            choices: HashMap::new(),
             cases: HashMap::new(),
-            revisions: 0,
+            revisions: HashSet::new(),
+            counts: BTreeMap::new(),
         })
     }
 
@@ -304,12 +289,15 @@ impl Checker {
         let mut reader = BufReader::new(File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?);
         let mut offset: u64 = 0;
         let mut line = String::new();
+        let mut n = 0;
         loop {
             line.clear();
-            let n = reader.read_line(&mut line).map_err(|e| format!("{}: {e}", path.display()))?;
-            if n == 0 {
+            let read = reader.read_line(&mut line).map_err(|e| format!("{}: {e}", path.display()))?;
+            if read == 0 {
+                self.counts.insert("bodies", n);
                 return Ok(());
             }
+            n += 1;
             let v: Value = serde_json::from_str(&line).map_err(|e| format!("{} at {offset}: {e}", path.display()))?;
             let sha = text(&v, "sha256")?;
             let body = text(&v, "text")?;
@@ -317,322 +305,340 @@ impl Checker {
                 self.fails.add("body digest", format!("body {sha}: its bytes hash to another digest"));
             }
             if number(&v, "bytes")? != count(body.len()) {
-                self.fails.add("body length", format!("body {sha}: its length is not its bytes"));
+                self.fails.add("body bytes", format!("body {sha}: its length is not its bytes"));
             }
             if self.bodies.at.insert(crate::unhex(sha)?, (offset, count(body.len()))).is_some() {
-                self.fails.add("body twice", format!("body {sha} twice"));
+                self.fails.add("body twice", format!("body {sha} is written twice"));
             }
-            offset += count(n);
+            offset += count(read);
         }
     }
 
-    /// The length of a page's body, where the shard holds it.
-    fn page(&mut self, owner: &str, page: &Value) -> Result<Id, String> {
-        let layer = id_at(page, "layer")?;
+    /// Read one file, record by record, with `record`.
+    fn file(&mut self, kind: &'static str, record: fn(&mut Checker, &Value) -> Result<(), String>) -> Result<(), String> {
+        let path = self.dir.join(format!("{kind}.jsonl"));
+        let reader = BufReader::new(File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?);
+        let mut n: u64 = 0;
+        for line in reader.lines() {
+            let line = line.map_err(|e| format!("{}: {e}", path.display()))?;
+            n += 1;
+            let v: Value = serde_json::from_str(&line).map_err(|e| format!("{}:{n}: {e}", path.display()))?;
+            record(self, &v).map_err(|e| format!("{}:{n}: {e}", path.display()))?;
+        }
+        self.counts.insert(kind, n);
+        Ok(())
+    }
+
+    /// A page held to its body: the layer is a body of that many bytes.
+    fn page(&mut self, page: &Value, what: &str) -> Result<(Id, u64), String> {
+        let layer = crate::unhex(text(page, "layer")?)?;
+        let bytes = number(page, "bytes")?;
         match self.bodies.at.get(&layer) {
-            Some((_, length)) => {
-                if *length != number(page, "bytes")? {
-                    self.fails.add("page length", format!("{owner}: a page's length is not its body's"));
-                }
-            }
-            None => self.fails.add("page body", format!("{owner}: no body for a page's layer")),
+            Some((_, held)) if *held == bytes => {}
+            Some(_) => self.fails.add("page bytes", format!("{what}: a page whose length is not its body's")),
+            None => self.fails.add("page body", format!("{what}: a page of no body")),
         }
-        Ok(layer)
+        Ok((layer, bytes))
     }
 
-    fn text(&mut self, v: &Value) -> Result<(), String> {
-        let id = text(v, "id")?;
-        let owner = format!("text {id}");
-        let pages = field(v, "pages")?.as_array().ok_or("pages are not a list")?;
-        let [page] = pages.as_slice() else {
-            self.fails.add("text pages", format!("{owner}: {} pages for one inline layer", pages.len()));
-            return Ok(());
-        };
-        if number(page, "number")? != 1 {
-            self.fails.add("text pages", format!("{owner}: its page is not page 1"));
+    fn document(&mut self, v: &Value) -> Result<(), String> {
+        let doc = text(v, "id")?.to_owned();
+        if !self.documents.insert(crate::unhex(&doc)?) {
+            self.fails.add("document twice", format!("document {doc} is written twice"));
         }
-        let layer = self.page(&owner, page)?;
-        let version = id_at(field(v, "version")?, "sha256")?;
-        if text(v, "extraction")? == align::INLINE && version != layer {
-            self.fails.add("text version", format!("{owner}: an inline version that is not its layer"));
+        let version = field(v, "version")?;
+        let (registry, code) = named(version, "source")?;
+        if id(&["document", registry, code, text(version, "sha256")?]) != doc {
+            self.fails.add("document id", format!("document {doc}: its id is not its source version's"));
+        }
+        for (k, page) in list(v, "pages")?.iter().enumerate() {
+            if number(page, "number")? != count(k + 1) {
+                self.fails.add("document pages", format!("document {doc}: its pages are not numbered from 1 in order"));
+            }
+            self.page(page, &doc)?;
         }
         let received = self.clocks.hold(v, "received", &mut self.fails)?;
-        let usable = self.clocks.hold(v, "usable_from", &mut self.fails)?;
-        if usable < received {
-            self.fails.add("text order", format!("{owner}: usable before it was received"));
-        }
-        let stated_by = self.sources.of(v)?;
-        if self.texts.insert(crate::unhex(id)?, HeldText { layer, version, usable, stated_by }).is_some() {
-            self.fails.add("text twice", format!("{owner} twice"));
+        if self.clocks.hold(v, "usable_from", &mut self.fails)? != received {
+            self.fails.add("document usable", format!("document {doc}: usable from other than its receipt"));
         }
         Ok(())
     }
 
-    fn document(&mut self, v: &Value) -> Result<(), String> {
-        let owner = format!("document {}", text(v, "id")?);
-        let version = id_at(field(v, "version")?, "sha256")?;
-        let verbatim = text(v, "extraction")? == crate::documents::VERBATIM;
-        let pages = field(v, "pages")?.as_array().ok_or("a document's pages are not a list")?;
-        if pages.is_empty() {
-            self.fails.add("document pages", format!("{owner}: no pages"));
+    fn statement(&mut self, v: &Value) -> Result<(), String> {
+        let sid = text(v, "id")?.to_owned();
+        let subject = named(v, "subject")?;
+        let by = field(v, "stated_by")?;
+        let by = (text(by, "origin")?, text(by, "grammar")?);
+        let at = self.clocks.hold(v, "received", &mut self.fails)?;
+        if self.clocks.hold(v, "usable_from", &mut self.fails)? != at {
+            self.fails.add("statement usable", format!("statement {sid}: usable from other than its receipt"));
         }
-        for (n, page) in pages.iter().enumerate() {
-            if number(page, "number")? != count(n + 1) {
-                self.fails.add("document pages", format!("{owner}: its pages are out of order"));
+        let receipt = receipt_parts(v, "received")?;
+        if id(&["statement", subject.0, subject.1, by.0, by.1, &receipt[1], &receipt[2]]) != sid {
+            self.fails.add("statement id", format!("statement {sid}: its id is not its subject's, source's and receipt's"));
+        }
+        let mut text_ids: Vec<&str> = Vec::new();
+        for t in list(v, "texts")? {
+            let tid = text(t, "id")?;
+            let parameter = named(t, "parameter")?;
+            let version = field(t, "version")?;
+            let source = named(version, "source")?;
+            let page = field(t, "page")?;
+            let layer_hex = text(page, "layer")?;
+            if number(page, "number")? != 1 || text(t, "extraction")? != INLINE || text(version, "sha256")? != layer_hex {
+                self.fails.add("text page", format!("text {tid}: not one inline page of its own version"));
             }
-            let layer = self.page(&owner, page)?;
-            if verbatim && layer != version {
-                self.fails.add("document version", format!("{owner}: a verbatim layer that is not its version"));
+            let derived = id(&["text", subject.0, subject.1, by.0, by.1, parameter.0, parameter.1, source.0, source.1, layer_hex]);
+            if derived != tid {
+                self.fails.add("text id", format!("text {tid}: its id is not what it names"));
+            }
+            let (layer, bytes) = self.page(page, tid)?;
+            let key = crate::unhex(tid)?;
+            match self.texts.get(&key) {
+                Some(held) if held.layer == layer && held.bytes == bytes => {}
+                Some(_) => self.fails.add("text twice", format!("text {tid}: two pages under one id")),
+                None => {
+                    self.texts.insert(key, HeldText { layer, bytes });
+                }
+            }
+            text_ids.push(tid);
+        }
+        let own = lineage(subject, by);
+        if let Some(previous) = optional(v, "previous")? {
+            let earlier = self.statements.get(&crate::unhex(previous)?);
+            if !earlier.is_some_and(|p| p.lineage == own && p.at < at) {
+                self.fails.add("statement previous", format!("statement {sid}: its previous statement is not an earlier one by its source"));
             }
         }
-        let received = self.clocks.hold(v, "received", &mut self.fails)?;
-        if self.clocks.hold(v, "usable_from", &mut self.fails)? < received {
-            self.fails.add("document order", format!("{owner}: usable before it was received"));
+        let agrees = agreement(subject, by, &receipt, &text_ids);
+        if self.statements.insert(crate::unhex(&sid)?, HeldStatement { lineage: own, agrees, at }).is_some() {
+            self.fails.add("statement twice", format!("statement {sid} is written twice"));
         }
-        self.documents += 1;
         Ok(())
     }
 
     fn template(&mut self, v: &Value) -> Result<(), String> {
-        let id = text(v, "id")?;
-        let slots = count(field(v, "slots")?.as_array().ok_or("slots are not a list")?.len());
-        let first = self.clocks.hold(v, "first_received", &mut self.fails)?;
-        let usable = self.clocks.hold(v, "usable_from", &mut self.fails)?;
-        let through = self.clocks.hold(v, "counted_through", &mut self.fails)?;
-        if usable < first || through < usable {
-            self.fails.add("template order", format!("template {id}: its receipts are out of order"));
+        let tid = text(v, "id")?.to_owned();
+        let family = field(v, "family")?;
+        let by = field(family, "stated_by")?;
+        let parameter = named(family, "parameter")?;
+        let parent = match field(family, "parent")? {
+            Value::Null => String::new(),
+            p @ Value::Object(_) => format!("{}\u{1f}{}", text(p, "registry")?, text(p, "code")?),
+            Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Array(_) => return Err("a family's parent is neither a name nor null".to_owned()),
+        };
+        let family_id = id(&["family", text(by, "origin")?, text(by, "grammar")?, parameter.0, parameter.1, &parent]);
+        let skeleton = text(v, "skeleton")?;
+        if id(&["template", &family_id, skeleton]) != tid {
+            self.fails.add("template id", format!("template {tid}: its id is not its family's and skeleton's"));
         }
-        // classified(objective_output): a template is a skeleton seen in two or more distinct observations (SCHEMA.md)
-        if number(v, "observations")? < 2 {
-            self.fails.add("template observations", format!("template {id}: fewer than two observations"));
+        let slots = number(v, "slots")?;
+        let mut marked: u64 = 0;
+        for piece in skeleton.split(' ') {
+            if piece == format!("{{{marked}}}") {
+                marked += 1;
+            }
         }
-        self.templates.insert(crate::unhex(id)?, (slots, usable));
+        if marked != slots {
+            self.fails.add("template slots", format!("template {tid}: its skeleton marks {marked} slots, not {slots}"));
+        }
+        let at = self.clocks.hold(v, "usable_from", &mut self.fails)?;
+        let line = id_at(v, "lineage")?;
+        let line_ok = match optional(v, "generalizes")? {
+            None => line == crate::unhex(&tid)?,
+            Some(general) => self.templates.get(&crate::unhex(general)?).is_some_and(|g| g.lineage == line && g.at <= at),
+        };
+        if !line_ok {
+            self.fails.add("template lineage", format!("template {tid}: its lineage is not its own or what it generalizes"));
+        }
+        if optional(field(v, "families")?, "construction")? != Some(text(v, "lineage")?) {
+            self.fails.add("template construction", format!("template {tid}: its construction is not its lineage"));
+        }
+        for founder in list(v, "founders")? {
+            let founder = founder.as_str().ok_or("a founder is not an id")?;
+            if !self.texts.contains_key(&crate::unhex(founder)?) {
+                self.fails.add("template founder", format!("template {tid}: a founder that is no text"));
+            }
+        }
+        if self.templates.insert(crate::unhex(&tid)?, HeldTemplate { slots, at, lineage: line }).is_some() {
+            self.fails.add("template twice", format!("template {tid} is written twice"));
+        }
         Ok(())
     }
 
-    fn occurrence(&mut self, v: &Value) -> Result<(), String> {
-        let id = text(v, "id")?;
-        let quote = text(v, "quote")?;
-        let usable = self.clocks.hold(v, "usable_from", &mut self.fails)?;
-        let Some(held) = self.texts.get(&id_at(v, "text")?) else {
-            self.fails.add("occurrence text", format!("occurrence {id}: its text is not in the shard"));
+    fn site(&mut self, v: &Value) -> Result<(), String> {
+        let sid = text(v, "id")?.to_owned();
+        let (text_id, template_id) = (text(v, "text")?, text(v, "template")?);
+        if id(&["site", text_id, template_id]) != sid || !self.sites.insert(crate::unhex(&sid)?) {
+            self.fails.add("site id", format!("site {sid}: not its text's and template's, or written twice"));
+        }
+        let at = self.clocks.hold(v, "usable_from", &mut self.fails)?;
+        let Some(held) = self.texts.get(&crate::unhex(text_id)?).map(|t| (t.layer, t.bytes)) else {
+            self.fails.add("site text", format!("site {sid}: of no text"));
             return Ok(());
         };
-        let (layer, held_usable) = (held.layer, held.usable);
-        if id_at(v, "layer")? != layer || id_at(field(v, "version")?, "sha256")? != held.version || number(v, "page")? != 1 {
-            self.fails.add("occurrence address", format!("occurrence {id}: its address is not its text's"));
-        }
-        if usable < held_usable {
-            self.fails.add("occurrence order", format!("occurrence {id}: usable before its text"));
-        }
-        let start = usize::try_from(number(v, "start")?).map_err(|_| "a start past usize")?;
-        let end = usize::try_from(number(v, "end")?).map_err(|_| "an end past usize")?;
-        let matches = self.bodies.read(&layer)?.and_then(|body| body.get(start..end)).map(|slice| slice == quote);
-        match matches {
-            Some(true) => {}
-            Some(false) => self.fails.add("occurrence quote", format!("occurrence {id}: its quote is not its bytes")),
-            None => self.fails.add(
-                "occurrence range",
-                format!("occurrence {id}: its range is outside its body or off a character boundary"),
-            ),
-        }
-        if self.occurrences.insert(crate::unhex(id)?, (quote.into(), usable)).is_some() {
-            self.fails.add("occurrence twice", format!("occurrence {id} twice"));
-        }
-        Ok(())
-    }
-
-    fn proposition(&mut self, v: &Value) -> Result<(), String> {
-        let id = text(v, "id")?;
-        let claim = text(v, "claim")?;
-        *self.claims.entry(claim.to_owned()).or_default() += 1;
-        let usable = self.clocks.hold(v, "usable_from", &mut self.fails)?;
-        self.sources.of(v)?;
-        for evidence in field(v, "evidence")?.as_array().ok_or("evidence is not a list")? {
-            if evidence.get("received").is_some() {
-                self.clocks.hold(evidence, "received", &mut self.fails)?;
-            }
-        }
-        let Some((quote, occurrence_usable)) = self.occurrences.get(&id_at(v, "occurrence")?) else {
-            self.fails.add("proposition occurrence", format!("proposition {id}: its occurrence is not in the shard"));
+        let Some((slots, template_at)) = self.templates.get(&crate::unhex(template_id)?).map(|t| (t.slots, t.at)) else {
+            self.fails.add("site template", format!("site {sid}: of no template"));
             return Ok(());
         };
-        if usable < *occurrence_usable {
-            self.fails.add("proposition order", format!("proposition {id}: usable before its occurrence"));
+        let statement_at = self.statements.get(&id_at(v, "statement")?).map(|s| s.at);
+        if !statement_at.is_some_and(|s| s <= at) || at < template_at {
+            self.fails.add("site usable", format!("site {sid}: of no statement, or usable before its statement or template"));
         }
-        match claim {
-            "fills_slot" => match self.templates.get(&id_at(v, "template")?) {
-                Some((slots, template_usable)) => {
-                    if number(v, "slot")? >= *slots || usable < *template_usable {
-                        self.fails.add(
-                            "proposition slot",
-                            format!("proposition {id}: a slot its template lacks, or usable before its template"),
-                        );
-                    }
-                }
-                None => {
-                    self.fails.add("proposition template", format!("proposition {id}: its template is not in the shard"));
-                }
-            },
-            "rendered_value_equals" => {
-                if let Err(why) = reread(quote, field(v, "rendering")?, field(v, "value")?) {
-                    self.fails.add("proposition reread", format!("proposition {id}: {why}"));
+        if id_at(v, "layer")? != held.0 {
+            self.fails.add("site layer", format!("site {sid}: on another layer than its text's"));
+        }
+        let fills = list(v, "fills")?;
+        if count(fills.len()) != slots {
+            self.fails.add("site fills", format!("site {sid}: {} fills of {slots} slots", fills.len()));
+        }
+        let mut ranges = Vec::with_capacity(fills.len());
+        let mut end_before: u64 = 0;
+        for (k, fill) in fills.iter().enumerate() {
+            let (start, end) = (number(fill, "start")?, number(fill, "end")?);
+            if number(fill, "slot")? != count(k) || start >= end || end > held.1 || (k > 0 && start < end_before) {
+                self.fails.add("site ranges", format!("site {sid}: fill {k} out of order or off its page"));
+            }
+            end_before = end;
+            ranges.push((start, end));
+        }
+        if let Some(body) = self.bodies.read(&held.0)? {
+            for (start, end) in ranges {
+                let (Ok(start), Ok(end)) = (usize::try_from(start), usize::try_from(end)) else {
+                    return Err("a range past the address space".to_owned());
+                };
+                if !body.is_char_boundary(start) || !body.is_char_boundary(end) {
+                    self.fails.add("site boundaries", format!("site {sid}: a range off its body's characters"));
                 }
             }
-            other => self.fails.add("proposition claim", format!("proposition {id}: no claim is called {other}")),
         }
         Ok(())
     }
 
     fn choice(&mut self, v: &Value) -> Result<(), String> {
-        let id = text(v, "id")?;
+        let cid = text(v, "id")?.to_owned();
+        let template = text(v, "template")?;
+        let slot = number(v, "slot")?;
+        let at = self.clocks.hold(v, "usable_from", &mut self.fails)?;
+        let held = self.templates.get(&crate::unhex(template)?).map(|t| (t.slots, t.at));
+        if !held.is_some_and(|(slots, template_at)| slot < slots && template_at <= at) {
+            self.fails.add("choice template", format!("choice {cid}: of no slot of its template, or usable before it"));
+        }
+        if id(&["choice", template, &slot.to_string()]) != cid {
+            self.fails.add("choice id", format!("choice {cid}: its id is not its template's and slot's"));
+        }
         let version = number(v, "version")?;
-        let usable = self.clocks.hold(v, "usable_from", &mut self.fails)?;
-        match self.templates.get(&id_at(v, "template")?) {
-            Some((slots, template_usable)) => {
-                if number(v, "slot")? >= *slots || usable < *template_usable {
-                    self.fails.add("choice slot", format!("choice {id}: a slot its template lacks, or usable before its template"));
+        let last = self.choices.entry(crate::unhex(&cid)?).or_insert(0);
+        if version != *last + 1 {
+            self.fails.add("choice version", format!("choice {cid}: version {version} after {last}"));
+        }
+        *last = version;
+        let compatible: HashSet<&str> =
+            list(v, "compatible")?.iter().map(|c| c.as_str().ok_or("a compatible id is not text")).collect::<Result<_, _>>()?;
+        let candidates = list(v, "candidates")?;
+        let mut ids = HashSet::new();
+        let mut nones = 0;
+        for c in candidates {
+            let alternative = text(c, "id")?;
+            ids.insert(alternative);
+            let consistent = match field(c, "states")? {
+                Value::Null => {
+                    nones += 1;
+                    alternative == id(&["alternative", &cid]) && compatible.contains(alternative)
                 }
+                states @ Value::Object(_) => {
+                    let support = field(c, "support")?;
+                    let conflicts = number(support, "written_conflicts")? + number(support, "value_conflicts")?;
+                    alternative == id(&["alternative", &cid, text(states, "registry")?, text(states, "code")?])
+                        && compatible.contains(alternative) == (conflicts == 0)
+                }
+                Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Array(_) => false,
+            };
+            if !consistent {
+                self.fails.add("choice candidate", format!("choice {cid}: candidate {alternative} not as its id and its support state"));
             }
-            None => self.fails.add("choice template", format!("choice {id}: its template is not in the shard")),
         }
-        let candidates: HashSet<&str> = field(v, "candidates")?
-            .as_array()
-            .ok_or("candidates are not a list")?
-            .iter()
-            .filter_map(|c| c.get("id").and_then(Value::as_str))
-            .collect();
-        let compatible = field(v, "compatible")?.as_array().ok_or("compatible is not a list")?;
-        if compatible.iter().any(|c| c.as_str().is_none_or(|c| !candidates.contains(c))) {
-            self.fails.add("choice compatible", format!("choice {id} v{version}: a compatible alternative that is no candidate"));
+        if nones != 1 || !compatible.iter().all(|c| ids.contains(c)) || compatible.len() >= candidates.len() {
+            self.fails.add("choice gradient", format!("choice {cid}: not one none, or a compatible subset that is not strictly fewer"));
         }
-        if compatible.len() >= candidates.len() {
-            self.fails.add("choice gradient", format!("choice {id} v{version}: no gradient"));
-        }
-        let key = crate::unhex(id)?;
-        let in_order = match self.versions.get(&key) {
-            Some((before, before_usable)) => version == before + 1 && usable >= *before_usable,
-            None => version == 1,
-        };
-        if !in_order {
-            self.fails.add("choice order", format!("choice {id} v{version}: out of order"));
-        }
-        self.versions.insert(key, (version, usable));
-        self.choice_versions += 1;
         Ok(())
     }
 
     fn case(&mut self, v: &Value) -> Result<(), String> {
-        let id = text(v, "id")?;
-        let listing = field(v, "listing")?;
-        let listing = crate::digest(&[text(listing, "registry")?, text(listing, "code")?]);
+        let case_id = text(v, "id")?.to_owned();
+        let determination = text(v, "determination")?;
+        let listing = named(v, "listing")?;
+        let by = field(v, "stated_by")?;
+        let by = (text(by, "origin")?, text(by, "grammar")?);
+        if determination.is_empty() || id(&["case", determination, by.0, by.1]) != case_id {
+            self.fails.add("case id", format!("case {case_id}: its id is not its determination's and source's"));
+        }
+        let declared = self.clocks.hold(v, "declared", &mut self.fails)?;
         let usable = self.clocks.hold(v, "usable_from", &mut self.fails)?;
-        if usable < self.clocks.hold(v, "declared", &mut self.fails)? {
-            self.fails.add("case order", format!("case {id}: usable before its declaration"));
+        if usable < declared || field(field(v, "outcome")?, "received")? != field(v, "usable_from")? {
+            self.fails.add("case usable", format!("case {case_id}: usable before its statement, or other than its determination's receipt"));
         }
-        if self.clocks.hold(field(v, "outcome")?, "received", &mut self.fails)? != usable {
-            self.fails.add("case receipt", format!("case {id}: usable from another receipt than its outcome's"));
+        let texts: Vec<&str> = list(v, "texts")?.iter().map(|t| t.as_str().ok_or("a case's text is not an id")).collect::<Result<_, _>>()?;
+        let agrees = agreement(listing, by, &receipt_parts(v, "declared")?, &texts);
+        let held = self.statements.get(&id_at(v, "statement")?);
+        if !held.is_some_and(|s| s.agrees == agrees && s.at == declared) {
+            self.fails.add("case statement", format!("case {case_id}: not the listing's statement in force by its source"));
         }
-        let by = self.sources.of(v)?;
-        id_at(v, "determination")?;
-        for t in field(v, "texts")?.as_array().ok_or("a case's texts are not a list")? {
-            let t = t.as_str().ok_or("a case's text is not an id")?;
-            match self.texts.get(&crate::unhex(t)?) {
-                Some(held) => {
-                    let (late, other) = (held.usable > usable, held.stated_by != by);
-                    if late {
-                        self.fails.add("case text order", format!("case {id}: a text usable after the case"));
-                    }
-                    if other {
-                        self.fails.add("case text source", format!("case {id}: a text another source stated"));
-                    }
-                }
-                None => self.fails.add("case text", format!("case {id}: its text {t} is not in the shard")),
+        let listing_key = digest(&["listing", listing.0, listing.1]);
+        if let Some(earlier) = optional(v, "supersedes")? {
+            if self.cases.get(&crate::unhex(earlier)?) != Some(&listing_key) {
+                self.fails.add("case supersedes", format!("case {case_id}: supersedes no earlier case of its listing"));
             }
         }
-        let supersedes = field(v, "supersedes")?;
-        if !supersedes.is_null() {
-            let prior = supersedes.as_str().ok_or("supersedes is neither null nor an id")?;
-            match self.cases.get(&crate::unhex(prior)?) {
-                Some((prior_listing, prior_usable)) => {
-                    if *prior_listing != listing || *prior_usable > usable {
-                        self.fails.add("case supersedes", format!("case {id}: supersedes another listing's case, or a later one"));
-                    }
-                }
-                None => self.fails.add("case supersedes", format!("case {id}: supersedes a case not before it")),
-            }
-        }
-        if self.cases.insert(crate::unhex(id)?, (listing, usable)).is_some() {
-            self.fails.add("case twice", format!("case {id} twice"));
+        if self.cases.insert(crate::unhex(&case_id)?, listing_key).is_some() {
+            self.fails.add("case twice", format!("case {case_id} is written twice"));
         }
         Ok(())
     }
 
     fn revision(&mut self, v: &Value) -> Result<(), String> {
-        let id = text(v, "id")?;
+        let rid = text(v, "id")?.to_owned();
+        let (before_id, after_id) = (text(v, "before_statement")?, text(v, "after_statement")?);
+        if id(&["revision", before_id, after_id]) != rid || !self.revisions.insert(crate::unhex(&rid)?) {
+            self.fails.add("revision id", format!("revision {rid}: not its statements', or written twice"));
+        }
+        let by = field(v, "stated_by")?;
+        let own = lineage(named(v, "subject")?, (text(by, "origin")?, text(by, "grammar")?));
         let before = self.clocks.hold(v, "before", &mut self.fails)?;
         let after = self.clocks.hold(v, "after", &mut self.fails)?;
         let usable = self.clocks.hold(v, "usable_from", &mut self.fails)?;
-        if after < before || usable != after {
-            self.fails.add("revision order", format!("revision {id}: its receipts are out of order"));
+        let held_before = self.statements.get(&crate::unhex(before_id)?).map(|s| (s.lineage, s.at));
+        let held_after = self.statements.get(&crate::unhex(after_id)?).map(|s| (s.lineage, s.at));
+        if held_before != Some((own, before)) || held_after != Some((own, after)) || before >= after || usable != after {
+            self.fails.add("revision statements", format!("revision {rid}: not two statements of one source in order, usable from the second"));
         }
-        let by = self.sources.of(v)?;
-        for change in field(v, "texts")?.as_array().ok_or("a revision's texts are not a list")? {
-            for side in ["before", "after"] {
-                if let Some(t) = change.get(side).and_then(Value::as_str) {
-                    let other = self.texts.get(&crate::unhex(t)?).map(|held| held.stated_by != by);
-                    match other {
-                        Some(false) => {}
-                        Some(true) => self.fails.add("revision text source", format!("revision {id}: a text another source stated")),
-                        None => self.fails.add("revision text", format!("revision {id}: its text {t} is not in the shard")),
-                    }
-                }
-            }
+        if list(v, "texts")?.is_empty() && list(v, "fields")?.is_empty() {
+            self.fails.add("revision empty", format!("revision {rid}: changes nothing"));
         }
-        self.revisions += 1;
         Ok(())
-    }
-
-    /// Read one of the shard's files through `one`, line by line.
-    fn file(&mut self, kind: &str, one: fn(&mut Checker, &Value) -> Result<(), String>) -> Result<(), String> {
-        let path = self.dir.join(format!("{kind}.jsonl"));
-        each(&path, |v| one(self, v)).map(|_| ())
     }
 }
 
-/// Read the shard in `dir` back whole; what it holds, or the failures by kind.
+/// Read the shard at `dir` back whole and hold it to what it claims; what it read, by kind.
 pub fn check(dir: &Path) -> Result<Value, String> {
-    let manifest: Value = {
-        let path = dir.join("manifest.json");
-        let file = File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        serde_json::from_reader(BufReader::new(file)).map_err(|e| format!("{}: {e}", path.display()))?
-    };
+    let path = dir.join("manifest.json");
+    let file = File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let manifest: Value = serde_json::from_reader(BufReader::new(file)).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut c = Checker::open(dir, &manifest)?;
     c.bodies()?;
-    c.file("texts", Checker::text)?;
     c.file("documents", Checker::document)?;
+    c.file("statements", Checker::statement)?;
     c.file("templates", Checker::template)?;
-    c.file("occurrences", Checker::occurrence)?;
-    c.file("propositions", Checker::proposition)?;
+    c.file("sites", Checker::site)?;
     c.file("choices", Checker::choice)?;
     c.file("cases", Checker::case)?;
     c.file("revisions", Checker::revision)?;
     c.clocks.finish(&mut c.fails);
+    let failures: BTreeMap<&str, Value> =
+        c.fails.kinds.iter().map(|(kind, (n, first))| (*kind, json!({"count": n, "first": first}))).collect();
+    let report = json!({"checked": c.counts, "receipts": c.clocks.seen.len(), "failures": failures});
     if c.fails.count > 0 {
-        let kinds: Vec<String> =
-            c.fails.kinds.iter().map(|(kind, (n, first))| format!("{kind}: {n}, the first: {first}")).collect();
-        return Err(format!("{} failures | {}", c.fails.count, kinds.join(" | ")));
+        return Err(format!("{} failures: {report}", c.fails.count));
     }
-    Ok(json!({
-        "bodies": c.bodies.at.len(),
-        "texts": c.texts.len(),
-        "documents": c.documents,
-        "templates": c.templates.len(),
-        "occurrences": c.occurrences.len(),
-        "propositions": c.claims,
-        "choices": c.versions.len(),
-        "choice_versions": c.choice_versions,
-        "cases": c.cases.len(),
-        "revisions": c.revisions,
-    }))
+    Ok(report)
 }

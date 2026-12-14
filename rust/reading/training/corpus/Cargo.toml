@@ -1,7 +1,7 @@
-# The System One corpus: what the world publishes about the meaning of governing text, harvested
-# from tapes as addressed occurrences and typed propositions, each stating what it establishes,
-# from when, and on what evidence. It reads tapes through `intake`, appends to none, holds no
-# socket, and writes content-addressed shards outside git.
+# The System One corpus: what the world publishes about the meaning of governing text and what it
+# pays, harvested from tapes as statements, sibling templates, sites, narrowed choices, worked
+# examples and amendments, each stating what it establishes and from when. It reads tapes through
+# `intake`, appends to none, holds no socket, and writes content-addressed shards outside git.
 [package]
 name = "corpus"
 version.workspace = true

@@ -20,7 +20,13 @@ use sha2::{Digest as _, Sha256};
 
 use crate::harvest::Served;
 use crate::record::{Document, Page, SourceVersion};
-use crate::{count, hex, id, Shard};
+use crate::{count, hex, id};
+
+/// Where a served version's page bodies and its document are written.
+pub trait Sink {
+    fn body(&mut self, layer: &str, text: &str) -> Result<(), String>;
+    fn document(&mut self, document: &Document) -> Result<(), String>;
+}
 
 /// The extraction identities of `SourceText`'s layers, versioned so a later reading never aliases
 /// an earlier one.
@@ -39,6 +45,22 @@ pub struct Stats {
     pub bytes_not_held: u64,
     /// Versions that did not read, by reason.
     pub unread: BTreeMap<String, u64>,
+}
+
+impl Stats {
+    pub fn absorb(&mut self, other: &Stats) {
+        self.versions += other.versions;
+        self.read += other.read;
+        self.pages += other.pages;
+        for (k, v) in &other.by_extraction {
+            *self.by_extraction.entry(k).or_default() += v;
+        }
+        self.superseding += other.superseding;
+        self.bytes_not_held += other.bytes_not_held;
+        for (k, v) in &other.unread {
+            *self.unread.entry(k.clone()).or_default() += v;
+        }
+    }
 }
 
 fn unread(stats: &mut Stats, why: String) {
@@ -63,7 +85,7 @@ fn held(served: &Served, spool_blobs: &Path, blob_root: &Path) -> Result<Option<
 }
 
 /// Read one served version into a document record and its page bodies.
-pub fn read(served: &Served, spool_blobs: &Path, blob_root: &Path, shard: &mut Shard, stats: &mut Stats) -> Result<(), String> {
+pub fn read(served: &Served, spool_blobs: &Path, blob_root: &Path, sink: &mut impl Sink, stats: &mut Stats) -> Result<(), String> {
     stats.versions += 1;
     if served.supersedes.is_some() {
         stats.superseding += 1;
@@ -128,10 +150,10 @@ pub fn read(served: &Served, spool_blobs: &Path, blob_root: &Path, shard: &mut S
     *stats.by_extraction.entry(extraction).or_default() += 1;
     let mut records = Vec::with_capacity(pages.len());
     for (page, body) in pages {
-        shard.body(&page.layer, &body)?;
+        sink.body(&page.layer, &body)?;
         records.push(page);
     }
-    shard.document(&Document {
+    sink.document(&Document {
         id: id(&["document", &served.source.registry, &served.source.code, &served.digest]),
         version: SourceVersion { source: served.source.clone(), sha256: served.digest.clone() },
         extraction: extraction.to_owned(),
@@ -186,7 +208,7 @@ mod tests {
         std::fs::create_dir_all(spool.join("blobs")).expect("spool blobs");
         std::fs::write(spool.join("blobs").join(&sha), body).expect("body");
         let shard = root.join("shard");
-        let manifest = crate::build(std::slice::from_ref(&spool), &blobs, &shard).expect("build");
+        let manifest = crate::build::build(std::slice::from_ref(&spool), &blobs, &shard, 1, 1).expect("build");
         crate::check::check(&shard).expect("the shard holds what it claims");
         let documents: Vec<serde_json::Value> = std::fs::read_to_string(shard.join("documents.jsonl"))
             .expect("read")
@@ -198,7 +220,7 @@ mod tests {
         assert_eq!(documents[0]["pages"][0]["layer"], sha);
         assert_eq!(documents[0]["supersedes"], "ab".repeat(32));
         assert_eq!(documents[0]["version_tag"], "v2");
-        assert_eq!(manifest["documents"]["read"], 1);
+        assert_eq!(manifest["read"]["documents"]["read"], 1);
         std::fs::remove_dir_all(root).expect("clean");
     }
 }

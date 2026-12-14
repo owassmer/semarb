@@ -29,7 +29,7 @@ use std::path::Path;
 
 use exact::instant::UtcInstant;
 use exact::name::Scoped;
-use exact::num::{Int, Mag, Sign};
+use exact::num::{Int, Mag, PosMag, Q, Sign};
 use exact::schema::{FixBasis, Param, ParamValue};
 use exact::unit::{Denominator, UnitSpec};
 use serde::{Deserialize, Serialize};
@@ -39,7 +39,56 @@ use tape::store::TapeReader;
 use view::Event;
 
 use crate::record::{DeclaredField, Dimension, Frame, Name, Receipt, Stated, Unit, Value};
-use crate::{digest, hex, tokens, Sha};
+use crate::{digest, hex, Sha};
+
+/// A natural number in decimal.
+pub fn decimal(m: &Mag) -> String {
+    let wide = match m {
+        Mag::Small { value } => return value.to_string(),
+        Mag::Wide { .. } => m,
+    };
+    // classified(wire_fact): ten to the nineteenth, the greatest power of ten in 64 bits
+    let base = PosMag::from_u64(10_000_000_000_000_000_000).expect("ten to the nineteenth is not zero");
+    let mut chunks: Vec<u64> = Vec::new();
+    let mut rest = wide.clone();
+    while !rest.is_zero() {
+        let step = rest.div_rem(&base);
+        chunks.push(match step.rem {
+            Mag::Small { value } => value,
+            Mag::Wide { .. } => unreachable!("a remainder below ten to the nineteenth is one word"),
+        });
+        rest = step.quot;
+    }
+    let mut out = String::new();
+    for (i, chunk) in chunks.iter().rev().enumerate() {
+        if i == 0 {
+            out.push_str(&chunk.to_string());
+        } else {
+            // classified(wire_fact): a chunk below ten to the nineteenth is nineteen decimal digits
+            out.push_str(&format!("{chunk:019}"));
+        }
+    }
+    out
+}
+
+/// An exact rational as `n` or `n/d`, in lowest terms.
+pub fn ratio(q: &Q) -> String {
+    match q {
+        Q::Zero => "0".to_owned(),
+        Q::Of { sign, size } => {
+            let prefix = match sign {
+                Sign::Pos => "",
+                Sign::Neg => "-",
+            };
+            let numer = decimal(size.numer().as_mag());
+            if size.denom().is_one() {
+                format!("{prefix}{numer}")
+            } else {
+                format!("{prefix}{numer}/{}", decimal(size.denom().as_mag()))
+            }
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TextParam {
@@ -192,6 +241,10 @@ pub struct Summary {
     pub repeats: BTreeMap<&'static str, u64>,
     /// Frames the fold could not decode, by origin and channel.
     pub decode_errors: BTreeMap<(String, String), u64>,
+    /// Frames we received that the run's declarations do not bind, by origin and channel, with
+    /// what the declarations answered the first of them: neither public nor private is stated, so
+    /// none is read.
+    pub undeclared: BTreeMap<(String, String), (u64, String)>,
     /// Items whose names are not UTF-8.
     pub unnamed: u64,
     /// Parameters and values left aside, by kind.
@@ -212,6 +265,9 @@ impl Summary {
             "uncompared": self.uncompared,
             "decode_errors": self.decode_errors.iter()
                 .map(|((origin, channel), frames)| serde_json::json!({"origin": origin, "channel": channel, "frames": frames}))
+                .collect::<Vec<_>>(),
+            "undeclared": self.undeclared.iter()
+                .map(|((origin, channel), (frames, why))| serde_json::json!({"origin": origin, "channel": channel, "frames": frames, "answer": why}))
                 .collect::<Vec<_>>(),
         })
     }
@@ -263,7 +319,7 @@ fn unit(u: &UnitSpec) -> Option<Unit> {
             Denominator::One => None,
             Denominator::Of { dimension: d } => Some(dimension(d)?),
         },
-        scale: tokens::ratio(&u.scale().to_q()),
+        scale: ratio(&u.scale().to_q()),
     })
 }
 
@@ -291,7 +347,7 @@ fn read_params(params: &[Param], summary: &mut Summary) -> Option<Read> {
                 read.parents.push(parent.clone());
                 Value::Word { text: parent.code }
             }
-            ParamValue::Scalar { value } => Value::Number { exact: tokens::ratio(value) },
+            ParamValue::Scalar { value } => Value::Number { exact: ratio(value) },
             ParamValue::Quantity { quantity } => Value::Word { text: name(quantity.id())?.code },
             ParamValue::Asset { asset } => Value::Word { text: name(asset.id())?.code },
             ParamValue::Flag { value } => Value::Word { text: value.to_string() },
@@ -380,10 +436,44 @@ pub struct Stretch {
     pub until: Option<u64>,
 }
 
+/// How many rolling records a copy of a tape is read for: none where the copy holds its permanent
+/// ledger alone (the rolling market records it leaves out are gaps the reader expects), and every
+/// one where it holds rolling segments, as a tape written before the permanent ledger existed holds
+/// all its records there.
+pub fn rolling(tape_dir: &Path) -> Result<Option<u64>, String> {
+    let segments = tape::store::list_segments(tape_dir).map_err(|e| format!("{}: {e}", tape_dir.display()))?;
+    if segments.is_empty() {
+        Ok(Some(0))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Open a copy of a tape, at a run's `Began` record or at its start, for the rolling records the
+/// copy holds (`rolling`).
+fn open(tape_dir: &Path, began: Option<u64>) -> Result<TapeReader, String> {
+    let opened = match (began, rolling(tape_dir)?) {
+        (Some(b), Some(limit)) => TapeReader::open_at_run_with_rolling_limit(tape_dir, tape::record::Seq(b), limit),
+        (Some(b), None) => TapeReader::open_at_run(tape_dir, tape::record::Seq(b)),
+        (None, Some(limit)) => TapeReader::open_with_rolling_limit(tape_dir, limit),
+        (None, None) => TapeReader::open(tape_dir),
+    };
+    opened.map_err(|e| format!("open tape: {e}"))
+}
+
+/// What the run's declarations state of a frame.
+enum Visibility {
+    /// Public, read by the reader the named channel grammar binds.
+    Public(String),
+    /// Private, or a frame we sent.
+    Private,
+    /// Bound by no declaration of the run, with what the declarations answered.
+    Undeclared(String),
+}
+
 /// The seq of every run's `Began` record, in order, read without folding.
 pub fn runs(tape_dir: &Path) -> Result<Vec<u64>, String> {
-    let mut reader =
-        TapeReader::open_with_rolling_limit(tape_dir, 0).map_err(|e| format!("open tape: {e}"))?;
+    let mut reader = open(tape_dir, None)?;
     let mut out = Vec::new();
     while let Some(env) = reader.read_next().map_err(|e| format!("read tape: {e}"))? {
         if matches!(env.record, TapeRecord::Began { .. }) {
@@ -403,11 +493,7 @@ pub fn harvest_stretch(
     stretch: &Stretch,
     mut each: impl FnMut(Keyed) -> Result<(), String>,
 ) -> Result<Summary, String> {
-    let mut reader = match stretch.began {
-        Some(began) => TapeReader::open_at_run_with_rolling_limit(tape_dir, tape::record::Seq(began), 0),
-        None => TapeReader::open_with_rolling_limit(tape_dir, 0),
-    }
-    .map_err(|e| format!("open tape: {e}"))?;
+    let mut reader = open(tape_dir, stretch.began)?;
     reader.set_blob_dir(blob_dir.to_path_buf());
     let mut fold = intake::Fold::with_blob_store(reader.blob_store());
     let mut summary = Summary::default();
@@ -426,28 +512,39 @@ pub fn harvest_stretch(
         }
         let framed = if let TapeRecord::Frame { origin, channel, direction, kind, payload, .. } = &env.record {
             let codecs = fold.codecs();
-            let public = *direction == Direction::In
-                && codecs.broadcast(origin, channel, *kind, payload).map_err(|e| format!("{origin} {channel}: {e}"))?;
-            let grammar = if public {
-                let (grammar, _) = codecs.binding(origin, channel).map_err(|e| format!("{origin} {channel}: {e}"))?;
-                Some(grammar.to_owned())
+            let visibility = if *direction == Direction::In {
+                match codecs.broadcast(origin, channel, *kind, payload) {
+                    Ok(true) => match codecs.binding(origin, channel) {
+                        Ok((grammar, _)) => Visibility::Public(grammar.to_owned()),
+                        Err(e) => Visibility::Undeclared(e.to_string()),
+                    },
+                    Ok(false) => Visibility::Private,
+                    Err(e) => Visibility::Undeclared(e.to_string()),
+                }
             } else {
-                None
+                Visibility::Private
             };
-            Some((origin.clone(), channel.clone(), grammar))
+            Some((origin.clone(), channel.clone(), visibility))
         } else {
             None
         };
         let outcome = fold.take_projected(&env, |_| false);
         summary.through = Some(received.clone());
-        let Some((origin, channel, grammar)) = framed else { continue };
+        let Some((origin, channel, visibility)) = framed else { continue };
         summary.frames += 1;
         if outcome.decode_error.is_some() {
             *summary.decode_errors.entry((origin.clone(), channel.clone())).or_default() += 1;
         }
-        let Some(grammar) = grammar else {
-            summary.private_frames += 1;
-            continue;
+        let grammar = match visibility {
+            Visibility::Public(grammar) => grammar,
+            Visibility::Private => {
+                summary.private_frames += 1;
+                continue;
+            }
+            Visibility::Undeclared(why) => {
+                summary.undeclared.entry((origin, channel)).or_insert((0, why)).0 += 1;
+                continue;
+            }
         };
         let frame = Frame { origin, channel, grammar };
         for event in &outcome.events {
@@ -499,6 +596,9 @@ impl Summary {
         for (k, v) in other.decode_errors {
             *self.decode_errors.entry(k).or_default() += v;
         }
+        for (k, (frames, why)) in other.undeclared {
+            self.undeclared.entry(k).or_insert((0, why)).0 += frames;
+        }
         self.unnamed += other.unnamed;
         for (k, v) in other.uncompared {
             *self.uncompared.entry(k).or_default() += v;
@@ -527,7 +627,7 @@ fn read_event(event: &Event, received: &Receipt, frame: &Frame, summary: &mut Su
                     Sign::Pos => "+".to_owned(),
                     Sign::Neg => "-".to_owned(),
                 },
-                ratio: tokens::ratio(&leg.ratio.to_q()),
+                ratio: ratio(&leg.ratio.to_q()),
             });
         }
         Item::Declared(Declared {
@@ -563,7 +663,7 @@ fn read_event(event: &Event, received: &Receipt, frame: &Frame, summary: &mut Su
         Item::Determined(Determined {
             listing,
             label: label.clone(),
-            payout: tokens::ratio(value),
+            payout: ratio(value),
             unit,
             basis: basis.map(|b| {
                 match b {
@@ -576,7 +676,7 @@ fn read_event(event: &Event, received: &Receipt, frame: &Frame, summary: &mut Su
             preliminary: *preliminary,
             stated_underlying: stated_underlying.as_ref().map(|s| Stated {
                 text: s.text.clone(),
-                exact: s.value.as_ref().map(tokens::ratio),
+                exact: s.value.as_ref().map(ratio),
             }),
             received: received.clone(),
             frame: frame.clone(),
@@ -631,7 +731,7 @@ fn read_event(event: &Event, received: &Receipt, frame: &Frame, summary: &mut Su
             party,
             quantity,
             series: stream_label.clone(),
-            value: tokens::ratio(value),
+            value: ratio(value),
             unit,
             revision: None,
             published_at: None,
@@ -650,7 +750,7 @@ fn read_event(event: &Event, received: &Receipt, frame: &Frame, summary: &mut Su
             party,
             quantity,
             series: period.clone(),
-            value: tokens::ratio(value),
+            value: ratio(value),
             unit,
             revision: Some(*revision_seq),
             published_at: published_at.as_ref().and_then(instant),

@@ -26,7 +26,8 @@ use crate::{hex, Out, Sha};
 /// The spool format `write` and `write_items` write and every reader requires.
 pub const FORMAT: u64 = 3;
 
-fn manifest(dir: &Path) -> Result<serde_json::Value, String> {
+/// A spool's manifest, held to the spool format this crate reads.
+pub(crate) fn manifest(dir: &Path) -> Result<serde_json::Value, String> {
     let path = dir.join("manifest.json");
     let file = File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let manifest: serde_json::Value =
@@ -49,6 +50,12 @@ struct Line {
     subject: String,
     content: String,
     item: Item,
+}
+
+/// A spool line's item and its repeat keys: the subject's and the content's.
+pub fn parse_line(line: &str) -> Result<(Item, Sha, Sha), String> {
+    let Line { subject, content, item } = serde_json::from_str(line).map_err(|e| e.to_string())?;
+    Ok((item, crate::unhex(&subject)?, crate::unhex(&content)?))
 }
 
 /// A line of a run's part file: `<kind> <subject> <content> <cut_ns>\t<item>`, so a merge reads the
@@ -413,4 +420,31 @@ pub fn merged(
 pub fn read(dir: &Path, mut each: impl FnMut(Item) -> Result<(), String>) -> Result<serde_json::Value, String> {
     let (manifests, _) = merged(&[dir.to_path_buf()], |item, _| each(item))?;
     manifests.into_iter().next().ok_or_else(|| format!("{}: no manifest read", dir.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::harvest::{Finalized, Item};
+    use crate::record::{Frame, Name, Receipt};
+
+    fn item(tape: &str, seq: u64, cut_ns: u64, wall_ns: u64) -> Item {
+        Item::Finalized(Finalized {
+            listing: Name { registry: "kalshi market".to_owned(), code: "KXS-1".to_owned() },
+            received: Receipt { cut_ns, tape: tape.to_owned(), seq, wall_ns },
+            frame: Frame { origin: "kalshi".to_owned(), channel: "ws/v2".to_owned(), grammar: "ws/v2".to_owned() },
+        })
+    }
+
+    #[test]
+    fn a_spool_refuses_items_off_its_tape_or_its_cut_clock() {
+        let root = std::env::temp_dir().join(format!("corpus-spool-order-{}", std::process::id()));
+        if root.exists() {
+            std::fs::remove_dir_all(&root).expect("clear");
+        }
+        assert!(super::write_items(&[item("t", 1, 10, 10), item("u", 2, 20, 20)], "t", &root.join("a")).is_err());
+        assert!(super::write_items(&[item("t", 1, 10, 10), item("t", 2, 5, 5)], "t", &root.join("b")).is_err());
+        assert!(super::write_items(&[item("t", 1, 10, 12)], "t", &root.join("c")).is_err());
+        assert!(super::write_items(&[item("t", 1, 10, 10), item("t", 2, 20, 15)], "t", &root.join("d")).is_ok());
+        std::fs::remove_dir_all(root).expect("clean");
+    }
 }
