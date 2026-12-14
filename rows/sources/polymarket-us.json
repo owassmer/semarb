@@ -6,6 +6,9 @@
     "rest/activities": "polymarket-us.activities",
     "rest/events": "polymarket-us.events_or_markets",
     "rest/events_open": "polymarket-us.events_or_markets",
+    "rest/events_spreads": "polymarket-us.events_or_markets",
+    "rest/events_totals": "polymarket-us.events_or_markets",
+    "rest/events_props": "polymarket-us.events_or_markets",
     "rest/events_closed": "polymarket-us.events_or_markets",
     "rest/markets": "polymarket-us.events_or_markets",
     "rest/book": "polymarket-us.book",
@@ -22,6 +25,9 @@
     "frames": [
       "rest/events_closed",
       "rest/events_open",
+      "rest/events_spreads",
+      "rest/events_totals",
+      "rest/events_props",
       "rest/incentives",
       "rest/markets"
     ],
@@ -587,6 +593,13 @@
       "effective_until": null,
       "provenance": [
         {
+          "doc_key": "pmus_events_openapi",
+          "sha256": "b7e3aa1277b9bd7454392a57e1399847000a2143100dc598cf15d81ea616588b",
+          "file": "sources/b7e3aa1277b9bd7454392a57e1399847000a2143100dc598cf15d81ea616588b.json",
+          "from": "\"name\": \"marketTypes\",",
+          "through": "\"description\": \"Filter by market types\","
+        },
+        {
           "doc_key": "pmus_ws_markets",
           "sha256": "e320f5338459a8508ed33c90c035d65eb8c9c22b258e9a96090b9473dbc231a0",
           "file": "sources/e320f5338459a8508ed33c90c035d65eb8c9c22b258e9a96090b9473dbc231a0.md",
@@ -603,7 +616,7 @@
         {"doc_key": "pmus_rfqs_openapi", "sha256": "1fc9a29648d8b601e2a688381f94a283092112d4aedca457817df2f7d8f98619", "file": "sources/1fc9a29648d8b601e2a688381f94a283092112d4aedca457817df2f7d8f98619.json", "from": "\"operationId\": \"RFQAPI_GetRFQs\",", "through": "\"RFQ_STATUS_OPEN\","},
         {"doc_key": "pmus_combos_guide", "sha256": "8f76a7ccb13f1545e5119233efccbb3803ac46a4d0cd4cf398a9306cab13ac8b", "file": "sources/8f76a7ccb13f1545e5119233efccbb3803ac46a4d0cd4cf398a9306cab13ac8b.md", "from": "Load open RFQs with `GetRFQs { status: RFQ_STATUS_OPEN }`.", "through": "Load open RFQs with `GetRFQs { status: RFQ_STATUS_OPEN }`."}
       ],
-      "why": "Complete declarative Polymarket US REST discovery (open/closed events, incentives, balances, orders, positions, genesis activities), 4-shard diff-chunked /v1/ws/markets (<=100 slugs/sub), and authenticated /v1/ws/private.",
+      "why": "Complete declarative Polymarket US REST discovery (open/closed events, incentives, balances, orders, positions, genesis activities), 4-shard diff-chunked /v1/ws/markets (<=100 slugs/sub), and authenticated /v1/ws/private. GET /v1/events nests only an event's primary markets: it states marketCounts.numSpreadsAndTotalsMarkets and nests none of them, and it nests one market type alone when asked for it (marketTypes, an exploded array of strings in the events OpenAPI). So the open events are walked four times: as they come (the primary markets), for their spreads, for their totals and for their props, each market declared under the event that nests it. The first three subscribe the books of what they nest. The props walk subscribes none: no props market has an incentive program, and a props book is subscribed when something prices it.",
       "scope": {
         "role": null,
         "when": []
@@ -661,6 +674,47 @@
             "extract_governing_urls": true,
             "dedup_unchanged": true,
             "extract_symbols": { "kind": "nested_event_markets", "events_field": "events", "markets_field": "markets", "symbol_field": "slug" }
+          },
+          {
+            "channel": "rest/events_spreads",
+            "path": "/v1/events?active=true&closed=false&marketTypes=spreads",
+            "host_kind": "public",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "live_discovery",
+            "pagination": { "kind": "offset", "limit": 100, "array_field": "events", "full_walk_once": false },
+            "every_n_cycles": 1,
+            "phase_offset": 0,
+            "extract_governing_urls": true,
+            "dedup_unchanged": true,
+            "extract_symbols": { "kind": "nested_event_markets", "events_field": "events", "markets_field": "markets", "symbol_field": "slug" }
+          },
+          {
+            "channel": "rest/events_totals",
+            "path": "/v1/events?active=true&closed=false&marketTypes=totals",
+            "host_kind": "public",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "live_discovery",
+            "pagination": { "kind": "offset", "limit": 100, "array_field": "events", "full_walk_once": false },
+            "every_n_cycles": 1,
+            "phase_offset": 0,
+            "extract_governing_urls": true,
+            "dedup_unchanged": true,
+            "extract_symbols": { "kind": "nested_event_markets", "events_field": "events", "markets_field": "markets", "symbol_field": "slug" }
+          },
+          {
+            "channel": "rest/events_props",
+            "path": "/v1/events?active=true&closed=false&marketTypes=props",
+            "host_kind": "public",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "live_discovery",
+            "pagination": { "kind": "offset", "limit": 100, "array_field": "events", "full_walk_once": false },
+            "every_n_cycles": 1,
+            "phase_offset": 0,
+            "extract_governing_urls": true,
+            "dedup_unchanged": true
           },
           {
             "channel": "rest/activities",
