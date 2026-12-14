@@ -2,11 +2,47 @@
 //! evidence is never manufactured by an order-book experiment.
 use super::*;
 use exact::name::Scoped;
+use exact::num::{Cmp, Q};
+
+/// How much of an order filled, decided exactly on the quantities; only a part carries a float,
+/// the fraction the model reads.
+#[derive(Clone, Copy)]
+enum Filled {
+    Nothing,
+    Part(f32),
+    Whole,
+}
+impl Filled {
+    /// `filled` of an order for `quantity`, refused when it lies outside the order.
+    fn of(filled: &Q, quantity: &Q) -> Result<Filled, String> {
+        if filled.is_zero() {
+            return Ok(Filled::Nothing);
+        }
+        let Q::Of { sign, size } = quantity else {
+            return Err("a fill of an order for no quantity".into());
+        };
+        let ratio = filled.over(*sign, size);
+        match (ratio.is_positive(), ratio.compare(&Q::one())) {
+            (true, Cmp::Less) => Ok(Filled::Part(value(&ratio)?)),
+            (true, Cmp::Equal) => Ok(Filled::Whole),
+            (true, Cmp::Greater) | (false, Cmp::Less | Cmp::Equal | Cmp::Greater) => {
+                Err("a fill outside its order's quantity".into())
+            }
+        }
+    }
+    fn fraction(self) -> f32 {
+        match self {
+            Filled::Nothing => 0.,
+            Filled::Part(fraction) => fraction,
+            Filled::Whole => 1.,
+        }
+    }
+}
 
 pub(super) struct Experiment {
     action: Arc<Action>,
     observation: Arc<Observation>,
-    fraction: Option<f32>,
+    filled: Option<Filled>,
     reference: BTreeMap<u64, f32>,
     // Only evaluation retains predictions; no autodiff graphs across cuts.
     predictions: BTreeMap<u64, Vec<Estimate>>,
@@ -79,7 +115,7 @@ impl Run {
                 let mut case = Experiment {
                     action,
                     observation: observations[&key].clone(),
-                    fraction: None,
+                    filled: None,
                     reference: BTreeMap::new(),
                     predictions: BTreeMap::new(),
                 };
@@ -156,7 +192,7 @@ impl Run {
                     .get_mut(&row.action)
                     .ok_or("unregistered fill observation")?;
                 if row.censored {
-                    case.fraction = None;
+                    case.filled = None;
                     self.report.censored_paths += 1;
                     return Ok(());
                 }
@@ -165,14 +201,9 @@ impl Run {
                 }
                 let debit = case.pending(h, Measure::Entry, 7);
                 let p = case.pending(h, Measure::Fill, 0);
-                let fraction = if filled.is_zero() {
-                    0.
-                } else if filled == case.action.quantity {
-                    1.
-                } else {
-                    value(&filled)? / value(&case.action.quantity)?
-                };
-                case.fraction = Some(fraction);
+                let of_order = Filled::of(&filled, &case.action.quantity)?;
+                let fraction = of_order.fraction();
+                case.filled = Some(of_order);
                 self.reveal(debit, seq, cash.as_ref().map(value).transpose()?)?;
                 if self.previous.is_some_and(|c| seq <= c) {
                     return Ok(());
@@ -197,13 +228,17 @@ impl Run {
                 let case = self.active.get(&row.action).ok_or("unregistered markout")?;
                 let b = case.pending(h, Measure::Bid, 1);
                 let a = case.pending(h, Measure::Ask, 2);
-                let conditional = case.fraction.map(|fraction| {
-                    let slots = if fraction == 0. { [3, 5] } else { [4, 6] };
+                let conditional = case.filled.map(|of_order| {
+                    let fraction = of_order.fraction();
+                    let slots = match of_order {
+                        Filled::Nothing => [3, 5],
+                        Filled::Part(_) | Filled::Whole => [4, 6],
+                    };
                     let mut given_bid = case.pending(h, Measure::BidGiven { fraction }, slots[0]);
                     let mut given_ask = case.pending(h, Measure::AskGiven { fraction }, slots[1]);
                     // The response at an intermediate realized fraction was not separately
                     // published. It can supervise training but is not a prospective score.
-                    if fraction > 0. && fraction < 1. {
+                    if let Filled::Part(_) = of_order {
                         given_bid.estimate = None;
                         given_ask.estimate = None;
                     }
