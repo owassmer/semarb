@@ -38,6 +38,18 @@ pub(crate) fn manifest(dir: &Path) -> Result<serde_json::Value, String> {
     Ok(manifest)
 }
 
+/// The digest and the line count of the prefix of `events.jsonl` a spool's manifest seals: what a
+/// reader reads, whatever a follower has appended since.
+pub(crate) fn sealed(dir: &Path, manifest: &serde_json::Value) -> Result<(String, u64), String> {
+    let events = manifest.get("files").and_then(|f| f.get("events"));
+    let digest = events.and_then(|e| e.get("sha256")).and_then(serde_json::Value::as_str);
+    let lines = events.and_then(|e| e.get("lines")).and_then(serde_json::Value::as_u64);
+    match (digest, lines) {
+        (Some(digest), Some(lines)) => Ok((digest.to_owned(), lines)),
+        (None, _) | (_, None) => Err(format!("{}: the manifest seals no prefix of its events", dir.display())),
+    }
+}
+
 /// Whether `next` may follow `previous` on one tape: no earlier on the tape, no earlier on its cut
 /// clock, and cut no earlier than it was stamped.
 fn follows(previous: &Receipt, next: &Receipt) -> bool {
@@ -288,6 +300,7 @@ struct Lane {
     reader: BufReader<File>,
     hash: Sha256,
     stated: String,
+    sealed_lines: u64,
     lines: u64,
     /// The next item, with its subject key and content key.
     head: Option<(Item, Sha, Sha)>,
@@ -298,13 +311,7 @@ struct Lane {
 impl Lane {
     fn open(dir: &Path) -> Result<(Lane, serde_json::Value), String> {
         let manifest = manifest(dir)?;
-        let stated = manifest
-            .get("files")
-            .and_then(|f| f.get("events"))
-            .and_then(|e| e.get("sha256"))
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| format!("{}: the manifest states no digest of its events", dir.display()))?
-            .to_owned();
+        let (stated, sealed_lines) = sealed(dir, &manifest)?;
         let tape = manifest
             .get("tape")
             .and_then(serde_json::Value::as_str)
@@ -318,6 +325,7 @@ impl Lane {
             reader: BufReader::new(file),
             hash: Sha256::new(),
             stated,
+            sealed_lines,
             lines: 0,
             head: None,
             last: None,
@@ -332,14 +340,16 @@ impl Lane {
         if self.done {
             return Ok(());
         }
-        let mut line = String::new();
-        let read = self.reader.read_line(&mut line).map_err(|e| format!("{}: {e}", self.path.display()))?;
-        if read == 0 {
+        if self.lines == self.sealed_lines {
             self.done = true;
             if hex(&std::mem::take(&mut self.hash).finalize()) != self.stated {
                 return Err(format!("{}: its bytes differ from the digest its manifest states", self.path.display()));
             }
             return Ok(());
+        }
+        let mut line = String::new();
+        if self.reader.read_line(&mut line).map_err(|e| format!("{}: {e}", self.path.display()))? == 0 {
+            return Err(format!("{}: fewer lines than its manifest seals", self.path.display()));
         }
         self.lines += 1;
         self.hash.update(line.as_bytes());
@@ -422,6 +432,163 @@ pub fn read(dir: &Path, mut each: impl FnMut(Item) -> Result<(), String>) -> Res
     manifests.into_iter().next().ok_or_else(|| format!("{}: no manifest read", dir.display()))
 }
 
+/// Write a spool's manifest whole and in place of the last: to a new file, then renamed.
+fn seal_manifest(out: &Path, manifest: &serde_json::Value) -> Result<(), String> {
+    let path = out.join("manifest.json");
+    let staged = out.join("manifest.json.staged");
+    let bytes = serde_json::to_vec_pretty(manifest).map_err(|e| e.to_string())?;
+    std::fs::write(&staged, bytes).map_err(|e| format!("{}: {e}", staged.display()))?;
+    std::fs::rename(&staged, &path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// A follower's spool: the prefix it has sealed, and what it appends after.
+struct Following {
+    writer: BufWriter<File>,
+    hash: Sha256,
+    lines: u64,
+    bytes: u64,
+    /// The last receipt a spool sealed before this follower started: nothing through it is
+    /// written again.
+    resumed_through: Option<Receipt>,
+}
+
+fn open_append(path: &Path) -> Result<File, String> {
+    std::fs::OpenOptions::new().create(true).append(true).open(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+impl Following {
+    /// Open a spool to follow: a new one, or one this decoder sealed before, cut back to its
+    /// sealed prefix.
+    fn open(out: &Path, tape_id: &str, decoder: &crate::record::Generator) -> Result<Following, String> {
+        let events = out.join("events.jsonl");
+        let mut follow = Following {
+            writer: BufWriter::new(open_append(&events)?),
+            hash: Sha256::new(),
+            lines: 0,
+            bytes: 0,
+            resumed_through: None,
+        };
+        if !out.join("manifest.json").exists() {
+            return Ok(follow);
+        }
+        let manifest = manifest(out)?;
+        if manifest.get("tape").and_then(serde_json::Value::as_str) != Some(tape_id) {
+            return Err(format!("{}: a spool of another tape", out.display()));
+        }
+        let sealed_by = manifest.get("decoder").and_then(|d| d.get("binary_sha256")).and_then(serde_json::Value::as_str);
+        if sealed_by != Some(decoder.binary_sha256.as_str()) {
+            return Err(format!("{}: a spool another decoder wrote; a new decoder makes a new spool", out.display()));
+        }
+        let (stated, lines) = sealed(out, &manifest)?;
+        let bytes = manifest
+            .get("files")
+            .and_then(|f| f.get("events"))
+            .and_then(|e| e.get("bytes"))
+            .and_then(serde_json::Value::as_u64)
+            .ok_or("a sealed prefix of no length")?;
+        let file = std::fs::OpenOptions::new().write(true).open(&events).map_err(|e| format!("{}: {e}", events.display()))?;
+        file.set_len(bytes).map_err(|e| format!("{}: {e}", events.display()))?;
+        let mut prefix = BufReader::new(File::open(&events).map_err(|e| format!("{}: {e}", events.display()))?);
+        std::io::copy(&mut prefix, &mut follow.hash).map_err(|e| format!("{}: {e}", events.display()))?;
+        if hex(&follow.hash.clone().finalize()) != stated {
+            return Err(format!("{}: its sealed prefix differs from its digest", events.display()));
+        }
+        follow.lines = lines;
+        follow.bytes = bytes;
+        follow.writer = BufWriter::new(open_append(&events)?);
+        follow.resumed_through = manifest
+            .get("through")
+            .filter(|v| !v.is_null())
+            .cloned()
+            .map(serde_json::from_value::<Receipt>)
+            .transpose()
+            .map_err(|e| format!("{}: {e}", out.display()))?;
+        Ok(follow)
+    }
+
+    fn put(&mut self, line: &[u8]) -> Result<(), String> {
+        self.writer.write_all(line).map_err(|e| format!("events.jsonl: {e}"))?;
+        self.hash.update(line);
+        self.lines += 1;
+        self.bytes += crate::count(line.len());
+        Ok(())
+    }
+}
+
+/// Follow a tape as it is written (`harvest::harvest_follow`): append each new public item to the
+/// spool's `events.jsonl` as the tape is folded, and each time the tape has been read to its end,
+/// seal the prefix written so far in `manifest.json` (its digest, lines and bytes, and the first
+/// and last receipt read), then wait `wait` and read on, for `rounds` ends where it is given and
+/// for as long as the tape is written where it is not. A reader of the spool reads its sealed
+/// prefix alone. A follower started on a spool the same decoder sealed before folds the tape again
+/// from its first record, writing nothing through the sealed receipt, and appends after it.
+pub fn follow(
+    tape_dir: &Path,
+    blob_dir: &Path,
+    tape_id: &str,
+    out: &Path,
+    wait: std::time::Duration,
+    rounds: Option<u64>,
+) -> Result<serde_json::Value, String> {
+    let blobs = out.join("blobs");
+    std::fs::create_dir_all(&blobs).map_err(|e| format!("{}: {e}", blobs.display()))?;
+    let decoder = crate::generator("corpus")?;
+    let spool = std::cell::RefCell::new(Following::open(out, tape_id, &decoder)?);
+    let mut ends: u64 = 0;
+    let mut last: Option<serde_json::Value> = None;
+    harvest::harvest_follow(
+        tape_dir,
+        blob_dir,
+        tape_id,
+        |keyed| {
+            let mut spool = spool.borrow_mut();
+            let at = keyed.harvested.item.received();
+            if spool.resumed_through.as_ref().is_some_and(|through| at.tape == through.tape && at.seq <= through.seq) {
+                return Ok(());
+            }
+            if let (Some(bytes), Item::Served(served)) = (&keyed.harvested.body, &keyed.harvested.item) {
+                if let Some(sha) = &served.inline_body {
+                    let path = blobs.join(sha);
+                    if !path.exists() {
+                        std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+                    }
+                }
+            }
+            let item = serde_json::to_vec(&keyed.harvested.item).map_err(|e| e.to_string())?;
+            spool.put(&spool_line(&hex(&keyed.subject), &hex(&keyed.content), &item))
+        },
+        |summary| {
+            let mut spool = spool.borrow_mut();
+            spool.writer.flush().map_err(|e| format!("events.jsonl: {e}"))?;
+            let manifest = serde_json::json!({
+                "spool": FORMAT,
+                "tape": tape_id,
+                "blob_store": blob_dir.display().to_string(),
+                "from": summary.from,
+                "through": summary.through,
+                "decoder": decoder,
+                "harvest": summary.report(),
+                "following": {"reads_on_after_seconds": wait.as_secs()},
+                "files": { "events": {
+                    "path": "events.jsonl",
+                    "sha256": hex(&spool.hash.clone().finalize()),
+                    "lines": spool.lines,
+                    "bytes": spool.bytes,
+                } },
+            });
+            seal_manifest(out, &manifest)?;
+            last = Some(manifest);
+            ends += 1;
+            if rounds.is_some_and(|r| ends >= r) {
+                return Ok(false);
+            }
+            std::thread::sleep(wait);
+            Ok(true)
+        },
+    )?;
+    last.ok_or_else(|| "a follower that never read to the tape's end".to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use crate::harvest::{Finalized, Item};
@@ -445,6 +612,41 @@ mod tests {
         assert!(super::write_items(&[item("t", 1, 10, 10), item("t", 2, 5, 5)], "t", &root.join("b")).is_err());
         assert!(super::write_items(&[item("t", 1, 10, 12)], "t", &root.join("c")).is_err());
         assert!(super::write_items(&[item("t", 1, 10, 10), item("t", 2, 20, 15)], "t", &root.join("d")).is_ok());
+        std::fs::remove_dir_all(root).expect("clean");
+    }
+
+    fn began(run_id: u64) -> tape::record::Record {
+        tape::record::Record::Began { run_id, monotonic_clock: "test".to_owned(), binary_sha256: [0; 32] }
+    }
+
+    #[test]
+    fn a_follower_seals_what_it_read_and_resumes_from_its_seal_reading_on() {
+        let root = std::env::temp_dir().join(format!("corpus-follow-{}", std::process::id()));
+        if root.exists() {
+            std::fs::remove_dir_all(&root).expect("clear");
+        }
+        let (tape_dir, blobs, out) = (root.join("tape"), root.join("blobs"), root.join("spool"));
+        std::fs::create_dir_all(&blobs).expect("blobs");
+        let writer = tape::store::TapeWriter::open(&tape_dir, tape::store::TapeConfig::unbounded()).expect("tape");
+        writer.append(began(1)).expect("append");
+        writer.close("first").expect("close");
+        let first = super::follow(&tape_dir, &blobs, "t", &out, std::time::Duration::ZERO, Some(1)).expect("follow");
+        let through = |m: &serde_json::Value| m["through"]["seq"].as_u64().expect("through");
+        let sealed_through = through(&first);
+        assert_eq!(first["files"]["events"]["lines"], 0);
+        std::fs::write(out.join("events.jsonl"), "an unsealed tail\n").expect("tail");
+        let writer = tape::store::TapeWriter::open(&tape_dir, tape::store::TapeConfig::unbounded()).expect("reopen");
+        writer.append(began(2)).expect("append");
+        writer.close("second").expect("close");
+        let second = super::follow(&tape_dir, &blobs, "t", &out, std::time::Duration::ZERO, Some(1)).expect("resume");
+        assert!(through(&second) > sealed_through, "the follower reads on past its seal");
+        assert_eq!(second["files"]["events"]["bytes"], 0);
+        assert_eq!(std::fs::metadata(out.join("events.jsonl")).expect("events").len(), 0, "the unsealed tail is cut back");
+        let mut manifest = second;
+        manifest["decoder"]["binary_sha256"] = serde_json::Value::from("0".repeat(64));
+        std::fs::write(out.join("manifest.json"), serde_json::to_vec(&manifest).expect("json")).expect("manifest");
+        let refused = super::follow(&tape_dir, &blobs, "t", &out, std::time::Duration::ZERO, Some(1)).expect_err("another decoder");
+        assert!(refused.split("; ").any(|part| part == "a new decoder makes a new spool"), "{refused}");
         std::fs::remove_dir_all(root).expect("clean");
     }
 }

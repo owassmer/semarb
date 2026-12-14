@@ -164,24 +164,19 @@ fn pool<T: Send>(n: usize, workers: usize, job: impl Fn(usize) -> Result<T, Stri
     results.into_iter().enumerate().map(|(i, r)| r.ok_or_else(|| format!("job {i} never ran"))).collect()
 }
 
-/// A spool's events, line by line, held to the digest its manifest states once read whole.
+/// A spool's events, line by line: the prefix its manifest seals, held to the digest it states.
 fn lines(dir: &Path, manifest: &serde_json::Value, mut each: impl FnMut(&str) -> Result<(), String>) -> Result<u64, String> {
-    let stated = manifest
-        .get("files")
-        .and_then(|f| f.get("events"))
-        .and_then(|e| e.get("sha256"))
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| format!("{}: the manifest states no digest of its events", dir.display()))?;
+    let (stated, sealed_lines) = spool::sealed(dir, manifest)?;
     let path = dir.join("events.jsonl");
     let file = File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut reader = BufReader::new(file);
     let mut hash = Sha256::new();
     let mut line = String::new();
     let mut n = 0;
-    loop {
+    while n < sealed_lines {
         line.clear();
         if reader.read_line(&mut line).map_err(|e| format!("{}: {e}", path.display()))? == 0 {
-            break;
+            return Err(format!("{}: fewer lines than its manifest seals", path.display()));
         }
         hash.update(line.as_bytes());
         n += 1;

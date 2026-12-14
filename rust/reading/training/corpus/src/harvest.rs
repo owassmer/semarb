@@ -483,35 +483,38 @@ pub fn runs(tape_dir: &Path) -> Result<Vec<u64>, String> {
     Ok(out)
 }
 
-/// Fold one stretch of the tape's permanent ledger, reading governing bodies from the
-/// content-addressed store at `blob_dir`, and hand every public item new within the stretch to
-/// `each`, keyed.
-pub fn harvest_stretch(
-    tape_dir: &Path,
-    blob_dir: &Path,
-    tape_id: &str,
-    stretch: &Stretch,
-    mut each: impl FnMut(Keyed) -> Result<(), String>,
-) -> Result<Summary, String> {
-    let mut reader = open(tape_dir, stretch.began)?;
-    reader.set_blob_dir(blob_dir.to_path_buf());
-    let mut fold = intake::Fold::with_blob_store(reader.blob_store());
-    let mut summary = Summary::default();
-    let mut last: HashMap<Sha, Sha> = HashMap::new();
-    let mut clock: u64 = 0;
-    while let Some(env) = reader.read_next().map_err(|e| format!("read tape: {e}"))? {
-        if stretch.until.is_some_and(|until| env.seq.0 >= until) {
-            break;
+/// One fold over a tape: what it has read, the receipt clock, and each subject's last content.
+struct Harvester {
+    tape_id: String,
+    fold: intake::Fold,
+    summary: Summary,
+    last: HashMap<Sha, Sha>,
+    clock: u64,
+}
+
+impl Harvester {
+    fn open(reader: &TapeReader, tape_id: &str) -> Harvester {
+        Harvester {
+            tape_id: tape_id.to_owned(),
+            fold: intake::Fold::with_blob_store(reader.blob_store()),
+            summary: Summary::default(),
+            last: HashMap::new(),
+            clock: 0,
         }
+    }
+
+    /// Fold one record and hand every public item it makes, new to its subject, to `each`.
+    fn read(&mut self, env: &tape::record::Envelope, each: &mut impl FnMut(Keyed) -> Result<(), String>) -> Result<(), String> {
+        let summary = &mut self.summary;
         summary.records += 1;
-        clock = clock.max(env.stamp.wall_ns);
-        let received =
-            Receipt { cut_ns: clock, tape: tape_id.to_owned(), seq: env.seq.0, wall_ns: env.stamp.wall_ns };
+        self.clock = self.clock.max(env.stamp.wall_ns);
+        let received = Receipt { cut_ns: self.clock, tape: self.tape_id.clone(), seq: env.seq.0, wall_ns: env.stamp.wall_ns };
+        summary.clock = self.clock;
         if summary.from.is_none() {
             summary.from = Some(received.clone());
         }
         let framed = if let TapeRecord::Frame { origin, channel, direction, kind, payload, .. } = &env.record {
-            let codecs = fold.codecs();
+            let codecs = self.fold.codecs();
             let visibility = if *direction == Direction::In {
                 match codecs.broadcast(origin, channel, *kind, payload) {
                     Ok(true) => match codecs.binding(origin, channel) {
@@ -528,9 +531,9 @@ pub fn harvest_stretch(
         } else {
             None
         };
-        let outcome = fold.take_projected(&env, |_| false);
+        let outcome = self.fold.take_projected(env, |_| false);
         summary.through = Some(received.clone());
-        let Some((origin, channel, visibility)) = framed else { continue };
+        let Some((origin, channel, visibility)) = framed else { return Ok(()) };
         summary.frames += 1;
         if outcome.decode_error.is_some() {
             *summary.decode_errors.entry((origin.clone(), channel.clone())).or_default() += 1;
@@ -539,29 +542,75 @@ pub fn harvest_stretch(
             Visibility::Public(grammar) => grammar,
             Visibility::Private => {
                 summary.private_frames += 1;
-                continue;
+                return Ok(());
             }
             Visibility::Undeclared(why) => {
                 summary.undeclared.entry((origin, channel)).or_insert((0, why)).0 += 1;
-                continue;
+                return Ok(());
             }
         };
         let frame = Frame { origin, channel, grammar };
         for event in &outcome.events {
-            let Some(harvested) = read_event(event, &received, &frame, &mut summary) else { continue };
+            let Some(harvested) = read_event(event, &received, &frame, summary) else { continue };
             let (subject, content) = keys(&harvested.item)?;
             let kind = harvested.item.kind();
-            if last.get(&subject) == Some(&content) {
+            if self.last.get(&subject) == Some(&content) {
                 *summary.repeats.entry(kind).or_default() += 1;
                 continue;
             }
-            last.insert(subject, content);
+            self.last.insert(subject, content);
             *summary.items.entry(kind).or_default() += 1;
             each(Keyed { subject, content, harvested })?;
         }
+        Ok(())
     }
-    summary.clock = clock;
-    Ok(summary)
+}
+
+/// Fold one stretch of the tape's permanent ledger, reading governing bodies from the
+/// content-addressed store at `blob_dir`, and hand every public item new within the stretch to
+/// `each`, keyed.
+pub fn harvest_stretch(
+    tape_dir: &Path,
+    blob_dir: &Path,
+    tape_id: &str,
+    stretch: &Stretch,
+    mut each: impl FnMut(Keyed) -> Result<(), String>,
+) -> Result<Summary, String> {
+    let mut reader = open(tape_dir, stretch.began)?;
+    reader.set_blob_dir(blob_dir.to_path_buf());
+    let mut harvester = Harvester::open(&reader, tape_id);
+    while let Some(env) = reader.read_next().map_err(|e| format!("read tape: {e}"))? {
+        if stretch.until.is_some_and(|until| env.seq.0 >= until) {
+            break;
+        }
+        harvester.read(&env, &mut each)?;
+    }
+    Ok(harvester.summary)
+}
+
+/// Fold a tape as it is written: every record once, from its first, handing each new public item
+/// to `each`; each time the reader has read every record written so far, `caught_up` is told
+/// what was read, and says whether to read on (it may wait for more first).
+pub fn harvest_follow(
+    tape_dir: &Path,
+    blob_dir: &Path,
+    tape_id: &str,
+    mut each: impl FnMut(Keyed) -> Result<(), String>,
+    mut caught_up: impl FnMut(&Summary) -> Result<bool, String>,
+) -> Result<Summary, String> {
+    let mut reader = open(tape_dir, None)?;
+    reader.set_blob_dir(blob_dir.to_path_buf());
+    let mut harvester = Harvester::open(&reader, tape_id);
+    loop {
+        match reader.read_next().map_err(|e| format!("read tape: {e}"))? {
+            Some(env) => harvester.read(&env, &mut each)?,
+            None => {
+                if !caught_up(&harvester.summary)? {
+                    return Ok(harvester.summary);
+                }
+            }
+        }
+    }
 }
 
 /// Fold the whole tape in one pass and hand every new public item to `each`.
