@@ -467,6 +467,8 @@ def test_cargo_build_timings_reads_a_real_report_and_moves_it_into_the_log(tmp_p
     assert t["span_s"] == 24.77
     assert t["slowest"][0] == {"unit": "view", "start_s": 2.66, "s": 22.11}
     assert t["slowest"][1]["unit"] == "typenum"
+    # Its dependency chain, as computed independently from the same report: 24.5 s of 24.8 s.
+    assert t["unlimited_slots_span_s"] == 24.49
     assert [u["s"] for u in t["slowest"]] == sorted((u["s"] for u in t["slowest"]), reverse=True)
     assert (log_dir / "nextest_timings.html").read_bytes() == fixture
     assert not any(reports.iterdir())
@@ -684,3 +686,18 @@ def test_the_workspace_bounds_every_test_at_the_checks_bar() -> None:
     config = tomllib.loads((ROOT / "rust" / ".config" / "nextest.toml").read_text(encoding="utf-8"))
     slow = config["profile"]["default"]["slow-timeout"]
     assert slow["period"] == "30s" and slow["terminate-after"] == 4
+
+
+def test_unlimited_slots_span_follows_metadata_and_full_releases() -> None:
+    runner = _load("ci_runner")
+    frontend_then_codegen = [["frontend", {"start": 0.0, "end": 2.0}], ["codegen", {"start": 2.0, "end": 10.0}]]
+    units = [
+        # A takes 10 s; its metadata is ready at 2 s.
+        {"i": 0, "start": 0.0, "duration": 10.0, "sections": frontend_then_codegen,
+         "unblocked_units": [2], "unblocked_rmeta_units": [1]},
+        # B needs only A's metadata: it could start at 2 s, though it started at 30 s here.
+        {"i": 1, "start": 30.0, "duration": 5.0, "unblocked_units": [], "unblocked_rmeta_units": []},
+        # C needs A whole (a test binary links it): from 10 s, 3 s long.
+        {"i": 2, "start": 40.0, "duration": 3.0, "unblocked_units": [], "unblocked_rmeta_units": []},
+    ]
+    assert runner.unlimited_slots_span(units) == 13.0

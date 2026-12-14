@@ -455,9 +455,38 @@ def cargo_build_timings(target_dir: Path, log_dir: Path, name: str) -> dict[str,
         "report": str(dest),
         "units": len(rows),
         "span_s": round(max((r["start_s"] + r["s"] for r in rows), default=0.0), 2),
+        "unlimited_slots_span_s": round(unlimited_slots_span(units), 2),
         "compile_s": round(sum(r["s"] for r in rows), 2),
         "slowest": rows[:15],
     }
+
+
+def unlimited_slots_span(units: list[Any]) -> float:
+    """The span this build would have had if every unit started the moment its dependencies
+    released it, each taking the time it took here: its dependency chain. A unit is released by a
+    dependency's full build (`unblocked_units`) at that unit's end, or by its metadata
+    (`unblocked_rmeta_units`) at the end of its frontend section. The gap between this and the
+    measured span is what waiting for a job slot or a CPU cost the build."""
+    rows = [u for u in units if isinstance(u, dict) and "i" in u]
+    released_by: dict[Any, list[tuple[Any, float]]] = {}
+    for u in rows:
+        duration = float(u.get("duration", 0.0))
+        metadata_at = duration
+        for section in u.get("sections") or []:
+            if isinstance(section, list) and len(section) == 2 and section[0] == "frontend":
+                metadata_at = float(section[1].get("end", duration))
+        for i in u.get("unblocked_units") or []:
+            released_by.setdefault(i, []).append((u["i"], duration))
+        for i in u.get("unblocked_rmeta_units") or []:
+            released_by.setdefault(i, []).append((u["i"], metadata_at))
+    ready: dict[Any, float] = {}
+    # A unit starts after every unit that releases it, so start order is an order of the graph.
+    for u in sorted(rows, key=lambda x: float(x.get("start", 0.0))):
+        ready[u["i"]] = max(
+            (ready[dep] + offset for dep, offset in released_by.get(u["i"], []) if dep in ready),
+            default=0.0,
+        )
+    return max((ready[u["i"]] + float(u.get("duration", 0.0)) for u in rows), default=0.0)
 
 
 def ensure_ssd_work_and_ram_lake() -> None:
@@ -879,7 +908,12 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
 
         cpus = os.cpu_count() or 4
         clippy_jobs = max(2, cpus // 3)
-        test_jobs = max(4, (cpus * 3) // 4)
+        # The test build is the critical path, and it is limited by job slots: from ~20 s on, 10-37
+        # of its units stood ready while it held 18 slots on 24 vCPUs, and the vCPUs it left went
+        # to gate-1's nice-19 work (79f1ef55, 9ae89e19 timing reports). With a slot per vCPU the
+        # scheduler gives those back to it. Clippy and formal finish within the first ~20 s, while
+        # the build is still waiting on its view -> codec -> intake chain and runs few units.
+        test_jobs = cpus
         test_threads = max(4, cpus - 2)
         formal_jobs = max(2, cpus // 6)
         lean_jobs = max(2, cpus // 2)

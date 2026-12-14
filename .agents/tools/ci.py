@@ -354,8 +354,10 @@ def print_build_timings(label: str, timings: Any) -> None:
         return
     slowest = timings.get("slowest") or []
     top = ", ".join(f"{u['s']:.1f}s {u['unit']}" for u in slowest[:5])
+    chain = timings.get("unlimited_slots_span_s")
+    chain_text = f" (its dependency chain {chain:.1f}s)" if isinstance(chain, (int, float)) else ""
     print(
-        f"        {label}: {timings.get('units', 0)} units compiled, span {timings.get('span_s', 0):.1f}s, "
+        f"        {label}: {timings.get('units', 0)} units compiled, span {timings.get('span_s', 0):.1f}s{chain_text}, "
         f"sum {timings.get('compile_s', 0):.1f}s; slowest: {top}"
     )
 
