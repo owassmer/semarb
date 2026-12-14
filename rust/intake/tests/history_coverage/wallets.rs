@@ -149,6 +149,8 @@ fn all_wallet_pages_and_fills_bind_the_account_snapshot() {
     let accounts = &x[1]["body"];
     let wallet = accounts["accounts"][0]["uuid"].as_str().unwrap();
     let mut f = feed();
+    // The product the fills trade, as the venue lists it.
+    send(&mut f, body(0, "rest/product", &x[0]["body"]));
     start(&mut f, accounts);
     for (i, tx) in x[4..].iter().enumerate() {
         let n = u64::try_from(i).unwrap() * 2 + 3;
@@ -186,6 +188,92 @@ fn all_wallet_pages_and_fills_bind_the_account_snapshot() {
     assert!(matches!(&roles[0], (_, None, context)
         if context == &vec![("liquidity_indicator".to_owned(), "UNKNOWN_LIQUIDITY_INDICATOR".to_owned())]));
     assert!(matches!(&roles[1], (_, Some(view::TermRole::Taker), context) if context.is_empty()));
+    // Declared the desk's own, the order's two commissions are held to Coinbase's declared fee
+    // terms for each fill: the TAKER fill to the taker's schedule, and the fill that states no
+    // role to whichever schedule gives the fee it states (ACCEPTANCE B2).
+    let first = &l.order_fee_inputs[commissions[0].0];
+    let order = first.order_id.clone();
+    let client = "desk-usdt".to_owned();
+    let mut desk = f.view().clone();
+    let stamp = view::Stamp { wall_ns: 1, monotonic_ns: 1 };
+    for event in [
+        view::Event::OrderState {
+            origin: "coinbase".to_owned(),
+            account: "coverage-control".to_owned(),
+            asset: codec::num::usd_asset(),
+            listing: first.listing.clone(),
+            order_id: order.clone(),
+            client_order_id: client.clone(),
+            side: exact::schema::Side::Buy,
+            intent: view::OrderIntent::BuyLong,
+            limit: first.outlay_price.clone(),
+            qty: first.quantity.clone(),
+            filled: Some(first.quantity.clone()),
+            terminal: true,
+            status: "FILLED".to_owned(),
+        },
+        view::Event::OrderSubmitted {
+            client_order_id: client.clone(),
+            origin: "coinbase".to_owned(),
+            account: "coverage-control".to_owned(),
+            asset: codec::num::usd_asset(),
+            worst_debit: exact::num::Q::from_u64(91),
+            worst_loss: exact::num::Q::from_u64(91),
+            order_intent: None,
+            listing: None,
+            body_sha256: None,
+            body_bytes: 0,
+            governing_term_sources: Vec::new(),
+        },
+        view::Event::OrderDispatched {
+            client_order_id: client.clone(),
+            origin: "coinbase".to_owned(),
+            account: "coverage-control".to_owned(),
+            outcome: view::DispatchOutcome::Accepted,
+        },
+    ] {
+        let at = desk.cut_u64();
+        desk.apply(at, stamp, &event);
+    }
+    let desk_ledger = desk
+        .account("coinbase", "coverage-control", &codec::num::usd_asset())
+        .expect("ledger");
+    assert!(desk.desk_submitted(desk_ledger, &order));
+    for (id, posting) in &commissions {
+        let verdict =
+            desk.check_cash_posting("coinbase", "coverage-control", &codec::num::usd_asset(), id);
+        let inputs = &desk_ledger.order_fee_inputs[*id];
+        let fmt = intake::order_wire::format_ratio;
+        let code = std::str::from_utf8(inputs.listing.id().code()).expect("code");
+        let at = inputs.effective_at.as_ref().expect("instant");
+        let terms = match desk.resolve_venue_terms("coinbase", "coverage-control", code, None, &inputs.context, at) {
+            Ok(t) => format!(
+                "taker {} maker {:?} fold {}",
+                fmt(&t.taker_rate),
+                t.maker_rate.as_ref().map(fmt),
+                match t.order_fold {
+                    view::OrderFeeFoldSpec::PerFill => "per fill",
+                    view::OrderFeeFoldSpec::CumulativeCap { .. } => "cumulative cap",
+                    view::OrderFeeFoldSpec::FeeAccumulator => "accumulator",
+                }
+            ),
+            Err(reason) => reason.to_owned(),
+        };
+        assert!(
+            matches!(&verdict, Verdict::Established { checked } if *checked == posting.amount),
+            "commission {id}: {} amount {} qty {} price {} role {:?} terms {terms}",
+            match &verdict {
+                Verdict::Established { .. } => "established".to_owned(),
+                Verdict::Refuted { violation, .. } => format!("refuted by {}", fmt(violation)),
+                Verdict::Rejected { reason } => format!(
+                    "rejected (term missing {}, incomplete {})",
+                    matches!(reason, exact::certificate::RejectReason::PostingTermMissing),
+                    matches!(reason, exact::certificate::RejectReason::IncompleteHistory)
+                ),
+            },
+            fmt(&posting.amount), fmt(&inputs.quantity), fmt(&inputs.outlay_price), inputs.role
+        );
+    }
     assert_eq!(
         l.inception_completions[&l.active_inception_completion.unwrap()].attestation_cut,
         2

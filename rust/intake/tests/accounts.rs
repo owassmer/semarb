@@ -493,6 +493,134 @@ fn assert_order_fee_binding_controls(
     ));
 }
 
+/// The desk's own fills are held to the fee its declared terms state (ACCEPTANCE B2), on Kalshi's
+/// recorded fills of one taker order (01a23b8a…: 2 then 4 contracts at 0.36, both stamped
+/// 10:54:50.47166Z, charged 0.0323 and 0.0645). Kalshi's declared quadratic fee, folded by its fee
+/// accumulator at the balance grid, gives exactly those charges in the order the venue sent the
+/// fills; sent the other way round, each differs by 0.0001 and is refuted. Delivered in one REST
+/// page, nothing states their order, and the order's total, 0.0968, is what is held.
+#[test]
+fn the_desks_own_kalshi_fills_are_held_to_the_declared_fee_accumulator() {
+    let ticker = "KXBTCD-26DEC0306-T52899.99";
+    let order = "01a23b8a-ec90-7360-a2f9-16dcfabb8dc1";
+    let two = serde_json::json!({"action":"buy","count_fp":"2.00","fee_cost":"0.032300","is_taker":true,
+        "market_ticker":ticker,"no_price_dollars":"0.6400","order_id":order,"side":"yes",
+        "trade_id":"072ad5a1-5ae9-bdb4-19b9-9bade4ca31d8","fill_id":"072ad5a1-5ae9-bdb4-19b9-9bade4ca31d8",
+        "ts":1796295290,"ts_ms":1796295290471u64,"created_time":"2026-12-03T10:54:50.47166Z",
+        "yes_price_dollars":"0.3600","client_order_id":"desk-btc"});
+    let four = serde_json::json!({"action":"buy","count_fp":"4.00","fee_cost":"0.064500","is_taker":true,
+        "market_ticker":ticker,"no_price_dollars":"0.6400","order_id":order,"side":"yes",
+        "trade_id":"072ad5a1-0b89-bc98-2c27-9f25186ece06","fill_id":"072ad5a1-0b89-bc98-2c27-9f25186ece06",
+        "ts":1796295290,"ts_ms":1796295290471u64,"created_time":"2026-12-03T10:54:50.47166Z",
+        "yes_price_dollars":"0.3600","client_order_id":"desk-btc"});
+    let usd = codec::num::usd_asset();
+    let fee = |two: &str, four: &str, deliveries: Vec<(&str, Value)>| {
+        let mut fold = Fold::declared().expect("checked-in declarations");
+        fold.load_default_venue_terms().expect("venue terms");
+        let mut cut = 0u64;
+        let mut take = |fold: &mut Fold, channel: &str, account: &str, payload: Vec<u8>| {
+            cut += 1;
+            let out = fold.take(&tape::record::Envelope {
+                seq: Seq(cut),
+                stamp: tape::clock::Stamp { wall_ns: 1_796_295_000_000_000_000 + cut, monotonic_ns: cut },
+                record: Record::Frame {
+                    stream_id: 11,
+                    origin: "kalshi".to_owned(),
+                    channel: channel.to_owned(),
+                    account: account.to_owned(),
+                    direction: Direction::In,
+                    kind: if channel == "ws/v2" { 1 } else { 200 },
+                    payload,
+                },
+            });
+            assert!(out.decode_error.is_none(), "{channel}: {:?}", out.decode_error);
+        };
+        let word = tape::record::Envelope {
+            seq: Seq(0),
+            stamp: tape::clock::Stamp { wall_ns: 1_796_295_000_000_000_000, monotonic_ns: 0 },
+            record: Record::Word {
+                said: "custody".into(),
+                at: "2026-12-03T00:00:00Z".into(),
+                given_in: "control".into(),
+                acting: vec!["kalshi".into()],
+                withdrawn_bound: None,
+            },
+        };
+        assert!(fold.take(&word).decode_error.is_none());
+        take(&mut fold, "rest/series", "", serde_json::to_vec(&serde_json::json!({"series":{
+            "ticker":"KXBTCD","fee_type":"quadratic","fee_multiplier":1}})).expect("json"));
+        take(&mut fold, "rest/events", "", serde_json::to_vec(&serde_json::json!({"events":[{
+            "event_ticker":"KXBTCD-26DEC0306","series_ticker":"KXBTCD","markets":[{"ticker":ticker,
+            "event_ticker":"KXBTCD-26DEC0306","notional_value_dollars":"1.0000",
+            "fractional_trading_enabled":true,"price_ranges":[{"start":"0.0000","end":"1.0000","step":"0.0100"}]}]}]}))
+            .expect("json"));
+        // The order is the desk's: written, sent, acknowledged under its client id, filled 6.
+        let listing = exact::name::Agreement::of(exact::name::Scoped::of(b"kalshi market", ticker.as_bytes()));
+        let stamp = view::Stamp { wall_ns: 1_796_295_000_000_000_000, monotonic_ns: 0 };
+        for event in [
+            Event::OrderSubmitted {
+                client_order_id: "desk-btc".to_owned(),
+                origin: "kalshi".to_owned(),
+                account: "acct".to_owned(),
+                asset: usd.clone(),
+                worst_debit: Q::from_u64(3),
+                worst_loss: Q::from_u64(3),
+                order_intent: Some(view::OrderIntent::BuyLong),
+                listing: Some(listing.clone()),
+                body_sha256: None,
+                body_bytes: 0,
+                governing_term_sources: Vec::new(),
+            },
+            Event::OrderDispatched {
+                client_order_id: "desk-btc".to_owned(),
+                origin: "kalshi".to_owned(),
+                account: "acct".to_owned(),
+                outcome: view::DispatchOutcome::Accepted,
+            },
+            Event::OrderState {
+                origin: "kalshi".to_owned(),
+                account: "acct".to_owned(),
+                asset: usd.clone(),
+                listing: listing.clone(),
+                order_id: order.to_owned(),
+                client_order_id: "desk-btc".to_owned(),
+                side: exact::schema::Side::Buy,
+                intent: view::OrderIntent::BuyLong,
+                limit: q(36, 100),
+                qty: Q::from_u64(6),
+                filled: Some(Q::from_u64(6)),
+                terminal: true,
+                status: "executed".to_owned(),
+            },
+        ] {
+            let at = fold.view().cut_u64();
+            fold.view_mut().apply(at, stamp, &event);
+        }
+        for (channel, payload) in deliveries {
+            take(&mut fold, channel, "acct", serde_json::to_vec(&payload).expect("json"));
+        }
+        let posted = |id: &str| fold.view().check_cash_posting("kalshi", "acct", &usd, &format!("fill_f:{id}"));
+        (posted(two), posted(four))
+    };
+    let ws = |fill: &Value| serde_json::json!({"type":"fill","sid":13,"msg":fill});
+    let (t2, t4) = (two["trade_id"].as_str().expect("id"), four["trade_id"].as_str().expect("id"));
+    let established = |verdict: &exact::certificate::Verdict<Q>, charged: Q| {
+        matches!(verdict, exact::certificate::Verdict::Established { checked } if *checked == charged.neg())
+    };
+    // In the order the venue sent them: each fill's charge.
+    let (a, b) = fee(t2, t4, vec![("ws/v2", ws(&two)), ("ws/v2", ws(&four))]);
+    assert!(established(&a, q(323, 10_000)), "the 2-lot");
+    assert!(established(&b, q(645, 10_000)), "the 4-lot");
+    // The other way round: the declared terms give 0.0646 and 0.0322, so each is refuted.
+    let (a, b) = fee(t2, t4, vec![("ws/v2", ws(&four)), ("ws/v2", ws(&two))]);
+    assert!(matches!(a, exact::certificate::Verdict::Refuted { .. }), "the 2-lot sent second");
+    assert!(matches!(b, exact::certificate::Verdict::Refuted { .. }), "the 4-lot sent first");
+    // In one REST page: their order is unstated, and the order's total, 0.0968, is held.
+    let page = serde_json::json!({"fills":[four.clone(), two.clone()],"cursor":""});
+    let (a, b) = fee(t2, t4, vec![("rest/fills", page)]);
+    assert!(established(&a, q(323, 10_000)) && established(&b, q(645, 10_000)));
+}
+
 #[test]
 fn kalshi_capture_reconciles_end_to_end_with_witnessed_opening_and_canceled_order() {
     let dir = scratch("kalshi");

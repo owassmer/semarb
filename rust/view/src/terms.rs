@@ -902,6 +902,24 @@ pub struct PriceBand {
 }
 
 impl ResolvedVenueTerms {
+    /// The fee schedules a fill of `role` may have been charged by, each with its per-trade
+    /// rounding: the taker's or the maker's, or, where the venue states no role, both.
+    pub fn role_schedules(
+        &self,
+        role: Option<TermRole>,
+    ) -> Vec<(&FeeSchedule, &Option<(Rounding, PosQ)>)> {
+        let taker = (&self.taker_fee, &self.taker_trade_rounding);
+        let maker = self
+            .maker_fee
+            .as_ref()
+            .map(|fee| (fee, &self.maker_trade_rounding));
+        match role {
+            Some(TermRole::Taker) => vec![taker],
+            Some(TermRole::Maker) => maker.into_iter().collect(),
+            None => std::iter::once(taker).chain(maker).collect(),
+        }
+    }
+
     /// The step a price at `price` is held to: that of the band the venue states for it, where it
     /// states bands, and the listing's price_tick where it states none. A price no stated band
     /// holds has no step: it is off the grid.

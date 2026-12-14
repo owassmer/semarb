@@ -301,8 +301,214 @@ pub struct ConservationObligation {
     pub subject: ConservationSubject,
     pub required: ConservationRequirement,
 }
-
 impl crate::View {
+    /// A fee posting on an order the desk sent, held to the fee its declared terms state for the
+    /// fill (ACCEPTANCE B2: each posting explained by the term that governs it). The terms are
+    /// the ones the desk prices its orders by ([`View::resolve_venue_terms`]) at the fill's
+    /// instant: the schedule of the role the venue states, or, where it states none, of any role
+    /// whose fee equals the stated one. A per-fill fold charges each fill alone. A fee
+    /// accumulator folds the order's fills in the order the venue sent them, once every fill the
+    /// order states it has had is here; where two of them arrived in one reply, nothing states
+    /// their order, so the order's total is held and the split stays pending. The cumulative cap
+    /// is the order fee application's ([`OrderFeeApplication::check`]).
+    pub fn desk_order_fee(
+        &self,
+        ledger: &crate::AccountLedger,
+        id: &str,
+        amount: &Q,
+    ) -> exact::certificate::Verdict<Q> {
+        use crate::OrderFeeFoldSpec;
+        use exact::certificate::{RejectReason, Verdict};
+        use exact::conservation::{compare_amounts, Coordinate};
+        let missing = || Verdict::Rejected {
+            reason: RejectReason::PostingTermMissing,
+        };
+        let pending = || Verdict::Rejected {
+            reason: RejectReason::IncompleteHistory,
+        };
+        let Some(inputs) = ledger.order_fee_inputs.get(id) else {
+            return missing();
+        };
+        let Ok(terms) = self.desk_fee_terms(ledger, inputs) else {
+            return missing();
+        };
+        let schedules = terms.role_schedules(inputs.role);
+        if schedules.is_empty() {
+            return missing();
+        }
+        match &terms.order_fold {
+            OrderFeeFoldSpec::CumulativeCap { .. } => {
+                match self.order_fee_application(&ledger.origin, &ledger.account, &ledger.asset, id)
+                {
+                    Ok(application) => application.check(),
+                    Err(reason) => Verdict::Rejected { reason },
+                }
+            }
+            OrderFeeFoldSpec::PerFill => {
+                let mut verdict = missing();
+                for (schedule, _) in schedules {
+                    let price = schedule_price(schedule, inputs);
+                    let exact::opt::Opt::Some { value: fee } =
+                        terms.fill_fee(schedule, &inputs.quantity, price)
+                    else {
+                        continue;
+                    };
+                    verdict = compare_amounts(Coordinate::Cash, &fee.neg(), amount);
+                    if matches!(verdict, Verdict::Established { .. }) {
+                        return verdict;
+                    }
+                }
+                verdict
+            }
+            OrderFeeFoldSpec::FeeAccumulator => {
+                // The order's fills, in the order their fee postings arrived.
+                let mut fills: Vec<(&OrderFeeInputs, u64, &Q)> = ledger
+                    .order_fee_inputs
+                    .values()
+                    .filter(|fill| fill.order_id == inputs.order_id)
+                    .filter_map(|fill| {
+                        let posting = ledger.postings.get(&fill.posting_id)?;
+                        Some((fill, posting.cut, &posting.amount))
+                    })
+                    .collect();
+                fills.sort_by_key(|(_, cut, _)| *cut);
+                // Every fill the order states it has had must be here: a fill's charge depends on
+                // the ones before it.
+                let Some(stated) = ledger
+                    .orders
+                    .get(&inputs.order_id)
+                    .and_then(|order| order.filled.as_ref())
+                else {
+                    return pending();
+                };
+                let mut held = Q::zero();
+                for (fill, _, _) in &fills {
+                    held = held.add(&fill.quantity);
+                }
+                if held != *stated {
+                    return pending();
+                }
+                let Some(full_payout) = terms.full_payout.as_ref() else {
+                    return missing();
+                };
+                let tied = fills.iter().zip(fills.iter().skip(1)).any(|(a, b)| a.1 == b.1);
+                let position = fills
+                    .iter()
+                    .position(|(fill, _, _)| fill.posting_id == inputs.posting_id);
+                let terms_of: Vec<exact::fees::FillTerm> = fills
+                    .iter()
+                    .map(|(fill, _, _)| exact::fees::FillTerm {
+                        qty: fill.quantity.clone(),
+                        yes_price: fill.yes_price.clone(),
+                        outlay_price: fill.outlay_price.clone(),
+                    })
+                    .collect();
+                let mut verdict = missing();
+                for (schedule, trade_rounding) in schedules {
+                    let exact::fees::FeeSchedule::QuadraticAccumulator {
+                        rate,
+                        balance_precision,
+                        ..
+                    } = schedule
+                    else {
+                        continue;
+                    };
+                    let Some((rounding, quantum)) = trade_rounding else {
+                        continue;
+                    };
+                    let exact::opt::Opt::Some { value: charges } =
+                        exact::fees::eval_accumulator_order_fees(
+                            rate,
+                            *rounding,
+                            quantum,
+                            balance_precision,
+                            &terms_of,
+                            full_payout,
+                        )
+                    else {
+                        continue;
+                    };
+                    verdict = if tied {
+                        let mut charged = Q::zero();
+                        let mut posted = Q::zero();
+                        for (charge, (_, _, amount)) in charges.iter().zip(&fills) {
+                            charged = charged.add(charge);
+                            posted = posted.add(amount);
+                        }
+                        match compare_amounts(Coordinate::Cash, &charged.neg(), &posted) {
+                            Verdict::Established { .. } => Verdict::Established {
+                                checked: amount.clone(),
+                            },
+                            Verdict::Refuted { .. } | Verdict::Rejected { .. } => pending(),
+                        }
+                    } else {
+                        match position.and_then(|index| charges.get(index)) {
+                            Some(charge) => compare_amounts(Coordinate::Cash, &charge.neg(), amount),
+                            None => missing(),
+                        }
+                    };
+                    if matches!(verdict, Verdict::Established { .. }) {
+                        return verdict;
+                    }
+                }
+                verdict
+            }
+        }
+    }
+
+    /// The posting key a fee on an order the desk sent applies its term under: the fill's
+    /// occurrence, and the identity of the terms the fee was evaluated by.
+    pub(crate) fn desk_fee_key(
+        &self,
+        ledger: &crate::AccountLedger,
+        id: &str,
+    ) -> Result<exact::conservation::PostingKey, exact::certificate::RejectReason> {
+        use exact::certificate::RejectReason;
+        let inputs = ledger
+            .order_fee_inputs
+            .get(id)
+            .ok_or(RejectReason::PostingTermMissing)?;
+        let terms = self.desk_fee_terms(ledger, inputs)?;
+        if matches!(terms.order_fold, crate::OrderFeeFoldSpec::CumulativeCap { .. }) {
+            let application =
+                self.order_fee_application(&ledger.origin, &ledger.account, &ledger.asset, id)?;
+            return Ok(exact::conservation::PostingKey {
+                occurrence_id: application.posting.occurrence_id,
+                term_id: application.posting.term_id,
+            });
+        }
+        let mut parts = vec!["desk-order-fee", ledger.origin.as_str()];
+        parts.extend(terms.term_ids_used.iter().map(String::as_str));
+        Ok(exact::conservation::PostingKey {
+            occurrence_id: inputs.occurrence_id,
+            term_id: evidence_identity(&parts),
+        })
+    }
+
+    /// The venue terms a fill of the desk's is charged by: those of its listing, at its instant,
+    /// with the fill's own tags.
+    fn desk_fee_terms(
+        &self,
+        ledger: &crate::AccountLedger,
+        inputs: &OrderFeeInputs,
+    ) -> Result<crate::ResolvedVenueTerms, exact::certificate::RejectReason> {
+        use exact::certificate::RejectReason;
+        let Ok(code) = std::str::from_utf8(inputs.listing.id().code()) else {
+            return Err(RejectReason::PostingTermMissing);
+        };
+        let at = inputs
+            .effective_at
+            .as_ref()
+            .ok_or(RejectReason::PostingTermMissing)?;
+        // A listing or term the terms need and the view lacks is, for this posting, a term not
+        // there to hold it to.
+        match self.resolve_venue_terms(&ledger.origin, &ledger.account, code, None, &inputs.context, at) {
+            Ok(terms) => Ok(terms),
+            Err(_) => Err(RejectReason::PostingTermMissing),
+        }
+    }
+
+
     /// Price the retained fill under a specified role. An exact amount
     /// match cannot establish that role, the historical tier, or the
     /// independence of a schedule calibrated on the same statement.
@@ -1232,5 +1438,24 @@ impl crate::View {
             empirical_buy_per_price_level,
             buy: intent.is_buy(),
         })
+    }
+}
+
+/// The price a fee schedule reads for a fill: a quadratic schedule the contract's YES price, any
+/// other the price paid or received on the side traded.
+fn schedule_price<'a>(schedule: &exact::fees::FeeSchedule, inputs: &'a OrderFeeInputs) -> &'a Q {
+    use exact::fees::FeeSchedule;
+    match schedule {
+        FeeSchedule::Quadratic { .. }
+        | FeeSchedule::QuadraticCumulative { .. }
+        | FeeSchedule::QuadraticAccumulator { .. } => &inputs.yes_price,
+        FeeSchedule::Zero
+        | FeeSchedule::PerContract { .. }
+        | FeeSchedule::Notional { .. }
+        | FeeSchedule::FlatTicket { .. }
+        | FeeSchedule::MinTicketPerContract { .. }
+        | FeeSchedule::MinTicketNotional { .. }
+        | FeeSchedule::TieredNotional { .. }
+        | FeeSchedule::CarryFinancing { .. } => &inputs.outlay_price,
     }
 }

@@ -5073,11 +5073,8 @@ impl View {
                     });
                 }
                 if ledger.order_fee_inputs.contains_key(*id) && own.contains(*id) {
-                    match self.order_fee_application(origin, account, &ledger.asset, id) {
-                        Ok(application) => applications.push(PostingKey {
-                            occurrence_id: application.posting.occurrence_id,
-                            term_id: application.posting.term_id,
-                        }),
+                    match self.desk_fee_key(ledger, id) {
+                        Ok(key) => applications.push(key),
                         Err(reason) => return Verdict::Rejected { reason },
                     }
                 }
@@ -5132,15 +5129,7 @@ impl View {
             if !self.desk_submitted(ledger, &inputs.order_id) {
                 return stated_order_fee(ledger, inputs, amount);
             }
-            return match self.order_fee_application(
-                &ledger.origin,
-                &ledger.account,
-                &ledger.asset,
-                id,
-            ) {
-                Ok(application) => application.check(),
-                Err(reason) => Verdict::Rejected { reason },
-            };
+            return self.desk_order_fee(ledger, id, amount);
         }
         let Some(evidence) = ledger.posting_terms.get(id) else {
             return Verdict::Rejected {
