@@ -83,6 +83,25 @@ fn a_price_change_sets_the_level_it_names_on_its_token_with_its_sequence_where_i
     }
 }
 
+/// A trade as the venue sends it: the taker's side, price and size on the token, at the venue's
+/// instant. The venue names no trade (its transaction_hash is empty), so the print has no id.
+#[test]
+fn a_last_trade_is_a_print_on_its_token_and_the_venue_names_no_trade() {
+    let payload = fixture("ws_last_trade");
+    assert!(payload["transaction_hash"] == "");
+    let events = read("ws_last_trade").expect("a last trade reads");
+    assert!(events.len() == 1);
+    let Event::TradePrint { origin, listing, side, price, qty, trade_id, event_ts, sending_ts } = &events[0] else {
+        panic!("a last trade is a trade print");
+    };
+    assert!(origin == "polymarket-intl");
+    assert!(*listing == token(payload["asset_id"].as_str().expect("asset")));
+    assert!(*side == Some(exact::schema::Side::Buy) && payload["side"] == "BUY");
+    assert!(*price == q(&payload["price"]) && *qty == q(&payload["size"]));
+    assert!(trade_id.is_empty());
+    assert!(event_ts.is_some() && sending_ts.is_none());
+}
+
 #[test]
 fn the_keepalives_reply_states_nothing() {
     assert!(codec::declared_frame("polymarket-intl", "ws/market", "", 1, b"PONG").expect("PONG").is_empty());

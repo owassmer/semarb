@@ -1685,8 +1685,8 @@ impl<'f> Statement<'f> {
     }
 
     /// End the statement as a public trade on a listing: the taker's side where the venue states
-    /// it, the price, the quantity in the listing's contracts, the venue's trade id and when it
-    /// traded.
+    /// it, the price, the quantity in the listing's contracts, the venue's trade id where it
+    /// states one, and when it traded.
     pub fn trade(mut self, out: &mut Stated) -> Result<(), DecodeError> {
         self.reduce()?;
         self.market_members()?;
@@ -1700,7 +1700,13 @@ impl<'f> Statement<'f> {
         };
         let price = self.take_decimal("price")?.ok_or_else(|| self.refused("states no price".into()))?;
         let qty = self.take_decimal("quantity")?.ok_or_else(|| self.refused("states no quantity".into()))?;
-        let trade_id = self.take_name("id")?.ok_or_else(|| self.refused("states no trade id".into()))?;
+        // A venue that names its trades states the name; one that does not (Polymarket's
+        // last_trade_price carries an empty transaction_hash) states a print all the same, and
+        // its id is empty, as it is on every reader of a venue's unnamed print.
+        let mut trade_id = String::new();
+        if let Some(id) = self.take_name("id")? {
+            trade_id = id;
+        }
         let event_ts = self.take_instant("at")?;
         out.cited.push(cited);
         out.events.push(Event::TradePrint {
