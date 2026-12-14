@@ -433,3 +433,115 @@ fn follow_live_bus_matches_offline_serve() -> Result<(), Box<dyn std::error::Err
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+
+/// The lessons System One draws from real settled Kalshi markets train the reader in Z*'s one
+/// step. Each is a target of the step under its causal cut; the step scores it through the
+/// world's own reader and compositional heads; repeated steps lower its loss; a lesson offered at
+/// its own evidence cut is refused. Z*'s reader then weighs a listing's readings as one
+/// distribution over them.
+#[test]
+fn settlement_lessons_train_the_reader_in_the_one_step() -> Result<(), Box<dyn std::error::Error>> {
+    use latent::world::{
+        device, lesson_usable, record_seq, Architecture, Example, Target, Trainer,
+    };
+    use reading::semantic::live::{SystemOne, Weigh};
+    use std::sync::Arc;
+
+    let reader = PathBuf::from(std::env::var("SEMARB_TEST_READER")?);
+    // A tape as capture writes it: the venue's declarations, then 120 settled KXHIGHNY markets
+    // as Kalshi served them. Folded the way replay folds: intake, then System One per event.
+    let root = std::env::temp_dir().join(format!("zstar-lessons-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root)?;
+    let w = TapeWriter::open(&root.join("tape"), TapeConfig::unbounded())?;
+    intake::fixture::declare(&w, &["kalshi"]);
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("rows/sources");
+    let bundle = intake::provenance::load_scoped_bundle(&dir, |origin| origin == "kalshi")
+        .map_err(|e| format!("the declarations: {e}"))?;
+    let wall = 1_797_134_400_000_000_000u64;
+    let mut frames: Vec<(String, String, Vec<u8>)> = bundle
+        .frames
+        .into_iter()
+        .map(|f| (f.origin, f.channel, f.payload))
+        .collect();
+    frames.push((
+        "kalshi".into(),
+        "rest/markets".into(),
+        include_bytes!("../../../../reading/tests/fixtures/kalshi_kxhighny_markets_reply.json")
+            .to_vec(),
+    ));
+    for (i, (origin, channel, payload)) in frames.into_iter().enumerate() {
+        let t = wall + u64::try_from(i)?;
+        w.append_batch_stamped(vec![(
+            Stamp {
+                wall_ns: t,
+                monotonic_ns: t,
+            },
+            Record::Frame {
+                stream_id: 1,
+                origin,
+                channel,
+                account: String::new(),
+                direction: Direction::In,
+                kind: 200,
+                payload,
+            },
+            StorageClass::Permanent,
+        )])?;
+    }
+    w.close("completed")?;
+    let mut tape = TapeReader::open(&root.join("tape"))?;
+    let mut fold = Intake::with_blob_store(tape.blob_store());
+    let mut one = SystemOne::new("zstar-state test")?;
+    while let Some(env) = tape.read_next()? {
+        let out = fold.take(&env);
+        for ev in out.transition.events() {
+            one.apply(fold.view(), ev)?;
+        }
+    }
+    let _ = fs::remove_dir_all(&root);
+    let lessons = one.take_lessons();
+    let mut chosen = Vec::new();
+    for task in ["determination", "determination reading"] {
+        if let Some(lesson) = lessons.iter().find(|l| l.choice.task == task) {
+            chosen.push(Arc::new(lesson.clone()));
+        }
+    }
+    assert!(!chosen.is_empty(), "the settlements taught nothing");
+    let mut examples = Vec::new();
+    for lesson in &chosen {
+        examples.push(Example {
+            usable: lesson_usable(lesson)?,
+            target: Target::Reading(Arc::clone(lesson)),
+        });
+    }
+    let through = examples.iter().map(|e| e.usable).max().ok_or("a lesson")?;
+    let mut trainer = Trainer::new(&reader, device("flex")?, Architecture::default())?;
+    let first = trainer.fit_joint(through, &examples, 1e-4, None)?;
+    assert_eq!(first.lessons, examples.len());
+    assert!(first.reader_updated, "the reader's backbone takes the lessons' gradient");
+    assert!(first.loss.is_finite() && first.loss > 0., "{}", first.loss);
+    let mut last = first.loss;
+    for _ in 0..2 {
+        last = trainer.fit_joint(through, &examples, 1e-4, None)?.loss;
+    }
+    eprintln!("lesson loss {} -> {last} over {} lessons", first.loss, examples.len());
+    assert!(last < first.loss, "{} -> {last}", first.loss);
+    // A lesson is never a target at the cut its own texts were stated at.
+    let early = Example {
+        usable: record_seq(&chosen[0].evidence)?,
+        target: Target::Reading(Arc::clone(&chosen[0])),
+    };
+    assert!(trainer.fit_joint(through, &[early], 1e-4, None).is_err());
+    // Z*'s own reader weighs readings: one probability per alternative, summing to one.
+    let choice = &chosen[0].choice;
+    let probabilities = trainer.weigh(&chosen[0].bodies, &choice.alternatives)?;
+    assert_eq!(probabilities.len(), choice.alternatives.len());
+    let total: f32 = probabilities.iter().sum();
+    assert!((total - 1.).abs() < 1e-4, "{total}");
+    assert!(!trainer.version().is_empty());
+    Ok(())
+}

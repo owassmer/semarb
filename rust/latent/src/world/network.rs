@@ -16,6 +16,7 @@ use exact::num::Mag;
 use reading::{
     encoder::{HIDDEN, MAX_LEN},
     governance::Reader,
+    semantic::model::SemanticHeads,
 };
 use std::{collections::BTreeMap, sync::Arc};
 /// Architecture belongs to a fitted artifact. Neither the number of markets,
@@ -353,6 +354,9 @@ impl Cross {
 #[derive(Module, Debug)]
 pub(super) struct World {
     pub reader: Reader,
+    /// The reader's compositional heads: span, relation and composer, which score a listing's
+    /// readings over its governing text. Trained in the same step as everything else.
+    pub semantic: SemanticHeads,
     pool: Linear,
     text: Linear,
     /// Learned unconstrained parameters for continuous-time exponential filter decay
@@ -401,6 +405,7 @@ impl World {
         let tail_df = Param::from_tensor(Tensor::zeros([MEASURES], d));
         Self {
             reader,
+            semantic: SemanticHeads::new(d),
             pool: linear(HIDDEN, 1, d),
             text: linear(HIDDEN, width, d),
             log_rates,

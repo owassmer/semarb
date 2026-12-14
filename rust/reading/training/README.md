@@ -27,10 +27,8 @@ joint factor to the tape's own determinations:
 cargo run --release -p desk --example system_one_census -- /data/tapes/ashburn_20261211T203628Z
 ```
 
-`system_one` reads a corpus shard: `census` (every construction's programs, every listing read,
-every factor held to its claims' determinations; no model), `read` (the same with the reader's
-weights), and `eval` (the reader's scores on the prospective window and held-out families):
-
-```bash
-cargo run --release -p reading --bin system_one -- census --shard /data/corpus/operating_20261213T0105Z
-```
+The reader trains in Z*'s one step and nowhere else (`ACCEPTANCE.md` E1). The fold teaches a
+lesson at every settlement (`SystemOne::take_lessons`): `zstar-state` folds System One on each
+transition and queues every lesson as a `Target::Reading`, which `Trainer::fit_joint` scores
+through the world's own reader and compositional heads. Lessons settled after the training cut
+are scored prospectively in the run's report (`lesson_nll`).

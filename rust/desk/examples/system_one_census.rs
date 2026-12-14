@@ -99,14 +99,11 @@ fn main() -> Result<(), String> {
             *declared.entry("no stated number".into()).or_default() += 1;
             continue;
         };
-        let (Ok(program), Ok(venue)) = (
-            law.measured(exact::schema::Side::Buy, &exact::num::Q::one(), &measured.pays_on, &stated),
-            law.observed(fix, exact::schema::Side::Buy, &exact::num::Q::one()),
-        ) else {
-            *declared.entry("not evaluable".into()).or_default() += 1;
-            continue;
-        };
-        if program == venue.amount {
+        // What one contract's award is at the stated value, by the declared program, against what
+        // the venue determined it is.
+        let program = measured.normal.amount(&stated);
+        let venue = fix.unit.quantity(&fix.value);
+        if program == venue {
             *declared.entry("reproduced".into()).or_default() += 1;
         } else {
             *declared.entry("discrepancy".into()).or_default() += 1;
@@ -115,7 +112,7 @@ fn main() -> Result<(), String> {
                     "listing": utf8(fix.listing.id().code())?,
                     "stated": reading::semantic::determination::number_text(&stated),
                     "program_pays": reading::semantic::determination::number_text(&program),
-                    "venue_paid": reading::semantic::determination::number_text(&venue.amount),
+                    "venue_paid": reading::semantic::determination::number_text(&venue),
                 }));
             }
         }
@@ -171,6 +168,15 @@ fn main() -> Result<(), String> {
                 "unexplained_constructions": census.unexplained_constructions.len(),
                 "unexplained_by_why": census.unexplained_constructions,
                 "readings": census.readings,
+                "tick_zero_readings": census.tick_zero_readings,
+                "without_candidates": census.without_candidates,
+                "weighed_readings": census.weighed_readings,
+                "unweighed_readings": census.unweighed_readings,
+                "governing_pages": census.governing_pages,
+                "unreadable_governing": census.unreadable_governing,
+                "tick_zero_settled": census.tick_zero_settled,
+                "lessons": census.lessons,
+                "undeclared": census.undeclared,
                 "declared_readings": census.declared_readings,
                 "contradicted": census.contradicted,
                 "without_program": census.without_program,

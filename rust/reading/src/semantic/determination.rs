@@ -423,15 +423,16 @@ fn program_target(
     Ok(composed("settlement program", parts))
 }
 
-/// What each history coordinate of a listing is in its texts.
-fn leaves_of(layout: &Layout<'_>) -> Result<BTreeMap<String, BindingTarget>, String> {
+/// What each history coordinate of a listing is in its texts: the stated value named as what it
+/// is, and each slot bound to the bytes that write it, in the construction's order.
+fn leaves_over(slots: &[(String, ByteSpan)]) -> BTreeMap<String, BindingTarget> {
     let mut leaves = BTreeMap::new();
     let stated = BindingTarget::Descriptor(STATED.into());
     leaves.insert(port_name(Port::Stated), stated.clone());
-    for (k, placed) in layout.sites.iter().enumerate() {
+    for (k, (layer, bytes)) in slots.iter().enumerate() {
         let span = BindingTarget::Span {
-            layer: placed.site.layer.clone(),
-            bytes: ByteSpan::new(placed.site.bytes.start, placed.site.bytes.end)?,
+            layer: layer.clone(),
+            bytes: *bytes,
         };
         leaves.insert(port_name(Port::Slot(k)), span.clone());
         leaves.insert(
@@ -446,7 +447,35 @@ fn leaves_of(layout: &Layout<'_>) -> Result<BTreeMap<String, BindingTarget>, Str
             composed("equals", vec![("left", stated.clone()), ("right", span)]),
         );
     }
-    Ok(leaves)
+    leaves
+}
+
+/// The edges one program is over a listing's text layers, each given by its name and length:
+/// every non-empty layer bears the relation to the composed program, whose leaves are the
+/// listing's own slots. A program that reads a slot the listing does not fill is no reading of
+/// it.
+pub fn program_edges(
+    g: &Graph,
+    layers: &[(&str, usize)],
+    slots: &[(String, ByteSpan)],
+) -> Result<Vec<TypedEdge>, String> {
+    let target = program_target(g, &leaves_over(slots))?;
+    let mut edges = Vec::with_capacity(layers.len());
+    for (layer, len) in layers {
+        if *len == 0 {
+            continue;
+        }
+        edges.push(TypedEdge {
+            source_layer: (*layer).to_owned(),
+            source_bytes: ByteSpan::new(0, *len)?,
+            relation: RELATION.into(),
+            target: target.clone(),
+        });
+    }
+    if edges.is_empty() {
+        return Err("a case whose texts are all empty".into());
+    }
+    Ok(edges)
 }
 
 /// The edges one program is over a listing's texts: each page bears the relation to the
@@ -456,8 +485,7 @@ pub fn edges_of(
     layout: &Layout<'_>,
     bodies: &BTreeMap<String, BodyRecord>,
 ) -> Result<Vec<TypedEdge>, String> {
-    let target = program_target(g, &leaves_of(layout)?)?;
-    let mut edges = Vec::with_capacity(layout.pages.len() + layout.governing.len());
+    let mut layers = Vec::with_capacity(layout.pages.len() + layout.governing.len());
     for layer in layout
         .pages
         .iter()
@@ -467,20 +495,16 @@ pub fn edges_of(
         let body = bodies
             .get(layer)
             .ok_or_else(|| format!("a listing's page `{layer}` has no body"))?;
-        if body.text.is_empty() {
-            continue;
-        }
-        edges.push(TypedEdge {
-            source_layer: layer.to_owned(),
-            source_bytes: ByteSpan::new(0, body.text.len())?,
-            relation: RELATION.into(),
-            target: target.clone(),
-        });
+        layers.push((layer, body.text.len()));
     }
-    if edges.is_empty() {
-        return Err("a case whose texts are all empty".into());
+    let mut slots = Vec::with_capacity(layout.sites.len());
+    for placed in &layout.sites {
+        slots.push((
+            placed.site.layer.clone(),
+            ByteSpan::new(placed.site.bytes.start, placed.site.bytes.end)?,
+        ));
     }
-    Ok(edges)
+    program_edges(g, &layers, &slots)
 }
 
 /// The source of a construction's literals: its first case's pages, every slot written out of

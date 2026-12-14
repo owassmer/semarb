@@ -373,6 +373,331 @@ impl TokenizedBody {
     }
 }
 
+/// Text layers by name: what a choice's spans are read in.
+pub trait Bodies {
+    fn text(&self, layer: &str) -> Option<&str>;
+}
+
+impl Bodies for BTreeMap<String, BodyRecord> {
+    fn text(&self, layer: &str) -> Option<&str> {
+        self.get(layer).map(|b| b.text.as_str())
+    }
+}
+
+impl Bodies for BTreeMap<String, String> {
+    fn text(&self, layer: &str) -> Option<&str> {
+        self.get(layer).map(String::as_str)
+    }
+}
+
+/// Encoded spans, by layer and bytes.
+type SpanCache = BTreeMap<(String, usize, usize), Tensor<2>>;
+
+impl SemanticHeads {
+    /// Encode any open-vocabulary natural or scoped descriptor string into `[1, HIDDEN]`, read by
+    /// `reader`.
+    pub fn encode_descriptor(
+        &self,
+        reader: &Reader,
+        processor: &Processor,
+        text: &str,
+    ) -> Result<Tensor<2>, String> {
+        if text.trim().is_empty() {
+            return Err("empty descriptor text".into());
+        }
+        let ids = processor.raw_ids(text)?;
+        let states = reader.states(&ids)?;
+        let weights = softmax(self.desc_attn.forward(states.clone()), 0);
+        let pooled = weights.transpose().matmul(states);
+        Ok(self.desc_norm.forward(pooled))
+    }
+
+    fn cached_descriptor(
+        &self,
+        reader: &Reader,
+        cache: &mut BTreeMap<String, Tensor<2>>,
+        processor: &Processor,
+        text: &str,
+    ) -> Result<Tensor<2>, String> {
+        if let Some(existing) = cache.get(text) {
+            return Ok(existing.clone());
+        }
+        let encoded = self.encode_descriptor(reader, processor, text)?;
+        cache.insert(text.to_owned(), encoded.clone());
+        Ok(encoded)
+    }
+
+    /// The vector a binding target is: a span read in its context, an open-vocabulary
+    /// descriptor, the abstention anchor, or a composed subgraph, which the composer reads from
+    /// its operator and its role-labelled parts at any depth. Composed vectors are kept by their
+    /// target, so a subtree shared by many alternatives is composed once.
+    fn target_vector(
+        &self,
+        reader: &Reader,
+        target: &BindingTarget,
+        spans: &SpanCache,
+        descriptors: &mut BTreeMap<String, Tensor<2>>,
+        composed: &mut BTreeMap<BindingTarget, Tensor<2>>,
+        processor: &Processor,
+    ) -> Result<Tensor<2>, String> {
+        match target {
+            BindingTarget::Span { layer, bytes } => Ok(spans
+                .get(&(layer.clone(), bytes.start, bytes.end))
+                .ok_or("a target span no layer encoded")?
+                .clone()),
+            BindingTarget::Descriptor(text) => {
+                self.cached_descriptor(reader, descriptors, processor, text)
+            }
+            BindingTarget::Null => Ok(self.null_anchor.val()),
+            BindingTarget::Composed { head, parts } => {
+                if let Some(existing) = composed.get(target) {
+                    return Ok(existing.clone());
+                }
+                let head_vec = self.cached_descriptor(reader, descriptors, processor, head)?;
+                let mut edges = Vec::with_capacity(parts.len());
+                for (role, part) in parts {
+                    let role_vec = self.cached_descriptor(reader, descriptors, processor, role)?;
+                    let part_vec =
+                        self.target_vector(reader, part, spans, descriptors, composed, processor)?;
+                    edges.push((role_vec, part_vec));
+                }
+                let vector = self.composer.compose(head_vec, &edges)?;
+                composed.insert(target.clone(), vector.clone());
+                Ok(vector)
+            }
+        }
+    }
+
+    /// Encode every descriptor these alternatives name (relations, operators, roles, constants)
+    /// into `cache`, all in one batched pass of `reader`, so scoring encodes none one at a time.
+    fn prime_descriptors<'a>(
+        &self,
+        reader: &Reader,
+        processor: &Processor,
+        alternatives: impl IntoIterator<Item = &'a Vec<TypedEdge>>,
+        cache: &mut BTreeMap<String, Tensor<2>>,
+    ) -> Result<(), String> {
+        fn names<'t>(target: &'t BindingTarget, out: &mut BTreeSet<&'t str>) {
+            match target {
+                BindingTarget::Descriptor(text) => {
+                    out.insert(text.as_str());
+                }
+                BindingTarget::Composed { head, parts } => {
+                    out.insert(head.as_str());
+                    for (role, part) in parts {
+                        out.insert(role.as_str());
+                        names(part, out);
+                    }
+                }
+                BindingTarget::Span { .. } | BindingTarget::Null => {}
+            }
+        }
+        let mut wanted = BTreeSet::<&str>::new();
+        for alt in alternatives {
+            for edge in alt {
+                wanted.insert(edge.relation.as_str());
+                names(&edge.target, &mut wanted);
+            }
+        }
+        let mut texts = Vec::new();
+        let mut ids = Vec::new();
+        for text in wanted {
+            if cache.contains_key(text) {
+                continue;
+            }
+            if text.trim().is_empty() {
+                return Err("empty descriptor text".into());
+            }
+            ids.push(processor.raw_ids(text)?);
+            texts.push(text);
+        }
+        let slices: Vec<&[u32]> = ids.iter().map(Vec::as_slice).collect();
+        for (text, states) in texts.into_iter().zip(reader.states_batch(&slices)?) {
+            let weights = softmax(self.desc_attn.forward(states.clone()), 0);
+            let pooled = weights.transpose().matmul(states);
+            cache.insert(text.to_owned(), self.desc_norm.forward(pooled));
+        }
+        Ok(())
+    }
+
+    /// Every span these alternatives cite, sources and targets, encoded in its layer's context:
+    /// the distinct layers in one batched pass of `reader`.
+    fn span_vectors<'a>(
+        &self,
+        reader: &Reader,
+        processor: &Processor,
+        bodies: &dyn Bodies,
+        alternatives: impl IntoIterator<Item = &'a Vec<TypedEdge>>,
+    ) -> Result<SpanCache, String> {
+        let mut spans_by_layer = BTreeMap::<&str, BTreeSet<(usize, usize)>>::new();
+        for alt in alternatives {
+            for edge in alt {
+                spans_by_layer
+                    .entry(edge.source_layer.as_str())
+                    .or_default()
+                    .insert((edge.source_bytes.start, edge.source_bytes.end));
+                let mut spans = Vec::new();
+                edge.target.spans(&mut spans);
+                for (layer, bytes) in spans {
+                    spans_by_layer
+                        .entry(layer)
+                        .or_default()
+                        .insert((bytes.start, bytes.end));
+                }
+            }
+        }
+        let mut cache = SpanCache::new();
+        let mut tokens = Vec::with_capacity(spans_by_layer.len());
+        let mut tokenized = Vec::with_capacity(spans_by_layer.len());
+        for layer in spans_by_layer.keys() {
+            let text = bodies
+                .text(layer)
+                .ok_or_else(|| format!("missing verified body for layer `{layer}`"))?;
+            let (ids, offsets): (Vec<u32>, Vec<Range<usize>>) =
+                processor.aligned(text)?.into_iter().unzip();
+            tokens.push(ids);
+            tokenized.push(TokenizedBody { offsets });
+        }
+        let slices: Vec<&[u32]> = tokens.iter().map(Vec::as_slice).collect();
+        let encoded = reader.states_batch(&slices)?;
+        for (((layer, spans), tok), states) in spans_by_layer.into_iter().zip(tokenized).zip(encoded) {
+            for (start, end) in spans {
+                let range = tok.token_range(&(start..end))?;
+                let vec = self.span.encode(&states, range)?;
+                cache.insert((layer.to_owned(), start, end), vec);
+            }
+        }
+        Ok(cache)
+    }
+
+    /// One energy per alternative: the sum of its edges' directional relation energies.
+    fn alternative_scores(
+        &self,
+        reader: &Reader,
+        processor: &Processor,
+        spans: &SpanCache,
+        alternatives: &[Vec<TypedEdge>],
+        descriptors: &mut BTreeMap<String, Tensor<2>>,
+        composed: &mut BTreeMap<BindingTarget, Tensor<2>>,
+    ) -> Result<Tensor<1>, String> {
+        if alternatives.is_empty() {
+            return Err("no alternative to score".into());
+        }
+        let mut scores = Vec::with_capacity(alternatives.len());
+        for alt in alternatives {
+            if alt.is_empty() {
+                return Err("an alternative with no edge".into());
+            }
+            let mut edge_scores = Vec::with_capacity(alt.len());
+            for edge in alt {
+                let src_vec = spans
+                    .get(&(
+                        edge.source_layer.clone(),
+                        edge.source_bytes.start,
+                        edge.source_bytes.end,
+                    ))
+                    .ok_or("missing cached source span")?
+                    .clone();
+                let rel_vec = self.cached_descriptor(reader, descriptors, processor, &edge.relation)?;
+                let tgt_vec =
+                    self.target_vector(reader, &edge.target, spans, descriptors, composed, processor)?;
+                edge_scores.push(self.relation.score(src_vec, rel_vec, tgt_vec));
+            }
+            scores.push(Tensor::cat(edge_scores, 0).sum());
+        }
+        Ok(Tensor::cat(scores, 0))
+    }
+
+    /// The reader's distribution over alternatives that are each a set of edges (a listing's
+    /// candidate programs over its texts): each alternative's energy, softmaxed and read back.
+    /// Pass the `valid()` reader and heads to read without a graph.
+    pub fn weigh(
+        &self,
+        reader: &Reader,
+        processor: &Processor,
+        bodies: &dyn Bodies,
+        alternatives: &[Vec<TypedEdge>],
+    ) -> Result<Vec<f32>, String> {
+        let spans = self.span_vectors(reader, processor, bodies, alternatives)?;
+        let mut descriptors = BTreeMap::new();
+        self.prime_descriptors(reader, processor, alternatives, &mut descriptors)?;
+        let mut composed = BTreeMap::new();
+        let logits = self.alternative_scores(
+            reader,
+            processor,
+            &spans,
+            alternatives,
+            &mut descriptors,
+            &mut composed,
+        )?;
+        let probs = softmax(logits, 0)
+            .try_into_vec_as::<f32>()
+            .map_err(|e| format!("probability readback: {e:?}"))?;
+        if probs.len() != alternatives.len() || probs.iter().any(|p| !p.is_finite()) {
+            return Err("non-finite reading probabilities".into());
+        }
+        Ok(probs)
+    }
+
+    /// The differentiable loss of each task's choices: for every choice, the negative log mass
+    /// the alternatives' energies put on its compatible ones, summed per task with its count.
+    /// A choice whose every alternative is compatible teaches nothing and is not counted.
+    pub fn choice_losses(
+        &self,
+        reader: &Reader,
+        processor: &Processor,
+        bodies: &dyn Bodies,
+        choices: &[GraphChoice],
+    ) -> Result<BTreeMap<String, Loss>, String> {
+        let spans = self.span_vectors(
+            reader,
+            processor,
+            bodies,
+            choices.iter().flat_map(|c| c.alternatives.iter()),
+        )?;
+        let mut descriptors = BTreeMap::new();
+        self.prime_descriptors(
+            reader,
+            processor,
+            choices.iter().flat_map(|c| c.alternatives.iter()),
+            &mut descriptors,
+        )?;
+        let mut composed = BTreeMap::new();
+        let mut losses = BTreeMap::<String, Loss>::new();
+        for gc in choices {
+            if gc.alternatives.len() != gc.compatible.len() || gc.alternatives.is_empty() {
+                return Err(format!("invalid graph choice `{}`", gc.id));
+            }
+            let logits = self.alternative_scores(
+                reader,
+                processor,
+                &spans,
+                &gc.alternatives,
+                &mut descriptors,
+                &mut composed,
+            )?;
+            if let Some(item_loss) = event_loss(logits, &gc.compatible)? {
+                match losses.get_mut(&gc.task) {
+                    Some(acc) => {
+                        acc.sum = acc.sum.clone() + item_loss;
+                        acc.observed += 1;
+                    }
+                    None => {
+                        losses.insert(
+                            gc.task.clone(),
+                            Loss {
+                                sum: item_loss,
+                                observed: 1,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        Ok(losses)
+    }
+}
+
 impl SemanticGraph {
     /// Initialize from a verified pretrained GLiNER2.5 checkpoint directory on `device`.
     pub fn load(checkpoint: &Path, device: Device) -> Result<Self, String> {
@@ -394,14 +719,7 @@ impl SemanticGraph {
         processor: &Processor,
         text: &str,
     ) -> Result<Tensor<2>, String> {
-        if text.trim().is_empty() {
-            return Err("empty descriptor text".into());
-        }
-        let ids = processor.raw_ids(text)?;
-        let states = self.reader.states(&ids)?;
-        let weights = softmax(self.heads.desc_attn.forward(states.clone()), 0);
-        let pooled = weights.transpose().matmul(states);
-        Ok(self.heads.desc_norm.forward(pooled))
+        self.heads.encode_descriptor(&self.reader, processor, text)
     }
 
     /// Score a single candidate slot-to-field partition over one or more contextual observations
@@ -453,12 +771,19 @@ impl SemanticGraph {
         if span_vecs.is_empty() || candidates.is_empty() {
             return Err("slot choice requires at least one occurrence and candidate".into());
         }
-        let rel_vec = self.cached_descriptor(descriptors, processor, relation_text)?;
+        let rel_vec =
+            self.heads
+                .cached_descriptor(&self.reader, descriptors, processor, relation_text)?;
         let inv_obs = 1.0f64 / count_f64(span_vecs.len())?;
         let mut cand_logits = Vec::with_capacity(candidates.len());
         for cand in candidates {
             let target = match cand {
-                Some(name) => self.cached_descriptor(descriptors, processor, &name.descriptor())?,
+                Some(name) => self.heads.cached_descriptor(
+                    &self.reader,
+                    descriptors,
+                    processor,
+                    &name.descriptor(),
+                )?,
                 None => self.heads.null_anchor.val(),
             };
             let mut obs_scores = Vec::with_capacity(span_vecs.len());
@@ -472,55 +797,6 @@ impl SemanticGraph {
             cand_logits.push(Tensor::cat(obs_scores, 0).sum().mul_scalar(inv_obs));
         }
         Ok(Tensor::cat(cand_logits, 0))
-    }
-
-    fn cached_descriptor(
-        &self,
-        cache: &mut BTreeMap<String, Tensor<2>>,
-        processor: &Processor,
-        text: &str,
-    ) -> Result<Tensor<2>, String> {
-        if let Some(existing) = cache.get(text) {
-            return Ok(existing.clone());
-        }
-        let encoded = self.encode_descriptor(processor, text)?;
-        cache.insert(text.to_owned(), encoded.clone());
-        Ok(encoded)
-    }
-
-    /// The vector a binding target is: a span read in its context, an open-vocabulary
-    /// descriptor, the abstention anchor, or a composed subgraph, which the composer reads from
-    /// its operator and its role-labelled parts at any depth. Composed vectors are kept by their
-    /// target, so a subtree shared by many alternatives is composed once.
-    fn target_vector(
-        &self,
-        target: &BindingTarget,
-        span: &mut dyn FnMut(&str, ByteSpan) -> Result<Tensor<2>, String>,
-        descriptors: &mut BTreeMap<String, Tensor<2>>,
-        composed: &mut BTreeMap<BindingTarget, Tensor<2>>,
-        processor: &Processor,
-    ) -> Result<Tensor<2>, String> {
-        match target {
-            BindingTarget::Span { layer, bytes } => span(layer, *bytes),
-            BindingTarget::Descriptor(text) => self.cached_descriptor(descriptors, processor, text),
-            BindingTarget::Null => Ok(self.heads.null_anchor.val()),
-            BindingTarget::Composed { head, parts } => {
-                if let Some(existing) = composed.get(target) {
-                    return Ok(existing.clone());
-                }
-                let head_vec = self.cached_descriptor(descriptors, processor, head)?;
-                let mut edges = Vec::with_capacity(parts.len());
-                for (role, part) in parts {
-                    let role_vec = self.cached_descriptor(descriptors, processor, role)?;
-                    let part_vec =
-                        self.target_vector(part, span, descriptors, composed, processor)?;
-                    edges.push((role_vec, part_vec));
-                }
-                let vector = self.heads.composer.compose(head_vec, &edges)?;
-                composed.insert(target.clone(), vector.clone());
-                Ok(vector)
-            }
-        }
     }
 
     /// Run one differentiable forward pass over an entire `CausalShard` and optional
@@ -541,8 +817,9 @@ impl SemanticGraph {
     }
 
     /// Run one differentiable minibatch forward pass over explicit slices of slot choices,
-    /// role contrasts, and compositional graph choices. Encodes only the unique body layers
-    /// and descriptors referenced by this minibatch, each ONCE.
+    /// role contrasts, and compositional graph choices. Encodes each body layer the slot choices
+    /// and role contrasts read once, and each the graph choices read once
+    /// ([`SemanticHeads::choice_losses`]).
     pub fn forward_slice(
         &self,
         processor: &Processor,
@@ -555,7 +832,7 @@ impl SemanticGraph {
         let mut page_states = BTreeMap::<String, Tensor<2>>::new();
         let mut descriptors = BTreeMap::<String, Tensor<2>>::new();
 
-        // Collect every body layer actually referenced by choices, role contrasts, or extra graphs.
+        // Collect every body layer the slot choices and role contrasts reference.
         let mut needed_layers = Vec::new();
         for ch in slot_choices {
             for occ in &ch.occurrences {
@@ -567,18 +844,6 @@ impl SemanticGraph {
             needed_layers.push(rc.same_role.layer.clone());
             for neg in &rc.different_roles {
                 needed_layers.push(neg.layer.clone());
-            }
-        }
-        for gc in extra_choices {
-            for alt in &gc.alternatives {
-                for edge in alt {
-                    needed_layers.push(edge.source_layer.clone());
-                    let mut spans = Vec::new();
-                    edge.target.spans(&mut spans);
-                    for (layer, _) in spans {
-                        needed_layers.push(layer.to_owned());
-                    }
-                }
             }
         }
         needed_layers.sort();
@@ -662,71 +927,12 @@ impl SemanticGraph {
 
         // 3. General compositional graph choices (execution-guided / multi-edge partitions),
         //    each task its own score.
-        let mut graph_losses = BTreeMap::<String, Loss>::new();
-        let mut composed = BTreeMap::<BindingTarget, Tensor<2>>::new();
-        for gc in extra_choices {
-            if gc.alternatives.len() != gc.compatible.len() || gc.alternatives.is_empty() {
-                return Err(format!("invalid graph choice `{}`", gc.id));
-            }
-            let mut alt_scores = Vec::with_capacity(gc.alternatives.len());
-            for alt in &gc.alternatives {
-                if alt.is_empty() {
-                    return Err(format!("empty assignment in graph choice `{}`", gc.id));
-                }
-                let mut edge_scores = Vec::with_capacity(alt.len());
-                for edge in alt {
-                    let src_tok = tokenized
-                        .get(&edge.source_layer)
-                        .ok_or("missing tokenized body for graph source")?;
-                    let src_states = page_states
-                        .get(&edge.source_layer)
-                        .ok_or("missing states for graph source")?;
-                    let src_vec = self
-                        .heads
-                        .span
-                        .encode(src_states, src_tok.token_range(&edge.source_bytes.range())?)?;
-                    let rel_vec =
-                        self.cached_descriptor(&mut descriptors, processor, &edge.relation)?;
-                    let mut span_of = |layer: &str, bytes: ByteSpan| -> Result<Tensor<2>, String> {
-                        let t_tok = tokenized
-                            .get(layer)
-                            .ok_or("missing tokenized body for graph target")?;
-                        let t_states = page_states
-                            .get(layer)
-                            .ok_or("missing states for graph target")?;
-                        self.heads
-                            .span
-                            .encode(t_states, t_tok.token_range(&bytes.range())?)
-                    };
-                    let tgt_vec = self.target_vector(
-                        &edge.target,
-                        &mut span_of,
-                        &mut descriptors,
-                        &mut composed,
-                        processor,
-                    )?;
-                    edge_scores.push(self.heads.relation.score(src_vec, rel_vec, tgt_vec));
-                }
-                alt_scores.push(Tensor::cat(edge_scores, 0).sum());
-            }
-            if let Some(item_loss) = event_loss(Tensor::cat(alt_scores, 0), &gc.compatible)? {
-                match graph_losses.get_mut(&gc.task) {
-                    Some(acc) => {
-                        acc.sum = acc.sum.clone() + item_loss;
-                        acc.observed += 1;
-                    }
-                    None => {
-                        graph_losses.insert(
-                            gc.task.clone(),
-                            Loss {
-                                sum: item_loss,
-                                observed: 1,
-                            },
-                        );
-                    }
-                }
-            }
-        }
+        let graph_losses = if extra_choices.is_empty() {
+            BTreeMap::new()
+        } else {
+            self.heads
+                .choice_losses(&self.reader, processor, bodies, extra_choices)?
+        };
 
         Ok(SemanticStep {
             slot_choice: slot_loss,
@@ -866,94 +1072,17 @@ impl SemanticGraph {
     }
 
     /// The reader's distribution over alternatives that are each a set of edges (a listing's
-    /// candidate programs over its texts), read at tick zero in non-autodiff `valid()` mode:
-    /// one forward pass per distinct layer, each alternative scored as the sum of its edges'
-    /// relation energies, and the softmax read back.
+    /// candidate programs over its texts), read at tick zero in non-autodiff `valid()` mode.
     pub fn score_alternatives(
         &self,
         processor: &Processor,
-        bodies: &BTreeMap<String, BodyRecord>,
+        bodies: &dyn Bodies,
         alternatives: &[Vec<TypedEdge>],
     ) -> Result<Vec<f32>, String> {
-        if alternatives.is_empty() {
-            return Err("no alternative to score".into());
-        }
         let eval_model = self.valid();
-        let mut spans_by_layer = BTreeMap::<&str, BTreeSet<(usize, usize)>>::new();
-        for alt in alternatives {
-            for edge in alt {
-                spans_by_layer
-                    .entry(edge.source_layer.as_str())
-                    .or_default()
-                    .insert((edge.source_bytes.start, edge.source_bytes.end));
-                let mut spans = Vec::new();
-                edge.target.spans(&mut spans);
-                for (layer, bytes) in spans {
-                    spans_by_layer
-                        .entry(layer)
-                        .or_default()
-                        .insert((bytes.start, bytes.end));
-                }
-            }
-        }
-        let mut span_cache = BTreeMap::<(String, usize, usize), Tensor<2>>::new();
-        for (layer, spans) in spans_by_layer {
-            let body = bodies
-                .get(layer)
-                .ok_or_else(|| format!("missing verified body for layer `{layer}`"))?;
-            let (tokens, offsets): (Vec<u32>, Vec<Range<usize>>) =
-                processor.aligned(&body.text)?.into_iter().unzip();
-            let tok = TokenizedBody { offsets };
-            let states = eval_model.reader.states(&tokens)?;
-            for (start, end) in spans {
-                let range = tok.token_range(&(start..end))?;
-                let vec = eval_model.heads.span.encode(&states, range)?;
-                span_cache.insert((layer.to_owned(), start, end), vec);
-            }
-        }
-        let mut descriptors = BTreeMap::<String, Tensor<2>>::new();
-        let mut composed = BTreeMap::<BindingTarget, Tensor<2>>::new();
-        let mut scores = Vec::with_capacity(alternatives.len());
-        for alt in alternatives {
-            if alt.is_empty() {
-                return Err("an alternative with no edge".into());
-            }
-            let mut edge_scores = Vec::with_capacity(alt.len());
-            for edge in alt {
-                let src_vec = span_cache
-                    .get(&(
-                        edge.source_layer.clone(),
-                        edge.source_bytes.start,
-                        edge.source_bytes.end,
-                    ))
-                    .ok_or("missing cached source span")?
-                    .clone();
-                let rel_vec =
-                    eval_model.cached_descriptor(&mut descriptors, processor, &edge.relation)?;
-                let mut span_of = |layer: &str, bytes: ByteSpan| -> Result<Tensor<2>, String> {
-                    Ok(span_cache
-                        .get(&(layer.to_owned(), bytes.start, bytes.end))
-                        .ok_or("missing cached target span")?
-                        .clone())
-                };
-                let tgt_vec = eval_model.target_vector(
-                    &edge.target,
-                    &mut span_of,
-                    &mut descriptors,
-                    &mut composed,
-                    processor,
-                )?;
-                edge_scores.push(eval_model.heads.relation.score(src_vec, rel_vec, tgt_vec));
-            }
-            scores.push(Tensor::cat(edge_scores, 0).sum());
-        }
-        let probs = softmax(Tensor::cat(scores, 0), 0)
-            .try_into_vec_as::<f32>()
-            .map_err(|e| format!("probability readback: {e:?}"))?;
-        if probs.len() != alternatives.len() || probs.iter().any(|p| !p.is_finite()) {
-            return Err("non-finite reading probabilities".into());
-        }
-        Ok(probs)
+        eval_model
+            .heads
+            .weigh(&eval_model.reader, processor, bodies, alternatives)
     }
 
     /// Streaming non-autodiff `valid()` prospective evaluation across compositional
@@ -961,7 +1090,7 @@ impl SemanticGraph {
     pub fn evaluate_graph_choices(
         &self,
         processor: &Processor,
-        bodies: &BTreeMap<String, BodyRecord>,
+        bodies: &dyn Bodies,
         choices: &[GraphChoice],
     ) -> Result<GraphEvaluation, String> {
         if choices.is_empty() {
@@ -973,42 +1102,14 @@ impl SemanticGraph {
             });
         }
         let eval_model = self.valid();
-        let mut spans_by_layer = BTreeMap::<&str, BTreeSet<(usize, usize)>>::new();
-        for gc in choices {
-            for alt in &gc.alternatives {
-                for edge in alt {
-                    spans_by_layer
-                        .entry(edge.source_layer.as_str())
-                        .or_default()
-                        .insert((edge.source_bytes.start, edge.source_bytes.end));
-                    let mut spans = Vec::new();
-                    edge.target.spans(&mut spans);
-                    for (layer, bytes) in spans {
-                        spans_by_layer
-                            .entry(layer)
-                            .or_default()
-                            .insert((bytes.start, bytes.end));
-                    }
-                }
-            }
-        }
-
-        let mut span_cache = BTreeMap::<(String, usize, usize), Tensor<2>>::new();
-        for (layer, spans) in spans_by_layer {
-            let body = bodies
-                .get(layer)
-                .ok_or_else(|| format!("missing verified body for layer `{layer}`"))?;
-            let (tokens, offsets): (Vec<u32>, Vec<Range<usize>>) =
-                processor.aligned(&body.text)?.into_iter().unzip();
-            let tok = TokenizedBody { offsets };
-            let states = eval_model.reader.states(&tokens)?;
-            for (start, end) in spans {
-                let range = tok.token_range(&(start..end))?;
-                let vec = eval_model.heads.span.encode(&states, range)?;
-                span_cache.insert((layer.to_owned(), start, end), vec);
-            }
-        }
-
+        let heads = &eval_model.heads;
+        let reader = &eval_model.reader;
+        let spans = heads.span_vectors(
+            reader,
+            processor,
+            bodies,
+            choices.iter().flat_map(|c| c.alternatives.iter()),
+        )?;
         let mut descriptors = BTreeMap::<String, Tensor<2>>::new();
         let mut composed = BTreeMap::<BindingTarget, Tensor<2>>::new();
         let mut evaluated = 0usize;
@@ -1020,41 +1121,14 @@ impl SemanticGraph {
             if gc.alternatives.len() != gc.compatible.len() || gc.alternatives.is_empty() {
                 return Err(format!("invalid graph choice `{}`", gc.id));
             }
-            let mut alt_scores = Vec::with_capacity(gc.alternatives.len());
-            for alt in &gc.alternatives {
-                if alt.is_empty() {
-                    return Err(format!("empty assignment in graph choice `{}`", gc.id));
-                }
-                let mut edge_scores = Vec::with_capacity(alt.len());
-                for edge in alt {
-                    let src_vec = span_cache
-                        .get(&(
-                            edge.source_layer.clone(),
-                            edge.source_bytes.start,
-                            edge.source_bytes.end,
-                        ))
-                        .ok_or("missing cached source span for graph choice")?
-                        .clone();
-                    let rel_vec =
-                        eval_model.cached_descriptor(&mut descriptors, processor, &edge.relation)?;
-                    let mut span_of = |layer: &str, bytes: ByteSpan| -> Result<Tensor<2>, String> {
-                        Ok(span_cache
-                            .get(&(layer.to_owned(), bytes.start, bytes.end))
-                            .ok_or("missing cached target span for graph choice")?
-                            .clone())
-                    };
-                    let tgt_vec = eval_model.target_vector(
-                        &edge.target,
-                        &mut span_of,
-                        &mut descriptors,
-                        &mut composed,
-                        processor,
-                    )?;
-                    edge_scores.push(eval_model.heads.relation.score(src_vec, rel_vec, tgt_vec));
-                }
-                alt_scores.push(Tensor::cat(edge_scores, 0).sum());
-            }
-            let logits = Tensor::cat(alt_scores, 0);
+            let logits = heads.alternative_scores(
+                reader,
+                processor,
+                &spans,
+                &gc.alternatives,
+                &mut descriptors,
+                &mut composed,
+            )?;
             let Some(loss_tensor) = event_loss(logits.clone(), &gc.compatible)? else {
                 continue;
             };
@@ -1103,6 +1177,44 @@ impl SemanticGraph {
             mean_compatible_mass,
             top_compatible_hits,
         })
+    }
+}
+
+/// The reader at tick zero: GLiNER2.5 with its compositional heads, weighing each listing's
+/// candidate readings from its governing text ([`crate::semantic::live::Weigh`]). Its version
+/// names the checkpoint its weights come from.
+pub struct TickZero {
+    model: SemanticGraph,
+    processor: Processor,
+    version: String,
+}
+
+impl TickZero {
+    /// A reader over `model`, tokenized by `processor`, stated as `version`.
+    pub fn new(model: SemanticGraph, processor: Processor, version: &str) -> Result<Self, String> {
+        if version.is_empty() {
+            return Err("a reader stated by no version".into());
+        }
+        Ok(Self {
+            model,
+            processor,
+            version: version.to_owned(),
+        })
+    }
+}
+
+impl crate::semantic::live::Weigh for TickZero {
+    fn version(&self) -> String {
+        self.version.clone()
+    }
+
+    fn weigh(
+        &self,
+        bodies: &BTreeMap<String, String>,
+        alternatives: &[Vec<TypedEdge>],
+    ) -> Result<Vec<f32>, String> {
+        self.model
+            .score_alternatives(&self.processor, bodies, alternatives)
     }
 }
 

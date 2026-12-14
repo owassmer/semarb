@@ -45,6 +45,15 @@ pub struct Score {
 #[derive(Default, Serialize)]
 pub struct Report {
     pub inspect_only: bool,
+    /// Lessons System One's fold taught, by task: queued for training, or scored prospectively.
+    pub lessons: BTreeMap<String, u64>,
+    /// Each task's prospective lesson score: lessons scored and their summed negative log mass
+    /// on the readings each settlement found compatible.
+    pub lesson_nll: BTreeMap<String, (u64, f64)>,
+    /// Lessons settled inside the evidence the checkpoint was trained on, so not prospective.
+    pub lessons_in_training_evidence: u64,
+    /// System One's census at the end of the run.
+    pub system_one: BTreeMap<String, u64>,
     pub backward_passes: u64,
     pub differentiated: u64,
     pub peak_active: usize,
@@ -57,6 +66,8 @@ pub struct Report {
     pub evidence_ns: u64,
     pub fold_ns: u128,
     pub history_ns: u128,
+    /// Time folding System One, its readings and its lessons.
+    pub system_one_ns: u128,
     pub panel_ns: u128,
     pub backward_and_forward_ns: u128,
     pub gpu_wait_ns: u128,

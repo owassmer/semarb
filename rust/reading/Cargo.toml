@@ -25,6 +25,7 @@ xml-rs = "0.8.29"
 zip = { version = "0.6.6", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
+base64 = { version = "0.23", default-features = false, features = ["std"] }
 codec = { path = "../codec" }
 
 # Numerical lowering and evidence consumers do not require Burn.
@@ -39,10 +40,6 @@ cuda = ["encoder", "burn/cuda"]
 
 [[bin]]
 name = "encoder_check"
-required-features = ["encoder"]
-
-[[bin]]
-name = "system_one"
 required-features = ["encoder"]
 
 [[bin]]

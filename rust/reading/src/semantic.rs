@@ -32,5 +32,3 @@ pub mod live;
 pub mod model;
 pub mod relation;
 pub mod shard;
-#[cfg(feature = "encoder")]
-pub mod train;

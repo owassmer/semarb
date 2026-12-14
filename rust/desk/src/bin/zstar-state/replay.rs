@@ -9,9 +9,10 @@ use latent::world::{Basis, Intervention};
 mod actions;
 use exact::name::Agreement;
 use latent::world::{
-    device, value, Estimate, Example, History, Learned, Measure, Observation, Processor, Query,
-    Target, Trainer,
+    device, lesson_usable, record_seq, value, Estimate, Example, History, Learned, Lesson,
+    Measure, Observation, Processor, Query, Target, Trainer,
 };
+use reading::semantic::live::SystemOne;
 use reading::{
     archive::Prior,
     outcome::{Compiler, Law},
@@ -100,6 +101,12 @@ fn run_batch(
                 }
                 Target::Native { domain, .. } => domain.scope.iter().for_each(count_obs),
                 Target::Decision(case) => case.domain().scope.iter().for_each(count_obs),
+                Target::Reading(lesson) => {
+                    for text in lesson.bodies.values() {
+                        totals.source_uses += 1;
+                        totals.tokens += u64::try_from(text.len()).map_err(|_| "text length")?;
+                    }
+                }
             }
         }
         totals.distinct_observations_per_batch +=
@@ -151,6 +158,11 @@ struct Run {
     panel: Fold,
     table: Table,
     active: BTreeMap<ActionId, actions::Experiment>,
+    /// System One, folded on every transition: what it reads of each listing, and the lessons
+    /// each settlement teaches its reader.
+    one: SystemOne,
+    /// Lessons waiting for the cut they may train at.
+    waiting: Vec<(u64, Arc<Lesson>)>,
 }
 fn create(path: &std::path::Path) -> Result<File, String> {
     File::options()
@@ -252,11 +264,17 @@ impl Run {
         }
         Ok(())
     }
+    /// Train on everything queued, a step per `--batch` examples: one transition can reveal far
+    /// more than a batch (a settled-history page teaches a lesson per market).
     fn flush(&mut self, through: u64) -> Result<(), String> {
-        if self.queue.is_empty() {
-            return Ok(());
+        while !self.queue.is_empty() {
+            let n = self.options.batch.min(self.queue.len());
+            let batch: Vec<Example> = self.queue.drain(..n).collect();
+            self.flush_batch(through, batch)?;
         }
-        let batch = std::mem::take(&mut self.queue);
+        Ok(())
+    }
+    fn flush_batch(&mut self, through: u64, batch: Vec<Example>) -> Result<(), String> {
         let mut updated = None;
         let mut failed_send = false;
         match &mut self.engine {
@@ -415,6 +433,61 @@ impl Run {
         }
         Ok(())
     }
+    /// Fold the transition's events into System One, then every lesson it taught that may train
+    /// by this cut: queued while it is inside the training prefix, scored prospectively by the
+    /// trained reader after it.
+    fn fold_system_one(&mut self, view: &View, t: &Transition) -> Result<(), String> {
+        let started = std::time::Instant::now();
+        for e in t.events() {
+            self.one.apply(view, e)?;
+        }
+        for lesson in self.one.take_lessons() {
+            let usable = lesson_usable(&lesson)?;
+            self.waiting.push((usable, Arc::new(lesson)));
+        }
+        self.report.system_one_ns += started.elapsed().as_nanos();
+        let cut = t.cut;
+        let mut ready = Vec::new();
+        self.waiting.retain(|(usable, lesson)| {
+            if *usable <= cut {
+                ready.push((*usable, Arc::clone(lesson)));
+                false
+            } else {
+                true
+            }
+        });
+        for (usable, lesson) in ready {
+            self.teach(lesson, usable)?;
+        }
+        Ok(())
+    }
+    fn teach(&mut self, lesson: Arc<Lesson>, usable: u64) -> Result<(), String> {
+        if self.previous.is_some_and(|c| usable <= c) {
+            return Ok(());
+        }
+        let evidence = record_seq(&lesson.evidence)?;
+        *self
+            .report
+            .lessons
+            .entry(lesson.choice.task.clone())
+            .or_default() += 1;
+        if self.options.through.is_some_and(|c| usable <= c) {
+            self.queue.push(Example {
+                usable,
+                target: Target::Reading(lesson),
+            });
+        } else if self.report.trained_through.is_some_and(|c| evidence > c) {
+            let scores = self.trainer()?.lesson_scores(std::slice::from_ref(&lesson))?;
+            for (task, (n, sum)) in scores {
+                let entry = self.report.lesson_nll.entry(task).or_insert((0, 0.));
+                entry.0 += u64::try_from(n).map_err(|_| "lesson count")?;
+                entry.1 += f64::from(sum);
+            }
+        } else {
+            self.report.lessons_in_training_evidence += 1;
+        }
+        Ok(())
+    }
     fn interrupt(&mut self, seq: u64) -> Result<(), String> {
         self.report.censored += u64::try_from(2 * self.next_book.len() + self.next_print.len())
             .map_err(|_| "pending count")?;
@@ -524,6 +597,7 @@ impl Run {
         let mut fixes = BTreeMap::new();
         let mut prints = BTreeMap::new();
         self.retire(t)?;
+        self.fold_system_one(view, t)?;
         for e in t.events() {
             if let Event::ListingDeclared { listing, .. } = e {
                 let key = scoped_key(listing.id());
@@ -814,6 +888,8 @@ pub(super) fn run(options: Options) -> Result<(), String> {
         fixing: BTreeMap::new(),
         listing_read: BTreeMap::new(),
         fixed: BTreeSet::new(),
+        one: SystemOne::new("system one fold")?,
+        waiting: Vec::new(),
     };
     let mut prefix = Sha256::new();
     let start = std::time::Instant::now();
@@ -893,6 +969,31 @@ pub(super) fn run(options: Options) -> Result<(), String> {
     run.report.action_refusals = run.panel.refusals;
     run.report.censored +=
         u64::try_from(run.fixing.len() + run.listing_read.len()).map_err(|_| "unresolved count")?;
+    let census = run.one.census();
+    let count = |n: usize| u64::try_from(n).map_err(|_| "a census count");
+    for (name, n) in [
+        ("listings", census.listings),
+        ("determinations", census.determinations),
+        ("trials", census.trials),
+        ("constructions", census.constructions),
+        ("explained_constructions", census.explained_constructions),
+        ("readings", census.readings),
+        ("declared_readings", census.declared_readings),
+        ("tick_zero_readings", census.tick_zero_readings),
+        ("weighed_readings", census.weighed_readings),
+        ("unweighed_readings", census.unweighed_readings),
+        ("without_candidates", census.without_candidates),
+        ("without_program", census.without_program),
+        ("unexplained", census.unexplained),
+        ("contradicted", census.contradicted),
+        ("governing_pages", census.governing_pages),
+        ("waiting_lessons", run.waiting.len()),
+    ] {
+        run.report.system_one.insert(name.into(), count(n)?);
+    }
+    for (task, n) in census.lessons {
+        run.report.system_one.insert(format!("lessons {task}"), count(n)?);
+    }
     if let Some(mut writer) = run.writer {
         writer.flush().map_err(|e| e.to_string())?;
     }

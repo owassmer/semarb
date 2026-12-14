@@ -11,6 +11,7 @@ use crate::number::{count, rational};
 use burn::prelude::*;
 pub use checkpoint::Lineage;
 use exact::num::{Mag, Q};
+pub use reading::semantic::live::Lesson;
 use exact::schema::Side;
 pub use history::{value, History, Learned, Observation, Text};
 pub use memory::{Recall, RecallCensus};
@@ -291,6 +292,10 @@ pub enum Target {
         domain: Native,
         compatible: Vec<bool>,
     },
+    /// A lesson a settlement teaches the reader: a choice among readings of a listing's
+    /// governing text, scored by the reader's compositional heads. Its cut is the record its
+    /// texts were last stated at.
+    Reading(Arc<Lesson>),
 }
 impl Target {
     pub fn cut(&self) -> Result<u64, String> {
@@ -298,8 +303,23 @@ impl Target {
             Self::Scalar { query, .. } | Self::Fill { query, .. } => Ok(query.observation.cut),
             Self::Native { domain, .. } => domain.cut(),
             Self::Decision(row) => row.domain().cut(),
+            Self::Reading(lesson) => record_seq(&lesson.evidence),
         }
     }
+}
+/// A tape record's sequence number.
+pub fn record_seq(record: &Mag) -> Result<u64, String> {
+    match record {
+        Mag::Small { value } => Ok(*value),
+        Mag::Wide { .. } => Err("a record past 64 bits".into()),
+    }
+}
+/// When a lesson may train: once the determination that settles it is on the tape, and strictly
+/// after the record its texts were last stated at.
+pub fn lesson_usable(lesson: &Lesson) -> Result<u64, String> {
+    let evidence = record_seq(&lesson.evidence)?;
+    let settled = record_seq(&lesson.record)?;
+    Ok(settled.max(evidence.checked_add(1).ok_or("a record at the end of the tape")?))
 }
 impl Native {
     pub fn cut(&self) -> Result<u64, String> {

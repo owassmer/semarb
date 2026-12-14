@@ -14,6 +14,7 @@ use burn::{
 };
 use exact::num::Cmp;
 use reading::governance::{supervision, Reader};
+use reading::semantic::live::{Lesson, Weigh};
 use std::{
     collections::BTreeMap,
     path::Path,
@@ -74,6 +75,8 @@ pub struct Example {
 #[derive(Debug)]
 pub struct TrainingStats {
     pub loss: f32,
+    /// Lessons in the step: choices among readings a settlement taught.
+    pub lessons: usize,
     pub grad_norm: f32,
     pub steps: u64,
     pub examples: usize,
@@ -270,6 +273,7 @@ impl Trainer {
         let mut fill = Vec::new();
         let mut groups = std::collections::HashMap::new();
         let mut native = Vec::new();
+        let mut lessons: Vec<&Arc<Lesson>> = Vec::new();
         let mut decisions = std::collections::BTreeMap::new();
         for ex in examples {
             if ex.usable > through || ex.usable <= ex.target.cut()? {
@@ -282,6 +286,7 @@ impl Trainer {
                         return Err("future revelation or duplicate economic decision".into());
                     }
                 }
+                Target::Reading(lesson) => lessons.push(lesson),
                 Target::Native { domain, compatible } => {
                     if compatible.len() != domain.outcomes.len() || !compatible.contains(&true) {
                         return Err("inconsistent settlement revelation".into());
@@ -491,6 +496,32 @@ impl Trainer {
                 count += 1;
             }
         }
+        // What settlements taught the reader: each task's choices among readings, scored by the
+        // compositional heads over the same reader, one term per task.
+        if !lessons.is_empty() {
+            let mut bodies = BTreeMap::<String, String>::new();
+            let mut choices = Vec::with_capacity(lessons.len());
+            for lesson in &lessons {
+                for (layer, text) in &lesson.bodies {
+                    if !bodies.contains_key(layer) {
+                        bodies.insert(layer.clone(), text.clone());
+                    }
+                }
+                choices.push(lesson.choice.clone());
+            }
+            let losses =
+                self.net
+                    .semantic
+                    .choice_losses(&self.net.reader, &self.processor, &bodies, &choices)?;
+            for task in losses.into_values() {
+                if task.observed == 0 {
+                    continue;
+                }
+                terms.push(task.sum.div_scalar(float_of_usize(task.observed)));
+                count += 1;
+                observed += task.observed;
+            }
+        }
         if let Some((_, batch)) = semantics {
             for task in self.net.reader.supervise(batch)?.into_values() {
                 if task.observed == 0 {
@@ -549,6 +580,7 @@ impl Trainer {
         Ok((
             TrainingStats {
                 loss: loss_value,
+                lessons: lessons.len(),
                 grad_norm,
                 steps: self.lineage.steps,
                 examples: observed,
@@ -558,6 +590,61 @@ impl Trainer {
             },
             gradients,
         ))
+    }
+}
+
+impl Trainer {
+    /// Each task's mean negative log mass the trained reader puts on the readings each lesson
+    /// found compatible, with its count: a prospective score of lessons whose texts were all
+    /// stated after the weights' training cut.
+    pub fn lesson_scores(&self, lessons: &[Arc<Lesson>]) -> Result<BTreeMap<String, (usize, f32)>, String> {
+        let mut bodies = BTreeMap::<String, String>::new();
+        let mut choices = Vec::with_capacity(lessons.len());
+        for lesson in lessons {
+            self.validate_cut(super::record_seq(&lesson.evidence)?)?;
+            for (layer, text) in &lesson.bodies {
+                if !bodies.contains_key(layer) {
+                    bodies.insert(layer.clone(), text.clone());
+                }
+            }
+            choices.push(lesson.choice.clone());
+        }
+        let model = self.net.valid();
+        let mut out = BTreeMap::new();
+        for (task, loss) in model
+            .semantic
+            .choice_losses(&model.reader, &self.processor, &bodies, &choices)?
+        {
+            out.insert(task, (loss.observed, floats(loss.sum)?[0]));
+        }
+        Ok(out)
+    }
+}
+
+/// Z*'s own reader weighs System One's readings: the trained reader and compositional heads,
+/// read without a graph, stated by the checkpoint lineage they come from.
+impl Weigh for Trainer {
+    fn version(&self) -> String {
+        let initial: String = self.lineage.initial.iter().map(|b| format!("{b:02x}")).collect();
+        let through = match self.lineage.through {
+            Some(cut) => cut.to_string(),
+            None => "no cut".into(),
+        };
+        format!(
+            "z* reader from {initial} after {} steps through {through}",
+            self.lineage.steps
+        )
+    }
+
+    fn weigh(
+        &self,
+        bodies: &BTreeMap<String, String>,
+        alternatives: &[Vec<reading::semantic::graph::TypedEdge>],
+    ) -> Result<Vec<f32>, String> {
+        let model = self.net.valid();
+        model
+            .semantic
+            .weigh(&model.reader, &self.processor, bodies, alternatives)
     }
 }
 

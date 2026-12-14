@@ -740,6 +740,25 @@ pub struct LoweredJointRelation {
     pub unlowered: Vec<(CoordSpan, Unlowered)>,
 }
 
+impl LoweredJointRelation {
+    /// Each claim and the port it pays on: the certified class of its observation, named by the
+    /// span that represents it. Claims named by one port read one observation.
+    pub fn ports(&self) -> Vec<(ClaimKey, String)> {
+        self.claims
+            .iter()
+            .map(|c| {
+                (
+                    c.claim.clone(),
+                    format!(
+                        "{} {}..{}",
+                        c.observation.layer, c.observation.bytes.start, c.observation.bytes.end
+                    ),
+                )
+            })
+            .collect()
+    }
+}
+
 /// What one claim's programs read: the slot values its texts write, by slot.
 fn written_slots(fixed: &Bindings, slots: usize) -> Vec<Option<Q>> {
     (0..slots)
