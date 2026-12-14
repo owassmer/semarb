@@ -533,3 +533,102 @@ def test_lake_build_dir_follows_the_extracted_model_and_alternation_reuses_it(tm
     runner.select_lake_build_dir(work, builds, kept=2)
     assert sorted(d.name for d in builds.iterdir()) == sorted([Path(again["dir"]).name, Path(link.resolve()).name])
     assert not Path(second["dir"]).exists()
+
+
+def _commit(repo: Path, name: str, text: str) -> str:
+    (repo / name).write_text(text, encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", name)
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def test_merge_queue_fast_forwards_integration_only_onto_a_candidate_that_contains_it(
+    tmp_path: Path, monkeypatch
+) -> None:
+    runner = _load("ci_runner")
+    r = _integration_repo(tmp_path)
+    repo = Path(r["git_dir"]).parent
+    monkeypatch.setattr(runner, "REPO_BARE", Path(r["git_dir"]))
+    monkeypatch.setattr(runner, "INTEGRATION_LOG", tmp_path / "integration.jsonl")
+    # A candidate: integration's tip plus one commit.
+    _git(repo, "switch", "-q", "-c", "integration/candidate-1", r["tip"])
+    candidate = _commit(repo, "e.txt", "the candidate's change\n")
+
+    assert runner.advance_integration(r["tip"]) == {"advanced": False, "reason": "already the tip", "tip": r["tip"]}
+    refused = runner.advance_integration(r["not_in"])
+    assert refused["advanced"] is False and "does not fast-forward" in refused["reason"]
+    assert runner.integration_tip() == r["tip"]
+
+    moved = runner.advance_integration(candidate)
+    assert moved["advanced"] is True and moved["from"] == r["tip"] and moved["to"] == candidate
+    assert runner.integration_tip() == candidate
+    logged = [json.loads(line) for line in (tmp_path / "integration.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [(e["from"], e["to"]) for e in logged] == [(r["tip"], candidate)]
+    # The old tip no longer fast-forwards anything onto the new one.
+    assert runner.advance_integration(r["tip"])["advanced"] is False
+
+    # A gate that already passed without --merge merges when asked again, once.
+    second = _commit(repo, "f.txt", "another\n")
+    vpath = tmp_path / "verdict.json"
+    runner.atomic_write_json(vpath, {"sha": second, "mode": "release-gate", "exit_code": 0, "status": "PASS"})
+    v = runner.merge_onto_cached_verdict(vpath, second)
+    assert v["integration"]["advanced"] is True and runner.integration_tip() == second
+    again = runner.merge_onto_cached_verdict(vpath, second)
+    assert again["integration"] == v["integration"]
+    # A red gate never merges.
+    third = _commit(repo, "g.txt", "red\n")
+    runner.atomic_write_json(vpath, {"sha": third, "mode": "release-gate", "exit_code": 1, "status": "FAIL"})
+    assert "integration" not in runner.merge_onto_cached_verdict(vpath, third)
+    assert runner.integration_tip() == second
+
+
+def test_ci_py_brings_the_workers_integration_up_to_the_merge_queue(tmp_path: Path) -> None:
+    ci = _load("ci")
+    # gate-1's mirror and a worker's repository with integration checked out in a linked worktree.
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    _git(origin, "init", "-q", "-b", "integration/one-state")
+    base = _commit(origin, "a.txt", "base\n")
+    mirror = tmp_path / "mirror.git"
+    _git(tmp_path, "clone", "-q", "--bare", str(origin), str(mirror))
+    local = tmp_path / "local"
+    _git(tmp_path, "clone", "-q", str(mirror), str(local))
+    _git(local, "switch", "-q", "-c", "work/x")
+    wt = tmp_path / "integration-wt"
+    _git(local, "worktree", "add", "-q", str(wt), "integration/one-state")
+    url = str(mirror)
+
+    assert ci.sync_integration(local, url) == ""
+
+    # The merge queue moved gate-1's tip: the clean worktree follows, files and all.
+    merged = _commit(origin, "b.txt", "merged by the queue\n")
+    _git(origin, "push", "-q", str(mirror), "integration/one-state")
+    line = ci.sync_integration(local, url)
+    assert f"{base[:12]} -> {merged[:12]}" in line
+    assert _git(local, "rev-parse", "integration/one-state") == merged
+    assert (wt / "b.txt").read_text(encoding="utf-8") == "merged by the queue\n"
+
+    # A worktree with uncommitted changes is left where it is, and says why.
+    nxt = _commit(origin, "c.txt", "next\n")
+    _git(origin, "push", "-q", str(mirror), "integration/one-state")
+    (wt / "a.txt").write_text("someone's edit in progress\n", encoding="utf-8")
+    note = ci.sync_integration(local, url)
+    assert "uncommitted changes" in note and _git(local, "rev-parse", "integration/one-state") == merged
+    (wt / "a.txt").write_text("base\n", encoding="utf-8")
+
+    # With no worktree on the branch, the ref itself moves.
+    _git(local, "worktree", "remove", str(wt))
+    assert "->" in ci.sync_integration(local, url)
+    assert _git(local, "rev-parse", "integration/one-state") == nxt
+
+    # A local integration ahead of gate-1's is not rewound (push_commit carries it up instead).
+    _git(local, "switch", "-q", "integration/one-state")
+    ahead = _commit(local, "d.txt", "liesma's local merge\n")
+    assert ci.sync_integration(local, url) == ""
+    assert _git(local, "rev-parse", "integration/one-state") == ahead
+
+    # Diverged: reported, neither moved.
+    _commit(origin, "e.txt", "elsewhere\n")
+    _git(origin, "push", "-q", "--force", str(mirror), "integration/one-state")
+    assert "diverged" in ci.sync_integration(local, url)
+    assert _git(local, "rev-parse", "integration/one-state") == ahead

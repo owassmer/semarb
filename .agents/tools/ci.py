@@ -8,6 +8,8 @@ Replaces tar+scp+rm-rf syncs and 8 private full builds with one git-backed seria
   python3 .agents/tools/ci.py --release-gate           # full xtask gate (Charon/Aeneas/Lean/bins/controls)
   python3 .agents/tools/ci.py --detach                 # push + enqueue and return immediately
   python3 .agents/tools/ci.py --all-lanes              # run every lane to its end (default: a red lane stops the others)
+  python3 .agents/tools/ci.py <candidate> --release-gate --merge
+                                                       # merge queue: on PASS, gate-1 fast-forwards integration/one-state
   python3 .agents/tools/ci.py --status [ref]           # read cached verdict or queue status
   python3 .agents/tools/ci.py build <name> [--example] [-p pkg] [ref]
                                                        # build a cached release binary into gate-1:/work/ci/bins/<sha>/<name>
@@ -177,6 +179,77 @@ def push_commit(repo: Path, sha: str, remote_ref: str) -> float:
     return time.monotonic() - t0
 
 
+def _git(repo: Path, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["git", *args], cwd=repo, env=env, capture_output=True, text=True, check=False)
+
+
+def _worktree_on(repo: Path, ref: str) -> Path | None:
+    """The worktree, if any, that has `ref` checked out."""
+    listing = _git(repo, "worktree", "list", "--porcelain").stdout
+    path: Path | None = None
+    for line in listing.splitlines():
+        if line.startswith("worktree "):
+            path = Path(line[len("worktree ") :])
+        elif line == f"branch {ref}" and path is not None:
+            return path
+    return None
+
+
+def _worktree_busy(worktree: Path) -> str:
+    """Why a fast-forward must not touch this worktree now, or "" if it may."""
+    if _git(worktree, "status", "--porcelain", "--untracked-files=no").stdout.strip():
+        return "it has uncommitted changes"
+    for name in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply"):
+        marker = _git(worktree, "rev-parse", "--git-path", name).stdout.strip()
+        if marker and (worktree / marker).exists():
+            return f"a {name} is in progress there"
+    return ""
+
+
+def sync_integration(repo: Path, url: str | None = None) -> str:
+    """Fast-forward this repository's integration/one-state to gate-1's.
+
+    The merge queue moves gate-1's integration/one-state when a candidate passes its release gate,
+    so every ci.py call brings the workers' copy up to it. Only a fast-forward: a local
+    integration ahead of gate-1's is pushed up by push_commit instead, and two that diverged are
+    reported and left alone. If a worktree has the branch checked out, it is fast-forwarded there
+    (`merge --ff-only`) so its files follow, and only when it is clean and nothing is in progress.
+    Returns a line to print, or "" when there was nothing to do.
+    """
+    url = url or f"ssh://{GATE_HOST}{GATE_REPO}"
+    env = dict(os.environ, GIT_SSH_COMMAND=ssh_cmd_str())
+    local = _git(repo, "rev-parse", "--verify", "-q", f"{INTEGRATION_REF}^{{commit}}").stdout.strip()
+    if not local:
+        return ""
+    listed = _git(repo, "ls-remote", url, INTEGRATION_REF, env=env)
+    remote = listed.stdout.split("\t", 1)[0].strip() if listed.returncode == 0 else ""
+    if not remote:
+        return f"note: could not read gate-1's {INTEGRATION_REF}: {listed.stderr.strip()}"
+    if remote == local:
+        return ""
+    if _git(repo, "cat-file", "-e", f"{remote}^{{commit}}").returncode != 0:
+        fetched = _git(repo, "fetch", "--quiet", "--no-tags", url, INTEGRATION_REF, env=env)
+        if fetched.returncode != 0:
+            return f"note: could not fetch gate-1's {INTEGRATION_REF}: {fetched.stderr.strip()}"
+    if _git(repo, "merge-base", "--is-ancestor", local, remote).returncode != 0:
+        if _git(repo, "merge-base", "--is-ancestor", remote, local).returncode == 0:
+            return ""
+        return f"note: {INTEGRATION_REF} here ({local[:12]}) and on gate-1 ({remote[:12]}) have diverged; left as they are"
+    worktree = _worktree_on(repo, INTEGRATION_REF)
+    if worktree is not None:
+        busy = _worktree_busy(worktree)
+        if busy:
+            return f"note: gate-1's {INTEGRATION_REF} is {remote[:12]}; {worktree} stays at {local[:12]} because {busy}"
+        merged = _git(worktree, "merge", "--ff-only", "--quiet", remote)
+        if merged.returncode != 0:
+            return f"note: fast-forward of {worktree} to {remote[:12]} failed: {merged.stderr.strip()}"
+    else:
+        moved = _git(repo, "update-ref", "-m", "ci.py: gate-1's integration/one-state", INTEGRATION_REF, remote, local)
+        if moved.returncode != 0:
+            return f"note: {INTEGRATION_REF} moved here meanwhile; left at it: {moved.stderr.strip()}"
+    return f"{INTEGRATION_REF}: {local[:12]} -> {remote[:12]} (gate-1's merge queue)"
+
+
 def remote_run(command: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [*ssh_base(), "-n", GATE_HOST, command],
@@ -214,6 +287,12 @@ def print_verdict(verdict: dict[str, Any], *, cached: bool = False) -> None:
     artifact = verdict.get("artifact")
     if isinstance(artifact, dict) and artifact.get("path"):
         print(f"  artifact: gate-1:{artifact['path']}  sha256={artifact.get('sha256', '')}  bytes={artifact.get('bytes', 0)}")
+    integ = verdict.get("integration")
+    if isinstance(integ, dict):
+        if integ.get("advanced"):
+            print(f"  merge queue: {INTEGRATION_REF} {str(integ.get('from', ''))[:12]} -> {str(integ.get('to', ''))[:12]}")
+        else:
+            print(f"  merge queue: not merged ({integ.get('reason', '')})")
     if verdict.get("stopped_by"):
         red = ", ".join(verdict.get("red_lanes") or [])
         stopped = ", ".join(verdict.get("stopped_lanes") or []) or "none"
@@ -342,6 +421,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--features", default="", help="With 'build': comma-separated Cargo features (e.g. cuda)")
     parser.add_argument("--force", action="store_true", help="Ignore cached verdict and re-run")
     parser.add_argument(
+        "--merge",
+        action="store_true",
+        help="With --release-gate: on PASS, fast-forward integration/one-state to this commit (the merge queue)",
+    )
+    parser.add_argument(
         "--all-lanes",
         action="store_true",
         help="Run every lane to its end; by default a red lane stops the others",
@@ -358,6 +442,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     repo = Path(git_out(["rev-parse", "--show-toplevel"], Path.cwd()))
+    if args.merge and not args.release_gate:
+        print("--merge goes with --release-gate: the merge queue takes a candidate on its release gate", file=sys.stderr)
+        return 2
+    synced = sync_integration(repo)
+    if synced:
+        print(synced, file=sys.stderr)
     if args.target == "sync":
         if not args.sync_name:
             print("usage: ci.py sync <name> [--wip]", file=sys.stderr)
@@ -406,14 +496,18 @@ def main(argv: list[str] | None = None) -> int:
 
     prio = args.priority
     if prio is None:
-        if remote_ref == "refs/heads/integration/one-state":
+        if remote_ref == "refs/heads/integration/one-state" or args.merge:
             prio = 0
         elif is_build:
             prio = 1
         else:
             prio = 2
     submitter = detect_submitter(repo)
-    force_flag = (" --force" if args.force else "") + (" --all-lanes" if args.all_lanes else "")
+    force_flag = (
+        (" --force" if args.force else "")
+        + (" --all-lanes" if args.all_lanes else "")
+        + (" --merge" if args.merge else "")
+    )
     extra_build = ""
     if is_build:
         extra_build = f" --bin-name {shlex.quote(bin_name)} --bin-kind {shlex.quote(bin_kind)}"
@@ -432,6 +526,10 @@ def main(argv: list[str] | None = None) -> int:
     info = json.loads(enq.stdout)
     if info.get("state") == "cached":
         verdict = info["verdict"]
+        if (verdict.get("integration") or {}).get("advanced"):
+            synced = sync_integration(repo)
+            if synced:
+                print(synced, file=sys.stderr)
         if args.json:
             print(json.dumps(verdict, indent=2, sort_keys=True))
         else:
@@ -469,6 +567,10 @@ def main(argv: list[str] | None = None) -> int:
         state = str(data.get("state", ""))
         if state == "done":
             verdict = data["verdict"]
+            if (verdict.get("integration") or {}).get("advanced"):
+                synced = sync_integration(repo)
+                if synced:
+                    print(synced, file=sys.stderr)
             if args.json:
                 print(json.dumps(verdict, indent=2, sort_keys=True))
             else:

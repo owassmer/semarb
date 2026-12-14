@@ -765,11 +765,18 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
                 "load_start": load_start,
                 "load_end": Path("/proc/loadavg").read_text(encoding="utf-8").strip() if Path("/proc/loadavg").is_file() else "",
                 "checkout_ms": checkout["elapsed_ms"],
+                "lake_build": checkout.get("lake_build", {}),
                 "published_bins": published_bins,
                 "lanes": gate_lanes,
                 **{k: v for k, v in outcome.items() if k != "exit_code"},
                 "log_dir": str(log_dir),
             }
+            if job.get("merge"):
+                verdict["integration"] = (
+                    advance_integration(sha)
+                    if exit_code == 0
+                    else {"advanced": False, "reason": "the release gate is red"}
+                )
             atomic_write_json(VERDICTS_DIR / mode / f"{sha}.json", verdict)
             return verdict
 
@@ -1053,6 +1060,7 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
             "load_start": load_start,
             "load_end": Path("/proc/loadavg").read_text(encoding="utf-8").strip() if Path("/proc/loadavg").is_file() else "",
             "checkout_ms": checkout["elapsed_ms"],
+            "lake_build": checkout.get("lake_build", {}),
             "lanes": lanes,
             **{k: v for k, v in outcome.items() if k != "exit_code"},
             "log_dir": str(log_dir),
@@ -1115,6 +1123,52 @@ def adds_nothing_to(tip: str, sha: str) -> bool:
     if tip_tree.returncode != 0 or merged.returncode != 0:
         return False
     return merged.stdout.split("\n", 1)[0].strip() == tip_tree.stdout.strip()
+
+
+INTEGRATION_LOG = CI_ROOT / "integration.jsonl"
+
+
+def advance_integration(sha: str) -> dict[str, Any]:
+    """The merge queue: move integration/one-state to a candidate whose release gate just passed.
+
+    Only a fast-forward: the candidate must contain the current tip, so nothing on integration is
+    ever lost or rewritten, and the move is a compare-and-swap on the tip the check was made
+    against, so a tip moved meanwhile (by a push or another candidate) is left alone and reported.
+    Every move is appended to integration.jsonl. The runner updates itself from the new tip at
+    its next pick, and every ci.py call fast-forwards the workers' integration/one-state to it.
+    """
+    tip = integration_tip()
+    if not tip:
+        return {"advanced": False, "reason": f"the mirror has no {INTEGRATION_REF}"}
+    if sha == tip:
+        return {"advanced": False, "reason": "already the tip", "tip": tip}
+    if _git_bare("merge-base", "--is-ancestor", tip, sha).returncode != 0:
+        return {
+            "advanced": False,
+            "reason": f"does not fast-forward {INTEGRATION_REF}: the tip {tip[:12]} is not in it",
+            "tip": tip,
+        }
+    moved = _git_bare("update-ref", "-m", f"merge queue: release gate PASS on {sha}", INTEGRATION_REF, sha, tip)
+    if moved.returncode != 0:
+        return {
+            "advanced": False,
+            "reason": f"{INTEGRATION_REF} moved during the check: {moved.stderr.strip()}",
+            "tip": tip,
+        }
+    record = {"advanced": True, "from": tip, "to": sha, "at_utc": utc_now()}
+    INTEGRATION_LOG.parent.mkdir(parents=True, exist_ok=True)
+    with INTEGRATION_LOG.open("a", encoding="utf-8") as log:
+        log.write(json.dumps(record, sort_keys=True) + "\n")
+    return record
+
+
+def merge_onto_cached_verdict(verdict_path: Path, sha: str) -> dict[str, Any]:
+    """A candidate whose release gate already passed merges now, without running the gate again."""
+    verdict = json.loads(verdict_path.read_text(encoding="utf-8"))
+    if verdict.get("exit_code") == 0 and not (verdict.get("integration") or {}).get("advanced"):
+        verdict["integration"] = advance_integration(sha)
+        atomic_write_json(verdict_path, verdict)
+    return verdict
 
 
 def branch_of(job: dict[str, Any]) -> str:
@@ -1249,6 +1303,8 @@ def enqueue_job(job_payload: dict[str, Any]) -> dict[str, Any]:
         verdict = json.loads(verdict_path.read_text(encoding="utf-8"))
         # A verdict that stopped lanes early does not answer a request for every lane.
         if not (job_payload.get("all_lanes") and verdict.get("stopped_lanes")):
+            if job_payload.get("merge") and mode_key == "release-gate":
+                verdict = merge_onto_cached_verdict(verdict_path, sha)
             return {"state": "cached", "verdict": verdict}
     if verdict_path.is_file() and (force or job_payload.get("all_lanes")):
         verdict_path.unlink(missing_ok=True)
@@ -1388,9 +1444,13 @@ def daemon_loop(idle_exit_s: int) -> int:
                     continue
                 if odata.get("sha") == sha and verdict_mode_key(odata) == mode_key:
                     force = force or bool(odata.get("force", False))
+                    if odata.get("merge"):
+                        job["merge"] = True
                     dup_paths.append(other)
 
             if verdict_path.is_file() and not force:
+                if job.get("merge") and mode_key == "release-gate":
+                    merge_onto_cached_verdict(verdict_path, sha)
                 for p in dup_paths:
                     p.unlink(missing_ok=True)
                 continue
@@ -1435,6 +1495,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Run every lane to its end even after one lane has made the verdict red",
     )
+    p_enqueue.add_argument(
+        "--merge",
+        action="store_true",
+        help="With --mode release-gate: on PASS, fast-forward integration/one-state to this commit",
+    )
     p_enqueue.add_argument("--ref", default="")
     p_enqueue.add_argument("--by", default="")
 
@@ -1469,6 +1534,7 @@ def main(argv: list[str] | None = None) -> int:
             "priority": args.priority,
             "force": args.force,
             "all_lanes": args.all_lanes,
+            "merge": bool(args.merge and args.mode == "release-gate"),
             "ref": args.ref,
             "submitted_by": args.by,
             "submitted_utc": utc_now(),
