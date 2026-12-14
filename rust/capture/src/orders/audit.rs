@@ -77,6 +77,8 @@ pub struct Auditor {
     fold: Publisher,
     undecoded: Undecoded,
     pending_tape: Vec<PendingIntent>,
+    last_non_guard_cut: u64,
+    guard_cancel_jumped: bool,
     dir: PathBuf,
     archive: Option<PathBuf>,
     blobs: BlobStore,
@@ -95,6 +97,8 @@ impl Auditor {
             fold: Publisher::new(Fold::with_blob_store(blobs.clone())),
             undecoded: Undecoded::default(),
             pending_tape: Vec::new(),
+            last_non_guard_cut: 0,
+            guard_cancel_jumped: false,
             dir: dir.to_owned(),
             archive: archive.map(Path::to_owned),
             blobs,
@@ -181,8 +185,12 @@ impl Auditor {
                 Record::OrderIntent { .. } => {
                     let finding = self.judge(&env)?;
                     self.record_pending_intent(&env);
-                    let replay_cut = self.replay.next_seq().0;
-                    self.pending_tape.retain(|intent| intent.seq >= replay_cut);
+                    let retain_cut = if self.guard_cancel_jumped {
+                        self.last_non_guard_cut
+                    } else {
+                        self.replay.next_seq().0
+                    };
+                    self.pending_tape.retain(|intent| intent.seq >= retain_cut);
                     return Ok(Some(finding));
                 }
                 Record::Began { .. }
@@ -281,7 +289,17 @@ impl Auditor {
                 ))))
             }
         };
-        if reading.cut > env.seq.0 || reading.cut < self.replay.next_seq().0 {
+        let is_guard_cancel = meta.get("guard_cancel").and_then(Value::as_bool) == Some(true);
+        if reading.cut > env.seq.0 {
+            return Ok(finding(Verdict::Contradicted(format!(
+                "admitted at cut {}, outside {}..={}",
+                reading.cut,
+                self.replay.next_seq().0,
+                env.seq.0
+            ))));
+        }
+        let backward_ok = self.guard_cancel_jumped && reading.cut >= self.last_non_guard_cut;
+        if reading.cut < self.replay.next_seq().0 && !backward_ok {
             return Ok(finding(Verdict::Contradicted(format!(
                 "admitted at cut {}, outside {}..={}",
                 reading.cut,
@@ -315,8 +333,34 @@ impl Auditor {
                 ))));
             }
         }
-        self.replay_to(reading.cut)?;
-        let folded = self.fold.folded();
+        let temp_replay = if reading.cut < self.replay.next_seq().0 {
+            let mut reader = match &self.archive {
+                Some(archive) => TapeReader::open_with_archive(&self.dir, archive),
+                None => TapeReader::open(&self.dir),
+            }
+            .map_err(|err| format!("open the tape again for cut {}: {err}", reading.cut))?;
+            let mut publisher = Publisher::new(Fold::with_blob_store(self.blobs.clone()));
+            let mut undecoded = Undecoded::default();
+            while reader.next_seq().0 < reading.cut {
+                let at = reader.next_seq();
+                let record = reader
+                    .read_next()
+                    .map_err(|err| format!("refold the tape at {at:?}: {err}"))?
+                    .ok_or_else(|| format!("the tape ends at {at:?}, before cut {}", reading.cut))?;
+                let published = publisher
+                    .take(&record)
+                    .map_err(|err| format!("refold {at:?}: {err}"))?;
+                undecoded.note(&record, published.step.decode_error.as_ref());
+            }
+            Some((publisher, undecoded))
+        } else {
+            self.replay_to(reading.cut)?;
+            None
+        };
+        let (folded, undecoded) = match temp_replay.as_ref() {
+            Some((publisher, undecoded)) => (publisher.folded(), undecoded),
+            None => (self.fold.folded(), &self.undecoded),
+        };
         let view = &folded.view;
         if view.cut_u64() != reading.cut {
             return Err(format!(
@@ -368,7 +412,7 @@ impl Auditor {
             .collect();
         let verdict = match (
             admit_with_overlay(folded, &overlay, &request, &local),
-            self.undecoded.of(origin),
+            undecoded.of(origin),
         ) {
             (Err(refusal), _) => Verdict::Contradicted(refusal.reason),
             // A new order is not admitted on a state that lacks one of its origin's receipts.
@@ -400,6 +444,14 @@ impl Auditor {
                 }
             }
         };
+        if is_guard_cancel {
+            self.guard_cancel_jumped = true;
+        } else {
+            self.last_non_guard_cut = self.last_non_guard_cut.max(reading.cut);
+            if self.last_non_guard_cut >= self.replay.next_seq().0 {
+                self.guard_cancel_jumped = false;
+            }
+        }
         Ok(finding(verdict))
     }
 }

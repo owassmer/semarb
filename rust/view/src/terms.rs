@@ -746,6 +746,10 @@ pub struct OrderEndpointConfig {
     pub default_host: String,
     pub ack_channel: Option<String>,
     pub idempotency_body_keys: Vec<String>,
+    /// JSON key path inside an HTTP 2xx order-creation reply locating the venue's native order ID
+    /// (e.g. `["order_id"]`, `["id"]`, `["success_response", "order_id"]`). Empty for transports
+    /// whose order IDs are allocated locally (e.g. `tws_proto`).
+    pub reply_order_id_path: Vec<String>,
     pub endpoints: Vec<OrderEndpointRule>,
 }
 

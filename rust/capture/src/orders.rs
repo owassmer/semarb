@@ -17,14 +17,14 @@ use std::fs;
 use std::io;
 use std::os::fd::AsFd;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use codec::ibkr::{place_order_from_wire_json, Request as TwsRequest, TwsMessage};
 pub use codec::order_wire::recompute_wire_order_bounds_at;
 use codec::order_wire::{
-    decode_order_wire, encode_order_cancellation, encode_order_submission, OutboundCancel,
-    OutboundOrderIntent, TimeInForce,
+    cancel_endpoint, decode_order_wire, encode_order_cancellation, encode_order_submission,
+    OutboundCancel, OutboundOrderIntent, TimeInForce,
 };
 use exact::certificate::Verdict;
 use exact::decimal::{read as read_decimal, Exponents};
@@ -41,7 +41,7 @@ use view::terms::{endpoint_rule_matches, utc_from_wall_ns};
 use view::{Act, EndpointDecision, OrderEndpointConfig, OrderRequest, OrderTransport, View};
 use wire::credentials::Credentials;
 use wire::http1::HttpConnection;
-use wire::poll::WakeablePoll;
+use wire::poll::{WakeHandle, WakeablePoll};
 use wire::sign::Header;
 use wire::tls::{ShutdownHandle, TrustStore};
 use wire::tws::TwsConnection;
@@ -551,6 +551,103 @@ pub(crate) fn note_pending_outcome(
     }
 }
 
+/// A market-lane signal that a resting order's [`view::QuoteGuard`] breached at `cut`.
+/// Delivered directly to [`serve_order_boundary`] via [`GuardSender`] so the boundary emits a
+/// cancel from its local cache on `Purpose::Cancel` with zero fold read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuardBreach {
+    pub client_order_id: String,
+    pub origin: String,
+    pub account: String,
+    pub cut: u64,
+}
+
+/// Sender half of [`guard_channel`]: pushes a [`GuardBreach`] and wakes the order boundary poll
+/// loop immediately.
+#[derive(Clone)]
+pub struct GuardSender {
+    tx: mpsc::Sender<GuardBreach>,
+    wake: WakeHandle,
+}
+
+impl GuardSender {
+    /// Deliver `breach` to the order boundary and wake its poll loop immediately.
+    pub fn send(&self, breach: GuardBreach) -> Result<(), GuardBreach> {
+        self.tx.send(breach).map_err(|err| err.0)?;
+        let _ = self.wake.wake();
+        Ok(())
+    }
+}
+
+/// Receiver half of [`guard_channel`] handed to [`serve_order_boundary`].
+pub struct GuardChannel {
+    poll: WakeablePoll,
+    wake: WakeHandle,
+    rx: mpsc::Receiver<GuardBreach>,
+}
+
+/// Create a paired [`GuardSender`] and [`GuardChannel`] sharing one [`WakeablePoll`] wakeup so
+/// market-lane guard breaches preempt socket waits in microseconds.
+pub fn guard_channel() -> io::Result<(GuardSender, GuardChannel)> {
+    let (poll, wake) = WakeablePoll::new()?;
+    let (tx, rx) = mpsc::channel();
+    Ok((
+        GuardSender {
+            tx,
+            wake: wake.clone(),
+        },
+        GuardChannel { poll, wake, rx },
+    ))
+}
+
+type LiveOrderKey = (String, String, String);
+
+enum CachedOrderState {
+    /// HTTP enter request is in flight awaiting its 2xx reply containing the venue order ID.
+    PendingAck {
+        /// `Some(breach_cut)` when a [`GuardBreach`] arrived before HTTP 2xx returned.
+        cancel_on_ack: Option<u64>,
+    },
+    /// Venue order ID is known (hydrated from HTTP 2xx reply or allocated pre-write on TWS).
+    Ready {
+        venue_order_id: String,
+        ack_seq: u64,
+        tws_order_id: Option<i32>,
+    },
+}
+
+struct CachedLiveOrder {
+    origin: String,
+    account: String,
+    client_order_id: String,
+    asset: String,
+    listing_code: Option<String>,
+    host: String,
+    endpoint: OrderEndpointConfig,
+    enter_intent_seq: u64,
+    broker_client: Option<u32>,
+    state: CachedOrderState,
+}
+
+/// Extract a non-empty string order ID from an HTTP 2xx JSON reply body along the venue's
+/// declared `reply_order_id_path` (e.g. `["order_id"]`, `["id"]`,
+/// `["success_response", "order_id"]`).
+fn extract_reply_order_id(body: &[u8], path: &[String]) -> Option<String> {
+    if path.is_empty() {
+        return None;
+    }
+    let Ok(parsed) = serde_json::from_slice::<Value>(body) else {
+        return None;
+    };
+    let mut cur = &parsed;
+    for segment in path {
+        cur = cur.get(segment.as_str())?;
+    }
+    cur.as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
 #[derive(Default)]
 struct OrderInbox {
     broker: broker::Pool,
@@ -560,6 +657,14 @@ struct OrderInbox {
     limit: usize,
     connecting: Vec<(Instant, String, Purpose, PendingSubmission)>,
     pending_intents: Vec<PendingIntent>,
+    /// Boundary-local cancel cache for live resting orders entered by this boundary, enabling
+    /// zero-fold-read guard cancels.
+    live_cancels: BTreeMap<LiveOrderKey, CachedLiveOrder>,
+    /// Breached cached orders ready to cancel immediately (or waiting for a cancel socket /
+    /// rate-governor permit without touching the fold).
+    pending_guard_cancels: VecDeque<(Option<Instant>, CachedLiveOrder)>,
+    /// Highest `reading.cut` stamped by this boundary so far, preserving monotone replay cuts.
+    last_reading_cut: u64,
 }
 
 /// One incremental listener implementation for both independent lanes.
@@ -627,6 +732,14 @@ impl OrderInbox {
                 Some(rem) => idle.min(rem),
                 None => Duration::ZERO,
             };
+        }
+        for (ready_at, _) in &self.pending_guard_cancels {
+            if let Some(at) = ready_at {
+                idle = match at.checked_duration_since(now) {
+                    Some(rem) => idle.min(rem),
+                    None => Duration::ZERO,
+                };
+            }
         }
         self.deferred.sort_by_key(|(_, priority, _)| *priority);
         for (at, p, req) in std::mem::take(&mut self.deferred) {
@@ -706,11 +819,76 @@ impl OrderInbox {
         }
         Ok(())
     }
+
+    fn on_guard_breach(&mut self, breach: GuardBreach) {
+        let key = (breach.origin, breach.account, breach.client_order_id);
+        let Some(mut entry) = self.live_cancels.remove(&key) else {
+            return;
+        };
+        match &mut entry.state {
+            CachedOrderState::PendingAck { cancel_on_ack } => {
+                *cancel_on_ack = Some(breach.cut);
+                self.live_cancels.insert(key, entry);
+            }
+            CachedOrderState::Ready { .. } => {
+                self.pending_guard_cancels.push_back((None, entry));
+            }
+        }
+    }
+
+    fn on_dispatch_finished(&mut self, finished: DispatchFinished, reply_body: Option<&[u8]>) {
+        if finished.is_cancel {
+            if finished.status == DispatchStatus::Accepted {
+                if let Some(target_client) = finished.cancel_target_client {
+                    self.live_cancels
+                        .remove(&(finished.origin, finished.account, target_client));
+                }
+            }
+            return;
+        }
+        let key = (finished.origin, finished.account, finished.client_order_id);
+        let Some(mut entry) = self.live_cancels.remove(&key) else {
+            return;
+        };
+        if finished.status != DispatchStatus::Accepted {
+            return;
+        }
+        match entry.state {
+            CachedOrderState::PendingAck { cancel_on_ack } => {
+                let Some(body) = reply_body else {
+                    return;
+                };
+                let Some(venue_order_id) =
+                    extract_reply_order_id(body, &entry.endpoint.reply_order_id_path)
+                else {
+                    return;
+                };
+                let mut ack_seq = entry.enter_intent_seq;
+                if let Some(seq) = finished.ack_seq {
+                    ack_seq = seq;
+                }
+                entry.state = CachedOrderState::Ready {
+                    venue_order_id,
+                    ack_seq,
+                    tws_order_id: None,
+                };
+                if cancel_on_ack.is_some() {
+                    self.pending_guard_cancels.push_back((None, entry));
+                } else {
+                    self.live_cancels.insert(key, entry);
+                }
+            }
+            CachedOrderState::Ready { .. } => {
+                self.live_cancels.insert(key, entry);
+            }
+        }
+    }
 }
 
 /// Serve order submissions on a mode-0600 Unix socket until `stop`: admit each against the world
 /// state `ledger` reads, write its intent, and dispatch it over the venue's declared
-/// [`OrderTransport`] (`http1_tls` or `tws_proto`).
+/// [`OrderTransport`] (`http1_tls` or `tws_proto`). When `guards` is provided, market-lane
+/// [`GuardBreach`] signals preempt socket work and cancel cached live orders with zero fold read.
 #[allow(clippy::too_many_arguments)]
 pub fn serve_order_boundary(
     submissions: Submissions,
@@ -723,14 +901,18 @@ pub fn serve_order_boundary(
     governor: Arc<RateGovernor>,
     stop: StopSignal,
     run_id: u64,
+    guards: Option<GuardChannel>,
 ) {
-    let (poll, wake) = match WakeablePoll::new() {
-        Ok(pair) => pair,
-        Err(err) => {
-            eprintln!("capture: order-boundary poll: {err}");
-            stop.trigger("order_boundary_poll_failed");
-            return;
-        }
+    let (poll, wake, guard_rx) = match guards {
+        Some(ch) => (ch.poll, ch.wake, Some(ch.rx)),
+        None => match WakeablePoll::new() {
+            Ok((poll, wake)) => (poll, wake, None),
+            Err(err) => {
+                eprintln!("capture: order-boundary poll: {err}");
+                stop.trigger("order_boundary_poll_failed");
+                return;
+            }
+        },
     };
     let _wake = stop.register_wake(wake.clone());
     // The origins the standing word acts on, each with the order endpoint its venue declares
@@ -800,20 +982,21 @@ pub fn serve_order_boundary(
             if let Some((conn, guard)) = done.idle {
                 http_pool.put_back(&dispatch.origin, &dispatch.host, dispatch.port, conn, guard);
             }
-            let (result, clock) = match done.result {
-                Ok(response) => (
-                    http_dispatch(response, dispatch.ack_channel.is_some()),
-                    Some(done.received_ns),
-                ),
-                Err(e) => (uncertain(&e.to_string()), None),
+            let (result, reply_body, clock) = match done.result {
+                Ok(response) => {
+                    let (res, body) = http_dispatch(response, dispatch.ack_channel.is_some());
+                    (res, body, Some(done.received_ns))
+                }
+                Err(e) => (uncertain(&e.to_string()), None, None),
             };
-            dispatch.finish(
+            let finished = dispatch.finish(
                 result,
                 clock,
                 &writer,
                 &stop,
                 &mut inbox.pending_intents,
             );
+            inbox.on_dispatch_finished(finished, reply_body.as_deref());
         }
         if stop.is_stopped() {
             break;
@@ -821,18 +1004,37 @@ pub fn serve_order_boundary(
         inbox.broker.collect(&mut inbox.complete);
         let broker_done = inbox.broker.service(&writer, &stop);
         for (dispatch, result, time) in broker_done {
-            dispatch.finish(
+            let finished = dispatch.finish(
                 result,
                 time,
                 &writer,
                 &stop,
                 &mut inbox.pending_intents,
             );
+            inbox.on_dispatch_finished(finished, None);
         }
         if stop.is_stopped() {
             break;
         }
         http_pool.collect();
+        if let Some(rx) = guard_rx.as_ref() {
+            while let Ok(breach) = rx.try_recv() {
+                inbox.on_guard_breach(breach);
+            }
+        }
+        drain_guard_cancels(
+            &writer,
+            &creds,
+            &mut http_pool,
+            &governor,
+            &stop,
+            run_id,
+            &mut lane,
+            &mut inbox,
+        );
+        if stop.is_stopped() {
+            break;
+        }
         for (end, origin, purpose, req) in std::mem::take(&mut inbox.connecting) {
             if http_pool.waiting(&origin, purpose) && Instant::now() < end {
                 inbox.connecting.push((end, origin, purpose, req));
@@ -872,7 +1074,7 @@ pub fn serve_order_boundary(
         );
     }
     for dispatch in inbox.broker.drain() {
-        dispatch.finish(
+        let _ = dispatch.finish(
             uncertain("stopped before TWS reply"),
             None,
             &writer,
@@ -884,12 +1086,12 @@ pub fn serve_order_boundary(
     while let Some((dispatch, done)) = lane.next() {
         let (result, clock) = match done.result {
             Ok(response) => (
-                http_dispatch(response, dispatch.ack_channel.is_some()),
+                http_dispatch(response, dispatch.ack_channel.is_some()).0,
                 Some(done.received_ns),
             ),
             Err(e) => (uncertain(&e.to_string()), None),
         };
-        dispatch.finish(
+        let _ = dispatch.finish(
             result,
             clock,
             &writer,
@@ -898,7 +1100,7 @@ pub fn serve_order_boundary(
         );
     }
     for (_, dispatch) in lane.outstanding {
-        dispatch.finish(
+        let _ = dispatch.finish(
             uncertain("stopped before complete HTTP reply"),
             None,
             &writer,
@@ -1711,8 +1913,25 @@ fn handle_order(
     let admission = {
         let local = local.clone();
         let overlay = inbox.pending_intents.clone();
+        let cached_keys: Vec<(LiveOrderKey, u64)> = inbox
+            .live_cancels
+            .iter()
+            .map(|(k, entry)| (k.clone(), entry.enter_intent_seq))
+            .collect();
         let read = move |folded: &view::Folded| {
             let cut = folded.view.cut_u64();
+            let closed: Vec<LiveOrderKey> = cached_keys
+                .into_iter()
+                .filter(|(key, enter_seq)| {
+                    *enter_seq < cut
+                        && folded
+                            .view
+                            .open_reserves()
+                            .get(key)
+                            .is_none_or(|r| r.terminal_filled_cut.is_some())
+                })
+                .map(|(key, _)| key)
+                .collect();
             let result = (|| {
                 let wire = match asked {
                     Asked::Request(request) => wire_request(folded, &request, &local)?,
@@ -1722,13 +1941,17 @@ fn handle_order(
                 let admitted = admit_with_overlay(folded, &overlay, &wire, &local)?;
                 Ok((wire, admitted))
             })();
-            (cut, result)
+            (cut, closed, result)
         };
         ledger.as_folded(read)
     };
     let (request, admitted) = match admission {
-        Ok((cut, result)) => {
+        Ok((cut, closed, result)) => {
             inbox.pending_intents.retain(|intent| intent.seq >= cut);
+            inbox.last_reading_cut = inbox.last_reading_cut.max(cut);
+            for key in closed {
+                inbox.live_cancels.remove(&key);
+            }
             match result {
                 Ok(admitted) => admitted,
                 Err(Refusal {
@@ -2045,6 +2268,14 @@ fn handle_order(
     if let Some(declared) = req.get("post_cancel_encumbrance").filter(|v| !v.is_null()) {
         intent_meta["post_cancel_encumbrance"] = declared.clone();
     }
+    let cancel_target_client = if is_cancel {
+        req.get("cancel_client_order_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    } else {
+        None
+    };
+    let broker_client = local.sessions.get(&resolved_host).map(|(_, client)| *client);
     // The reading this order was admitted on: the world state's cut, and what this thread held
     // when it asked. Whoever replays the tape to that cut runs `admit` on the same inputs
     // (`audit`).
@@ -2053,7 +2284,7 @@ fn handle_order(
         wall_ns: local.wall_ns,
         monotonic_ns: local.monotonic_ns,
         host: resolved_host.clone(),
-        broker_client: local.sessions.get(&resolved_host).map(|(_, client)| *client),
+        broker_client,
     });
     let intent_meta = intent_meta.to_string().into_bytes();
     let intent = Record::OrderIntent {
@@ -2091,11 +2322,18 @@ fn handle_order(
         client_order_id: client_order_id.to_owned(),
         asset: Asset::of(Scoped::of(b"asset", asset_code.as_bytes())),
         worst_debit: effective_debit,
-        listing_code,
+        listing_code: listing_code.clone(),
         liquidity: liquidity.map(|checked| checked.reservation),
         released: is_cancel,
         acted: false,
     });
+    if is_cancel {
+        if let Some(target_client) = cancel_target_client.as_ref() {
+            inbox
+                .live_cancels
+                .remove(&(origin.to_owned(), account.to_owned(), target_client.clone()));
+        }
+    }
 
     // The socket was obtained before the WAL. Never sign an expired intent.
     if Instant::now() >= deadline_instant {
@@ -2157,8 +2395,27 @@ fn handle_order(
             });
             match send {
                 Ok(Ok(socket)) => {
+                    if !is_cancel && !ep_cfg.reply_order_id_path.is_empty() {
+                        inbox.live_cancels.insert(
+                            (origin.to_owned(), account.to_owned(), client_order_id.to_owned()),
+                            CachedLiveOrder {
+                                origin: origin.to_owned(),
+                                account: account.to_owned(),
+                                client_order_id: client_order_id.to_owned(),
+                                asset: asset_code.to_owned(),
+                                listing_code,
+                                host: resolved_host.clone(),
+                                endpoint: ep_cfg.clone(),
+                                enter_intent_seq: intent_seq,
+                                broker_client,
+                                state: CachedOrderState::PendingAck {
+                                    cancel_on_ack: None,
+                                },
+                            },
+                        );
+                    }
                     let dispatch = Dispatch {
-                        pending,
+                        pending: Some(pending),
                         client_order_id: client_order_id.into(),
                         origin: origin.into(),
                         account: account.into(),
@@ -2168,6 +2425,8 @@ fn handle_order(
                         run_id,
                         intent_seq,
                         probe,
+                        is_cancel,
+                        cancel_target_client,
                     };
                     lane.enqueue(
                         dispatch,
@@ -2298,21 +2557,44 @@ fn handle_order(
             }) {
                 Ok(Ok(())) => {
                     let dispatch = Dispatch {
-                        pending,
+                        pending: Some(pending),
                         client_order_id: client_order_id.into(),
                         origin: origin.into(),
                         account: account.into(),
-                        host: resolved_host,
+                        host: resolved_host.clone(),
                         port: 0,
                         ack_channel: ep_cfg.ack_channel.clone(),
                         run_id,
                         intent_seq,
                         probe,
+                        is_cancel,
+                        cancel_target_client,
                     };
                     sess.pending.insert(
                         (tws_order_id, is_cancel),
                         (Instant::now() + Duration::from_secs(5), dispatch),
                     );
+                    if !is_cancel {
+                        inbox.live_cancels.insert(
+                            (origin.to_owned(), account.to_owned(), client_order_id.to_owned()),
+                            CachedLiveOrder {
+                                origin: origin.to_owned(),
+                                account: account.to_owned(),
+                                client_order_id: client_order_id.to_owned(),
+                                asset: asset_code.to_owned(),
+                                listing_code,
+                                host: resolved_host,
+                                endpoint: ep_cfg.clone(),
+                                enter_intent_seq: intent_seq,
+                                broker_client,
+                                state: CachedOrderState::Ready {
+                                    venue_order_id: tws_order_id.to_string(),
+                                    ack_seq: intent_seq,
+                                    tws_order_id: Some(tws_order_id),
+                                },
+                            },
+                        );
+                    }
                     return;
                 }
                 Ok(Err(err)) if probe.attempt().is_some() => {
@@ -2330,8 +2612,8 @@ fn handle_order(
         }
     };
 
-    Dispatch {
-        pending,
+    let finished = Dispatch {
+        pending: Some(pending),
         client_order_id: client_order_id.into(),
         origin: origin.into(),
         account: account.into(),
@@ -2341,6 +2623,8 @@ fn handle_order(
         run_id,
         intent_seq,
         probe,
+        is_cancel,
+        cancel_target_client,
     }
     .finish(
         (status, accepted, detail, ack_frames),
@@ -2349,6 +2633,352 @@ fn handle_order(
         stop,
         &mut inbox.pending_intents,
     );
+    inbox.on_dispatch_finished(finished, None);
+}
+
+/// Drain every ready breached order from `inbox.pending_guard_cancels`, firing cancels on the
+/// dedicated cancel channel with **zero fold read**.
+#[allow(clippy::too_many_arguments)]
+fn drain_guard_cancels(
+    writer: &Arc<TapeWriter>,
+    creds: &Credentials,
+    http_pool: &mut OrderHttpPool,
+    governor: &RateGovernor,
+    stop: &StopSignal,
+    run_id: u64,
+    lane: &mut http::Lane,
+    inbox: &mut OrderInbox,
+) {
+    let now = Instant::now();
+    let count = inbox.pending_guard_cancels.len();
+    for _ in 0..count {
+        let Some((ready_at, entry)) = inbox.pending_guard_cancels.pop_front() else {
+            break;
+        };
+        if ready_at.is_some_and(|at| at > now) {
+            inbox.pending_guard_cancels.push_back((ready_at, entry));
+            continue;
+        }
+        if let Some((defer_until, retry)) = fire_guard_cancel(
+            entry,
+            writer,
+            creds,
+            http_pool,
+            governor,
+            stop,
+            run_id,
+            lane,
+            inbox,
+        ) {
+            inbox.pending_guard_cancels.push_back((defer_until, retry));
+        }
+    }
+}
+
+/// Emit a single cached guard cancel with zero fold read: builds the cancel strictly from the
+/// cached [`OrderEndpointConfig`] and venue order ID, appends a durable zero-debit
+/// `Record::OrderIntent` stamped at `reading.cut = max(enter_intent_seq, ack_seq) + 1` (clamped
+/// to `inbox.last_reading_cut` for replay monotonicity), and dispatches straight onto
+/// `Purpose::Cancel` (HTTP) or the live TWS session.
+///
+/// Returns `Some((ready_at, entry))` only when the cancel must wait briefly for a cancel socket,
+/// HTTP slot, or rate-governor permit without touching the fold.
+#[allow(clippy::too_many_arguments)]
+fn fire_guard_cancel(
+    entry: CachedLiveOrder,
+    writer: &Arc<TapeWriter>,
+    creds: &Credentials,
+    http_pool: &mut OrderHttpPool,
+    governor: &RateGovernor,
+    stop: &StopSignal,
+    run_id: u64,
+    lane: &mut http::Lane,
+    inbox: &mut OrderInbox,
+) -> Option<(Option<Instant>, CachedLiveOrder)> {
+    let (venue_order_id, ack_seq, tws_order_id) = match &entry.state {
+        CachedOrderState::Ready {
+            venue_order_id,
+            ack_seq,
+            tws_order_id,
+        } => (venue_order_id.clone(), *ack_seq, *tws_order_id),
+        CachedOrderState::PendingAck { .. } => return None,
+    };
+    let Ok((method, target, body)) = cancel_endpoint(
+        &entry.endpoint,
+        &venue_order_id,
+        entry.listing_code.as_deref(),
+    ) else {
+        return None;
+    };
+    let priority = Priority::CancelHedge;
+    match governor.order_wait(&entry.origin, priority) {
+        Ok(None) => {}
+        Ok(Some(wait)) => return Some((Some(Instant::now() + wait), entry)),
+        Err(_) => return None,
+    }
+    let http_connection = match entry.endpoint.transport {
+        OrderTransport::Http1Tls => {
+            if lane.full() {
+                return Some((None, entry));
+            }
+            // classified(wire_fact): RFC 2818 default HTTPS port
+            let (host, port) = split_host_port(&entry.host, 443);
+            match http_pool.take(&entry.origin, host, port, Purpose::Cancel) {
+                Ok(Some(conn)) => Some(conn),
+                Ok(None) => return Some((None, entry)),
+                Err(err) => {
+                    eprintln!("capture: guard-cancel connect failed on {}: {err}", entry.origin);
+                    return None;
+                }
+            }
+        }
+        OrderTransport::TwsProto => {
+            let sess = inbox.broker.live.get(&entry.host)?;
+            let oid = tws_order_id?;
+            if sess.broken || sess.pending.contains_key(&(oid, true)) {
+                return None;
+            }
+            None
+        }
+    };
+
+    let cancel_client_id = format!("gc-{}-{}", entry.enter_intent_seq, entry.client_order_id);
+    let now = clock::now();
+    let deadline_dur = http::RESPONSE_LIMIT;
+    let deadline_ns = u64::try_from(deadline_dur.as_nanos()).expect("response limit fits u64 ns");
+    let deadline_mono = now.monotonic_ns.checked_add(deadline_ns)?;
+    let deadline_instant = Instant::now() + deadline_dur;
+    let reading_cut = entry
+        .enter_intent_seq
+        .max(ack_seq)
+        .checked_add(1)?
+        .max(inbox.last_reading_cut);
+    inbox.last_reading_cut = inbox.last_reading_cut.max(reading_cut);
+
+    let intent_meta = json!({
+        "method": method,
+        "target": target,
+        "body": body,
+        "cancel_client_order_id": entry.client_order_id,
+        "cancel_order_ids": [venue_order_id],
+        "guard_cancel": true,
+        "admitted": audit::Reading {
+            cut: reading_cut,
+            wall_ns: now.wall_ns,
+            monotonic_ns: now.monotonic_ns,
+            host: entry.host.clone(),
+            broker_client: entry.broker_client,
+        },
+    });
+    let intent = Record::OrderIntent {
+        client_order_id: cancel_client_id.clone(),
+        origin: entry.origin.clone(),
+        account: entry.account.clone(),
+        asset: entry.asset.clone(),
+        worst_debit: "0".to_owned(),
+        worst_loss: "0".to_owned(),
+        deadline_monotonic_ns: deadline_mono,
+        payload: intent_meta.to_string().into_bytes(),
+    };
+    let intent_seq = match writer.append_durable_with_deps(intent, &[]) {
+        Ok(env) => env.seq.0,
+        Err(err) => {
+            eprintln!("capture: WAL guard-cancel OrderIntent F_FULLFSYNC failed: {err}");
+            stop.trigger("wal_fsync_failed");
+            return None;
+        }
+    };
+    inbox.pending_intents.push(PendingIntent {
+        seq: intent_seq,
+        origin: entry.origin.clone(),
+        account: entry.account.clone(),
+        client_order_id: cancel_client_id.clone(),
+        asset: Asset::of(Scoped::of(b"asset", entry.asset.as_bytes())),
+        worst_debit: Q::zero(),
+        listing_code: entry.listing_code.clone(),
+        liquidity: None,
+        released: true,
+        acted: false,
+    });
+
+    let mut probe = WriteProbe::new(
+        || clock::now().monotonic_ns,
+        deadline_mono,
+        deadline_instant,
+    );
+    let (status, accepted, detail, ack_frames) = match entry.endpoint.transport {
+        OrderTransport::Http1Tls => {
+            let Some(signer) = creds.get(&entry.origin) else {
+                record_outcome(
+                    writer,
+                    stop,
+                    &cancel_client_id,
+                    &entry.origin,
+                    &entry.account,
+                    DispatchStatus::PreSendRefused,
+                    "no_credentials_for_origin",
+                    &mut inbox.pending_intents,
+                );
+                return None;
+            };
+            let body_bytes = if body.is_null() {
+                Vec::new()
+            } else {
+                body.to_string().into_bytes()
+            };
+            // classified(wire_fact): RFC 2818 default HTTPS port
+            let (connect_host, connect_port) = split_host_port(&entry.host, 443);
+            let Ok(mut headers) = signer.sign_request(method, connect_host, &target) else {
+                record_outcome(
+                    writer,
+                    stop,
+                    &cancel_client_id,
+                    &entry.origin,
+                    &entry.account,
+                    DispatchStatus::PreSendRefused,
+                    "signing_failed",
+                    &mut inbox.pending_intents,
+                );
+                return None;
+            };
+            headers.push(Header::plain("Content-Type", "application/json"));
+            let (conn, handle_guard) = http_connection.expect("HTTP cancel socket prepared");
+            let body_opt = if body_bytes.is_empty() {
+                None
+            } else {
+                Some(body_bytes.as_slice())
+            };
+            let send = governor.write_order(&entry.origin, priority, deadline_instant, stop, || {
+                conn.start_order(method, &target, &headers, body_opt, stop.flag(), &mut probe)
+            });
+            match send {
+                Ok(Ok(socket)) => {
+                    let dispatch = Dispatch {
+                        pending: None,
+                        client_order_id: cancel_client_id,
+                        origin: entry.origin.clone(),
+                        account: entry.account,
+                        host: connect_host.into(),
+                        port: connect_port,
+                        ack_channel: entry.endpoint.ack_channel,
+                        run_id,
+                        intent_seq,
+                        probe,
+                        is_cancel: true,
+                        cancel_target_client: Some(entry.client_order_id),
+                    };
+                    lane.enqueue(
+                        dispatch,
+                        http::Read {
+                            seq: intent_seq,
+                            origin: entry.origin,
+                            socket,
+                            guard: handle_guard,
+                            until: Instant::now() + http::RESPONSE_LIMIT,
+                        },
+                        stop,
+                    );
+                    return None;
+                }
+                Ok(Err(err)) if probe.attempt().is_some() => uncertain(&err.to_string()),
+                Ok(Err(err)) => (
+                    DispatchStatus::PreSendRefused,
+                    false,
+                    format!("pre_send_refused: {err}"),
+                    Vec::new(),
+                ),
+                Err(reason) => (
+                    DispatchStatus::PreSendRefused,
+                    false,
+                    reason.into(),
+                    Vec::new(),
+                ),
+            }
+        }
+        OrderTransport::TwsProto => {
+            let sess = inbox.broker.live.get_mut(&entry.host)?;
+            let oid = tws_order_id.expect("TWS order_id verified pre-WAL");
+            let wire_payload =
+                match (TwsRequest::CancelOrder { order_id: oid }).to_v228_payload() {
+                Ok(b) => b,
+                Err(err) => {
+                    record_outcome(
+                        writer,
+                        stop,
+                        &cancel_client_id,
+                        &entry.origin,
+                        &entry.account,
+                        DispatchStatus::PreSendRefused,
+                        &format!("tws_encode_failed: {err}"),
+                        &mut inbox.pending_intents,
+                    );
+                    return None;
+                }
+            };
+            match governor.write_order(&entry.origin, priority, deadline_instant, stop, || {
+                sess.conn
+                    .send_frame_tracked(&wire_payload, stop.flag(), &mut probe)
+            }) {
+                Ok(Ok(())) => {
+                    let dispatch = Dispatch {
+                        pending: None,
+                        client_order_id: cancel_client_id,
+                        origin: entry.origin,
+                        account: entry.account,
+                        host: entry.host,
+                        port: 0,
+                        ack_channel: entry.endpoint.ack_channel,
+                        run_id,
+                        intent_seq,
+                        probe,
+                        is_cancel: true,
+                        cancel_target_client: Some(entry.client_order_id),
+                    };
+                    sess.pending.insert((oid, true), (deadline_instant, dispatch));
+                    return None;
+                }
+                Ok(Err(err)) if probe.attempt().is_some() => {
+                    sess.broken = true;
+                    uncertain(&format!("tws_send: {err}"))
+                }
+                Ok(Err(err)) => (
+                    DispatchStatus::PreSendRefused,
+                    false,
+                    format!("tws_pre_send: {err}"),
+                    Vec::new(),
+                ),
+                Err(reason) => (
+                    DispatchStatus::PreSendRefused,
+                    false,
+                    reason.into(),
+                    Vec::new(),
+                ),
+            }
+        }
+    };
+    let finished = Dispatch {
+        pending: None,
+        client_order_id: cancel_client_id,
+        origin: entry.origin,
+        account: entry.account,
+        host: entry.host,
+        port: 0,
+        ack_channel: entry.endpoint.ack_channel,
+        run_id,
+        intent_seq,
+        probe,
+        is_cancel: true,
+        cancel_target_client: Some(entry.client_order_id),
+    }
+    .finish(
+        (status, accepted, detail, ack_frames),
+        None,
+        writer,
+        stop,
+        &mut inbox.pending_intents,
+    );
+    inbox.on_dispatch_finished(finished, None);
+    None
 }
 
 type DispatchResult = (DispatchStatus, bool, String, Vec<(u16, Vec<u8>)>);
@@ -2360,28 +2990,35 @@ fn uncertain(reason: &str) -> DispatchResult {
         Vec::new(),
     )
 }
-fn http_dispatch(resp: wire::http1::Response, ack: bool) -> DispatchResult {
+fn http_dispatch(resp: wire::http1::Response, ack: bool) -> (DispatchResult, Option<Vec<u8>>) {
     match resp.status {
         200..=299 => {
+            let reply_body = (!resp.body.is_empty()).then(|| resp.body.clone());
             let frames = if !resp.body.is_empty() && ack {
                 vec![(resp.status, resp.body)]
             } else {
                 Vec::new()
             };
             (
-                DispatchStatus::Accepted,
-                true,
-                format!("http {}", resp.status),
-                frames,
+                (
+                    DispatchStatus::Accepted,
+                    true,
+                    format!("http {}", resp.status),
+                    frames,
+                ),
+                reply_body,
             )
         }
         // HTTP 409 Conflict can indicate a duplicate accepted order: treat
         // conservatively as WireUncertain so active reserves are NEVER released!
         408 | 409 | 429 | 500..=599 => (
-            DispatchStatus::WireUncertain,
-            true,
-            format!("http {} (uncertain)", resp.status),
-            Vec::new(),
+            (
+                DispatchStatus::WireUncertain,
+                true,
+                format!("http {} (uncertain)", resp.status),
+                Vec::new(),
+            ),
+            None,
         ),
         400..=499 => {
             let err_code = match serde_json::from_slice::<Value>(&resp.body) {
@@ -2398,18 +3035,30 @@ fn http_dispatch(resp: wire::http1::Response, ack: bool) -> DispatchResult {
                 }
                 _ => format!("http {} rejected", resp.status),
             };
-            (DispatchStatus::VenueRejected, false, msg, Vec::new())
+            ((DispatchStatus::VenueRejected, false, msg, Vec::new()), None)
         }
         other => (
-            DispatchStatus::WireUncertain,
-            true,
-            format!("http {other} unexpected"),
-            Vec::new(),
+            (
+                DispatchStatus::WireUncertain,
+                true,
+                format!("http {other} unexpected"),
+                Vec::new(),
+            ),
+            None,
         ),
     }
 }
+struct DispatchFinished {
+    origin: String,
+    account: String,
+    client_order_id: String,
+    is_cancel: bool,
+    cancel_target_client: Option<String>,
+    status: DispatchStatus,
+    ack_seq: Option<u64>,
+}
 struct Dispatch {
-    pending: PendingSubmission,
+    pending: Option<PendingSubmission>,
     client_order_id: String,
     origin: String,
     account: String,
@@ -2419,6 +3068,8 @@ struct Dispatch {
     run_id: u64,
     intent_seq: u64,
     probe: WriteProbe,
+    is_cancel: bool,
+    cancel_target_client: Option<String>,
 }
 impl Dispatch {
     fn finish(
@@ -2428,7 +3079,7 @@ impl Dispatch {
         writer: &TapeWriter,
         stop: &StopSignal,
         pending_intents: &mut [PendingIntent],
-    ) {
+    ) -> DispatchFinished {
         let (status, accepted, detail, ack_frames) = result;
         let Self {
             pending,
@@ -2439,51 +3090,63 @@ impl Dispatch {
             run_id,
             intent_seq,
             probe,
+            is_cancel,
+            cancel_target_client,
             ..
         } = self;
-        let (client_order_id, origin, account) =
-            (client_order_id.as_str(), origin.as_str(), account.as_str());
         record_outcome(
             writer,
             stop,
-            client_order_id,
-            origin,
-            account,
+            &client_order_id,
+            &origin,
+            &account,
             status,
             &detail,
             pending_intents,
         );
+        let mut ack_seq = None;
         if let Some(ack_ch) = ack_channel.as_deref() {
             for (frame_kind, ack_body) in ack_frames {
                 let frame = if ack_ch == intake::entry::CHANNEL {
                     let reply = intake::entry::Reply {
-                        origin: origin.to_owned(),
+                        origin: origin.clone(),
                         run_id,
                         intent_seq,
-                        client: client_order_id.to_owned(),
+                        client: client_order_id.clone(),
                         body: ack_body,
                     };
-                    match reply.frame(account, frame_kind) {
+                    match reply.frame(&account, frame_kind) {
                         Ok(frame) => frame,
                         Err(_) => {
                             stop.trigger("invalid_entry_receipt");
-                            return;
+                            return DispatchFinished {
+                                origin,
+                                account,
+                                client_order_id,
+                                is_cancel,
+                                cancel_target_client,
+                                status,
+                                ack_seq,
+                            };
                         }
                     }
                 } else {
                     Record::Frame {
                         stream_id: 0,
-                        origin: origin.to_owned(),
+                        origin: origin.clone(),
                         channel: ack_ch.to_owned(),
-                        account: account.to_owned(),
+                        account: account.clone(),
                         direction: Direction::In,
                         kind: frame_kind,
                         payload: ack_body,
                     }
                 };
-                if let Err(err) = writer.append_durable(frame) {
-                    eprintln!("capture: record order response: {err}");
-                    stop.trigger("order_boundary_record_failed");
+                match writer.append_durable(frame) {
+                    Ok(env) => ack_seq = Some(env.seq.0),
+                    Err(err) => {
+                        eprintln!("capture: record order response: {err}");
+                        stop.trigger("order_boundary_record_failed");
+                    }
                 }
             }
         }
@@ -2493,9 +3156,9 @@ impl Dispatch {
                 schema: 1,
                 intent_seq,
                 run_id,
-                origin: origin.to_owned(),
-                account: account.to_owned(),
-                client_order_id: client_order_id.to_owned(),
+                origin: origin.clone(),
+                account: account.clone(),
+                client_order_id: client_order_id.clone(),
                 write_start_monotonic_ns: attempt.start_ns,
                 write_end_monotonic_ns: attempt.end_ns,
                 write_outcome: if attempt.flushed {
@@ -2513,7 +3176,18 @@ impl Dispatch {
                 stop.trigger("order_boundary_record_failed");
             }
         }
-        let _ = pending.reply(accepted, &detail);
+        if let Some(pending) = pending {
+            let _ = pending.reply(accepted, &detail);
+        }
+        DispatchFinished {
+            origin,
+            account,
+            client_order_id,
+            is_cancel,
+            cancel_target_client,
+            status,
+            ack_seq,
+        }
     }
 }
 

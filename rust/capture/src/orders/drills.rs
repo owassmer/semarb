@@ -2597,3 +2597,479 @@ fn pending_intent_overlay_prevents_double_spend_and_matches_auditor_without_wait
     let _ = fs::remove_dir_all(&overdrawn);
     let _ = fs::remove_dir_all(&unrejected);
 }
+
+#[cfg(test)]
+mod guard_cancel_drills {
+    use super::*;
+    use crate::orders::{extract_reply_order_id, guard_channel, serve_order_boundary, GuardBreach};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{mpsc, Barrier};
+    use tape::retention::StorageClass;
+    use tape::submission::Submissions;
+    use view::VenueTermRule;
+
+    #[test]
+    fn reply_order_id_path_declarations_extract_venue_ids_for_kalshi_pmus_and_coinbase() {
+        let rows = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../rows/sources");
+        let bundle =
+            codec::provenance::load_scoped_bundle(&rows, |_| true).expect("load source bundle");
+        let mut paths: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for event in &bundle.declarations {
+            if let view::Event::VenueTermDeclared(term) = event {
+                if let VenueTermRule::OrderEndpoints(cfg) = &term.rule {
+                    paths.insert(term.origin.clone(), cfg.reply_order_id_path.clone());
+                }
+            }
+        }
+        assert_eq!(
+            paths.get("kalshi").map(Vec::as_slice),
+            Some(&["order_id".to_owned()][..])
+        );
+        assert_eq!(
+            paths.get("polymarket-us").map(Vec::as_slice),
+            Some(&["id".to_owned()][..])
+        );
+        assert_eq!(
+            paths.get("coinbase").map(Vec::as_slice),
+            Some(&["success_response".to_owned(), "order_id".to_owned()][..])
+        );
+
+        assert_eq!(
+            extract_reply_order_id(
+                br#"{"order_id":"k-123","status":"resting"}"#,
+                &paths["kalshi"],
+            ),
+            Some("k-123".to_owned())
+        );
+        assert_eq!(
+            extract_reply_order_id(br#"{"id":"pm-456"}"#, &paths["polymarket-us"]),
+            Some("pm-456".to_owned())
+        );
+        assert_eq!(
+            extract_reply_order_id(
+                br#"{"success":true,"success_response":{"order_id":"cb-789"}}"#,
+                &paths["coinbase"],
+            ),
+            Some("cb-789".to_owned())
+        );
+        // Adversarial: empty path, missing field, empty string, and non-string fail closed.
+        assert_eq!(extract_reply_order_id(br#"{"id":"x"}"#, &[]), None);
+        assert_eq!(
+            extract_reply_order_id(br#"{"order_id":""}"#, &paths["kalshi"]),
+            None
+        );
+        assert_eq!(
+            extract_reply_order_id(br#"{"order_id":42}"#, &paths["kalshi"]),
+            None
+        );
+        assert_eq!(
+            extract_reply_order_id(br#"{"success_response":{}}"#, &paths["coinbase"]),
+            None
+        );
+    }
+
+    #[test]
+    fn guard_cancel_fires_under_5ms_with_frozen_fold_handles_cancel_on_ack_and_passes_auditor() {
+        let dir = if std::path::Path::new("/dev/shm").is_dir() {
+            let d = PathBuf::from("/dev/shm").join(format!(
+                "sa-guard-m3-{}-{}",
+                std::process::id(),
+                tape::clock::now().monotonic_ns
+            ));
+            let _ = fs::remove_dir_all(&d);
+            d
+        } else {
+            scratch("guard-cancel-m3")
+        };
+        let (cfg, listener, server_cfg) = seed(&dir);
+        let run_id = tape::clock::now().wall_ns;
+        let writer =
+            Arc::new(TapeWriter::open_live(&dir, TapeConfig::unbounded()).expect("open_live"));
+        let stop = StopSignal::new();
+
+        // Spawn the real fold applier and seed the exact production source bundle + word.
+        let (fold_handle, ledger) = crate::applier::spawn(
+            Arc::clone(&writer),
+            writer.tap().expect("tap"),
+            None,
+            None,
+            run_id,
+            Arc::new(crate::latency::LatencyRegistry::new()),
+            stop.clone(),
+        )
+        .expect("spawn applier");
+
+        writer
+            .append_durable(Record::Began {
+                run_id,
+                monotonic_clock: tape::clock::MONOTONIC_CLOCK.to_owned(),
+                binary_sha256: [0; 32],
+            })
+            .expect("began");
+        let bundle =
+            codec::provenance::load_scoped_bundle(&loopback_sources(), |origin| origin == "kalshi")
+                .expect("loopback bundle");
+        let governor = Arc::new(crate::governor::RateGovernor::new());
+        let _ = governor.configure_from_term_events(&bundle.declarations);
+        for source in bundle.frames {
+            writer
+                .append_with_class(
+                    Record::Frame {
+                        stream_id: 99,
+                        origin: source.origin,
+                        channel: source.channel,
+                        account: String::new(),
+                        direction: tape::record::Direction::In,
+                        kind: 200,
+                        payload: source.payload,
+                    },
+                    StorageClass::Permanent,
+                )
+                .expect("bundle frame");
+        }
+        writer
+            .append_durable(Record::Word {
+                said: "Guard cancel loopback drill".to_owned(),
+                at: "2026-12-14T21:00:00Z".to_owned(),
+                given_in: "guard-cancel-drill".to_owned(),
+                acting: vec!["kalshi".to_owned()],
+                withdrawn_bound: None,
+            })
+            .expect("word");
+        let _ = ledger.now(|folded| folded.view.cut_u64()).expect("synced");
+
+        // Loopback TLS server tracking accepted connections, cancel wire arrivals, and a hold gate
+        // for testing the in-flight `cancel_on_ack` race on `ord-race`.
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let server_stop = Arc::new(AtomicBool::new(false));
+        let (cancel_tx, cancel_rx) = mpsc::channel::<(String, String, Instant)>();
+        let (race_seen_tx, race_seen_rx) = mpsc::channel::<()>();
+        let (race_release_tx, race_release_rx) = mpsc::channel::<()>();
+        let race_release_rx = Arc::new(std::sync::Mutex::new(race_release_rx));
+
+        let accepts_srv = Arc::clone(&accepts);
+        let server_stop_srv = Arc::clone(&server_stop);
+        let server = thread::spawn(move || {
+            listener.set_nonblocking(true).expect("nb");
+            let give_up = Instant::now() + Duration::from_secs(30);
+            while !server_stop_srv.load(Ordering::SeqCst) && Instant::now() < give_up {
+                let stream = match listener.accept() {
+                    Ok((s, _)) => s,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(1));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                accepts_srv.fetch_add(1, Ordering::SeqCst);
+                let server_cfg = Arc::clone(&server_cfg);
+                let cancel_tx = cancel_tx.clone();
+                let race_seen_tx = race_seen_tx.clone();
+                let race_release_rx = Arc::clone(&race_release_rx);
+                thread::spawn(move || {
+                    stream.set_nonblocking(false).expect("blocking");
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                    let conn = ServerConnection::new(server_cfg).expect("srv conn");
+                    let mut tls = StreamOwned::new(conn, stream);
+                    while let Some((method, target, body)) = read_request(&mut tls) {
+                        if method == "DELETE" {
+                            let arrived = Instant::now();
+                            let path_part = target.split('?').next().expect("delete target path");
+                            let oid = path_part.rsplit('/').next().expect("delete order id");
+                            let _ = cancel_tx.send((method, target.clone(), arrived));
+                            let payload = format!(
+                                r#"{{"order_id":"{oid}","reduced_by":"5.00","ts_ms":1796885253069}}"#
+                            );
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{payload}",
+                                payload.len()
+                            );
+                            let _ = tls.write_all(resp.as_bytes());
+                            let _ = tls.flush();
+                            continue;
+                        }
+                        let cid = serde_json::from_slice::<serde_json::Value>(&body)
+                            .expect("order json")["client_order_id"]
+                            .as_str()
+                            .expect("cid")
+                            .to_owned();
+                        if cid == "ord-rej" {
+                            let payload = br#"{"error":{"code":"post_only_cross"}}"#;
+                            let resp = format!(
+                                "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                                payload.len()
+                            );
+                            let _ = tls.write_all(resp.as_bytes());
+                            let _ = tls.write_all(payload);
+                            let _ = tls.flush();
+                            continue;
+                        }
+                        if cid == "ord-race" {
+                            let _ = race_seen_tx.send(());
+                            let _ = race_release_rx.lock().expect("lock").recv();
+                        }
+                        let order_id = format!("ex-{cid}");
+                        let payload = format!(
+                            r#"{{"order_id":"{order_id}","client_order_id":"{cid}","fill_count":"0.00","remaining_count":"5.00","ts_ms":1796885233179}}"#
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 201 Created\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{payload}",
+                            payload.len()
+                        );
+                        let _ = tls.write_all(resp.as_bytes());
+                        let _ = tls.flush();
+                    }
+                });
+            }
+        });
+
+        let (guard_tx, guard_ch) = guard_channel().expect("guard channel");
+        let submissions = Submissions::bind(&dir).expect("bind submissions");
+        let boundary_writer = Arc::clone(&writer);
+        let boundary_ledger = ledger.clone();
+        let boundary_creds = Arc::clone(&cfg.credentials);
+        let boundary_trust = Arc::clone(&cfg.trust);
+        let boundary_overrides = cfg.host_overrides.clone();
+        let boundary_gov = Arc::clone(&governor);
+        let boundary_stop = stop.clone();
+        let boundary = thread::spawn(move || {
+            serve_order_boundary(
+                submissions,
+                boundary_writer,
+                boundary_ledger,
+                boundary_creds,
+                boundary_trust,
+                boundary_overrides,
+                None,
+                boundary_gov,
+                boundary_stop,
+                run_id,
+                Some(guard_ch),
+            );
+        });
+
+        // Wait until both pre-warmed connections (Purpose::Order and Purpose::Cancel) are ready.
+        let ready_deadline = Instant::now() + Duration::from_secs(10);
+        while accepts.load(Ordering::SeqCst) < 2 && Instant::now() < ready_deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            accepts.load(Ordering::SeqCst) >= 2,
+            "order and cancel sockets pre-warmed"
+        );
+
+        let submitter = Submitter::new(&dir);
+
+        // 1. Positive control: enter `ord-fast`, freeze the fold thread solid, fire GuardBreach,
+        //    and verify the signed DELETE reaches the loopback server in <5 ms with ZERO fold read.
+        assert_eq!(
+            submitter
+                .send(&command("ord-fast", "3.00", 5_000_000_000))
+                .expect("ord-fast"),
+            "http 201"
+        );
+        let freeze_entered = Arc::new(Barrier::new(2));
+        let freeze_release = Arc::new(Barrier::new(2));
+        let fe_bg = Arc::clone(&freeze_entered);
+        let fr_bg = Arc::clone(&freeze_release);
+        let freeze_ledger = ledger.clone();
+        let freezer = thread::spawn(move || {
+            let _ = freeze_ledger.as_folded(move |_| {
+                fe_bg.wait();
+                fr_bg.wait();
+            });
+        });
+        // Wait until the fold thread is provably blocked inside our closure!
+        freeze_entered.wait();
+
+        let breach_sent = Instant::now();
+        guard_tx
+            .send(GuardBreach {
+                client_order_id: "ord-fast".to_owned(),
+                origin: "kalshi".to_owned(),
+                account: "drill-key".to_owned(),
+                cut: 999,
+            })
+            .expect("send guard breach");
+        let (method, target, arrived) = cancel_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("guard cancel reached wire while fold frozen");
+        let breach_to_wire = arrived.duration_since(breach_sent);
+        println!(
+            "guard-cancel breach-to-wire with frozen fold: {} us",
+            breach_to_wire.as_micros()
+        );
+        assert_eq!(method, "DELETE");
+        assert_eq!(
+            target,
+            "/trade-api/v2/portfolio/events/orders/ex-ord-fast?market_ticker=KXKA"
+        );
+        assert!(
+            breach_to_wire < Duration::from_millis(5),
+            "guard cancel exceeded 5 ms budget: {:?}",
+            breach_to_wire
+        );
+
+        // Release the frozen fold.
+        freeze_release.wait();
+        freezer.join().expect("freezer");
+
+        // 2. Positive control (`cancel_on_ack` in-flight race): submit `ord-race`, trigger breach
+        //    while HTTP 201 is withheld, verify zero premature DELETE, then release HTTP 201 and
+        //    verify immediate automatic DELETE without a second breach.
+        let dir_race = dir.clone();
+        let race_submit = thread::spawn(move || {
+            Submitter::new(&dir_race)
+                .send(&command("ord-race", "3.00", 5_000_000_000))
+                .expect("ord-race")
+        });
+        race_seen_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("server saw ord-race POST");
+        guard_tx
+            .send(GuardBreach {
+                client_order_id: "ord-race".to_owned(),
+                origin: "kalshi".to_owned(),
+                account: "drill-key".to_owned(),
+                cut: 1000,
+            })
+            .expect("send in-flight breach");
+        assert!(
+            cancel_rx.recv_timeout(Duration::from_millis(25)).is_err(),
+            "no cancel may fire before HTTP 201 supplies the venue order id"
+        );
+        let ack_released = Instant::now();
+        race_release_tx.send(()).expect("release ord-race 201");
+        let (race_method, race_target, race_arrived) = cancel_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("cancel_on_ack fired immediately on HTTP 201");
+        let ack_to_cancel = race_arrived.duration_since(ack_released);
+        println!(
+            "guard-cancel cancel_on_ack latency: {} us",
+            ack_to_cancel.as_micros()
+        );
+        assert_eq!(race_method, "DELETE");
+        assert_eq!(
+            race_target,
+            "/trade-api/v2/portfolio/events/orders/ex-ord-race?market_ticker=KXKA"
+        );
+        assert_eq!(race_submit.join().expect("race thread"), "http 201");
+
+        // 3. Adversarial/idempotency controls: rejected order, duplicate breaches on canceled
+        //    orders, and unknown order breach produce zero wire cancels; normal orders still work.
+        let rej = submitter
+            .send(&command("ord-rej", "3.00", 5_000_000_000))
+            .expect_err("ord-rej rejected");
+        assert_eq!(
+            rej.to_string(),
+            "submission refused: http 400 rejected (post_only_cross)"
+        );
+        for cid in ["ord-fast", "ord-race", "ord-rej", "ord-never-existed"] {
+            guard_tx
+                .send(GuardBreach {
+                    client_order_id: cid.to_owned(),
+                    origin: "kalshi".to_owned(),
+                    account: "drill-key".to_owned(),
+                    cut: 1001,
+                })
+                .expect("send noop breach");
+        }
+        assert_eq!(
+            submitter
+                .send(&command("ord-after", "3.00", 5_000_000_000))
+                .expect("ord-after"),
+            "http 201"
+        );
+        assert!(
+            cancel_rx.recv_timeout(Duration::from_millis(30)).is_err(),
+            "duplicate, rejected, and unknown breaches must emit zero extra wire cancels"
+        );
+
+        // Shut down cleanly and verify full Auditor replay on the recorded tape.
+        stop.trigger("guard_cancel_drill_done");
+        server_stop.store(true, Ordering::SeqCst);
+        boundary.join().expect("boundary join");
+        writer.close("guard_cancel_drill_done").expect("close");
+        fold_handle.join().expect("fold join");
+        let _ = server.join();
+
+        let findings = audited(&dir);
+        let summary: Vec<(String, Verdict)> = findings
+            .iter()
+            .map(|f| (f.client_order_id.clone(), f.verdict.clone()))
+            .collect();
+        assert_eq!(
+            summary.len(),
+            6,
+            "expected 4 enters + 2 guard cancels, got {summary:?}"
+        );
+        for (cid, verdict) in &summary {
+            assert_eq!(
+                *verdict,
+                Verdict::Supported,
+                "intent {cid} was not Supported: {verdict:?}"
+            );
+        }
+
+        // The second recorded intent is the guard cancel for `ord-fast`.
+        let gc_fast_id = findings[1].client_order_id.clone();
+
+        // Adversarial audit 1: rewriting a guard cancel's admitted cut to 0 must be Contradicted.
+        let bad_cut = rewritten(&dir, "guard-cancel-bad-cut", |record| {
+            if let Record::OrderIntent {
+                client_order_id,
+                payload,
+                ..
+            } = record
+            {
+                if *client_order_id == gc_fast_id {
+                    let mut meta: serde_json::Value =
+                        serde_json::from_slice(payload).expect("meta");
+                    meta["admitted"]["cut"] = json!(0);
+                    *payload = meta.to_string().into_bytes();
+                }
+            }
+        });
+        let bad_cut_finding = audited(&bad_cut)
+            .into_iter()
+            .find(|f| f.client_order_id == gc_fast_id)
+            .expect("bad cut finding");
+        assert!(
+            matches!(bad_cut_finding.verdict, Verdict::Contradicted(_)),
+            "forged guard-cancel cut 0 must be Contradicted, got {:?}",
+            bad_cut_finding.verdict
+        );
+
+        // Adversarial audit 2: forging a nonexistent venue order_id in a guard cancel's target
+        // must fail closed as Contradicted("cancel_post_encumbrance_unproven").
+        let forged_target = rewritten(&dir, "guard-cancel-forged-target", |record| {
+            if let Record::OrderIntent {
+                client_order_id,
+                payload,
+                ..
+            } = record
+            {
+                if *client_order_id == gc_fast_id {
+                    let mut meta: serde_json::Value =
+                        serde_json::from_slice(payload).expect("meta");
+                    meta["target"] = json!(
+                        "/trade-api/v2/portfolio/events/orders/ex-forged?market_ticker=KXKA"
+                    );
+                    *payload = meta.to_string().into_bytes();
+                }
+            }
+        });
+        let forged_finding = audited(&forged_target)
+            .into_iter()
+            .find(|f| f.client_order_id == gc_fast_id)
+            .expect("forged target finding");
+        assert_eq!(
+            forged_finding.verdict,
+            Verdict::Contradicted("cancel_post_encumbrance_unproven".to_owned())
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&bad_cut);
+        let _ = fs::remove_dir_all(&forged_target);
+    }
+}

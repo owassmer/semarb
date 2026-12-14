@@ -1669,7 +1669,7 @@ choice!(OrderFeeFoldSpec {
 });
 record!(RebateSpec { rate, rounding, quantum, timing });
 record!(ContractSpecRule { is_binary, full_payout, settlement_currency, trading_close, answer_side, contract_size, short_unbounded, admits_sell, exchange, measured });
-record!(OrderEndpointConfig { transport, default_host, ack_channel, idempotency_body_keys, endpoints });
+record!(OrderEndpointConfig { transport, default_host, ack_channel, idempotency_body_keys, reply_order_id_path, endpoints });
 record!(RateQuotaSpec { permits_per_sec, burst, cancel_reserve });
 record!(SharedBookMirrorRule { canonical_suffix, mirror_suffix, full_payout });
 record!(CashHistorySpec { balance_stream, history_streams, unfiltered_paths, position_inventory_stream });

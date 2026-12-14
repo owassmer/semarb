@@ -815,6 +815,7 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
                     gov,
                     s,
                     run_id,
+                    None,
                 );
             }) {
             Ok(h) => handles.push(h),

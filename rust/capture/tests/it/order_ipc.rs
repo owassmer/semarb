@@ -50,6 +50,7 @@ fn boundary(test: impl FnOnce(&Submitter, &TapeWriter, &StopSignal)) {
             Arc::new(RateGovernor::new()),
             signal,
             run_id,
+            None,
         )
     });
     let client = Submitter::new(&dir);

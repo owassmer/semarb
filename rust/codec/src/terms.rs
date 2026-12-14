@@ -1194,6 +1194,29 @@ fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
                     idempotency_body_keys.push(s.to_owned());
                 }
             }
+            let mut reply_order_id_path = Vec::new();
+            if let Some(raw_path) = obj.get("reply_order_id_path").filter(|v| !v.is_null()) {
+                let p_arr = raw_path.as_array().ok_or_else(|| {
+                    DecodeError::new(
+                        origin,
+                        "venue/terms",
+                        "reply_order_id_path must be an array of non-empty strings",
+                    )
+                })?;
+                for seg in p_arr {
+                    let s = seg
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            DecodeError::new(
+                                origin,
+                                "venue/terms",
+                                "reply_order_id_path entries must be non-empty strings",
+                            )
+                        })?;
+                    reply_order_id_path.push(s.to_owned());
+                }
+            }
             let arr = obj
                 .get("endpoints")
                 .and_then(Value::as_array)
@@ -1251,6 +1274,7 @@ fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
                 default_host,
                 ack_channel,
                 idempotency_body_keys,
+                reply_order_id_path,
                 endpoints: out,
             }))
         }

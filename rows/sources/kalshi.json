@@ -1414,6 +1414,7 @@
         "default_host": "external-api.kalshi.com",
         "ack_channel": "rest/order",
         "idempotency_body_keys": ["client_order_id", "updated_client_order_id"],
+        "reply_order_id_path": ["order_id"],
         "endpoints": [
           {
             "method": "POST",

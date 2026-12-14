@@ -456,7 +456,7 @@ pub struct OutboundCancel<'a> {
 /// [`view::CancelForm`], with `{id}`, the query and the body filled from the order. Some venues
 /// also class an amend, a group command or quote management as cancels; an endpoint without a
 /// form is never written as one.
-fn cancel_endpoint<'a>(
+pub fn cancel_endpoint<'a>(
     cfg: &'a view::OrderEndpointConfig,
     order_id: &str,
     listing: Option<&str>,
@@ -1336,6 +1336,7 @@ mod tests {
             default_host: "venue.example".to_owned(),
             ack_channel: None,
             idempotency_body_keys: Vec::new(),
+            reply_order_id_path: Vec::new(),
             endpoints: vec![rule(submit, false, None), rule(cancel, true, form)],
         }
     }

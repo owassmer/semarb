@@ -342,6 +342,7 @@
         "default_host": "api.coinbase.com",
         "ack_channel": null,
         "idempotency_body_keys": ["client_order_id"],
+        "reply_order_id_path": ["success_response", "order_id"],
         "endpoints": [
           { "method": "POST", "path": "/api/v3/brokerage/orders", "is_cancel": false },
           { "method": "POST", "path": "/api/v3/brokerage/orders/batch_cancel", "is_cancel": true, "cancel": { "body": { "order_ids": [{ "$slot": "order_id" }] } } }

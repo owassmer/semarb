@@ -153,7 +153,9 @@ impl Lane {
     }
 
     pub fn enqueue(&mut self, mut dispatch: Dispatch, read: Read, stop: &StopSignal) {
-        dispatch.pending.payload = Vec::new();
+        if let Some(pending) = dispatch.pending.as_mut() {
+            pending.payload = Vec::new();
+        }
         // After a write no queue failure can free exposure. Keep the identity
         // on the owner: shutdown drains even if the receiver panicked.
         assert_eq!(dispatch.intent_seq, read.seq);

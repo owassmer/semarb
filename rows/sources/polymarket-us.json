@@ -524,6 +524,7 @@
         "default_host": "api.polymarket.us",
         "ack_channel": "order/entry-receipt",
         "idempotency_body_keys": ["clientOrderId", "client_order_id"],
+        "reply_order_id_path": ["id"],
         "endpoints": [
           { "method": "POST", "path": "/v1/orders", "is_cancel": false },
           { "method": "POST", "path": "/v2/orders", "is_cancel": false },
