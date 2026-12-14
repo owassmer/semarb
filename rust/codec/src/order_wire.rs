@@ -447,14 +447,19 @@ pub struct OutboundCancel<'a> {
     pub client_order_id: &'a str,
     pub original_client_id: &'a str,
     pub order_id: &'a str,
+    /// The cancelled order's listing, as its reserve states it, for a cancel form that names it.
+    pub listing: Option<&'a exact::name::Agreement>,
     pub deadline_monotonic_ns: u64,
 }
 
-/// Match only the operation that removes one order. Some venues also
-/// classify an amend, a group command and quote management as cancels.
+/// The cancel of one order, written as its venue documents it: the one endpoint that declares a
+/// [`view::CancelForm`], with `{id}`, the query and the body filled from the order. Some venues
+/// also class an amend, a group command or quote management as cancels; an endpoint without a
+/// form is never written as one.
 fn cancel_endpoint<'a>(
     cfg: &'a view::OrderEndpointConfig,
     order_id: &str,
+    listing: Option<&str>,
 ) -> Result<(&'a str, String, Value), String> {
     // Over HTTP the id becomes a segment of the request's path, so it must be one. Over a broker
     // session it only rides in the target, which the gate reads back up to its first `/`, and
@@ -469,34 +474,77 @@ fn cancel_endpoint<'a>(
         }
         view::OrderTransport::TwsProto => !order_id.bytes().any(|c| c == b'/'),
     };
-    if order_id.is_empty() || !addressable {
-        return Err("order ID cannot be encoded as a single path segment".into());
+    if order_id.is_empty() {
+        return Err("a cancel names no order".into());
     }
-    let submit = cfg
+    let mut declared = cfg
         .endpoints
         .iter()
-        .find(|r| !r.is_cancel)
-        .ok_or("no declared submission namespace")?;
-    for rule in cfg.endpoints.iter().filter(|r| r.is_cancel) {
-        let method = rule.method.as_str();
-        let suffix = rule
-            .path
-            .rsplit_once('/')
-            .and_then(|(base, op)| (base == submit.path).then_some(op));
-        match (cfg.transport, method, suffix) {
-            (view::OrderTransport::Http1Tls, "DELETE", Some("{id}")) => {
-                return Ok((method, rule.path.replace("{id}", order_id), Value::Null))
-            }
-            (view::OrderTransport::Http1Tls, "POST", Some("batch_cancel")) => {
-                return Ok((method, rule.path.clone(), json!({"order_ids":[order_id]})))
-            }
-            (view::OrderTransport::TwsProto, "TWS", _) if rule.path == "CancelOrder/{id}" => {
-                return Ok((method, rule.path.replace("{id}", order_id), Value::Null))
-            }
-            _ => continue,
-        }
+        .filter_map(|rule| Some((rule, rule.cancel.as_ref()?)));
+    let (rule, form) = declared.next().ok_or("no declared single-order cancel")?;
+    if declared.next().is_some() {
+        return Err("more than one declared single-order cancel".into());
     }
-    Err("missing single-order cancellation grammar".into())
+    if !rule.is_cancel {
+        return Err("a cancel form on an endpoint that is no cancel".into());
+    }
+    if rule.path.split('/').any(|segment| segment == "{id}") && !addressable {
+        return Err("order ID cannot be encoded as a single path segment".into());
+    }
+    let fill = |value: &view::CancelValue| -> Result<String, String> {
+        match value {
+            view::CancelValue::Literal(literal) => Ok(literal.clone()),
+            view::CancelValue::OrderId => Ok(order_id.to_owned()),
+            view::CancelValue::Listing => listing.map(str::to_owned).ok_or_else(|| {
+                "the cancel form names the order's listing, which its reserve does not state".to_owned()
+            }),
+        }
+    };
+    let mut target = rule.path.replace("{id}", order_id);
+    for (at, pair) in form.query.iter().enumerate() {
+        target.push(if at == 0 { '?' } else { '&' });
+        target.push_str(&crate::sources::percent_encode_query_value(&pair.key));
+        target.push('=');
+        target.push_str(&crate::sources::percent_encode_query_value(&fill(&pair.value)?));
+    }
+    let body = match &form.body {
+        None => Value::Null,
+        Some(text) => {
+            // Each slot object, {"$slot": name}, becomes the value it names, as a string.
+            fn filled(
+                value: &mut Value,
+                fill: &dyn Fn(&view::CancelValue) -> Result<String, String>,
+            ) -> Result<(), String> {
+                match value {
+                    Value::Object(fields) => match fields.get(view::CANCEL_SLOT_KEY) {
+                        Some(name) => {
+                            let slot = name
+                                .as_str()
+                                .and_then(view::CancelValue::slot)
+                                .ok_or("a slot object names no slot")?;
+                            *value = Value::String(fill(&slot)?);
+                        }
+                        None => {
+                            for field in fields.values_mut() {
+                                filled(field, fill)?;
+                            }
+                        }
+                    },
+                    Value::Array(items) => {
+                        for item in items {
+                            filled(item, fill)?;
+                        }
+                    }
+                    Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+                }
+                Ok(())
+            }
+            let mut body: Value = serde_json::from_str(text).map_err(|err| err.to_string())?;
+            filled(&mut body, &fill)?;
+            body
+        }
+    };
+    Ok((rule.method.as_str(), target, body))
 }
 
 pub fn encode_order_cancellation(
@@ -515,7 +563,12 @@ pub fn encode_order_cancellation(
     let cfg = view
         .order_endpoint_config(intent.origin, at)
         .ok_or("no active order protocol")?;
-    let (method, target, body) = cancel_endpoint(cfg, intent.order_id)?;
+    let listing = intent
+        .listing
+        .map(|agreement| std::str::from_utf8(agreement.id().code()))
+        .transpose()
+        .map_err(|err| err.to_string())?;
+    let (method, target, body) = cancel_endpoint(cfg, intent.order_id, listing)?;
     if view.check_order_endpoint(intent.origin, method, &target, at)
         != view::EndpointDecision::AllowedCancel
     {
@@ -1262,41 +1315,177 @@ pub fn recompute_wire_order_bounds_at(
 mod tests {
     use super::*;
 
-    fn order_protocol(transport: view::OrderTransport, submit: (&str, &str), cancel: (&str, &str)) -> view::OrderEndpointConfig {
-        let rule = |(method, path): (&str, &str), is_cancel| view::OrderEndpointRule {
+    fn order_protocol(
+        transport: view::OrderTransport,
+        submit: (&str, &str),
+        cancel: (&str, &str),
+        form: Option<view::CancelForm>,
+    ) -> view::OrderEndpointConfig {
+        let rule = |(method, path): (&str, &str), is_cancel, cancel| view::OrderEndpointRule {
             method: method.to_owned(),
             path: path.to_owned(),
             is_cancel,
             allowed_query_keys: Vec::new(),
+            cancel,
         };
         view::OrderEndpointConfig {
             transport,
             default_host: "venue.example".to_owned(),
             ack_channel: None,
             idempotency_body_keys: Vec::new(),
-            endpoints: vec![rule(submit, false), rule(cancel, true)],
+            endpoints: vec![rule(submit, false, None), rule(cancel, true, form)],
         }
+    }
+
+    fn form(query: &[(&str, view::CancelValue)], body: Option<Value>) -> Option<view::CancelForm> {
+        Some(view::CancelForm {
+            query: query
+                .iter()
+                .map(|(key, value)| view::CancelQuery { key: (*key).to_owned(), value: value.clone() })
+                .collect(),
+            body: body.map(|body| body.to_string()),
+        })
     }
 
     #[test]
     fn a_broker_session_cancels_by_its_own_order_identity_and_a_path_only_by_a_segment() {
         // IBKR's session names an order perm:<id> or api:<client>:<id>; the cancel's target
         // carries it to the gate, which reads it back up to the first `/`.
-        let tws = order_protocol(view::OrderTransport::TwsProto, ("TWS", "PlaceOrder"), ("TWS", "CancelOrder/{id}"));
+        let tws = order_protocol(
+            view::OrderTransport::TwsProto,
+            ("TWS", "PlaceOrder"),
+            ("TWS", "CancelOrder/{id}"),
+            form(&[], None),
+        );
         for id in ["perm:1234567", "api:8720:1"] {
-            let (method, target, body) = cancel_endpoint(&tws, id).expect("a broker identity cancels");
+            let (method, target, body) = cancel_endpoint(&tws, id, None).expect("a broker identity cancels");
             assert_eq!((method, target.as_str(), body), ("TWS", format!("CancelOrder/{id}").as_str(), Value::Null));
         }
         for refused in ["", "perm:1/2"] {
-            assert!(cancel_endpoint(&tws, refused).is_err(), "{refused:?} cannot be read back");
+            assert!(cancel_endpoint(&tws, refused, None).is_err(), "{refused:?} cannot be read back");
         }
         // Over HTTP the id is a segment of the request path, so a colon or a slash is refused.
-        let http = order_protocol(view::OrderTransport::Http1Tls, ("POST", "/orders"), ("DELETE", "/orders/{id}"));
-        let (method, target, _) = cancel_endpoint(&http, "abc-123").expect("a path segment cancels");
+        let http = order_protocol(
+            view::OrderTransport::Http1Tls,
+            ("POST", "/orders"),
+            ("DELETE", "/orders/{id}"),
+            form(&[], None),
+        );
+        let (method, target, _) = cancel_endpoint(&http, "abc-123", None).expect("a path segment cancels");
         assert_eq!((method, target.as_str()), ("DELETE", "/orders/abc-123"));
         for refused in ["perm:1", "a/b", "..", ""] {
-            assert!(cancel_endpoint(&http, refused).is_err(), "{refused:?} is no path segment");
+            assert!(cancel_endpoint(&http, refused, None).is_err(), "{refused:?} is no path segment");
         }
+    }
+
+    #[test]
+    fn every_venue_cancels_one_order_as_its_declarations_state() {
+        // The build's own declarations (rows/sources), each venue's cancel written for an order of
+        // ours: PMUS's EAFX0JTG16TP and Kalshi's fill on tapes 0536Z and 0615Z, IBKR's order 1.
+        let declared = crate::terms::declared_terms().expect("the build's declarations parse");
+        let protocol = |origin: &str| {
+            let found = declared.iter().find_map(|event| {
+                if let Event::VenueTermDeclared(record) = event {
+                    if let view::VenueTermRule::OrderEndpoints(cfg) = &record.rule {
+                        return (record.origin == origin).then(|| cfg.clone());
+                    }
+                }
+                None
+            });
+            match found {
+                Some(cfg) => cfg,
+                None => panic!("{origin} declares its order endpoints"),
+            }
+        };
+        let pmus = protocol("polymarket-us");
+        assert_eq!(
+            cancel_endpoint(&pmus, "EAFX0JTG16TP", Some("cpc-btc-updown-1d-2026-12-13-2200z")).expect("PMUS"),
+            ("POST", "/v1/order/EAFX0JTG16TP/cancel".to_owned(), json!({"marketSlug": "cpc-btc-updown-1d-2026-12-13-2200z"}))
+        );
+        let kalshi = protocol("kalshi");
+        assert_eq!(
+            cancel_endpoint(&kalshi, "01a27336-28f8-7d55-8674-343ba327c1dd", Some("KXBTCTHRESHOLD-14DEC26-BELOW")).expect("Kalshi"),
+            (
+                "DELETE",
+                "/trade-api/v2/portfolio/events/orders/01a27336-28f8-7d55-8674-343ba327c1dd?market_ticker=KXBTCTHRESHOLD-14DEC26-BELOW".to_owned(),
+                Value::Null
+            )
+        );
+        let coinbase = protocol("coinbase");
+        assert_eq!(
+            cancel_endpoint(&coinbase, "7c3a9b1e-0d2f-4e5a-9b8c-1f2e3d4c5b6a", Some("BTC-USDC")).expect("Coinbase"),
+            ("POST", "/api/v3/brokerage/orders/batch_cancel".to_owned(), json!({"order_ids": ["7c3a9b1e-0d2f-4e5a-9b8c-1f2e3d4c5b6a"]}))
+        );
+        let ibkr = protocol("ibkr");
+        assert_eq!(
+            cancel_endpoint(&ibkr, "perm:1424935701", Some("NHS_1226_790000_YES")).expect("IBKR"),
+            ("TWS", "CancelOrder/perm:1424935701".to_owned(), Value::Null)
+        );
+    }
+
+    #[test]
+    fn a_cancel_is_written_by_its_declared_form_with_the_order_and_its_listing_filled_in() {
+        // PMUS documents only POST /v1/order/{orderId}/cancel with {"marketSlug"}.
+        let pmus = order_protocol(
+            view::OrderTransport::Http1Tls,
+            ("POST", "/v1/orders"),
+            ("POST", "/v1/order/{id}/cancel"),
+            form(&[], Some(json!({"marketSlug": {"$slot": "listing"}}))),
+        );
+        let (method, target, body) =
+            cancel_endpoint(&pmus, "EAFX0JTG16TP", Some("cpc-btc-updown-1d-2026-12-13-2200z")).expect("PMUS cancel");
+        assert_eq!(
+            (method, target.as_str(), body),
+            ("POST", "/v1/order/EAFX0JTG16TP/cancel", json!({"marketSlug": "cpc-btc-updown-1d-2026-12-13-2200z"}))
+        );
+        // Kalshi routes a cancel to the order's shard only by its market_ticker.
+        let kalshi = order_protocol(
+            view::OrderTransport::Http1Tls,
+            ("POST", "/trade-api/v2/portfolio/events/orders"),
+            ("DELETE", "/trade-api/v2/portfolio/events/orders/{id}"),
+            form(&[("market_ticker", view::CancelValue::Listing)], None),
+        );
+        let (method, target, body) = cancel_endpoint(
+            &kalshi,
+            "01a27336-28f8-7d55-8674-343ba327c1dd",
+            Some("KXBTCTHRESHOLD-14DEC26-BELOW"),
+        )
+        .expect("Kalshi cancel");
+        assert_eq!(
+            (method, target.as_str(), body),
+            (
+                "DELETE",
+                "/trade-api/v2/portfolio/events/orders/01a27336-28f8-7d55-8674-343ba327c1dd?market_ticker=KXBTCTHRESHOLD-14DEC26-BELOW",
+                Value::Null
+            )
+        );
+        // Coinbase cancels by id in the body, so the id needn't be a path segment.
+        let coinbase = order_protocol(
+            view::OrderTransport::Http1Tls,
+            ("POST", "/api/v3/brokerage/orders"),
+            ("POST", "/api/v3/brokerage/orders/batch_cancel"),
+            form(&[], Some(json!({"order_ids": [{"$slot": "order_id"}]}))),
+        );
+        let (method, target, body) = cancel_endpoint(&coinbase, "7c3a9b1e-0d2f-4e5a-9b8c-1f2e3d4c5b6a", None).expect("Coinbase cancel");
+        assert_eq!(
+            (method, target.as_str(), body),
+            ("POST", "/api/v3/brokerage/orders/batch_cancel", json!({"order_ids": ["7c3a9b1e-0d2f-4e5a-9b8c-1f2e3d4c5b6a"]}))
+        );
+        // A form that names the listing refuses an order whose reserve states none.
+        assert!(cancel_endpoint(&pmus, "EAFX0JTG16TP", None).is_err());
+        // No declared form: no cancel is written, whatever the endpoint is classed as.
+        let undeclared = order_protocol(view::OrderTransport::Http1Tls, ("POST", "/v1/orders"), ("DELETE", "/v1/orders/{id}"), None);
+        assert!(cancel_endpoint(&undeclared, "EAFX0JTG16TP", None).is_err());
+        // Two declared forms: refused, never a choice.
+        let mut two = pmus.clone();
+        two.endpoints.push(view::OrderEndpointRule {
+            method: "DELETE".to_owned(),
+            path: "/v1/orders/{id}".to_owned(),
+            is_cancel: true,
+            allowed_query_keys: Vec::new(),
+            cancel: form(&[], None),
+        });
+        assert!(cancel_endpoint(&two, "EAFX0JTG16TP", Some("cpc-btc-updown-1d-2026-12-13-2200z")).is_err());
     }
     use exact::name::{Agreement, Quantity, Scoped, Source};
     use exact::schema::Param;

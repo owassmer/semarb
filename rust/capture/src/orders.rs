@@ -1111,6 +1111,7 @@ pub fn wire_request(view: &View, request: &OrderRequest, local: &Local) -> Resul
                     client_order_id: &request.client_order_id,
                     original_client_id: entered,
                     order_id: &order_id,
+                    listing: reserve.listing.as_ref(),
                     deadline_monotonic_ns: request.deadline_monotonic_ns,
                 },
                 &at,

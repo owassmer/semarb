@@ -1264,7 +1264,8 @@
             "method": "DELETE",
             "path": "/trade-api/v2/portfolio/events/orders/{id}",
             "is_cancel": true,
-            "allowed_query_keys": ["market_ticker", "exchange_index", "subaccount"]
+            "allowed_query_keys": ["market_ticker", "exchange_index", "subaccount"],
+            "cancel": { "query": { "market_ticker": { "$slot": "listing" } } }
           },
           {
             "method": "DELETE",

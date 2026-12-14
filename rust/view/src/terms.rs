@@ -547,6 +547,53 @@ pub struct OrderEndpointRule {
     pub path: String,
     pub is_cancel: bool,
     pub allowed_query_keys: Vec<String>,
+    /// How this endpoint cancels one order, as the venue documents it. Declared on the one
+    /// endpoint the desk cancels a single order with; an endpoint without it is never written as
+    /// a cancel, whatever else the venue classes as one (an amend, a group or quote command).
+    pub cancel: Option<CancelForm>,
+}
+
+/// A single-order cancel as its venue documents it: the query pairs and the JSON body that go
+/// with the endpoint's method and path. `{id}` in the path is the venue's identity of the order.
+/// The order's own values enter by slot: a query value is a [`CancelValue`], and in the body a
+/// slot is the object `{"$slot": "order_id"}` or `{"$slot": "listing"}`, which the encoder
+/// replaces with that value as a string. Every other JSON value is sent as it is declared.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CancelForm {
+    pub query: Vec<CancelQuery>,
+    /// The body's JSON text with its slot objects; `None` sends no body.
+    pub body: Option<String>,
+}
+
+/// One query pair of a [`CancelForm`], in the order the venue's request states it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CancelQuery {
+    pub key: String,
+    pub value: CancelValue,
+}
+
+/// A value of a cancel: one the venue's document states, or one of the order being cancelled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CancelValue {
+    Literal(String),
+    /// The venue's identity of the order.
+    OrderId,
+    /// The code of the order's listing, as its venue declares it.
+    Listing,
+}
+
+/// The key of a body slot object, `{"$slot": name}`.
+pub const CANCEL_SLOT_KEY: &str = "$slot";
+
+impl CancelValue {
+    /// The slot a body slot object names, by its whole name.
+    pub fn slot(name: &str) -> Option<CancelValue> {
+        match name {
+            "order_id" => Some(CancelValue::OrderId),
+            "listing" => Some(CancelValue::Listing),
+            _ => None,
+        }
+    }
 }
 
 /// Declarative per-venue order transport, host, ack-recording channel, idempotency body keys, and

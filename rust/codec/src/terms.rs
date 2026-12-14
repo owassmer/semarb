@@ -1025,11 +1025,23 @@ fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
                         allowed_query_keys.push(s.to_owned());
                     }
                 }
+                let cancel = match ep.get("cancel") {
+                    None => None,
+                    Some(form) if is_cancel => Some(cancel_form(origin, form)?),
+                    Some(_) => {
+                        return Err(DecodeError::new(
+                            origin,
+                            "venue/terms",
+                            "a cancel form is declared only on a cancel endpoint",
+                        ))
+                    }
+                };
                 out.push(OrderEndpointRule {
                     method: method.to_owned(),
                     path: path.to_owned(),
                     is_cancel,
                     allowed_query_keys,
+                    cancel,
                 });
             }
             Ok(VenueTermRule::OrderEndpoints(OrderEndpointConfig {
@@ -1367,6 +1379,64 @@ fn parse_posting_expression(
         },
         _ => unreachable!("operator validated"),
     })
+}
+
+/// A declared single-order cancel form: `query`, an object whose values are strings or slot
+/// objects, and `body`, any JSON with slot objects in it. A slot object is exactly
+/// `{"$slot": name}` naming a slot the encoder fills; any other object holding that key is
+/// refused here, so a misspelled slot never reaches the venue as a literal.
+fn cancel_form(origin: &str, v: &Value) -> Result<view::CancelForm, DecodeError> {
+    let refuse = |why: &str| DecodeError::new(origin, "venue/terms", format!("cancel form: {why}"));
+    let obj = v.as_object().ok_or_else(|| refuse("not an object"))?;
+    if let Some(key) = obj.keys().find(|k| !matches!(k.as_str(), "query" | "body")) {
+        return Err(refuse(&format!("unknown field {key:?}")));
+    }
+    // The slot an object states, if it is a slot object; a slot object with anything else in it,
+    // or naming no slot, is refused.
+    fn slot_of(fields: &serde_json::Map<String, Value>) -> Result<Option<view::CancelValue>, String> {
+        let Some(name) = fields.get(view::CANCEL_SLOT_KEY) else {
+            return Ok(None);
+        };
+        if fields.len() != 1 {
+            return Err("a slot object holds only its $slot".to_owned());
+        }
+        let name = name.as_str().ok_or("a $slot names its slot by a string")?;
+        view::CancelValue::slot(name).map(Some).ok_or_else(|| format!("no slot is named {name:?}"))
+    }
+    fn slots_known(v: &Value) -> Result<(), String> {
+        match v {
+            Value::Object(fields) => match slot_of(fields)? {
+                Some(_) => Ok(()),
+                None => fields.values().try_for_each(slots_known),
+            },
+            Value::Array(items) => items.iter().try_for_each(slots_known),
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => Ok(()),
+        }
+    }
+    let mut query = Vec::new();
+    if let Some(q) = obj.get("query") {
+        let pairs = q.as_object().ok_or_else(|| refuse("query is not an object"))?;
+        for (key, value) in pairs {
+            let value = match value {
+                Value::String(literal) => view::CancelValue::Literal(literal.clone()),
+                Value::Object(fields) => slot_of(fields)
+                    .map_err(|why| refuse(&why))?
+                    .ok_or_else(|| refuse(&format!("query value of {key:?} is neither a string nor a slot")))?,
+                Value::Null | Value::Bool(_) | Value::Number(_) | Value::Array(_) => {
+                    return Err(refuse(&format!("query value of {key:?} is neither a string nor a slot")))
+                }
+            };
+            query.push(view::CancelQuery { key: key.clone(), value });
+        }
+    }
+    let body = match obj.get("body") {
+        None => None,
+        Some(body) => {
+            slots_known(body).map_err(|why| refuse(&why))?;
+            Some(body.to_string())
+        }
+    };
+    Ok(view::CancelForm { query, body })
 }
 
 fn parse_str_array(

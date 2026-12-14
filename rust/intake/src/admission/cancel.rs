@@ -160,6 +160,7 @@ impl<'a> Target<'a> {
             client_order_id: client,
             original_client_id: &self.command.client_order_id,
             order_id: &self.command.order_id,
+            listing: self.reserve.listing.as_ref(),
             deadline_monotonic_ns: deadline,
         };
         let at = view.current_utc().ok_or("no cancellation clock")?;

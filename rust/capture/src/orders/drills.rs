@@ -2128,7 +2128,8 @@ fn an_order_request_reaches_the_venue_as_the_wire_its_terms_state() {
     assert_eq!(send(&cancel("typed-cancel", "typed")).expect("cancel"), "http 200");
     let (method, target, _) = at_venue.recv_timeout(Duration::from_secs(5)).expect("at venue");
     assert_eq!(method, "DELETE");
-    assert_eq!(target.rsplit('/').next(), Some("ex-typed"));
+    // Kalshi routes a cancel to the order's shard by its market ticker, so the cancel states it.
+    assert_eq!(target.rsplit('/').next(), Some("ex-typed?market_ticker=KXKA"));
 
     // An order cites the decision it comes from by the state it was decided on. The gate holds
     // the cut to the admitted one; the audit below holds the chain to the tape's own.

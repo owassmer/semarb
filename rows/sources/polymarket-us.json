@@ -414,9 +414,7 @@
         "endpoints": [
           { "method": "POST", "path": "/v1/orders", "is_cancel": false },
           { "method": "POST", "path": "/v2/orders", "is_cancel": false },
-          { "method": "DELETE", "path": "/v1/orders/{id}", "is_cancel": true },
-          { "method": "DELETE", "path": "/v2/orders/{id}", "is_cancel": true },
-          { "method": "POST", "path": "/v1/order/{id}/cancel", "is_cancel": true }
+          { "method": "POST", "path": "/v1/order/{id}/cancel", "is_cancel": true, "cancel": { "body": { "marketSlug": { "$slot": "listing" } } } }
         ]
       }
     },
@@ -523,7 +521,7 @@
           },
           {
             "channel": "rest/orders",
-            "path": "/v2/orders/open",
+            "path": "/v1/orders/open",
             "host_kind": "primary",
             "require_auth": true,
             "auth_only": true,

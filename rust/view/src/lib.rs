@@ -35,7 +35,8 @@ pub use state::{
     StreamTickState, TopQuote, View, WordState,
 };
 pub use terms::{
-    AssetExchange, ExchangeRule, BrokerageSessionSpec, CapitalEnvironmentSpec, CashHistorySpec, ContractDiscoveryQuery,
+    AssetExchange, ExchangeRule, BrokerageSessionSpec, CancelForm, CancelQuery, CapitalEnvironmentSpec, CashHistorySpec,
+    CancelValue, ContractDiscoveryQuery, CANCEL_SLOT_KEY,
     ContractSpecRule, EndpointDecision, FeeFormulaSpec, FeedManifestSpec, FeedPriority,
     GoverningRootKind, GoverningRootSpec, NtpServerSpec, OrderEndpointConfig, OrderEndpointRule, OrderFeeFoldSpec,
     OrderTransport, PaginationSpec, PostingFormulaSpec, RateQuotaSpec, RateSource, RebateSpec,

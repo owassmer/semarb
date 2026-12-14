@@ -849,7 +849,8 @@
             "method": "TWS",
             "path": "CancelOrder/{id}",
             "is_cancel": true,
-            "allowed_query_keys": []
+            "allowed_query_keys": [],
+            "cancel": {}
           }
         ]
       }
