@@ -1299,11 +1299,10 @@ pub fn wire_request(view: &View, request: &OrderRequest, local: &Local) -> Resul
     };
     if let Some(decision) = &request.decision {
         wire["decision"] = json!({
-            "tape": decision.tape,
-            "seq": decision.seq,
+            "menu": decision.menu,
+            "alternative": decision.alternative,
+            "chain": decision.chain,
             "cut": decision.cut,
-            "sha256": decision.sha256,
-            "leg": decision.leg,
         });
     }
     Ok(wire)

@@ -1203,11 +1203,10 @@ impl Fold {
                                 serde_json::from_value::<crate::execution::Cited>(raw.clone())
                             }) {
                                 decision = Some(view::DecisionRef {
-                                    tape: cited.tape,
-                                    seq: cited.seq,
+                                    menu: cited.menu,
+                                    alternative: cited.alternative,
+                                    chain: cited.chain,
                                     cut: cited.cut,
-                                    sha256: cited.sha256,
-                                    leg: cited.leg,
                                 });
                             }
                             if let Ok(wire) =

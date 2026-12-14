@@ -23,7 +23,7 @@ use exact::{
     num::{Cmp, PosQ, Q},
     schema::{BookLevel, Side},
 };
-use intake::{admission::LimitMode, execution::DecisionKey, order_wire::format_ratio};
+use intake::{admission::LimitMode, order_wire::format_ratio};
 use latency::Routes;
 use reading::outcome::{Award, Compiler};
 use std::{
@@ -56,7 +56,7 @@ pub enum Source {
     /// order id it was written under, with the decision it cites where a
     /// decision produced it. A first-contact order cites none.
     Own {
-        decision: Option<DecisionKey>,
+        decision: Option<view::DecisionRef>,
         client: String,
     },
 }
@@ -126,10 +126,10 @@ impl Action {
                 client,
             } => {
                 h.update([1]);
-                h.update(decision.tape);
-                h.update(decision.seq.to_le_bytes());
+                h.update(decision.menu);
+                h.update(decision.alternative.to_le_bytes());
+                h.update(decision.chain);
                 h.update(decision.cut.to_le_bytes());
-                h.update(decision.sha256);
                 field(&mut h, client.as_bytes());
             }
             Source::Own {
@@ -556,7 +556,7 @@ impl Fold {
         origin: &str,
         listing: &Agreement,
         client: &str,
-        decision: Option<DecisionKey>,
+        decision: Option<view::DecisionRef>,
         mode: LimitMode,
         side: Side,
         limit: &Q,
@@ -1122,12 +1122,7 @@ impl Fold {
                     (false, false) => Ok(LimitMode::GTC),
                     (true, true) => Err("own order both immediate and resting only".to_owned()),
                 };
-                let decision = decision.as_ref().map(|d| DecisionKey {
-                    tape: d.tape,
-                    seq: d.seq,
-                    cut: d.cut,
-                    sha256: d.sha256,
-                });
+                let decision = decision.clone();
                 let issued = match (listing, mode) {
                     (Some(listing), Ok(mode)) => self.register(
                         t, &key.0, listing, &key.2, decision, mode, *side, limit, quantity,

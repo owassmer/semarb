@@ -80,11 +80,10 @@ impl Manifest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Cited {
-    pub tape: [u8; 32],
-    pub seq: u64,
+    pub menu: [u8; 32],
+    pub alternative: u64,
+    pub chain: [u8; 32],
     pub cut: u64,
-    pub sha256: [u8; 32],
-    pub leg: u64,
 }
 
 /// The order request a decider puts on capture's submission socket, in `view::encoding`'s

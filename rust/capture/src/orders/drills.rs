@@ -2039,6 +2039,18 @@ fn an_order_request_reaches_the_venue_as_the_wire_its_terms_state() {
 
     let dir = scratch("order-request");
     let (cfg, listener, server_cfg) = seed(&dir);
+    // The state a decision below is made on: every seeded record, and the bus chain's digest
+    // through them as a follower of capture's bus sees it.
+    let (decided_at, chain) = {
+        let mut reader = TapeReader::open(&dir).expect("reader");
+        let mut publisher = intake::bus::Publisher::new(intake::Fold::with_blob_store(
+            tape::blob::BlobStore::for_tape_dir(&dir),
+        ));
+        while let Some(env) = reader.read_next().expect("read") {
+            publisher.take(&env).expect("publish");
+        }
+        (reader.next_seq().0, publisher.chain())
+    };
     let stop_file = dir.join("stop");
     let server_stop = Arc::new(AtomicBool::new(false));
     let server_stopped = Arc::clone(&server_stop);
@@ -2120,7 +2132,7 @@ fn an_order_request_reaches_the_venue_as_the_wire_its_terms_state() {
     // A decision cites a cut of the tape. One that cites a cut the tape has not reached was not
     // made on this tape's state and is refused; nothing is sent for it.
     let mut ahead = enter("ahead", b"KXKA");
-    ahead.decision = Some(view::DecisionRef { tape: [7; 32], seq: u64::MAX, cut: u64::MAX, sha256: [9; 32], leg: 0 });
+    ahead.decision = Some(view::DecisionRef { menu: [7; 32], alternative: 0, chain: [9; 32], cut: u64::MAX });
     assert_eq!(
         send(&ahead).expect_err("a later cut").to_string(),
         "submission refused: decision_cites_a_later_cut"
@@ -2153,6 +2165,20 @@ fn an_order_request_reaches_the_venue_as_the_wire_its_terms_state() {
     assert_eq!(method, "DELETE");
     assert_eq!(target.rsplit('/').next(), Some("ex-typed"));
 
+    // An order cites the decision it comes from by the state it was decided on. The gate holds
+    // the cut to the admitted one; the audit below holds the chain to the tape's own.
+    let decided = |id: &str, chain: [u8; 32]| {
+        let mut request = enter(id, b"KXKA");
+        request.decision = Some(view::DecisionRef { menu: [3; 32], alternative: 1, chain, cut: decided_at });
+        request
+    };
+    assert_eq!(send(&decided("decided", chain)).expect("decided"), "http 200");
+    at_venue.recv_timeout(Duration::from_secs(5)).expect("at venue");
+    let mut elsewhere = chain;
+    elsewhere[0] ^= 1;
+    assert_eq!(send(&decided("decided-elsewhere", elsewhere)).expect("admitted"), "http 200");
+    at_venue.recv_timeout(Duration::from_secs(5)).expect("at venue");
+
     fs::write(&stop_file, b"stop").expect("stop file");
     let _ = runner.join().expect("runner join").expect("clean exit");
     server_stop.store(true, Ordering::SeqCst);
@@ -2184,10 +2210,11 @@ fn an_order_request_reaches_the_venue_as_the_wire_its_terms_state() {
         write_end_ns,
         flushed: true,
         receive_ns: Some(receive_ns),
-    }, intake::Route::OrderRoundTrip { client_order_id: cancelled, .. }] = trips.as_slice()
+    }, intake::Route::OrderRoundTrip { client_order_id: cancelled, .. }, decided_trips @ ..] = trips.as_slice()
     else {
-        panic!("two orders reached the venue, found {} round trips", trips.len());
+        panic!("four orders reached the venue, found {} round trips", trips.len());
     };
+    assert_eq!(decided_trips.len(), 2);
     assert_eq!((origin.as_str(), client_order_id.as_str()), ("kalshi", "typed"));
     assert_eq!(Some(*intent_seq), entered_at);
     assert!(write_start_ns <= write_end_ns && write_end_ns <= receive_ns);
@@ -2200,12 +2227,28 @@ fn an_order_request_reaches_the_venue_as_the_wire_its_terms_state() {
         decimal(&debit).compare(&decimal("2.50")),
         exact::num::Cmp::Less
     ));
+    let findings: Vec<_> =
+        audited(&dir).into_iter().map(|f| (f.client_order_id, f.verdict)).collect();
     assert_eq!(
-        audited(&dir).into_iter().map(|f| (f.client_order_id, f.verdict)).collect::<Vec<_>>(),
+        findings[..3],
         [
             ("typed".to_owned(), Verdict::Supported),
             ("typed-cancel".to_owned(), Verdict::Supported),
+            ("decided".to_owned(), Verdict::Supported),
         ]
+    );
+    let [(id, Verdict::Contradicted(why))] = &findings[3..] else {
+        panic!("the order citing another chain is contradicted: {:?}", &findings[3..]);
+    };
+    assert_eq!(id, "decided-elsewhere");
+    let hex = |bytes: &[u8; 32]| bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    assert_eq!(
+        *why,
+        format!(
+            "the decision cites chain {} at cut {decided_at}; the tape's chain there is {}",
+            hex(&elsewhere),
+            hex(&chain)
+        )
     );
     let _ = fs::remove_dir_all(&dir);
 }

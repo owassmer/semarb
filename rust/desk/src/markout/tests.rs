@@ -287,11 +287,10 @@ fn depth_deterioration_does_not_become_a_paid_fill_or_a_gap_loss() {
                 limit: bid.price.clone(),
                 quantity: lot.clone(),
                 decision: Some(view::DecisionRef {
-                    tape: [7; 32],
-                    seq: delta.cut,
+                    menu: [7; 32],
+                    alternative: 0,
+                    chain: [9; 32],
                     cut: delta.cut,
-                    sha256: [9; 32],
-                    leg: 0,
                 }),
             },
         ],
@@ -305,7 +304,7 @@ fn depth_deterioration_does_not_become_a_paid_fill_or_a_gap_loss() {
     assert!(issued.is_empty());
     assert!(matches!(
         &own.source,
-        super::Source::Own { client, decision: Some(d) } if client == "client-1" && d.sha256 == [9; 32]
+        super::Source::Own { client, decision: Some(d) } if client == "client-1" && d.chain == [9; 32]
     ));
     // Issued at the cut it was written, against the book standing then.
     assert_eq!((own.cut, own.book_seq), (first.cut, delta.cut));

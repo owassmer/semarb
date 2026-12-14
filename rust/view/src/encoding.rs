@@ -828,7 +828,7 @@ macro_rules! choice {
 record!(Transition { cut, stamp, ops });
 record!(Bulletin { version, product, office, heading, issued, issue_label, seq, text, boundaries });
 record!(Stamp { wall_ns, monotonic_ns });
-record!(DecisionRef { tape, seq, cut, sha256, leg });
+record!(DecisionRef { menu, alternative, chain, cut });
 record!(OrderRequest { client_order_id, origin, account, act, deadline_monotonic_ns, decision });
 choice!(Act {
     0 => Enter { listing, intent, quantity, limit, immediate, post_only },
@@ -1253,11 +1253,10 @@ mod tests {
                     limit: Q::Zero,
                     quantity: Mag::from_u64(3).difference(&Mag::zero()).to_q(),
                     decision: Some(DecisionRef {
-                        tape: [7; 32],
-                        seq: 40,
+                        menu: [7; 32],
+                        alternative: 1,
+                        chain: [9; 32],
                         cut: 39,
-                        sha256: [9; 32],
-                        leg: 1,
                     }),
                 },
             ],
@@ -1291,7 +1290,7 @@ mod tests {
             account: Some("keeper".to_owned()),
             act: Act::Cancel { client_order_id: "first-contact-1".to_owned() },
             deadline_monotonic_ns: 78,
-            decision: Some(DecisionRef { tape: [7; 32], seq: 40, cut: 39, sha256: [9; 32], leg: 0 }),
+            decision: Some(DecisionRef { menu: [7; 32], alternative: 2, chain: [9; 32], cut: 39 }),
         };
         assert!(round(&enter) && round(&cancel));
         let mut bytes = Vec::new();

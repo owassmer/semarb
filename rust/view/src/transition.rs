@@ -20,15 +20,18 @@ use crate::release::Observation;
 use crate::state::keeper::Delivery;
 use crate::{Event, OrderIntent, ReserveKey, Stamp, View};
 
-/// The economic decision an order's intent cites, and which leg of it the order is: the tape
-/// it was recorded on, its receipt and evidence cut, and the digest of its payload.
+/// The economic decision an order's intent cites: the menu of acts it was chosen from (the
+/// digest of the menu's encoding), which alternative of that menu this order is, and the state
+/// it was decided on, by its cut and the bus chain's digest through that cut
+/// (`intake::bus::Published::chain`, which a follower sees with every step). Capture admits the
+/// order only at a cut at or after the decision's; the order audit holds `chain` to the tape's
+/// own chain at `cut`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct DecisionRef {
-    pub tape: [u8; 32],
-    pub seq: u64,
+    pub menu: [u8; 32],
+    pub alternative: u64,
+    pub chain: [u8; 32],
     pub cut: u64,
-    pub sha256: [u8; 32],
-    pub leg: u64,
 }
 
 /// An order as its decider asks for it on capture's submission socket: what to do at a venue,

@@ -8,10 +8,17 @@
 //!
 //! It reads the tape's files (or their archive), never the live fold, so it costs the order
 //! path nothing and is independent of it.
+//!
+//! An order that cites the decision it comes from ([`view::DecisionRef`]) cites the state the
+//! decision was made on by its cut and the bus chain's digest through that cut. The auditor's
+//! fold publishes as capture's does ([`intake::bus::Publisher`]), so it has the tape's own chain
+//! at that cut, and a decision that cites another is a contradiction.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use intake::bus::Publisher;
+use intake::execution::Cited;
 use intake::Fold;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -64,8 +71,11 @@ pub struct Finding {
 pub struct Auditor {
     scan: TapeReader,
     replay: TapeReader,
-    fold: Fold,
+    fold: Publisher,
     undecoded: Undecoded,
+    dir: PathBuf,
+    archive: Option<PathBuf>,
+    blobs: BlobStore,
 }
 
 impl Auditor {
@@ -78,9 +88,57 @@ impl Auditor {
         Ok(Self {
             scan: open()?,
             replay: open()?,
-            fold: Fold::with_blob_store(blobs),
+            fold: Publisher::new(Fold::with_blob_store(blobs.clone())),
             undecoded: Undecoded::default(),
+            dir: dir.to_owned(),
+            archive: archive.map(Path::to_owned),
+            blobs,
         })
+    }
+
+    /// Fold the replay forward until it holds every receipt before `cut`.
+    fn replay_to(&mut self, cut: u64) -> Result<(), String> {
+        while self.replay.next_seq().0 < cut {
+            let at = self.replay.next_seq();
+            let before = self
+                .replay
+                .read_next()
+                .map_err(|err| format!("replay the tape at {at:?}: {err}"))?
+                .ok_or_else(|| format!("the tape ends at {at:?}, before cut {cut}"))?;
+            let published = self
+                .fold
+                .take(&before)
+                .map_err(|err| format!("fold {at:?}: {err}"))?;
+            self.undecoded
+                .note(&before, published.step.decode_error.as_ref());
+        }
+        Ok(())
+    }
+
+    /// The tape's chain through every receipt before `cut`: the replay's own where it has not
+    /// passed `cut`, else a fold of the tape from its first record to `cut`.
+    fn chain_at(&mut self, cut: u64) -> Result<[u8; 32], String> {
+        if self.replay.next_seq().0 <= cut {
+            self.replay_to(cut)?;
+            return Ok(self.fold.chain());
+        }
+        let mut reader = match &self.archive {
+            Some(archive) => TapeReader::open_with_archive(&self.dir, archive),
+            None => TapeReader::open(&self.dir),
+        }
+        .map_err(|err| format!("open the tape again for cut {cut}: {err}"))?;
+        let mut publisher = Publisher::new(Fold::with_blob_store(self.blobs.clone()));
+        while reader.next_seq().0 < cut {
+            let at = reader.next_seq();
+            let record = reader
+                .read_next()
+                .map_err(|err| format!("refold the tape at {at:?}: {err}"))?
+                .ok_or_else(|| format!("the tape ends at {at:?}, before cut {cut}"))?;
+            publisher
+                .take(&record)
+                .map_err(|err| format!("refold {at:?}: {err}"))?;
+        }
+        Ok(publisher.chain())
     }
 
     /// The sequence the scan will read next: every intent before it has been judged.
@@ -149,16 +207,33 @@ impl Auditor {
                 env.seq.0
             ))));
         }
-        while self.replay.next_seq().0 < reading.cut {
-            let at = self.replay.next_seq();
-            let before = self
-                .replay
-                .read_next()
-                .map_err(|err| format!("replay the tape at {at:?}: {err}"))?
-                .ok_or_else(|| format!("the tape ends at {at:?}, before cut {}", reading.cut))?;
-            let refused = self.fold.take(&before).decode_error;
-            self.undecoded.note(&before, refused.as_ref());
+        // The decision the order cites was made on the state the tape holds at its cut.
+        if let Some(cited) = meta.get("decision").filter(|value| !value.is_null()) {
+            let cited: Cited = match serde_json::from_value(cited.clone()) {
+                Ok(cited) => cited,
+                Err(err) => {
+                    return Ok(finding(Verdict::Contradicted(format!(
+                        "the cited decision is not a decision: {err}"
+                    ))))
+                }
+            };
+            if cited.cut > reading.cut {
+                return Ok(finding(Verdict::Contradicted(format!(
+                    "the decision cites cut {}, after the admitted cut {}",
+                    cited.cut, reading.cut
+                ))));
+            }
+            let chain = self.chain_at(cited.cut)?;
+            if chain != cited.chain {
+                return Ok(finding(Verdict::Contradicted(format!(
+                    "the decision cites chain {} at cut {}; the tape's chain there is {}",
+                    hex(&cited.chain),
+                    cited.cut,
+                    hex(&chain)
+                ))));
+            }
         }
+        self.replay_to(reading.cut)?;
         let view = self.fold.view();
         if view.cut_u64() != reading.cut {
             return Err(format!(
@@ -179,7 +254,12 @@ impl Auditor {
             "asset": asset,
             "deadline_monotonic_ns": deadline_monotonic_ns,
         });
-        for carried in ["body", "cancel_client_order_id", "post_cancel_encumbrance"] {
+        for carried in [
+            "body",
+            "cancel_client_order_id",
+            "post_cancel_encumbrance",
+            "decision",
+        ] {
             if let Some(value) = meta.get(carried).filter(|value| !value.is_null()) {
                 request[carried] = value.clone();
             }
@@ -229,4 +309,8 @@ impl Auditor {
         };
         Ok(finding(verdict))
     }
+}
+
+fn hex(bytes: &[u8; 32]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
