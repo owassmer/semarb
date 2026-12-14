@@ -75,8 +75,13 @@ def test_archives_sealed_files_once_and_again_only_when_their_bytes_change():
         compacted = {'seg_00000001.zst'}
         done = recorder.archive_once(root, bucket(store), is_columnar=lambda p: p.name in compacted)
         assert done == ['ledger_00000000.zst', 'seg_00000001.zst']
+        receipts = {f'ashburn%2Ftapes%2Ft1%2Farchive%2F{name}.receipt':
+                    (root / 'archive' / f'{name}.receipt').read_bytes() for name in done}
+        # Each sealed file is stored, and so is its receipt: the bucket alone maps the name to
+        # the object.
         assert store.objects == {'ashburn%2Ftapes%2Ft1%2Fledger_00000000.zst': b'L0',
-                                 'ashburn%2Ftapes%2Ft1%2Fseg_00000001.zst': b'compacted'}
+                                 'ashburn%2Ftapes%2Ft1%2Fseg_00000001.zst': b'compacted',
+                                 **receipts}
         receipt = (root / 'archive' / 'ledger_00000000.zst.receipt').read_text()
         assert receipt == ('uri=gs://b/ashburn/tapes/t1/ledger_00000000.zst\nbytes=2\n'
                            f"sha256={hashlib.sha256(b'L0').hexdigest()}\n"
@@ -154,7 +159,10 @@ def test_the_retention_index_is_stored_by_content_and_its_receipt_names_the_late
         assert recorder.archive_retention(root, bucket(store)) is None
         (root / 'retention.zst').write_bytes(b'sealed 0, sealed 1')
         second = recorder.archive_retention(root, bucket(store))
-        assert second != first and len(store.objects) == 2
+        # Both indexes are kept by content, and the bucket's receipt is the latest one.
+        assert second != first and len(store.objects) == 3
+        assert store.objects['ashburn%2Ftapes%2Ft1%2Farchive%2Fretention.zst.receipt'] == (
+            root / 'archive' / 'retention.zst.receipt').read_bytes()
         receipt = recorder.read_receipt(root / 'archive' / 'retention.zst.receipt')
         assert receipt['uri'] == f'gs://b/ashburn/tapes/t1/{second}'
         assert receipt['sha256'] == hashlib.sha256(b'sealed 0, sealed 1').hexdigest()

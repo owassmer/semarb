@@ -177,6 +177,15 @@ def write_receipt(tape, file_name, receipt):
         os.close(fd)
 
 
+def store_receipt(tape, bucket, file_name):
+    """Put a receipt in the bucket beside what it names. A reader of the bucket alone maps a
+    sealed name to its stored object through these, as the tape writer does through its own."""
+    path = receipt_path(tape, file_name)
+    content = path.read_bytes()
+    md5 = base64.b64encode(hashlib.md5(content).digest()).decode()
+    bucket.store(path, md5, len(content), name=f'archive/{path.name}', content=content)
+
+
 def archive_once(tape, bucket, is_columnar=columnar):
     """Archive every sealed file that has no receipt for its current bytes. Returns the names."""
     names = set(os.listdir(tape))
@@ -198,6 +207,7 @@ def archive_once(tape, bucket, is_columnar=columnar):
         write_receipt(tape, file_name, {
             'uri': f'gs://{bucket.bucket}/{bucket.name(file_name)}', 'bytes': size,
             'sha256': sha256, 'md5': md5, 'generation': stored.get('generation')})
+        store_receipt(tape, bucket, file_name)
         done.append(file_name)
     return done
 
@@ -261,6 +271,7 @@ def archive_retention(tape, bucket):
     write_receipt(tape, path.name, {
         'uri': f'gs://{bucket.bucket}/{bucket.name(name)}', 'bytes': len(content),
         'sha256': sha256, 'md5': md5, 'generation': stored.get('generation')})
+    store_receipt(tape, bucket, path.name)
     return name
 
 
