@@ -61,7 +61,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     while let Some(env) = reader.read_next()? {
         drop(fold.take(&env));
         records += 1;
-        if records % every == 0 {
+        if records.is_multiple_of(every) {
             report(&fold, records);
         }
     }
