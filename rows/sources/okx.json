@@ -120,24 +120,26 @@
             "shards": 1,
             "chunk_size": 100,
             "max_symbols_per_connection": 300,
-            "grammar": {
-              "kind": "template",
-              "message": { "op": "subscribe", "args": "$topics" },
+            "subscribe": {
+              "connect": [
+                {"op": "subscribe", "args": "$topics"}
+              ],
               "fixed_topics": [
-                { "channel": "index-tickers", "instId": "BTC-USD" },
-                { "channel": "index-tickers", "instId": "BTC-USDT" },
-                { "channel": "index-tickers", "instId": "ETH-USD" },
-                { "channel": "index-tickers", "instId": "ETH-USDT" }
+                {"channel": "index-tickers", "instId": "BTC-USD"},
+                {"channel": "index-tickers", "instId": "BTC-USDT"},
+                {"channel": "index-tickers", "instId": "ETH-USD"},
+                {"channel": "index-tickers", "instId": "ETH-USDT"}
+              ],
+              "symbols": [
+                {"op": "subscribe", "args": "$topics"}
               ],
               "symbol_topics": [
-                { "channel": "books", "instId": "$symbol" },
-                { "channel": "trades", "instId": "$symbol" },
-                { "channel": "funding-rate", "instId": "$symbol" }
+                {"channel": "books", "instId": "$symbol"},
+                {"channel": "trades", "instId": "$symbol"},
+                {"channel": "funding-rate", "instId": "$symbol"}
               ],
-              "keepalive": { "text": "ping", "every_secs": 25 }
+              "keepalive": {"text": "ping", "every_secs": 25}
             },
-            "global_channels": [],
-            "authed_channels": [],
             "uses_discovered_symbols": true,
             "wait_for_symbols": false
           }

@@ -198,15 +198,18 @@
             "shards": 1,
             "chunk_size": 200,
             "max_symbols_per_connection": 5000,
-            "grammar": {
-              "kind": "json_cmd_params",
-              "symbol_field": "market_tickers",
-              "symbol_channels": ["orderbook_delta"],
-              "symbol_requires_auth": true,
-              "delete_action": "delete_markets"
+            "subscribe": {
+              "connect": [
+                {"$authed": {"id": "$id", "cmd": "subscribe", "params": {"channels": ["ticker", "trade"]}}}
+              ],
+              "symbols": [
+                {"id": "$id", "cmd": "subscribe", "params": {"channels": ["orderbook_delta"], "market_tickers": "$symbols"}}
+              ],
+              "symbols_need_auth": true,
+              "remove": {"id": "$id", "cmd": "update_subscription", "params": {"sid": "$sid", "action": "delete_markets", "market_tickers": "$symbols"}},
+              "numbered": {"id": "$.id", "kind": "$.type", "opened": "subscribed", "opened_channel": {"at": "$.msg.channel", "is": "orderbook_delta"}, "opened_number": "$.msg.sid", "amended": "ok", "amended_number": "$.sid", "roster": "$.msg.market_tickers"},
+              "refused": {"kind": "$.type", "kinds": ["error", "unsubscribed"]}
             },
-            "global_channels": [],
-            "authed_channels": ["ticker", "trade"],
             "uses_discovered_symbols": true,
             "wait_for_symbols": true
           },
@@ -219,19 +222,12 @@
             "auth_mode": "required_header",
             "shards": 1,
             "chunk_size": 200,
-            "grammar": {
-              "kind": "json_cmd_params",
-              "symbol_field": "market_tickers",
-              "symbol_channels": [],
-              "symbol_requires_auth": true,
-              "delete_action": null
+            "subscribe": {
+              "connect": [
+                {"$authed": {"id": "$id", "cmd": "subscribe", "params": {"channels": ["market_lifecycle_v2", "corporate_actions", "exchange_status"]}}}
+              ],
+              "refused": {"kind": "$.type", "kinds": ["error", "unsubscribed"]}
             },
-            "global_channels": [],
-            "authed_channels": [
-              "market_lifecycle_v2",
-              "corporate_actions",
-              "exchange_status"
-            ],
             "uses_discovered_symbols": false,
             "wait_for_symbols": false
           }

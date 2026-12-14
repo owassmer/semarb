@@ -45,7 +45,7 @@ use tape::clock;
 use tape::record::{Direction, Record};
 use tape::retention::StorageClass;
 use tape::store::{TapeConfig, TapeWriter, DEFAULT_ROLLING_SEGMENT_BYTES, DEFAULT_SEGMENT_BYTES};
-use view::{FeedManifestSpec, VenueTermRule, WsAuthMode, WsSubscribeGrammar};
+use view::{FeedManifestSpec, VenueTermRule, WsAuthMode};
 use wire::credentials::Credentials;
 use wire::poll::{WakeHandle, WakeablePoll};
 use wire::sign::sha256;
@@ -895,24 +895,20 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
             {
                 continue;
             }
-            let has_init = !ws_spec.global_channels.is_empty()
-                || (has_creds && !ws_spec.authed_channels.is_empty())
-                || matches!(&ws_spec.grammar, WsSubscribeGrammar::Template { fixed_topics, .. } if !fixed_topics.is_empty());
-            let has_sym = ws_spec.uses_discovered_symbols
-                && match &ws_spec.grammar {
-                    WsSubscribeGrammar::JsonCmdParams {
-                        symbol_channels,
-                        symbol_requires_auth,
-                        ..
-                    } => !symbol_channels.is_empty() && (!*symbol_requires_auth || has_creds),
-                    WsSubscribeGrammar::NestedSubscribeObject {
-                        symbol_channels, ..
-                    }
-                    | WsSubscribeGrammar::TypedChannelEnvelope {
-                        symbol_channels, ..
-                    } => !symbol_channels.is_empty(),
-                    WsSubscribeGrammar::Template { symbol_topics, .. } => !symbol_topics.is_empty(),
+            // A connect message declared for an authenticated connection alone is not sent
+            // without credentials, and a message per fixed topic is not sent where there are none.
+            let has_init = ws_spec.subscribe.connect.iter().any(|message| {
+                // A message that is not JSON is refused where it is sent, on the connection.
+                let Ok(message) = serde_json::from_str::<serde_json::Value>(message) else {
+                    return true;
                 };
+                let for_authed = message.get("$authed").is_some();
+                let per_topic = feeds::holds(&message, "$topics");
+                (has_creds || !for_authed) && (!per_topic || !ws_spec.subscribe.fixed_topics.is_empty())
+            });
+            let has_sym = ws_spec.uses_discovered_symbols
+                && !ws_spec.subscribe.symbols.is_empty()
+                && (!ws_spec.subscribe.symbols_need_auth || has_creds);
             if !has_init && !has_sym {
                 continue;
             }

@@ -619,13 +619,14 @@
             "shards": 1,
             "chunk_size": 25,
             "max_symbols_per_connection": 25,
-            "grammar": {
-              "kind": "typed_channel_envelope",
-              "symbol_field": "product_ids",
-              "symbol_channels": ["level2"]
+            "subscribe": {
+              "connect": [
+                {"type": "subscribe", "channel": "heartbeats", "jwt": "$jwt"}
+              ],
+              "symbols": [
+                {"type": "subscribe", "product_ids": "$symbols", "channel": "level2", "jwt": "$jwt"}
+              ]
             },
-            "global_channels": ["heartbeats"],
-            "authed_channels": [],
             "uses_discovered_symbols": true,
             "wait_for_symbols": true
           },
@@ -638,13 +639,16 @@
             "shards": 1,
             "chunk_size": 100,
             "max_symbols_per_connection": 250,
-            "grammar": {
-              "kind": "typed_channel_envelope",
-              "symbol_field": "product_ids",
-              "symbol_channels": ["ticker", "market_trades", "status"]
+            "subscribe": {
+              "connect": [
+                {"type": "subscribe", "channel": "heartbeats", "jwt": "$jwt"}
+              ],
+              "symbols": [
+                {"type": "subscribe", "product_ids": "$symbols", "channel": "ticker", "jwt": "$jwt"},
+                {"type": "subscribe", "product_ids": "$symbols", "channel": "market_trades", "jwt": "$jwt"},
+                {"type": "subscribe", "product_ids": "$symbols", "channel": "status", "jwt": "$jwt"}
+              ]
             },
-            "global_channels": ["heartbeats"],
-            "authed_channels": [],
             "uses_discovered_symbols": true,
             "wait_for_symbols": true
           },
@@ -656,13 +660,13 @@
             "auth_mode": "required_per_message_jwt",
             "shards": 1,
             "chunk_size": 100,
-            "grammar": {
-              "kind": "typed_channel_envelope",
-              "symbol_field": "product_ids",
-              "symbol_channels": []
+            "subscribe": {
+              "connect": [
+                {"type": "subscribe", "channel": "heartbeats", "jwt": "$jwt"},
+                {"$authed": {"type": "subscribe", "channel": "user", "jwt": "$jwt"}},
+                {"$authed": {"type": "subscribe", "channel": "futures_balance_summary", "jwt": "$jwt"}}
+              ]
             },
-            "global_channels": ["heartbeats"],
-            "authed_channels": ["user", "futures_balance_summary"],
             "uses_discovered_symbols": false,
             "wait_for_symbols": false
           }

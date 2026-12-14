@@ -19,7 +19,7 @@ use view::{
     PaginationSpec, PostingFormulaSpec, RateQuotaSpec, RateSource, RebateSpec, RebateTiming,
     RestEndpointSpec, RestHostKind, SharedBookMirrorRule, SymbolExtractSpec, TermCitation,
     TermCondition, TermRole, TermScope, VenueTermRecord, VenueTermRule, WsAuthMode, WsStreamSpec,
-    WsSubscribeGrammar,
+    WsNumbered, WsSubscribe,
 };
 
 use crate::num::{parse_q_str, parse_q_value, parse_rfc3339};
@@ -285,6 +285,161 @@ fn holds_token(value: &Value, token: &str) -> bool {
         Value::Object(members) => members.values().any(|member| holds_token(member, token)),
         Value::Null | Value::Bool(_) | Value::Number(_) => false,
     }
+}
+
+/// A stream's declared subscription ([`view::WsSubscribe`]): its messages kept as JSON text, and
+/// each checked to hold the places its part of the subscription fills.
+fn ws_subscribe(origin: &str, stated: Option<&Value>) -> Result<WsSubscribe, DecodeError> {
+    let refuse = |why: String| DecodeError::new(origin, "venue/terms", format!("ws subscribe: {why}"));
+    let map = stated
+        .and_then(Value::as_object)
+        .ok_or_else(|| refuse("a stream states how it subscribes".into()))?;
+    if let Some(key) = map.keys().find(|key| {
+        !matches!(
+            key.as_str(),
+            "connect" | "fixed_topics" | "symbols" | "symbol_topics" | "symbols_need_auth" | "remove" | "numbered" | "refused" | "keepalive"
+        )
+    }) {
+        return Err(refuse(format!("unknown member {key:?}")));
+    }
+    let list = |key: &str| -> Result<&[Value], DecodeError> {
+        match map.get(key) {
+            None => Ok(&[]),
+            Some(Value::Array(items)) => Ok(items.as_slice()),
+            Some(_) => Err(refuse(format!("{key} is not a list"))),
+        }
+    };
+    let messages = |key: &str| -> Result<Vec<String>, DecodeError> {
+        let items = list(key)?;
+        if items.iter().any(|message| !message.is_object()) {
+            return Err(refuse(format!("{key}: a message is a JSON object")));
+        }
+        Ok(items.iter().map(Value::to_string).collect())
+    };
+    // A symbol topic names its symbol as the whole string "$symbol", alone or among the parts of
+    // a {"$join": separator, "parts": [...]}; a fixed topic names none.
+    let topics = |key: &str, symbol: bool| -> Result<Vec<String>, DecodeError> {
+        let items = list(key)?;
+        if items.iter().any(|topic| holds_token(topic, "$symbol") != symbol) {
+            return Err(refuse(format!("{key}: a symbol topic names \"$symbol\" and a fixed one does not")));
+        }
+        Ok(items.iter().map(Value::to_string).collect())
+    };
+    let fixed_topics = topics("fixed_topics", false)?;
+    let symbol_topics = topics("symbol_topics", true)?;
+    let connect = messages("connect")?;
+    let symbols = messages("symbols")?;
+    let per_topic = |key: &str| list(key).map(|items| items.iter().any(|message| holds_token(message, "$topics")));
+    if fixed_topics.is_empty() == per_topic("connect")? {
+        return Err(refuse("fixed_topics are stated where a connect message holds \"$topics\", and only there".into()));
+    }
+    if symbol_topics.is_empty() == per_topic("symbols")? {
+        return Err(refuse("symbol_topics are stated where a symbols message holds \"$topics\", and only there".into()));
+    }
+    if list("symbols")?
+        .iter()
+        .any(|message| !holds_token(message, "$topics") && !holds_token(message, "$symbols"))
+    {
+        return Err(refuse("a symbols message holds \"$topics\" or \"$symbols\"".into()));
+    }
+    if list("connect")?.iter().any(|message| holds_token(message, "$symbols") || holds_token(message, "$sid")) {
+        return Err(refuse("a connect message names no symbols and no subscription number".into()));
+    }
+    let path = |stated: Option<&Value>, what: &str| -> Result<Vec<String>, DecodeError> {
+        let mut steps = stated.and_then(Value::as_str).into_iter().flat_map(|text| text.split('.'));
+        let rooted = steps.next() == Some("$");
+        let steps: Vec<String> = steps.map(str::to_owned).collect();
+        if !rooted || steps.is_empty() || steps.iter().any(String::is_empty) {
+            return Err(refuse(format!("{what} is a path of member names from \"$.\"")));
+        }
+        Ok(steps)
+    };
+    let numbered = match map.get("numbered") {
+        None => None,
+        Some(stated) => {
+            let stated = stated.as_object().ok_or_else(|| refuse("numbered is an object".into()))?;
+            if let Some(key) = stated.keys().find(|key| {
+                !matches!(
+                    key.as_str(),
+                    "id" | "kind" | "opened" | "opened_channel" | "opened_number" | "amended" | "amended_number" | "roster"
+                )
+            }) {
+                return Err(refuse(format!("numbered: unknown member {key:?}")));
+            }
+            let text = |key: &str| -> Result<String, DecodeError> {
+                stated
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.is_empty())
+                    .map(str::to_owned)
+                    .ok_or_else(|| refuse(format!("numbered states no {key}")))
+            };
+            let channel = stated.get("opened_channel");
+            Some(WsNumbered {
+                id: path(stated.get("id"), "id")?,
+                kind: path(stated.get("kind"), "kind")?,
+                opened: text("opened")?,
+                opened_channel: (
+                    path(channel.and_then(|c| c.get("at")), "opened_channel at")?,
+                    channel
+                        .and_then(|c| c.get("is"))
+                        .and_then(Value::as_str)
+                        .filter(|text| !text.is_empty())
+                        .map(str::to_owned)
+                        .ok_or_else(|| refuse("numbered opened_channel states the channel it is".into()))?,
+                ),
+                opened_number: path(stated.get("opened_number"), "opened_number")?,
+                amended: text("amended")?,
+                amended_number: path(stated.get("amended_number"), "amended_number")?,
+                roster: path(stated.get("roster"), "roster")?,
+            })
+        }
+    };
+    let remove = match map.get("remove") {
+        None => None,
+        Some(message) => {
+            if numbered.is_none() || !message.is_object() || !holds_token(message, "$sid") || !holds_token(message, "$symbols") {
+                return Err(refuse(
+                    "remove is a message of a numbered subscription that holds \"$sid\" and \"$symbols\"".into(),
+                ));
+            }
+            Some(message.to_string())
+        }
+    };
+    let refused = match map.get("refused") {
+        None => None,
+        Some(stated) => {
+            let kinds = parse_str_array(origin, "refused kinds", stated.get("kinds"))?;
+            if kinds.is_empty() || kinds.iter().any(String::is_empty) {
+                return Err(refuse("refused states the kinds that refuse".into()));
+            }
+            Some((path(stated.get("kind"), "refused kind")?, kinds))
+        }
+    };
+    let keepalive = match map.get("keepalive") {
+        None => None,
+        Some(stated) => {
+            let text = stated.get("text").and_then(Value::as_str).filter(|t| !t.is_empty());
+            let every = stated.get("every_secs").and_then(Value::as_u64).filter(|s| *s > 0);
+            match (text, every) {
+                (Some(text), Some(every)) => Some((text.to_owned(), every)),
+                (Some(_), None) | (None, Some(_)) | (None, None) => {
+                    return Err(refuse("a keepalive states its text and every_secs".into()))
+                }
+            }
+        }
+    };
+    Ok(WsSubscribe {
+        connect,
+        fixed_topics,
+        symbols,
+        symbol_topics,
+        symbols_need_auth: map.get("symbols_need_auth").and_then(Value::as_bool) == Some(true),
+        remove,
+        numbered,
+        refused,
+        keepalive,
+    })
 }
 
 /// A name the observation form takes from a registry: printable, not empty, no outer space.
@@ -2323,143 +2478,7 @@ fn parse_feed_manifest(
                     ))
                 }
             };
-            let grammar_obj = ws
-                .get("grammar")
-                .and_then(Value::as_object)
-                .ok_or_else(|| {
-                    DecodeError::new(origin, "venue/terms", "ws_stream missing grammar object")
-                })?;
-            let req_str = |key: &str| -> Result<String, DecodeError> {
-                grammar_obj
-                    .get(key)
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .ok_or_else(|| {
-                        DecodeError::new(
-                            origin,
-                            "venue/terms",
-                            format!("ws grammar missing required {key}"),
-                        )
-                    })
-            };
-            let grammar = match grammar_obj.get("kind").and_then(Value::as_str) {
-                Some("json_cmd_params") => {
-                    let mut extra_params = std::collections::BTreeMap::new();
-                    if let Some(ep_obj) = grammar_obj.get("extra_params").and_then(Value::as_object)
-                    {
-                        for (k, v) in ep_obj {
-                            extra_params.insert(k.clone(), parse_str_array(origin, k, Some(v))?);
-                        }
-                    }
-                    let server_shard =
-                        grammar_obj.get("server_shard").and_then(Value::as_bool) == Some(true);
-                    WsSubscribeGrammar::JsonCmdParams {
-                        symbol_field: req_str("symbol_field")?,
-                        symbol_channels: parse_str_array(
-                            origin,
-                            "symbol_channels",
-                            grammar_obj.get("symbol_channels"),
-                        )?,
-                        symbol_requires_auth: grammar_obj
-                            .get("symbol_requires_auth")
-                            .and_then(Value::as_bool)
-                            == Some(true),
-                        delete_action: grammar_obj
-                            .get("delete_action")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
-                        extra_params,
-                        server_shard,
-                    }
-                }
-                Some("nested_subscribe_object") => WsSubscribeGrammar::NestedSubscribeObject {
-                    type_field: req_str("type_field")?,
-                    symbol_field: req_str("symbol_field")?,
-                    symbol_channels: parse_str_array(
-                        origin,
-                        "symbol_channels",
-                        grammar_obj.get("symbol_channels"),
-                    )?,
-                    empty_symbol_channels: parse_str_array(
-                        origin,
-                        "empty_symbol_channels",
-                        grammar_obj.get("empty_symbol_channels"),
-                    )?,
-                },
-                Some("template") => {
-                    // The venue's own message, with the whole strings "$id" and "$topics" where
-                    // capture fills them.
-                    let message = grammar_obj.get("message").filter(|m| m.is_object()).ok_or_else(|| {
-                        DecodeError::new(origin, "venue/terms", "ws template states no message object")
-                    })?;
-                    if !holds_token(message, "$topics") {
-                        return Err(DecodeError::new(origin, "venue/terms", "ws template message holds no \"$topics\""));
-                    }
-                    let topics = |key: &str, symbol: bool| -> Result<Vec<String>, DecodeError> {
-                        let items = match grammar_obj.get(key) {
-                            None => return Ok(Vec::new()),
-                            Some(Value::Array(items)) => items,
-                            Some(_) => {
-                                return Err(DecodeError::new(origin, "venue/terms", format!("ws template {key} is not a list")))
-                            }
-                        };
-                        // A symbol topic names its symbol as the whole string "$symbol", alone or
-                        // among the parts of a {"$join": separator, "parts": [...]}; a fixed
-                        // topic names none.
-                        if items.iter().any(|topic| holds_token(topic, "$symbol") != symbol) {
-                            return Err(DecodeError::new(
-                                origin,
-                                "venue/terms",
-                                format!("ws template {key}: a symbol topic names \"$symbol\" and a fixed one does not"),
-                            ));
-                        }
-                        Ok(items.iter().map(Value::to_string).collect())
-                    };
-                    let keepalive = match grammar_obj.get("keepalive") {
-                        None => None,
-                        Some(stated) => {
-                            let text = stated.get("text").and_then(Value::as_str).filter(|t| !t.is_empty());
-                            let every = stated.get("every_secs").and_then(Value::as_u64).filter(|s| *s > 0);
-                            match (text, every) {
-                                (Some(text), Some(every)) => Some((text.to_owned(), every)),
-                                _ => {
-                                    return Err(DecodeError::new(
-                                        origin,
-                                        "venue/terms",
-                                        "a ws template keepalive states its text and every_secs",
-                                    ))
-                                }
-                            }
-                        }
-                    };
-                    WsSubscribeGrammar::Template {
-                        message: message.to_string(),
-                        fixed_topics: topics("fixed_topics", false)?,
-                        symbol_topics: topics("symbol_topics", true)?,
-                        keepalive,
-                    }
-                }
-                Some("typed_channel_envelope") => WsSubscribeGrammar::TypedChannelEnvelope {
-                    symbol_field: req_str("symbol_field")?,
-                    symbol_channels: parse_str_array(
-                        origin,
-                        "symbol_channels",
-                        grammar_obj.get("symbol_channels"),
-                    )?,
-                },
-                other => {
-                    return Err(DecodeError::new(
-                        origin,
-                        "venue/terms",
-                        format!("unsupported ws grammar kind {other:?}"),
-                    ))
-                }
-            };
-            let global_channels =
-                parse_str_array(origin, "global_channels", ws.get("global_channels"))?;
-            let authed_channels =
-                parse_str_array(origin, "authed_channels", ws.get("authed_channels"))?;
+            let subscribe = ws_subscribe(origin, ws.get("subscribe"))?;
             let uses_discovered_symbols =
                 ws.get("uses_discovered_symbols").and_then(Value::as_bool) == Some(true);
             let wait_for_symbols =
@@ -2475,9 +2494,7 @@ fn parse_feed_manifest(
                 chunk_size,
                 max_symbols_per_connection,
                 max_subs_per_connection,
-                grammar,
-                global_channels,
-                authed_channels,
+                subscribe,
                 uses_discovered_symbols,
                 wait_for_symbols,
             });

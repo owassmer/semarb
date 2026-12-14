@@ -1,0 +1,958 @@
+{
+  "schema_version": 1,
+  "origin": "polymarket-us",
+  "readers": {
+    "rest/balances": "polymarket-us.balances",
+    "rest/activities": "polymarket-us.activities",
+    "rest/events": "polymarket-us.events_or_markets",
+    "rest/events_open": "polymarket-us.events_or_markets",
+    "rest/events_closed": "polymarket-us.events_or_markets",
+    "rest/markets": "polymarket-us.events_or_markets",
+    "rest/book": "polymarket-us.book",
+    "rest/orders": "polymarket-us.orders",
+    "rest/order": "polymarket-us.orders",
+    "rest/positions": "polymarket-us.positions",
+    "rest/rfqs": "polymarket-us.rfqs",
+    "rest/incentives": "polymarket-us.incentives",
+    "ws/markets": "polymarket-us.ws_markets",
+    "ws/private": "polymarket-us.ws_private"
+  },
+  "public": {
+    "frames": [
+      "rest/events_closed",
+      "rest/events_open",
+      "rest/incentives",
+      "rest/markets"
+    ],
+    "envelopes": {
+      "ws/markets": {
+        "json": {
+          "bodies": [
+            "marketData",
+            "marketDataLite",
+            "trade",
+            "heartbeat"
+          ],
+          "metadata": [
+            "requestId",
+            "subscriptionType",
+            "sequence"
+          ]
+        }
+      }
+    }
+  },
+  "venue": "polymarket-us",
+  "records": {
+    "balance": {
+      "declares": "balance",
+      "provenance": [
+        {"doc_key": "pmus_portfolio_overview", "sha256": "57d60cb36c51139f35f25f49c96719003debfe10998617a3b653452ec002d138", "file": "sources/57d60cb36c51139f35f25f49c96719003debfe10998617a3b653452ec002d138.md", "from": "## Account Balances", "through": "            - marginRequirement"},
+        {"doc_key": "pmus_ws_private", "sha256": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46", "file": "sources/4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46.md", "from": "### Balance Snapshot Response", "through": "### Balance Update Response"}
+      ],
+      "slots": {
+        "asset": {"at": "$.currency", "as": "asset"},
+        "total_cash": {"at": "$.currentBalance", "as": "decimal"},
+        "available": {"at": "$.buyingPower", "as": "decimal"},
+        "hold": {"at": "$.openOrders", "as": "decimal"},
+        "net_liquidation": "none",
+        "as_of": {"at": "$.lastUpdated", "as": "rfc3339"},
+        "includes": "none"
+      },
+      "fields": []
+    },
+    "balance_change": {
+      "declares": "balance",
+      "provenance": [
+        {"doc_key": "pmus_ws_private", "sha256": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46", "file": "sources/4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46.md", "from": "### Balance Update Response", "through": "The `description` field is reserved and currently always empty."}
+      ],
+      "slots": {
+        "asset": {"at": "$.afterBalance.currency", "as": "asset"},
+        "total_cash": {"at": "$.afterBalance.currentBalance", "as": "decimal"},
+        "available": {"at": "$.afterBalance.buyingPower", "as": "decimal"},
+        "hold": {"at": "$.afterBalance.openOrders", "as": "decimal"},
+        "net_liquidation": "none",
+        "as_of": {"at": "$.updateTime", "as": "rfc3339"},
+        "includes": "none"
+      },
+      "fields": []
+    }
+  },
+  "messages": {
+    "polymarket-us.balances": {
+      "provenance": [
+        {"doc_key": "pmus_portfolio_overview", "sha256": "57d60cb36c51139f35f25f49c96719003debfe10998617a3b653452ec002d138", "file": "sources/57d60cb36c51139f35f25f49c96719003debfe10998617a3b653452ec002d138.md", "from": "## Account Balances", "through": "            - marginRequirement"},
+        {"doc_key": "pmus_ws_private", "sha256": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46", "file": "sources/4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46.md", "from": "### Balance Snapshot Response", "through": "### Balance Update Response"},
+        {"doc_key": "pmus_ws_private", "sha256": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46", "file": "sources/4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46.md", "from": "### Balance Update Response", "through": "The `description` field is reserved and currently always empty."}
+      ],
+      "places": [
+        {"each": "$.balances[*]", "record": "balance"},
+        {"each": "$.accountBalancesSnapshot.balances[*]", "record": "balance"},
+        {"each": "$.accountBalancesUpdate.balanceChange", "record": "balance_change"}
+      ]
+    }
+  },
+  "terms": [
+    {
+      "id": "pmus.taker_fee_api_straight",
+      "effective_from": "2026-11-21T05:01:00Z",
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "pmus_fees",
+          "sha256": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+          "file": "sources/22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c.md",
+          "from": "**API traders:** A flat taker fee coefficient of 0.0695 applies to all API taker trades, with no minimum volume requirement.",
+          "through": "**API traders:** A flat taker fee coefficient of 0.0695 applies to all API taker trades, with no minimum volume requirement."
+        },
+        {
+          "doc_key": "pmus_fees",
+          "sha256": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+          "file": "sources/22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c.md",
+          "from": "Standard taker fees and maker rebates are computed using a symmetric formula that scales with price uncertainty:",
+          "through": "is the fee coefficient"
+        }
+      ],
+      "why": "All straight taker orders placed through the Polymarket US API pay raw fee Theta * C * p * (1 - p) with flat Theta = 0.0695 regardless of trailing volume, effective 12:01 AM ET Nov 21, 2026. The market payload's feeCoefficient (0.11) is the app Tier 1 coefficient, not the API coefficient.",
+      "scope": {
+        "role": "taker",
+        "when": [
+          { "term": "order_entry", "in": ["api"] },
+          { "term": "product_kind", "in": ["straight"] }
+        ]
+      },
+      "rule": {
+        "kind": "fee_formula",
+        "formula": "quadratic",
+        "rate": { "source": "const", "value": "0.0695" },
+        "trade_rounding": null
+      }
+    },
+    {
+      "id": "pmus.maker_fee_straight_tier1",
+      "effective_from": "2026-11-26T02:45:00Z",
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "pmus_fees",
+          "sha256": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+          "file": "sources/22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c.md",
+          "from": "Maker rebates apply to standard trades and are credited at the fill.",
+          "through": "| Tier 1 | Below \\$10,000,000 | No maker rebate | 0% |"
+        }
+      ],
+      "why": "Tier 1 makers (< $10M 30-day qualifying maker volume) pay $0 fee and earn $0 maker rebate on straight trades (verified across all 1,014 recorded maker fills in 20261205T073848Z).",
+      "scope": {
+        "role": "maker",
+        "when": [
+          { "term": "product_kind", "in": ["straight"] }
+        ]
+      },
+      "rule": {
+        "kind": "fee_formula",
+        "formula": "zero"
+      }
+    },
+    {
+      "id": "pmus.maker_fee_combo",
+      "effective_from": "2026-11-26T02:45:00Z",
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "pmus_fees_20261212",
+          "sha256": "fb152260c56697534913d26cfdd5330a34663b00679235e0d30f7a07c4bd9349",
+          "file": "sources/fb152260c56697534913d26cfdd5330a34663b00679235e0d30f7a07c4bd9349.md",
+          "from": "The combo maker fee is:",
+          "through": "Fee = 0.03 × C × p × (1 - p)"
+        },
+        {
+          "doc_key": "pmus_fees_20261212",
+          "sha256": "fb152260c56697534913d26cfdd5330a34663b00679235e0d30f7a07c4bd9349",
+          "file": "sources/fb152260c56697534913d26cfdd5330a34663b00679235e0d30f7a07c4bd9349.md",
+          "from": "Combo fills carry no maker rebate.",
+          "through": "Combo fills carry no maker rebate."
+        }
+      ],
+      "why": "Polymarket US combo maker fills pay Fee = 0.03 * C * p * (1 - p) with zero maker rebate (e.g. 100 contracts @ $0.10 = $0.27; archived from docs.polymarket.us/fees.md alongside the upcoming 2026-12-17T18:00:00Z combo taker +0.60*p^8*C*p*(1-p) revision).",
+      "scope": {
+        "role": "maker",
+        "when": [
+          { "term": "product_kind", "in": ["combo"] }
+        ]
+      },
+      "rule": {
+        "kind": "fee_formula",
+        "formula": "quadratic",
+        "rate": { "source": "const", "value": "0.03" },
+        "trade_rounding": null
+      }
+    },
+    {
+      "id": "pmus.api_taker_rebate",
+      "effective_from": "2026-11-21T05:01:00Z",
+      "effective_until": "2027-01-01T05:00:00Z",
+      "provenance": [
+        {
+          "doc_key": "pmus_fees",
+          "sha256": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+          "file": "sources/22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c.md",
+          "from": "Starting at 12:01 AM ET on Saturday, November 21, 2026",
+          "through": "**Runs through December 31, 2026.**"
+        },
+        {
+          "doc_key": "pmus_fees",
+          "sha256": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+          "file": "sources/22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c.md",
+          "from": "All fees and rebates are rounded to the nearest",
+          "through": "(round half to even)."
+        }
+      ],
+      "why": "API taker trades earn a 70% daily rebate paid in arrears (separate ACTIVITY_TYPE_TAKER_FEE_REBATE posting, rounded half-to-even to $0.01) from 12:01 AM ET Nov 21, 2026 through Dec 31, 2026 ET (2027-01-01T05:00:00Z exclusive). Custody reserves 100% gross cash at execution while the scanner values net economic fee at 30% of gross while active and 100% of gross once expired.",
+      "scope": {
+        "role": "taker",
+        "when": [
+          { "term": "order_entry", "in": ["api"] }
+        ]
+      },
+      "rule": {
+        "kind": "rebate",
+        "rate": "0.70",
+        "rounding": "half_even",
+        "quantum": "0.01",
+        "timing": "in_arrears_daily"
+      }
+    },
+    {
+      "id": "pmus.order_fee_fold",
+      "effective_from": "2026-11-26T02:45:00Z",
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "pmus_fees",
+          "sha256": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+          "file": "sources/22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c.md",
+          "from": "* All fees and rebates are rounded to the nearest",
+          "through": "Maker rebates are computed per fill, independently."
+        },
+        {
+          "doc_key": "pmus_changelog",
+          "sha256": "528a393cbe0ae7a42e4299dc34a70d01086f4b5b853b75acc798746a6cff595f",
+          "file": "sources/528a393cbe0ae7a42e4299dc34a70d01086f4b5b853b75acc798746a6cff595f.md",
+          "from": "`price_to_quantity_filled` (field 41",
+          "through": "the value is the quantity filled at that price."
+        }
+      ],
+      "why": "Published PMUS law rounds order fees half-to-even to $0.01 with cumulative order total capped at HalfEven($0.01, sum raw_i). EMPIRICAL TIE-OUT NOTE: On the 1,258 retained fills in 20261205T073848Z, opening buy multi-fills accumulate raw fee per price level (e.g. E3KDFGY015P1: two fills of 5 @ 0.61 with 0.0827 exact each posted 0.08 then 0.09, matching price_to_quantity_filled), whereas closing sells post min(HalfEven(raw_i), room under cumulative order cap). Set empirical_buy_per_price_level=true explicitly as data rather than unlabeled kernel law.",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "order_fee_fold",
+        "mode": "cumulative_cap",
+        "rounding": "half_even",
+        "quantum": "0.01",
+        "empirical_buy_per_price_level": true
+      }
+    },
+    {
+      "id": "pmus.balance_precision",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "pmus_orders_data_model",
+          "sha256": "199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9",
+          "file": "sources/199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9.md",
+          "from": "The commission fields are **notional units**, scaled by *both* the price scale and the quantity scale:",
+          "through": "One dollar is `price_scale × fractional_quantity_scale`"
+        }
+      ],
+      "why": "PMUS notional and balance ledger precision is 1 / (price_scale * fractional_quantity_scale) = $0.0001 (confirmed by $155.4499 balance and 4dp trade costs).",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "balance_precision",
+        "asset": "USD",
+        "quantum": "0.0001"
+      }
+    },
+    {
+      "id": "pmus.contract_spec",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "pmus_orders_data_model",
+          "sha256": "199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9",
+          "file": "sources/199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9.md",
+          "from": "There is one order book per market, expressed in instrument (YES) terms.",
+          "through": "SELL q NO @ p ≡ BUY q YES @ (1 − p)"
+        },
+        {
+          "doc_key": "pmus_orders_data_model",
+          "sha256": "199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9",
+          "file": "sources/199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9.md",
+          "from": "Positive USD principal in the instrument's fixed-point price scale.",
+          "through": "Positive USD principal in the instrument's fixed-point price scale."
+        },
+        {
+          "doc_key": "pmus_collateral_and_margin",
+          "sha256": "a9219a064e721606ecae9414657b314d8a226340541039445e146d956df4a35a",
+          "file": "sources/a9219a064e721606ecae9414657b314d8a226340541039445e146d956df4a35a.md",
+          "from": "Winners receive",
+          "through": "per contract**"
+        },
+        {
+          "doc_key": "pmus_markets_api_overview",
+          "sha256": "e0028f0b24438e2f64c782da1efc8eb605aabbb71029bb42ef301d236d93c17c",
+          "file": "sources/e0028f0b24438e2f64c782da1efc8eb605aabbb71029bb42ef301d236d93c17c.md",
+          "from": "Filter markets with an end/expiration date on or after this timestamp",
+          "through": "Filter markets with an end/expiration date on or after this timestamp"
+        },
+        {
+          "doc_key": "pmus_stream_mktdata",
+          "sha256": "e44cc8582b29f8bc18ac34b7ac3c3a905cf988a4d4f49ceee684d276dda98c09",
+          "file": "sources/e44cc8582b29f8bc18ac34b7ac3c3a905cf988a4d4f49ceee684d276dda98c09.md",
+          "from": "An instrument moves to this state when its Expiration Date/Time is reached.",
+          "through": "no new orders can be entered."
+        },
+        {
+          "doc_key": "pmus_markets_api_overview",
+          "sha256": "e0028f0b24438e2f64c782da1efc8eb605aabbb71029bb42ef301d236d93c17c",
+          "file": "sources/e0028f0b24438e2f64c782da1efc8eb605aabbb71029bb42ef301d236d93c17c.md",
+          "from": "End of the measurement window, i.e. the settlement instant.",
+          "through": "End of the measurement window, i.e. the settlement instant."
+        },
+        {
+          "doc_key": "pmus_crypto_faqs",
+          "sha256": "ca2f795f5a12bda02d8eebe6822d2e57f92aebf961ef90cbcf683b1ce3f70931",
+          "file": "sources/ca2f795f5a12bda02d8eebe6822d2e57f92aebf961ef90cbcf683b1ce3f70931.md",
+          "from": "Trading ends at the settlement instant regardless.",
+          "through": "Trading ends at the settlement instant regardless."
+        },
+        {
+          "doc_key": "pmus_crypto_faqs",
+          "sha256": "ca2f795f5a12bda02d8eebe6822d2e57f92aebf961ef90cbcf683b1ce3f70931",
+          "file": "sources/ca2f795f5a12bda02d8eebe6822d2e57f92aebf961ef90cbcf683b1ce3f70931.md",
+          "from": "Only One-Touch markets.",
+          "through": "trading stops."
+        }
+      ],
+      "why": "Polymarket US event contracts are binary $1.00-settlement contracts quoted on the YES side (`BUY q NO @ p == SELL q YES @ (1 - p)`). Tick (`orderPriceMinTickSize`) and lot (`minimumTradeQty`) come strictly from each market payload. Order entry ends by the declared expiration or earlier venue closure. Asset-price markets stop trading at the measurement window end, subject to earlier One-Touch settlement. The later instrument expiration allows time for resolution.",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "contract_spec",
+        "is_binary": true,
+        "full_payout": "1",
+        "contract_size": null,
+        "short_unbounded": false,
+        "admits_sell": true,
+        "settlement_currency": "USD",
+        "trading_close": [
+          {
+            "field": "end_date",
+            "when": [
+              {
+                "term": "schedule_basis",
+                "in": [
+                  "expiration"
+                ]
+              }
+            ]
+          },
+          {
+            "field": "window_end",
+            "when": [
+              {
+                "term": "schedule_basis",
+                "in": [
+                  "asset_window"
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "pmus.order_endpoints",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "pmus_orders_openapi",
+          "sha256": "66b71aa5f22e4eb02f9ff17889a6c9125128812a265f010242ddfb56a9890007",
+          "file": "sources/66b71aa5f22e4eb02f9ff17889a6c9125128812a265f010242ddfb56a9890007.json",
+          "from": "\"/v1/orders\"",
+          "through": "\"/v1/order/{orderId}/cancel\""
+        },
+        {
+          "doc_key": "pmus_orders_v2_openapi",
+          "sha256": "e3db077f9bf8568464980af42d22605e66463cd9c1073137f5f4f5c21a21f099",
+          "file": "sources/e3db077f9bf8568464980af42d22605e66463cd9c1073137f5f4f5c21a21f099.json",
+          "from": "\"/v2/orders\"",
+          "through": "\"/v2/orders\""
+        }
+      ],
+      "why": "Published PMUS v1/v2 order creation and cancellation endpoints.",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "order_endpoints",
+        "transport": "http1_tls",
+        "default_host": "api.polymarket.us",
+        "ack_channel": "order/entry-receipt",
+        "idempotency_body_keys": ["clientOrderId", "client_order_id"],
+        "endpoints": [
+          { "method": "POST", "path": "/v1/orders", "is_cancel": false },
+          { "method": "POST", "path": "/v2/orders", "is_cancel": false },
+          { "method": "POST", "path": "/v1/order/{id}/cancel", "is_cancel": true, "cancel": { "body": { "marketSlug": { "$slot": "listing" } } } }
+        ]
+      }
+    },
+    {
+      "id": "pmus.rate_quota",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "pmus_rate_limits",
+          "sha256": "cb80260e5ebb37b4773ba2c93eb765d897c28f7888d0c8a7ff49ad0d0ebd5c7b",
+          "file": "sources/cb80260e5ebb37b4773ba2c93eb765d897c28f7888d0c8a7ff49ad0d0ebd5c7b.md",
+          "from": "The Retail API has a general limit of **25 requests/s**",
+          "through": "shared across endpoints except quote creation and deletion."
+        }
+      ],
+      "why": "Published Polymarket US Retail API general rate limit is 25 requests/s per source IP (reserving 6 burst tokens exclusively for CancelHedge and OrderSubmit, adapted dynamically on HTTP 429).",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "rate_quota",
+        "permits_per_sec": 25,
+        "burst": 25,
+        "cancel_reserve": 6
+      }
+    },
+    {
+      "id": "pmus.cash_history_streams",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "pmus_portfolio_overview",
+          "sha256": "57d60cb36c51139f35f25f49c96719003debfe10998617a3b653452ec002d138",
+          "file": "sources/57d60cb36c51139f35f25f49c96719003debfe10998617a3b653452ec002d138.md",
+          "from": "The Portfolio API provides access to user positions, account balances, and trading activity history.",
+          "through": "When `eof` is `true`, there are no more results."
+        }
+      ],
+      "why": "The authenticated, unfiltered portfolio activities endpoint enumerates trade execution, settlement and account balance changes. A complete recorded first-page-to-EOF cursor chain licenses coverage of that declared account history only when pinned to the actual keeper attestation. Execution-report retention is a different service; a bare EOF marker or a filtered request is insufficient.",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "cash_history_streams",
+        "supports_genesis_from_api": true,
+        "balance_stream": "rest/balances",
+        "required_streams": [
+          "rest/activities"
+        ],
+        "unfiltered_paths": {
+          "rest/activities": "/v1/portfolio/activities",
+          "rest/positions": "/v1/portfolio/positions"
+        },
+        "position_inventory_stream": "rest/positions"
+      }
+    },
+    {
+      "id": "pmus.feed_manifest",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "pmus_ws_markets",
+          "sha256": "e320f5338459a8508ed33c90c035d65eb8c9c22b258e9a96090b9473dbc231a0",
+          "file": "sources/e320f5338459a8508ed33c90c035d65eb8c9c22b258e9a96090b9473dbc231a0.md",
+          "from": "wss://api.polymarket.us/v1/ws/markets",
+          "through": "maximum of 100 markets per subscription"
+        },
+        {
+          "doc_key": "pmus_ws_private",
+          "sha256": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46",
+          "file": "sources/4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46.md",
+          "from": "wss://api.polymarket.us/v1/ws/private",
+          "through": "SUBSCRIPTION_TYPE_RFQ"
+        },
+        {"doc_key": "pmus_rfqs_openapi", "sha256": "1fc9a29648d8b601e2a688381f94a283092112d4aedca457817df2f7d8f98619", "file": "sources/1fc9a29648d8b601e2a688381f94a283092112d4aedca457817df2f7d8f98619.json", "from": "\"operationId\": \"RFQAPI_GetRFQs\",", "through": "\"RFQ_STATUS_OPEN\","},
+        {"doc_key": "pmus_combos_guide", "sha256": "8f76a7ccb13f1545e5119233efccbb3803ac46a4d0cd4cf398a9306cab13ac8b", "file": "sources/8f76a7ccb13f1545e5119233efccbb3803ac46a4d0cd4cf398a9306cab13ac8b.md", "from": "Load open RFQs with `GetRFQs { status: RFQ_STATUS_OPEN }`.", "through": "Load open RFQs with `GetRFQs { status: RFQ_STATUS_OPEN }`."}
+      ],
+      "why": "Complete declarative Polymarket US REST discovery (open/closed events, incentives, balances, orders, positions, genesis activities), 4-shard diff-chunked /v1/ws/markets (<=100 slugs/sub), and authenticated /v1/ws/private.",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "feed_manifest",
+        "rest_host": "api.polymarket.us",
+        "public_rest_host": "gateway.polymarket.us",
+        "poll_interval_secs": 30,
+        "rest_endpoints": [
+          {
+            "channel": "rest/balances",
+            "path": "/v1/account/balances",
+            "host_kind": "primary",
+            "require_auth": true,
+            "auth_only": true,
+            "priority": "live_discovery",
+            "pagination": { "kind": "single" },
+            "every_n_cycles": 1,
+            "phase_offset": 0
+          },
+          {
+            "channel": "rest/orders",
+            "path": "/v1/orders/open",
+            "host_kind": "primary",
+            "require_auth": true,
+            "auth_only": true,
+            "priority": "live_discovery",
+            "pagination": { "kind": "single" },
+            "every_n_cycles": 1,
+            "phase_offset": 0,
+            "states_whole_set": "open order"
+          },
+          {
+            "channel": "rest/positions",
+            "path": "/v1/portfolio/positions",
+            "host_kind": "primary",
+            "require_auth": true,
+            "auth_only": true,
+            "priority": "live_discovery",
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "nextCursor", "limit": 100, "eof_field": "eof", "full_walk_once": false, "stamp_genesis": true },
+            "every_n_cycles": 1,
+            "phase_offset": 0
+          },
+          {
+            "channel": "rest/events_open",
+            "path": "/v1/events?active=true&closed=false",
+            "host_kind": "public",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "live_discovery",
+            "pagination": { "kind": "offset", "limit": 100, "array_field": "events", "full_walk_once": false },
+            "every_n_cycles": 1,
+            "phase_offset": 0,
+            "extract_governing_urls": true,
+            "dedup_unchanged": true,
+            "extract_symbols": { "kind": "nested_event_markets", "events_field": "events", "markets_field": "markets", "symbol_field": "slug" }
+          },
+          {
+            "channel": "rest/activities",
+            "path": "/v1/portfolio/activities",
+            "host_kind": "primary",
+            "require_auth": true,
+            "auth_only": true,
+            "priority": "history_backfill",
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "nextCursor", "limit": 100, "eof_field": "eof", "full_walk_once": true, "stamp_genesis": true },
+            "every_n_cycles": 1,
+            "phase_offset": 0
+          },
+          {
+            "channel": "rest/incentives",
+            "path": "/v1/incentives?page_size=100&statuses=active&instrument_states=INSTRUMENT_STATE_OPEN",
+            "host_kind": "public",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "history_backfill",
+            "pagination": { "kind": "page_token", "token_param": "page_token", "token_field": "nextPageToken" },
+            "every_n_cycles": 10,
+            "phase_offset": 0,
+            "dedup_unchanged": true
+          },
+          {
+            "channel": "rest/events_closed",
+            "path": "/v1/events?active=false&closed=true",
+            "host_kind": "public",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "history_backfill",
+            "pagination": { "kind": "offset", "limit": 100, "array_field": "events", "full_walk_once": true },
+            "every_n_cycles": 60,
+            "phase_offset": 1,
+            "extract_governing_urls": true,
+            "dedup_unchanged": true
+          },
+          {
+            "channel": "rest/rfqs",
+            "path": "/v1/rfqs?status=RFQ_STATUS_OPEN",
+            "host_kind": "primary",
+            "require_auth": true,
+            "auth_only": true,
+            "priority": "history_backfill",
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 100, "full_walk_once": false, "stamp_genesis": false },
+            "every_n_cycles": 60,
+            "phase_offset": 7,
+            "states_whole_set": "open rfq"
+          }
+        ],
+        "ws_streams": [
+          {
+            "channel": "ws/markets",
+            "default_hosts": ["api.polymarket.us"],
+            "server_override_key": null,
+            "path": "/v1/ws/markets",
+            "auth_mode": "optional_header",
+            "shards": 1,
+            "chunk_size": 100,
+            "max_symbols_per_connection": 500,
+            "max_subs_per_connection": 10,
+            "grammar": {
+              "kind": "nested_subscribe_object",
+              "type_field": "subscriptionType",
+              "symbol_field": "marketSlugs",
+              "symbol_channels": ["SUBSCRIPTION_TYPE_MARKET_DATA", "SUBSCRIPTION_TYPE_TRADE"],
+              "empty_symbol_channels": []
+            },
+            "global_channels": [],
+            "authed_channels": [],
+            "uses_discovered_symbols": true,
+            "wait_for_symbols": true
+          },
+          {
+            "channel": "ws/private",
+            "default_hosts": ["api.polymarket.us"],
+            "server_override_key": null,
+            "path": "/v1/ws/private",
+            "auth_mode": "required_header",
+            "shards": 1,
+            "chunk_size": 100,
+            "grammar": {
+              "kind": "nested_subscribe_object",
+              "type_field": "subscriptionType",
+              "symbol_field": "marketSlugs",
+              "symbol_channels": [],
+              "empty_symbol_channels": ["SUBSCRIPTION_TYPE_ORDER", "SUBSCRIPTION_TYPE_POSITION"]
+            },
+            "global_channels": [],
+            "authed_channels": [
+              "SUBSCRIPTION_TYPE_ORDER",
+              "SUBSCRIPTION_TYPE_POSITION",
+              "SUBSCRIPTION_TYPE_ACCOUNT_BALANCE",
+              "SUBSCRIPTION_TYPE_RFQ"
+            ],
+            "uses_discovered_symbols": false,
+            "wait_for_symbols": false
+          }
+        ],
+        "brokerage_session": null
+      }
+    },
+    {
+      "id": "pmus.execution_principal",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "pmus_orders_data_model",
+          "sha256": "199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9",
+          "file": "sources/199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9.md",
+          "from": "There is one order book per market, expressed in instrument (YES) terms.",
+          "through": "Commission is additional—\\$0.08 in this example."
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "why": "Native execution quantity, YES price and intent determine the signed principal independently of the keeper trade.cost and commission fields. A NO contract uses the published one-dollar complement. This law establishes neither a historical fee nor account-inception coverage.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "execution_principal",
+        "inputs": [
+          "quantity",
+          "yes_price",
+          "cash_direction",
+          "position_direction",
+          "no_contract"
+        ],
+        "expression": {
+          "mul": [
+            {
+              "mul": [
+                {
+                  "input": "quantity"
+                },
+                {
+                  "input": "cash_direction"
+                }
+              ]
+            },
+            {
+              "if_le": [
+                {
+                  "input": "no_contract"
+                },
+                {
+                  "const": "0"
+                },
+                {
+                  "input": "yes_price"
+                },
+                {
+                  "add": [
+                    {
+                      "const": "1"
+                    },
+                    {
+                      "neg": {
+                        "input": "yes_price"
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "pmus.execution_position",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "pmus_orders_data_model",
+          "sha256": "199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9",
+          "file": "sources/199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9.md",
+          "from": "There is one order book per market, expressed in instrument (YES) terms.",
+          "through": "Commission is additional—\\$0.08 in this example."
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "why": "The native fill changes the YES-terms position by signed quantity. The published NO-to-YES equivalence preserves quantity and reverses its direction; cash currency is a separate coordinate.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "execution_position",
+        "inputs": [
+          "quantity",
+          "yes_price",
+          "cash_direction",
+          "position_direction",
+          "no_contract"
+        ],
+        "expression": {
+          "mul": [
+            {
+              "input": "quantity"
+            },
+            {
+              "input": "position_direction"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "pmus.settlement_position",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "pmus_portfolio_overview",
+          "sha256": "57d60cb36c51139f35f25f49c96719003debfe10998617a3b653452ec002d138",
+          "file": "sources/57d60cb36c51139f35f25f49c96719003debfe10998617a3b653452ec002d138.md",
+          "from": "### Position Resolution Object",
+          "through": "Resolution timestamp"
+        }
+      ],
+      "why": "A position resolution records the instrument holding before and after settlement. Their signed difference is the native quantity posting; this does not license a cash payout or fee formula.",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "settlement_position",
+        "inputs": [
+          "before_quantity",
+          "after_quantity"
+        ],
+        "expression": {
+          "add": [
+            {
+              "input": "after_quantity"
+            },
+            {
+              "neg": {
+                "input": "before_quantity"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "pmus.settlement_cash",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "pmus_collateral_and_margin",
+          "sha256": "a9219a064e721606ecae9414657b314d8a226340541039445e146d956df4a35a",
+          "file": "sources/a9219a064e721606ecae9414657b314d8a226340541039445e146d956df4a35a.md",
+          "from": "## Settlement and Payout",
+          "through": "Losers receive **\\$0**"
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "why": "At settlement Polymarket Clearing releases $1.00 per winning contract and $0 per losing contract automatically against the discharged YES and NO claims established by four-way execution history.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "settlement_cash",
+        "inputs": [
+          "yes_claim",
+          "yes_payout",
+          "no_claim",
+          "no_payout"
+        ],
+        "expression": {
+          "add": [
+            {
+              "mul": [
+                {
+                  "input": "yes_claim"
+                },
+                {
+                  "input": "yes_payout"
+                }
+              ]
+            },
+            {
+              "mul": [
+                {
+                  "input": "no_claim"
+                },
+                {
+                  "input": "no_payout"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "pmus.execution_maker_fee",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "pmus_fees",
+          "sha256": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+          "file": "sources/22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c.md",
+          "from": "#### Maker rebate tiers",
+          "through": "| Tier 1 | Below \\$10,000,000 | No maker rebate | 0% |"
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "why": "Tier 1 resting maker executions below $10M 30-day maker volume carry $0 commission and 0% maker rebate.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "execution_maker_fee",
+        "inputs": [
+          "quantity",
+          "yes_price",
+          "cash_direction",
+          "position_direction",
+          "no_contract"
+        ],
+        "expression": {
+          "const": "0"
+        }
+      }
+    },
+    {
+      "id": "pmus.account_balance_change",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "pmus_portfolio_overview",
+          "sha256": "57d60cb36c51139f35f25f49c96719003debfe10998617a3b653452ec002d138",
+          "file": "sources/57d60cb36c51139f35f25f49c96719003debfe10998617a3b653452ec002d138.md",
+          "from": "### Account Balance Change Object",
+          "through": "Amount of the balance change"
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "why": "Completed deposits, taker-fee rebates, and referral bonuses credit their stated amount (+1); withdrawals debit their stated amount (-1); pending deposits credit only their advanced amount; rejected entries post 0.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "account_balance_change",
+        "inputs": [
+          "instructed_amount",
+          "direction"
+        ],
+        "expression": {
+          "mul": [
+            {
+              "input": "instructed_amount"
+            },
+            {
+              "input": "direction"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "pmus.capital_environment",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "pmus_ws_markets",
+          "sha256": "e320f5338459a8508ed33c90c035d65eb8c9c22b258e9a96090b9473dbc231a0",
+          "file": "sources/e320f5338459a8508ed33c90c035d65eb8c9c22b258e9a96090b9473dbc231a0.md",
+          "from": "wss://api.polymarket.us/v1/ws/markets",
+          "through": "wss://api.polymarket.us/v1/ws/markets"
+        }
+      ],
+      "why": "Polymarket US API documentation binds TLS-verified api.polymarket.us to the production Polymarket US API.",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "capital_environment",
+        "domain": "Polymarket US API (TLS-verified server host)",
+        "hosts": {
+          "api.polymarket.us": "production"
+        }
+      }
+    }
+  ]
+}

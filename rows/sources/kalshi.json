@@ -2134,18 +2134,12 @@
             "auth_mode": "optional_header",
             "shards": 1,
             "chunk_size": 250,
-            "grammar": {
-              "kind": "json_cmd_params",
-              "symbol_field": "market_tickers",
-              "symbol_channels": [],
-              "symbol_requires_auth": true,
-              "delete_action": null
+            "subscribe": {
+              "connect": [
+                {"id": "$id", "cmd": "subscribe", "params": {"channels": ["ticker", "trade"]}}
+              ],
+              "refused": {"kind": "$.type", "kinds": ["error", "unsubscribed"]}
             },
-            "global_channels": [
-              "ticker",
-              "trade"
-            ],
-            "authed_channels": [],
             "uses_discovered_symbols": false,
             "wait_for_symbols": false
           },
@@ -2158,18 +2152,12 @@
             "auth_mode": "required_header",
             "shards": 1,
             "chunk_size": 250,
-            "grammar": {
-              "kind": "json_cmd_params",
-              "symbol_field": "market_tickers",
-              "symbol_channels": [],
-              "symbol_requires_auth": true,
-              "delete_action": null
+            "subscribe": {
+              "connect": [
+                {"$authed": {"id": "$id", "cmd": "subscribe", "params": {"channels": ["fill", "user_orders"]}}}
+              ],
+              "refused": {"kind": "$.type", "kinds": ["error", "unsubscribed"]}
             },
-            "global_channels": [],
-            "authed_channels": [
-              "fill",
-              "user_orders"
-            ],
             "uses_discovered_symbols": false,
             "wait_for_symbols": false
           },
@@ -2182,18 +2170,12 @@
             "auth_mode": "required_header",
             "shards": 1,
             "chunk_size": 250,
-            "grammar": {
-              "kind": "json_cmd_params",
-              "symbol_field": "market_tickers",
-              "symbol_channels": [],
-              "symbol_requires_auth": true,
-              "delete_action": null
+            "subscribe": {
+              "connect": [
+                {"$authed": {"id": "$id", "cmd": "subscribe", "params": {"channels": ["market_positions", "order_group_updates"]}}}
+              ],
+              "refused": {"kind": "$.type", "kinds": ["error", "unsubscribed"]}
             },
-            "global_channels": [],
-            "authed_channels": [
-              "market_positions",
-              "order_group_updates"
-            ],
             "uses_discovered_symbols": false,
             "wait_for_symbols": false
           },
@@ -2206,20 +2188,12 @@
             "auth_mode": "required_header",
             "shards": 1,
             "chunk_size": 250,
-            "grammar": {
-              "kind": "json_cmd_params",
-              "symbol_field": "market_tickers",
-              "symbol_channels": [],
-              "symbol_requires_auth": true,
-              "delete_action": null,
-              "extra_params": {
-                "underlying_tickers": ["all"]
-              }
+            "subscribe": {
+              "connect": [
+                {"$authed": {"id": "$id", "cmd": "subscribe", "params": {"channels": ["pyth_value"], "underlying_tickers": ["all"]}}}
+              ],
+              "refused": {"kind": "$.type", "kinds": ["error", "unsubscribed"]}
             },
-            "global_channels": [],
-            "authed_channels": [
-              "pyth_value"
-            ],
             "uses_discovered_symbols": false,
             "wait_for_symbols": false
           },
@@ -2232,21 +2206,12 @@
             "auth_mode": "optional_header",
             "shards": 1,
             "chunk_size": 250,
-            "grammar": {
-              "kind": "json_cmd_params",
-              "symbol_field": "market_tickers",
-              "symbol_channels": [],
-              "symbol_requires_auth": true,
-              "delete_action": null
+            "subscribe": {
+              "connect": [
+                {"id": "$id", "cmd": "subscribe", "params": {"channels": ["market_lifecycle_v2", "multivariate_market_lifecycle", "cover_market_lifecycle", {"$authed": "ebattle_scores"}]}}
+              ],
+              "refused": {"kind": "$.type", "kinds": ["error", "unsubscribed"]}
             },
-            "global_channels": [
-              "market_lifecycle_v2",
-              "multivariate_market_lifecycle",
-              "cover_market_lifecycle"
-            ],
-            "authed_channels": [
-              "ebattle_scores"
-            ],
             "uses_discovered_symbols": false,
             "wait_for_symbols": false
           },
@@ -2259,21 +2224,12 @@
             "auth_mode": "required_header",
             "shards": 1,
             "chunk_size": 250,
-            "grammar": {
-              "kind": "json_cmd_params",
-              "symbol_field": "market_tickers",
-              "symbol_channels": [],
-              "symbol_requires_auth": true,
-              "delete_action": null,
-              "extra_params": {
-                "index_ids": ["all"]
-              }
+            "subscribe": {
+              "connect": [
+                {"$authed": {"id": "$id", "cmd": "subscribe", "params": {"channels": ["cfbenchmarks_value", "cfbenchmarks_value_5hz"], "index_ids": ["all"]}}}
+              ],
+              "refused": {"kind": "$.type", "kinds": ["error", "unsubscribed"]}
             },
-            "global_channels": [],
-            "authed_channels": [
-              "cfbenchmarks_value",
-              "cfbenchmarks_value_5hz"
-            ],
             "uses_discovered_symbols": false,
             "wait_for_symbols": false
           },
@@ -2286,18 +2242,12 @@
             "auth_mode": "required_header",
             "shards": 4,
             "chunk_size": 250,
-            "grammar": {
-              "kind": "json_cmd_params",
-              "symbol_field": "market_tickers",
-              "symbol_channels": [],
-              "symbol_requires_auth": true,
-              "delete_action": null,
-              "server_shard": true
+            "subscribe": {
+              "connect": [
+                {"$authed": {"id": "$id", "cmd": "subscribe", "params": {"channels": ["communications"], "shard_factor": {"$sharded": "$shards"}, "shard_key": {"$sharded": "$shard"}}}}
+              ],
+              "refused": {"kind": "$.type", "kinds": ["error", "unsubscribed"]}
             },
-            "global_channels": [],
-            "authed_channels": [
-              "communications"
-            ],
             "uses_discovered_symbols": false,
             "wait_for_symbols": false
           },
@@ -2311,15 +2261,15 @@
             "shards": 1,
             "chunk_size": 500,
             "max_symbols_per_connection": 5000,
-            "grammar": {
-              "kind": "json_cmd_params",
-              "symbol_field": "market_tickers",
-              "symbol_channels": ["orderbook_delta"],
-              "symbol_requires_auth": true,
-              "delete_action": "delete_markets"
+            "subscribe": {
+              "symbols": [
+                {"id": "$id", "cmd": "subscribe", "params": {"channels": ["orderbook_delta"], "market_tickers": "$symbols"}}
+              ],
+              "symbols_need_auth": true,
+              "remove": {"id": "$id", "cmd": "update_subscription", "params": {"sid": "$sid", "action": "delete_markets", "market_tickers": "$symbols"}},
+              "numbered": {"id": "$.id", "kind": "$.type", "opened": "subscribed", "opened_channel": {"at": "$.msg.channel", "is": "orderbook_delta"}, "opened_number": "$.msg.sid", "amended": "ok", "amended_number": "$.sid", "roster": "$.msg.market_tickers"},
+              "refused": {"kind": "$.type", "kinds": ["error", "unsubscribed"]}
             },
-            "global_channels": [],
-            "authed_channels": [],
             "uses_discovered_symbols": true,
             "wait_for_symbols": true
           }

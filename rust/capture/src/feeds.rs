@@ -34,7 +34,7 @@ use tape::record::{Direction, Record};
 use tape::retention::StorageClass;
 use view::{
     BrokerageSessionSpec, ContractDiscoveryQuery, FeedManifestSpec, FeedPriority, PaginationSpec,
-    RestHostKind, SymbolExtractSpec, WsAuthMode, WsStreamSpec, WsSubscribeGrammar,
+    RestHostKind, SymbolExtractSpec, WsAuthMode, WsStreamSpec, WsSubscribe,
 };
 use wire::credentials::Credentials;
 use wire::http1::{HttpConnection, Response};
@@ -61,31 +61,123 @@ const WS_UNCORRELATED_SEND_INTERVAL: Duration = Duration::from_millis(500);
 // A correlated reply shares the socket with an entire snapshot burst.
 // Keep its command outstanding for the connection's liveness window, even
 // when the peer continues to send data without acknowledging the command.
-fn subscription_wait(grammar: &WsSubscribeGrammar) -> Duration {
-    match grammar {
-        WsSubscribeGrammar::JsonCmdParams { .. } => WS_IDLE_RECONNECT,
-        WsSubscribeGrammar::NestedSubscribeObject { .. }
-        | WsSubscribeGrammar::TypedChannelEnvelope { .. }
-        | WsSubscribeGrammar::Template { .. } => WS_UNCORRELATED_SEND_INTERVAL,
+fn subscription_wait(subscribe: &WsSubscribe) -> Duration {
+    match subscribe.numbered {
+        Some(_) => WS_IDLE_RECONNECT,
+        None => WS_UNCORRELATED_SEND_INTERVAL,
     }
 }
 
-/// A declared subscribe message with the connection's command number and one message's topics
-/// filled in where it holds the whole strings `"$id"` and `"$topics"`.
-fn template_message(message: &str, id: u64, topics: &[Value]) -> Result<String, String> {
-    fn fill(value: Value, id: u64, topics: &[Value]) -> Value {
-        match value {
-            Value::String(text) if text == "$id" => json!(id),
-            Value::String(text) if text == "$topics" => Value::Array(topics.to_vec()),
-            Value::Array(items) => Value::Array(items.into_iter().map(|item| fill(item, id, topics)).collect()),
-            Value::Object(members) => {
-                Value::Object(members.into_iter().map(|(key, member)| (key, fill(member, id, topics))).collect())
-            }
-            leaf @ (Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_)) => leaf,
-        }
+/// What capture fills a declared message's places with ([`WsSubscribe`]).
+struct Filling<'a> {
+    id: u64,
+    topics: &'a [Value],
+    symbols: &'a [String],
+    sid: Option<u64>,
+    /// The connection's shard, and how many the stream has where it is divided by a count.
+    shard: Option<usize>,
+    shards: Option<usize>,
+    authed: bool,
+    jwt: Option<&'a str>,
+}
+
+/// Whether a declared value holds `token` as a whole string anywhere in it.
+pub(crate) fn holds(value: &Value, token: &str) -> bool {
+    match value {
+        Value::String(text) => text == token,
+        Value::Array(items) => items.iter().any(|item| holds(item, token)),
+        Value::Object(members) => members.values().any(|member| holds(member, token)),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
     }
-    let template: Value = serde_json::from_str(message).map_err(|e| format!("ws template message: {e}"))?;
-    Ok(fill(template, id, topics).to_string())
+}
+
+/// A declared value with its places filled, or none where its declaration makes it absent.
+fn filled(value: Value, with: &Filling<'_>) -> Result<Option<Value>, String> {
+    match value {
+        Value::String(text) => Ok(match text.as_str() {
+            "$id" => Some(json!(with.id)),
+            "$topics" => Some(Value::Array(with.topics.to_vec())),
+            "$symbols" => Some(json!(with.symbols)),
+            "$sid" => Some(json!(with.sid.ok_or("a message names a subscription the venue has not numbered")?)),
+            "$shard" => Some(json!(with.shard.ok_or("a message names a shard on a connection that has none")?)),
+            "$shards" => Some(json!(with.shards.ok_or("a message names the shard count of a stream that states none")?)),
+            "$jwt" => with.jwt.map(|token| json!(token)),
+            _ => Some(Value::String(text)),
+        }),
+        Value::Object(mut members) => {
+            if let Some(inner) = members.remove("$authed") {
+                return if with.authed { filled(inner, with) } else { Ok(None) };
+            }
+            if let Some(inner) = members.remove("$sharded") {
+                return if with.shards.is_some_and(|count| count > 1) { filled(inner, with) } else { Ok(None) };
+            }
+            if let Some(separator) = members.remove("$join") {
+                let separator = separator.as_str().ok_or("a $join names its separator")?.to_owned();
+                let Some(Value::Array(parts)) = members.remove("parts") else {
+                    return Err("a $join lists its parts".into());
+                };
+                let mut pieces = Vec::with_capacity(parts.len());
+                for part in parts {
+                    match filled(part, with)? {
+                        Some(Value::String(piece)) => pieces.push(piece),
+                        Some(Value::Number(number)) => pieces.push(number.to_string()),
+                        Some(Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_)) | None => {
+                            return Err("a $join joins strings and numbers".into())
+                        }
+                    }
+                }
+                return Ok(Some(json!(pieces.join(&separator))));
+            }
+            let mut out = serde_json::Map::new();
+            for (key, member) in members {
+                if let Some(member) = filled(member, with)? {
+                    out.insert(key, member);
+                }
+            }
+            Ok(Some(Value::Object(out)))
+        }
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                if let Some(item) = filled(item, with)? {
+                    out.push(item);
+                }
+            }
+            Ok(Some(Value::Array(out)))
+        }
+        leaf @ (Value::Null | Value::Bool(_) | Value::Number(_)) => Ok(Some(leaf)),
+    }
+}
+
+/// A declared message as it is sent and as it is recorded, or none where its declaration makes
+/// it absent on this connection. The two differ only by the signed token, which is sent and
+/// never recorded.
+fn declared_message(message: &Value, with: &Filling<'_>) -> Result<Option<(String, String)>, String> {
+    let Some(sent) = filled(message.clone(), with)? else {
+        return Ok(None);
+    };
+    let recorded = match with.jwt {
+        None => sent.to_string(),
+        Some(_) => filled(message.clone(), &Filling { jwt: None, ..*with })?
+            .ok_or("a message is absent without its token")?
+            .to_string(),
+    };
+    Ok(Some((sent.to_string(), recorded)))
+}
+
+/// A declared message, parsed.
+fn declared(message: &str) -> Result<Value, String> {
+    serde_json::from_str(message).map_err(|e| format!("ws subscribe message: {e}"))
+}
+
+/// A fresh signed token for a message that holds one, on a stream whose venue signs each message.
+fn message_jwt(spec: &WsStreamSpec, message: &Value, creds: &Credentials, origin: &str) -> Result<Option<String>, String> {
+    let signs = matches!(spec.auth_mode, WsAuthMode::PerMessageJwt | WsAuthMode::RequiredPerMessageJwt);
+    if signs && holds(message, "$jwt") {
+        sign_ws_jwt(creds, origin)
+    } else {
+        Ok(None)
+    }
 }
 
 /// A declared topic: a symbol topic with its symbol filled in where it holds the whole string
@@ -1407,149 +1499,39 @@ fn send_ws_init(
     budget: &Messages,
     cmd_id: &mut u64,
 ) -> Result<(), String> {
-    if let WsSubscribeGrammar::Template { message, fixed_topics, .. } = &spec.grammar {
-        // The topics a template subscribes at connect, chunk_size to a message.
-        let topics = fixed_topics
-            .iter()
-            .map(|topic| template_topic(topic, None))
-            .collect::<Result<Vec<_>, _>>()?;
-        for chunk in topics.chunks(spec.chunk_size.max(1)) {
+    let fixed = spec
+        .subscribe
+        .fixed_topics
+        .iter()
+        .map(|topic| template_topic(topic, None))
+        .collect::<Result<Vec<_>, _>>()?;
+    let (shard, shards) = (shard_info.map(|(idx, _)| idx), shard_info.map(|(_, count)| count));
+    for message in &spec.subscribe.connect {
+        let message = declared(message)?;
+        // A message that holds its topics goes out once for every chunk of them, any other once.
+        let none: &[Value] = &[];
+        let chunks: Vec<&[Value]> = if holds(&message, "$topics") {
+            fixed.chunks(spec.chunk_size.max(1)).collect()
+        } else {
+            vec![none]
+        };
+        for topics in chunks {
+            let jwt = message_jwt(spec, &message, creds, origin)?;
+            let with = Filling { id: *cmd_id, topics, symbols: &[], sid: None, shard, shards, authed, jwt: jwt.as_deref() };
+            let Some((sent, recorded)) = declared_message(&message, &with)? else {
+                continue;
+            };
             if let Some(key) = &budget.key {
                 governor
                     .acquire(key, Priority::LiveDiscovery, stop, Some(Instant::now() + CONNECT_TIMEOUT))
                     .map_err(|e| format!("ws init quota: {e:?}"))?;
             }
-            let text = template_message(message, *cmd_id, chunk)?;
             *cmd_id += 1;
-            ws.send_text_nonblocking_safe(&text).map_err(|e| format!("ws send init: {e}"))?;
-            record_ws_out(sink, stop, stream_id, origin, &spec.channel, account, text.into_bytes());
-        }
-        return Ok(());
-    }
-    let mut channels: Vec<&str> = spec.global_channels.iter().map(String::as_str).collect();
-    if authed {
-        for ch in &spec.authed_channels {
-            channels.push(ch.as_str());
+            ws.send_text_nonblocking_safe(&sent).map_err(|e| format!("ws send init: {e}"))?;
+            record_ws_out(sink, stop, stream_id, origin, &spec.channel, account, recorded.into_bytes());
         }
     }
-    if channels.is_empty() {
-        return Ok(());
-    }
-    let permit = || -> Result<(), String> {
-        if let Some(key) = &budget.key {
-            governor
-                .acquire(
-                    key,
-                    Priority::LiveDiscovery,
-                    stop,
-                    Some(Instant::now() + CONNECT_TIMEOUT),
-                )
-                .map_err(|e| format!("ws init quota: {e:?}"))?;
-        }
-        Ok(())
-    };
-    match &spec.grammar {
-        WsSubscribeGrammar::JsonCmdParams {
-            extra_params,
-            server_shard,
-            ..
-        } => {
-            let mut params = serde_json::Map::new();
-            params.insert("channels".to_owned(), json!(channels));
-            for (k, v) in extra_params {
-                params.insert(k.clone(), json!(v));
-            }
-            if *server_shard {
-                if let Some((shard_idx, shard_count)) = shard_info {
-                    if shard_count > 1 {
-                        params.insert("shard_factor".to_owned(), json!(shard_count));
-                        params.insert("shard_key".to_owned(), json!(shard_idx));
-                    }
-                }
-            }
-            let msg = json!({
-                "id": *cmd_id,
-                "cmd": "subscribe",
-                "params": Value::Object(params)
-            });
-            *cmd_id += 1;
-            let text = msg.to_string();
-            permit()?;
-            ws.send_text_nonblocking_safe(&text)
-                .map_err(|e| format!("ws send init: {e}"))?;
-            record_ws_out(
-                sink,
-                stop,
-                stream_id,
-                origin,
-                &spec.channel,
-                account,
-                text.into_bytes(),
-            );
-            Ok(())
-        }
-        WsSubscribeGrammar::NestedSubscribeObject {
-            type_field,
-            symbol_field,
-            empty_symbol_channels,
-            ..
-        } => {
-            for ch in channels {
-                let mut inner = serde_json::Map::new();
-                inner.insert("requestId".to_owned(), json!(format!("init-{}", *cmd_id)));
-                inner.insert(type_field.clone(), json!(ch));
-                if empty_symbol_channels.iter().any(|c| c == ch) {
-                    inner.insert(symbol_field.clone(), json!([]));
-                }
-                let sub = json!({ "subscribe": Value::Object(inner) });
-                *cmd_id += 1;
-                let text = sub.to_string();
-                permit()?;
-                ws.send_text_nonblocking_safe(&text)
-                    .map_err(|e| format!("ws send init: {e}"))?;
-                record_ws_out(
-                    sink,
-                    stop,
-                    stream_id,
-                    origin,
-                    &spec.channel,
-                    account,
-                    text.into_bytes(),
-                );
-            }
-            Ok(())
-        }
-        WsSubscribeGrammar::TypedChannelEnvelope { .. } => {
-            let need_jwt = matches!(
-                spec.auth_mode,
-                WsAuthMode::PerMessageJwt | WsAuthMode::RequiredPerMessageJwt
-            );
-            for ch in channels {
-                let redacted = json!({ "type": "subscribe", "channel": ch });
-                let mut sub = redacted.clone();
-                if need_jwt {
-                    if let Some(tok) = sign_ws_jwt(creds, origin)? {
-                        sub["jwt"] = json!(tok);
-                    }
-                }
-                permit()?;
-                ws.send_text_nonblocking_safe(&sub.to_string())
-                    .map_err(|e| format!("ws send init: {e}"))?;
-                record_ws_out(
-                    sink,
-                    stop,
-                    stream_id,
-                    origin,
-                    &spec.channel,
-                    account,
-                    redacted.to_string().into_bytes(),
-                );
-            }
-            Ok(())
-        }
-        // A template's topics went out above, before the channel lists, which it does not use.
-        WsSubscribeGrammar::Template { .. } => Ok(()),
-    }
+    Ok(())
 }
 
 /// Assign WebSocket upgrade dial priority strictly from declarative [`WsStreamSpec`] properties:
@@ -1569,57 +1551,74 @@ fn ws_dial_priority(spec: &WsStreamSpec) -> Priority {
     }
 }
 
-/// A socket has one subscription per channel, not per chunk. The first
-/// subscribe returns a SID, subsequent commands amend that SID and return
-/// the entire roster. Never treat a nested message or error as acceptance.
+/// Whether a payload holds `word` as a whole JSON string.
+fn names_quoted(payload: &[u8], word: &str) -> bool {
+    let word = word.as_bytes();
+    payload
+        .windows(word.len() + 2)
+        .any(|w| w.first() == Some(&b'"') && w.last() == Some(&b'"') && w.get(1..=word.len()) == Some(word))
+}
+
+/// What a frame says of the command in flight: `Ok(true)` that the venue took it, `Ok(false)`
+/// nothing, `Err` that the connection must start again.
+///
+/// A numbered subscription is one per socket, not per chunk: the first command returns its
+/// number, and each later one amends that number and returns the entire roster. Never treat a
+/// nested message or a refusal as acceptance.
 fn subscription_reply(
-    grammar: &WsSubscribeGrammar,
+    subscribe: &WsSubscribe,
     kind: u16,
     payload: &[u8],
     pending: Option<u64>,
     sid: &mut Option<u64>,
     subscribed: &BTreeSet<String>,
 ) -> Result<bool, ()> {
-    let WsSubscribeGrammar::JsonCmdParams {
-        symbol_channels,
-        symbol_field,
-        ..
-    } = grammar
-    else {
-        return Ok(kind == 1 || kind == 2);
+    let at = |v: &Value, path: &[String]| -> Option<Value> {
+        let mut here = v;
+        for step in path {
+            here = here.get(step)?;
+        }
+        Some(here.clone())
     };
-    if kind != 1 {
-        return Ok(false);
+    let refusal = subscribe.refused.as_ref().filter(|(_, kinds)| kind == 1 && kinds.iter().any(|word| names_quoted(payload, word)));
+    if subscribe.numbered.is_none() && refusal.is_none() {
+        return Ok(kind == 1 || kind == 2);
     }
-    if pending.is_none()
-        && !payload.windows(14).any(|w| w == b"\"unsubscribed\"")
-        && !payload.windows(7).any(|w| w == b"\"error\"")
-    {
+    if kind != 1 || (pending.is_none() && refusal.is_none()) {
         return Ok(false);
     }
     let v: Value = serde_json::from_slice(payload).map_err(|_| ())?;
-    let ty = v["type"].as_str();
-    if matches!(ty, Some("error" | "unsubscribed")) {
-        return Err(());
+    if let Some((path, kinds)) = refusal {
+        let stated = at(&v, path);
+        if stated.as_ref().and_then(Value::as_str).is_some_and(|ty| kinds.iter().any(|word| word == ty)) {
+            return Err(());
+        }
     }
-    if pending.is_none() || pending != v["id"].as_u64() {
+    let Some(numbered) = &subscribe.numbered else {
+        return Ok(true);
+    };
+    if pending.is_none() || pending != at(&v, &numbered.id).and_then(|id| id.as_u64()) {
         return Ok(false);
     }
-    match (ty, *sid) {
-        (Some("subscribed"), None) => {
-            if symbol_channels.len() != 1
-                || v["msg"]["channel"].as_str() != Some(symbol_channels[0].as_str())
-            {
+    let ty = at(&v, &numbered.kind);
+    let ty = ty.as_ref().and_then(Value::as_str);
+    let opened = ty == Some(numbered.opened.as_str());
+    let amended = ty == Some(numbered.amended.as_str());
+    match (opened, amended, *sid) {
+        (true, _, None) => {
+            let (channel_at, channel) = &numbered.opened_channel;
+            if at(&v, channel_at).as_ref().and_then(Value::as_str) != Some(channel.as_str()) {
                 return Err(());
             }
-            *sid = Some(v["msg"]["sid"].as_u64().filter(|s| *s != 0).ok_or(())?);
+            *sid = Some(at(&v, &numbered.opened_number).and_then(|n| n.as_u64()).filter(|s| *s != 0).ok_or(())?);
             Ok(true)
         }
-        (Some("ok"), Some(id)) => {
-            if v["sid"].as_u64() != Some(id) {
+        (false, true, Some(id)) => {
+            if at(&v, &numbered.amended_number).and_then(|n| n.as_u64()) != Some(id) {
                 return Err(());
             }
-            let symbols = v["msg"][symbol_field].as_array().ok_or(())?;
+            let roster = at(&v, &numbered.roster);
+            let symbols = roster.as_ref().and_then(Value::as_array).ok_or(())?;
             if symbols.len() != subscribed.len() {
                 return Err(());
             }
@@ -1632,8 +1631,8 @@ fn subscription_reply(
             }
             Ok(true)
         }
-        (Some("ok" | "subscribed"), _) => Err(()),
-        _ => Ok(false),
+        (true, _, Some(_)) | (false, true, None) => Err(()),
+        (false, false, _) => Ok(false),
     }
 }
 
@@ -1686,249 +1685,99 @@ fn sync_ws_symbol_diff(
     if !spec.uses_discovered_symbols {
         return Ok(SyncStep::Current);
     }
+    let subscribe = &spec.subscribe;
+    let chunk_size = spec.chunk_size.max(1);
     // Never exceed the active subscription quota while recycling a slot.
     // An endpoint lacking incremental delete must retire its old connection.
     if !subscribed.is_subset(live_set) {
-        if let (
-            Some(sid),
-            WsSubscribeGrammar::JsonCmdParams {
-                delete_action: Some(action),
-                symbol_field,
-                ..
-            },
-        ) = (ob_sid, &spec.grammar)
-        {
-            if let Some(wait) = budget.delay(governor) {
-                return Ok(SyncStep::Wait(wait));
-            }
-            let remove: Vec<_> = subscribed
-                .difference(live_set)
-                .take(spec.chunk_size.max(1))
-                .cloned()
-                .collect();
-            let msg = json!({"id":*cmd_id, "cmd":"update_subscription", "params": {"sid":sid,"action":action,(symbol_field):remove}});
-            *cmd_id += 1;
-            let text = msg.to_string();
-            ws.send_text_nonblocking_safe(&text)
-                .map_err(|e| format!("ws send del: {e}"))?;
-            record_ws_out(
-                sink,
-                stop,
-                stream_id,
-                origin,
-                &spec.channel,
-                account,
-                text.into_bytes(),
-            );
-            for s in remove {
-                subscribed.remove(&s);
-            }
-            return Ok(SyncStep::Sent);
+        let (Some(sid), Some(message)) = (ob_sid, &subscribe.remove) else {
+            return Ok(SyncStep::Reconnect("subscription_removal"));
+        };
+        if let Some(wait) = budget.delay(governor) {
+            return Ok(SyncStep::Wait(wait));
         }
-        return Ok(SyncStep::Reconnect("subscription_removal"));
+        let remove: Vec<String> = subscribed.difference(live_set).take(chunk_size).cloned().collect();
+        let message = declared(message)?;
+        let jwt = message_jwt(spec, &message, creds, origin)?;
+        let with = Filling {
+            id: *cmd_id,
+            topics: &[],
+            symbols: &remove,
+            sid: Some(sid),
+            shard: Some(shard_idx),
+            shards: None,
+            authed,
+            jwt: jwt.as_deref(),
+        };
+        let (sent, recorded) = declared_message(&message, &with)?.ok_or("the removal message is absent")?;
+        *cmd_id += 1;
+        ws.send_text_nonblocking_safe(&sent).map_err(|e| format!("ws send del: {e}"))?;
+        record_ws_out(sink, stop, stream_id, origin, &spec.channel, account, recorded.into_bytes());
+        for s in remove {
+            subscribed.remove(&s);
+        }
+        return Ok(SyncStep::Sent);
+    }
+    if subscribe.symbols.is_empty() || (subscribe.symbols_need_auth && !authed) {
+        return Ok(SyncStep::Current);
     }
     let to_add: Vec<String> = live_set.difference(subscribed).cloned().collect();
-    let chunk_size = spec.chunk_size.max(1);
     if budget.sent > 0 && to_add.chunks(chunk_size).next() != Some(budget.chunk.as_slice()) {
         return Ok(SyncStep::Reconnect("subscription_changed"));
     }
-    if !to_add.is_empty() {
-        let channels_per_chunk = match &spec.grammar {
-            WsSubscribeGrammar::JsonCmdParams { .. } | WsSubscribeGrammar::Template { .. } => 1usize,
-            WsSubscribeGrammar::NestedSubscribeObject {
-                symbol_channels, ..
-            }
-            | WsSubscribeGrammar::TypedChannelEnvelope {
-                symbol_channels, ..
-            } => symbol_channels.len(),
+    let Some(chunk) = to_add.chunks(chunk_size).next() else {
+        return Ok(SyncStep::Current);
+    };
+    let msgs_needed = (to_add.len().div_ceil(chunk_size) * subscribe.symbols.len())
+        .checked_sub(budget.sent)
+        .ok_or("invalid channel progress")?;
+    if let Some(max_subs) = spec.max_subs_per_connection {
+        if *subs_sent + msgs_needed > max_subs {
+            return Ok(SyncStep::Reconnect("subscription_budget"));
+        }
+    }
+    // Every symbol topic for every symbol of the chunk, for the messages that hold topics.
+    let mut topics = Vec::with_capacity(chunk.len() * subscribe.symbol_topics.len());
+    for symbol in chunk {
+        for topic in &subscribe.symbol_topics {
+            topics.push(template_topic(topic, Some(symbol))?);
+        }
+    }
+    // One message at a time, so that a delayed grant resumes at the message it stopped before.
+    for message in subscribe.symbols.iter().skip(budget.sent) {
+        if let Some(wait) = budget.delay(governor) {
+            return Ok(SyncStep::Wait(wait));
+        }
+        let message = declared(message)?;
+        let jwt = message_jwt(spec, &message, creds, origin)?;
+        let with = Filling {
+            id: *cmd_id,
+            topics: &topics,
+            symbols: chunk,
+            sid: ob_sid,
+            shard: Some(shard_idx),
+            shards: None,
+            authed,
+            jwt: jwt.as_deref(),
         };
-        let msgs_needed = (to_add.len().div_ceil(chunk_size) * channels_per_chunk)
-            .checked_sub(budget.sent)
-            .ok_or("invalid channel progress")?;
-        if let Some(max_subs) = spec.max_subs_per_connection {
-            if *subs_sent + msgs_needed > max_subs {
-                return Ok(SyncStep::Reconnect("subscription_budget"));
-            }
+        if budget.sent == 0 {
+            budget.chunk = chunk.to_vec();
         }
+        budget.sent += 1;
+        let Some((sent, recorded)) = declared_message(&message, &with)? else {
+            continue;
+        };
+        *cmd_id += 1;
+        *subs_sent += 1;
+        ws.send_text_nonblocking_safe(&sent).map_err(|e| format!("ws send add: {e}"))?;
+        record_ws_out(sink, stop, stream_id, origin, &spec.channel, account, recorded.into_bytes());
     }
-
-    match &spec.grammar {
-        WsSubscribeGrammar::Template { message, symbol_topics, .. } => {
-            if symbol_topics.is_empty() {
-                return Ok(SyncStep::Current);
-            }
-            let Some(chunk) = to_add.chunks(chunk_size).next() else {
-                return Ok(SyncStep::Current);
-            };
-            if let Some(wait) = budget.delay(governor) {
-                return Ok(SyncStep::Wait(wait));
-            }
-            // Every symbol topic for every symbol of the chunk, in one message.
-            let mut topics = Vec::with_capacity(chunk.len() * symbol_topics.len());
-            for symbol in chunk {
-                for topic in symbol_topics {
-                    topics.push(template_topic(topic, Some(symbol))?);
-                }
-            }
-            let text = template_message(message, *cmd_id, &topics)?;
-            *cmd_id += 1;
-            *subs_sent += 1;
-            ws.send_text_nonblocking_safe(&text).map_err(|e| format!("ws send add: {e}"))?;
-            record_ws_out(sink, stop, stream_id, origin, &spec.channel, account, text.into_bytes());
-            budget.sent = 0;
-            budget.chunk.clear();
-            for symbol in chunk {
-                subscribed.insert(symbol.clone());
-            }
-            Ok(SyncStep::Sent)
-        }
-        WsSubscribeGrammar::JsonCmdParams {
-            symbol_field,
-            symbol_channels,
-            symbol_requires_auth,
-            ..
-        } => {
-            if (*symbol_requires_auth && !authed) || symbol_channels.is_empty() {
-                return Ok(SyncStep::Current);
-            }
-            if let Some(chunk) = to_add.chunks(chunk_size).next() {
-                if let Some(wait) = budget.delay(governor) {
-                    return Ok(SyncStep::Wait(wait));
-                }
-                let mut params = serde_json::Map::new();
-                params.insert("channels".to_owned(), json!(symbol_channels));
-                params.insert(symbol_field.clone(), json!(chunk));
-                let msg = json!({
-                    "id": *cmd_id,
-                    "cmd": "subscribe",
-                    "params": Value::Object(params)
-                });
-                *cmd_id += 1;
-                *subs_sent += 1;
-                let text = msg.to_string();
-                ws.send_text_nonblocking_safe(&text)
-                    .map_err(|e| format!("ws send add: {e}"))?;
-                record_ws_out(
-                    sink,
-                    stop,
-                    stream_id,
-                    origin,
-                    &spec.channel,
-                    account,
-                    text.into_bytes(),
-                );
-                budget.sent = 0;
-                budget.chunk.clear();
-                for s in chunk {
-                    subscribed.insert(s.clone());
-                }
-                return Ok(SyncStep::Sent);
-            }
-            Ok(SyncStep::Current)
-        }
-        WsSubscribeGrammar::NestedSubscribeObject {
-            type_field,
-            symbol_field,
-            symbol_channels,
-            ..
-        } => {
-            if symbol_channels.is_empty() {
-                return Ok(SyncStep::Current);
-            }
-            if let Some(chunk) = to_add.chunks(chunk_size).next() {
-                for ch in symbol_channels.iter().skip(budget.sent) {
-                    if let Some(wait) = budget.delay(governor) {
-                        return Ok(SyncStep::Wait(wait));
-                    }
-                    let mut inner = serde_json::Map::new();
-                    inner.insert(
-                        "requestId".to_owned(),
-                        json!(format!("s{shard_idx}-{}", *cmd_id)),
-                    );
-                    inner.insert(type_field.clone(), json!(ch));
-                    inner.insert(symbol_field.clone(), json!(chunk));
-                    let msg = json!({ "subscribe": Value::Object(inner) });
-                    *cmd_id += 1;
-                    *subs_sent += 1;
-                    let text = msg.to_string();
-                    if budget.sent == 0 {
-                        budget.chunk = chunk.to_vec();
-                    }
-                    budget.sent += 1;
-                    ws.send_text_nonblocking_safe(&text)
-                        .map_err(|e| format!("ws send add: {e}"))?;
-                    record_ws_out(
-                        sink,
-                        stop,
-                        stream_id,
-                        origin,
-                        &spec.channel,
-                        account,
-                        text.into_bytes(),
-                    );
-                }
-                budget.sent = 0;
-                budget.chunk.clear();
-                for s in chunk {
-                    subscribed.insert(s.clone());
-                }
-                return Ok(SyncStep::Sent);
-            }
-            Ok(SyncStep::Current)
-        }
-        WsSubscribeGrammar::TypedChannelEnvelope {
-            symbol_field,
-            symbol_channels,
-        } => {
-            if symbol_channels.is_empty() {
-                return Ok(SyncStep::Current);
-            }
-            let need_jwt = matches!(
-                spec.auth_mode,
-                WsAuthMode::PerMessageJwt | WsAuthMode::RequiredPerMessageJwt
-            );
-            if let Some(chunk) = to_add.chunks(chunk_size).next() {
-                for ch in symbol_channels.iter().skip(budget.sent) {
-                    if let Some(wait) = budget.delay(governor) {
-                        return Ok(SyncStep::Wait(wait));
-                    }
-                    let mut redacted = serde_json::Map::new();
-                    redacted.insert("type".to_owned(), json!("subscribe"));
-                    redacted.insert(symbol_field.clone(), json!(chunk));
-                    redacted.insert("channel".to_owned(), json!(ch));
-                    let mut sub = redacted.clone();
-                    if need_jwt {
-                        if let Some(tok) = sign_ws_jwt(creds, origin)? {
-                            sub.insert("jwt".to_owned(), json!(tok));
-                        }
-                    }
-                    *subs_sent += 1;
-                    if budget.sent == 0 {
-                        budget.chunk = chunk.to_vec();
-                    }
-                    budget.sent += 1;
-                    ws.send_text_nonblocking_safe(&Value::Object(sub).to_string())
-                        .map_err(|e| format!("ws send add: {e}"))?;
-                    record_ws_out(
-                        sink,
-                        stop,
-                        stream_id,
-                        origin,
-                        &spec.channel,
-                        account,
-                        Value::Object(redacted).to_string().into_bytes(),
-                    );
-                }
-                budget.sent = 0;
-                budget.chunk.clear();
-                for s in chunk {
-                    subscribed.insert(s.clone());
-                }
-                return Ok(SyncStep::Sent);
-            }
-            Ok(SyncStep::Current)
-        }
+    budget.sent = 0;
+    budget.chunk.clear();
+    for s in chunk {
+        subscribed.insert(s.clone());
     }
+    Ok(SyncStep::Sent)
 }
 
 struct LiveWsConn {
@@ -1953,7 +1802,7 @@ struct LiveWsConn {
 
 /// Send the application keepalive a stream's template declares, once its interval has passed.
 fn send_keepalive(conn: &mut LiveWsConn, spec: &WsStreamSpec, now: Instant) -> Result<(), ()> {
-    let WsSubscribeGrammar::Template { keepalive: Some((text, every)), .. } = &spec.grammar else {
+    let Some((text, every)) = &spec.subscribe.keepalive else {
         return Ok(());
     };
     if now.duration_since(conn.last_keepalive) < Duration::from_secs(*every) {
@@ -2229,7 +2078,7 @@ fn process_ws_payload(
         .in_flight_sub_since
         .and_then(|_| conn.cmd_id.checked_sub(1));
     let reply = subscription_reply(
-        &spec.grammar,
+        &spec.subscribe,
         frame_kind,
         &payload,
         pending,
@@ -2486,8 +2335,8 @@ pub fn run_dynamic_ws_pool(
             let mut failure = None;
             if let Some(ref mut c) = slot.conn {
                 if let Some(sent_at) = c.in_flight_sub_since {
-                    if sync_now.duration_since(sent_at) >= subscription_wait(&spec.grammar) {
-                        if matches!(spec.grammar, WsSubscribeGrammar::JsonCmdParams { .. }) {
+                    if sync_now.duration_since(sent_at) >= subscription_wait(&spec.subscribe) {
+                        if spec.subscribe.numbered.is_some() {
                             failure = Some("subscription_ack_timeout");
                         } else {
                             c.in_flight_sub_since = None;
@@ -2799,8 +2648,8 @@ pub fn run_sharded_ws_worker(
         while !stop.is_stopped() {
             if spec.uses_discovered_symbols {
                 if let Some(sent_at) = conn.in_flight_sub_since {
-                    if sent_at.elapsed() >= subscription_wait(&spec.grammar) {
-                        if matches!(spec.grammar, WsSubscribeGrammar::JsonCmdParams { .. }) {
+                    if sent_at.elapsed() >= subscription_wait(&spec.subscribe) {
+                        if spec.subscribe.numbered.is_some() {
                             break;
                         }
                         conn.in_flight_sub_since = None;
@@ -3810,8 +3659,17 @@ pub fn run_ibkr_flex_worker(
 mod tests {
     use super::{
         append_query_param, ends_with_bytes, flex_error_is_retryable, shard_of_symbol,
-        template_message, template_topic,
+        template_topic, Filling,
     };
+
+    /// A declared message filled with a command number and topics, as an unauthenticated
+    /// connection of a one-shard stream sends it.
+    fn template_message(message: &str, id: u64, topics: &[serde_json::Value]) -> Result<String, String> {
+        let with = Filling { id, topics, symbols: &[], sid: None, shard: None, shards: None, authed: false, jwt: None };
+        super::declared_message(&super::declared(message)?, &with)?
+            .map(|(sent, _)| sent)
+            .ok_or_else(|| "the message is absent".to_owned())
+    }
 
     /// Deribit's declared template (rows/sources/deribit.json) makes the request Deribit accepted on
     /// its public socket: expanded with the recorded request's number and topics it is that request,
@@ -3844,8 +3702,9 @@ mod tests {
         let [stream] = manifest.ws_streams.as_slice() else {
             panic!("one Deribit socket");
         };
-        let view::WsSubscribeGrammar::Template { message, fixed_topics, symbol_topics, .. } = &stream.grammar else {
-            panic!("Deribit subscribes by its declared template");
+        let view::WsSubscribe { connect, fixed_topics, symbol_topics, .. } = &stream.subscribe;
+        let [message] = connect.as_slice() else {
+            panic!("Deribit subscribes its fixed topics by one declared message");
         };
         let request = fixture("ws_subscribe_request");
         let topics = request["params"]["channels"].as_array().unwrap().clone();
@@ -3892,8 +3751,9 @@ mod tests {
         let [stream] = manifest.ws_streams.as_slice() else {
             panic!("one socket");
         };
-        let view::WsSubscribeGrammar::Template { message, fixed_topics, symbol_topics, keepalive } = &stream.grammar else {
-            panic!("the socket subscribes by its declared template");
+        let view::WsSubscribe { symbols, fixed_topics, symbol_topics, keepalive, .. } = &stream.subscribe;
+        let [message] = symbols.as_slice() else {
+            panic!("the socket subscribes its symbols by one declared message");
         };
         DeclaredTemplate {
             message: message.clone(),
@@ -3981,6 +3841,138 @@ mod tests {
         let kept = template_message(r#"{"note":"$topics are filled","args":"$topics"}"#, 1, &[okx]).unwrap();
         let kept: Value = serde_json::from_str(&kept).unwrap();
         assert_eq!(kept["note"], json!("$topics are filled"));
+    }
+
+    /// Every message tape 0536Z's recorder sent on a Kalshi, Kalshi margin, Polymarket US or
+    /// Coinbase socket (rows/evidence/fixtures/capture/ws_sent_0536Z.json) is, byte for byte, a
+    /// message its stream declares today, filled with that message's own command number, symbols,
+    /// subscription number and shard. That recorder wrote them from the envelope grammars the
+    /// declared messages replace.
+    #[test]
+    fn the_declared_subscriptions_make_the_messages_the_recorder_sent() {
+        use serde_json::Value;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/evidence/fixtures/capture/ws_sent_0536Z.json");
+        let fixture: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let streams = |origin: &str, channel: &str| -> Vec<view::WsStreamSpec> {
+            let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../rows/sources/{origin}.json"));
+            codec::terms::decode_venue_terms(&std::fs::read(source).unwrap())
+                .unwrap()
+                .iter()
+                .filter_map(|event| {
+                    let view::Event::VenueTermDeclared(term) = event else {
+                        return None;
+                    };
+                    let view::VenueTermRule::FeedManifest(manifest) = &term.rule else {
+                        return None;
+                    };
+                    Some(manifest.ws_streams.clone())
+                })
+                .flatten()
+                .filter(|stream| stream.channel == channel)
+                .collect()
+        };
+        // The lists of strings a recorded message holds, each a candidate for its symbols.
+        fn lists(value: &Value, into: &mut Vec<Vec<String>>) {
+            match value {
+                Value::Array(items) => {
+                    if let Some(names) = items.iter().map(|item| item.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>() {
+                        into.push(names);
+                    }
+                    for item in items {
+                        lists(item, into);
+                    }
+                }
+                Value::Object(members) => {
+                    for member in members.values() {
+                        lists(member, into);
+                    }
+                }
+                Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+            }
+        }
+        let recorded = fixture["sent"].as_array().unwrap();
+        assert_eq!(recorded.len(), 27);
+        for frame in recorded {
+            let (origin, channel, sent) = (frame["origin"].as_str().unwrap(), frame["channel"].as_str().unwrap(), frame["sent"].as_str().unwrap());
+            let stated: Value = serde_json::from_str(sent).unwrap();
+            // The command number and shard the message itself states: Kalshi's `id`, or the
+            // `requestId` Polymarket US writes as "init-<id>" or "s<shard>-<id>".
+            let request = stated["subscribe"]["requestId"]
+                .as_str()
+                .map(|text| text.rsplit_once('-').unwrap().1.parse::<u64>().unwrap());
+            let id = match (stated["id"].as_u64(), request) {
+                (Some(id), _) | (None, Some(id)) => id,
+                (None, None) => 0,
+            };
+            let shards = stated["params"]["shard_factor"].as_u64().map(|n| usize::try_from(n).unwrap());
+            let mut candidates = vec![Vec::new()];
+            lists(&stated, &mut candidates);
+            let declared_streams = streams(origin, channel);
+            assert!(!declared_streams.is_empty(), "{origin} {channel} is declared");
+            let made = declared_streams.iter().any(|stream| {
+                let subscribe = &stream.subscribe;
+                subscribe.connect.iter().chain(&subscribe.symbols).chain(&subscribe.remove).any(|message| {
+                    // Whichever shard the recording connection was: a message names it in its text.
+                    (0..64).any(|shard| {
+                        candidates.iter().any(|symbols| {
+                            let with = Filling {
+                                id,
+                                topics: &[],
+                                symbols,
+                                sid: stated["params"]["sid"].as_u64(),
+                                shard: Some(shard),
+                                shards,
+                                authed: true,
+                                jwt: None,
+                            };
+                            let made = super::declared(message).and_then(|message| super::declared_message(&message, &with));
+                            matches!(made, Ok(Some((_, recorded))) if recorded == sent)
+                        })
+                    })
+                })
+            });
+            assert!(made, "{origin} {channel}: no declared message makes {sent}");
+        }
+    }
+
+    /// A declared message's places: a member for an authenticated connection alone or for a
+    /// stream of several shards alone is absent elsewhere, a signed token is sent and never
+    /// recorded, and a message absent whole is not sent.
+    #[test]
+    fn a_declared_message_states_what_is_absent_and_what_is_never_recorded() {
+        use serde_json::{json, Value};
+        let message = super::declared(
+            r#"{"id":"$id","params":{"channels":["ticker",{"$authed":"fill"}],"shard_factor":{"$sharded":"$shards"},"shard_key":{"$sharded":"$shard"}},"jwt":"$jwt"}"#,
+        )
+        .unwrap();
+        let with = |authed, (shard, shards): (usize, usize), jwt| Filling {
+            id: 3,
+            topics: &[],
+            symbols: &[],
+            sid: None,
+            shard: Some(shard),
+            shards: Some(shards),
+            authed,
+            jwt,
+        };
+        let (sent, recorded) = super::declared_message(&message, &with(false, (0, 1), None)).unwrap().unwrap();
+        assert_eq!(sent, recorded);
+        assert_eq!(serde_json::from_str::<Value>(&sent).unwrap(), json!({"id":3,"params":{"channels":["ticker"]}}));
+        let (sent, recorded) = super::declared_message(&message, &with(true, (2, 4), Some("token"))).unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&sent).unwrap(),
+            json!({"id":3,"params":{"channels":["ticker","fill"],"shard_factor":4,"shard_key":2},"jwt":"token"})
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&recorded).unwrap(),
+            json!({"id":3,"params":{"channels":["ticker","fill"],"shard_factor":4,"shard_key":2}})
+        );
+        let private = super::declared(r#"{"$authed":{"type":"subscribe","channel":"user"}}"#).unwrap();
+        assert!(super::declared_message(&private, &with(false, (0, 1), None)).unwrap().is_none());
+        assert!(super::declared_message(&private, &with(true, (0, 1), None)).unwrap().is_some());
+        // A removal names the subscription's number, and there is none before the venue gives one.
+        let removal = super::declared(r#"{"sid":"$sid","market_tickers":"$symbols"}"#).unwrap();
+        assert!(super::declared_message(&removal, &with(true, (0, 1), None)).is_err());
     }
 
     #[test]
@@ -4526,13 +4518,22 @@ mod tests {
 
     #[test]
     fn ws_dial_priority_and_subscription_ack_detection_are_protocol_general() {
-        let json_grammar = view::WsSubscribeGrammar::JsonCmdParams {
-            symbol_field: "market_tickers".to_owned(),
-            symbol_channels: vec!["orderbook_delta".to_owned()],
-            symbol_requires_auth: true,
-            delete_action: Some("delete_markets".to_owned()),
-            extra_params: std::collections::BTreeMap::new(),
-            server_shard: false,
+        let path = |steps: &[&str]| steps.iter().map(|step| (*step).to_owned()).collect::<Vec<String>>();
+        let json_grammar = view::WsSubscribe {
+            symbols: vec![r#"{"id":"$id","cmd":"subscribe","params":{"channels":["orderbook_delta"],"market_tickers":"$symbols"}}"#.to_owned()],
+            symbols_need_auth: true,
+            numbered: Some(view::WsNumbered {
+                id: path(&["id"]),
+                kind: path(&["type"]),
+                opened: "subscribed".to_owned(),
+                opened_channel: (path(&["msg", "channel"]), "orderbook_delta".to_owned()),
+                opened_number: path(&["msg", "sid"]),
+                amended: "ok".to_owned(),
+                amended_number: path(&["sid"]),
+                roster: path(&["msg", "market_tickers"]),
+            }),
+            refused: Some((path(&["type"]), vec!["error".to_owned(), "unsubscribed".to_owned()])),
+            ..view::WsSubscribe::default()
         };
         let private_spec = view::WsStreamSpec {
             channel: "ws/v2".to_owned(),
@@ -4545,9 +4546,7 @@ mod tests {
             chunk_size: 250,
             max_subs_per_connection: None,
             max_symbols_per_connection: None,
-            grammar: json_grammar.clone(),
-            global_channels: vec![],
-            authed_channels: vec!["fill".to_owned()],
+            subscribe: json_grammar.clone(),
             uses_discovered_symbols: false,
             wait_for_symbols: false,
         };

@@ -110,7 +110,7 @@ use crate::terms::VenueTermRecord;
 use crate::terms::VenueTermRule;
 use crate::terms::WsAuthMode;
 use crate::terms::WsStreamSpec;
-use crate::terms::WsSubscribeGrammar;
+use crate::terms::{WsNumbered, WsSubscribe};
 use crate::transition::Act;
 use crate::transition::DecisionRef;
 use crate::transition::Op;
@@ -1674,7 +1674,7 @@ choice!(CancelValue {
     2 => Listing,
 });
 record!(RestEndpointSpec { channel, path, key_query, host_kind, require_auth, auth_only, priority, pagination, every_n_cycles, phase_offset, accept_statuses, extract_governing_urls, extract_symbols, extract_wallet_uuids, live_rate_limit_path, live_rate_limit_divisor, dedup_unchanged, dedicated_quota, states_whole_set });
-record!(WsStreamSpec { channel, default_hosts, server_override_key, path, subprotocol, auth_mode, shards, chunk_size, max_symbols_per_connection, max_subs_per_connection, grammar, global_channels, authed_channels, uses_discovered_symbols, wait_for_symbols });
+record!(WsStreamSpec { channel, default_hosts, server_override_key, path, subprotocol, auth_mode, shards, chunk_size, max_symbols_per_connection, max_subs_per_connection, subscribe, uses_discovered_symbols, wait_for_symbols });
 record!(BrokerageSessionSpec { channel, max_depth_subs, max_top_subs, market_data_type, account_summary_tags, execution_lookback_days, refresh_interval_secs, discovery_queries });
 record!(GoverningRootSpec { name, kind, every_n_cycles, min_interval_ms });
 record!(NtpServerSpec { channel, host });
@@ -1710,12 +1710,8 @@ choice!(WsAuthMode {
     3 => PerMessageJwt,
     4 => RequiredPerMessageJwt,
 });
-choice!(WsSubscribeGrammar {
-    0 => JsonCmdParams { symbol_field, symbol_channels, symbol_requires_auth, delete_action, extra_params, server_shard },
-    1 => NestedSubscribeObject { type_field, symbol_field, symbol_channels, empty_symbol_channels },
-    2 => TypedChannelEnvelope { symbol_field, symbol_channels },
-    3 => Template { message, fixed_topics, symbol_topics, keepalive },
-});
+record!(WsSubscribe { connect, fixed_topics, symbols, symbol_topics, symbols_need_auth, remove, numbered, refused, keepalive });
+record!(WsNumbered { id, kind, opened, opened_channel, opened_number, amended, amended_number, roster });
 record!(ContractDiscoveryQuery { symbol, sec_type, exchange, currency, right, expand_options, canonical_suffix_filter, subscribe_depth, subscribe_top, whatif_preview, whatif_bag_spread });
 choice!(GoverningRootKind {
     0 => DailyDocuments { url_template, first_unix_day },

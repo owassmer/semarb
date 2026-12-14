@@ -101,14 +101,15 @@
             "shards": 1,
             "chunk_size": 500,
             "max_symbols_per_connection": 500,
-            "grammar": {
-              "kind": "template",
-              "message": { "type": "market", "assets_ids": "$topics" },
-              "symbol_topics": ["$symbol"],
-              "keepalive": { "text": "PING", "every_secs": 10 }
+            "subscribe": {
+              "symbols": [
+                {"type": "market", "assets_ids": "$topics"}
+              ],
+              "symbol_topics": [
+                "$symbol"
+              ],
+              "keepalive": {"text": "PING", "every_secs": 10}
             },
-            "global_channels": [],
-            "authed_channels": [],
             "uses_discovered_symbols": true,
             "wait_for_symbols": true
           }

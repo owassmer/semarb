@@ -45,5 +45,5 @@ pub use terms::{
     OrderTransport, PaginationSpec, PostingFormulaSpec, RateQuotaSpec, RateSource, RebateSpec,
     RebateTiming, ResolvedVenueTerms, RestEndpointSpec, RestHostKind, SharedBookMirrorRule,
     SymbolExtractSpec, TermCitation, TermCondition, TermRole, TermScope, VenueTermRecord,
-    VenueTermRule, WsAuthMode, WsStreamSpec, WsSubscribeGrammar,
+    VenueTermRule, WsAuthMode, WsNumbered, WsStreamSpec, WsSubscribe,
 };

@@ -720,15 +720,12 @@
             "chunk_size": 100,
             "max_symbols_per_connection": 500,
             "max_subs_per_connection": 10,
-            "grammar": {
-              "kind": "nested_subscribe_object",
-              "type_field": "subscriptionType",
-              "symbol_field": "marketSlugs",
-              "symbol_channels": ["SUBSCRIPTION_TYPE_MARKET_DATA", "SUBSCRIPTION_TYPE_TRADE"],
-              "empty_symbol_channels": []
+            "subscribe": {
+              "symbols": [
+                {"subscribe": {"requestId": {"$join": "", "parts": ["s", "$shard", "-", "$id"]}, "subscriptionType": "SUBSCRIPTION_TYPE_MARKET_DATA", "marketSlugs": "$symbols"}},
+                {"subscribe": {"requestId": {"$join": "", "parts": ["s", "$shard", "-", "$id"]}, "subscriptionType": "SUBSCRIPTION_TYPE_TRADE", "marketSlugs": "$symbols"}}
+              ]
             },
-            "global_channels": [],
-            "authed_channels": [],
             "uses_discovered_symbols": true,
             "wait_for_symbols": true
           },
@@ -740,20 +737,14 @@
             "auth_mode": "required_header",
             "shards": 1,
             "chunk_size": 100,
-            "grammar": {
-              "kind": "nested_subscribe_object",
-              "type_field": "subscriptionType",
-              "symbol_field": "marketSlugs",
-              "symbol_channels": [],
-              "empty_symbol_channels": ["SUBSCRIPTION_TYPE_ORDER", "SUBSCRIPTION_TYPE_POSITION"]
+            "subscribe": {
+              "connect": [
+                {"$authed": {"subscribe": {"requestId": {"$join": "", "parts": ["init-", "$id"]}, "subscriptionType": "SUBSCRIPTION_TYPE_ORDER", "marketSlugs": []}}},
+                {"$authed": {"subscribe": {"requestId": {"$join": "", "parts": ["init-", "$id"]}, "subscriptionType": "SUBSCRIPTION_TYPE_POSITION", "marketSlugs": []}}},
+                {"$authed": {"subscribe": {"requestId": {"$join": "", "parts": ["init-", "$id"]}, "subscriptionType": "SUBSCRIPTION_TYPE_ACCOUNT_BALANCE"}}},
+                {"$authed": {"subscribe": {"requestId": {"$join": "", "parts": ["init-", "$id"]}, "subscriptionType": "SUBSCRIPTION_TYPE_RFQ"}}}
+              ]
             },
-            "global_channels": [],
-            "authed_channels": [
-              "SUBSCRIPTION_TYPE_ORDER",
-              "SUBSCRIPTION_TYPE_POSITION",
-              "SUBSCRIPTION_TYPE_ACCOUNT_BALANCE",
-              "SUBSCRIPTION_TYPE_RFQ"
-            ],
             "uses_discovered_symbols": false,
             "wait_for_symbols": false
           }

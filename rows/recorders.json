@@ -4494,6 +4494,11 @@
       "binary_sha256": "169e1f77a753e55e024b78b59bc4b74f90aba81d0a18ad0de48a9222be3bfa9d",
       "declarations_before": "b569f5ff",
       "witness": "capture built at b8c89f05 and 90c88081 (gate-1 CI bins hash to this digest): the recorder of tape-20261214T0536Z and tape-20261214T0615Z, each run beginning at seq 0. Its rows/sources/ibkr.json states each measured award's observation and no threshold (codec/tests/fixtures/declarations/ibkr_b8c89f05.json), so its declarations are written after 46ce4c2b and before b569f5ff."
+    },
+    {
+      "binary_sha256": "0e0e9ec9d63fb4c7d06b0af176b6b72901d99bcc5ba3683d4ca9a746151ee763",
+      "declarations_before": "ws-subscribe-declared",
+      "witness": "capture built at 23b3c437 (gate-1 CI bins hash to this digest): the recorder of tape-20261214T1557Z, whose run began at seq 0. Its rows/sources state each socket's subscription as an envelope grammar and its channels (codec/tests/fixtures/declarations/23b3c437), so its declarations are written after b569f5ff and before the declared subscribe messages."
     }
   ],
   "schema_version": 1

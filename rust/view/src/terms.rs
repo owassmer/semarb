@@ -902,54 +902,59 @@ pub enum WsAuthMode {
     RequiredPerMessageJwt,
 }
 
-/// Protocol-level subscription wire grammar for a WebSocket stream (pure wire envelope syntax,
-/// zero venue identities or channel strings in Rust).
+/// How a stream subscribes: the venue's own messages as its source declares them, each a JSON
+/// text with the places capture fills written as whole strings or one-member objects.
+///
+/// - `"$id"` is the connection's command number, `"$sid"` the number the venue gave the
+///   subscription, `"$shard"` and `"$shards"` the connection's shard and how many there are.
+/// - `"$topics"` is one message's topics and `"$symbols"` its symbols, as a list.
+/// - `"$jwt"` is a fresh signed token. The member that holds it is sent and never recorded, and
+///   is absent where the account signs none.
+/// - `{"$authed": x}` is `x` on an authenticated connection and absent otherwise;
+///   `{"$sharded": x}` is `x` on a stream of more than one shard and absent otherwise. A message
+///   that is absent whole is not sent.
+/// - `{"$join": separator, "parts": [...]}` is its parts, numbers written in decimal, joined.
+///
+/// `connect` is sent when the socket opens, in order: a message that holds `"$topics"` once for
+/// every `chunk_size` of `fixed_topics`, any other once. Each chunk of newly discovered symbols
+/// is then sent as every message of `symbols`, in order, where `"$topics"` is every one of
+/// `symbol_topics` for every symbol of the chunk (`"$symbol"` filled in each) and `"$symbols"`
+/// the chunk itself. Where the venue numbers a subscription (`numbered`), its replies are
+/// matched to the command that asked, and `remove` takes symbols off it; where it does not, a
+/// symbol set that shrinks reconnects. A frame the venue sends to refuse or end a subscription
+/// (`refused`: the path of member names to a frame's kind, and the kinds that refuse) ends the
+/// connection, which then starts again.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WsSubscribe {
+    pub connect: Vec<String>,
+    pub fixed_topics: Vec<String>,
+    pub symbols: Vec<String>,
+    pub symbol_topics: Vec<String>,
+    /// Whether the venue takes the symbol messages only on an authenticated connection.
+    pub symbols_need_auth: bool,
+    pub remove: Option<String>,
+    pub numbered: Option<WsNumbered>,
+    pub refused: Option<(Vec<String>, Vec<String>)>,
+    /// The application keepalive the venue asks for: its text and the seconds between sends.
+    pub keepalive: Option<(String, u64)>,
+}
+
+/// How a venue that numbers a subscription answers a command, each place a path of member names
+/// into its reply. A reply whose `kind` is `opened` opens the subscription: it names the channel
+/// (`opened_channel`: where, and the channel it must be) and the number the venue gave it
+/// (`opened_number`). One whose kind is `amended` changes it: it names that number
+/// (`amended_number`) and the whole list of symbols now subscribed (`roster`). `id` is the command
+/// a reply answers.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum WsSubscribeGrammar {
-    /// JSON command/params envelope:
-    /// `{"id": N, "cmd": "subscribe", "params": {"channels": [...], "<symbol_field>": [...]}}`
-    /// with optional `update_subscription` deletion via tracked `sid`.
-    JsonCmdParams {
-        symbol_field: String,
-        symbol_channels: Vec<String>,
-        symbol_requires_auth: bool,
-        delete_action: Option<String>,
-        /// Additional declarative key -> string-array parameters merged into `params` on initial
-        /// subscribe (e.g., `{"index_ids": ["all"]}` for CF Benchmarks or
-        /// `{"underlying_tickers": ["all"]}` for Pyth feeds).
-        extra_params: BTreeMap<String, Vec<String>>,
-        /// When `true` and `shards > 1`, pass server-side sharding coordinates
-        /// (`"shard_factor": shard_count, "shard_key": shard_idx`) in initial `params` so high-rate
-        /// global streams partition natively on the venue server with zero duplication.
-        server_shard: bool,
-    },
-    /// Nested subscribe envelope:
-    /// `{"subscribe": {"requestId": "...", "<type_field>": ch, "<symbol_field>"?: [...]}}`.
-    NestedSubscribeObject {
-        type_field: String,
-        symbol_field: String,
-        symbol_channels: Vec<String>,
-        empty_symbol_channels: Vec<String>,
-    },
-    /// Flat typed-channel envelope:
-    /// `{"type": "subscribe", "channel": ch, "<symbol_field>"?: [...], "jwt"?: "..."}`.
-    TypedChannelEnvelope {
-        symbol_field: String,
-        symbol_channels: Vec<String>,
-    },
-    /// The venue's own subscribe message as its source declares it: JSON in which capture fills
-    /// the string `"$id"` with the connection's command number and the string `"$topics"` with
-    /// one message's topics. Topics are JSON values: `fixed_topics` are sent at connect, and each
-    /// discovered symbol adds every one of `symbol_topics` with `{symbol}` replaced in each string
-    /// it holds, `chunk_size` symbols to a message. The venue numbers no subscription, so a
-    /// symbol set that changes reconnects. Where the venue asks for an application keepalive,
-    /// `keepalive` is its text and the seconds between sends.
-    Template {
-        message: String,
-        fixed_topics: Vec<String>,
-        symbol_topics: Vec<String>,
-        keepalive: Option<(String, u64)>,
-    },
+pub struct WsNumbered {
+    pub id: Vec<String>,
+    pub kind: Vec<String>,
+    pub opened: String,
+    pub opened_channel: (Vec<String>, String),
+    pub opened_number: Vec<String>,
+    pub amended: String,
+    pub amended_number: Vec<String>,
+    pub roster: Vec<String>,
 }
 
 /// Declarative WebSocket stream entry inside [`FeedManifestSpec`].
@@ -975,9 +980,7 @@ pub struct WsStreamSpec {
     /// would exceed this budget due to prior partial chunks, the worker cleanly reconnects to
     /// consolidate into full `chunk_size` messages without ever triggering a venue error frame.
     pub max_subs_per_connection: Option<usize>,
-    pub grammar: WsSubscribeGrammar,
-    pub global_channels: Vec<String>,
-    pub authed_channels: Vec<String>,
+    pub subscribe: WsSubscribe,
     pub uses_discovered_symbols: bool,
     /// When `true`, wait for REST discovery to populate at least one symbol for this shard before
     /// dialing the WebSocket connection (prevents idle disconnects on symbol-only endpoints).

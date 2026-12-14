@@ -1,0 +1,169 @@
+{
+ "captured_utc": "2026-12-14T05:36:00Z",
+ "coordinate_basis": "Messages capture sent on its sockets, as tape 20261214T0536Z's permanent ledger recorded them (direction out), byte for byte: for each origin, channel and shape of message, the shortest one recorded. Release b8c89f05 wrote them from the envelope grammars this build's declared messages replace.",
+ "fixture_id": "capture/ws_sent_0536Z",
+ "sent": [
+  {
+   "origin": "coinbase",
+   "channel": "ws/advanced",
+   "stream_id": 11,
+   "sent": "{\"channel\":\"level2\",\"product_ids\":[\"ADA-USD\",\"ADA-USDC\",\"BTC-EUR\",\"BTC-USD\",\"BTC-USDC\",\"ETH-EUR\",\"ETH-USD\",\"ETH-USDC\",\"HYPE-USD\",\"HYPE-USDC\",\"LTC-USD\",\"NEAR-USD\",\"NEAR-USDC\",\"SOL-USD\",\"SOL-USDC\",\"USDC-EUR\",\"USDT-USD\",\"VVV-USD\",\"VVV-USDC\",\"XLM-USD\",\"XLM-USDC\",\"XRP-USD\",\"XRP-USDC\",\"ZEC-USD\",\"ZEC-USDC\"],\"type\":\"subscribe\"}"
+  },
+  {
+   "origin": "coinbase",
+   "channel": "ws/advanced",
+   "stream_id": 12,
+   "sent": "{\"channel\":\"heartbeats\",\"type\":\"subscribe\"}"
+  },
+  {
+   "origin": "coinbase",
+   "channel": "ws/advanced",
+   "stream_id": 75,
+   "sent": "{\"channel\":\"market_trades\",\"product_ids\":[\"OCEAN-USD\",\"OCEAN-USDC\",\"OGN-USD\",\"OGN-USDC\",\"OPN-USD\",\"OPN-USDC\",\"PAX-USD\",\"PAX-USDC\",\"POLS-USD\",\"POLS-USDC\",\"PRCL-USD\",\"PRCL-USDC\",\"QNT-USDT\",\"RAD-USD\",\"RAD-USDC\",\"RNBW-USD\",\"RNBW-USDC\",\"RPL-USD\",\"RPL-USDC\",\"RSC-USD\",\"RSC-USDC\",\"SHIB-GBP\",\"SHIB-USDT\",\"SNX-EUR\",\"SOL-BTC\",\"SOL-ETH\",\"SPA-USD\",\"SPA-USDC\",\"STX-USDT\",\"SUKU-USD\",\"SUKU-USDC\",\"THQ-USD\",\"THQ-USDC\",\"UNI-BTC\",\"UNI-EUR\",\"UNI-GBP\",\"WAL-USD\",\"WAL-USDC\",\"WCT-USD\",\"WCT-USDC\",\"XLM-USDT\",\"XTZ-BTC\",\"XTZ-GBP\",\"YB-USD\",\"YB-USDC\"],\"type\":\"subscribe\"}"
+  },
+  {
+   "origin": "coinbase",
+   "channel": "ws/advanced",
+   "stream_id": 75,
+   "sent": "{\"channel\":\"status\",\"product_ids\":[\"OCEAN-USD\",\"OCEAN-USDC\",\"OGN-USD\",\"OGN-USDC\",\"OPN-USD\",\"OPN-USDC\",\"PAX-USD\",\"PAX-USDC\",\"POLS-USD\",\"POLS-USDC\",\"PRCL-USD\",\"PRCL-USDC\",\"QNT-USDT\",\"RAD-USD\",\"RAD-USDC\",\"RNBW-USD\",\"RNBW-USDC\",\"RPL-USD\",\"RPL-USDC\",\"RSC-USD\",\"RSC-USDC\",\"SHIB-GBP\",\"SHIB-USDT\",\"SNX-EUR\",\"SOL-BTC\",\"SOL-ETH\",\"SPA-USD\",\"SPA-USDC\",\"STX-USDT\",\"SUKU-USD\",\"SUKU-USDC\",\"THQ-USD\",\"THQ-USDC\",\"UNI-BTC\",\"UNI-EUR\",\"UNI-GBP\",\"WAL-USD\",\"WAL-USDC\",\"WCT-USD\",\"WCT-USDC\",\"XLM-USDT\",\"XTZ-BTC\",\"XTZ-GBP\",\"YB-USD\",\"YB-USDC\"],\"type\":\"subscribe\"}"
+  },
+  {
+   "origin": "coinbase",
+   "channel": "ws/advanced",
+   "stream_id": 75,
+   "sent": "{\"channel\":\"ticker\",\"product_ids\":[\"OCEAN-USD\",\"OCEAN-USDC\",\"OGN-USD\",\"OGN-USDC\",\"OPN-USD\",\"OPN-USDC\",\"PAX-USD\",\"PAX-USDC\",\"POLS-USD\",\"POLS-USDC\",\"PRCL-USD\",\"PRCL-USDC\",\"QNT-USDT\",\"RAD-USD\",\"RAD-USDC\",\"RNBW-USD\",\"RNBW-USDC\",\"RPL-USD\",\"RPL-USDC\",\"RSC-USD\",\"RSC-USDC\",\"SHIB-GBP\",\"SHIB-USDT\",\"SNX-EUR\",\"SOL-BTC\",\"SOL-ETH\",\"SPA-USD\",\"SPA-USDC\",\"STX-USDT\",\"SUKU-USD\",\"SUKU-USDC\",\"THQ-USD\",\"THQ-USDC\",\"UNI-BTC\",\"UNI-EUR\",\"UNI-GBP\",\"WAL-USD\",\"WAL-USDC\",\"WCT-USD\",\"WCT-USDC\",\"XLM-USDT\",\"XTZ-BTC\",\"XTZ-GBP\",\"YB-USD\",\"YB-USDC\"],\"type\":\"subscribe\"}"
+  },
+  {
+   "origin": "coinbase",
+   "channel": "ws/user",
+   "stream_id": 13,
+   "sent": "{\"channel\":\"futures_balance_summary\",\"type\":\"subscribe\"}"
+  },
+  {
+   "origin": "coinbase",
+   "channel": "ws/user",
+   "stream_id": 13,
+   "sent": "{\"channel\":\"heartbeats\",\"type\":\"subscribe\"}"
+  },
+  {
+   "origin": "coinbase",
+   "channel": "ws/user",
+   "stream_id": 13,
+   "sent": "{\"channel\":\"user\",\"type\":\"subscribe\"}"
+  },
+  {
+   "origin": "kalshi",
+   "channel": "ws/v2",
+   "stream_id": 20,
+   "sent": "{\"cmd\":\"subscribe\",\"id\":1,\"params\":{\"channels\":[\"ticker\",\"trade\"]}}"
+  },
+  {
+   "origin": "kalshi",
+   "channel": "ws/v2",
+   "stream_id": 21,
+   "sent": "{\"cmd\":\"subscribe\",\"id\":1,\"params\":{\"channels\":[\"fill\",\"user_orders\"]}}"
+  },
+  {
+   "origin": "kalshi",
+   "channel": "ws/v2",
+   "stream_id": 22,
+   "sent": "{\"cmd\":\"subscribe\",\"id\":1,\"params\":{\"channels\":[\"market_positions\",\"order_group_updates\"]}}"
+  },
+  {
+   "origin": "kalshi",
+   "channel": "ws/v2",
+   "stream_id": 23,
+   "sent": "{\"cmd\":\"subscribe\",\"id\":1,\"params\":{\"channels\":[\"pyth_value\"],\"underlying_tickers\":[\"all\"]}}"
+  },
+  {
+   "origin": "kalshi",
+   "channel": "ws/v2",
+   "stream_id": 24,
+   "sent": "{\"cmd\":\"subscribe\",\"id\":1,\"params\":{\"channels\":[\"market_lifecycle_v2\",\"multivariate_market_lifecycle\",\"cover_market_lifecycle\",\"ebattle_scores\"]}}"
+  },
+  {
+   "origin": "kalshi",
+   "channel": "ws/v2",
+   "stream_id": 25,
+   "sent": "{\"cmd\":\"subscribe\",\"id\":1,\"params\":{\"channels\":[\"cfbenchmarks_value\",\"cfbenchmarks_value_5hz\"],\"index_ids\":[\"all\"]}}"
+  },
+  {
+   "origin": "kalshi",
+   "channel": "ws/v2",
+   "stream_id": 26,
+   "sent": "{\"cmd\":\"subscribe\",\"id\":1,\"params\":{\"channels\":[\"communications\"],\"shard_factor\":4,\"shard_key\":0}}"
+  },
+  {
+   "origin": "kalshi",
+   "channel": "ws/v2",
+   "stream_id": 27,
+   "sent": "{\"cmd\":\"subscribe\",\"id\":1,\"params\":{\"channels\":[\"communications\"],\"shard_factor\":4,\"shard_key\":1}}"
+  },
+  {
+   "origin": "kalshi",
+   "channel": "ws/v2",
+   "stream_id": 30,
+   "sent": "{\"cmd\":\"subscribe\",\"id\":22,\"params\":{\"channels\":[\"orderbook_delta\"],\"market_tickers\":[\"KXRFQRAINHOURS-44956N110543W-26DEC1515Z-24H-G0\"]}}"
+  },
+  {
+   "origin": "kalshi",
+   "channel": "ws/v2",
+   "stream_id": 30,
+   "sent": "{\"cmd\":\"update_subscription\",\"id\":5,\"params\":{\"action\":\"delete_markets\",\"market_tickers\":[\"KXMVECROSSCATEGORY-S2026EYQ3O3DML63J4K2M-QTCVQZL3X\"],\"sid\":1}}"
+  },
+  {
+   "origin": "kalshi-margin",
+   "channel": "ws/margin",
+   "stream_id": 34,
+   "sent": "{\"cmd\":\"subscribe\",\"id\":1,\"params\":{\"channels\":[\"ticker\",\"trade\"]}}"
+  },
+  {
+   "origin": "kalshi-margin",
+   "channel": "ws/margin",
+   "stream_id": 34,
+   "sent": "{\"cmd\":\"subscribe\",\"id\":2,\"params\":{\"channels\":[\"orderbook_delta\"],\"market_tickers\":[\"KXAAPLPERP\",\"KXAAVEPERP\",\"KXABBVPERP\",\"KXABTPERP\",\"KXACNPERP\",\"KXADAPERP\",\"KXADBEPERP\",\"KXADIPERP\",\"KXADPPERP\",\"KXALUMINUMPERP\",\"KXAMATPERP\",\"KXAMDPERP\",\"KXAMGNPERP\",\"KXAMZNPERP\",\"KXANETPERP\",\"KXANTPERP\",\"KXAPHPERP\",\"KXAPPPERP\",\"KXARMPERP\",\"KXASMLPERP\",\"KXAUDUSDPERP\",\"KXAVGOPERP\",\"KXAXPPERP\",\"KXBABAPERP\",\"KXBACPERP\",\"KXBAPERP\",\"KXBCHPERP\",\"KXBKNGPERP\",\"KXBLKPERP\",\"KXBNBPERP\",\"KXBRENTFUTURE\",\"KXBRKBPERP\",\"KXBTCPERP\",\"KXCATPERP\",\"KXCOPPERP\",\"KXCOPPERPERP\",\"KXCOSTPERP\",\"KXCPERP\",\"KXCRMPERP\",\"KXCRWDPERP\",\"KXCSCOPERP\",\"KXCVXPERP\",\"KXDELLPERP\",\"KXDEPERP\",\"KXDHRPERP\",\"KXDIESELFUTURE\",\"KXDISPERP\",\"KXDOGEPERP\",\"KXETHPERP\",\"KXETNPERP\",\"KXEURUSDPERP\",\"KXGBPUSDPERP\",\"KXGEPERP\",\"KXGEVPERP\",\"KXGILDPERP\",\"KXGOLDPERP\",\"KXGOOGLPERP\",\"KXGSPERP\",\"KXHDPERP\",\"KXHHGASFUTURE\",\"KXHYPEPERP\",\"KXIBMPERP\",\"KXINTCPERP\",\"KXISRGPERP\",\"KXJNJPERP\",\"KXJPMPERP\",\"KXKLACPERP\",\"KXKOPERP\",\"KXKSHIBPERP\",\"KXLINKPERP\",\"KXLINPERP\",\"KXLLYPERP\",\"KXLMTPERP\",\"KXLRCXPERP\",\"KXLTCPERP\",\"KXMAPERP\",\"KXMARPERP\",\"KXMCDPERP\",\"KXMETAPERP\",\"KXMRKPERP\",\"KXMRVLPERP\",\"KXMSFTPERP\",\"KXMSPERP\",\"KXMUPERP\",\"KXNEARPERP\",\"KXNEEPERP\",\"KXNEMPERP\",\"KXNFLXPERP\",\"KXNVDAPERP\",\"KXORCLPERP\",\"KXPALLADIUMPERP\",\"KXPANWPERP\",\"KXPEPPERP\",\"KXPFEPERP\",\"KXPGPERP\",\"KXPLATINUMPERP\",\"KXPLDPERP\",\"KXPLTRPERP\",\"KXPMPERP\",\"KXQCOMPERP\",\"KXQQQPERP\",\"KXRBOBFUTURE\",\"KXRTXPERP\",\"KXSBUXPERP\",\"KXSCHWPERP\",\"KXSHOPPERP\",\"KXSILVERPERP\",\"KXSKHYPERP\",\"KXSNDKPERP\",\"KXSOLPERP\",\"KXSPCXPERP\",\"KXSPYPERP\",\"KXSTXPERP\",\"KXSUIPERP\",\"KXTJXPERP\",\"KXTMOPERP\",\"KXTMUSPERP\",\"KXTSLAPERP\",\"KXTSMPERP\",\"KXTXNPERP\",\"KXUBERPERP\",\"KXUNHPERP\",\"KXUNIPERP\",\"KXUNPPERP\",\"KXUS2000PERP\",\"KXUS500PERP\",\"KXUSDCADPERP\",\"KXUSDJPYPERP\",\"KXUSTECH100PERP\",\"KXVPERP\",\"KXVVVPERP\",\"KXVZPERP\",\"KXWDCPERP\",\"KXWELLPERP\",\"KXWFCPERP\",\"KXWLDPERP\",\"KXWMTPERP\",\"KXWTIFUTURE\",\"KXXOMPERP\",\"KXXRPPERP\",\"KXZECPERP\"]}}"
+  },
+  {
+   "origin": "kalshi-margin",
+   "channel": "ws/margin",
+   "stream_id": 35,
+   "sent": "{\"cmd\":\"subscribe\",\"id\":1,\"params\":{\"channels\":[\"market_lifecycle_v2\",\"corporate_actions\",\"exchange_status\"]}}"
+  },
+  {
+   "origin": "polymarket-us",
+   "channel": "ws/markets",
+   "stream_id": 74,
+   "sent": "{\"subscribe\":{\"marketSlugs\":[\"aqc-nfl-nfc-2027-01-24-champq-tb\",\"aqc-nfl-nfc-2027-01-24-champq-was\",\"kpic-usta-honeydeuce-2026-09-20-gte1000k\",\"kpic-usta-honeydeuce-2026-09-20-gte1050k\",\"kpic-usta-honeydeuce-2026-09-20-gte1100k\",\"kpic-usta-honeydeuce-2026-09-20-gte750k\",\"kpic-usta-honeydeuce-2026-09-20-gte800k\",\"kpic-usta-honeydeuce-2026-09-20-gte850k\",\"kpic-usta-honeydeuce-2026-09-20-gte900k\",\"kpic-usta-honeydeuce-2026-09-20-gte950k\",\"nocc-fda-heiove-2026-12-18\"],\"requestId\":\"s10-3\",\"subscriptionType\":\"SUBSCRIPTION_TYPE_MARKET_DATA\"}}"
+  },
+  {
+   "origin": "polymarket-us",
+   "channel": "ws/markets",
+   "stream_id": 74,
+   "sent": "{\"subscribe\":{\"marketSlugs\":[\"aqc-nfl-nfc-2027-01-24-champq-tb\",\"aqc-nfl-nfc-2027-01-24-champq-was\",\"kpic-usta-honeydeuce-2026-09-20-gte1000k\",\"kpic-usta-honeydeuce-2026-09-20-gte1050k\",\"kpic-usta-honeydeuce-2026-09-20-gte1100k\",\"kpic-usta-honeydeuce-2026-09-20-gte750k\",\"kpic-usta-honeydeuce-2026-09-20-gte800k\",\"kpic-usta-honeydeuce-2026-09-20-gte850k\",\"kpic-usta-honeydeuce-2026-09-20-gte900k\",\"kpic-usta-honeydeuce-2026-09-20-gte950k\",\"nocc-fda-heiove-2026-12-18\"],\"requestId\":\"s10-4\",\"subscriptionType\":\"SUBSCRIPTION_TYPE_TRADE\"}}"
+  },
+  {
+   "origin": "polymarket-us",
+   "channel": "ws/private",
+   "stream_id": 44,
+   "sent": "{\"subscribe\":{\"marketSlugs\":[],\"requestId\":\"init-1\",\"subscriptionType\":\"SUBSCRIPTION_TYPE_ORDER\"}}"
+  },
+  {
+   "origin": "polymarket-us",
+   "channel": "ws/private",
+   "stream_id": 44,
+   "sent": "{\"subscribe\":{\"marketSlugs\":[],\"requestId\":\"init-2\",\"subscriptionType\":\"SUBSCRIPTION_TYPE_POSITION\"}}"
+  },
+  {
+   "origin": "polymarket-us",
+   "channel": "ws/private",
+   "stream_id": 44,
+   "sent": "{\"subscribe\":{\"requestId\":\"init-3\",\"subscriptionType\":\"SUBSCRIPTION_TYPE_ACCOUNT_BALANCE\"}}"
+  },
+  {
+   "origin": "polymarket-us",
+   "channel": "ws/private",
+   "stream_id": 44,
+   "sent": "{\"subscribe\":{\"requestId\":\"init-4\",\"subscriptionType\":\"SUBSCRIPTION_TYPE_RFQ\"}}"
+  }
+ ]
+}

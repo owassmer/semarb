@@ -110,6 +110,13 @@ fn the_recorders_rows_name_the_grammar_each_binary_wrote_its_declarations_in() {
         Codecs::declarations_as_of(&operating).expect("the rows parse"),
         change("46ce4c2b")
     );
+    // tape-20261214T1557Z's recorder, capture built at 23b3c437.
+    let before_declared_subscriptions =
+        digest("0e0e9ec9d63fb4c7d06b0af176b6b72901d99bcc5ba3683d4ca9a746151ee763");
+    assert_eq!(
+        Codecs::declarations_as_of(&before_declared_subscriptions).expect("the rows parse"),
+        change("ws-subscribe-declared")
+    );
     assert_eq!(
         Codecs::declarations_as_of(&[7u8; 32]).expect("the rows parse"),
         None
@@ -120,4 +127,65 @@ fn the_recorders_rows_name_the_grammar_each_binary_wrote_its_declarations_in() {
 fn a_change_no_history_states_is_none() {
     assert_eq!(change("00000000"), None);
     assert!(read_now(b"{}", codec::superseded::CHANGES.len() + 1).is_err());
+}
+
+/// The feed manifest a declaration states, as this build's grammar reads it.
+fn ws_streams(declaration: &[u8]) -> Vec<view::WsStreamSpec> {
+    decode_venue_terms(declaration)
+        .expect("the declaration reads")
+        .iter()
+        .filter_map(|event| {
+            let view::Event::VenueTermDeclared(term) = event else {
+                return None;
+            };
+            let view::VenueTermRule::FeedManifest(manifest) = &term.rule else {
+                return None;
+            };
+            Some(manifest.ws_streams.clone())
+        })
+        .flatten()
+        .collect()
+}
+
+/// Release 23b3c437 declared each socket's subscription as one of four envelope grammars and the
+/// channels to put in them. Read now, each of its seven socket-bearing declarations states the
+/// subscription today's checked-in declaration states, message for message: the envelope
+/// grammars read as the messages capture wrote from them.
+#[test]
+fn a_subscription_declared_as_an_envelope_grammar_reads_as_its_messages() {
+    let first = change("ws-subscribe-declared").expect("a stated change");
+    for origin in ["kalshi", "kalshi-margin", "polymarket-us", "coinbase", "deribit", "okx", "polymarket-intl"] {
+        let recorded = fixture(&format!("23b3c437/{origin}.json"));
+        assert!(decode_venue_terms(&recorded).is_err(), "{origin}: this build's grammar has no envelope grammars");
+        let now = ws_streams(&read_now(&recorded, first).expect("the declaration reads now"));
+        let today = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../rows/sources/{origin}.json"));
+        let today = ws_streams(&std::fs::read(today).expect("today's declaration"));
+        assert!(!now.is_empty(), "{origin} declares sockets");
+        assert_eq!(now.len(), today.len(), "{origin}");
+        for (then, today) in now.iter().zip(&today) {
+            // A message is its JSON, whatever order its members were written in.
+            let messages = |texts: &[String]| -> Vec<Value> {
+                texts.iter().map(|text| serde_json::from_str(text).expect("a message is JSON")).collect()
+            };
+            assert_eq!(then.channel, today.channel);
+            assert_eq!(messages(&then.subscribe.connect), messages(&today.subscribe.connect), "{origin} {}", then.channel);
+            assert_eq!(messages(&then.subscribe.symbols), messages(&today.subscribe.symbols), "{origin} {}", then.channel);
+            assert_eq!(messages(&then.subscribe.fixed_topics), messages(&today.subscribe.fixed_topics));
+            // Today's OKX declaration no longer subscribes the mark price (8ed7bf6f), a change
+            // to what is subscribed and not to the grammar: every topic declared today was
+            // declared then.
+            let then_topics = messages(&then.subscribe.symbol_topics);
+            let today_topics = messages(&today.subscribe.symbol_topics);
+            assert!(today_topics.iter().all(|topic| then_topics.contains(topic)), "{origin} {}", then.channel);
+            assert!(!today_topics.is_empty() || then_topics.is_empty(), "{origin} {}", then.channel);
+            assert_eq!(
+                then.subscribe.remove.as_deref().map(|text| serde_json::from_str::<Value>(text).expect("JSON")),
+                today.subscribe.remove.as_deref().map(|text| serde_json::from_str::<Value>(text).expect("JSON"))
+            );
+            assert_eq!(then.subscribe.symbols_need_auth, today.subscribe.symbols_need_auth);
+            assert_eq!(then.subscribe.numbered, today.subscribe.numbered);
+            assert_eq!(then.subscribe.refused, today.subscribe.refused);
+            assert_eq!(then.subscribe.keepalive, today.subscribe.keepalive);
+        }
+    }
 }

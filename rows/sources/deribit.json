@@ -226,16 +226,10 @@
             "shards": 1,
             "chunk_size": 100,
             "max_symbols_per_connection": 500,
-            "grammar": {
-              "kind": "template",
-              "message": {
-                "jsonrpc": "2.0",
-                "id": "$id",
-                "method": "public/subscribe",
-                "params": {
-                  "channels": "$topics"
-                }
-              },
+            "subscribe": {
+              "connect": [
+                {"jsonrpc": "2.0", "id": "$id", "method": "public/subscribe", "params": {"channels": "$topics"}}
+              ],
               "fixed_topics": [
                 "deribit_price_index.btc_usd",
                 "deribit_price_index.eth_usd",
@@ -246,19 +240,13 @@
                 "trades.option.BTC.100ms",
                 "trades.option.ETH.100ms"
               ],
+              "symbols": [
+                {"jsonrpc": "2.0", "id": "$id", "method": "public/subscribe", "params": {"channels": "$topics"}}
+              ],
               "symbol_topics": [
-                {
-                  "$join": ".",
-                  "parts": [
-                    "book",
-                    "$symbol",
-                    "100ms"
-                  ]
-                }
+                {"$join": ".", "parts": ["book", "$symbol", "100ms"]}
               ]
             },
-            "global_channels": [],
-            "authed_channels": [],
             "uses_discovered_symbols": true,
             "wait_for_symbols": false
           }
