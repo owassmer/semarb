@@ -420,7 +420,8 @@ mod decision {
         let decision = decide(&joint).unwrap();
         assert!(decision.tier == Some(Tier::CredalGrowth));
         assert!(decision.units[0].is_positive());
-        assert!(decision.chosen.lower.lower.compare(&decision.holding.upper) == Cmp::Greater);
+        let (chosen, holding) = (decision.chosen.unwrap(), decision.holding.unwrap());
+        assert!(chosen.lower.lower.compare(&holding.upper) == Cmp::Greater);
     }
 
     #[test]

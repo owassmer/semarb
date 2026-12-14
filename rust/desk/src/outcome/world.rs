@@ -586,17 +586,15 @@ pub struct BankrollState {
 }
 
 impl BankrollState {
-    /// Construct a bankroll state directly from explicit pools and holdings
-    /// (used both by live [`Self::from_view`] and deterministic controls).
+    /// Construct a bankroll state directly from explicit pools and holdings (used both by live
+    /// [`Self::from_view`] and deterministic controls). A bankroll with no funded pool is a state
+    /// of its own: there is nothing to decide with it.
     pub fn new(
         numeraire: Key,
         pools: Vec<PoolAccount>,
         holdings: Vec<HeldClaim>,
         working_orders: Vec<WorkingOrder>,
     ) -> Result<Self, String> {
-        if pools.is_empty() {
-            return Err("bankroll requires at least one capital pool".into());
-        }
         for p in &pools {
             if p.available_cash.is_negative()
                 || !p.numeraire_rate.is_positive()

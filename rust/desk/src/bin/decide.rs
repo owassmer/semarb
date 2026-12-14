@@ -1,0 +1,630 @@
+//! `decide`: the desk's decision process.
+//!
+//! `decide live --ring RING --tape TAPE --report FILE`
+//! `decide shadow --tape TAPE --report FILE`
+//! `decide replay --tape TAPE`
+//!
+//! A decision is a pure function of the tape up to its cut: the view there, the bus chain through
+//! it, and the desk's own decisions recorded before it. At the cut it builds every scope's menu of
+//! venue-legal acts on the funded pools (`desk::outcome::menu::Scoped`), the credal set from the
+//! reads on the tape, and the joint factored problem (`desk::outcome::joint`), and decides against
+//! holding. Every decision is recorded, holding included, as an `EconomicDecision` on the decision
+//! lane; an act sends each of its orders on capture's submission socket, citing the decision by its
+//! menu, its column, the chain and the cut.
+//!
+//! `live` follows capture's ring with its own replica, rebuilding it from the tape after a gap,
+//! and decides at each cut it has caught up to. `shadow` folds a recorded tape and decides as often
+//! as deciding takes, writing what it would have done to the report and sending nothing. `replay`
+//! re-runs the decision at every recorded decision's cut and holds its bytes to the record's.
+//!
+//! The rate of capital: a dollar locked forgoes what the bankroll compounds at. Each decision
+//! records the bankroll's cash in the numeraire and the time; the rate at a cut is the realized
+//! log growth per second since the first recorded decision, at its lower enclosure, and never below
+//! zero. Every pool's flows are discounted at it.
+
+use desk::outcome::{
+    credal::CredalSet,
+    joint::{assemble, decide, orders, Decision, Joint, Source, Tier},
+    menu::Scoped,
+    world::BankrollState,
+    Leg,
+};
+use exact::{
+    logarithm::log_interval,
+    name::{Agreement, Scoped as Name},
+    num::{PosMag, PosQ, Sign, Q},
+    opt::Opt,
+    schema::Side,
+};
+use intake::{
+    bus::{Followed, Follower, Replica},
+    order_wire::format_ratio,
+    Fold as Intake,
+};
+use reading::outcome::Compiler;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io::{BufWriter, Write},
+    path::{Path, PathBuf},
+    process::ExitCode,
+    time::{Duration, Instant},
+};
+use tape::{
+    record::{Record, ECONOMIC_INLINE_SCHEMA},
+    store::TapeReader,
+    submission::Submitter,
+};
+use view::{encoding::Encoded, scoped_key, Act, DecisionRef, Key, OrderIntent, OrderRequest, View};
+
+const USAGE: &str = "decide live --ring RING --tape TAPE --report FILE\n\
+                     decide shadow --tape TAPE --report FILE\n\
+                     decide replay --tape TAPE";
+
+/// The numeraire the bankroll is counted in.
+fn numeraire() -> Key {
+    // classified(owner_directive): the desk's bankroll is counted in US dollars
+    scoped_key(exact::name::Asset::of(Name::of(b"asset", b"USD")).id())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// What the desk's earlier decisions say of its capital: the cash and time of the first and of
+/// the latest, from which the rate a locked dollar forgoes is measured.
+#[derive(Clone, Default)]
+struct Ledger {
+    first: Option<(Q, Q)>,
+}
+
+impl Ledger {
+    /// Note a decision's cash and time (nanoseconds of the UTC clock).
+    fn note(&mut self, cash: &Q, at_ns: &Q) {
+        if self.first.is_none() && cash.is_positive() {
+            self.first = Some((cash.clone(), at_ns.clone()));
+        }
+    }
+
+    /// The realized log growth per second from the first decision to `cash` at `at_ns`, at its
+    /// lower enclosure; zero before any, and never below zero.
+    fn rate(&self, cash: &Q, at_ns: &Q) -> Result<Q, String> {
+        let Some((first_cash, first_ns)) = &self.first else {
+            return Ok(Q::zero());
+        };
+        let elapsed = at_ns.sub(first_ns);
+        if !elapsed.is_positive() || !cash.is_positive() {
+            return Ok(Q::zero());
+        }
+        let ratio = cash.over(Sign::Pos, &positive(first_cash)?);
+        // classified(wire_fact): enclosure terms of the realized growth's logarithm
+        let Opt::Some { value } = log_interval(&ratio, 32) else {
+            return Err("the bankroll's growth has no logarithm".into());
+        };
+        let seconds = elapsed.over(Sign::Pos, &PosQ::whole(PosMag::from_u64(1_000_000_000).ok_or("ns")?));
+        Ok(value.lower.max(&Q::zero()).over(Sign::Pos, &positive(&seconds)?))
+    }
+}
+
+fn positive(q: &Q) -> Result<PosQ, String> {
+    match q {
+        Q::Of {
+            sign: Sign::Pos,
+            size,
+        } => Ok(size.clone()),
+        Q::Zero | Q::Of { .. } => Err("a positive quantity was expected".into()),
+    }
+}
+
+/// The intent of an order by its side and whether it closes a held claim.
+fn intent(leg: &Leg) -> OrderIntent {
+    match (leg.side, leg.closing) {
+        (Side::Buy, false) => OrderIntent::BuyLong,
+        (Side::Sell, true) => OrderIntent::SellLong,
+        (Side::Sell, false) => OrderIntent::SellShort,
+        (Side::Buy, true) => OrderIntent::BuyShort,
+    }
+}
+
+/// The digest of a cut's joint menu: every scope's menu, in order, at its chain and cut.
+fn menu_digest(scoped: &Scoped) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"semarb:joint-menu:v1");
+    h.update(scoped.cut.to_le_bytes());
+    h.update(scoped.chain);
+    h.update(scoped.menus.len().to_le_bytes());
+    for menu in &scoped.menus {
+        h.update(menu.id);
+    }
+    h.finalize().into()
+}
+
+/// One decision at a cut and what it sends.
+struct Made {
+    record: Value,
+    requests: Vec<OrderRequest>,
+    cash: Q,
+    at_ns: Q,
+    /// Seconds each stage took: no fact of the tape, so never in the record.
+    timing: Value,
+}
+
+fn ratio(q: &Q) -> String {
+    format_ratio(q)
+}
+
+/// The decision at the view's cut: a pure function of the view, the chain and the ledger. `None`
+/// where no pool is funded: there is nothing to decide with.
+fn decide_at(
+    view: &View,
+    compiler: &mut Compiler,
+    chain: [u8; 32],
+    ledger: &Ledger,
+    deadline_monotonic_ns: u64,
+) -> Result<Option<Made>, String> {
+    let cut = view.cut_u64();
+    let now = view.current_utc().ok_or("the view has no clock")?;
+    let at_ns = now.ticks_ns().to_q();
+    let bankroll = BankrollState::from_view(view, compiler, numeraire())?;
+    if bankroll.pools.is_empty() {
+        return Ok(None);
+    }
+    let cash = bankroll.total_liquid_numeraire()?.to_q();
+    let rate = ledger.rate(&cash, &at_ns)?;
+    let mut rates = BTreeMap::new();
+    for pool in &bankroll.pools {
+        rates.insert((pool.origin.clone(), pool.asset.clone()), rate.clone());
+    }
+    let t0 = Instant::now();
+    let scoped = Scoped::from_view(view, compiler, chain, &bankroll)?;
+    let t1 = Instant::now();
+    let menu = menu_digest(&scoped);
+    // The state model's conditional joint reads answer menus on the decision lane; none is on
+    // this tape yet, so the credal set holds no law and only `Γ` certifies.
+    let credal = CredalSet::vacuous();
+    let joint = assemble(&scoped, &bankroll, &credal, &rates)?;
+    let t2 = Instant::now();
+    let decision = decide(&joint)?;
+    let t3 = Instant::now();
+    let timing = json!({
+        "menus": (t1 - t0).as_secs_f64(),
+        "assemble": (t2 - t1).as_secs_f64(),
+        "decide": (t3 - t2).as_secs_f64(),
+        "columns": joint.columns.len(),
+        "scopes_kept": joint.problem.domain.scopes.len(),
+    });
+    let requests = requests(&joint, &decision, &bankroll, menu, chain, cut, deadline_monotonic_ns)?;
+    let record = record(&joint, &decision, &scoped, menu, chain, cut, &cash, &at_ns, &rate, &requests);
+    Ok(Some(Made {
+        record,
+        requests,
+        cash,
+        at_ns,
+        timing,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn requests(
+    joint: &Joint,
+    decision: &Decision,
+    bankroll: &BankrollState,
+    menu: [u8; 32],
+    chain: [u8; 32],
+    cut: u64,
+    deadline_monotonic_ns: u64,
+) -> Result<Vec<OrderRequest>, String> {
+    let (send, cancel) = orders(joint, decision)?;
+    let account = |origin: &str, asset: &Key| {
+        bankroll
+            .pools
+            .iter()
+            .find(|p| p.origin == origin && &p.asset == asset)
+            .map(|p| p.account.clone())
+    };
+    let id = |column: usize, leg: usize| {
+        let mut h = Sha256::new();
+        h.update(menu);
+        h.update(column.to_le_bytes());
+        h.update(leg.to_le_bytes());
+        let digest: [u8; 32] = h.finalize().into();
+        hex(&digest[..16])
+    };
+    let mut out = Vec::new();
+    for (column, leg_index, leg) in send {
+        out.push(OrderRequest {
+            client_order_id: id(column, leg_index),
+            origin: leg.origin.clone(),
+            account: account(&leg.origin, &leg.asset()?),
+            act: Act::Enter {
+                listing: Agreement::of(Name::of(&leg.listing.0, &leg.listing.1)),
+                intent: intent(&leg),
+                quantity: leg.quantity.clone(),
+                limit: leg.limit.clone(),
+                immediate: leg.mode.immediate(),
+                post_only: leg.mode.post_only,
+            },
+            deadline_monotonic_ns,
+            decision: Some(DecisionRef {
+                menu,
+                alternative: u64::try_from(column).map_err(|_| "column index")?,
+                chain,
+                cut,
+            }),
+        });
+    }
+    for (column, order) in cancel {
+        let working = &bankroll.working_orders[order];
+        out.push(OrderRequest {
+            client_order_id: id(column, usize::MAX),
+            origin: working.origin.clone(),
+            account: Some(working.account.clone()),
+            act: Act::Cancel {
+                client_order_id: working.client_order_id.clone(),
+            },
+            deadline_monotonic_ns,
+            decision: Some(DecisionRef {
+                menu,
+                alternative: u64::try_from(column).map_err(|_| "column index")?,
+                chain,
+                cut,
+            }),
+        });
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record(
+    joint: &Joint,
+    decision: &Decision,
+    scoped: &Scoped,
+    menu: [u8; 32],
+    chain: [u8; 32],
+    cut: u64,
+    cash: &Q,
+    at_ns: &Q,
+    rate: &Q,
+    requests: &[OrderRequest],
+) -> Value {
+    let tier = match decision.tier {
+        None => Value::Null,
+        Some(Tier::CertifiedSurplus) => json!("certified_surplus"),
+        Some(Tier::CredalGrowth) => json!("credal_growth"),
+    };
+    let mut columns = Vec::new();
+    for (c, (column, units)) in joint.columns.iter().zip(&decision.units).enumerate() {
+        if *units == column.hold {
+            continue;
+        }
+        let source = match &column.source {
+            Source::Menu { scope, alternative } => {
+                json!({"menu": hex(&scoped.menus[*scope].id), "alternative": alternative})
+            }
+            Source::Working { scope, order } => json!({"menu": hex(&scoped.menus[*scope].id), "working": order}),
+        };
+        columns.push(json!({
+            "column": c,
+            "kind": format!("{:?}", column.kind),
+            "source": source,
+            "units": ratio(units),
+            "hold": ratio(&column.hold),
+        }));
+    }
+    let refusals: BTreeMap<&String, &u64> = decision.refusals.iter().collect();
+    json!({
+        "cut": cut,
+        "chain": hex(&chain),
+        "menu": hex(&menu),
+        "at_ns": ratio(at_ns),
+        "cash": ratio(cash),
+        "rate_per_second": ratio(rate),
+        "tier": tier,
+        "chosen": decision.chosen.as_ref().map(|w| json!({"lower": ratio(&w.lower.lower), "upper": ratio(&w.upper)})),
+        "holding": decision.holding.as_ref().map(|w| json!({"lower": ratio(&w.lower.lower), "upper": ratio(&w.upper)})),
+        "precision": ratio(&joint.precision),
+        "scopes": scoped.menus.len(),
+        "columns_total": joint.columns.len(),
+        "credal_rows": joint.problem.domain.bounds.len(),
+        "generated": decision.generated,
+        "rounds": decision.rounds,
+        "acts": columns,
+        "orders": requests.iter().map(|r| r.client_order_id.clone()).collect::<Vec<_>>(),
+        "refusals": refusals,
+    })
+}
+
+/// The decision lane's request for one record.
+fn lane_request(cut: u64, record: &Value) -> Value {
+    json!({
+        "kind": "economic_decision",
+        "cut": cut,
+        "schema": ECONOMIC_INLINE_SCHEMA,
+        "decision": record,
+        "evidence_seqs": [],
+    })
+}
+
+fn options(args: &[String]) -> Result<BTreeMap<String, String>, String> {
+    let mut fields = BTreeMap::new();
+    let mut it = args.iter();
+    while let Some(flag) = it.next() {
+        let value = it.next().ok_or_else(|| format!("missing {flag} value"))?;
+        if fields.insert(flag.clone(), value.clone()).is_some() {
+            return Err(format!("{flag} given twice"));
+        }
+    }
+    Ok(fields)
+}
+
+fn path(fields: &mut BTreeMap<String, String>, name: &str) -> Result<PathBuf, String> {
+    fields
+        .remove(name)
+        .map(PathBuf::from)
+        .ok_or_else(|| format!("missing {name}\n{USAGE}"))
+}
+
+/// The view, from the tape, as it stands strictly before `target`, as a replica the ring can
+/// continue.
+fn rebuild(tape: &Path, target: u64) -> Result<Replica, String> {
+    let mut reader = TapeReader::open(tape).map_err(|e| format!("open tape: {e}"))?;
+    let blobs = reader.blob_store();
+    if target == 0 {
+        return Ok(Replica::new(Some(blobs)));
+    }
+    let mut fold = Intake::with_blob_store(blobs.clone());
+    while let Some(env) = reader.read_next().map_err(|e| format!("read tape: {e}"))? {
+        if env.seq.0 >= target {
+            break;
+        }
+        fold.take(&env);
+    }
+    let view = std::mem::replace(fold.view_mut(), View::new());
+    Ok(Replica::of(view, Some(blobs), target))
+}
+
+fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
+    let ring = path(&mut fields, "--ring")?;
+    let tape = path(&mut fields, "--tape")?;
+    let report = path(&mut fields, "--report")?;
+    if !fields.is_empty() {
+        return Err(format!("unknown arguments {:?}\n{USAGE}", fields.keys()));
+    }
+    let blobs = TapeReader::open(&tape).map_err(|e| format!("open tape: {e}"))?.blob_store();
+    let mut follower =
+        Follower::attach(&ring, Replica::new(Some(blobs))).map_err(|e| format!("ring: {e}"))?;
+    if follower.resumes_at() > 0 {
+        let replica = rebuild(&tape, follower.resumes_at())?;
+        follower.resume(replica);
+    }
+    let decisions = Submitter::decisions(&tape);
+    let orders = Submitter::new(&tape);
+    let mut out = BufWriter::new(
+        File::options()
+            .append(true)
+            .create(true)
+            .open(&report)
+            .map_err(|e| format!("{}: {e}", report.display()))?,
+    );
+    let mut compiler = Compiler::default();
+    let mut ledger = Ledger::default();
+    let mut chain: Option<[u8; 32]> = None;
+    // How long one decision took: no order outlives the time to make the next.
+    let mut took = Duration::from_secs(1);
+    loop {
+        // Catch up with everything published, then decide on where that leaves the view.
+        let mut moved = false;
+        loop {
+            match follower.poll().map_err(|s| format!("ring stopped: {s:?}"))? {
+                Followed::Step(applied) => {
+                    chain = Some(applied.chain);
+                    moved = true;
+                }
+                Followed::Gap { .. } => {
+                    let replica = rebuild(&tape, follower.resumes_at())?;
+                    follower.resume(replica);
+                    chain = None;
+                }
+                Followed::Level => break,
+            }
+        }
+        let Some(at_chain) = chain else {
+            // Nothing applied since the last rebuild: wait for the next step.
+            if let Followed::Step(applied) = follower.wait().map_err(|s| format!("ring stopped: {s:?}"))? {
+                chain = Some(applied.chain);
+            }
+            continue;
+        };
+        if !moved {
+            if let Followed::Step(applied) = follower.wait().map_err(|s| format!("ring stopped: {s:?}"))? {
+                chain = Some(applied.chain);
+            }
+            continue;
+        }
+        let started = Instant::now();
+        let deadline = tape::clock::now()
+            .monotonic_ns
+            .checked_add(u64::try_from(took.as_nanos()).map_err(|_| "decision time overflow")?)
+            .ok_or("the deadline does not fit the clock")?;
+        match decide_at(follower.view(), &mut compiler, at_chain, &ledger, deadline) {
+            Ok(None) => {}
+            Ok(Some(made)) => {
+                let request = lane_request(follower.view().cut_u64(), &made.record);
+                let recorded = decisions
+                    .send_within(request.to_string().as_bytes(), took)
+                    .map_err(|e| e.to_string());
+                let mut sent = Vec::new();
+                if recorded.is_ok() {
+                    for r in &made.requests {
+                        let mut bytes = Vec::new();
+                        r.encode(&mut bytes);
+                        sent.push(json!({
+                            "id": r.client_order_id,
+                            "reply": orders.send_within(&bytes, took).map_err(|e| e.to_string()),
+                        }));
+                    }
+                    ledger.note(&made.cash, &made.at_ns);
+                }
+                let line = json!({
+                    "decision": made.record,
+                    "recorded": recorded,
+                    "sent": sent,
+                    "timing": made.timing,
+                });
+                writeln!(out, "{line}").map_err(|e| e.to_string())?;
+            }
+            Err(reason) => {
+                writeln!(out, "{}", json!({"cut": follower.view().cut_u64(), "error": reason}))
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        out.flush().map_err(|e| e.to_string())?;
+        took = started.elapsed();
+    }
+}
+
+fn shadow(mut fields: BTreeMap<String, String>) -> Result<(), String> {
+    let tape = path(&mut fields, "--tape")?;
+    let report = path(&mut fields, "--report")?;
+    if !fields.is_empty() {
+        return Err(format!("unknown arguments {:?}\n{USAGE}", fields.keys()));
+    }
+    let mut reader = TapeReader::open(&tape).map_err(|e| format!("open tape: {e}"))?;
+    let mut fold = Intake::with_blob_store(reader.blob_store());
+    let mut out = BufWriter::new(File::create(&report).map_err(|e| format!("{}: {e}", report.display()))?);
+    let mut compiler = Compiler::default();
+    let mut ledger = Ledger::default();
+    // The next decision is due once the tape's clock has passed the last one's time plus what it
+    // took to make: as often as deciding allows, as it would have run live.
+    let mut due_ns = Q::zero();
+    let mut decided = 0u64;
+    let mut unfunded = 0u64;
+    while let Some(env) = reader.read_next().map_err(|e| format!("read tape: {e}"))? {
+        fold.take(&env);
+        let view = fold.view();
+        let Some(now) = view.current_utc() else {
+            continue;
+        };
+        let at = now.ticks_ns().to_q();
+        if at.compare(&due_ns) == exact::num::Cmp::Less {
+            continue;
+        }
+        let started = Instant::now();
+        let chain: [u8; 32] = Sha256::digest(env.seq.0.to_le_bytes()).into();
+        let line = match decide_at(view, &mut compiler, chain, &ledger, 0) {
+            Ok(None) => {
+                unfunded += 1;
+                None
+            }
+            Ok(Some(made)) => {
+                ledger.note(&made.cash, &made.at_ns);
+                decided += 1;
+                Some(json!({
+                    "decision": made.record,
+                    "seconds": started.elapsed().as_secs_f64(),
+                    "timing": made.timing,
+                }))
+            }
+            Err(reason) => Some(json!({"cut": view.cut_u64(), "error": reason})),
+        };
+        if let Some(line) = line {
+            writeln!(out, "{line}").map_err(|e| e.to_string())?;
+            out.flush().map_err(|e| e.to_string())?;
+        }
+        let took = Q::from_u64(
+            u64::try_from(started.elapsed().as_nanos()).map_err(|_| "decision time overflow")?,
+        );
+        due_ns = at.add(&took);
+    }
+    eprintln!("decide shadow: {decided} decisions, {unfunded} cuts with no funded pool");
+    Ok(())
+}
+
+fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
+    let tape = path(&mut fields, "--tape")?;
+    if !fields.is_empty() {
+        return Err(format!("unknown arguments {:?}\n{USAGE}", fields.keys()));
+    }
+    // Every recorded decision: its cut and its bytes.
+    let mut recorded: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+    let mut reader = TapeReader::open(&tape).map_err(|e| format!("open tape: {e}"))?;
+    while let Some(env) = reader.read_next().map_err(|e| format!("read tape: {e}"))? {
+        if let Record::EconomicDecision { cut, schema, payload } = &env.record {
+            if *schema == ECONOMIC_INLINE_SCHEMA {
+                recorded.insert(cut.0, payload.clone());
+            }
+        }
+    }
+    let mut reader = TapeReader::open(&tape).map_err(|e| format!("open tape: {e}"))?;
+    let mut fold = Intake::with_blob_store(reader.blob_store());
+    let mut compiler = Compiler::default();
+    let mut ledger = Ledger::default();
+    let mut checked = 0u64;
+    let mut pending = recorded.iter().peekable();
+    // The chain a decision cites is the bus's through its cut; replay holds the rest of the
+    // payload to the record and the chain to what was recorded.
+    while let Some(env) = reader.read_next().map_err(|e| format!("read tape: {e}"))? {
+        while let Some((cut, bytes)) = pending.peek() {
+            if **cut != env.seq.0 {
+                break;
+            }
+            let recorded: Value =
+                serde_json::from_slice(bytes).map_err(|e| format!("decision at {cut}: {e}"))?;
+            let chain = chain_of(&recorded)?;
+            let made = decide_at(fold.view(), &mut compiler, chain, &ledger, 0)?
+                .ok_or_else(|| format!("a decision was recorded at cut {cut} with no funded pool"))?;
+            if made.record != recorded {
+                return Err(format!("the decision recorded at cut {cut} differs from its replay"));
+            }
+            ledger.note(&made.cash, &made.at_ns);
+            checked += 1;
+            pending.next();
+        }
+        fold.take(&env);
+    }
+    if pending.peek().is_some() {
+        return Err("a recorded decision's cut lies past the tape".into());
+    }
+    println!("{}", json!({"replayed": checked}));
+    Ok(())
+}
+
+fn chain_of(record: &Value) -> Result<[u8; 32], String> {
+    let text = record
+        .get("chain")
+        .and_then(Value::as_str)
+        .ok_or("a decision record without its chain")?;
+    if text.len() != 64 {
+        return Err("a chain is 32 bytes".into());
+    }
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).map_err(|e| e.to_string())?;
+    }
+    Ok(out)
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let result = match args.split_first() {
+        Some((mode, rest)) => match options(rest) {
+            Ok(fields) => match mode.as_str() {
+                "live" => live(fields),
+                "shadow" => shadow(fields),
+                "replay" => replay(fields),
+                other => Err(format!("{other:?} is not a mode\n{USAGE}")),
+            },
+            Err(reason) => Err(reason),
+        },
+        None => Err(USAGE.to_owned()),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(reason) => {
+            eprintln!("decide: {reason}");
+            ExitCode::FAILURE
+        }
+    }
+}

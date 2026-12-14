@@ -98,8 +98,10 @@ pub struct Decision {
     pub tier: Option<Tier>,
     /// Units of every column the decision takes (holding's where it holds).
     pub units: Vec<Q>,
-    pub chosen: WorstCase,
-    pub holding: WorstCase,
+    /// The worst cases of what is taken and of holding; `None` where the cut offers no act at
+    /// all, so holding is all there is and nothing is compared.
+    pub chosen: Option<WorstCase>,
+    pub holding: Option<WorstCase>,
     /// Joint worlds generated for the search, and its rounds.
     pub generated: usize,
     pub rounds: usize,
@@ -1065,20 +1067,20 @@ fn floor_units(x: &Q) -> Q {
 /// with no credal laws names a certified surplus.
 pub fn decide(joint: &Joint) -> Result<Decision, String> {
     let domain = &joint.problem.domain;
-    let (r, terms) = resolution(domain, &joint.hold, &joint.precision)?;
-    let (holding, generated) =
-        worst_case(domain, &joint.hold, &[], terms, r).map_err(|e| e.to_string())?;
-    if joint.columns.is_empty() {
+    if joint.columns.is_empty() || domain.scopes.is_empty() {
         return Ok(Decision {
             tier: None,
             units: joint.hold.clone(),
-            chosen: holding.clone(),
-            holding,
-            generated: generated.len(),
+            chosen: None,
+            holding: None,
+            generated: 0,
             rounds: 0,
             refusals: joint.refusals.clone(),
         });
     }
+    let (r, terms) = resolution(domain, &joint.hold, &joint.precision)?;
+    let (holding, generated) =
+        worst_case(domain, &joint.hold, &[], terms, r).map_err(|e| e.to_string())?;
     let solution = solve(
         &joint.problem,
         &joint.hold,
@@ -1093,8 +1095,8 @@ pub fn decide(joint: &Joint) -> Result<Decision, String> {
         return Ok(Decision {
             tier: None,
             units,
-            chosen: holding.clone(),
-            holding,
+            chosen: Some(holding.clone()),
+            holding: Some(holding),
             generated: solution.generated.len(),
             rounds: solution.rounds,
             refusals: joint.refusals.clone(),
@@ -1126,8 +1128,8 @@ pub fn decide(joint: &Joint) -> Result<Decision, String> {
     Ok(Decision {
         tier,
         units: if acts { units } else { joint.hold.clone() },
-        chosen,
-        holding,
+        chosen: Some(chosen),
+        holding: Some(holding),
         generated: solution.generated.len(),
         rounds: solution.rounds,
         refusals: joint.refusals.clone(),
