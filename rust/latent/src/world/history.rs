@@ -4,7 +4,7 @@
 //! by the order of unrelated events in a batch.
 use crate::{
     encode,
-    number::{count, count_of, float_of, float_of_usize, integer, rational, since},
+    number::{count_of, float_of, float_of_usize, integer, rational, since, NUMBER},
     Subject,
 };
 use exact::{
@@ -180,8 +180,12 @@ pub(super) struct Neighbor {
     /// Whether the listing's own declaration links it, or recall found it.
     pub(super) declared: bool,
     pub(super) latest: Features,
-    /// How long before the observation the subject last moved, as [`count`] of nanoseconds.
-    pub(super) age: f32,
+    /// How long before the observation the subject last moved, by the recording's wall stamps, as a
+    /// signed interval of nanoseconds ([`integer`]). The history advances in cut order, so a
+    /// neighbour's state never comes from after the observation; a receipt's stamp need not rise
+    /// with its cut, though, so the interval is negative where the tape stamps the neighbour's last
+    /// move after the observation.
+    pub(super) age: [f32; NUMBER],
 }
 // classified(measured_machine): fixed book-touch feature vector width (36 slots in History::observe)
 pub(super) const TOUCH: usize = 36;
@@ -859,26 +863,23 @@ impl History {
                 audit,
             )?
         };
-        let neighbor = |row: usize, declared: bool| -> Result<Neighbor, String> {
+        let observed = Mag::from_u64(at.wall_ns);
+        let neighbor = |row: usize, declared: bool| -> Neighbor {
             let t = &self.tracks[row];
-            let since = at
-                .wall_ns
-                .checked_sub(t.wall)
-                .ok_or("a neighbour moved after the observation")?;
-            Ok(Neighbor {
+            Neighbor {
                 kind: t.kind,
                 code: self.memory.code(row).copied(),
                 declared,
                 latest: t.latest,
-                age: count(&Mag::from_u64(since)),
-            })
+                age: integer(&since(&observed, &Mag::from_u64(t.wall))),
+            }
         };
         let mut neighbors: Vec<Neighbor> = Vec::new();
         for &row in &declared_rows {
-            neighbors.push(neighbor(row, true)?);
+            neighbors.push(neighbor(row, true));
         }
         for row in recalled {
-            neighbors.push(neighbor(row, false)?);
+            neighbors.push(neighbor(row, false));
         }
         Ok(Observation {
             cut,

@@ -2,7 +2,7 @@ use super::history::{Neighbor, Text, F, TOUCH};
 use super::memory::{Code, Recall, Weights, CODE};
 use crate::subject::SUBJECT_KINDS;
 use super::{Award, Estimate, Measure, Native, Observation, Query, MEASURES, QUERY};
-use crate::number::{count, count_of, float_of_usize, index_of, rational};
+use crate::number::{count, count_of, float_of_usize, index_of, rational, NUMBER};
 use burn::{
     module::{Module, Param},
     nn::{LayerNorm, LayerNormConfig, Linear, LinearConfig},
@@ -66,10 +66,19 @@ impl Default for Architecture {
         }
     }
 }
-// classified(measured_machine): a neighbour's context is its age, its declared-link flag and its coded flag
-/// A neighbour's context beside its features: how long since it moved, whether the listing's
-/// declaration links it, and whether it has a text code.
-const NEIGHBOR_CONTEXT: usize = 3;
+// classified(measured_machine): a neighbour's two flags: whether a declaration links it, whether it has a text code
+/// A neighbour's flags beside its age: whether the listing's declaration links it, and whether it
+/// has a text code.
+const NEIGHBOR_FLAGS: usize = 2;
+/// A neighbour's context beside its features: its signed age, then its flags.
+const NEIGHBOR_CONTEXT: usize = NUMBER + NEIGHBOR_FLAGS;
+fn context_of(m: &Neighbor) -> [f32; NEIGHBOR_CONTEXT] {
+    let mut context = [0.; NEIGHBOR_CONTEXT];
+    let (age, flags) = context.split_at_mut(NUMBER);
+    age.copy_from_slice(&m.age);
+    flags.copy_from_slice(&[f32::from(m.declared), f32::from(m.code.is_some())]);
+    context
+}
 pub(super) fn softplus<const D: usize>(x: Tensor<D>) -> Tensor<D> {
     x.clone().clamp_min(0.) + x.abs().neg().exp().log1p()
 }
@@ -546,11 +555,7 @@ impl World {
             TensorData::new(all.iter().map(|(_, m)| index_of(m.kind)).collect(), [count]),
             &device,
         );
-        let context = matrix(
-            all.iter()
-                .map(|(_, m)| [m.age, f32::from(m.declared), f32::from(m.code.is_some())]),
-            &device,
-        );
+        let context = matrix(all.iter().map(|(_, m)| context_of(m)), &device);
         let tokens = projected
             + self.code_token.forward(codes)
             + self.neighbor_kind.val().select(0, kinds)
