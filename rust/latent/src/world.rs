@@ -14,7 +14,7 @@ use exact::num::{Mag, Q};
 use exact::schema::Side;
 pub use history::{value, History, Learned, Observation, Text};
 pub use memory::Recall;
-pub use network::Architecture;
+pub use network::{Architecture, Coder};
 pub use reading::processor::Processor;
 use std::sync::Arc;
 pub use train::{Example, Trainer, TrainingStats};
@@ -352,6 +352,7 @@ mod tests {
             reference_scale: None,
             latest: Arc::new([0.; F]),
             neighbors: Arc::new(Vec::new()),
+            statements: Vec::new(),
             declaration: Arc::new([0.; F]),
             variance: Arc::new([0.; F]),
             filtered: Arc::new(Vec::new()),

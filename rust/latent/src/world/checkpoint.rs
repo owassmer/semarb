@@ -103,6 +103,7 @@ impl Trainer {
                 &self.lineage.architecture.blocks.to_le_bytes(),
                 &self.lineage.architecture.scales.to_le_bytes(),
                 &self.lineage.architecture.neighbors.to_le_bytes(),
+                &self.lineage.architecture.probes.to_le_bytes(),
                 &self.lineage.architecture.recall.to_le_bytes(),
                 &self.lineage.tokenizer,
                 &self.lineage.config,
@@ -161,6 +162,7 @@ impl Trainer {
             blocks: usize::from_le_bytes(read(&mut f, &mut h)?),
             scales: usize::from_le_bytes(read(&mut f, &mut h)?),
             neighbors: usize::from_le_bytes(read(&mut f, &mut h)?),
+            probes: usize::from_le_bytes(read(&mut f, &mut h)?),
             recall: usize::from_le_bytes(read(&mut f, &mut h)?),
         };
         let mut trainer = Self::new(reader, device, architecture)?;

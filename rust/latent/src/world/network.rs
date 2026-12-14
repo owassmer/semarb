@@ -1,5 +1,5 @@
-use super::history::{Neighbor, F, TOUCH};
-use super::memory::Recall;
+use super::history::{Neighbor, Text, F, TOUCH};
+use super::memory::{Code, Recall, Weights, CODE};
 use crate::subject::SUBJECT_KINDS;
 use super::{Award, Estimate, Measure, Native, Observation, Query, MEASURES, QUERY};
 use crate::number::{count, count_of, float_of_usize, index_of, rational};
@@ -28,6 +28,8 @@ pub struct Architecture {
     pub scales: usize,
     /// How many subjects recall finds for one observation, beside its declared links.
     pub neighbors: usize,
+    /// How many inverted-file lists one recall reads (`NEIGHBORHOOD.md`).
+    pub probes: usize,
     /// Width of the recall key and query (`NEIGHBORHOOD.md`).
     pub recall: usize,
 }
@@ -38,6 +40,7 @@ impl Architecture {
             || self.width == 0
             || self.scales == 0
             || self.recall == 0
+            || self.probes == 0
             || !self.width.is_multiple_of(self.heads)
             || self
                 .width
@@ -58,19 +61,24 @@ impl Default for Architecture {
             blocks: 4,
             scales: 3,
             neighbors: 64,
+            probes: 8,
             recall: 32,
         }
     }
 }
 /// A neighbour's context beside its features: how long since it moved, and whether the listing's
 /// declaration links it.
-// classified(measured_machine): a neighbour's context is its age and its declared-link flag
-const NEIGHBOR_CONTEXT: usize = 2;
+// classified(measured_machine): a neighbour's context is its age, its declared-link flag and its coded flag
+const NEIGHBOR_CONTEXT: usize = 3;
 pub(super) fn softplus<const D: usize>(x: Tensor<D>) -> Tensor<D> {
     x.clone().clamp_min(0.) + x.abs().neg().exp().log1p()
 }
 fn linear(input: usize, output: usize, device: &Device) -> Linear {
     LinearConfig::new(input, output).init(device)
+}
+/// A map with no offset, so an input that is absent (zero) contributes nothing.
+fn proportional(input: usize, output: usize, device: &Device) -> Linear {
+    LinearConfig::new(input, output).with_bias(false).init(device)
 }
 fn norm(width: usize, device: &Device) -> LayerNorm {
     LayerNormConfig::new(width).init(device)
@@ -140,6 +148,130 @@ impl Block {
             + self
                 .contract
                 .forward(gelu(self.expand.forward(self.second.forward(y))))
+    }
+}
+/// One pooled reader vector per group of texts `[groups, HIDDEN]`: each distinct text pooled by
+/// learned attention over its tokens, a group's texts averaged, an empty group zero. Deduplicate
+/// identical sources/passages inside this forward, batching
+/// single-window texts together and using exact streaming log-sum-exp pooling
+/// across `MAX_LEN` windows for multi-window documents so activation memory
+/// stays bounded without ever truncating tokens.
+fn pool_texts(reader: &Reader, pool: &Linear, groups: &[&[Text]], device: &Device) -> Result<Tensor<2>, String> {
+    let device = device.clone();
+    let mut index = BTreeMap::<[u8; 32], usize>::new();
+    let mut unique_tokens = Vec::<&[u32]>::new();
+    for group in groups {
+        for text in group.iter() {
+            if text.tokens.is_empty() {
+                continue;
+            }
+            if let std::collections::btree_map::Entry::Vacant(entry) = index.entry(text.key) {
+                entry.insert(unique_tokens.len());
+                unique_tokens.push(text.tokens.as_slice());
+            }
+        }
+    }
+    let mut pooled: Vec<Option<Tensor<2>>> = vec![None; unique_tokens.len()];
+    let mut short_slots = Vec::new();
+    let mut short_slices = Vec::new();
+    for (slot, &slice) in unique_tokens.iter().enumerate() {
+        if slice.len() <= MAX_LEN {
+            short_slots.push(slot);
+            short_slices.push(slice);
+        } else {
+            // Exact streaming log-sum-exp attention pooling across MAX_LEN windows:
+            // numerically identical to softmax(pool(H)) @ H without concatenating
+            // [N_total, HIDDEN].
+            let mut win_max = Vec::new();
+            let mut win_z = Vec::new();
+            let mut win_v = Vec::new();
+            for chunk in slice.chunks(MAX_LEN) {
+                let states = reader.states(chunk)?;
+                let logits = pool.forward(states.clone());
+                let m = logits.clone().max();
+                let w = (logits - m.clone().unsqueeze::<2>()).exp();
+                let z = w.clone().sum();
+                let v = w.transpose().matmul(states);
+                win_max.push(m);
+                win_z.push(z);
+                win_v.push(v);
+            }
+            let global_max = Tensor::cat(win_max.clone(), 0).max();
+            let mut total_z: Option<Tensor<1>> = None;
+            let mut total_v: Option<Tensor<2>> = None;
+            for ((m, z), v) in win_max.into_iter().zip(win_z).zip(win_v) {
+                let scale = (m - global_max.clone()).exp();
+                let sz = z * scale.clone();
+                let sv = v * scale.unsqueeze::<2>();
+                total_z = Some(match total_z {
+                    Some(acc) => acc + sz,
+                    None => sz,
+                });
+                total_v = Some(match total_v {
+                    Some(acc) => acc + sv,
+                    None => sv,
+                });
+            }
+            let doc = total_v.ok_or("empty multi-window document")?
+                / total_z
+                    .ok_or("empty multi-window normalizer")?
+                    .unsqueeze::<2>();
+            pooled[slot] = Some(doc);
+        }
+    }
+    if !short_slices.is_empty() {
+        let encoded = reader.states_batch(&short_slices)?;
+        for (slot, states) in short_slots.into_iter().zip(encoded) {
+            let attention = softmax(pool.forward(states.clone()), 0);
+            pooled[slot] = Some(attention.transpose().matmul(states));
+        }
+    }
+    let mut vectors = Vec::with_capacity(groups.len());
+    for group in groups {
+        let mut docs = Vec::new();
+        for text in group.iter() {
+            if text.tokens.is_empty() {
+                continue;
+            }
+            let slot = index[&text.key];
+            docs.push(
+                pooled[slot]
+                    .as_ref()
+                    .ok_or("missing pooled document vector")?
+                    .clone(),
+            );
+        }
+        vectors.push(if docs.is_empty() {
+            Tensor::zeros([1, HIDDEN], &device)
+        } else if docs.len() == 1 {
+            docs.pop().ok_or("missing single document vector")?
+        } else {
+            Tensor::cat(docs, 0).mean_dim(0)
+        });
+    }
+    Ok(Tensor::cat(vectors, 0))
+}
+
+/// What codes a subject's statements: the reader, its pooling and the code map, copied from one
+/// checkpoint's weights (`NEIGHBORHOOD.md`).
+#[derive(Clone)]
+pub struct Coder {
+    reader: Reader,
+    pool: Linear,
+    text_code: Linear,
+    device: Device,
+}
+impl Coder {
+    /// Each group's text code.
+    pub(super) fn codes(&self, groups: &[&[Text]]) -> Result<Vec<Code>, String> {
+        let codes = floats(
+            self.text_code
+                .forward(pool_texts(&self.reader, &self.pool, groups, &self.device)?),
+        )?;
+        codes
+            .chunks_exact(CODE)
+            .map(|c| c.try_into().map_err(|_| "code of the wrong width".to_owned()))
+            .collect()
     }
 }
 /// Cross-attention from a row's own tokens to the tokens of the subjects bearing on it
@@ -228,6 +360,12 @@ pub(super) struct World {
     null_neighbor: Param<Tensor<2>>,
     recall_key: Vec<Linear>,
     recall_query: Linear,
+    /// The text code of a subject's statements (`NEIGHBORHOOD.md`), its token in a neighbour, and
+    /// the text parts of the recall key (per kind) and query.
+    text_code: Linear,
+    code_token: Linear,
+    recall_key_text: Vec<Linear>,
+    recall_query_text: Linear,
     cross: Cross,
     touch: Linear,
     blocks: Vec<Block>,
@@ -264,6 +402,10 @@ impl World {
             null_neighbor: Param::from_tensor(Tensor::zeros([1, width], d)),
             recall_key: (0..SUBJECT_KINDS).map(|_| linear(F, a.recall, d)).collect(),
             recall_query: linear(F, a.recall, d),
+            text_code: proportional(HIDDEN, CODE, d),
+            code_token: proportional(CODE, width, d),
+            recall_key_text: (0..SUBJECT_KINDS).map(|_| proportional(CODE, a.recall, d)).collect(),
+            recall_query_text: proportional(CODE, a.recall, d),
             cross: Cross::new(d, a),
             touch: linear(TOUCH, width, d),
             blocks: (0..a.blocks).map(|_| Block::new(d, a)).collect(),
@@ -288,104 +430,9 @@ impl World {
     fn device(&self) -> Device {
         self.text.weight.val().device()
     }
-    /// Deduplicate identical sources/passages inside this forward, batching
-    /// single-window texts together and using exact streaming log-sum-exp pooling
-    /// across `MAX_LEN` windows for multi-window documents so activation memory
-    /// stays bounded without ever truncating tokens.
     fn language(&self, rows: &[&Observation]) -> Result<Tensor<2>, String> {
-        let device = self.device();
-        let mut index = BTreeMap::<[u8; 32], usize>::new();
-        let mut unique_tokens = Vec::<&[u32]>::new();
-        for row in rows {
-            for text in &row.sources {
-                if text.tokens.is_empty() {
-                    continue;
-                }
-                if let std::collections::btree_map::Entry::Vacant(entry) = index.entry(text.key) {
-                    entry.insert(unique_tokens.len());
-                    unique_tokens.push(text.tokens.as_slice());
-                }
-            }
-        }
-        let mut pooled: Vec<Option<Tensor<2>>> = vec![None; unique_tokens.len()];
-        let mut short_slots = Vec::new();
-        let mut short_slices = Vec::new();
-        for (slot, &slice) in unique_tokens.iter().enumerate() {
-            if slice.len() <= MAX_LEN {
-                short_slots.push(slot);
-                short_slices.push(slice);
-            } else {
-                // Exact streaming log-sum-exp attention pooling across MAX_LEN windows:
-                // numerically identical to softmax(pool(H)) @ H without concatenating
-                // [N_total, HIDDEN].
-                let mut win_max = Vec::new();
-                let mut win_z = Vec::new();
-                let mut win_v = Vec::new();
-                for chunk in slice.chunks(MAX_LEN) {
-                    let states = self.reader.states(chunk)?;
-                    let logits = self.pool.forward(states.clone());
-                    let m = logits.clone().max();
-                    let w = (logits - m.clone().unsqueeze::<2>()).exp();
-                    let z = w.clone().sum();
-                    let v = w.transpose().matmul(states);
-                    win_max.push(m);
-                    win_z.push(z);
-                    win_v.push(v);
-                }
-                let global_max = Tensor::cat(win_max.clone(), 0).max();
-                let mut total_z: Option<Tensor<1>> = None;
-                let mut total_v: Option<Tensor<2>> = None;
-                for ((m, z), v) in win_max.into_iter().zip(win_z).zip(win_v) {
-                    let scale = (m - global_max.clone()).exp();
-                    let sz = z * scale.clone();
-                    let sv = v * scale.unsqueeze::<2>();
-                    total_z = Some(match total_z {
-                        Some(acc) => acc + sz,
-                        None => sz,
-                    });
-                    total_v = Some(match total_v {
-                        Some(acc) => acc + sv,
-                        None => sv,
-                    });
-                }
-                let doc = total_v.ok_or("empty multi-window document")?
-                    / total_z
-                        .ok_or("empty multi-window normalizer")?
-                        .unsqueeze::<2>();
-                pooled[slot] = Some(doc);
-            }
-        }
-        if !short_slices.is_empty() {
-            let encoded = self.reader.states_batch(&short_slices)?;
-            for (slot, states) in short_slots.into_iter().zip(encoded) {
-                let attention = softmax(self.pool.forward(states.clone()), 0);
-                pooled[slot] = Some(attention.transpose().matmul(states));
-            }
-        }
-        let mut vectors = Vec::with_capacity(rows.len());
-        for row in rows {
-            let mut docs = Vec::new();
-            for text in &row.sources {
-                if text.tokens.is_empty() {
-                    continue;
-                }
-                let slot = index[&text.key];
-                docs.push(
-                    pooled[slot]
-                        .as_ref()
-                        .ok_or("missing pooled document vector")?
-                        .clone(),
-                );
-            }
-            vectors.push(if docs.is_empty() {
-                Tensor::zeros([1, HIDDEN], &device)
-            } else if docs.len() == 1 {
-                docs.pop().ok_or("missing single document vector")?
-            } else {
-                Tensor::cat(docs, 0).mean_dim(0)
-            });
-        }
-        Ok(self.text.forward(Tensor::cat(vectors, 0)))
+        let groups: Vec<&[Text]> = rows.iter().map(|r| r.sources.as_slice()).collect();
+        Ok(self.text.forward(pool_texts(&self.reader, &self.pool, &groups, &self.device())?))
     }
     /// Keyed structural, learned-filter, book and text tokens. All public heads
     /// share this representation; intervention inputs enter later.
@@ -444,6 +491,27 @@ impl World {
         }
         let count = all.len();
         let features = matrix(all.iter().map(|(_, m)| m.latest), &device);
+        // Each coded neighbour's text code; an uncoded neighbour's row stays zero and its coded flag
+        // says so.
+        let coded: Vec<(i64, Code)> = all
+            .iter()
+            .enumerate()
+            .filter_map(|(j, (_, m))| m.code.map(|c| (index_of(j), c)))
+            .collect();
+        let mut codes = Tensor::<2>::zeros([count, CODE], &device);
+        if !coded.is_empty() {
+            let len = coded.len();
+            let at = Tensor::<1, Int>::from_data(
+                TensorData::new(coded.iter().map(|(j, _)| *j).collect(), [len]),
+                &device,
+            );
+            codes = codes.select_assign(
+                0,
+                at,
+                matrix(coded.iter().map(|(_, c)| *c), &device),
+                IndexingUpdateOp::Assign,
+            );
+        }
         let mut projected = Tensor::<2>::zeros([count, width], &device);
         let mut keys = Tensor::<2>::zeros([count, dims], &device);
         for kind in 0..SUBJECT_KINDS {
@@ -465,22 +533,37 @@ impl World {
                 self.neighbor_features[kind].forward(own.clone()),
                 IndexingUpdateOp::Assign,
             );
-            keys = keys.select_assign(0, at, self.recall_key[kind].forward(own), IndexingUpdateOp::Assign);
+            let text = codes.clone().select(0, at.clone());
+            keys = keys.select_assign(
+                0,
+                at,
+                self.recall_key[kind].forward(own) + self.recall_key_text[kind].forward(text),
+                IndexingUpdateOp::Assign,
+            );
         }
         let kinds = Tensor::<1, Int>::from_data(
             TensorData::new(all.iter().map(|(_, m)| index_of(m.kind)).collect(), [count]),
             &device,
         );
         let context = matrix(
-            all.iter().map(|(_, m)| [m.age, f32::from(m.declared)]),
+            all.iter()
+                .map(|(_, m)| [m.age, f32::from(m.declared), f32::from(m.code.is_some())]),
             &device,
         );
         let tokens = projected
+            + self.code_token.forward(codes)
             + self.neighbor_kind.val().select(0, kinds)
             + self.neighbor_context.forward(context);
+        // The row's own code, read from its own statements through this forward, so the reader and
+        // the code map learn from the attention they key.
+        let statements: Vec<&[Text]> = rows.iter().map(|o| o.statements.as_slice()).collect();
+        let own = self
+            .text_code
+            .forward(pool_texts(&self.reader, &self.pool, &statements, &device)?);
         let queries = self
             .recall_query
-            .forward(matrix(rows.iter().map(|o| *o.latest), &device));
+            .forward(matrix(rows.iter().map(|o| *o.latest), &device))
+            + self.recall_query_text.forward(own);
         let owner = Tensor::<1, Int>::from_data(
             TensorData::new(all.iter().map(|(i, _)| index_of(*i)).collect(), [count]),
             &device,
@@ -497,17 +580,32 @@ impl World {
         Ok((tokens, scored + unseen))
     }
     /// The recall maps as they stand, for the history's memory (`NEIGHBORHOOD.md`).
-    pub fn recall(&self, neighbors: usize) -> Result<Recall, String> {
-        let map = |l: &Linear| -> Result<(Vec<f32>, Vec<f32>), String> {
-            let bias = l.bias.as_ref().ok_or("recall map without a bias")?;
-            Ok((floats(l.weight.val())?, floats(bias.val())?))
+    pub fn recall(&self, neighbors: usize, probes: usize) -> Result<Recall, String> {
+        let map = |l: &Linear| -> Result<Weights, String> {
+            let bias = match &l.bias {
+                Some(bias) => Some(floats(bias.val())?),
+                None => None,
+            };
+            Ok((floats(l.weight.val())?, bias))
         };
         Recall::new(
             neighbors,
+            probes,
             self.recall_query.weight.val().dims()[1],
             self.recall_key.iter().map(map).collect::<Result<_, _>>()?,
+            self.recall_key_text.iter().map(map).collect::<Result<_, _>>()?,
             map(&self.recall_query)?,
+            map(&self.recall_query_text)?,
         )
+    }
+    /// The reader, its pooling and the code map as they stand, for the history to code subjects.
+    pub fn coder(&self) -> Coder {
+        Coder {
+            reader: self.reader.clone(),
+            pool: self.pool.clone(),
+            text_code: self.text_code.clone(),
+            device: self.device(),
+        }
     }
     pub fn state(&self, rows: &[&Observation]) -> Result<Tensor<2>, String> {
         if rows.is_empty() {

@@ -8,9 +8,9 @@ use crate::{
     Subject,
 };
 use exact::{
-    name::Agreement,
+    name::{Agreement, Source},
     num::{Mag, Q},
-    schema::{BookLevel, ParamValue, SourceVersion},
+    schema::{BookLevel, Digest, ParamValue, SourceVersion},
 };
 use reading::{
     archive::Prior,
@@ -18,7 +18,8 @@ use reading::{
     processor::Processor,
     source_text::{PassageText, SourceText},
 };
-use super::memory::Recall;
+use super::memory::{Code, Recall};
+use super::network::Coder;
 use sha2::{Digest as _, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -85,6 +86,8 @@ fn vector(row: encode::Encoded) -> Features {
 pub struct Learned {
     pub rates: Vec<f32>,
     pub recall: Recall,
+    /// Codes the statements of each newly tracked subject, before any recall reads it.
+    pub coder: Arc<Coder>,
 }
 
 struct Track {
@@ -111,6 +114,10 @@ pub struct History {
     tracks: BTreeMap<Vec<u8>, Track>,
     tracked: u64,
     memory: super::memory::Memory,
+    coder: Option<Arc<Coder>>,
+    /// Subjects first tracked since the last coding, in that order, whose statements the tape may
+    /// state: listings and governing sources.
+    uncoded: Vec<Subject>,
     last_scale: BTreeMap<Key, f32>,
     reported_by_quantity: BTreeMap<Key, BTreeSet<Vec<u8>>>,
     sources: BTreeMap<[u8; 32], Weak<Vec<u32>>>,
@@ -144,6 +151,8 @@ pub struct Observation {
     pub(super) latest: Arc<Features>,
     /// Every subject bearing on this observation, each its own token (`NEIGHBORHOOD.md`).
     pub(super) neighbors: Arc<Vec<Neighbor>>,
+    /// The listing's own statements (its declared texts), which code the row's recall query.
+    pub(super) statements: Vec<Text>,
     pub(super) declaration: Arc<Features>,
     pub(super) variance: Arc<Features>,
     pub(super) filtered: Arc<Vec<Features>>,
@@ -152,11 +161,17 @@ pub struct Observation {
     pub(super) own: Arc<Features>,
     pub(super) touch: [f32; TOUCH],
 }
+/// How many subjects' statements go to the reader in one coding pass.
+// classified(measured_machine): subjects coded per reader forward
+const CODING_BATCH: usize = 256;
+
 /// One subject bearing on an observation, as it stood at the observation's cut.
 #[derive(Clone)]
 pub(super) struct Neighbor {
     /// [`Subject::kind`]: the network embeds it and projects the features through its own map.
     pub(super) kind: usize,
+    /// Its text code, when the tape states text about it.
+    pub(super) code: Option<Code>,
     /// Whether the listing's own declaration links it, or recall found it.
     pub(super) declared: bool,
     pub(super) latest: Features,
@@ -206,6 +221,15 @@ impl History {
         history.set_learned(learned)?;
         Ok(history)
     }
+    /// A history with filter rates and no recall: for the filter's own controls, which need no model.
+    #[cfg(test)]
+    pub(super) fn with_rates(rates: Vec<f32>) -> Result<Self, String> {
+        Self::check_rates(&rates)?;
+        Ok(Self {
+            rates,
+            ..Self::default()
+        })
+    }
     pub fn with_blobs(
         learned: Learned,
         load: impl Fn(&[u8; 32]) -> Result<Vec<u8>, String> + Send + 'static,
@@ -229,12 +253,17 @@ impl History {
     /// and at every start: the positive continuous-time decay rates (in s^-1) from its `log_rates`,
     /// and its recall maps, under which every tracked subject is rekeyed.
     pub fn set_learned(&mut self, learned: Learned) -> Result<(), String> {
-        let Learned { rates, recall } = learned;
+        let Learned {
+            rates,
+            recall,
+            coder,
+        } = learned;
         if !self.rates.is_empty() && rates.len() != self.rates.len() {
             return Err("filter scale count changed".into());
         }
         Self::check_rates(&rates)?;
         self.rates = rates;
+        self.coder = Some(coder);
         self.set_recall(recall)
     }
     pub fn next(&self) -> u64 {
@@ -245,11 +274,13 @@ impl History {
         let prior = self.prior.take();
         let rates = std::mem::take(&mut self.rates);
         let maps = self.memory.maps().cloned();
+        let coder = self.coder.take();
         *self = Self {
             next,
             loader,
             prior,
             rates,
+            coder,
             ..Self::default()
         };
         if let Some(maps) = maps {
@@ -259,14 +290,107 @@ impl History {
     }
     /// Rekey every tracked subject under `recall`, in the order the subjects were first tracked.
     fn set_recall(&mut self, recall: Recall) -> Result<(), String> {
+        let codes = self.memory.codes();
         let mut tracked: Vec<(&Vec<u8>, &Track)> = self.tracks.iter().collect();
         tracked.sort_by_key(|(_, t)| t.order);
         self.memory.refresh(
             recall,
             tracked
                 .into_iter()
-                .map(|(key, t)| (key.as_slice(), t.kind, &t.latest)),
+                .map(|(key, t)| (key.as_slice(), t.kind, &t.latest, codes.get(key).copied())),
         )
+    }
+    /// Code every subject first tracked since the last coding, from its own statements, before any
+    /// recall reads the memory. Subjects the tape states no text about keep no code.
+    fn code_uncoded(&mut self, view: &View, processor: &Processor) -> Result<(), String> {
+        if self.uncoded.is_empty() {
+            return Ok(());
+        }
+        let coder = Arc::clone(self.coder.as_ref().ok_or("subjects to code, and no coder")?);
+        let uncoded = std::mem::take(&mut self.uncoded);
+        let mut stated: Vec<(Vec<u8>, Vec<Text>)> = Vec::new();
+        for subject in &uncoded {
+            let texts = self.statements(view, subject, processor)?;
+            if !texts.is_empty() {
+                stated.push((subject.key(), texts));
+            }
+        }
+        for batch in stated.chunks(CODING_BATCH) {
+            let groups: Vec<&[Text]> = batch.iter().map(|(_, t)| t.as_slice()).collect();
+            let codes = coder.codes(&groups)?;
+            for ((key, _), code) in batch.iter().zip(codes) {
+                self.memory.set_code(key, code)?;
+            }
+        }
+        Ok(())
+    }
+    /// What the tape states about `subject` in text: a listing's declared texts, a governing
+    /// source's document as its lineage holds it at this cut.
+    fn statements(&mut self, view: &View, subject: &Subject, processor: &Processor) -> Result<Vec<Text>, String> {
+        match subject {
+            Subject::Agreement(agreement) => {
+                let Some(listing) = view.listing(agreement) else {
+                    return Ok(Vec::new());
+                };
+                let mut texts = Vec::new();
+                for p in &listing.params {
+                    if let ParamValue::Inline { source, text } = &p.value {
+                        texts.push(self.inline(source, text.bytes(), processor)?);
+                    }
+                }
+                Ok(texts)
+            }
+            Subject::Source(source) => {
+                let Some(record) = view
+                    .source_lineage(source)
+                    .filter(|lineage| !lineage.has_conflict())
+                    .and_then(|lineage| lineage.active())
+                else {
+                    return Ok(Vec::new());
+                };
+                let bytes: Arc<[u8]> = if let Some(body) = &record.body {
+                    Arc::from(body.bytes())
+                } else if record.body_stored {
+                    let load = self.loader.as_ref().ok_or("stored source requires blob reader")?;
+                    let digest = record
+                        .version
+                        .digest
+                        .bytes()
+                        .try_into()
+                        .map_err(|_| "source digest length")?;
+                    Arc::from(load(digest)?)
+                } else {
+                    return Ok(Vec::new());
+                };
+                let doc = Document::of(record.version.clone(), bytes)
+                    .map_err(|e| format!("source digest: {e:?}"))?;
+                Ok(vec![self.text(&doc, processor)?])
+            }
+            Subject::Intervention(_) | Subject::Reported { .. } | Subject::Desk => Ok(Vec::new()),
+        }
+    }
+    /// A passage a writer states in a message itself, tokenized once per distinct text.
+    fn inline(&mut self, source: &Source, bytes: &[u8], processor: &Processor) -> Result<Text, String> {
+        let key: [u8; 32] = Sha256::digest(bytes).into();
+        let version = SourceVersion {
+            source: source.clone(),
+            digest: Digest::from_bytes(&key).ok_or("inline digest")?,
+        };
+        if let Some(tokens) = self.sources.get(&key).and_then(Weak::upgrade) {
+            return Ok(Text {
+                version,
+                key,
+                tokens,
+            });
+        }
+        let text = std::str::from_utf8(bytes).map_err(|_| "inline passage is not UTF-8")?;
+        let tokens = Arc::new(processor.raw_ids(text)?);
+        self.sources.insert(key, Arc::downgrade(&tokens));
+        Ok(Text {
+            version,
+            key,
+            tokens,
+        })
     }
     pub fn advance(&mut self, view: &View, transition: &Transition) -> Result<(), String> {
         use burn::tensor::ElementConversion;
@@ -339,6 +463,9 @@ impl History {
                     Some(prev) => prev.order,
                     None => {
                         self.tracked += 1;
+                        if matches!(subject, Subject::Agreement(_) | Subject::Source(_)) {
+                            self.uncoded.push(subject.clone());
+                        }
                         self.tracked
                     }
                 };
@@ -470,6 +597,7 @@ impl History {
         book_seq: Option<u64>,
     ) -> Result<Observation, String> {
         let cut = self.next.checked_sub(1).ok_or("empty history")?;
+        self.code_uncoded(view, processor)?;
         if self.stamp != Some(at)
             || view.cut_u64() != self.next
             || book_seq.is_some_and(|v| v > cut)
@@ -692,9 +820,13 @@ impl History {
             Subject::Agreement(listing.clone()).key(),
             Subject::Intervention(listing.clone()).key(),
         ];
+        let own_subject = Subject::Agreement(listing.clone());
+        let statements = self.statements(view, &own_subject, processor)?;
+        let memory = &self.memory;
         let neighbor = |key: &[u8], declared: bool| {
             self.tracks.get(key).map(|t| Neighbor {
                 kind: t.kind,
+                code: memory.code(key).copied(),
                 declared,
                 latest: t.latest,
                 age: count(&Mag::from_u64(at.wall_ns.saturating_sub(t.wall))),
@@ -712,7 +844,7 @@ impl History {
             .collect();
         neighbors.extend(
             self.memory
-                .recall(&latest, &exclude)
+                .recall(&latest, self.memory.code(&own_subject.key()), &exclude)
                 .into_iter()
                 .filter_map(|key| neighbor(key, false)),
         );
@@ -732,6 +864,7 @@ impl History {
             reference_scale,
             latest: Arc::new(latest),
             neighbors: Arc::new(neighbors),
+            statements,
             declaration: Arc::new(declaration),
             variance: Arc::new(variance),
             filtered: Arc::new(filtered),
@@ -769,11 +902,7 @@ mod tests {
             (19_200_000_000, 42),
         ];
         let run = |lam: f32| -> (Features, Features) {
-            let mut h = History::with_learned(Learned {
-                rates: vec![lam],
-                recall: Recall::unkeyed(),
-            })
-            .expect("rates");
+            let mut h = History::with_rates(vec![lam]).expect("rates");
             let mut view = View::new();
             for (seq, &(wall_ns, price)) in steps.iter().enumerate() {
                 let cut = u64::try_from(seq).expect("seq");

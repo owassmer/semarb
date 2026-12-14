@@ -125,7 +125,10 @@ impl Trainer {
     pub fn learned(&self) -> Result<super::Learned, String> {
         Ok(super::Learned {
             rates: self.decay_rates()?,
-            recall: self.net.recall(self.lineage.architecture.neighbors)?,
+            recall: self
+                .net
+                .recall(self.lineage.architecture.neighbors, self.lineage.architecture.probes)?,
+            coder: std::sync::Arc::new(self.net.valid().coder()),
         })
     }
     pub fn history(&self) -> Result<History, String> {

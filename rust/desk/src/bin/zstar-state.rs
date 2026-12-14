@@ -151,6 +151,7 @@ impl Options {
             ("--layers", &mut options.architecture.blocks),
             ("--scales", &mut options.architecture.scales),
             ("--neighbors", &mut options.architecture.neighbors),
+            ("--probes", &mut options.architecture.probes),
             ("--recall", &mut options.architecture.recall),
         ] {
             if let Some(s) = fields.remove(flag) {
