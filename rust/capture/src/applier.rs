@@ -9,20 +9,33 @@
 //! The fold takes its receipts from the sequencer in memory, not from the tape's files, so it
 //! is behind the wire by the time it takes to fold and by nothing else. What was already on the
 //! tape when this run began is read from the tape once, before the first live receipt.
+//!
+//! With an ops store ([`Ops`], [`intake::ops`]) the fold starts from the store's newest checkpoint
+//! instead, and reads the tape only from where the store leaves off. Every step the fold
+//! publishes is handed, with the fold's count after it, to the store's own thread, which stores
+//! it and keeps a replica of the state; every [`Ops::checkpoint_every`] receipts, and at the
+//! run's end, the session stage hands over its session with a receipt and the store's thread
+//! writes a checkpoint there from its replica. The fold's thread encodes only the fold's carried
+//! state, about a megabyte, never the view.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::path::PathBuf;
+use std::num::NonZeroU64;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-use intake::bus::Publisher;
+use intake::bus::{Published, Publisher, Replica};
+use intake::ops::{self, Counted, Store};
 use intake::predecode::{Pending, Pool};
 use intake::{Fold, Session, Sessioned};
+use tape::blob::BlobStore;
 use tape::clock;
 use tape::live::{Nudge, Taken, Tap};
 use tape::record::{Envelope, Record, Seq};
 use tape::store::{TapeReader, TapeWriter};
+use view::encoding::Encoded;
 use view::View;
 
 use crate::latency::{LatencyRegistry, LatencySeries};
@@ -81,6 +94,28 @@ pub struct Bus {
     pub bytes: u64,
 }
 
+/// The ops store this capture keeps beside its tape ([`intake::ops`]). Whoever deploys capture
+/// states how often a checkpoint is taken: the receipts a restart after a crash decodes again
+/// are those since the last one, and each one encodes the whole state off the fold's thread.
+#[derive(Clone, Debug)]
+pub struct Ops {
+    /// The build whose store it is: the SHA-256 of capture's binary, as its `Began` records it.
+    /// A store's bytes are one build's form, and a restart folds as the build that stored it.
+    pub build: [u8; 32],
+    /// A checkpoint is taken at the first receipt after this many since the last one was
+    /// written, and at the run's `Stopped`.
+    pub checkpoint_every: NonZeroU64,
+}
+
+/// What the fold's thread hands the store's thread, in the fold's order.
+enum ToStore {
+    /// A published step and the fold's count after it.
+    Step(Arc<Published>, Counted),
+    /// A checkpoint at the receipt of the step handed over last, with the fold's carried state
+    /// there.
+    Checkpoint { cut: u64, carried: Vec<u8> },
+}
+
 /// The fold has ended: its state will not advance and cannot be read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ended;
@@ -90,6 +125,34 @@ struct Read {
     run: Box<dyn FnOnce(&View) + Send>,
 }
 
+/// Where a fold restarted from its ops store stood when it started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Restart {
+    /// The receipt of the checkpoint it started from.
+    pub checkpoint: u64,
+    /// How many stored receipts after the checkpoint it applied.
+    pub applied: u64,
+    /// The first receipt it folded from the tape.
+    pub next: u64,
+}
+
+/// How far the ops store has got behind the fold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stored {
+    /// One past the last receipt the store holds.
+    pub next: u64,
+    /// The store's thread is writing a checkpoint.
+    pub checkpointing: bool,
+}
+
+/// What the fold's thread and the store's thread share: how far the store has got, and whether
+/// it is writing the checkpoint asked for last.
+#[derive(Clone)]
+struct Progress {
+    stored: Arc<AtomicU64>,
+    checkpointing: Arc<AtomicBool>,
+}
+
 /// The world state the fold holds, for a reader on another thread of this process.
 #[derive(Clone)]
 pub struct Ledger {
@@ -97,6 +160,8 @@ pub struct Ledger {
     nudge: Nudge,
     writer: Arc<TapeWriter>,
     undecoded: Arc<Mutex<Undecoded>>,
+    restart: Option<Restart>,
+    progress: Option<Progress>,
 }
 
 /// The receipts of the current run that a decoder refused: for each origin, the first one.
@@ -205,6 +270,21 @@ impl Ledger {
         self.at(self.writer.next_seq(), read)
     }
 
+    /// Where the fold started from its ops store, when it did: `None` for a fold that read the
+    /// tape from its first record.
+    pub fn restart(&self) -> Option<Restart> {
+        self.restart
+    }
+
+    /// How far the ops store has got, where the fold keeps one. It stores each step after the
+    /// fold publishes it, so it trails the fold by the steps still on their way to it.
+    pub fn stored(&self) -> Option<Stored> {
+        self.progress.as_ref().map(|progress| Stored {
+            next: progress.stored.load(Ordering::Acquire),
+            checkpointing: progress.checkpointing.load(Ordering::Acquire),
+        })
+    }
+
     /// The first receipt of `origin` that the fold's decoder refused in the current run, if
     /// there has been one. It is noted before any read at a later cut is run, so a caller that
     /// asks after its read returns has the answer for that read's state.
@@ -214,17 +294,135 @@ impl Ledger {
     }
 }
 
+/// Whether the tape's first record at or after `cut` begins a run.
+fn begins_run(dir: &Path, cut: u64) -> std::io::Result<bool> {
+    let mut reader = TapeReader::open_at(dir, Seq(cut))?;
+    Ok(reader
+        .read_next()?
+        .is_some_and(|env| matches!(env.record, Record::Began { .. })))
+}
+
+/// The fold this run starts from, and the store that continues from it: the store's newest
+/// checkpoint and what it holds after it, or an empty fold where the store has no checkpoint or
+/// cannot restart one. The store is cut where the fold stands, so it stores the fold's next step.
+fn restored(
+    dir: &Path,
+    ops: &Ops,
+    blobs: &BlobStore,
+    first: u64,
+) -> Result<(Publisher, ops::Writer, Option<Restart>), String> {
+    let fresh = || Publisher::new(Fold::with_blob_store(blobs.clone()));
+    let started = std::time::Instant::now();
+    let restarted = ops::restore(dir, &ops.build, Some(blobs.clone()), first, |cut| {
+        begins_run(dir, cut)
+    });
+    let (publisher, restart) = match restarted {
+        Ok(Some(restored)) => {
+            println!(
+                "capture: the fold restarts from the ops store's checkpoint at {} with {} stored receipts after it in {} ms, and folds the tape from {}",
+                restored.checkpoint,
+                restored.applied,
+                started.elapsed().as_millis(),
+                restored.next
+            );
+            let restart = Restart {
+                checkpoint: restored.checkpoint,
+                applied: restored.applied,
+                next: restored.next,
+            };
+            (restored.publisher, Some(restart))
+        }
+        Ok(None) => (fresh(), None),
+        Err(why) => {
+            // The tape is the record; the store is a fold of it. One that cannot restart this
+            // fold is moved aside whole and the tape is folded from its first record.
+            eprintln!(
+                "capture: the ops store {} cannot restart the fold ({why}); it is moved aside and the tape is folded from its first record",
+                ops::store_dir(dir, &ops.build).display()
+            );
+            (fresh(), None)
+        }
+    };
+    let store = Store::open_at(dir, &ops.build, true, publisher.taken())
+        .map_err(|err| format!("open the ops store: {err}"))?;
+    let replica = Replica::of(publisher.view().clone(), Some(blobs.clone()), publisher.taken());
+    let keeper = ops::Writer::new(store, replica, publisher.chain())?;
+    Ok((publisher, keeper, restart))
+}
+
+/// The store's thread: store every step in order and write each checkpoint asked for. A store
+/// that cannot go on says why and stops; the fold goes on without it.
+fn keep(mut keeper: ops::Writer, steps: mpsc::Receiver<ToStore>, progress: Progress) {
+    for message in steps {
+        let kept = match message {
+            ToStore::Step(published, count) => {
+                let stored = keeper.step(&published, count);
+                progress.stored.store(keeper.store().next(), Ordering::Release);
+                stored
+            }
+            ToStore::Checkpoint { cut, carried } => {
+                let started = std::time::Instant::now();
+                let written = keeper.checkpoint(cut, &carried);
+                if written.is_ok() {
+                    println!(
+                        "capture: ops store checkpoint at {cut} written in {} ms",
+                        started.elapsed().as_millis()
+                    );
+                }
+                progress.checkpointing.store(false, Ordering::Release);
+                written
+            }
+        };
+        if let Err(why) = kept {
+            eprintln!(
+                "capture: the ops store {} stops here: {why}",
+                keeper.store().dir().display()
+            );
+            return;
+        }
+    }
+    if let Err(err) = keeper.flush() {
+        eprintln!(
+            "capture: the ops store {} did not flush: {err}",
+            keeper.store().dir().display()
+        );
+    }
+}
+
 /// Start the fold. `tap` must have been made before this run's first record, so that the tape
 /// holds everything before `tap.first()` and the tap delivers everything from it.
 pub fn spawn(
     writer: Arc<TapeWriter>,
     tap: Tap,
     bus: Option<&Bus>,
+    ops: Option<&Ops>,
     run_id: u64,
     latency: Arc<LatencyRegistry>,
     stop: StopSignal,
 ) -> Result<(JoinHandle<()>, Ledger), String> {
-    let mut publisher = Publisher::new(Fold::with_blob_store(writer.blob_store()));
+    let blobs = writer.blob_store();
+    let (mut publisher, store, restart, progress) = match ops {
+        Some(ops) => {
+            let (publisher, keeper, restart) = restored(&writer.dir(), ops, &blobs, tap.first().0)?;
+            let (steps, taken) = mpsc::channel();
+            let progress = Progress {
+                stored: Arc::new(AtomicU64::new(publisher.taken())),
+                checkpointing: Arc::new(AtomicBool::new(false)),
+            };
+            let shared = progress.clone();
+            let thread = thread::Builder::new()
+                .name("ops".to_owned())
+                .spawn(move || keep(keeper, taken, shared))
+                .map_err(|err| format!("spawn the ops store: {err}"))?;
+            let marks = Marks {
+                every: ops.checkpoint_every.get(),
+                since: 0,
+                writing: Arc::clone(&progress.checkpointing),
+            };
+            (publisher, Some((steps, marks, thread)), restart, Some(progress))
+        }
+        None => (Publisher::new(Fold::with_blob_store(blobs)), None, None, None),
+    };
     if let Some(bus) = bus {
         publisher
             .ring(&bus.ring, bus.bytes, run_id, tap.first().0)
@@ -237,6 +435,8 @@ pub fn spawn(
         nudge: tap.nudger(),
         writer: Arc::clone(&writer),
         undecoded: Arc::clone(&undecoded),
+        restart,
+        progress,
     };
     let handle = thread::Builder::new()
         .name("applier".to_owned())
@@ -245,9 +445,20 @@ pub fn spawn(
                 registry: latency,
                 series: BTreeMap::new(),
             };
-            if let Err(reason) = follow(&mut publisher, &writer, tap, &asked, lag, &undecoded) {
+            let (steps, marks, store) = match store {
+                Some((steps, marks, thread)) => (Some(steps), Some(marks), Some(thread)),
+                None => (None, None, None),
+            };
+            if let Err(reason) = follow(&mut publisher, &writer, tap, &asked, lag, &undecoded, steps, marks) {
                 eprintln!("capture: applier: {reason}");
                 stop.trigger("applier_failed");
+            }
+            // The store has every step the fold published once its thread ends; its last
+            // checkpoint, at the run's end, is written before the fold is.
+            if let Some(store) = store {
+                if store.join().is_err() {
+                    eprintln!("capture: the ops store's thread panicked");
+                }
             }
             // Reads still waiting are dropped with `asked`: their callers see `Ended`.
         })
@@ -269,14 +480,44 @@ fn answer(waiting: &mut Vec<Read>, publisher: &Publisher) {
     }
 }
 
+/// When the session stage hands over its session for a checkpoint: at the first receipt after
+/// `every` since the last was asked for, once the store has written that one, and at every
+/// `Stopped`. One is asked for at a time, so a store slower than the receipts writes fewer
+/// checkpoints and never queues them.
+struct Marks {
+    every: u64,
+    since: u64,
+    /// The store is writing the checkpoint asked for last.
+    writing: Arc<AtomicBool>,
+}
+
+impl Marks {
+    /// The session encoded after it read `env`, when a checkpoint is to be taken there.
+    fn at(&mut self, env: &Envelope, session: &Session) -> Option<Vec<u8>> {
+        self.since += 1;
+        let stopped = matches!(env.record, Record::Stopped { .. });
+        let due = self.since >= self.every && !self.writing.load(Ordering::Acquire);
+        if !(stopped || due) {
+            return None;
+        }
+        self.since = 0;
+        self.writing.store(true, Ordering::Release);
+        let mut bytes = Vec::new();
+        session.encode(&mut bytes);
+        Some(bytes)
+    }
+}
+
 /// What the session stage hands the fold, in the sequencer's order.
 enum Staged {
     /// A receipt, with the session's reading of it; `live` when the sequencer published it in
-    /// this run rather than the tape holding it from before.
+    /// this run rather than the tape holding it from before. `session` is the session after it
+    /// read the receipt, where a checkpoint is to be taken there.
     Receipt {
         env: Arc<Envelope>,
         sessioned: Box<Sessioned>,
         live: bool,
+        session: Option<Vec<u8>>,
     },
     /// A read was asked: the fold collects it.
     Nudged,
@@ -286,6 +527,7 @@ enum Staged {
     Failed(String),
 }
 
+#[allow(clippy::too_many_arguments)]
 fn follow(
     publisher: &mut Publisher,
     writer: &TapeWriter,
@@ -293,6 +535,8 @@ fn follow(
     asked: &mpsc::Receiver<Read>,
     mut lag: Lag,
     undecoded: &Mutex<Undecoded>,
+    store: Option<mpsc::Sender<ToStore>>,
+    marks: Option<Marks>,
 ) -> Result<(), String> {
     let note = |env: &Envelope, step: &intake::bus::Step| {
         let refused = step.decode_error.as_ref();
@@ -310,11 +554,13 @@ fn follow(
     let pool = Pool::new().map_err(|err| format!("start the decoders: {err}"))?;
     let (staged, readings) = mpsc::sync_channel::<Staged>(pool.width());
     let dir = writer.dir();
+    // The fold reads the tape from where it stands: its first record, or where the store left it.
+    let from = Seq(publisher.taken());
     thread::scope(|scope| {
         let stage = thread::Builder::new()
             .name("session".to_owned())
             .spawn_scoped(scope, move || {
-                if let Err(reason) = read_ahead(session, &pool, &dir, tap, &staged) {
+                if let Err(reason) = read_ahead(session, &pool, &dir, from, tap, &staged, marks) {
                     // The fold is told why; if it is gone there is no one to tell.
                     let _ = staged.send(Staged::Failed(reason));
                 }
@@ -327,11 +573,32 @@ fn follow(
                     env,
                     sessioned,
                     live,
+                    session,
                 }) => {
                     let step = match publisher.take_sessioned(&env, *sessioned) {
                         Ok(step) => step,
                         Err(err) => break Err(format!("publish {:?}: {err}", env.seq)),
                     };
+                    // A store whose thread has stopped has said why; the fold goes on.
+                    if let Some(store) = &store {
+                        let count = Counted::of(publisher.fold().count(), &step.step.receipt);
+                        let _ = store.send(ToStore::Step(Arc::clone(&step), count));
+                        if let Some(session) = session {
+                            let mut carried = Vec::new();
+                            match publisher.fold().carried_with(&session, &mut carried) {
+                                Ok(()) => {
+                                    let _ = store.send(ToStore::Checkpoint {
+                                        cut: step.step.cut(),
+                                        carried,
+                                    });
+                                }
+                                Err(elsewhere) => eprintln!(
+                                    "capture: no checkpoint at {:?}: {elsewhere}",
+                                    env.seq
+                                ),
+                            }
+                        }
+                    }
                     if live {
                         lag.record(&env);
                     }
@@ -358,18 +625,33 @@ fn follow(
     })
 }
 
-/// The session stage: read the tape this run found, then the sequencer's receipts, each in
-/// order through `session`, with the pool decoding ahead the frames that read alone.
+/// The session stage: read the tape this run found from `from`, then the sequencer's receipts,
+/// each in order through `session`, with the pool decoding ahead the frames that read alone.
 fn read_ahead(
     mut session: Session,
     pool: &Pool,
     dir: &std::path::Path,
+    from: Seq,
     mut tap: Tap,
     staged: &mpsc::SyncSender<Staged>,
+    mut marks: Option<Marks>,
 ) -> Result<(), String> {
     let mut window: VecDeque<(Arc<Envelope>, Pending, bool)> = VecDeque::new();
     let first = tap.first();
-    let mut reader = TapeReader::open(dir).map_err(|err| format!("open the tape: {err}"))?;
+    let mut reader = TapeReader::open_at(dir, from)
+        .map_err(|err| format!("open the tape at {from:?}: {err}"))?;
+    let mut hand = |env: Arc<Envelope>, sessioned: Sessioned, live: bool, session: &Session| {
+        let at = match &mut marks {
+            Some(marks) => marks.at(&env, session),
+            None => None,
+        };
+        staged.send(Staged::Receipt {
+            env,
+            sessioned: Box::new(sessioned),
+            live,
+            session: at,
+        })
+    };
     // What was on the tape when this run began, read once, before the first live receipt.
     loop {
         while window.len() < pool.width() && reader.next_seq() < first {
@@ -389,8 +671,8 @@ fn read_ahead(
         let Some((env, pending, live)) = window.pop_front() else {
             break;
         };
-        let sessioned = Box::new(session.take(&env, false, pending.wait()));
-        if staged.send(Staged::Receipt { env, sessioned, live }).is_err() {
+        let sessioned = session.take(&env, false, pending.wait());
+        if hand(env, sessioned, live, &session).is_err() {
             return Ok(());
         }
     }
@@ -414,8 +696,8 @@ fn read_ahead(
             }
         }
         if let Some((env, pending, live)) = window.pop_front() {
-            let sessioned = Box::new(session.take(&env, false, pending.wait()));
-            if staged.send(Staged::Receipt { env, sessioned, live }).is_err() {
+            let sessioned = session.take(&env, false, pending.wait());
+            if hand(env, sessioned, live, &session).is_err() {
                 return Ok(());
             }
         } else if ended {

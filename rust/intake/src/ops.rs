@@ -15,6 +15,17 @@
 //!
 //! A checkpoint is the publisher's snapshot at a receipt ([`Publisher::snapshot`], or as a
 //! follower writes it, [`crate::bus::snapshot_of`]) with both streams' chains at that receipt.
+//! Taking one closes both streams' segments, synced, so a checkpoint names only records on disk
+//! and the next record begins a segment; only the newest checkpoint is kept. [`Writer`] is the
+//! follower that keeps a store for a publisher on another thread: it holds a replica of the
+//! publisher's state, stores each step it is handed, and writes checkpoints from its replica, so
+//! the publisher's thread never encodes the state.
+//!
+//! A store is opened at the receipt it continues from ([`Store::open_at`]): every record and
+//! checkpoint at or after it, and any record a crash left torn, is moved to
+//! `superseded/<receipt>/` and the segment that held them is rewritten with the whole records
+//! before it. Readers then read every record in order, and a restart cuts the store where its
+//! fold resumes.
 //!
 //! The store of a tape is `<tape>/ops/<build>/`, `<build>` the hex SHA-256 of the binary that
 //! wrote it, as `Began` records it: the bytes are one build's form ([`view::encoding`]), so a
@@ -40,11 +51,17 @@ use tape::store::{DEFAULT_ROLLING_SEGMENT_BYTES, DEFAULT_SEGMENT_BYTES};
 use view::encoding::{decode_all, Encoded, Input, Malformed};
 use view::Op;
 
-use crate::bus::{Publisher, Published, Receipt, Replica, Step};
+use crate::bus::{snapshot_of, Publisher, Published, Receipt, Replica, Step};
 use crate::fold::{ChannelStats, Count};
 
 /// The directory of a tape's stores, one per build.
 pub const DIR: &str = "ops";
+
+/// Where a store's records and checkpoints at or after the receipt it was opened at go.
+const SUPERSEDED: &str = "superseded";
+
+/// Where a checkpoint is written before it is renamed into the store.
+const WRITING: &str = "writing";
 
 /// A record is written in chunks, each its own frame: as large as a segment's frame may be
 /// ([`MAX_ENVELOPE_BYTES`]), less the byte that says whether another chunk follows.
@@ -67,7 +84,8 @@ pub struct Counted {
 view::encoded_record!(Counted { records, began, stopped, order_intents, order_outcomes, forecasts, words, economic_decisions, channel });
 
 impl Counted {
-    fn of(count: &Count, receipt: &Receipt) -> Counted {
+    /// What a fold whose count after `receipt` is `count` stores with the receipt's step.
+    pub fn of(count: &Count, receipt: &Receipt) -> Counted {
         let Count {
             records,
             began,
@@ -185,6 +203,19 @@ fn invalid(why: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, why)
 }
 
+/// The receipt a ledger record is of: its step's receipt, then its transition, whose first field
+/// is the cut.
+fn ledger_cut(bytes: &[u8]) -> Result<u64, Malformed> {
+    let mut input = Input::new(bytes);
+    Receipt::decode(&mut input)?;
+    u64::decode(&mut input)
+}
+
+/// The receipt a market record is of: its first field.
+fn market_cut(bytes: &[u8]) -> Result<u64, Malformed> {
+    u64::decode(&mut Input::new(bytes))
+}
+
 /// One chained stream of records in segments `<name>_<first cut>.zst`, rolled as the tape's own
 /// are: the ledger stream at the tape's segment size, the market stream at its rolling one.
 struct Stream {
@@ -219,14 +250,11 @@ impl Stream {
     fn append(&mut self, cut: u64, body: &[u8]) -> io::Result<()> {
         let rolled = self.writer.as_ref().is_some_and(|w| w.uncompressed_bytes() >= self.roll_bytes);
         if rolled {
-            if let Some(writer) = self.writer.take() {
-                writer.finish()?;
-            }
+            self.close()?;
         }
         if self.writer.is_none() {
             let path = self.dir.join(format!("{}_{cut:020}.zst", self.name));
             self.writer = Some(SegmentWriter::create(&path)?);
-            sync_parent_dir(&path)?;
         }
         let chain = link(&self.chain, body);
         let mut record = Vec::with_capacity(body.len() + 32);
@@ -250,6 +278,52 @@ impl Stream {
             None => Ok(()),
         }
     }
+
+    /// End the open segment, synced: the next record begins a new one.
+    fn close(&mut self) -> io::Result<()> {
+        match self.writer.take() {
+            Some(writer) => writer.finish(),
+            None => Ok(()),
+        }
+    }
+}
+
+/// What reading the next record of a segment found.
+enum Framed {
+    /// A whole record: its bytes and the chain it states through itself.
+    Record { body: Vec<u8>, chain: [u8; 32] },
+    /// The segment's readable bytes end between two records.
+    End,
+    /// The segment's readable bytes end inside a record, or hold what no record is.
+    Torn(&'static str),
+}
+
+fn read_framed(reader: &mut SegmentReader) -> io::Result<Framed> {
+    let mut record = Vec::new();
+    let mut frames = 0usize;
+    loop {
+        let Some(framed) = reader.next_raw_body()? else {
+            // A segment ends where its readable bytes do; a record cut off there (or bytes left
+            // that are not a whole frame) is a torn tail.
+            if frames > 0 || reader.has_incomplete_tail() {
+                return Ok(Framed::Torn("a torn tail"));
+            }
+            return Ok(Framed::End);
+        };
+        frames += 1;
+        let Some((&more, chunk)) = framed.split_first() else {
+            return Ok(Framed::Torn("an empty frame"));
+        };
+        record.extend_from_slice(chunk);
+        if more == 0 {
+            let Some(split) = record.len().checked_sub(32) else {
+                return Ok(Framed::Torn("a record shorter than its chain"));
+            };
+            let chain: [u8; 32] = record[split..].try_into().map_err(|_| invalid("chain".into()))?;
+            record.truncate(split);
+            return Ok(Framed::Record { body: record, chain });
+        }
+    }
 }
 
 /// Read a stream's records in order, each checked against its link: the record's bytes (without
@@ -258,7 +332,9 @@ impl Stream {
 struct Records {
     segments: std::vec::IntoIter<(u64, PathBuf)>,
     reader: Option<SegmentReader>,
-    chain: [u8; 32],
+    /// The chain through the last record read. A stream read from a segment after its first has
+    /// none before its first record, whose stated chain is then where the links start.
+    chain: Option<[u8; 32]>,
     ended: Option<String>,
 }
 
@@ -267,49 +343,52 @@ impl Records {
         Ok(Records {
             segments: Stream::segments(dir, name)?.into_iter(),
             reader: None,
-            chain: [0; 32],
+            chain: Some([0; 32]),
+            ended: None,
+        })
+    }
+
+    /// The stream from the segment that holds its last record at or before `cut`: the last
+    /// segment beginning at or before it, or the stream's first if none does.
+    fn open_from(dir: &Path, name: &str, cut: u64) -> io::Result<Records> {
+        let segments = Stream::segments(dir, name)?;
+        // From a later segment the links start at its first record; from the first, at the
+        // stream's start.
+        let (skip, chain) = match segments.iter().rposition(|(first, _)| *first <= cut) {
+            Some(index) if index > 0 => (index, None),
+            Some(_) | None => (0, Some([0; 32])),
+        };
+        Ok(Records {
+            segments: segments.into_iter().skip(skip).collect::<Vec<_>>().into_iter(),
+            reader: None,
+            chain,
             ended: None,
         })
     }
 
     fn next_record(&mut self) -> io::Result<Option<(Vec<u8>, [u8; 32])>> {
+        if self.ended.is_some() {
+            return Ok(None);
+        }
         loop {
             if self.reader.is_none() {
                 let Some((_, path)) = self.segments.next() else { return Ok(None) };
                 self.reader = Some(SegmentReader::open(&path)?);
             }
             let reader = self.reader.as_mut().ok_or_else(|| invalid("no segment".into()))?;
-            let mut record = Vec::new();
-            loop {
-                let Some(framed) = reader.next_raw_body()? else {
-                    // A segment ends where its readable bytes do; a record cut off there (or
-                    // bytes left that are not a whole frame) is a torn tail, after which this
-                    // stream says nothing.
-                    if !record.is_empty() || reader.has_incomplete_tail() {
-                        self.ended = Some("a torn tail".into());
-                        return Ok(None);
-                    }
-                    self.reader = None;
-                    break;
-                };
-                let Some((&more, chunk)) = framed.split_first() else {
-                    self.ended = Some("an empty frame".into());
+            match read_framed(reader)? {
+                Framed::End => self.reader = None,
+                Framed::Torn(why) => {
+                    self.ended = Some(why.into());
                     return Ok(None);
-                };
-                record.extend_from_slice(chunk);
-                if more == 0 {
-                    let Some(split) = record.len().checked_sub(32) else {
-                        self.ended = Some("a record shorter than its chain".into());
-                        return Ok(None);
-                    };
-                    let chain: [u8; 32] = record[split..].try_into().map_err(|_| invalid("chain".into()))?;
-                    record.truncate(split);
-                    if link(&self.chain, &record) != chain {
+                }
+                Framed::Record { body, chain } => {
+                    if self.chain.is_some_and(|before| link(&before, &body) != chain) {
                         self.ended = Some("a record whose chain does not hold".into());
                         return Ok(None);
                     }
-                    self.chain = chain;
-                    return Ok(Some((record, chain)));
+                    self.chain = Some(chain);
+                    return Ok(Some((body, chain)));
                 }
             }
         }
@@ -326,6 +405,14 @@ pub struct LedgerReader {
 impl LedgerReader {
     pub fn open(dir: &Path) -> io::Result<LedgerReader> {
         Ok(LedgerReader { records: Records::open(dir, "ledger")? })
+    }
+
+    /// The ledger stream from the segment holding receipt `cut`: records before `cut` in that
+    /// segment come too. The first record read starts the links, so a caller that needs the
+    /// stream unbroken from its start checks the chain it holds at a record against one it
+    /// already trusts, as a restart does against its checkpoint.
+    pub fn open_from(dir: &Path, cut: u64) -> io::Result<LedgerReader> {
+        Ok(LedgerReader { records: Records::open_from(dir, "ledger", cut)? })
     }
 
     pub fn next_entry(&mut self) -> io::Result<Option<(Entry, [u8; 32])>> {
@@ -350,6 +437,12 @@ impl MarketReader {
         Ok(MarketReader { records: Records::open(dir, "market")? })
     }
 
+    /// [`LedgerReader::open_from`] for the market stream: from the segment holding its last
+    /// record at or before `cut`.
+    pub fn open_from(dir: &Path, cut: u64) -> io::Result<MarketReader> {
+        Ok(MarketReader { records: Records::open_from(dir, "market", cut)? })
+    }
+
     pub fn next_entry(&mut self) -> io::Result<Option<(MarketEntry, [u8; 32])>> {
         let Some((bytes, chain)) = self.records.next_record()? else { return Ok(None) };
         let entry: MarketEntry = decode_all(&bytes).map_err(|err| invalid(format!("a market record: {err}")))?;
@@ -359,6 +452,133 @@ impl MarketReader {
     pub fn ended(&self) -> Option<&str> {
         self.records.ended.as_deref()
     }
+}
+
+/// Where what a store holds at or after the receipt it is opened at goes: `superseded/<cut>/`
+/// (with a suffix when an earlier opening at the same receipt left one), made when the first
+/// file is moved there.
+struct Aside {
+    dir: PathBuf,
+    made: bool,
+}
+
+impl Aside {
+    fn new(store: &Path, from: u64) -> Aside {
+        let base = store.join(SUPERSEDED);
+        let mut dir = base.join(format!("{from:020}"));
+        let mut again = 1u32;
+        while dir.exists() {
+            dir = base.join(format!("{from:020}.{again}"));
+            again += 1;
+        }
+        Aside { dir, made: false }
+    }
+
+    fn make(&mut self) -> io::Result<()> {
+        if !self.made {
+            fs::create_dir_all(&self.dir)?;
+            self.made = true;
+        }
+        Ok(())
+    }
+
+    /// Move `path` here.
+    fn take(&mut self, path: &Path) -> io::Result<()> {
+        self.make()?;
+        let name = path.file_name().ok_or_else(|| invalid(format!("{} names no file", path.display())))?;
+        fs::rename(path, self.dir.join(name))?;
+        sync_parent_dir(path)
+    }
+
+    /// Keep a copy of `path` here, before it is rewritten.
+    fn copy(&mut self, path: &Path) -> io::Result<()> {
+        self.make()?;
+        let name = path.file_name().ok_or_else(|| invalid(format!("{} names no file", path.display())))?;
+        let kept = self.dir.join(name);
+        fs::copy(path, &kept)?;
+        fs::File::open(&kept)?.sync_all()?;
+        sync_parent_dir(&kept)
+    }
+}
+
+/// Cut the stream `name` of the store `dir` before receipt `from`: segments that begin at or after
+/// it are moved aside, and the last segment before it keeps only its whole, linked records before
+/// `from`, rewritten when it held more (a record at or after `from`, a broken link, a torn tail)
+/// with the original moved aside. The last record kept and the stream's chain through it come
+/// back; `None` when the stream keeps no record.
+fn cut_stream(
+    dir: &Path,
+    name: &str,
+    from: u64,
+    aside: &mut Aside,
+    cut_of: fn(&[u8]) -> Result<u64, Malformed>,
+) -> io::Result<Option<(u64, [u8; 32])>> {
+    let mut segments = Stream::segments(dir, name)?;
+    while let Some((first, path)) = segments.pop() {
+        if first >= from {
+            aside.take(&path)?;
+            continue;
+        }
+        // The last segment that begins before `from`. The segment before it, if any, was ended
+        // before this one began, so its records are linked to here; the first record here
+        // starts the links that are checked.
+        let mut chain = if segments.is_empty() { Some([0u8; 32]) } else { None };
+        let mut kept = 0usize;
+        let mut last = None;
+        let mut whole = true;
+        let mut reader = SegmentReader::open(&path)?;
+        loop {
+            match read_framed(&mut reader)? {
+                Framed::End => break,
+                Framed::Torn(_) => {
+                    whole = false;
+                    break;
+                }
+                Framed::Record { body, chain: stated } => {
+                    let linked = chain.is_none_or(|before| link(&before, &body) == stated);
+                    let before_from = match cut_of(&body) {
+                        Ok(cut) if cut < from => Some(cut),
+                        Ok(_) | Err(_) => None,
+                    };
+                    let Some(cut) = before_from.filter(|_| linked) else {
+                        whole = false;
+                        break;
+                    };
+                    chain = Some(stated);
+                    last = Some((cut, stated));
+                    kept += 1;
+                }
+            }
+        }
+        drop(reader);
+        if whole {
+            return Ok(last);
+        }
+        if kept == 0 {
+            aside.take(&path)?;
+            continue;
+        }
+        aside.copy(&path)?;
+        let rewritten = dir.join(WRITING).join(path.file_name().ok_or_else(|| invalid("a segment with no name".into()))?);
+        fs::create_dir_all(dir.join(WRITING))?;
+        let mut reader = SegmentReader::open(&path)?;
+        let mut writer = SegmentWriter::create(&rewritten)?;
+        let mut copied = 0usize;
+        while copied < kept {
+            let Some(framed) = reader.next_raw_body()? else {
+                return Err(invalid(format!("{} ended before its {kept} whole records", path.display())));
+            };
+            writer.append_raw(&framed)?;
+            if framed.first() == Some(&0) {
+                copied += 1;
+            }
+        }
+        writer.finish()?;
+        fs::rename(&rewritten, &path)?;
+        sync_parent_dir(&path)?;
+        return Ok(last);
+    }
+    Ok(None)
 }
 
 /// The writer of a tape's store.
@@ -371,37 +591,51 @@ pub struct Store {
 }
 
 impl Store {
-    /// Open the store of `tape_dir` for `build`, creating it if there is none. An existing store
-    /// is read to its end, each stream's chain checked; writing then continues in new segments,
-    /// so no segment that may have a torn tail is ever written into. `market` says whether the
-    /// market stream is written.
+    /// Open the store of `tape_dir` for `build` to continue at its end, creating it if there is
+    /// none: [`Self::open_at`] the store's last whole record.
     pub fn open(tape_dir: &Path, build: &[u8; 32], market: bool) -> io::Result<Store> {
+        Self::open_at(tape_dir, build, market, u64::MAX)
+    }
+
+    /// Open the store of `tape_dir` for `build` to continue at receipt `from`, creating it if
+    /// there is none. Every record at or after `from` (or after a record a crash left torn), every
+    /// market record past the ledger's end and every checkpoint past it is moved to
+    /// `superseded/`, so the store ends at `from`, or at its last whole receipt where that is
+    /// earlier ([`Self::next`]). `market` says whether the market stream is written.
+    pub fn open_at(tape_dir: &Path, build: &[u8; 32], market: bool, from: u64) -> io::Result<Store> {
         let dir = store_dir(tape_dir, build);
         fs::create_dir_all(&dir)?;
-        let mut ledger = LedgerReader::open(&dir)?;
-        let mut next = 0u64;
-        let mut ledger_chain = [0u8; 32];
-        while let Some((entry, chain)) = ledger.next_entry()? {
-            next = entry.step.transition.cut + 1;
-            ledger_chain = chain;
+        // A checkpoint being written when the store stopped was never renamed into it.
+        let writing = dir.join(WRITING);
+        if writing.exists() {
+            fs::remove_dir_all(&writing)?;
         }
-        let market = if market {
-            let mut reader = MarketReader::open(&dir)?;
-            let mut chain = [0u8; 32];
-            while let Some((entry, at)) = reader.next_entry()? {
-                if entry.cut >= next {
-                    // Market records past the ledger's end are not part of any stored receipt.
-                    break;
-                }
-                chain = at;
+        let mut aside = Aside::new(&dir, from);
+        let ledger = cut_stream(&dir, "ledger", from, &mut aside, ledger_cut)?;
+        let next = match ledger {
+            Some((cut, _)) => cut + 1,
+            None => 0,
+        };
+        // Market records of receipts past the ledger's end are not part of any stored receipt.
+        let market_kept = cut_stream(&dir, "market", next, &mut aside, market_cut)?;
+        for (cut, path) in checkpoints(&dir)? {
+            if cut >= next {
+                aside.take(&path)?;
             }
-            Some(Stream { dir: dir.clone(), name: "market", roll_bytes: DEFAULT_ROLLING_SEGMENT_BYTES, writer: None, chain })
-        } else {
-            None
+        }
+        let chain_of = |kept: Option<(u64, [u8; 32])>| match kept {
+            Some((_, chain)) => chain,
+            None => [0; 32],
         };
         Ok(Store {
-            ledger: Stream { dir: dir.clone(), name: "ledger", roll_bytes: DEFAULT_SEGMENT_BYTES, writer: None, chain: ledger_chain },
-            market,
+            ledger: Stream { dir: dir.clone(), name: "ledger", roll_bytes: DEFAULT_SEGMENT_BYTES, writer: None, chain: chain_of(ledger) },
+            market: market.then(|| Stream {
+                dir: dir.clone(),
+                name: "market",
+                roll_bytes: DEFAULT_ROLLING_SEGMENT_BYTES,
+                writer: None,
+                chain: chain_of(market_kept),
+            }),
             dir,
             next,
         })
@@ -416,9 +650,9 @@ impl Store {
         &self.dir
     }
 
-    /// Store a published step, with the publishing fold's count after it. Steps are stored in
-    /// order, each once: a step before the store's end is refused.
-    pub fn append(&mut self, published: &Published, count: &Count) -> io::Result<()> {
+    /// Store a published step, with what the publishing fold's count is after it. Steps are
+    /// stored in order, each once: a step before the store's end is refused.
+    pub fn append(&mut self, published: &Published, count: Counted) -> io::Result<()> {
         let cut = published.step.transition.cut;
         if cut < self.next {
             return Err(io::Error::new(
@@ -441,7 +675,7 @@ impl Store {
         let mut step = published.step.clone();
         step.transition.ops = ledger_ops;
         let entry = Entry {
-            count: Counted::of(count, &step.receipt),
+            count,
             step,
             places,
             chain: published.chain,
@@ -461,14 +695,18 @@ impl Store {
     }
 
     /// Write a checkpoint at the last stored receipt: `snapshot` is the publisher's snapshot
-    /// there, `chain` its chain through it. Written whole or not at all (a temporary file, synced,
-    /// renamed). The streams are flushed first, so a checkpoint never names a record that is not
-    /// on disk.
+    /// there, `chain` its chain through it. Both streams' segments end first, synced, so a
+    /// checkpoint never names a record that is not on disk and the next record begins a segment.
+    /// The checkpoint is written whole or not at all (written aside, synced, renamed); once it is
+    /// in place the older ones are removed, since a restart reads only the newest.
     pub fn checkpoint(&mut self, chain: &[u8; 32], snapshot: &[u8]) -> io::Result<()> {
         let Some(cut) = self.next.checked_sub(1) else {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "a checkpoint before any stored receipt"));
         };
-        self.flush()?;
+        self.ledger.close()?;
+        if let Some(market) = &mut self.market {
+            market.close()?;
+        }
         let mark = Mark {
             cut,
             chain: *chain,
@@ -477,15 +715,24 @@ impl Store {
         };
         let mut bytes = Vec::new();
         mark.encode(&mut bytes);
-        let path = self.dir.join(format!("checkpoint_{cut:020}.snap"));
-        let tmp = self.dir.join(format!(".checkpoint_{cut:020}.snap.tmp"));
+        let name = format!("checkpoint_{cut:020}.snap");
+        let writing = self.dir.join(WRITING);
+        fs::create_dir_all(&writing)?;
+        let tmp = writing.join(&name);
         {
             let mut file = fs::File::create(&tmp)?;
             io::Write::write_all(&mut file, &bytes)?;
             io::Write::write_all(&mut file, snapshot)?;
             file.sync_all()?;
         }
+        let path = self.dir.join(name);
         fs::rename(&tmp, &path)?;
+        sync_parent_dir(&path)?;
+        for (older, older_path) in checkpoints(&self.dir)? {
+            if older < cut {
+                fs::remove_file(&older_path)?;
+            }
+        }
         sync_parent_dir(&path)
     }
 
@@ -496,6 +743,67 @@ impl Store {
             market.flush()?;
         }
         Ok(())
+    }
+}
+
+/// The follower that keeps a publisher's store: it holds a replica of the publisher's state,
+/// applies each step it is handed and stores it, and writes each checkpoint from its replica with
+/// the fold's carried state at the same receipt ([`crate::Fold::carried_with`]). The publisher's
+/// thread hands over the step and its count and, at a checkpoint, about a megabyte of carried
+/// state; the view, nearly all of a checkpoint, is encoded here.
+pub struct Writer {
+    store: Store,
+    replica: Replica,
+    /// The publisher's chain through the last step stored.
+    chain: [u8; 32],
+}
+
+impl Writer {
+    /// Keep `store` for a publisher whose state is `replica`'s and whose chain through the last
+    /// receipt `replica` holds is `chain`. The store must end where the replica does.
+    pub fn new(store: Store, replica: Replica, chain: [u8; 32]) -> Result<Writer, String> {
+        if store.next() != replica.next() {
+            return Err(format!(
+                "the store ends at {} and the publisher's state at {}",
+                store.next(),
+                replica.next()
+            ));
+        }
+        Ok(Writer { store, replica, chain })
+    }
+
+    /// Apply and store the next published step, with the publishing fold's count after it.
+    pub fn step(&mut self, published: &Published, count: Counted) -> Result<(), String> {
+        let cut = published.step.transition.cut;
+        self.replica
+            .apply(&published.step)
+            .map_err(|diverged| format!("the store's replica at {cut}: {diverged:?}"))?;
+        self.store.append(published, count).map_err(|err| format!("store step {cut}: {err}"))?;
+        self.chain = published.chain;
+        Ok(())
+    }
+
+    /// Write a checkpoint at receipt `cut`, the last step handed over, with the publishing fold's
+    /// carried state there.
+    pub fn checkpoint(&mut self, cut: u64, carried: &[u8]) -> Result<(), String> {
+        if self.replica.next() != cut + 1 {
+            return Err(format!(
+                "a checkpoint at {cut} asked of a store whose last step is {}",
+                self.replica.next().wrapping_sub(1)
+            ));
+        }
+        let snapshot = snapshot_of(cut + 1, &self.chain, self.replica.view(), carried);
+        self.store
+            .checkpoint(&self.chain, &snapshot)
+            .map_err(|err| format!("checkpoint at {cut}: {err}"))
+    }
+
+    pub fn flush(&mut self) -> io::Result<()> {
+        self.store.flush()
+    }
+
+    pub fn store(&self) -> &Store {
+        &self.store
     }
 }
 
@@ -522,12 +830,13 @@ fn checkpoints(dir: &Path) -> io::Result<Vec<(u64, PathBuf)>> {
     Ok(found)
 }
 
-fn read_checkpoint(path: &Path) -> io::Result<(Checkpoint, Vec<u8>)> {
+/// A checkpoint's mark, and its file's bytes with where the snapshot in them starts.
+fn read_checkpoint(path: &Path) -> io::Result<(Checkpoint, Vec<u8>, usize)> {
     let bytes = fs::read(path)?;
     let mut input = Input::new(&bytes);
     let mark = Mark::decode(&mut input).map_err(|err| invalid(format!("{}: {err}", path.display())))?;
-    let snapshot = bytes[bytes.len() - input.remaining()..].to_vec();
-    Ok((Checkpoint { mark, path: path.to_path_buf() }, snapshot))
+    let at = bytes.len() - input.remaining();
+    Ok((Checkpoint { mark, path: path.to_path_buf() }, bytes, at))
 }
 
 /// A publisher restarted from a store, and the first receipt it has not taken: the caller folds
@@ -580,6 +889,10 @@ impl From<Malformed> for RestoreError {
 /// whether the tape's first record at or after `cut` is a run's start (`Began`), and is asked
 /// only of the first cut after the store's end, when the tape goes on past it. `None` when the
 /// store has no checkpoint.
+///
+/// The stores' records are read from the segment holding the checkpoint, not from the start: the
+/// checkpoint names each stream's chain through its receipt, which is where the links read from
+/// there are anchored.
 pub fn restore(
     tape_dir: &Path,
     build: &[u8; 32],
@@ -589,11 +902,11 @@ pub fn restore(
 ) -> Result<Option<Restored>, RestoreError> {
     let dir = store_dir(tape_dir, build);
     let Some((_, newest)) = checkpoints(&dir)?.pop() else { return Ok(None) };
-    let (checkpoint, snapshot) = read_checkpoint(&newest)?;
+    let (checkpoint, file, snapshot_at) = read_checkpoint(&newest)?;
     let from = checkpoint.mark.cut;
 
     // The stored records after the checkpoint, each stream's chain continuing the checkpoint's.
-    let mut ledger = LedgerReader::open(&dir)?;
+    let mut ledger = LedgerReader::open_from(&dir, from)?;
     let mut after = Vec::new();
     let mut reached = false;
     while let Some((entry, chain)) = ledger.next_entry()? {
@@ -642,11 +955,12 @@ pub fn restore(
     };
     after.truncate(through);
 
-    // The market stream's records for the receipts applied, where it is written.
+    // The market stream's records for the receipts applied, where it is written. Its chain at
+    // the checkpoint is through its last record at or before it.
     let mut market: std::collections::BTreeMap<u64, Vec<(u32, Op)>> = std::collections::BTreeMap::new();
     if let Some(expected) = checkpoint.mark.market {
-        let mut reader = MarketReader::open(&dir)?;
-        let mut chain = [0u8; 32];
+        let mut reader = MarketReader::open_from(&dir, from)?;
+        let mut chain = None;
         let last = after.last().map(|entry| entry.step.transition.cut);
         while let Some((entry, at)) = reader.next_entry()? {
             if entry.cut > from {
@@ -655,10 +969,15 @@ pub fn restore(
                 }
                 market.insert(entry.cut, entry.ops);
             } else {
-                chain = at;
+                chain = Some(at);
             }
         }
-        if chain != expected {
+        // With no market record at or before the checkpoint, the stream's chain there is its start.
+        let holds = match chain {
+            Some(chain) => chain == expected,
+            None => expected == [0; 32],
+        };
+        if !holds {
             return Err(RestoreError::Diverged(format!(
                 "the market stream's chain at {from} is not the one {} names",
                 checkpoint.path.display()
@@ -666,7 +985,8 @@ pub fn restore(
         }
     }
 
-    let mut publisher = Publisher::resume(&snapshot, blobs.clone())?;
+    let mut publisher = Publisher::resume(&file[snapshot_at..], blobs.clone())?;
+    drop(file);
     let applied = u64::try_from(after.len()).map_err(|_| RestoreError::Diverged("too many records".into()))?;
     if let Some(last) = after.last() {
         let mut replica = Replica::of(std::mem::take(publisher.fold_mut().view_mut()), blobs, from + 1);

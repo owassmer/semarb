@@ -45,6 +45,7 @@ fn run_once(dir: &Path, ring: &Path, stop_file: &Path) -> String {
             ring: ring.to_owned(),
             bytes: 256 << 20,
         }),
+        checkpoint_every: None,
         trust: Arc::new(TrustStore::webpki_mozilla()),
         enable_feeds: false,
     };
@@ -202,6 +203,7 @@ fn a_read_of_the_one_state_runs_when_the_fold_has_reached_its_cut_and_not_before
         Arc::clone(&writer),
         tap,
         Some(&bus),
+        None,
         7,
         Arc::clone(&measured),
         StopSignal::new(),

@@ -2605,7 +2605,16 @@ impl TapeReader {
     /// enforces strict contiguity within the requested run from `began_seq` onward (making zero
     /// coverage assertions about runs preceding `began_seq`).
     pub fn open_at_run(dir: &Path, began_seq: Seq) -> io::Result<Self> {
-        Self::open_inner(dir, None, None)?.at_run(began_seq)
+        Self::open_inner(dir, None, None)?.at(began_seq, true)
+    }
+
+    /// Open a tape directory at the record `seq`, whichever store holds it: [`Self::read_next`]
+    /// returns that record first and every later one after it, as [`Self::open_at_run`] does
+    /// from a run's beginning. A fold resumed from a checkpoint inside a run reads the tape from
+    /// the record after the checkpoint. Segments wholly before `seq` are skipped by their sealed
+    /// `seq_runs` receipts, as for a run; contiguity is enforced from `seq` on.
+    pub fn open_at(dir: &Path, seq: Seq) -> io::Result<Self> {
+        Self::open_inner(dir, None, None)?.at(seq, false)
     }
 
     /// [`Self::open_at_run`], reading at most `max_rolling` rolling records. With 0 it reads the
@@ -2616,10 +2625,12 @@ impl TapeReader {
         began_seq: Seq,
         max_rolling: u64,
     ) -> io::Result<Self> {
-        Self::open_inner(dir, None, Some(max_rolling))?.at_run(began_seq)
+        Self::open_inner(dir, None, Some(max_rolling))?.at(began_seq, true)
     }
 
-    fn at_run(self, began_seq: Seq) -> io::Result<Self> {
+    /// Position the reader at the record `began_seq`; with `run`, that record must be a run's
+    /// `Record::Began`.
+    fn at(self, began_seq: Seq, run: bool) -> io::Result<Self> {
         let mut reader = self;
         let target = began_seq.0;
 
@@ -2697,8 +2708,9 @@ impl TapeReader {
             }
         }
 
-        // 3. Advance ledger cursor strictly to `began_seq` and require `Record::Began`.
-        let mut found_began: Option<Envelope> = None;
+        // 3. Advance ledger cursor to its first record at or after `began_seq`; for a run, that
+        //    record is `began_seq` itself and a `Record::Began`.
+        let mut first_ledger: Option<Envelope> = None;
         while let Some(env) = reader.ledger.next_envelope(
             &reader.retention.pruned_segments,
             &reader.retention.pruned_segment_info,
@@ -2707,27 +2719,30 @@ impl TapeReader {
             if env.seq < began_seq {
                 continue;
             }
-            if env.seq == began_seq {
-                if !matches!(env.record, Record::Began { .. }) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "open_at_run({}) refused: record at seq {} is not Record::Began",
-                            began_seq.0, began_seq.0
-                        ),
-                    ));
-                }
-                found_began = Some(env);
-                break;
-            }
+            first_ledger = Some(env);
             break;
         }
-        let Some(began_env) = found_began else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("open_at_run({}) refused: Record::Began not found", began_seq.0),
-            ));
-        };
+        if run {
+            match &first_ledger {
+                Some(env) if env.seq == began_seq => {
+                    if !matches!(env.record, Record::Began { .. }) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "open_at_run({}) refused: record at seq {} is not Record::Began",
+                                began_seq.0, began_seq.0
+                            ),
+                        ));
+                    }
+                }
+                Some(_) | None => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("open_at_run({}) refused: Record::Began not found", began_seq.0),
+                    ));
+                }
+            }
+        }
 
         // 4. Advance rolling market cursor past any records `< began_seq` and drop earlier
         //    promoted records so `read_next()` begins strictly at `began_seq`.
@@ -2754,7 +2769,7 @@ impl TapeReader {
             }
         }
 
-        reader.peek_ledger = Some(began_env);
+        reader.peek_ledger = first_ledger;
         reader.started = true;
         reader.next_expected = began_seq;
         Ok(reader)
@@ -4732,6 +4747,23 @@ mod tests {
         assert!(TapeReader::open_at_run(&dir, Seq(9)).is_err());
         assert!(TapeReader::open_at_run(&dir, Seq(4)).is_err());
         assert!(TapeReader::open_at_run(&dir, Seq(999)).is_err());
+
+        // open_at starts at any record, whichever store holds it: a rolling record inside run 1
+        // (7), the run's permanent frame (9), the previous run's Stopped (4), and from the start.
+        let read_from = |seq: u64| {
+            let mut reader = TapeReader::open_at(&dir, Seq(seq)).expect("open_at");
+            let mut got = Vec::new();
+            while let Some(env) = reader.read_next().expect("read") {
+                got.push(env.seq.0);
+            }
+            got
+        };
+        assert_eq!(read_from(7), vec![7, 8, 9, 10]);
+        assert_eq!(read_from(9), vec![9, 10]);
+        assert_eq!(read_from(4), vec![4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(read_from(0), (0..=10).collect::<Vec<u64>>());
+        // Past the tape's last record there is nothing yet to read.
+        assert_eq!(read_from(11), Vec::<u64>::new());
 
         // Partial-receipt safety control: removing `retention.zst` (no sealed receipts at all, or
         // only later receipts) MUST still find run 1 cleanly without skipping unreceipted segments,

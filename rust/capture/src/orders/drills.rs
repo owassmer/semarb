@@ -351,6 +351,7 @@ fn custodian_replays_prior_reserves_enforces_allowlist_and_closes_cleanly() {
         word_path: Some(word_file),
         trust: Arc::new(TrustStore::webpki_mozilla()),
         bus: None,
+        checkpoint_every: None,
         enable_feeds: false,
     };
     let stop = StopSignal::new();
@@ -836,6 +837,7 @@ fn loopback_order_boundary_fault_injection_drill() {
         word_path: Some(word_file.clone()),
         trust: Arc::clone(&trust),
         bus: None,
+        checkpoint_every: None,
         enable_feeds: false,
     };
     let runner = thread::spawn(move || run(cfg, StopSignal::new()));
@@ -1325,6 +1327,7 @@ fn loopback_order_boundary_fault_injection_drill() {
         word_path: Some(restated_word),
         trust,
         bus: None,
+        checkpoint_every: None,
         enable_feeds: false,
     };
     let runner2 = thread::spawn(move || run(cfg2, StopSignal::new()));
@@ -1503,6 +1506,7 @@ fn seed_with(
         word_path: Some(word_file),
         trust,
         bus: None,
+        checkpoint_every: None,
         enable_feeds: false,
     };
 

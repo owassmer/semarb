@@ -70,7 +70,7 @@ fn main() -> Result<()> {
             break;
         };
         let published = publisher.take_predecoded(&env, pending.wait())?;
-        store.append(&published, publisher.fold().count())?;
+        store.append(&published, intake::ops::Counted::of(publisher.fold().count(), &published.step.receipt))?;
         receipts += 1;
         if published.step.public {
             public += 1;

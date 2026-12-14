@@ -21,6 +21,7 @@ fn boundary(test: impl FnOnce(&Submitter, &TapeWriter, &StopSignal)) {
         Arc::clone(&writer),
         writer.tap().expect("tap"),
         None,
+        None,
         run_id,
         Arc::new(capture::latency::LatencyRegistry::new()),
         stop.clone(),
