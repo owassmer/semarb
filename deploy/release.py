@@ -174,7 +174,7 @@ print(json.dumps({'release': str(final), 'files': len(named)}))
 
 # Runs on the desk as root: a new tape, its configuration, the launcher's check, the units.
 START = r"""
-import hashlib, json, os, re, subprocess, sys, time
+import hashlib, json, os, re, shutil, subprocess, sys, time
 from pathlib import Path
 host, sha, digest, mandate, genesis = json.loads(sys.argv[1]), sys.argv[2], sys.argv[3], json.loads(sys.argv[4]), sys.argv[5]
 os.umask(0o077)
@@ -203,6 +203,15 @@ if sha256(release / 'binaries.sha256') != digest:
 if active('semarb-capture') == 'active':
     raise SystemExit('semarb-capture is already running; retire it or stop it first')
 tape = root / f'tape-{genesis}'
+# The tape capture recorded until now, as its environment names it. Once this tape's capture is
+# up, the former tape's ops store goes: a closed tape never restarts, and the tape itself is
+# archived whole, so its store is a cache that only takes room (15-36 GB a tape on this box).
+former_env = {}
+if (config / 'capture.env').exists():
+    for line in (config / 'capture.env').read_text().splitlines():
+        key, _, value = line.partition('=')
+        former_env[key] = value
+former = Path(former_env['SEMARB_TAPE']) if former_env.get('SEMARB_TAPE') else None
 tape.mkdir()
 ring = f"/dev/shm/semarb-{tape.name}.ring"
 bus = f"{ring}={host['bus']['bytes']}"
@@ -322,8 +331,12 @@ for unit in (release / 'systemd').glob('*@.service'):
         sh('systemctl', 'daemon-reload')
 sh('systemctl', 'enable', 'semarb-capture', *followers)
 sh('systemctl', 'restart', *followers)
+former_store = None
+if first is not None and former is not None and former != tape and (former / 'ops').is_dir():
+    former_store = str(former / 'ops')
+    shutil.rmtree(former / 'ops')
 print(json.dumps({'tape': str(tape), 'first_envelope': first, 'bus': bus, 'word': word, 'refusal': refusal,
-                  'memory_ceiling': ceiling if others else None,
+                  'memory_ceiling': ceiling if others else None, 'former_store_removed': former_store,
                   'units': {unit: active(unit) for unit in ['semarb-capture', *followers]}}))
 """
 

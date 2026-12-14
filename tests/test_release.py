@@ -160,6 +160,17 @@ def test_each_plane_of_the_desk_holds_whole_cores_of_its_own():
     assert "Nice=19" in release.PLACE and "IOSchedulingClass=idle" in release.PLACE
 
 
+def test_a_new_tape_removes_the_former_tapes_ops_store_once_its_capture_is_up():
+    """A closed tape never restarts and is archived whole, so its ops store is a cache: the start
+    reads the former tape from capture's environment before rewriting it, and removes that tape's
+    store once the new tape's capture has stated its first envelope, never the new tape's own."""
+    assert "former = Path(former_env['SEMARB_TAPE'])" in release.START
+    assert "former_env = {}" in release.START.split("tape.mkdir()")[0]
+    removal = release.START.split("former_store = None")[1]
+    assert "first is not None and former is not None and former != tape" in removal
+    assert "shutil.rmtree(former / 'ops')" in removal
+
+
 def test_the_desk_waits_for_the_ring_instead_of_failing_on_it():
     """decide follows a ring capture makes only once its fold holds the tape; its unit waits for
     the ring's path to exist, with no start timeout, before decide runs."""
