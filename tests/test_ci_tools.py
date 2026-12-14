@@ -491,6 +491,7 @@ def test_every_job_environment_fingerprints_by_content_on_the_runners_own_sccach
     assert env["CARGO_BUILD_FINGERPRINT"] == "content"
     assert env["SCCACHE_SERVER_PORT"] == runner.CI_SCCACHE_PORT != "4226"
     assert env["SEMARB_TEST_READER"].endswith("/ci-models/gliner2.5-7274094de2e0")
+    assert env["SEMARB_PRIOR"].endswith("/ci-pins/libertas-pin-3e61cfe9")
 
 
 def test_lake_build_dir_follows_the_extracted_model_and_alternation_reuses_it(tmp_path: Path) -> None:

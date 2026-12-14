@@ -61,6 +61,11 @@ CI_SCCACHE_PORT = "4227"
 # /work/libertas/checkpoint and checked against gs://semarb-desk-1211-tapes/scratch/system-one/
 # gliner2.5-7274094d/. Without it those tests fail by design, as with SEMARB_PRIVATE_EVIDENCE.
 CI_TEST_READER = FAST_ROOT / "ci-models" / "gliner2.5-7274094de2e0"
+# The pre-tape archive reading's outcome test reads (pin.json: commit 3e61cfe9, registry
+# governing-document, manifest.json sha256 ab8665af...): CI's own read-only copy of
+# gate-1:/work/data/libertas/pin-3e61cfe9, every content-named file checked against its name,
+# with SHA256SUMS. The test holds the archive to its own digest.
+CI_PRIOR = FAST_ROOT / "ci-pins" / "libertas-pin-3e61cfe9"
 
 
 def utc_now() -> str:
@@ -132,6 +137,7 @@ def base_env(
     env["TMPDIR"] = str(tmp_dir)
     env["SEMARB_PRIVATE_EVIDENCE"] = str(Path.home() / "private-evidence")
     env["SEMARB_TEST_READER"] = str(CI_TEST_READER)
+    env["SEMARB_PRIOR"] = str(CI_PRIOR)
     env["SEMARB_LEAN_THREADS"] = str(lean_threads if lean_threads is not None else min(cpus, 16))
     env["SCCACHE_SERVER_PORT"] = CI_SCCACHE_PORT
     # Freshness by content, not mtime. The runner moves one checkout between commits, so a file
