@@ -3,7 +3,7 @@
 //! displayed depth each act takes.
 use super::{
     opposite,
-    world::{BankrollState, ClaimEntry, WorldDomain},
+    world::{BankrollState, ClaimEntry, ScopeFactor, WorldDomain},
     Course, Leg, Order, Position, Posting, Resolution,
 };
 use crate::markout::{cash::Venue, field, sweep, Fold, Sha256};
@@ -21,6 +21,7 @@ use exact::{
 use intake::{admission::LimitMode, order_wire::format_ratio};
 use proposer::growth::conversion::{separate_conversions, size_circuit, Arc as ConvArc};
 use reading::outcome::{Compiler, Settlement};
+use reading::semantic::egraph::{Allowed, ClaimKey, LoweredJointRelation, NormativeOutcome};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -646,16 +647,93 @@ fn claim_entry(
     }
 }
 
+/// A System One claim as the desk keys a listing: its agreement's registry and code.
+pub fn claim_key(claim: &ClaimKey) -> Key {
+    (claim.registry.as_bytes().to_vec(), claim.code.as_bytes().to_vec())
+}
+
+/// A System One outcome as a resolution: an award per contract, a void, or open (`None`: a
+/// review or an undefined outcome, every award the claim's terms allow).
+pub fn resolution_of(outcome: &NormativeOutcome) -> Option<Resolution> {
+    match outcome {
+        NormativeOutcome::Cash(v) => Some(Resolution::Determined(v.clone())),
+        NormativeOutcome::Void => Some(Resolution::VoidRefund),
+        NormativeOutcome::Review | NormativeOutcome::Undefined => None,
+    }
+}
+
+/// System One's certified factors over a scope's claims, each restricted to the claims the scope
+/// holds: a factor's rows projected onto them (what they allow of those claims, whatever the
+/// claims the scope does not hold resolve to), and a combination kept where its legs and the
+/// combination are all held.
+fn scope_factors(
+    lowered: &LoweredJointRelation,
+    claims: &[ClaimEntry],
+    refusals: &mut BTreeMap<String, u64>,
+) -> Result<Vec<ScopeFactor>, String> {
+    let index = |claim: &ClaimKey| {
+        let key = claim_key(claim);
+        claims.iter().position(|c| c.listing == key)
+    };
+    let mut out = Vec::new();
+    for factor in &lowered.factors {
+        let held: Vec<(usize, usize)> = factor
+            .claims
+            .iter()
+            .enumerate()
+            .filter_map(|(k, c)| index(c).map(|i| (k, i)))
+            .collect();
+        if held.is_empty() {
+            continue;
+        }
+        match &factor.allowed {
+            Allowed::Rows(rows) => {
+                let mut projected: Vec<Vec<Option<Resolution>>> = Vec::new();
+                for row in rows {
+                    if row.len() != factor.claims.len() {
+                        return Err("a System One factor's row does not state every claim".into());
+                    }
+                    let p: Vec<Option<Resolution>> =
+                        held.iter().map(|&(k, _)| resolution_of(&row[k])).collect();
+                    if !projected.contains(&p) {
+                        projected.push(p);
+                    }
+                }
+                out.push(ScopeFactor::Rows {
+                    claims: held.iter().map(|&(_, i)| i).collect(),
+                    rows: projected,
+                    observation: factor.observation.is_some(),
+                });
+            }
+            Allowed::Function { program } => {
+                if held.len() != factor.claims.len() {
+                    *refusals
+                        .entry("system one: a combination whose legs the scope does not all hold".into())
+                        .or_default() += 1;
+                    continue;
+                }
+                out.push(ScopeFactor::Function {
+                    claims: held.iter().map(|&(_, i)| i).collect(),
+                    program: program.clone(),
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
 impl Scoped {
     /// Every coupled scope's menu at the view's cut. A claim node is a displayed book, a held
-    /// claim with no book, or a working order with no book; a scope is the nodes a declared or
-    /// compiled relation joins (a shared fixing, an exclusive event, one listing naming another,
-    /// spot books sharing an asset), so a cut with thousands of listings has thousands of small
-    /// world domains rather than one product of them all. Every held claim and working order is
-    /// in exactly one scope. Every book, listing and scope left out is counted by reason.
+    /// claim with no book, or a working order with no book; a scope is the claim nodes System
+    /// One's factors join (certified or credal: a credal factor's law is over its claims' joint
+    /// worlds), and the spot books sharing an asset, so a cut with thousands of listings has
+    /// thousands of small world domains rather than one product of them all. Every held claim and
+    /// working order is in exactly one scope. Every book, listing and scope left out is counted by
+    /// reason.
     pub fn from_view(
         view: &View,
         compiler: &mut Compiler,
+        lowered: &LoweredJointRelation,
         chain: [u8; 32],
         bankroll: &BankrollState,
     ) -> Result<Self, String> {
@@ -736,17 +814,15 @@ impl Scoped {
             working.push((node, Working { order: o, leg }, settlement));
         }
 
-        // What each node's coupling reads: its settlement terms, its listing's declaration, and
-        // the assets a delivery exchanges.
+        // What each node's coupling reads: whether it is a claim, and the assets a delivery
+        // exchanges.
         let mut couple_settlement: Vec<Option<Arc<Settlement>>> = Vec::with_capacity(nodes.len());
-        let mut couple_listing: Vec<Option<view::state::Listing>> = Vec::with_capacity(nodes.len());
         let mut couple_assets: Vec<Vec<Key>> = Vec::with_capacity(nodes.len());
         for node in &nodes {
             match node {
                 Node::Book(i) => {
                     let m = &markets[*i];
                     couple_settlement.push(m.settlement.clone());
-                    couple_listing.push(Some(m.listing.clone()));
                     couple_assets.push(match &*m.venue {
                         Venue::Delivery(_, exch) => vec![scoped_key(exch.base.id()), scoped_key(exch.quote.id())]
                             .into_iter()
@@ -757,75 +833,48 @@ impl Scoped {
                 }
                 Node::Held(h) => {
                     let held = &bankroll.holdings[*h];
-                    let agreement = Agreement::of(exact::name::Scoped::of(
-                        &held.holding.listing.0,
-                        &held.holding.listing.1,
-                    ));
                     couple_settlement.push(Some(held.settlement.clone()));
-                    couple_listing.push(view.listing(&agreement));
                     couple_assets.push(Vec::new());
                 }
                 Node::Working(o) => {
-                    let (_, w, settlement) = working
+                    let (_, _, settlement) = working
                         .iter()
                         .find(|(_, w, _)| w.order == *o)
                         .ok_or("a working node without its order")?;
                     couple_settlement.push(settlement.clone());
-                    couple_listing.push(view.listing(&bankroll.working_orders[w.order].listing));
                     couple_assets.push(Vec::new());
                 }
             }
         }
 
-        // Join the nodes a relation couples.
+        // Join the nodes System One's factors couple, and the spot books sharing an asset.
         let n = nodes.len();
         let mut comps = Components::new(n);
-        let mut by_fixing: Vec<(view::terms::Fixing, usize)> = Vec::new();
-        let mut by_event: BTreeMap<Key, usize> = BTreeMap::new();
-        let mut by_listing: BTreeMap<Key, usize> = BTreeMap::new();
-        let mut by_asset: BTreeMap<Key, usize> = BTreeMap::new();
+        let mut claim_nodes: BTreeMap<Key, Vec<usize>> = BTreeMap::new();
         for i in 0..n {
-            if let (Some(_), Some(listing)) = (&couple_settlement[i], &couple_listing[i]) {
-                let _ = listing;
+            if couple_settlement[i].is_some() {
                 let key = match &nodes[i] {
                     Node::Book(b) => markets[*b].key.clone(),
                     Node::Held(h) => bankroll.holdings[*h].holding.listing.clone(),
                     Node::Working(o) => scoped_key(bankroll.working_orders[*o].listing.id()),
                 };
-                by_listing.entry(key).or_insert(i);
+                claim_nodes.entry(key).or_default().push(i);
             }
         }
-        for i in 0..n {
-            if let Some(settlement) = &couple_settlement[i] {
-                if let Some(measure) = settlement.measurement() {
-                    match by_fixing.iter().find(|(f, _)| *f == measure.fixing).map(|(_, j)| *j) {
+        for factor in lowered.factors.iter().chain(&lowered.credal_factors) {
+            let mut first: Option<usize> = None;
+            for claim in &factor.claims {
+                for &i in claim_nodes.get(&claim_key(claim)).into_iter().flatten() {
+                    match first {
                         Some(j) => comps.union(i, j),
-                        None => by_fixing.push((measure.fixing.clone(), i)),
+                        None => first = Some(i),
                     }
                 }
             }
-            if let Some(listing) = &couple_listing[i] {
-                if couple_settlement[i].is_some() {
-                    if let Some(event) = super::world::exclusive_event(listing) {
-                        match by_event.get(&event) {
-                            Some(&j) => comps.union(i, j),
-                            None => {
-                                by_event.insert(event, i);
-                            }
-                        }
-                    }
-                    for p in &listing.params {
-                        if let ParamValue::Agreement { agreement } = &p.value {
-                            if let Some(&j) = by_listing.get(&scoped_key(agreement.id())) {
-                                if j != i {
-                                    comps.union(i, j);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            for asset in &couple_assets[i] {
+        }
+        let mut by_asset: BTreeMap<Key, usize> = BTreeMap::new();
+        for (i, assets) in couple_assets.iter().enumerate() {
+            for asset in assets {
                 match by_asset.get(asset) {
                     Some(&j) => comps.union(i, j),
                     None => {
@@ -860,6 +909,7 @@ impl Scoped {
             match Self::scope_menu(
                 view,
                 bankroll,
+                lowered,
                 &markets,
                 &books,
                 holdings,
@@ -918,6 +968,7 @@ impl Scoped {
     fn scope_menu(
         view: &View,
         bankroll: &BankrollState,
+        lowered: &LoweredJointRelation,
         markets: &[LiveBook],
         scope: &[usize],
         holdings: Vec<usize>,
@@ -955,9 +1006,9 @@ impl Scoped {
                 add(&mut claims, claim_entry(view, &w.leg.origin, &w.leg.listing, venue, s));
             }
         }
-        let constraints = super::world::declared_exclusivity(view, &claims);
+        let factors = scope_factors(lowered, &claims, refusals)?;
         let bounds = Self::asset_bounds(bankroll, books.iter().copied());
-        let domain = WorldDomain::compile(claims, &constraints, &bounds)
+        let domain = WorldDomain::compile(claims, &factors, &bounds)
             .map_err(|e| format!("world domain: {e}"))?;
         let mut refuse = |reason: String| *refusals.entry(reason).or_default() += 1;
 

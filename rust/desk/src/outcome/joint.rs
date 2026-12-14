@@ -658,7 +658,7 @@ pub fn assemble(
                 Law::Event { parts, .. } => parts
                     .iter()
                     .any(|p| p.filled.is_some() && p.order.covers(leg)),
-                Law::World { .. } => false,
+                Law::World { .. } | Law::Rows { .. } => false,
             })
         })
     };
@@ -892,6 +892,49 @@ pub fn assemble(
                                 coefficient: Q::one().neg(),
                             });
                         }
+                    }
+                }
+                Law::Rows {
+                    claims,
+                    rows,
+                    lower,
+                } => {
+                    // The law projected onto the claims this scope holds: the mass on the worlds
+                    // whose held claims resolve as some row has them is at least the factor's.
+                    let held: Vec<(usize, usize)> = claims
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(k, key)| {
+                            menu.domain
+                                .claims
+                                .iter()
+                                .position(|c| &c.listing == key)
+                                .map(|i| (k, i))
+                        })
+                        .collect();
+                    if held.is_empty() || !lower.is_positive() {
+                        continue;
+                    }
+                    let inside: Vec<usize> = (0..worlds)
+                        .filter(|&w| {
+                            let at = &menu.domain.worlds[w].resolutions;
+                            rows.iter().any(|row| {
+                                held.iter().all(|&(k, i)| match (&row[k], &at[i]) {
+                                    (Some(r), held_r) => r == held_r,
+                                    (None, Resolution::Determined(_)) => true,
+                                    (None, Resolution::VoidRefund | Resolution::Pending) => false,
+                                })
+                            })
+                        })
+                        .collect();
+                    let row = credal_rows.row(lower.clone());
+                    for &w in &inside {
+                        credal_rows.terms[s].push(FactoredTerm {
+                            row,
+                            world: w,
+                            legs: Vec::new(),
+                            coefficient: Q::one(),
+                        });
                     }
                 }
                 Law::Event {

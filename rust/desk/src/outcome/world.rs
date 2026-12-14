@@ -1,13 +1,16 @@
-//! Universal world domain (`Γ`), joint settlement coupling across shared
-//! fixings and governing bases, and full multi-pool / multi-numeraire bankroll
-//! state.
+//! Universal world domain (`Γ`) and full multi-pool / multi-numeraire bankroll state.
+//!
+//! Which joint resolutions claims admit is System One's to state
+//! (`reading::semantic::live::SystemOne::lowered`): its certified factors over claims, each the
+//! rows the declarations and compiled programs allow (claims on one certified observation, an
+//! event's exclusivity, a combination as a program of its legs). The desk couples claims by
+//! nothing else.
 //!
 //! Every admissible world point specifies:
-//! 1. The governing [`Resolution`] of every claim in the scope — preserving
-//!    nominal awards, shared-fixing piecewise-affine strike refinements
-//!    (`exact::payout::measured::partition`), delayed fallbacks, review
-//!    intervals (`[lo, hi]`), and void / return-of-consideration branches
-//!    with zero binary collapse;
+//! 1. The governing [`Resolution`] of every claim in the scope: each certified factor's rows,
+//!    joined on the claims they share; a review or an undefined outcome open to every award the
+//!    claim's terms allow; every claim's void with its consideration returned; and a claim no
+//!    factor determines resolving by its own terms;
 //! 2. Multi-asset numeraire marks for non-numeraire pools and spot deliveries;
 //! 3. Infinite tail-ray solvency verification via `#![no_std]`
 //!    `exact::payout::measured::joint_basis` + `exact::certificate::check_multi_basis_payoff_infimum`
@@ -18,18 +21,18 @@ use crate::markout::{cash::Venue, Fold};
 use exact::{
     certificate::{check_multi_basis_payoff_infimum, UnderlyingDomain, Verdict},
     funding::Funded,
-    name::{Agreement, Scoped},
+    name::Agreement,
     num::{Cmp, PosQ, Q},
-    opt::Opt,
-    payout::measured::{joint_basis, partition, Measured},
+    payout::measured::{joint_basis, Measured},
     policy_certificate::{PolicyPool, PolicyState},
-    schema::{ParamValue, Side},
+    schema::Side,
 };
 use reading::outcome::{Compiler, Law, Settlement};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
+use reading::formula::{Bindings, Graph};
 use view::{scoped_key, Key, View};
 
 /// Positive MECE classification of which governing clause generated a claim's
@@ -43,13 +46,25 @@ pub enum RuleBasisTag {
     VoidRefund,
 }
 
-/// The claims a shared fixing couples: the fixing, the domain of its
-/// underlying, and each member's index with its award formula.
-type FixingGroup = (view::terms::Fixing, UnderlyingDomain, Vec<(usize, Measured)>);
-
 /// One factor of a world domain: the claims it determines jointly, and each
 /// joint determination it admits.
 type Factor = (Vec<usize>, Vec<Vec<(Resolution, RuleBasisTag)>>);
+
+/// One of System One's certified factors over a scope's claims, by their index in the scope.
+#[derive(Clone)]
+pub enum ScopeFactor {
+    /// The joint resolutions the claims admit: one completion per claim, in `claims` order.
+    /// `None` is a review or an undefined outcome, open to every award the claim's terms allow.
+    /// `observation` is whether the claims pay on one certified observation.
+    Rows {
+        claims: Vec<usize>,
+        rows: Vec<Vec<Option<Resolution>>>,
+        observation: bool,
+    },
+    /// The last claim's award as a program of the others' (`leg{i}`, the award of the claim at
+    /// position `i`): a combination over its legs.
+    Function { claims: Vec<usize>, program: Graph },
+}
 
 /// One claim registered in a coupled world scope.
 #[derive(Clone)]
@@ -86,36 +101,26 @@ pub struct WorldPoint {
     pub asset_marks: Vec<AssetMark>,
 }
 
-/// Constitutive structural filter over joint nominal units (e.g., venue-enforced
-/// mutual exclusivity or System One `WallAuthority::Constitutive` e-graph
-/// relation). Applied strictly to nominal branches; never suppresses void or
-/// review branches unless the constitutive terms prove them impossible.
-pub struct ConstitutiveConstraint {
-    /// Claim indices in [`WorldDomain::claims`] constrained together.
-    pub claim_indices: Vec<usize>,
-    /// Allowed joint `(Resolution, RuleBasisTag)` tuples over `claim_indices`.
-    pub allowed: Vec<Vec<Resolution>>,
-}
-
 /// Coupled admissible world set `Γ` for a decision scope.
 #[derive(Clone)]
 pub struct WorldDomain {
     pub claims: Vec<ClaimEntry>,
     pub assets: Vec<Key>,
     pub worlds: Vec<WorldPoint>,
+    /// Per claim: the certified observation it pays on with others, as the index of the factor
+    /// stating it, so a portfolio's measured tails are checked together where they share one.
+    pub observed_with: Vec<Option<usize>>,
 }
 
 impl WorldDomain {
-    /// Compile the exact admissible world set `Γ` from the claims' compiled
-    /// settlement programs, coupling every group of claims that share a
-    /// [`view::terms::Fixing`] via `exact::payout::measured::partition` (so a
-    /// 20-strike ladder generates `O(strikes)` exact cells/knots rather than
-    /// `2^20` impossible contradictory strike combinations!), retaining all
-    /// delayed-fallback, review-interval, and void-refund branches, and
-    /// crossing with any non-numeraire asset mark intervals.
+    /// Compile the exact admissible world set `Γ` of a scope from System One's certified factors
+    /// over its claims: each factor's rows (a review or undefined outcome opened to every award
+    /// its claim's terms allow, and every claim's void added), joined on the claims factors share;
+    /// each combination's award computed from its legs'; each claim no factor determines resolving
+    /// by its own terms; crossed with every non-numeraire asset mark's interval ends.
     pub fn compile(
         claims: Vec<ClaimEntry>,
-        constraints: &[ConstitutiveConstraint],
+        factors: &[ScopeFactor],
         asset_bounds: &[(Key, [Q; 2])],
     ) -> Result<Self, String> {
         for (asset, [lo, hi]) in asset_bounds {
@@ -124,309 +129,207 @@ impl WorldDomain {
             }
         }
         let assets: Vec<Key> = asset_bounds.iter().map(|(k, _)| k.clone()).collect();
-
-        // Partition claims into shared-fixing groups vs standalone claims.
-        let mut fixing_groups: Vec<FixingGroup> = Vec::new();
-        let mut standalone: Vec<usize> = Vec::new();
-
-        for (idx, entry) in claims.iter().enumerate() {
-            if let Some(m) = entry.settlement.measurement() {
-                if let Some((_, dom, members)) = fixing_groups
-                    .iter_mut()
-                    .find(|(fix, _, _)| *fix == m.fixing)
-                {
-                    if *dom != m.domain {
-                        *dom = UnderlyingDomain::FullLine;
-                    }
-                    members.push((idx, m.normal.clone()));
-                } else {
-                    fixing_groups.push((m.fixing.clone(), m.domain, vec![(idx, m.normal.clone())]));
-                }
-            } else {
-                standalone.push(idx);
-            }
-        }
-
-        // Build per-group candidate factor tables: each factor is
-        // `(claim_indices, Vec<Vec<(Resolution, RuleBasisTag)>>)`.
-        let mut factors: Vec<Factor> = Vec::new();
-
-        for (_, domain, members) in fixing_groups {
-            let indices: Vec<usize> = members.iter().map(|(i, _)| *i).collect();
-            let measured_legs: Vec<Measured> = members.iter().map(|(_, m)| m.clone()).collect();
-            let Opt::Some { value: reports } = partition(domain, &measured_legs, &[]) else {
-                return Err("empty shared-fixing partition".into());
-            };
-            let mut rows: Vec<Vec<(Resolution, RuleBasisTag)>> = Vec::new();
-            for report in &reports {
-                let mut tuple = Vec::with_capacity(members.len());
-                for (col, &(claim_idx, ref leg)) in members.iter().enumerate() {
-                    let _ = col;
-                    let cell = report.award(leg);
-                    // Include cell sample; unbounded extremes are separately
-                    // verified by `check_tail_solvency` over `joint_basis`!
-                    let unit = match (&cell.low, &cell.high) {
-                        (Opt::Some { value: lo }, Opt::Some { value: hi }) if lo == hi => {
-                            lo.clone()
-                        }
-                        _ => cell.sample,
-                    };
-                    let capped = match &claims[claim_idx].settlement.law {
-                        Law::Complement { full, .. } => unit.max(&Q::zero()).min(full),
-                        Law::Premium { measured, .. } => match &measured.upper {
-                            Some(upper) => unit.max(&Q::zero()).min(upper),
-                            None => unit.max(&Q::zero()),
-                        },
-                        Law::Exchange(_) => Q::zero(),
-                    };
-                    tuple.push((Resolution::Determined(capped), RuleBasisTag::Nominal));
-                }
-                if !rows.contains(&tuple) {
-                    rows.push(tuple);
-                }
-                // Where cells are nonconstant bounded intervals, include both
-                // low and high endpoint combinations across the group.
-                let mut lo_tuple = Vec::with_capacity(members.len());
-                let mut hi_tuple = Vec::with_capacity(members.len());
-                let mut has_endpoints = false;
-                for &(claim_idx, ref leg) in &members {
-                    let cell = report.award(leg);
-                    if let (Opt::Some { value: lo }, Opt::Some { value: hi }) =
-                        (&cell.low, &cell.high)
-                    {
-                        if lo != hi {
-                            has_endpoints = true;
-                        }
-                        let cap = |u: &Q| match &claims[claim_idx].settlement.law {
-                            Law::Complement { full, .. } => u.max(&Q::zero()).min(full),
-                            Law::Premium { measured, .. } => match &measured.upper {
-                                Some(upper) => u.max(&Q::zero()).min(upper),
-                                None => u.max(&Q::zero()),
-                            },
-                            Law::Exchange(_) => Q::zero(),
-                        };
-                        lo_tuple.push((Resolution::Determined(cap(lo)), RuleBasisTag::Nominal));
-                        hi_tuple.push((Resolution::Determined(cap(hi)), RuleBasisTag::Nominal));
-                    }
-                }
-                if has_endpoints && lo_tuple.len() == members.len() {
-                    if !rows.contains(&lo_tuple) {
-                        rows.push(lo_tuple);
-                    }
-                    if !rows.contains(&hi_tuple) {
-                        rows.push(hi_tuple);
-                    }
-                }
-            }
-
-            // Shared-fixing fallback, review, and void branches:
-            if members
-                .iter()
-                .any(|&(i, _)| claims[i].settlement.measurement().is_some_and(|m| m.delayed.is_some()))
-            {
-                let mut delayed_row = Vec::with_capacity(members.len());
-                for &(i, ref leg) in &members {
-                    if let Some((days, val)) =
-                        claims[i].settlement.measurement().and_then(|m| m.delayed.clone())
-                    {
-                        delayed_row.push((
-                            Resolution::Determined(val),
-                            RuleBasisTag::FallbackDelayed {
-                                business_days: days,
-                            },
-                        ));
-                    } else {
-                        delayed_row.push((
-                            Resolution::Determined(leg.amount(&Q::zero()).max(&Q::zero())),
-                            RuleBasisTag::Nominal,
-                        ));
-                    }
-                }
-                if !rows.contains(&delayed_row) {
-                    rows.push(delayed_row);
-                }
-            }
-
-            if members.iter().any(|&(i, _)| {
-                claims[i]
-                    .settlement
-                    .measurement()
-                    .is_some_and(|m| m.determination.is_some())
-            }) {
-                let mut rev_lo = Vec::with_capacity(members.len());
-                let mut rev_hi = Vec::with_capacity(members.len());
-                for &(i, ref leg) in &members {
-                    if let Some((lo, hi)) = claims[i]
-                        .settlement
-                        .measurement()
-                        .and_then(|m| m.determination.clone())
-                    {
-                        rev_lo.push((Resolution::Determined(lo), RuleBasisTag::ReviewLower));
-                        rev_hi.push((Resolution::Determined(hi), RuleBasisTag::ReviewUpper));
-                    } else {
-                        let base = leg.amount(&Q::zero()).max(&Q::zero());
-                        rev_lo.push((Resolution::Determined(base.clone()), RuleBasisTag::Nominal));
-                        rev_hi.push((Resolution::Determined(base), RuleBasisTag::Nominal));
-                    }
-                }
-                if !rows.contains(&rev_lo) {
-                    rows.push(rev_lo);
-                }
-                if !rows.contains(&rev_hi) {
-                    rows.push(rev_hi);
-                }
-            }
-
-            if members.iter().any(|&(i, _)| claims[i].admits_void_refund) {
-                let void_row: Vec<_> = members
-                    .iter()
-                    .map(|&(i, ref leg)| {
-                        if claims[i].admits_void_refund {
-                            (Resolution::VoidRefund, RuleBasisTag::VoidRefund)
-                        } else {
-                            (
-                                Resolution::Determined(leg.amount(&Q::zero()).max(&Q::zero())),
-                                RuleBasisTag::Nominal,
-                            )
-                        }
-                    })
-                    .collect();
-                if !rows.contains(&void_row) {
-                    rows.push(void_row);
-                }
-            }
-
-            factors.push((indices, rows));
-        }
-
-        // A constitutive constraint over claims no fixing couples is a joint
-        // factor of its own: its allowed determinations are its rows, so a
-        // set of n exclusive claims has n + 1 worlds, never 2^n filtered
-        // down. A claim that admits a void can be voided in any of them.
-        let mut absorbed = vec![false; constraints.len()];
-        let mut taken: BTreeSet<usize> = BTreeSet::new();
-        for (c_idx, c) in constraints.iter().enumerate() {
-            if c.claim_indices.is_empty()
-                || c.claim_indices
-                    .iter()
-                    .any(|i| !standalone.contains(i) || taken.contains(i))
-            {
-                continue;
-            }
-            for tuple in &c.allowed {
-                if tuple.len() != c.claim_indices.len() {
-                    return Err("constraint tuple does not state every claim it constrains".into());
-                }
-            }
-            let mut rows: Vec<Vec<(Resolution, RuleBasisTag)>> = c
-                .allowed
-                .iter()
-                .map(|tuple| {
-                    tuple
-                        .iter()
-                        .map(|r| (r.clone(), RuleBasisTag::Nominal))
-                        .collect()
-                })
-                .collect();
-            for (col, &i) in c.claim_indices.iter().enumerate() {
-                if !claims[i].admits_void_refund {
-                    continue;
-                }
-                let mut voided = Vec::new();
-                for row in &rows {
-                    let mut v = row.clone();
-                    v[col] = (Resolution::VoidRefund, RuleBasisTag::VoidRefund);
-                    if !rows.contains(&v) && !voided.contains(&v) {
-                        voided.push(v);
-                    }
-                }
-                rows.extend(voided);
-            }
-            taken.extend(c.claim_indices.iter().copied());
-            absorbed[c_idx] = true;
-            factors.push((c.claim_indices.clone(), rows));
-        }
-        standalone.retain(|i| !taken.contains(i));
-
-        for idx in standalone {
-            let entry = &claims[idx];
-            let mut branches = Vec::new();
-            match &entry.settlement.law {
-                Law::Complement { full, .. } => {
-                    branches.push(vec![(Resolution::Determined(Q::zero()), RuleBasisTag::Nominal)]);
-                    if !full.is_zero() {
-                        branches.push(vec![(
-                            Resolution::Determined(full.clone()),
-                            RuleBasisTag::Nominal,
-                        )]);
-                    }
-                }
-                Law::Premium { measured, .. } => {
-                    branches.push(vec![(Resolution::Determined(Q::zero()), RuleBasisTag::Nominal)]);
-                    if let Some(upper) = &measured.upper {
-                        if !upper.is_zero() {
-                            branches.push(vec![(
-                                Resolution::Determined(upper.clone()),
-                                RuleBasisTag::Nominal,
-                            )]);
-                        }
-                    }
-                }
-                Law::Exchange(_) => {
-                    branches.push(vec![(Resolution::Pending, RuleBasisTag::Nominal)]);
-                }
-            }
-            if entry.admits_void_refund {
-                branches.push(vec![(Resolution::VoidRefund, RuleBasisTag::VoidRefund)]);
-            }
-            factors.push((vec![idx], branches));
-        }
-
-        // Cross independent factors and filter by constitutive constraints.
         let n_claims = claims.len();
+        let own: Vec<Vec<(Resolution, RuleBasisTag)>> = claims.iter().map(own_branches).collect();
+
+        let mut tables: Vec<Factor> = Vec::new();
+        let mut covered = vec![false; n_claims];
+        let mut observed_with = vec![None; n_claims];
+        let mut functions: Vec<(Vec<usize>, &Graph)> = Vec::new();
+        for (f, factor) in factors.iter().enumerate() {
+            match factor {
+                ScopeFactor::Rows {
+                    claims: idx,
+                    rows,
+                    observation,
+                } => {
+                    if idx.iter().any(|&i| i >= n_claims) {
+                        return Err("a factor names a claim outside its scope".into());
+                    }
+                    let mut table: Vec<Vec<(Resolution, RuleBasisTag)>> = Vec::new();
+                    for row in rows {
+                        if row.len() != idx.len() {
+                            return Err("a factor's row does not state every claim it covers".into());
+                        }
+                        // Each open outcome is every award its claim's terms allow.
+                        let mut partial: Vec<Vec<(Resolution, RuleBasisTag)>> = vec![Vec::new()];
+                        for (k, outcome) in row.iter().enumerate() {
+                            let options: Vec<(Resolution, RuleBasisTag)> = match outcome {
+                                Some(Resolution::VoidRefund) => {
+                                    vec![(Resolution::VoidRefund, RuleBasisTag::VoidRefund)]
+                                }
+                                Some(r) => vec![(r.clone(), RuleBasisTag::Nominal)],
+                                None => own[idx[k]]
+                                    .iter()
+                                    .filter(|(_, tag)| *tag != RuleBasisTag::VoidRefund)
+                                    .enumerate()
+                                    .map(|(j, (r, _))| {
+                                        let tag = if j == 0 {
+                                            RuleBasisTag::ReviewLower
+                                        } else {
+                                            RuleBasisTag::ReviewUpper
+                                        };
+                                        (r.clone(), tag)
+                                    })
+                                    .collect(),
+                            };
+                            let mut next = Vec::with_capacity(partial.len() * options.len());
+                            for prefix in &partial {
+                                for o in &options {
+                                    let mut v = prefix.clone();
+                                    v.push(o.clone());
+                                    next.push(v);
+                                }
+                            }
+                            partial = next;
+                        }
+                        for v in partial {
+                            if !table.contains(&v) {
+                                table.push(v);
+                            }
+                        }
+                    }
+                    // A claim that admits a void can be voided in any of them, alone or with
+                    // every other that admits one.
+                    let nominal = table.clone();
+                    for (col, &i) in idx.iter().enumerate() {
+                        if !claims[i].admits_void_refund {
+                            continue;
+                        }
+                        for row in &nominal {
+                            let mut v = row.clone();
+                            v[col] = (Resolution::VoidRefund, RuleBasisTag::VoidRefund);
+                            if !table.contains(&v) {
+                                table.push(v);
+                            }
+                        }
+                    }
+                    if let Some(row) = nominal.first() {
+                        let mut all = row.clone();
+                        for (col, &i) in idx.iter().enumerate() {
+                            if claims[i].admits_void_refund {
+                                all[col] = (Resolution::VoidRefund, RuleBasisTag::VoidRefund);
+                            }
+                        }
+                        if !table.contains(&all) {
+                            table.push(all);
+                        }
+                    }
+                    if table.is_empty() {
+                        return Err("a certified factor admits no joint resolution".into());
+                    }
+                    for &i in idx {
+                        covered[i] = true;
+                        if *observation {
+                            observed_with[i] = Some(f);
+                        }
+                    }
+                    tables.push((idx.clone(), table));
+                }
+                ScopeFactor::Function {
+                    claims: idx,
+                    program,
+                } => {
+                    if idx.len() <= 1 || idx.iter().any(|&i| i >= n_claims) {
+                        return Err("a combination names no legs or a claim outside its scope".into());
+                    }
+                    functions.push((idx.clone(), program));
+                }
+            }
+        }
+        let outputs: BTreeSet<usize> = functions
+            .iter()
+            .filter_map(|(idx, _)| idx.last().copied())
+            .collect();
+        for i in 0..n_claims {
+            if !covered[i] {
+                tables.push((vec![i], own[i].iter().map(|b| vec![b.clone()]).collect()));
+            }
+        }
+
+        // The join: a claim two factors cover resolves alike in both.
         let mut assignments: Vec<Vec<Option<(Resolution, RuleBasisTag)>>> =
             vec![vec![None; n_claims]];
-        for (indices, rows) in &factors {
+        for (indices, rows) in &tables {
+            // A combination's own terms resolve it only where its legs leave it open.
+            if indices.len() == 1 && outputs.contains(&indices[0]) {
+                continue;
+            }
             let mut next = Vec::with_capacity(assignments.len() * rows.len());
             for prefix in &assignments {
                 for row in rows {
                     let mut candidate = prefix.clone();
+                    let mut agrees = true;
                     for (&claim_idx, val) in indices.iter().zip(row) {
-                        candidate[claim_idx] = Some(val.clone());
+                        match &candidate[claim_idx] {
+                            Some((held, _)) if *held != val.0 => {
+                                agrees = false;
+                                break;
+                            }
+                            Some(_) => {}
+                            None => candidate[claim_idx] = Some(val.clone()),
+                        }
                     }
-                    // Prune immediately against any fully-bound constitutive constraint.
-                    let permitted = constraints
-                        .iter()
-                        .zip(&absorbed)
-                        .filter(|(_, done)| !**done)
-                        .all(|(c, _)| {
-                        if c.claim_indices.iter().any(|&i| candidate.get(i).and_then(Option::as_ref).is_none()) {
-                            return true;
-                        }
-                        // Void/Review branches are only excluded if explicitly covered.
-                        let all_nominal = c.claim_indices.iter().all(|&i| {
-                            matches!(candidate[i], Some((_, RuleBasisTag::Nominal)))
-                        });
-                        if !all_nominal {
-                            return true;
-                        }
-                        let tuple: Vec<Resolution> = c
-                            .claim_indices
-                            .iter()
-                            .filter_map(|&i| candidate[i].as_ref().map(|(r, _)| r.clone()))
-                            .collect();
-                        c.allowed.contains(&tuple)
-                    });
-                    if permitted {
+                    if agrees && !next.contains(&candidate) {
                         next.push(candidate);
                     }
                 }
             }
             assignments = next;
         }
-
+        // Each combination's award from its legs', where every leg is determined; where a leg is
+        // voided or pending, the combination resolves by its own terms.
+        for (idx, program) in &functions {
+            let Some((&out, legs)) = idx.split_last() else {
+                continue;
+            };
+            let mut next = Vec::with_capacity(assignments.len());
+            for a in &assignments {
+                let mut facts = Bindings::new();
+                let mut determined = true;
+                for (k, &leg) in legs.iter().enumerate() {
+                    match &a[leg] {
+                        Some((Resolution::Determined(v), _)) => {
+                            facts.insert(format!("leg{k}"), v.clone());
+                        }
+                        Some(_) | None => determined = false,
+                    }
+                }
+                let options: Vec<(Resolution, RuleBasisTag)> = if determined {
+                    let paid = program.evaluate(&facts)?;
+                    let mut amounts = paid.values();
+                    let award = match (amounts.next(), amounts.next()) {
+                        (None, None) => Q::zero(),
+                        (Some(v), None) => v.clone(),
+                        (Some(_) | None, Some(_)) => {
+                            return Err("a combination pays in more than one asset".into())
+                        }
+                    };
+                    let mut options = vec![(Resolution::Determined(award), RuleBasisTag::Nominal)];
+                    if claims[out].admits_void_refund {
+                        options.push((Resolution::VoidRefund, RuleBasisTag::VoidRefund));
+                    }
+                    options
+                } else {
+                    own[out].clone()
+                };
+                for o in options {
+                    match &a[out] {
+                        Some((held, _)) if *held != o.0 => {}
+                        Some(_) | None => {
+                            let mut v = a.clone();
+                            v[out] = Some(o);
+                            if !next.contains(&v) {
+                                next.push(v);
+                            }
+                        }
+                    }
+                }
+            }
+            assignments = next;
+        }
         if assignments.is_empty() {
-            return Err("constitutive constraints left an empty world domain Γ".into());
+            return Err("System One's factors leave the scope no admissible world".into());
         }
 
         // Cross with non-numeraire asset mark endpoints.
@@ -475,21 +378,25 @@ impl WorldDomain {
             claims,
             assets,
             worlds,
+            observed_with,
         })
     }
 
     /// Verify in `#![no_std]` `exact` (`joint_basis` + `check_multi_basis_payoff_infimum`)
     /// that a portfolio's net signed claim quantities (`signed_contracts` per
     /// claim in `self.claims`, including held inventory + executed legs) have
-    /// a finite lower bound across every infinite tail ray of every shared
-    /// [`view::terms::Fixing`] — refuting naked unbounded-loss tails while
+    /// a finite lower bound across every infinite tail ray of every observation System One
+    /// certifies their claims share — refuting naked unbounded-loss tails while
     /// certifying hedged verticals and spreads whose tail slopes cancel!
     pub fn check_tail_solvency(&self, signed_contracts: &[Q]) -> Result<(), String> {
         if signed_contracts.len() != self.claims.len() {
             return Err("tail solvency vector length differs from world claims".into());
         }
-        let mut by_fixing: Vec<(view::terms::Fixing, UnderlyingDomain, Vec<Measured>)> = Vec::new();
-        for (entry, qty) in self.claims.iter().zip(signed_contracts) {
+        // Claims on one certified observation are checked together; a measured claim on no
+        // observation System One certifies is checked alone.
+        let mut groups: BTreeMap<(Option<usize>, usize), (UnderlyingDomain, Vec<Measured>)> =
+            BTreeMap::new();
+        for (i, (entry, qty)) in self.claims.iter().zip(signed_contracts).enumerate() {
             if qty.is_zero() {
                 continue;
             }
@@ -502,16 +409,17 @@ impl WorldDomain {
                 Law::Exchange(_) => continue,
             };
             let scaled = m.normal.scale(&qty.mul(&mult));
-            if let Some((_, dom, legs)) = by_fixing.iter_mut().find(|(f, _, _)| *f == m.fixing) {
-                if *dom != m.domain {
-                    *dom = UnderlyingDomain::FullLine;
-                }
-                legs.push(scaled);
-            } else {
-                by_fixing.push((m.fixing.clone(), m.domain, vec![scaled]));
+            let group = match self.observed_with[i] {
+                Some(f) => (Some(f), 0),
+                None => (None, i),
+            };
+            let (dom, legs) = groups.entry(group).or_insert_with(|| (m.domain, Vec::new()));
+            if *dom != m.domain {
+                *dom = UnderlyingDomain::FullLine;
             }
+            legs.push(scaled);
         }
-        for (_, domain, legs) in by_fixing {
+        for (domain, legs) in groups.into_values() {
             let basis = joint_basis(domain, &legs);
             // The kernel states the infimum of the joint payoff over the
             // whole underlying domain, tails included, or refutes it.
@@ -838,65 +746,30 @@ impl BankrollState {
 
 }
 
-/// The agreement a listing is declared under (its `event`) when that
-/// declaration, as the view resolves it, states `mutually_exclusive`: at most
-/// one listing under it pays. Both are the venue's own parameters; where the
-/// venue states neither, nothing is inferred.
-pub fn exclusive_event(listing: &view::state::Listing) -> Option<Key> {
-    let term = |param: &exact::schema::Param, code: &[u8]| {
-        param.quantity.id().registry() == b"term" && param.quantity.id().code() == code
-    };
-    let exclusive = listing.params.iter().any(|p| {
-        term(p, b"mutually_exclusive") && matches!(p.value, ParamValue::Flag { value: true })
-    });
-    if !exclusive {
-        return None;
+/// A claim's resolutions by its own terms, where no certified factor determines it: nothing or
+/// its full award for a fixed award, nothing or its cap for a capped measured one, pending for a
+/// delivery; and its void where it admits one.
+fn own_branches(entry: &ClaimEntry) -> Vec<(Resolution, RuleBasisTag)> {
+    let mut branches = Vec::new();
+    match &entry.settlement.law {
+        Law::Complement { full, .. } => {
+            branches.push((Resolution::Determined(Q::zero()), RuleBasisTag::Nominal));
+            if !full.is_zero() {
+                branches.push((Resolution::Determined(full.clone()), RuleBasisTag::Nominal));
+            }
+        }
+        Law::Premium { measured, .. } => {
+            branches.push((Resolution::Determined(Q::zero()), RuleBasisTag::Nominal));
+            if let Some(upper) = &measured.upper {
+                if !upper.is_zero() {
+                    branches.push((Resolution::Determined(upper.clone()), RuleBasisTag::Nominal));
+                }
+            }
+        }
+        Law::Exchange(_) => branches.push((Resolution::Pending, RuleBasisTag::Nominal)),
     }
-    listing.params.iter().find_map(|p| {
-        let ParamValue::Agreement { agreement } = &p.value else {
-            return None;
-        };
-        term(p, b"event").then(|| scoped_key(agreement.id()))
-    })
-}
-
-/// The venue's declared exclusivity, as constitutive constraints over
-/// `claims`: claims under one exclusive event are determined so that at most
-/// one pays its full award. Every allowed determination is all of them at
-/// zero, or exactly one at its full award. Only claims whose law pays a fixed
-/// full award are constrained.
-pub fn declared_exclusivity(view: &View, claims: &[ClaimEntry]) -> Vec<ConstitutiveConstraint> {
-    let mut groups: BTreeMap<Key, Vec<usize>> = BTreeMap::new();
-    for (i, claim) in claims.iter().enumerate() {
-        let Law::Complement { full, .. } = &claim.settlement.law else {
-            continue;
-        };
-        if !full.is_positive() {
-            continue;
-        }
-        let agreement = Agreement::of(Scoped::of(&claim.listing.0, &claim.listing.1));
-        if let Some(event) = view.listing(&agreement).and_then(|l| exclusive_event(&l)) {
-            groups.entry(event).or_default().push(i);
-        }
+    if entry.admits_void_refund {
+        branches.push((Resolution::VoidRefund, RuleBasisTag::VoidRefund));
     }
-    let mut constraints = Vec::new();
-    for members in groups.into_values() {
-        if members.len() < 2 {
-            continue;
-        }
-        let mut allowed = vec![vec![Resolution::Determined(Q::zero()); members.len()]];
-        for (col, &i) in members.iter().enumerate() {
-            let Law::Complement { full, .. } = &claims[i].settlement.law else {
-                continue;
-            };
-            let mut one = vec![Resolution::Determined(Q::zero()); members.len()];
-            one[col] = Resolution::Determined(full.clone());
-            allowed.push(one);
-        }
-        constraints.push(ConstitutiveConstraint {
-            claim_indices: members,
-            allowed,
-        });
-    }
-    constraints
+    branches
 }

@@ -19,6 +19,8 @@
 //! by an order's price alone conditions on almost nothing the fill and payment depend on.
 
 use super::{Leg, Resolution};
+use reading::semantic::egraph::{Allowed, LoweredJointRelation, WallAuthority};
+use std::collections::BTreeMap;
 use exact::{
     num::{PosMag, Sign, Q},
     schema::Side,
@@ -32,6 +34,17 @@ use view::Key;
 pub fn total_risk() -> Q {
     // classified(owner_directive): Owen 2026-12-14 04:2xZ chose a 1% total evidence risk
     Q::from_u64_ratio(Sign::Pos, 1, PosMag::from_u64(100).expect("positive"))
+}
+
+/// The share of the desk's total evidence risk the `k`-th source of `K` is held to: `1/((k+1)(k+2))`
+/// of it, so the shares stay within the total however many sources join. Z*'s joint reads are
+/// the first source, the observation head the second, System One's credal factors the third.
+pub fn source_risk(k: u64) -> Q {
+    let n = (k + 1) * (k + 2);
+    total_risk().over(
+        Sign::Pos,
+        &exact::num::PosQ::whole(PosMag::from_u64(n).expect("positive")),
+    )
 }
 
 /// A claim at a resolution.
@@ -90,6 +103,13 @@ pub struct Part {
 pub enum Law {
     /// `lower <= P(every named claim at its resolution) <= upper`.
     World { at: Vec<At>, lower: Q, upper: Q },
+    /// `lower <= P(the claims' joint resolution is one of the rows)`: a credal factor of System
+    /// One's, over claims by listing. `None` in a row is any award the claim's terms allow.
+    Rows {
+        claims: Vec<Key>,
+        rows: Vec<Vec<Option<Resolution>>>,
+        lower: Q,
+    },
     /// `lower <= P(every part holds) <= upper`, for the orders the parts name sent together.
     Event { parts: Vec<Part>, lower: Q, upper: Q },
 }
@@ -166,6 +186,79 @@ impl CredalSet {
             }
         }
         Ok(Self { laws })
+    }
+
+    /// The laws System One's credal factors state. A factor resting on inferred authorities
+    /// keeps its rows with at least one less the most its authorities' disagreement rates can
+    /// be: each kind's rate bounded from its settled pairs and disagreements, anytime, at its
+    /// share of `risk` (System One's share of the desk's total), the k-th kind to appear taking
+    /// `1/((k+1)(k+2))` of it. `kinds` holds each kind's order of first appearance, kept across
+    /// decisions so a kind's share never moves. A kind with no settled pair has no measure, and
+    /// a factor resting on one states no law.
+    pub fn from_system_one(
+        lowered: &LoweredJointRelation,
+        risk: &Q,
+        kinds: &mut BTreeMap<String, u64>,
+    ) -> Result<(Self, BTreeMap<String, u64>), String> {
+        let risk = super::observation::q_f64(risk);
+        let mut laws = Vec::new();
+        let mut refusals: BTreeMap<String, u64> = BTreeMap::new();
+        for factor in &lowered.credal_factors {
+            let Allowed::Rows(rows) = &factor.allowed else {
+                *refusals
+                    .entry("system one: a credal combination is no law over rows".into())
+                    .or_default() += 1;
+                continue;
+            };
+            let mut most = 0.0;
+            let mut measured = true;
+            for authority in &factor.authorities {
+                let WallAuthority::Inferred {
+                    reader_version,
+                    kind,
+                    pairs,
+                    disagreements,
+                } = authority
+                else {
+                    continue;
+                };
+                if *pairs == 0 {
+                    measured = false;
+                    break;
+                }
+                let name = format!("{reader_version} {kind}");
+                let next = u64::try_from(kinds.len()).map_err(|_| "kinds")?;
+                let k = *kinds.entry(name).or_insert(next);
+                let share = risk / super::observation::fk(k);
+                let n = super::observation::f_count(*pairs);
+                let log_inv = (1.0 / share).ln() + (n * (n + 1.0)).ln();
+                most += super::observation::kl_bounds(*pairs, *disagreements, log_inv).1;
+            }
+            if !measured {
+                *refusals
+                    .entry("system one: a credal factor of a kind no settled pair measures".into())
+                    .or_default() += 1;
+                continue;
+            }
+            let lower = super::observation::down(1.0 - most);
+            if !lower.is_positive() {
+                *refusals
+                    .entry("system one: a credal factor its counts bound to nothing".into())
+                    .or_default() += 1;
+                continue;
+            }
+            let claims: Vec<Key> = factor.claims.iter().map(super::menu::claim_key).collect();
+            let rows: Vec<Vec<Option<Resolution>>> = rows
+                .iter()
+                .map(|row| row.iter().map(super::menu::resolution_of).collect())
+                .collect();
+            laws.push(Law::Rows {
+                claims,
+                rows,
+                lower,
+            });
+        }
+        Ok((Self { laws }, refusals))
     }
 
     /// The same set with the laws `other` states added.

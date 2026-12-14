@@ -4,11 +4,13 @@
 //! `decide shadow --tape TAPE --report FILE`
 //! `decide replay --tape TAPE`
 //!
-//! A decision is a pure function of the tape up to its cut: the view there, the bus chain through
-//! it, and the desk's own decisions recorded before it. At the cut it builds every scope's menu of
-//! venue-legal acts on the funded pools (`desk::outcome::menu::Scoped`), the credal set from the
-//! reads on the tape, and the joint factored problem (`desk::outcome::joint`), and decides against
-//! holding. Every decision is recorded, holding included, as an `EconomicDecision` on the decision
+//! A decision is a pure function of the tape up to its cut: the view there, System One's fold of
+//! every event through it, the bus chain through it, and the desk's own decisions recorded before
+//! it. At the cut it lowers System One (`reading::semantic::live::SystemOne::lowered`): its
+//! certified factors are which joint resolutions claims admit (`Γ`) and which claims one scope
+//! holds, and its credal factors are laws of `K` at the counts they rest on. On those it builds
+//! every scope's menu of venue-legal acts on the funded pools (`desk::outcome::menu::Scoped`) and
+//! the joint factored problem (`desk::outcome::joint`), and decides against holding. Every decision is recorded, holding included, as an `EconomicDecision` on the decision
 //! lane; an act sends each of its orders on capture's submission socket, citing the decision by its
 //! menu, its column, the chain and the cut.
 //!
@@ -23,7 +25,7 @@
 //! zero. Every pool's flows are discounted at it.
 
 use desk::outcome::{
-    credal::CredalSet,
+    credal::{source_risk, CredalSet},
     joint::{assemble, decide, orders, Decision, Joint, Source, Tier},
     menu::Scoped,
     world::BankrollState,
@@ -42,6 +44,7 @@ use intake::{
     Fold as Intake,
 };
 use reading::outcome::Compiler;
+use reading::semantic::{egraph::LoweredJointRelation, live::SystemOne};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -157,9 +160,12 @@ fn ratio(q: &Q) -> String {
 
 /// The decision at the view's cut: a pure function of the view, the chain and the ledger. `None`
 /// where no pool is funded: there is nothing to decide with.
+#[allow(clippy::too_many_arguments)]
 fn decide_at(
     view: &View,
     compiler: &mut Compiler,
+    one: &SystemOne,
+    kinds: &mut BTreeMap<String, u64>,
     chain: [u8; 32],
     ledger: &Ledger,
     deadline_monotonic_ns: u64,
@@ -178,12 +184,15 @@ fn decide_at(
         rates.insert((pool.origin.clone(), pool.asset.clone()), rate.clone());
     }
     let t0 = Instant::now();
-    let scoped = Scoped::from_view(view, compiler, chain, &bankroll)?;
+    let lowered = one.lowered()?;
+    let mut scoped = Scoped::from_view(view, compiler, &lowered, chain, &bankroll)?;
     let t1 = Instant::now();
     let menu = menu_digest(&scoped);
-    // The state model's conditional joint reads answer menus on the decision lane; none is on
-    // this tape yet, so the credal set holds no law and only `Γ` certifies.
-    let credal = CredalSet::vacuous();
+    // `K`: System One's credal factors at their counts, the third source of the desk's risk.
+    let (credal, refused) = CredalSet::from_system_one(&lowered, &source_risk(2), kinds)?;
+    for (reason, n) in refused {
+        *scoped.refusals.entry(reason).or_default() += n;
+    }
     let joint = assemble(&scoped, &bankroll, &credal, &rates)?;
     let t2 = Instant::now();
     let decision = decide(&joint)?;
@@ -196,7 +205,8 @@ fn decide_at(
         "scopes_kept": joint.problem.domain.scopes.len(),
     });
     let requests = requests(&joint, &decision, &bankroll, menu, chain, cut, deadline_monotonic_ns)?;
-    let record = record(&joint, &decision, &scoped, menu, chain, cut, &cash, &at_ns, &rate, &requests);
+    let mut record = record(&joint, &decision, &scoped, menu, chain, cut, &cash, &at_ns, &rate, &requests);
+    record["system_one"] = lowered_summary(&lowered, &credal);
     Ok(Some(Made {
         record,
         requests,
@@ -336,6 +346,50 @@ fn record(
     })
 }
 
+/// What System One stated at the cut, as the decision used it: its claims and readings, its
+/// factors in `Γ` and `K`, the laws `K` took from them, its walls, and every observation it
+/// lowered to no factor, by why.
+fn lowered_summary(lowered: &LoweredJointRelation, credal: &CredalSet) -> Value {
+    let competing = lowered
+        .claims
+        .iter()
+        .filter(|c| matches!(c.reading, reading::semantic::egraph::LoweredReading::Competing { .. }))
+        .count();
+    let mut unlowered: BTreeMap<String, u64> = BTreeMap::new();
+    for (_, why) in &lowered.unlowered {
+        *unlowered.entry(format!("{why:?}")).or_default() += 1;
+    }
+    json!({
+        "claims": lowered.claims.len(),
+        "competing_readings": competing,
+        "factors": lowered.factors.len(),
+        "credal_factors": lowered.credal_factors.len(),
+        "credal_laws": credal.laws.len(),
+        "walls": lowered.walls.len(),
+        "credal_walls": lowered.credal_walls.len(),
+        "unlowered": unlowered,
+    })
+}
+
+/// Fold a step's events into System One, after the view has taken them.
+fn fold_one(one: &mut SystemOne, view: &View, events: &[view::Event]) -> Result<(), String> {
+    for event in events {
+        one.apply(view, event)?;
+    }
+    Ok(())
+}
+
+/// System One as it stands for `view`: every listing and determination it holds, read in the
+/// order of the records that established them.
+fn read_one(view: &View) -> Result<SystemOne, String> {
+    let mut one = SystemOne::new(SYSTEM_ONE)?;
+    one.read_view(view)?;
+    Ok(one)
+}
+
+/// The version System One's statements name in the decider.
+const SYSTEM_ONE: &str = "decide";
+
 /// The decision lane's request for one record.
 fn lane_request(cut: u64, record: &Value) -> Value {
     json!({
@@ -399,6 +453,8 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         let replica = rebuild(&tape, follower.resumes_at())?;
         follower.resume(replica);
     }
+    let mut one = read_one(follower.view())?;
+    let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
     let decisions = Submitter::decisions(&tape);
     let orders = Submitter::new(&tape);
     let mut out = BufWriter::new(
@@ -419,12 +475,14 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         loop {
             match follower.poll().map_err(|s| format!("ring stopped: {s:?}"))? {
                 Followed::Step(applied) => {
+                    fold_one(&mut one, follower.view(), &applied.outcome.events)?;
                     chain = Some(applied.chain);
                     moved = true;
                 }
                 Followed::Gap { .. } => {
                     let replica = rebuild(&tape, follower.resumes_at())?;
                     follower.resume(replica);
+                    one = read_one(follower.view())?;
                     chain = None;
                 }
                 Followed::Level => break,
@@ -433,12 +491,14 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         let Some(at_chain) = chain else {
             // Nothing applied since the last rebuild: wait for the next step.
             if let Followed::Step(applied) = follower.wait().map_err(|s| format!("ring stopped: {s:?}"))? {
+                fold_one(&mut one, follower.view(), &applied.outcome.events)?;
                 chain = Some(applied.chain);
             }
             continue;
         };
         if !moved {
             if let Followed::Step(applied) = follower.wait().map_err(|s| format!("ring stopped: {s:?}"))? {
+                fold_one(&mut one, follower.view(), &applied.outcome.events)?;
                 chain = Some(applied.chain);
             }
             continue;
@@ -448,7 +508,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             .monotonic_ns
             .checked_add(u64::try_from(took.as_nanos()).map_err(|_| "decision time overflow")?)
             .ok_or("the deadline does not fit the clock")?;
-        match decide_at(follower.view(), &mut compiler, at_chain, &ledger, deadline) {
+        match decide_at(follower.view(), &mut compiler, &one, &mut kinds, at_chain, &ledger, deadline) {
             Ok(None) => {}
             Ok(Some(made)) => {
                 let request = lane_request(follower.view().cut_u64(), &made.record);
@@ -496,13 +556,16 @@ fn shadow(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     let mut out = BufWriter::new(File::create(&report).map_err(|e| format!("{}: {e}", report.display()))?);
     let mut compiler = Compiler::default();
     let mut ledger = Ledger::default();
+    let mut one = SystemOne::new(SYSTEM_ONE)?;
+    let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
     // The next decision is due once the tape's clock has passed the last one's time plus what it
     // took to make: as often as deciding allows, as it would have run live.
     let mut due_ns = Q::zero();
     let mut decided = 0u64;
     let mut unfunded = 0u64;
     while let Some(env) = reader.read_next().map_err(|e| format!("read tape: {e}"))? {
-        fold.take(&env);
+        let step = fold.take(&env);
+        fold_one(&mut one, fold.view(), &step.events)?;
         let view = fold.view();
         let Some(now) = view.current_utc() else {
             continue;
@@ -513,7 +576,7 @@ fn shadow(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         }
         let started = Instant::now();
         let chain: [u8; 32] = Sha256::digest(env.seq.0.to_le_bytes()).into();
-        let line = match decide_at(view, &mut compiler, chain, &ledger, 0) {
+        let line = match decide_at(view, &mut compiler, &one, &mut kinds, chain, &ledger, 0) {
             Ok(None) => {
                 unfunded += 1;
                 None
@@ -561,6 +624,8 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     let mut fold = Intake::with_blob_store(reader.blob_store());
     let mut compiler = Compiler::default();
     let mut ledger = Ledger::default();
+    let mut one = SystemOne::new(SYSTEM_ONE)?;
+    let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
     let mut checked = 0u64;
     let mut pending = recorded.iter().peekable();
     // The chain a decision cites is the bus's through its cut; replay holds the rest of the
@@ -573,7 +638,7 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             let recorded: Value =
                 serde_json::from_slice(bytes).map_err(|e| format!("decision at {cut}: {e}"))?;
             let chain = chain_of(&recorded)?;
-            let made = decide_at(fold.view(), &mut compiler, chain, &ledger, 0)?
+            let made = decide_at(fold.view(), &mut compiler, &one, &mut kinds, chain, &ledger, 0)?
                 .ok_or_else(|| format!("a decision was recorded at cut {cut} with no funded pool"))?;
             if made.record != recorded {
                 return Err(format!("the decision recorded at cut {cut} differs from its replay"));
@@ -582,7 +647,8 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             checked += 1;
             pending.next();
         }
-        fold.take(&env);
+        let step = fold.take(&env);
+        fold_one(&mut one, fold.view(), &step.events)?;
     }
     if pending.peek().is_some() {
         return Err("a recorded decision's cut lies past the tape".into());
