@@ -18,6 +18,7 @@ pub mod liquidity;
 pub mod message;
 pub mod num;
 pub mod order_wire;
+pub mod planes;
 pub mod pmus;
 pub mod provenance;
 pub mod relay;
@@ -32,6 +33,7 @@ use std::sync::Arc;
 use view::Event;
 
 pub use codecs::{declared, declared_frame, CaptureRecord, Codecs, Reader, StatedBy, DECLARATIONS};
+pub use planes::{Place, Plane};
 
 /// Frame `kind` value marking the final page of a complete cursor-to-EOF history traversal
 /// starting from page 1 (`eof == true` / empty cursor). This diagnostic alone establishes no

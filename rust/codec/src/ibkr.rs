@@ -1482,7 +1482,7 @@ pub fn encode_req_positions() -> Vec<u8> {
         .expect("valid ReqPositions")
 }
 
-fn is_documented_canonical_id(id: u32) -> bool {
+pub(crate) fn is_documented_canonical_id(id: u32) -> bool {
     matches!(
         id,
         1..=21 | 45..=46 | 49..=50 | 52..=55 | 57..=59 | 61..=68 | 71..=111

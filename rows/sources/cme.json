@@ -4,6 +4,11 @@
   "readers": {
     "http/governing_root": "governing.root_summary"
   },
+  "planes": {
+    "frames": {
+      "http/governing_root": "catalog"
+    }
+  },
   "public": {
     "frames": [
       "http/governing_root"

@@ -21,6 +21,28 @@
     "rest/cfm_sweeps": "coinbase.cfm_sweeps",
     "ws/user": "coinbase.ws_user"
   },
+  "planes": {
+    "frames": {
+      "ws/market": "market",
+      "ws/advanced": "market",
+      "rest/accounts": "custody",
+      "rest/products": "catalog",
+      "rest/product": "catalog",
+      "rest/fills": "custody",
+      "rest/orders": "custody",
+      "rest/orders_open": "custody",
+      "rest/order": "custody",
+      "rest/transactions": "custody",
+      "rest/transaction_summary": "custody",
+      "rest/transaction_summary_fcm": "custody",
+      "rest/fcm_balance": "custody",
+      "rest/balance_summary": "custody",
+      "rest/cfm_positions": "custody",
+      "rest/cfm_margin_window": "custody",
+      "rest/cfm_sweeps": "custody",
+      "ws/user": "custody"
+    }
+  },
   "public": {
     "frames": [
       "rest/product",

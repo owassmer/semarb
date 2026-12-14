@@ -4,6 +4,11 @@
   "readers": {
     "https:{url..}": "issuer.document"
   },
+  "planes": {
+    "frames": {
+      "https:{url..}": "catalog"
+    }
+  },
   "public": {
     "frames": [
       "https:{url..}"

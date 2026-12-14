@@ -30,6 +30,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use view::Event;
 
+use crate::planes::{Place, Placement, Plane, Planes};
 use crate::{
     coinbase, global_discovery, ibkr, ibkr_public, kalshi, message, pmus, provenance, sources,
     terms, DecodeError,
@@ -450,9 +451,21 @@ struct Readers {
     /// The publisher each channel the origin relays a publisher's series on carries, by the
     /// origin's own name for the channel ([`crate::relay`]).
     relays: BTreeMap<Vec<u8>, String>,
+    /// Where each bound channel's frames go ([`crate::planes`]). `None` where the bindings come
+    /// from a record that states nothing of it: a recorder row, or a declaration with no `planes`.
+    planes: Option<Planes>,
 }
 
 impl Readers {
+    /// Every channel grammar these readers bind, with its reader.
+    fn bound(&self) -> Vec<(&str, Reader)> {
+        self.literal
+            .iter()
+            .map(|(grammar, reader)| (grammar.as_str(), *reader))
+            .chain(self.grammars.iter().map(|(grammar, _, reader)| (grammar.as_str(), *reader)))
+            .collect()
+    }
+
     fn bind(&mut self, grammar: &str, reader: Reader) -> Result<(), String> {
         let parsed = Grammar::parse(grammar).ok_or_else(|| format!("invalid channel grammar {grammar:?}"))?;
         if parsed.is_literal() {
@@ -593,6 +606,112 @@ impl Codecs {
         }
     }
 
+    /// Where a frame goes ([`crate::planes`]): the place its run's declaration states for the
+    /// frame's channel; for a channel whose connection carries several planes' messages, the
+    /// place of the one envelope the frame is; for a recorder's record that describes another
+    /// channel's frames, where that channel's frames go. A run whose declaration states no planes
+    /// is placed by what this build's declaration of the same origin states for the same channel
+    /// grammar. A declaration goes to every plane.
+    pub fn plane(&self, origin: &str, channel: &str, payload: &[u8]) -> Result<Place, DecodeError> {
+        if channel == DECLARATIONS {
+            return Ok(Place::of(&[Plane::Custody, Plane::Market, Plane::Catalog]));
+        }
+        let (grammar, _) = self.binding(origin, channel)?;
+        let placement = self.with_planes(origin, channel, |planes| match planes.place(grammar, payload) {
+            Some(placed) => placed,
+            None => Err(format!("no plane is stated for channel grammar {grammar:?}")),
+        })?;
+        match placement {
+            Placement::At(place) => Ok(place),
+            Placement::Of { origin: named, channel: of } => {
+                let (grammar, _) = self.binding(&named, &of)?;
+                self.with_planes(&named, &of, |planes| {
+                    planes.of_channel(grammar).ok_or_else(|| {
+                        format!("channel grammar {grammar:?} is placed by what its records name, not as a channel")
+                    })
+                })
+            }
+        }
+    }
+
+    /// Where a frame we sent on a channel goes. The planes a declaration states are of what a
+    /// channel's venue sends, so a frame we sent on a connection whose messages go by envelope (a
+    /// subscription, which the session reading that connection keeps) goes to every plane those
+    /// messages go to; on any other channel it goes where the channel's frames go, a recorder's
+    /// record where the channel it names sends its frames ([`Self::plane`]).
+    pub fn sent_plane(&self, origin: &str, channel: &str, payload: &[u8]) -> Result<Place, DecodeError> {
+        if channel == DECLARATIONS {
+            return self.plane(origin, channel, payload);
+        }
+        let (grammar, _) = self.binding(origin, channel)?;
+        let by_envelope = self.with_planes(origin, channel, |planes| Ok(planes.envelopes.contains_key(grammar)))?;
+        if !by_envelope {
+            return self.plane(origin, channel, payload);
+        }
+        self.with_planes(origin, channel, |planes| {
+            planes
+                .of_channel(grammar)
+                .ok_or_else(|| format!("channel grammar {grammar:?} has no envelope"))
+        })
+    }
+
+    /// Read the planes the declaration in force for `origin` states.
+    fn with_planes<T>(
+        &self,
+        origin: &str,
+        channel: &str,
+        read: impl FnOnce(&Planes) -> Result<T, String>,
+    ) -> Result<T, DecodeError> {
+        let err = |why: String| DecodeError::new(origin, channel, why);
+        let planes = self
+            .origins
+            .get(origin)
+            .and_then(|readers| readers.planes.as_ref())
+            .ok_or_else(|| err("the bindings in force for this origin state no planes".to_owned()))?;
+        read(planes).map_err(err)
+    }
+
+    /// Where this build's declaration of `origin` sends the frames of the channels `bound` binds:
+    /// each channel grammar as this build places it, and one this build does not bind as this
+    /// build places every grammar it reads with the same reader, where those agree. With the
+    /// grammars it places neither way. For bindings stated before declarations stated planes: a
+    /// declaration recorded before (`crate::superseded`) and the readers a recorder row states.
+    pub(crate) fn build_planes(
+        origin: &str,
+        bound: &[(String, Reader)],
+    ) -> Result<(Planes, Vec<String>), DecodeError> {
+        let err = |why: String| DecodeError::new(origin, DECLARATIONS, why);
+        let build = declared()?;
+        let readers = build
+            .origins
+            .get(origin)
+            .ok_or_else(|| err("this build declares no readers for this origin".to_owned()))?;
+        let stated = readers
+            .planes
+            .as_ref()
+            .ok_or_else(|| err("this build's declaration of this origin states no planes".to_owned()))?;
+        let mut planes = Planes::default();
+        let mut unplaced = Vec::new();
+        for (grammar, reader) in bound {
+            if let Some(entry) = stated.entry(grammar) {
+                planes.put(grammar, entry);
+                continue;
+            }
+            let mut alike = readers
+                .bound()
+                .into_iter()
+                .filter(|(_, read_by)| read_by == reader)
+                .map(|(same, _)| stated.entry(same));
+            match alike.next() {
+                Some(Some(first)) if alike.all(|entry| entry.as_ref() == Some(&first)) => {
+                    planes.put(grammar, first);
+                }
+                Some(_) | None => unplaced.push(grammar.clone()),
+            }
+        }
+        Ok((planes, unplaced))
+    }
+
     /// Whether a declaration is public, as the public bundle records one: this build reads it,
     /// and every term it states cites something, and only documents of the issuers' archives
     /// ([`provenance::public_declaration`]). A declaration that states only readers is public; one
@@ -641,6 +760,18 @@ impl Codecs {
                 readers.public =
                     parse_public(doc.get("public"), &readers).map_err(|why| err(origin, why))?;
                 readers.relays = parse_relays(doc.get("relays")).map_err(|why| err(origin, why))?;
+                readers.planes = match doc.get("planes") {
+                    None => None,
+                    Some(stated) => {
+                        let bound: BTreeSet<&str> = readers
+                            .literal
+                            .keys()
+                            .map(String::as_str)
+                            .chain(readers.grammars.iter().map(|(grammar, _, _)| grammar.as_str()))
+                            .collect();
+                        Some(Planes::parse(stated, &bound).map_err(|why| err(origin, why))?)
+                    }
+                };
                 self.origins.insert(origin.to_owned(), readers);
             }
             Some(other) => return Err(err(origin, format!("readers is not a map: {other}"))),
@@ -684,6 +815,12 @@ impl Codecs {
                 return None;
             };
             map.insert("public".to_owned(), stated);
+        }
+        if let (Some(planes), Some(map)) = (&readers.planes, doc.as_object_mut()) {
+            let Ok(stated) = serde_json::to_value(planes) else {
+                return None;
+            };
+            map.insert("planes".to_owned(), stated);
         }
         // A declaration states the grammar it is written in, so a later build reads it through
         // the changes it does not carry (`crate::superseded`).
@@ -999,7 +1136,18 @@ fn parse_recorders(bytes: &[u8]) -> Result<BTreeMap<[u8; 32], Recorded>, DecodeE
             let map = map
                 .as_object()
                 .ok_or_else(|| err(format!("readers of {origin:?} are not a map")))?;
-            let parsed = parse_readers(map).map_err(|why| err(format!("{origin}: {why}")))?;
+            let mut parsed = parse_readers(map).map_err(|why| err(format!("{origin}: {why}")))?;
+            // A row states readers only: its runs' channels go where this build's declaration of
+            // the origin sends them, and a channel it places neither way has its frames refused
+            // where they are routed.
+            let bound: Vec<(String, Reader)> = parsed
+                .bound()
+                .into_iter()
+                .map(|(grammar, reader)| (grammar.to_owned(), reader))
+                .collect();
+            if let Ok((planes, _)) = Codecs::build_planes(origin, &bound) {
+                parsed.planes = Some(planes);
+            }
             readers.origins.insert(origin.clone(), parsed);
         }
         if table.insert(binary, Recorded { readers }).is_some() {
@@ -1257,6 +1405,111 @@ mod tests {
             assert!(!old.broadcast("kalshi", "rest/balance", 200, b"{}").expect("stated"));
         }
     }
+
+    #[test]
+    fn every_source_this_build_declares_states_where_its_channels_go() {
+        let declared = declared().expect("checked-in declarations");
+        assert!(!declared.origins.is_empty());
+        for (origin, readers) in &declared.origins {
+            assert!(readers.planes.is_some(), "{origin} states no planes");
+        }
+    }
+
+    #[test]
+    fn ibkrs_messages_go_by_every_id_its_reader_documents_and_no_other() {
+        let declared = declared().expect("checked-in declarations");
+        for channel in ["tws/v228", ibkr::GRAMMAR] {
+            for canonical in 1..=u32::from(u8::MAX) {
+                let wire = (canonical + ibkr::PROTOBUF_MSG_ID_OFFSET).to_be_bytes();
+                let placed = declared.plane("ibkr", channel, &wire);
+                assert_eq!(placed.is_ok(), ibkr::is_documented_canonical_id(canonical), "{channel} {canonical}");
+                // What the tape keeps as rolling market data is the market's.
+                if ibkr::is_rolling_v228_frame(&wire) {
+                    assert!(matches!(placed, Ok(place) if place == Place::one(Plane::Market)), "{channel} {canonical}");
+                }
+            }
+        }
+        let custody = [ibkr::MSG_ORDER_STATUS, ibkr::MSG_EXECUTION_DATA, ibkr::MSG_COMMISSION_REPORT, ibkr::MSG_POSITION];
+        for wire in custody {
+            assert!(matches!(declared.plane("ibkr", "tws/v228", &wire.to_be_bytes()), Ok(place) if place == Place::one(Plane::Custody)));
+        }
+        let catalog = [ibkr::MSG_CONTRACT_DATA, ibkr::MSG_CONTRACT_DATA_END, ibkr::MSG_SEC_DEF_OPT_PARAMETER];
+        for wire in catalog {
+            assert!(matches!(declared.plane("ibkr", "tws/v228", &wire.to_be_bytes()), Ok(place) if place == Place::one(Plane::Catalog)));
+        }
+    }
+
+    #[test]
+    fn a_declaration_recorded_before_planes_is_read_with_this_builds_planes() {
+        let before = br#"{"schema_version":1,"origin":"kalshi","readers":{"rest/fills":"kalshi.fills","rest/markets":"kalshi.markets_or_events","external-api.kalshi.com/trade-api/v2/portfolio/settlements":"kalshi.settlements"},"terms":[]}"#;
+        // Read as it stands, it states no planes, and nothing of it is placed.
+        let mut unread = Codecs::default();
+        unread.declare(before).expect("its readers bind");
+        assert!(unread.plane("kalshi", "rest/fills", b"{}").is_err());
+        // Read through the grammar's changes, its channels go where this build sends them, and a
+        // channel this build no longer binds goes where this build sends its reader's frames.
+        let mut run = Codecs::default();
+        run.declare(&crate::superseded::read_recorded(before).expect("read")).expect("declared");
+        let custody = Place::one(Plane::Custody);
+        assert!(matches!(run.plane("kalshi", "rest/fills", b"{}"), Ok(place) if place == custody));
+        assert!(matches!(run.plane("kalshi", "rest/markets", b"{}"), Ok(place) if place == Place::one(Plane::Catalog)));
+        assert!(matches!(
+            run.plane("kalshi", "external-api.kalshi.com/trade-api/v2/portfolio/settlements", b"{}"),
+            Ok(place) if place == custody
+        ));
+        // A declaration that states its planes is read as it states them.
+        let stated = br#"{"schema_version":1,"origin":"kalshi","readers":{"rest/fills":"kalshi.fills"},"planes":{"frames":{"rest/fills":"market"}},"terms":[]}"#;
+        run.declare(&crate::superseded::read_recorded(stated).expect("read")).expect("declared");
+        assert!(matches!(run.plane("kalshi", "rest/fills", b"{}"), Ok(place) if place == Place::one(Plane::Market)));
+        let unplaced = br#"{"schema_version":1,"origin":"kalshi","readers":{"rest/fills":"kalshi.fills","rest/markets":"kalshi.markets_or_events"},"planes":{"frames":{"rest/fills":"custody"}},"terms":[]}"#;
+        assert!(Codecs::default().declare(unplaced).is_err());
+        // Its document states the planes again, so a reader of the tape it heads places alike.
+        let again = run.declaration("kalshi").expect("bound");
+        let mut read = Codecs::default();
+        read.declare(&crate::superseded::read_recorded(&again).expect("read")).expect("declared");
+        assert!(matches!(read.plane("kalshi", "rest/fills", b"{}"), Ok(place) if place == Place::one(Plane::Market)));
+    }
+
+    #[test]
+    fn a_subscription_we_sent_goes_where_the_messages_of_its_connection_go() {
+        let declared = declared().expect("checked-in declarations");
+        let subscribe = br#"{"cmd":"subscribe","id":1,"params":{"channels":["fill","user_orders"]}}"#;
+        // No envelope of what Kalshi sends is a command we send.
+        assert!(declared.plane("kalshi", "ws/v2", subscribe).is_err());
+        let every = Place::of(&[Plane::Custody, Plane::Market, Plane::Catalog]);
+        assert!(matches!(declared.sent_plane("kalshi", "ws/v2", subscribe), Ok(place) if place == every));
+        let private = declared.sent_plane("polymarket-us", "ws/private", br#"{"subscribe":{"requestId":"init-1"}}"#);
+        assert!(matches!(private, Ok(place) if place.has(Plane::Custody) && place.has(Plane::Market)));
+        // A request a recorder sent goes where the channel it names goes.
+        let request = br#"{"schema":1,"origin":"kalshi","channel":"rest/fills","page":1}"#;
+        assert!(matches!(declared.sent_plane("capture", "history/request", request), Ok(place) if place == Place::one(Plane::Custody)));
+        assert!(matches!(declared.sent_plane("kalshi", "rest/fills", b"{}"), Ok(place) if place == Place::one(Plane::Custody)));
+    }
+
+    #[test]
+    fn a_recorder_rows_channels_go_where_this_build_sends_their_readers_frames() {
+        let mut placed = 0;
+        for row in recorders().expect("table").values() {
+            for (origin, readers) in &row.readers.origins {
+                for (grammar, _) in readers.bound() {
+                    if let Ok(place) = row.readers.plane(origin, grammar, b"{}") {
+                        placed += usize::from(place.planes().count() > 0);
+                    }
+                }
+            }
+        }
+        assert!(placed > 0);
+        let old = recorders()
+            .expect("table")
+            .values()
+            .map(|row| &row.readers)
+            .find(|codecs| codecs.reader("kalshi", "external-api.kalshi.com/trade-api/v2/portfolio/fills").is_ok())
+            .expect("a recorder that named Kalshi's fills by their URL");
+        let fills = old.plane("kalshi", "external-api.kalshi.com/trade-api/v2/portfolio/fills", b"{}");
+        assert!(matches!(fills, Ok(place) if place == Place::one(Plane::Custody)));
+        let markets = old.plane("kalshi", "external-api.kalshi.com/trade-api/v2/markets", b"{}");
+        assert!(matches!(markets, Ok(place) if place == Place::one(Plane::Catalog)));
+    }
 }
 
 // ---- The byte form of this module's state (`view::encoding`), which the fold's snapshot is
@@ -1272,7 +1525,7 @@ view::encoded_record!(Public { frames, envelopes, bundle });
 view::encoded_record!(Envelope { json, sbe });
 view::encoded_record!(SbeEnvelope { schema, version, templates });
 view::encoded_record!(JsonEnvelope { tag, values, bodies, metadata, empty });
-view::encoded_record!(Readers { literal, grammars, public, relays });
+view::encoded_record!(Readers { literal, grammars, public, relays, planes });
 view::encoded_record!(Codecs { origins, cited });
 
 /// A reader's byte form is its name ([`Reader::name`], read back by [`Reader::named`]), so the form

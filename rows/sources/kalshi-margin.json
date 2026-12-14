@@ -10,6 +10,24 @@
     "rest/margin_funding_historical": "kalshi-margin.funding_historical",
     "rest/margin_trades": "kalshi-margin.trades"
   },
+  "planes": {
+    "frames": {
+      "rest/margin_markets": ["market", "catalog"],
+      "rest/margin_risk_parameters": "catalog",
+      "rest/margin_corporate_actions": "catalog",
+      "rest/margin_exchange_status": "catalog",
+      "rest/margin_funding_historical": "market",
+      "rest/margin_trades": "market"
+    },
+    "envelopes": {
+      "ws/margin": [
+        {"place": "catalog", "json": {"tag": "type", "values": ["corporate_actions", "exchange_status", "market_lifecycle_v2"]}},
+        {"place": ["custody", "market", "catalog"], "json": {"tag": "type", "values": ["error", "list_subscriptions", "ok", "subscribed", "unsubscribed"]}},
+        {"place": "market", "sbe": {"schema": 2, "version": 1, "templates": [1, 2, 3, 4, 5]}},
+        {"place": "custody", "sbe": {"schema": 2, "version": 1, "templates": [6, 7, 9]}}
+      ]
+    }
+  },
   "public": {
     "frames": [
       "rest/margin_corporate_actions",

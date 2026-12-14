@@ -5,6 +5,12 @@
     "{document}": "bundle.document",
     "archive-manifest/{digest}": "bundle.document"
   },
+  "planes": {
+    "frames": {
+      "{document}": "catalog",
+      "archive-manifest/{digest}": "catalog"
+    }
+  },
   "public": {
     "frames": [],
     "envelopes": {},

@@ -59,6 +59,10 @@ pub const CHANGES: &[Change] = &[
         commit: "history-streams",
         read: history_and_completion_by_name,
     },
+    Change {
+        commit: "planes",
+        read: planes_as_this_build_places,
+    },
 ];
 
 /// The place in [`CHANGES`] of the change `commit` made.
@@ -371,5 +375,44 @@ fn history_and_completion_by_name(doc: &mut Value) -> Result<(), DecodeError> {
             }
         }
     }
+    Ok(())
+}
+
+/// planes: a declaration states which plane of the desk each channel it binds sends its frames
+/// to (`crate::planes`). One written before states none, and its channels go where this build's
+/// declaration of the same origin sends them, a channel this build no longer binds where this
+/// build sends its reader's frames (`crate::Codecs::build_planes`). A channel placed neither way
+/// leaves the declaration unread, by its name.
+fn planes_as_this_build_places(doc: &mut Value) -> Result<(), DecodeError> {
+    let refused = |detail: String| DecodeError::new("terms", DECLARATIONS, detail);
+    let Some(object) = doc.as_object_mut() else {
+        return Ok(());
+    };
+    if object.contains_key("planes") {
+        return Ok(());
+    }
+    let Some(Value::Object(readers)) = object.get("readers") else {
+        return Ok(());
+    };
+    let origin = object
+        .get("origin")
+        .and_then(Value::as_str)
+        .ok_or_else(|| refused("a declaration that binds readers names no origin".into()))?;
+    let mut bound = Vec::with_capacity(readers.len());
+    for (grammar, name) in readers {
+        let reader = name
+            .as_str()
+            .and_then(crate::Reader::named)
+            .ok_or_else(|| refused(format!("{grammar:?} is bound to no reader this build has: {name}")))?;
+        bound.push((grammar.clone(), reader));
+    }
+    let (planes, unplaced) = crate::Codecs::build_planes(origin, &bound)?;
+    if let Some(grammar) = unplaced.first() {
+        return Err(refused(format!(
+            "this build sends the frames of {origin}'s channel {grammar:?} to no plane"
+        )));
+    }
+    let stated = serde_json::to_value(planes).map_err(|e| refused(format!("planes: {e}")))?;
+    object.insert("planes".to_owned(), stated);
     Ok(())
 }

@@ -4,6 +4,11 @@
   "readers": {
     "ntp/v4": "ntp.reply"
   },
+  "planes": {
+    "frames": {
+      "ntp/v4": ["custody", "market", "catalog"]
+    }
+  },
   "public": {
     "frames": [
       "ntp/v4"

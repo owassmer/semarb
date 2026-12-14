@@ -4,6 +4,11 @@
   "readers": {
     "rest/ticker": "kraken.ticker"
   },
+  "planes": {
+    "frames": {
+      "rest/ticker": "market"
+    }
+  },
   "public": {
     "frames": [
       "rest/ticker"

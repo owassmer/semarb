@@ -8,6 +8,15 @@
     "rest/instruments_swap": "okx.instruments",
     "ws/v5/public": "okx.public"
   },
+  "planes": {
+    "frames": {
+      "rest/tickers_spot": "market",
+      "rest/tickers_swap": "market",
+      "rest/mark_price_swap": "market",
+      "rest/instruments_swap": "catalog",
+      "ws/v5/public": "market"
+    }
+  },
   "public": {
     "frames": [
       "rest/instruments_swap",

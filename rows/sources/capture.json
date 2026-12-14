@@ -12,6 +12,21 @@
     "order/transport": "capture.order_transport",
     "order/entry-receipt": "capture.order_entry_receipt"
   },
+  "planes": {
+    "frames": {
+      "runtime/streams": ["custody", "market", "catalog"],
+      "runtime/latency": ["custody", "market", "catalog"],
+      "stream/closed": ["custody", "market", "catalog"],
+      "keeper/designation": "custody",
+      "order/verifier": "custody",
+      "order/transport": "custody",
+      "order/entry-receipt": "custody"
+    },
+    "named": {
+      "session/environment": {"origin": "origin", "channel": "channel"},
+      "history/request": {"origin": "origin", "channel": "channel"}
+    }
+  },
   "public": {
     "frames": [],
     "envelopes": {}

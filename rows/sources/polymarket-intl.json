@@ -6,6 +6,13 @@
     "rest/sampling_markets": "polymarket-intl.sampling_markets",
     "ws/market": "polymarket-intl.market_channel"
   },
+  "planes": {
+    "frames": {
+      "rest/markets_active": ["market", "catalog"],
+      "rest/sampling_markets": "catalog",
+      "ws/market": "market"
+    }
+  },
   "public": {
     "frames": [
       "rest/markets_active",

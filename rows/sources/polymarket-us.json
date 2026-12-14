@@ -21,6 +21,34 @@
     "ws/markets": "polymarket-us.ws_markets",
     "ws/private": "polymarket-us.ws_private"
   },
+  "planes": {
+    "frames": {
+      "rest/balances": "custody",
+      "rest/activities": "custody",
+      "rest/events": "catalog",
+      "rest/events_open": "catalog",
+      "rest/events_spreads": "catalog",
+      "rest/events_totals": "catalog",
+      "rest/events_props": "catalog",
+      "rest/events_closed": "catalog",
+      "rest/markets": "catalog",
+      "rest/book": "market",
+      "rest/orders": "custody",
+      "rest/order": "custody",
+      "rest/positions": "custody",
+      "rest/rfqs": "market",
+      "rest/incentives": "catalog",
+      "rest/incentive_earnings": "custody",
+      "ws/markets": "market"
+    },
+    "envelopes": {
+      "ws/private": [
+        {"place": "custody", "bodies": ["accountBalancesSnapshot", "accountBalancesUpdate", "orderSubscriptionSnapshot", "orderSubscriptionUpdate", "positionSubscription"]},
+        {"place": "market", "bodies": ["rfqEvent"]},
+        {"place": ["custody", "market", "catalog"], "bodies": ["error", "heartbeat", "subscription"]}
+      ]
+    }
+  },
   "public": {
     "frames": [
       "rest/events_closed",

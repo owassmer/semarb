@@ -13,6 +13,20 @@
     "rest/instruments_usdc": "deribit.instruments",
     "ws/api/v2": "deribit.subscriptions"
   },
+  "planes": {
+    "frames": {
+      "rest/futures_btc": "market",
+      "rest/futures_eth": "market",
+      "rest/futures_usdc": "market",
+      "rest/options_btc": "market",
+      "rest/options_eth": "market",
+      "rest/options_usdc": "market",
+      "rest/instruments_btc": "catalog",
+      "rest/instruments_eth": "catalog",
+      "rest/instruments_usdc": "catalog",
+      "ws/api/v2": "market"
+    }
+  },
   "public": {
     "frames": [
       "rest/futures_btc",

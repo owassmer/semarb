@@ -5,6 +5,12 @@
     "rest/prediction/catalog:{url..}": "ibkr-public.catalog_index",
     "rest/prediction/contract/list:FORECASTX:{product}": "ibkr-public.contract_list"
   },
+  "planes": {
+    "frames": {
+      "rest/prediction/catalog:{url..}": "catalog",
+      "rest/prediction/contract/list:FORECASTX:{product}": "catalog"
+    }
+  },
   "public": {
     "frames": [
       "rest/prediction/catalog:{url..}",

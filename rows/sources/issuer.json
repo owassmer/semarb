@@ -5,6 +5,12 @@
     "http/governing": "issuer.envelope",
     "https:{url..}": "issuer.digest"
   },
+  "planes": {
+    "frames": {
+      "http/governing": "catalog",
+      "https:{url..}": "catalog"
+    }
+  },
   "public": {
     "frames": [
       "http/governing",

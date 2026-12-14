@@ -15,6 +15,7 @@ mod kalshi_balances;
 mod mirror_sources;
 mod native_currency;
 mod okx_messages;
+mod planes;
 mod pmus_market_types;
 mod polymarket_intl_messages;
 mod recorded_declarations;
