@@ -18,11 +18,10 @@
 //!   feed-forward of width 3072 with GELU, and a residual and layer norm;
 //! - the last layer's states, `[n, 768]`.
 
-use std::collections::BTreeMap;
 use std::f32::consts::FRAC_1_SQRT_2;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 
 use burn::module::{Module, Param};
 use burn::prelude::*;
@@ -193,25 +192,60 @@ fn relative_indices(n: usize) -> Result<(Vec<i64>, Vec<i64>), EncoderError> {
     Ok((c2p, p2c))
 }
 
-/// Cache of pure `(c2p, p2c)` gather tables by sequence length so repeated calls at the
-/// same length do not rebuild `n × n` log-bucket indices on the host.
-type RelativePair = (Arc<Vec<i64>>, Arc<Vec<i64>>);
-type RelativeCache = Mutex<BTreeMap<usize, RelativePair>>;
+/// The gather tables flattened over each row of a `[n, 512]` product of contents and position
+/// projections: at `i · n + j`, the place `i · 512 + table[i, j]` of the pair's bucket. One
+/// selection over a `[n · 512]` row then reads every pair's entry, for every batch row and head
+/// at once, where a gather needs its indices repeated to the whole `[b, heads, n, n]`.
+fn flat_relative_indices(n: usize) -> Result<(Vec<i64>, Vec<i64>), EncoderError> {
+    let (c2p, p2c) = relative_indices(n)?;
+    let rows = i64::try_from(RELATIVE_ROWS).map_err(|_| EncoderError::Length { length: n })?;
+    let flat = |mut table: Vec<i64>| -> Result<Vec<i64>, EncoderError> {
+        for i in 0..n {
+            let base = i64::try_from(i)
+                .map_err(|_| EncoderError::Length { length: n })?
+                .checked_mul(rows)
+                .ok_or(EncoderError::Length { length: n })?;
+            for at in &mut table[i * n..(i + 1) * n] {
+                *at += base;
+            }
+        }
+        Ok(table)
+    };
+    Ok((flat(c2p)?, flat(p2c)?))
+}
 
-fn cached_relative_indices(n: usize) -> Result<RelativePair, EncoderError> {
-    static CACHE: OnceLock<RelativeCache> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+/// The flat tables on each device a forward ran on, by sequence length: built and uploaded once,
+/// then read by every forward at that length on that device.
+type DeviceTables = Vec<(Device, usize, Tensor<1, Int>, Tensor<1, Int>)>;
+
+fn device_relative_indices(
+    device: &Device,
+    n: usize,
+) -> Result<(Tensor<1, Int>, Tensor<1, Int>), EncoderError> {
+    static CACHE: OnceLock<Mutex<DeviceTables>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
     let mut guard = match cache.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
-    if let Some((c2p, p2c)) = guard.get(&n) {
-        return Ok((Arc::clone(c2p), Arc::clone(p2c)));
+    if let Some((_, _, c2p, p2c)) = guard.iter().find(|(d, m, _, _)| d == device && *m == n) {
+        return Ok((c2p.clone(), p2c.clone()));
     }
-    let (c2p, p2c) = relative_indices(n)?;
-    let pair = (Arc::new(c2p), Arc::new(p2c));
-    guard.insert(n, (Arc::clone(&pair.0), Arc::clone(&pair.1)));
-    Ok(pair)
+    let (c2p, p2c) = flat_relative_indices(n)?;
+    let pairs = n.checked_mul(n).ok_or(EncoderError::Length { length: n })?;
+    let on = |table: Vec<i64>| Tensor::<1, Int>::from_data(TensorData::new(table, [pairs]), device);
+    let tables = (on(c2p), on(p2c));
+    guard.push((device.clone(), n, tables.0.clone(), tables.1.clone()));
+    Ok(tables)
+}
+
+/// The relative term of every pair from a `[b, h, n, 512]` product of contents and position
+/// projections: at `(i, j)`, row `i`'s entry at the pair's bucket, read through a flat table.
+fn relative_term(full: Tensor<4>, flat: &Tensor<1, Int>) -> Tensor<4> {
+    let [b, h, n, rows] = full.dims();
+    full.reshape([b * h, n * rows])
+        .select(1, flat.clone())
+        .reshape([b, h, n, n])
 }
 
 // classified(measured_machine): 256 MiB f32 attention-score budget fits 24 GiB L4 VRAM while batching all 12 heads up to b=16, n=512 or b=1, n=2048
@@ -317,12 +351,12 @@ fn gelu<const D: usize>(x: Tensor<D>) -> Tensor<D> {
 }
 
 /// What every layer reads besides its input: the normalized relative position embeddings,
-/// the two gather tables `[b, chunk_heads, n, n]`, and an optional additive key mask
-/// `[b, 1, 1, n]` for variable-length padded batches.
+/// the two flat gather tables `[n · n]` ([`flat_relative_indices`]), and an optional additive
+/// key mask `[b, 1, 1, n]` for variable-length padded batches.
 struct Context {
     relative: Tensor<2>,
-    c2p: Tensor<4, Int>,
-    p2c: Tensor<4, Int>,
+    c2p: Tensor<1, Int>,
+    p2c: Tensor<1, Int>,
     chunk_heads: usize,
     attention_bias: Option<Tensor<4>>,
 }
@@ -337,30 +371,17 @@ impl Layer {
         let q = heads(self.query.forward3(h.clone()));
         let k = heads(self.key.forward3(h.clone()));
         let v = heads(self.value.forward3(h.clone()));
-        // The position queries and keys, through the content's own maps (`share_att_key`).
+        // The position queries and keys, through the content's own maps (`share_att_key`):
+        // `[1, 12, 512, 64]`, which every batch row's product reads by broadcast.
         let positions = context.relative.clone().reshape([1, RELATIVE_ROWS, HIDDEN]);
-        let position_q_1 = heads(self.query.forward3(positions.clone()));
-        let position_k_1 = heads(self.key.forward3(positions));
-        let position_q = if b > 1 {
-            position_q_1.repeat_dim(0, b)
-        } else {
-            position_q_1
-        };
-        let position_k = if b > 1 {
-            position_k_1.repeat_dim(0, b)
-        } else {
-            position_k_1
-        };
+        let position_q = heads(self.query.forward3(positions.clone()));
+        let position_k = heads(self.key.forward3(positions));
         let attended = if context.chunk_heads == HEADS {
             let scores = q
                 .clone()
                 .matmul(k.clone().swap_dims(2, 3).div_scalar(scale));
-            let c2p = q
-                .matmul(position_k.swap_dims(2, 3))
-                .gather(3, context.c2p.clone());
-            let p2c = k
-                .matmul(position_q.swap_dims(2, 3))
-                .gather(3, context.p2c.clone())
+            let c2p = relative_term(q.matmul(position_k.swap_dims(2, 3)), &context.c2p);
+            let p2c = relative_term(k.matmul(position_q.swap_dims(2, 3)), &context.p2c)
                 .swap_dims(2, 3);
             let relative = c2p.div_scalar(scale).add(p2c.div_scalar(scale));
             let mut logits = scores.add(relative);
@@ -378,13 +399,15 @@ impl Layer {
                 let scores = qh
                     .clone()
                     .matmul(kh.clone().swap_dims(2, 3).div_scalar(scale));
-                let c2p = qh
-                    .matmul(position_k.clone().narrow(1, start, chunk).swap_dims(2, 3))
-                    .gather(3, context.c2p.clone());
-                let p2c = kh
-                    .matmul(position_q.clone().narrow(1, start, chunk).swap_dims(2, 3))
-                    .gather(3, context.p2c.clone())
-                    .swap_dims(2, 3);
+                let c2p = relative_term(
+                    qh.matmul(position_k.clone().narrow(1, start, chunk).swap_dims(2, 3)),
+                    &context.c2p,
+                );
+                let p2c = relative_term(
+                    kh.matmul(position_q.clone().narrow(1, start, chunk).swap_dims(2, 3)),
+                    &context.p2c,
+                )
+                .swap_dims(2, 3);
                 let relative = c2p.div_scalar(scale).add(p2c.div_scalar(scale));
                 let mut logits = scores.add(relative);
                 if let Some(bias) = &context.attention_bias {
@@ -824,29 +847,12 @@ impl Deberta {
         } else {
             None
         };
-        let (c2p, p2c) = cached_relative_indices(padded_len)?;
+        let (c2p, p2c) = device_relative_indices(&device, padded_len)?;
         let chunk_heads = head_chunk_size(b, padded_len);
-        let gather = |table: &Arc<Vec<i64>>| -> Tensor<4, Int> {
-            let base = Tensor::<2, Int>::from_data(
-                TensorData::new(table.as_ref().clone(), [padded_len, padded_len]),
-                &device,
-            )
-            .reshape([1, 1, padded_len, padded_len]);
-            let with_heads = if chunk_heads > 1 {
-                base.repeat_dim(1, chunk_heads)
-            } else {
-                base
-            };
-            if b > 1 {
-                with_heads.repeat_dim(0, b)
-            } else {
-                with_heads
-            }
-        };
         let context = Context {
             relative: self.relative_norm.forward(self.relative_embeddings.val()),
-            c2p: gather(&c2p),
-            p2c: gather(&p2c),
+            c2p,
+            p2c,
             chunk_heads,
             attention_bias,
         };
@@ -1076,5 +1082,148 @@ mod tests {
             .map(|(x, y)| (x - y).abs())
             .fold(0.0f32, f32::max);
         assert!(max_grad_diff < 1e-4, "gradient mismatch: {max_grad_diff}");
+    }
+
+    /// The relative term the encoder computes by selection, from flat tables and position
+    /// projections read by broadcast, is the term it computed before by gathering from tables
+    /// repeated to `[b, heads, n, n]` over projections repeated to every batch row. Held on
+    /// GLiNER2.5's own weights (`SEMARB_TEST_READER`), over real contract text (the rules of the
+    /// 120 KXHIGHNY markets Kalshi served on 14 December 2026, tokenized by the checkpoint's
+    /// processor), padded in batches: all twelve heads at once (b = 3, n = 512) and in head
+    /// chunks (b = 4, n = 2048, three heads a chunk). The forward is the same bit for bit; the
+    /// gradient each sends back to layer 0's query and key maps and to the position embeddings
+    /// is the same to the rounding of a sum's order.
+    #[test]
+    fn the_relative_term_by_selection_is_the_term_by_gather() -> Result<(), String> {
+        use super::{
+            device_relative_indices, head_chunk_size, heads, relative_indices, relative_term,
+            Encoder, HEADS, HIDDEN, RELATIVE_ROWS,
+        };
+        use crate::processor::Processor;
+        use burn::prelude::*;
+        use burn::tensor::{Int, TensorData};
+        use std::path::PathBuf;
+
+        let dir = PathBuf::from(
+            std::env::var_os("SEMARB_TEST_READER")
+                .ok_or("SEMARB_TEST_READER names the verified GLiNER2.5 checkpoint directory")?,
+        );
+        let device = Device::flex().autodiff();
+        let encoder = Encoder::load(&dir, device.clone()).map_err(|e| e.to_string())?;
+        let processor = Processor::load(&dir).map_err(|e| e.to_string())?;
+        let reply: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures/kalshi_kxhighny_markets_reply.json"),
+            )
+            .map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        let mut tokens: Vec<u32> = Vec::new();
+        for market in reply["markets"].as_array().ok_or("markets")? {
+            for field in ["rules_primary", "rules_secondary"] {
+                let text = market[field].as_str().ok_or("a rules text")?;
+                tokens.extend(processor.raw_ids(text)?);
+            }
+        }
+        let model = &encoder.model;
+        for (b, n) in [(3usize, 512usize), (4, 2048)] {
+            if tokens.len() < b * n {
+                return Err(format!("{} tokens of real text for {b} rows of {n}", tokens.len()));
+            }
+            let chunk = head_chunk_size(b, n);
+            // Rows of real text, each a different stretch, as the layers see them: embedded and
+            // normalized.
+            let mut ids = Vec::with_capacity(b * n);
+            for row in 0..b {
+                ids.extend(tokens[row * n..(row + 1) * n].iter().map(|&t| i64::from(t)));
+            }
+            let ids = Tensor::<1, Int>::from_data(TensorData::new(ids, [b * n]), &device);
+            let (c2p_table, p2c_table) = relative_indices(n).map_err(|e| format!("{e:?}"))?;
+            let (c2p_flat, p2c_flat) =
+                device_relative_indices(&device, n).map_err(|e| format!("{e:?}"))?;
+            let repeated = |table: &[i64]| -> Tensor<4, Int> {
+                Tensor::<2, Int>::from_data(TensorData::new(table.to_vec(), [n, n]), &device)
+                    .reshape([1, 1, n, n])
+                    .repeat_dim(1, chunk)
+                    .repeat_dim(0, b)
+            };
+            // Both terms, over every chunk of heads, and the gradients of their squared sum.
+            let term = |by_selection: bool| -> (Vec<f32>, Vec<Vec<f32>>) {
+                // Each pass its own graph: a backward consumes the one it runs on.
+                let h = model.embedding_norm.forward(
+                    model
+                        .word_embeddings
+                        .val()
+                        .select(0, ids.clone())
+                        .reshape([b, n, HIDDEN]),
+                );
+                let layer = &model.layers[0];
+                let relative = model.relative_norm.forward(model.relative_embeddings.val());
+                let positions = relative.reshape([1, RELATIVE_ROWS, HIDDEN]);
+                let position_q = heads(layer.query.forward3(positions.clone()));
+                let position_k = heads(layer.key.forward3(positions));
+                let q = heads(layer.query.forward3(h.clone()));
+                let k = heads(layer.key.forward3(h));
+                let mut parts = Vec::new();
+                let mut start = 0;
+                while start < HEADS {
+                    let qh = q.clone().narrow(1, start, chunk);
+                    let kh = k.clone().narrow(1, start, chunk);
+                    let pq = position_q.clone().narrow(1, start, chunk);
+                    let pk = position_k.clone().narrow(1, start, chunk);
+                    let (c2p, p2c) = if by_selection {
+                        (
+                            relative_term(qh.matmul(pk.swap_dims(2, 3)), &c2p_flat),
+                            relative_term(kh.matmul(pq.swap_dims(2, 3)), &p2c_flat),
+                        )
+                    } else {
+                        (
+                            qh.matmul(pk.repeat_dim(0, b).swap_dims(2, 3))
+                                .gather(3, repeated(&c2p_table)),
+                            kh.matmul(pq.repeat_dim(0, b).swap_dims(2, 3))
+                                .gather(3, repeated(&p2c_table)),
+                        )
+                    };
+                    parts.push(c2p.add(p2c.swap_dims(2, 3)));
+                    start += chunk;
+                }
+                let all = Tensor::cat(parts, 1);
+                let values = all.clone().try_into_vec_as::<f32>().expect("the term's values");
+                let grads = all.square().sum().backward();
+                let grad = |p: &burn::module::Param<Tensor<2>>| -> Vec<f32> {
+                    p.grad(&grads)
+                        .expect("a gradient")
+                        .try_into_vec_as::<f32>()
+                        .expect("its values")
+                };
+                (
+                    values,
+                    vec![
+                        grad(&layer.query.weight),
+                        grad(&layer.key.weight),
+                        grad(&model.relative_embeddings),
+                    ],
+                )
+            };
+            let (gathered, gathered_grads) = term(false);
+            let (selected, selected_grads) = term(true);
+            assert_eq!(gathered.len(), b * HEADS * n * n);
+            assert!(gathered == selected, "b={b}, n={n}: the forward differs");
+            for (old, new) in gathered_grads.iter().zip(&selected_grads) {
+                let largest = old.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                let worst = old
+                    .iter()
+                    .zip(new)
+                    .fold(0.0f32, |m, (a, c)| m.max((a - c).abs()));
+                assert!(largest > 0.0, "b={b}, n={n}: no gradient");
+                assert!(
+                    worst <= largest * 1e-5,
+                    "b={b}, n={n}: gradients differ by {worst} of {largest}"
+                );
+            }
+            eprintln!("b={b} n={n} heads a chunk {chunk}: forward equal, gradients equal to rounding");
+        }
+        Ok(())
     }
 }
