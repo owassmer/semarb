@@ -438,9 +438,7 @@ impl Run {
     /// trained reader after it.
     fn fold_system_one(&mut self, view: &View, t: &Transition) -> Result<(), String> {
         let started = std::time::Instant::now();
-        for e in t.events() {
-            self.one.apply(view, e)?;
-        }
+        self.one.apply_transition(view, t.events())?;
         for lesson in self.one.take_lessons() {
             let usable = lesson_usable(&lesson)?;
             self.waiting.push((usable, Arc::new(lesson)));

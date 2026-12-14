@@ -710,6 +710,8 @@ pub struct SystemOne {
     lessons: Vec<Lesson>,
     taught: BTreeMap<String, usize>,
     taught_records: BTreeSet<(ClaimKey, Record)>,
+    /// While a transition's events fold together: the clauses to restate once at its end.
+    deferred: Option<BTreeSet<ClauseId>>,
 }
 
 /// What a family's listings declare: each number's first value, and which numbers differ.
@@ -757,6 +759,7 @@ impl SystemOne {
             lessons: Vec::new(),
             taught: BTreeMap::new(),
             taught_records: BTreeSet::new(),
+            deferred: None,
         })
     }
 
@@ -779,6 +782,30 @@ impl SystemOne {
     /// The hypergraph lowered into the exact-core seam.
     pub fn lowered(&self) -> Result<LoweredJointRelation, String> {
         self.graph.lower_joint_relation(&[], &Bindings::new())
+    }
+
+    /// Fold every event of one transition, already applied to `view`, and restate each clause
+    /// they touch once, at the end. A venue serves an hour's ladder and its determinations in
+    /// one frame; restating every listing of it after each event costs the square of its size.
+    pub fn apply_transition<'a>(
+        &mut self,
+        view: &View,
+        events: impl IntoIterator<Item = &'a Event>,
+    ) -> Result<(), String> {
+        if self.deferred.is_some() {
+            return Err("a transition folded inside another".into());
+        }
+        self.deferred = Some(BTreeSet::new());
+        let mut outcome = Ok(());
+        for event in events {
+            outcome = self.apply(view, event);
+            if outcome.is_err() {
+                break;
+            }
+        }
+        let touched = self.deferred.take().ok_or("a transition's clauses")?;
+        outcome?;
+        self.restate(&touched)
     }
 
     /// Fold one receipt's event, already applied to `view`.
@@ -1712,6 +1739,10 @@ impl SystemOne {
     /// State again every listing of each clause: its reading, the numbers its text writes, and
     /// its unifications.
     fn restate(&mut self, clauses: &BTreeSet<ClauseId>) -> Result<(), String> {
+        if let Some(later) = &mut self.deferred {
+            later.extend(clauses.iter().cloned());
+            return Ok(());
+        }
         for clause in clauses {
             let members: Vec<ClaimKey> = self
                 .by_clause

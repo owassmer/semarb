@@ -26,10 +26,11 @@ fn frame(view: &mut View, one: &mut SystemOne, origin: &str, channel: &str, byte
         wall_ns: 1_797_134_400_000_000_000,
     };
     let seq = view.cut_u64();
-    for ev in codec::declared_frame(origin, channel, "", 1, bytes).expect("a declared frame") {
-        view.apply(seq, stamp, &ev);
-        one.apply(view, &ev).expect("the fold takes the event");
+    let events = codec::declared_frame(origin, channel, "", 1, bytes).expect("a declared frame");
+    for ev in &events {
+        view.apply(seq, stamp, ev);
     }
+    one.apply_transition(view, &events).expect("the fold takes the frame");
 }
 
 /// The venue's declarations, then the reply, folded event by event.

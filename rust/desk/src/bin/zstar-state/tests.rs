@@ -455,7 +455,6 @@ fn settlement_lessons_train_the_reader_in_the_one_step() -> Result<(), Box<dyn s
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root)?;
     let w = TapeWriter::open(&root.join("tape"), TapeConfig::unbounded())?;
-    intake::fixture::declare(&w, &["kalshi"]);
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .join("rows/sources");
@@ -498,9 +497,7 @@ fn settlement_lessons_train_the_reader_in_the_one_step() -> Result<(), Box<dyn s
     let mut one = SystemOne::new("zstar-state test")?;
     while let Some(env) = tape.read_next()? {
         let out = fold.take(&env);
-        for ev in out.transition.events() {
-            one.apply(fold.view(), ev)?;
-        }
+        one.apply_transition(fold.view(), out.transition.events())?;
     }
     let _ = fs::remove_dir_all(&root);
     let lessons = one.take_lessons();
