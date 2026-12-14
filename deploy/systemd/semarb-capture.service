@@ -27,7 +27,7 @@ EnvironmentFile=/data/operating/config/capture.env
 # The launcher checks the release against its manifest and the sources and mandate against
 # their digests, then becomes capture. With SEMARB_MANDATE_ARGS empty capture records and
 # cannot send an order; with "--mandate PATH --mandate-sha256 HEX" it acts under that word.
-ExecStart=/usr/bin/python3 -IS /opt/semarb/current/start_capture.py /opt/semarb/current ${SEMARB_TAPE} /data/operating/config/demand.json --release-sha256 ${SEMARB_RELEASE_SHA256} --sources /data/operating/config/sources.json --sources-sha256 ${SEMARB_SOURCES_SHA256} --bindings /run/semarb/secrets.json --bindings /data/operating/config/broker.json --stop-file ${SEMARB_TAPE}/stop --floor ${SEMARB_DISK_FLOOR_BYTES} --bus ${SEMARB_BUS} $SEMARB_MANDATE_ARGS
+ExecStart=/usr/bin/python3 -IS /opt/semarb/current/start_capture.py /opt/semarb/current ${SEMARB_TAPE} /data/operating/config/demand.json --release-sha256 ${SEMARB_RELEASE_SHA256} --sources /data/operating/config/sources.json --sources-sha256 ${SEMARB_SOURCES_SHA256} --bindings /run/semarb/secrets.json --bindings /data/operating/config/broker.json --stop-file ${SEMARB_TAPE}/stop --floor ${SEMARB_DISK_FLOOR_BYTES} --bus ${SEMARB_BUS} --ops ${SEMARB_OPS} $SEMARB_MANDATE_ARGS
 ExecStop=/bin/sh -c 'touch "$$SEMARB_TAPE/stop" || exit 1; [ -n "$$1" ] || exit 0; exec tail --pid="$$1" -f /dev/null' stop "$MAINPID"
 TimeoutStopSec=infinity
 Restart=on-failure

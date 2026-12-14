@@ -315,6 +315,8 @@ def prepare(args):
             '--stop-file', str(args.stop_file), '--floor', str(args.floor)]
     if args.bus is not None:
         argv.extend(['--bus', args.bus])
+    if args.ops is not None:
+        argv.extend(['--ops', str(args.ops)])
     return argv, private, mandate_word(args)
 
 
@@ -329,6 +331,7 @@ def run() -> int:
     parser.add_argument('--stop-file', required=True, type=Path)
     parser.add_argument('--floor', required=True, type=int)
     parser.add_argument('--bus')
+    parser.add_argument('--ops', type=int)
     parser.add_argument('--bindings', type=Path, action='append', default=[])
     parser.add_argument('--mandate', type=Path)
     parser.add_argument('--mandate-sha256')

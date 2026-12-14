@@ -92,3 +92,19 @@ def test_the_desk_follows_the_ring_by_its_path_not_by_captures_bus_argument():
     unit = (repo / "deploy/systemd/semarb-desk.service").read_text()
     assert "--ring ${SEMARB_RING}" in unit and "SEMARB_BUS" not in unit
     assert "'SEMARB_RING': ring," in release.START and "'SEMARB_BUS': bus," in release.START
+
+
+def test_capture_keeps_its_ops_store_at_the_checkpoint_spacing_the_host_states():
+    """The host file states how many receipts apart a checkpoint is written; the start script
+    states it in capture's environment, a later upgrade keeps it there, and the unit hands it
+    to the launcher, which hands it to capture."""
+    import json
+
+    repo = Path(__file__).resolve().parent.parent
+    host = json.loads((repo / "deploy/hosts/ashburn.json").read_text())
+    assert host["ops"]["receipts"] > 0 and host["ops"]["states"]
+    unit = (repo / "deploy/systemd/semarb-capture.service").read_text()
+    assert "--ops ${SEMARB_OPS}" in unit
+    assert "'SEMARB_OPS': host['ops']['receipts']," in release.START
+    assert "env['SEMARB_OPS'] = str(host['ops']['receipts'])" in release.UPGRADE
+    assert "'--ops', str(host['ops']['receipts'])" in release.START
