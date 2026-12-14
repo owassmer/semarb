@@ -1042,8 +1042,9 @@ impl crate::View {
     /// their governing documents alongside all of their native execution records.
     ///
     /// What the view holds is that the publisher's bytes are retained under each cited version:
-    /// a revision of the cited source whose digest is the cited one, with its body on the tape or
-    /// in the tape's blob store. That holds for any body, a PDF or a workbook as much as text.
+    /// a revision of the cited source whose digest is the cited one, with a body the view checked
+    /// (`SourceRevision::has_body`; the blob-storage flag alone is diagnostic and retains nothing).
+    /// That holds for any body, a PDF or a workbook as much as text.
     /// Whether the quoted passage is in that version is not the view's to judge, since it reads no
     /// document's text layer: reading's control locates every declared citation through
     /// `SourceText` (reading/tests/citations_locate.rs).
@@ -1070,10 +1071,7 @@ impl crate::View {
                 .source_lineage(source)?
                 .revisions
                 .iter()
-                .find(|revision| {
-                    revision.version == citation.version
-                        && (revision.body.is_some() || revision.body_stored)
-                })?
+                .find(|revision| revision.version == citation.version && revision.has_body())?
                 .version
                 .clone();
             if !sources.contains(&version) {
