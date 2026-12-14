@@ -760,6 +760,10 @@ impl Grid {
                 Q::Of { sign: Sign::Neg, .. } => false,
             }
         };
+        // A bounded claim pays its award, and no price reaches it.
+        if self.cap.as_ref().is_some_and(|cap| price.compare(cap) != Cmp::Less) {
+            return Err("a price off its grid".into());
+        }
         let (below, above) = if self.bands.is_empty() {
             if !price.is_positive() || !whole(&Q::zero(), &self.tick) {
                 return Err("a price off its grid".into());
