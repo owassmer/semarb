@@ -4,11 +4,13 @@
 //! total the postings do not explain, with the figure they give, the venue's, and the difference.
 //!
 //! One JSON line per change, which the applier writes to standard error as `capture: pool
-//! {...}` after the step that changed it. A step can change only the pools of the accounts it
-//! names, except a word, a governing source or term, maintenance, a clock reading or a
-//! settlement, which can change any; market data changes none. Nothing is told while the fold
-//! reads the tape from before this run; at its first live receipt every pool's state is told
-//! once, and from then on each change.
+//! {...}` after the step that changed it. A step can change only the pools it reaches
+//! ([`reach`]): the accounts it names; for a venue term or maintenance, the venue's accounts; for
+//! a governing source, the accounts of the venues whose terms cite it; for a word or a clock
+//! reading, every pool. Market data, a determination and a settlement reach none: no check of a
+//! pool reads them (a settlement reaches an account as the claim and posting it is served).
+//! Nothing is told while the fold reads the tape from before this run; at its first live receipt
+//! every pool's state is told once, and from then on each change.
 use std::collections::{BTreeMap, BTreeSet};
 
 use codec::order_wire::format_ratio;
@@ -42,7 +44,7 @@ impl PoolWatch {
             return told;
         }
         let touched = if self.live {
-            touched(transition)
+            touched(view, transition)
         } else {
             self.live = true;
             Touched::Every
@@ -167,14 +169,18 @@ fn account_digest(account: &str) -> String {
 }
 
 /// The pools `transition` can have changed.
-fn touched(transition: &Transition) -> Touched {
+fn touched(view: &View, transition: &Transition) -> Touched {
     let mut accounts = BTreeSet::new();
     for op in &transition.ops {
         let named = match op {
-            Op::Apply { event, .. } => match event_scope(event) {
-                Some(Some(account)) => account,
-                Some(None) => return Touched::Every,
-                None => continue,
+            Op::Apply { event, .. } => match reach(view, event) {
+                Reach::Account(origin, account) => (origin, account),
+                Reach::Accounts(reached) => {
+                    accounts.extend(reached);
+                    continue;
+                }
+                Reach::Every => return Touched::Every,
+                Reach::None => continue,
             },
             Op::DesignateAccount { origin, account } => (origin, account),
             Op::OrderEntered { key, .. }
@@ -195,9 +201,76 @@ fn touched(transition: &Transition) -> Touched {
     Touched::Accounts(accounts)
 }
 
-/// The account an event concerns (`Some(Some(..))`), every pool (`Some(None)`: the word, a
-/// governing source or term, maintenance, a clock reading, a settlement), or none (market data).
-fn event_scope(event: &Event) -> Option<Option<(&String, &String)>> {
+/// The pools an event reaches: the ones whose verdict, funding or cause reads something the
+/// event changes.
+enum Reach<'a> {
+    /// No pool: nothing a pool's checks read.
+    None,
+    /// The account the event names.
+    Account(&'a String, &'a String),
+    /// The accounts of the venues it concerns.
+    Accounts(BTreeSet<(String, String)>),
+    /// Every pool: the word (custody) and the clock bound, which every placement reads.
+    Every,
+}
+
+/// The accounts the view holds at `origin`.
+fn accounts_at(view: &View, origin: &str) -> BTreeSet<(String, String)> {
+    view.accounts()
+        .values()
+        .filter(|ledger| ledger.origin == origin)
+        .map(|ledger| (ledger.origin.clone(), ledger.account.clone()))
+        .collect()
+}
+
+/// The accounts a governing source reaches: those of every venue one of whose terms cites it,
+/// and any account one of whose records (a posting term, an occurrence, a statement) is under
+/// it.
+fn accounts_citing(view: &View, source: &exact::name::Source) -> BTreeSet<(String, String)> {
+    let venues: BTreeSet<&str> = view
+        .venue_terms()
+        .values()
+        .filter(|term| {
+            term.provenance
+                .iter()
+                .any(|citation| citation.version.source == *source)
+        })
+        .map(|term| term.origin.as_str())
+        .collect();
+    let cash = view.accounts().values().filter(|ledger| {
+        venues.contains(ledger.origin.as_str())
+            || ledger
+                .published_posting_terms
+                .values()
+                .any(|(_, version)| version.source == *source)
+            || ledger
+                .occurrence_sources
+                .values()
+                .any(|records| records.iter().any(|record| record.source.source == *source))
+            || ledger
+                .attestation_sources
+                .values()
+                .any(|version| version.source == *source)
+    });
+    let positions = view
+        .all_account_positions()
+        .iter()
+        .filter(|(_, positions)| {
+            positions
+                .published_posting_terms
+                .values()
+                .any(|(_, version)| version.source == *source)
+                || positions.occurrence_sources.values().any(|records| {
+                    records.iter().any(|record| record.source.source == *source)
+                })
+        })
+        .map(|(account, _)| account.clone());
+    cash.map(|ledger| (ledger.origin.clone(), ledger.account.clone()))
+        .chain(positions)
+        .collect()
+}
+
+fn reach<'a>(view: &View, event: &'a Event) -> Reach<'a> {
     match event {
         Event::AccountTerms {
             origin, account, ..
@@ -234,24 +307,24 @@ fn event_scope(event: &Event) -> Option<Option<(&String, &String)>> {
         }
         | Event::OrderDispatched {
             origin, account, ..
-        } => Some(Some((origin, account))),
-        Event::VenueTermDeclared(_)
-        | Event::SourceServed { .. }
-        | Event::SourceUnavailable { .. }
-        | Event::Maintenance { .. }
-        | Event::WordStated { .. }
-        | Event::ClockReading { .. }
-        | Event::Determination { .. }
-        | Event::SettlementFinalized { .. } => Some(None),
+        } => Reach::Account(origin, account),
+        Event::VenueTermDeclared(term) => Reach::Accounts(accounts_at(view, &term.origin)),
+        Event::Maintenance { origin, .. } => Reach::Accounts(accounts_at(view, origin)),
+        Event::SourceServed { source, .. } | Event::SourceUnavailable { source, .. } => {
+            Reach::Accounts(accounts_citing(view, source))
+        }
+        Event::WordStated { .. } | Event::ClockReading { .. } => Reach::Every,
         Event::ListingDeclared { .. }
         | Event::AgreementTerms { .. }
         | Event::BookSnapshot { .. }
         | Event::BookUpdates { .. }
         | Event::TradePrint { .. }
         | Event::RfqSignal { .. }
+        | Event::Determination { .. }
+        | Event::SettlementFinalized { .. }
         | Event::StreamTick { .. }
         | Event::OfficialRelease { .. }
         | Event::LifecycleSignal { .. }
-        | Event::ForecastIssued { .. } => None,
+        | Event::ForecastIssued { .. } => Reach::None,
     }
 }
