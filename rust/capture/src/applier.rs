@@ -174,6 +174,21 @@ const CELL_DEPTH: u16 = 256;
 /// How many published series a tape's series file holds.
 const CELL_SERIES: u32 = 65_536;
 
+// classified(estimated_band): about 7 KB a queued step (0536Z), so some 1.8 GB; ten times the 25,000 steps the store was seen behind at its worst, and about 10 s of a live tape's 27,000 receipts a second
+/// How many published steps may wait for the ops store's thread. A store that falls this far
+/// behind the fold stops there ([`StoreStopped`]): the store is a cache of what the tape holds, so
+/// the fold neither waits for it nor holds its backlog, and a restart resumes it where it stopped.
+const STORE_QUEUE: usize = 262_144;
+
+/// Why the ops store stopped taking steps while the fold went on.
+#[derive(Debug)]
+enum StoreStopped {
+    /// It fell [`STORE_QUEUE`] steps behind the fold, at the step of this receipt.
+    Behind(u64),
+    /// Its thread stopped, having said why.
+    Ended,
+}
+
 /// The world state the fold holds, for a reader on another thread of this process.
 #[derive(Clone)]
 pub struct Ledger {
@@ -456,6 +471,21 @@ fn keep(mut store: Store, steps: mpsc::Receiver<ToStore>, progress: Progress) {
     }
 }
 
+/// Hand the ops store's thread what one published step gives it, in order, without waiting: the
+/// step with the fold's count after it, then any carried checkpoint taken there. A store
+/// [`STORE_QUEUE`] steps behind takes nothing more ([`StoreStopped::Behind`], at `cut`), and what it
+/// was handed before is a whole store ending at a whole receipt.
+fn hand_to_store(store: &mpsc::SyncSender<ToStore>, messages: impl Iterator<Item = ToStore>, cut: u64) -> Result<(), StoreStopped> {
+    for message in messages {
+        match store.try_send(message) {
+            Ok(()) => {}
+            Err(mpsc::TrySendError::Full(_)) => return Err(StoreStopped::Behind(cut)),
+            Err(mpsc::TrySendError::Disconnected(_)) => return Err(StoreStopped::Ended),
+        }
+    }
+    Ok(())
+}
+
 /// Start the fold. `tap` must have been made before this run's first record, so that the tape
 /// holds everything before `tap.first()` and the tap delivers everything from it.
 pub fn spawn(
@@ -471,7 +501,7 @@ pub fn spawn(
     let (mut publisher, store, restart, progress) = match ops {
         Some(ops) => {
             let (publisher, store, restart) = restored(&writer.dir(), ops, &blobs, tap.first().0)?;
-            let (steps, taken) = mpsc::channel();
+            let (steps, taken) = mpsc::sync_channel(STORE_QUEUE);
             let progress = Progress {
                 stored: Arc::new(AtomicU64::new(publisher.taken())),
             };
@@ -616,7 +646,7 @@ fn follow(
     asked: &mpsc::Receiver<Read>,
     mut lag: Lag,
     undecoded: &Mutex<Undecoded>,
-    store: Option<mpsc::Sender<ToStore>>,
+    store: Option<mpsc::SyncSender<ToStore>>,
     marks: Option<Marks>,
     guards: Arc<GuardBook>,
     cells: Option<(CellsWriter, SeriesWriter)>,
@@ -674,18 +704,24 @@ fn follow(
         let publish = thread::Builder::new()
             .name("publish".to_owned())
             .spawn_scoped(scope, move || -> Result<Publication, String> {
+                let mut store = store;
                 for ToPublish { receipt, outcome, counted, handed } in publishing {
                     let cut = outcome.transition.cut;
                     let published = publication
                         .publish(receipt, outcome)
                         .map_err(|err| format!("publish {cut}: {err}"))?;
-                    // A store whose thread has stopped has said why; publication goes on.
-                    if let Some(store) = &store {
-                        if let Some(count) = counted {
-                            let _ = store.send(ToStore::Step(Arc::clone(&published), count));
-                        }
-                        if let Some(handed) = handed {
-                            let _ = store.send(handed);
+                    // The store never holds publication back: one that has fallen too far behind,
+                    // or whose thread has stopped, takes nothing more, and publication goes on.
+                    if let Some(sender) = &store {
+                        let step = counted.map(|count| ToStore::Step(Arc::clone(&published), count));
+                        if let Err(stopped) = hand_to_store(sender, step.into_iter().chain(handed), cut) {
+                            if let StoreStopped::Behind(at) = stopped {
+                                eprintln!(
+                                    "capture: the ops store stops at receipt {at}: it fell {STORE_QUEUE} steps behind the fold. \
+                                     It keeps what it was handed before; a restart resumes it there."
+                                );
+                            }
+                            store = None;
                         }
                     }
                 }
@@ -919,5 +955,32 @@ mod tests {
         };
         noted.note(&began, None);
         assert_eq!(noted, Undecoded::default());
+    }
+
+    /// The ops store never holds the fold back. Handed more than its queue holds, it stops at the
+    /// receipt it was handed then, and its thread reads what it took before, in order; one whose
+    /// thread has gone stops too. The queue here holds two; capture's holds [`STORE_QUEUE`].
+    #[test]
+    fn a_store_its_queue_behind_or_ended_stops_and_never_holds_the_fold() {
+        let (store, taken) = mpsc::sync_channel(2);
+        let carried = |cut: u64| ToStore::Carried { cut, carried: Vec::new() };
+        assert!(hand_to_store(&store, [carried(1), carried(2)].into_iter(), 2).is_ok(), "a store with room took a step");
+        assert!(
+            matches!(hand_to_store(&store, [carried(3)].into_iter(), 3), Err(StoreStopped::Behind(3))),
+            "a store its queue behind took a step"
+        );
+        let held: Vec<u64> = taken
+            .try_iter()
+            .map(|message| match message {
+                ToStore::Carried { cut, .. } => cut,
+                ToStore::Step(published, _) => published.step.cut(),
+            })
+            .collect();
+        assert_eq!(held, vec![1, 2], "the store's thread reads what it took, in order");
+        drop(taken);
+        assert!(
+            matches!(hand_to_store(&store, [carried(4)].into_iter(), 4), Err(StoreStopped::Ended)),
+            "a store whose thread has gone took a step"
+        );
     }
 }
