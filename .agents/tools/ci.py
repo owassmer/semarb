@@ -227,6 +227,10 @@ def print_verdict(verdict: dict[str, Any], *, cached: bool = False) -> None:
         if lane.get("stopped"):
             rc = "stopped"
         print(f"  lane {lane_name:12s}: rc={rc}  {ms:.2f}s")
+        lane_timings = lane.get("build_timings")
+        if isinstance(lane_timings, dict) and "slowest" not in lane_timings and "error" not in lane_timings:
+            for build_name, timings in lane_timings.items():
+                print_build_timings(f"{build_name} build", timings)
         steps = lane.get("steps", {})
         if isinstance(steps, dict):
             for step_name, step in steps.items():
@@ -245,6 +249,7 @@ def print_verdict(verdict: dict[str, Any], *, cached: bool = False) -> None:
                     if slowest:
                         top = ", ".join(f"{s['seconds']:.1f}s {s['test'].split()[-1]}" for s in slowest[:5])
                         print(f"        slowest: {top}")
+                print_build_timings("build", step.get("build_timings"))
                 ast_audit = step.get("ast_audit")
                 if isinstance(ast_audit, dict):
                     total = ast_audit.get("total_remaining", 0)
@@ -252,6 +257,21 @@ def print_verdict(verdict: dict[str, Any], *, cached: bool = False) -> None:
                     by_owner = ast_audit.get("by_owner") or {}
                     owners_str = ", ".join(f"{k}={v}" for k, v in sorted(by_owner.items()))
                     print(f"        ast_audit: remaining={total} shrinkable={shrink} ({owners_str})")
+
+
+def print_build_timings(label: str, timings: Any) -> None:
+    """One line from a build's Cargo timing summary: its span and the units that took longest."""
+    if not isinstance(timings, dict):
+        return
+    if timings.get("error"):
+        print(f"        {label}: timings unavailable ({timings['error']})")
+        return
+    slowest = timings.get("slowest") or []
+    top = ", ".join(f"{u['s']:.1f}s {u['unit']}" for u in slowest[:5])
+    print(
+        f"        {label}: {timings.get('units', 0)} units compiled, span {timings.get('span_s', 0):.1f}s, "
+        f"sum {timings.get('compile_s', 0):.1f}s; slowest: {top}"
+    )
 
 
 def print_dropped(record: dict[str, Any]) -> int:

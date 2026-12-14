@@ -928,7 +928,7 @@ fn build_release_binaries(
         .env("PATH", &paths.path_env)
         .env("CARGO_INCREMENTAL", "0")
         .env("CARGO_BUILD_JOBS", build_jobs)
-        .args(["build", "--workspace", "--bins", "--locked", "--offline", "--release"]);
+        .args(["build", "--workspace", "--bins", "--locked", "--offline", "--release", "--timings"]);
     accel.apply(&mut cmd, true);
     run_checked(&mut cmd, "release build capture and desk")?;
     let target_dir = resolve_target_dir(&paths.rust_dir, env::var_os("CARGO_TARGET_DIR").as_deref());
@@ -2049,6 +2049,7 @@ fn cmd_gate_inner(
                         "--release",
                         "--locked",
                         "--offline",
+                        "--timings",
                         "--no-fail-fast",
                         "--status-level",
                         "pass",

@@ -444,3 +444,33 @@ def test_a_lane_that_fails_on_its_own_after_the_stop_is_red_not_stopped(tmp_path
     assert a["exit_code"] == 2 and "stopped" not in a
     outcome = runner.lane_outcome({"a": a, "b": b}, stop)
     assert outcome["red_lanes"] == ["a", "b"] and outcome["stopped_lanes"] == []
+
+
+def test_cargo_build_timings_reads_a_real_report_and_moves_it_into_the_log(tmp_path: Path) -> None:
+    # tests/fixtures/cargo_timings/view_release.html: `cargo build --release -p view --timings` on
+    # gate-1 (rust nightly-2026-11-25), whose own summary said "Finished ... in 24.76s".
+    runner = _load("ci_runner")
+    target = tmp_path / "target"
+    reports = target / "cargo-timings"
+    reports.mkdir(parents=True)
+    (reports / "cargo-timing-20261213T220000000Z-0000000000000000.html").write_text("an earlier build's", encoding="utf-8")
+    runner.clear_timing_reports(target)
+    assert not any(reports.iterdir())
+    fixture = (ROOT / "tests" / "fixtures" / "cargo_timings" / "view_release.html").read_bytes()
+    (reports / "cargo-timing-20261214T000658021Z-dfdafc76174a402d.html").write_bytes(fixture)
+    (reports / "cargo-timing.html").write_bytes(fixture)
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+
+    t = runner.cargo_build_timings(target, log_dir, "nextest")
+    assert t["units"] == 12
+    assert t["span_s"] == 24.77
+    assert t["slowest"][0] == {"unit": "view", "start_s": 2.66, "s": 22.11}
+    assert t["slowest"][1]["unit"] == "typenum"
+    assert [u["s"] for u in t["slowest"]] == sorted((u["s"] for u in t["slowest"]), reverse=True)
+    assert (log_dir / "nextest_timings.html").read_bytes() == fixture
+    assert not any(reports.iterdir())
+
+    # A build that wrote no report says so instead of reporting nothing.
+    missing = runner.cargo_build_timings(target, log_dir, "bins")
+    assert "no timing report" in missing["error"]

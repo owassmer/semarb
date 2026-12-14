@@ -331,6 +331,59 @@ def parse_nextest_log(log_path: Path) -> dict[str, Any]:
     }
 
 
+TIMING_REPORT_MARKER = "const UNIT_DATA = "
+
+
+def clear_timing_reports(target_dir: Path) -> None:
+    """Remove the reports earlier builds left, so the one present after a build is that build's."""
+    for stale in (target_dir / "cargo-timings").glob("cargo-timing*.html"):
+        stale.unlink(missing_ok=True)
+
+
+def cargo_build_timings(target_dir: Path, log_dir: Path, name: str) -> dict[str, Any]:
+    """Where a build's time went, unit by unit, from the report Cargo writes under `--timings`.
+
+    Call clear_timing_reports on the target directory before the build. The report's UNIT_DATA
+    gives each unit Cargo compiled in this build (cached units are not in it) with its start and
+    duration. The report is moved into the job's log directory; the summary gives the build's span,
+    the summed compile time and the slowest units with their start times, which shows the chain
+    the build waited on.
+    """
+    reports_dir = target_dir / "cargo-timings"
+    reports = sorted(reports_dir.glob("cargo-timing-2*.html"))
+    if not reports:
+        return {"error": f"no timing report written under {reports_dir} by this build"}
+    dest = log_dir / f"{name}_timings.html"
+    shutil.move(str(reports[-1]), dest)
+    clear_timing_reports(target_dir)
+    text = dest.read_text(encoding="utf-8", errors="replace")
+    start = text.find(TIMING_REPORT_MARKER)
+    end = text.find(";\n", start)
+    if start < 0 or end < 0:
+        return {"report": str(dest), "error": "report has no UNIT_DATA"}
+    try:
+        units = json.loads(text[start + len(TIMING_REPORT_MARKER) : end])
+    except json.JSONDecodeError as err:
+        return {"report": str(dest), "error": f"UNIT_DATA is not JSON: {err}"}
+    rows = [
+        {
+            "unit": " ".join(f"{u.get('name', '')} {u.get('target', '')}".split()),
+            "start_s": round(float(u.get("start", 0.0)), 2),
+            "s": round(float(u.get("duration", 0.0)), 2),
+        }
+        for u in units
+        if isinstance(u, dict)
+    ]
+    rows.sort(key=lambda r: r["s"], reverse=True)
+    return {
+        "report": str(dest),
+        "units": len(rows),
+        "span_s": round(max((r["start_s"] + r["s"] for r in rows), default=0.0), 2),
+        "compile_s": round(sum(r["s"] for r in rows), 2),
+        "slowest": rows[:15],
+    }
+
+
 def ensure_ssd_work_and_ram_lake() -> None:
     """Keep the CI checkout on SSD (/fast/ci-work, symlinked at /work/ci/work so Lake trace
     paths stay stable) and pin Mathlib/Aeneas .lake/packages in RAM tmpfs (/dev/shm/ci-lake-packages)
@@ -552,6 +605,9 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
             env = base_env(WORK_DIR, rel_target, tmp_dir, rustflags, use_sccache=False, incremental=False)
             env["SEMARB_XTASK_CLIPPY_DIR"] = str(FAST_ROOT / "ci-clippy")
             # xtask gate manages its own parallel Rust/formal/Lean lanes; overlap Python concurrently.
+            gate_test_target = rel_target / "xtask-cache" / "gate-test"
+            clear_timing_reports(gate_test_target)
+            clear_timing_reports(rel_target)
             with ThreadPoolExecutor(max_workers=2) as pool:
                 f_gate = pool.submit(
                     run_step,
@@ -564,6 +620,10 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
                 f_py = pool.submit(run_python_suite, WORK_DIR, env, log_dir / "pytest.log", stop)
                 gate_step = f_gate.result()
                 py_step = f_py.result()
+            gate_step["build_timings"] = {
+                "tests": cargo_build_timings(gate_test_target, log_dir, "gate_tests"),
+                "bins": cargo_build_timings(rel_target, log_dir, "gate_bins"),
+            }
             gate_lanes = {"xtask_gate": gate_step, "python": py_step}
             outcome = lane_outcome(gate_lanes, stop)
             exit_code = outcome["exit_code"]
@@ -725,6 +785,7 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
             t0 = monotonic_ms()
             steps: dict[str, Any] = {}
             nextest_log = log_dir / "nextest.log"
+            clear_timing_reports(test_target)
             nextest = run_step(
                 [
                     "cargo",
@@ -733,6 +794,7 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
                     "--offline",
                     "--locked",
                     *nextest_profile_args,
+                    "--timings",
                     "--workspace",
                     "--exclude",
                     "xtask",
@@ -748,6 +810,7 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
                 stop=stop,
             )
             nextest["details"] = parse_nextest_log(nextest_log)
+            nextest["build_timings"] = cargo_build_timings(test_target, log_dir, "nextest")
             steps["nextest"] = nextest
 
             doctests = run_step(
