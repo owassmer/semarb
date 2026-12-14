@@ -4659,9 +4659,32 @@ fn parse_flex_yyyymmdd(raw: &str) -> Option<(u32, u8, u8)> {
     Some((y, m, d))
 }
 
+/// A figure a Flex statement states as of its period's close, as that statement's term.
+///
+/// A Flex statement is a periodic report: its ending cash and open positions are the account as
+/// it stood when the period closed, and the statement arrives whenever it is next fetched. They
+/// are not the account's balance or inventory now, which the TWS session states; read as those,
+/// the closing cash of a period before a fill is a later total no posting explains, and the
+/// account stays pending on every tape begun after it (tape-20261214T0615Z: TWS 58.43, then the
+/// statement through 11 December stating 59.00). What the statement gives the account's
+/// history is its postings.
+fn flex_period_term(account: &str, name: &str, value: Q) -> Event {
+    Event::AccountTerms {
+        replace_scope: false,
+        origin: ORIGIN.to_owned(),
+        account: account.to_owned(),
+        scope: Agreement::of(Scoped::of(b"statement_period", account.as_bytes())),
+        params: vec![Param {
+            quantity: Quantity::of(Scoped::of(b"term", name.as_bytes())),
+            value: ParamValue::Scalar { value },
+        }],
+    }
+}
+
 /// Zero-dependency structural XML decoder for IBKR Flex Web Service Activity Statements
-/// (`channel == "flex/statement"`). Emits exact `CashPosting`s, `Fill`s, `PositionAttested` /
-/// `PositionFact::Inventory`, each a fact the statement itself states.
+/// (`channel == "flex/statement"`). Emits exact `CashPosting`s and `Fill`s, and the period's
+/// closing cash and positions as the statement's terms ([`flex_period_term`]), each a fact the
+/// statement itself states.
 fn decode_flex_statement(
     channel: &str,
     default_account: &str,
@@ -4710,29 +4733,16 @@ fn decode_flex_statement(
             {
                 if currencies.iter().all(|c| c == base_ccy) {
                     currencies.insert(base_ccy.to_owned());
-                    events.push(Event::BalanceAttested {
-                        origin: ORIGIN.to_owned(),
-                        account: summary_acct,
-                        asset: asset(base_ccy),
-                        total_cash: Some(ending),
-                        available: None,
-                        hold: None,
-                        net_liquidation: None,
-                        as_of: None,
-                        includes: None,
-                        params: Vec::new(),
-                    });
+                    events.push(flex_period_term(
+                        &summary_acct,
+                        &format!("ending cash {base_ccy}"),
+                        ending,
+                    ));
                 }
             }
         }
         if saw_open_positions && open_position_count == 0 {
-            events.push(Event::PositionEvidence {
-                origin: ORIGIN.to_owned(),
-                account: account.to_owned(),
-                fact: view::PositionFact::Inventory {
-                    attestations: Vec::new(),
-                },
-            });
+            events.push(flex_period_term(account, "ending positions", Q::zero()));
         }
     };
 
@@ -4890,18 +4900,7 @@ fn decode_flex_statement(
                     parse_q_str(ORIGIN, channel, "CashReportCurrency.endingCash", ending_s)?;
                 cur_saw_currency_cash_report = true;
                 cur_currencies.insert(ccy.to_owned());
-                events.push(Event::BalanceAttested {
-                    origin: ORIGIN.to_owned(),
-                    account: acct.to_owned(),
-                    asset: asset(ccy),
-                    total_cash: Some(ending),
-                    available: None,
-                    hold: None,
-                    net_liquidation: None,
-                    as_of: None,
-                    includes: None,
-                    params: Vec::new(),
-                });
+                events.push(flex_period_term(acct, &format!("ending cash {ccy}"), ending));
             }
             "OpenPosition" => {
                 cur_saw_open_positions = true;
@@ -4924,32 +4923,10 @@ fn decode_flex_statement(
                 let pos_s = attrs.get("position").filter(|s| !s.is_empty());
                 if let (Some(code), Some(pos_s)) = (code, pos_s) {
                     let qty = parse_q_str(ORIGIN, channel, "OpenPosition.position", pos_s)?;
-                    let ccy = match attrs.get("currency").filter(|s| !s.is_empty()) {
-                        Some(c) => {
-                            cur_currencies.insert(c.clone());
-                            Some(asset(c))
-                        }
-                        None => None,
-                    };
-                    let cost_basis = match attrs.get("costBasisPrice").filter(|s| !s.is_empty()) {
-                        Some(cb) => Some(parse_q_str(
-                            ORIGIN,
-                            channel,
-                            "OpenPosition.costBasisPrice",
-                            cb,
-                        )?),
-                        None => None,
-                    };
-                    events.push(Event::PositionAttested {
-                        origin: ORIGIN.to_owned(),
-                        account: acct.to_owned(),
-                        asset: ccy,
-                        listing: listing_agreement(code),
-                        qty,
-                        cost_basis,
-                        realized_pnl: None,
-                        unrealized_pnl: None,
-                    });
+                    if let Some(c) = attrs.get("currency").filter(|s| !s.is_empty()) {
+                        cur_currencies.insert(c.clone());
+                    }
+                    events.push(flex_period_term(acct, &format!("ending position {code}"), qty));
                     cur_open_position_count += 1;
                 }
             }
@@ -6190,7 +6167,8 @@ mod tests {
         .is_err());
         assert!(read(Reader::FlexStatement, "flex/statement", "", b"<OtherXml />").is_err());
 
-        // An empty `<OpenPositions>` states a complete, empty position inventory.
+        // An empty `<OpenPositions>` states that the account held nothing when the period closed:
+        // the statement's term, never the account's inventory now.
         let with_date_opened = br#"<FlexQueryResponse queryName="Ledger" type="AF">
 <FlexStatements count="1">
 <FlexStatement accountId="U30490765" fromDate="20260101" toDate="20261210" period="YearToDate" whenGenerated="20261211;233704">
@@ -6208,21 +6186,36 @@ mod tests {
 </FlexStatements>
 </FlexQueryResponse>"#;
         let evs_inc = read(Reader::FlexStatement, "flex/statement", "", with_date_opened).expect("decode statement xml");
-        assert!(
-            evs_inc.iter().any(|ev| matches!(
+        let period_term = |events: &[Event], name: &str, value: Q| {
+            events.iter().any(|ev| matches!(
                 ev,
-                Event::PositionEvidence {
-                    account,
-                    fact: view::PositionFact::Inventory { attestations },
-                    ..
-                } if account == "U30490765" && attestations.is_empty()
-            )),
-            "empty <OpenPositions> MUST emit complete empty PositionFact::Inventory"
+                Event::AccountTerms { account, params, .. }
+                    if account == "U30490765"
+                        && params.iter().any(|param| {
+                            param.quantity == Quantity::of(Scoped::of(b"term", name.as_bytes()))
+                                && param.value == ParamValue::Scalar { value: value.clone() }
+                        })
+            ))
+        };
+        let states_now = |events: &[Event]| {
+            events.iter().any(|ev| matches!(
+                ev,
+                Event::BalanceAttested { .. }
+                    | Event::PositionAttested { .. }
+                    | Event::PositionEvidence {
+                        fact: view::PositionFact::Inventory { .. },
+                        ..
+                    }
+            ))
+        };
+        assert!(
+            period_term(&evs_inc, "ending positions", Q::zero()) && !states_now(&evs_inc),
+            "an empty <OpenPositions> is the period's closing inventory, the statement's term"
         );
 
         // Positive real-shape single-currency IBKR Flex: `<CashReportCurrency currency="BASE_SUMMARY"
         // levelOfDetail="BaseCurrency" endingCash="59"/>` + `<AccountInformation currency="USD"/>`
-        // with zero foreign-currency rows MUST emit `BalanceAttested(USD, total_cash=59)`.
+        // with zero foreign-currency rows states the period's closing cash in USD, 59.
         let live_base_summary = br#"<FlexQueryResponse queryName="Ledger" type="AF">
 <FlexStatements count="1">
 <FlexStatement accountId="U30490765" fromDate="20260101" toDate="20261211" period="YearToDate">
@@ -6241,22 +6234,8 @@ mod tests {
         let evs_base =
             read(Reader::FlexStatement, "flex/statement", "", live_base_summary).expect("decode base summary");
         assert!(
-            evs_base.iter().any(|ev| matches!(
-                ev,
-                Event::BalanceAttested {
-                    account,
-                    asset,
-                    total_cash: Some(tc),
-                    ..
-                } if account == "U30490765"
-                    && asset == &usd_asset()
-                    && tc == &Q::from_u64_ratio(
-                        exact::num::Sign::Pos,
-                        59,
-                        exact::num::PosMag::from_u64(1).expect("1"),
-                    )
-            )),
-            "single-currency BaseCurrency CashReportCurrency MUST emit USD BalanceAttested"
+            period_term(&evs_base, "ending cash USD", Q::from_u64(59)) && !states_now(&evs_base),
+            "single-currency BaseCurrency endingCash is the period's closing cash in USD, a term"
         );
 
         // Adversarial multi-currency control: `BASE_SUMMARY` MUST NOT coerce FX-aggregated balance
@@ -6277,10 +6256,8 @@ mod tests {
 </FlexQueryResponse>"#;
         let evs_multi = read(Reader::FlexStatement, "flex/statement", "", multi_ccy_base_summary).expect("decode multi");
         assert!(
-            !evs_multi
-                .iter()
-                .any(|ev| matches!(ev, Event::BalanceAttested { .. })),
-            "multi-currency BASE_SUMMARY MUST NOT emit single-currency BalanceAttested"
+            !period_term(&evs_multi, "ending cash USD", Q::from_u64(59)) && !states_now(&evs_multi),
+            "a multi-currency BASE_SUMMARY is not the closing cash of any one currency"
         );
     }
 

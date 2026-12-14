@@ -562,9 +562,12 @@ impl AccountPositions {
         }
         let inventory = self.inventory.as_ref()?;
         let mut quantities = BTreeMap::new();
+        // The inventory names the instruments the account holds. Each one's quantity is its
+        // latest attestation at or since the inventory's: a venue that restates one instrument
+        // between inventories (TWS, on every account update) states that instrument now.
         for (key, pinned) in inventory {
             let record = self.positions.get(key)?.attestation.as_ref()?;
-            if record.cut != *pinned {
+            if record.cut < *pinned {
                 return None;
             }
             quantities.insert(key.clone(), record.qty.clone());

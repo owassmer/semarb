@@ -953,7 +953,7 @@
         "unfiltered_paths": {
           "flex/statement": "/AccountManagement/FlexWebService/GetStatement"
         },
-        "position_inventory_stream": "flex/statement"
+        "position_inventory_stream": null
       }
     },
     {

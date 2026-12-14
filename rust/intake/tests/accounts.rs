@@ -2831,11 +2831,12 @@ fn private_documentary_evidence_isolated_from_governing_lineages_and_pmus_price_
                 .collect::<Vec<_>>()
         ) == Q::from_u64(59)
     );
-    let ibkr_pos = fold
-        .view()
-        .account_positions("ibkr", "U30490765")
-        .expect("ibkr empty position inventory");
-    assert!(ibkr_pos.inventory.as_ref().is_some_and(|m| m.is_empty()));
+    assert!(
+        fold.view()
+            .account_positions("ibkr", "U30490765")
+            .is_none_or(|positions| positions.inventory.is_none()),
+        "a Flex statement's closing positions are its period's terms, not the inventory now"
+    );
     assert_eq!(ibkr_ledger.posting_terms.len(), 2);
     for (id, cause) in &ibkr_ledger.posting_terms {
         let occ = &ibkr_ledger.occurrences[&cause.occurrence_id];
@@ -3084,17 +3085,18 @@ fn session_environment_stream_book_retirement_and_flex_cash_report_controls() {
         .account("ibkr", "U-FULL", &codec::num::usd_asset())
         .expect("U-FULL ledger");
     assert!(
-        full_ledger.attested_total_cash.is_some(),
-        "a Flex statement's CashReportCurrency states the account's total cash"
+        full_ledger.attested_total_cash.is_none(),
+        "a Flex statement's closing cash is its period's term, not the account's total cash now"
     );
-    let full_pos = fold
-        .view()
-        .account_positions("ibkr", "U-FULL")
-        .expect("U-FULL empty position inventory");
-    assert!(full_pos.inventory.as_ref().is_some_and(|m| m.is_empty()));
+    assert!(
+        fold.view()
+            .account_positions("ibkr", "U-FULL")
+            .is_none_or(|positions| positions.inventory.is_none()),
+        "its empty <OpenPositions> is the period's term, not the inventory now"
+    );
 
-    // 5. Real live-shaped IBKR single-currency `BaseCurrency`/`BASE_SUMMARY` Flex statement MUST
-    //    state USD BalanceAttested and a complete empty inventory; multi-currency
+    // 5. Real live-shaped IBKR single-currency `BaseCurrency`/`BASE_SUMMARY` Flex statement
+    //    states its postings, and neither a balance nor an inventory; multi-currency
     //    `BASE_SUMMARY` (EUR + USD) MUST fail closed without fabricating USD attestation.
     let base_summary_xml = br#"<FlexQueryResponse queryName="Ledger" type="AF"><FlexStatements count="1"><FlexStatement accountId="U-BASE" fromDate="20260101" toDate="20261211" period="YearToDate"><AccountInformation dateOpened="20261204" accountId="U-BASE" currency="USD" accountType="Individual" accountCapabilities="Margin" ibEntity="IBLLC-US" /><OpenPositions /><CashReport><CashReportCurrency accountId="U-BASE" currency="BASE_SUMMARY" levelOfDetail="BaseCurrency" startingCash="0" endingCash="59" /></CashReport><CashTransactions><CashTransaction dateTime="20261204;230919" type="Deposits/Withdrawals" amount="10" currency="USD" accountId="U-BASE" transactionID="txBaseA" /><CashTransaction dateTime="20261204;232056" type="Deposits/Withdrawals" amount="49" currency="USD" accountId="U-BASE" transactionID="txBaseB" /></CashTransactions></FlexStatement></FlexStatements></FlexQueryResponse>"#;
     let env_base = Envelope {
@@ -3116,18 +3118,17 @@ fn session_environment_stream_book_retirement_and_flex_cash_report_controls() {
         .account("ibkr", "U-BASE", &codec::num::usd_asset())
         .expect("U-BASE ledger");
     assert!(
-        base_ledger.attested_total_cash == Some(Q::from_u64(59)),
-        "single-currency BaseCurrency CashReportCurrency states the USD total"
+        base_ledger.attested_total_cash.is_none(),
+        "the BaseCurrency closing cash is the period's term, not the USD total now"
     );
     assert!(
         fold.view()
             .account_positions("ibkr", "U-BASE")
-            .and_then(|p| p.inventory.as_ref())
-            .is_some_and(|m| m.is_empty()),
-        "single-currency BaseCurrency Flex statement states a complete empty inventory"
+            .is_none_or(|positions| positions.inventory.is_none()),
+        "the statement's <OpenPositions /> is the period's term, not the inventory now"
     );
     let coverage = intake::admission::keeper_receipt(fold.view(), base_ledger);
-    assert_eq!(coverage["observed"]["total"], 14);
+    assert!(coverage["observed"]["total"].is_null());
 
     // 6. Session-stop book retirement control (`delta` #423): live session books active before
     //    `Record::Stopped` MUST retire immediately on `Record::Stopped` while accounts persist.

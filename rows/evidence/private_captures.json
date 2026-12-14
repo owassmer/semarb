@@ -1188,6 +1188,10 @@
   "tape-20261214T0615Z-coinbase/records.bin": {
    "bytes": 4556444,
    "sha256": "2fe3d6040e79128c668e7b54d8464018dabadbb365833a29c47348c3ef3492f7"
+  },
+  "tape-20261214T0615Z-ibkr-account/records.bin": {
+   "bytes": 2931902,
+   "sha256": "859cebfc8e91eaf9c30b6e2211d149dc5b5dfe8945064dcd47a3c7bf4cfa4119"
   }
  }
 }

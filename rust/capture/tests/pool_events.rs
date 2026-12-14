@@ -60,13 +60,29 @@ fn the_pool_is_told_funding_from_its_opening_and_the_fill_changes_nothing_told()
     let last = ibkr.last().expect("the IBKR pool is told");
     assert_eq!(last["now"]["fundable"], true);
     assert_eq!(last["now"]["cause"], Value::Null);
-    // Once it funds, nothing after it is told: the fill, its postings and the totals after it
-    // leave its state as it was.
+    // It stops funding once before the fill, and is told why: the Flex statement brings two
+    // deposits booked before custody, which nothing places until the desk's clock is measured
+    // against UTC. The first clock reading places them within the opening and it funds again.
+    let stopped: Vec<&&Value> = ibkr
+        .iter()
+        .filter(|line| line["now"]["fundable"] == false && line["was"]["fundable"] == true)
+        .collect();
+    assert_eq!(stopped.len(), 1);
+    assert_eq!(
+        stopped[0]["now"]["cause"]["no_opening"]["unplaced"]
+            .as_array()
+            .expect("the postings nothing places")
+            .len(),
+        2
+    );
+    // Once it funds again, nothing after it is told: the fill, its postings and the totals
+    // after it leave its state as it was.
     let funds_from = ibkr
         .iter()
-        .position(|line| line["now"]["fundable"] == true)
+        .rposition(|line| line["now"]["fundable"] == true)
         .expect("the pool comes to fund");
     assert_eq!(funds_from + 1, ibkr.len());
+    assert!(stopped[0]["cut"].as_u64().expect("a cut") < last["cut"].as_u64().expect("a cut"));
     assert!(last["cut"].as_u64().expect("a cut") < 4_473_335);
 }
 
@@ -96,8 +112,10 @@ fn a_total_the_postings_do_not_explain_is_told_with_its_figures_the_moment_it_ar
     let lines = told(&records);
     let stopped = ibkr(&lines)
         .into_iter()
-        .find(|line| line["now"]["fundable"] == false && line["was"]["fundable"] == true)
-        .expect("the pool is told it stopped funding");
+        .find(|line| !line["now"]["cause"]["unexplained_total"].is_null())
+        .expect("the pool is told the total it cannot explain");
+    assert_eq!(stopped["was"]["fundable"], true);
+    assert_eq!(stopped["now"]["fundable"], false);
     assert_eq!(stopped["cut"], 4_491_192);
     assert_eq!(stopped["now"]["cause"]["unexplained_total"], 4_491_192);
     let figures = &stopped["figures"]["cause"];
