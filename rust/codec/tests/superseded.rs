@@ -79,6 +79,36 @@ fn a_later_change_alone_does_not_read_an_earlier_form() {
     assert!(decode_venue_terms(&now).is_err());
 }
 
+fn digest(hex: &str) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for (byte, pair) in out.iter_mut().zip(hex.as_bytes().chunks(2)) {
+        *byte = u8::from_str_radix(std::str::from_utf8(pair).expect("hex"), 16).expect("hex");
+    }
+    out
+}
+
+#[test]
+fn the_recorders_rows_name_the_grammar_each_binary_wrote_its_declarations_in() {
+    // tape-20261214T0436Z's recorder, capture built at 64fc5d55.
+    let before_observations =
+        digest("ad331282c609b7f884c50aa45a88312356dfde9ed61b0b7d5e9a134e77f1b0f0");
+    // tape-20261214T0536Z's and 0615Z's recorder, capture built at b8c89f05.
+    let before_thresholds =
+        digest("169e1f77a753e55e024b78b59bc4b74f90aba81d0a18ad0de48a9222be3bfa9d");
+    assert_eq!(
+        Codecs::declarations_as_of(&before_observations).expect("the rows parse"),
+        change("46ce4c2b")
+    );
+    assert_eq!(
+        Codecs::declarations_as_of(&before_thresholds).expect("the rows parse"),
+        change("b569f5ff")
+    );
+    assert_eq!(
+        Codecs::declarations_as_of(&[7u8; 32]).expect("the rows parse"),
+        None
+    );
+}
+
 #[test]
 fn a_change_no_history_states_is_none() {
     assert_eq!(change("00000000"), None);

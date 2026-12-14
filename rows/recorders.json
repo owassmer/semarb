@@ -675,6 +675,7 @@
     },
     {
       "binary_sha256": "4dc1ddf009e2dfb77af2702653e549f92a90032e090e010b7b5e69ecb254d854",
+      "declarations_before": "46ce4c2b",
       "readers": {
         "capture": {
           "history/request": "capture.history_request",
@@ -812,7 +813,7 @@
           "http/governing_root": "governing.root_summary"
         }
       },
-      "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): tape-20261213T2305Z runs began at seq 2934698, 9321200. 504435 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too."
+      "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): tape-20261213T2305Z runs began at seq 2934698, 9321200. 504435 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too. Its declarations are written before 46ce4c2b: it is capture built at 1ecc9b2f (gate-1 CI bins hash to this digest), whose rows/sources/ibkr.json names each measured award's series by reference."
     },
     {
       "binary_sha256": "52b4a8be0d4f229fbaf112b27d5f015cc8ec3d39b51d0d9e68fe0d0361d35b29",
@@ -1409,6 +1410,7 @@
     },
     {
       "binary_sha256": "724b3e7a3d0d721577f1b96233bfd4a0e3a63b78766bc7ad12fc28c73cbba09e",
+      "declarations_before": "46ce4c2b",
       "readers": {
         "capture": {
           "history/request": "capture.history_request",
@@ -1546,7 +1548,7 @@
           "http/governing_root": "governing.root_summary"
         }
       },
-      "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): tape-20261214T0037Z runs began at seq 0. 1417489 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too."
+      "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): tape-20261214T0037Z runs began at seq 0. 1417489 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too. Its declarations are written before 46ce4c2b: it is capture built at 08abb7ce, 0dbbc31a and 708f497a (gate-1 CI bins hash to this digest), whose rows/sources/ibkr.json names each measured award's series by reference."
     },
     {
       "binary_sha256": "73c6cc1f0c12d4e161f9b9d0f3db60eb1b15879ffc4017ca614d6451c6328083",
@@ -2971,6 +2973,7 @@
     },
     {
       "binary_sha256": "bb894c9f2e87eb0d3f3108d2936ffa72509d8ad0d12b4af24ee75fb3b39ec71a",
+      "declarations_before": "46ce4c2b",
       "readers": {
         "capture": {
           "history/request": "capture.history_request",
@@ -3107,10 +3110,11 @@
           "http/governing_root": "governing.root_summary"
         }
       },
-      "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): tape-20261213T2305Z runs began at seq 0, 14810, 789245, 1739028. 246897 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too."
+      "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): tape-20261213T2305Z runs began at seq 0, 14810, 789245, 1739028. 246897 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too. Its declarations are written before 46ce4c2b: it is capture built at bf266d54 (gate-1 CI bins hash to this digest), whose rows/sources/ibkr.json names each measured award's series by reference."
     },
     {
       "binary_sha256": "c159e912e9b212d1a2a73c0ea97100e488bcc379d2bcd88d46ff906be16d31d4",
+      "declarations_before": "46ce4c2b",
       "readers": {
         "capture": {
           "history/request": "capture.history_request",
@@ -3248,7 +3252,7 @@
           "http/governing_root": "governing.root_summary"
         }
       },
-      "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): tape-20261214T0244Z runs began at seq 0; tape-20261214T0345Z runs began at seq 0. 4346494 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too."
+      "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): tape-20261214T0244Z runs began at seq 0; tape-20261214T0345Z runs began at seq 0. 4346494 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too. Its declarations are written before 46ce4c2b: it is capture built at 7b3fa74e (gate-1 CI bins hash to this digest), whose rows/sources/ibkr.json names each measured award's series by reference."
     },
     {
       "binary_sha256": "c6db4a53907b23f86951b4ad14254c9029b87ed64f43b6c7c23438cbd8bcab54",
@@ -3354,6 +3358,7 @@
     },
     {
       "binary_sha256": "c933fc755b0e37bd01b192a2d14aa55f53772ef6b2955258e085546a14743bbf",
+      "declarations_before": "46ce4c2b",
       "readers": {
         "capture": {
           "history/request": "capture.history_request",
@@ -3491,7 +3496,7 @@
           "http/governing_root": "governing.root_summary"
         }
       },
-      "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): tape-20261213T2305Z runs began at seq 9324283. 640249 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too."
+      "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): tape-20261213T2305Z runs began at seq 9324283. 640249 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too. Its declarations are written before 46ce4c2b: it is capture built at 0e0847bd and 384d7823 (gate-1 CI bins hash to this digest), whose rows/sources/ibkr.json names each measured award's series by reference."
     },
     {
       "binary_sha256": "c963c2988233f6e566cf0efa49a3f146082300c32ae97fcde969cbaf1a4af218",
@@ -4478,6 +4483,16 @@
         }
       },
       "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): tape_20261211T211751Z-sbjet6nt runs began at seq 0; tape_20261211T230414Z-c5w8u0zn runs began at seq 0; tape_20261211T230656Z-7y9tm5_7 runs began at seq 0; tape_20261212T025032Z-dzz3pw2a runs began at seq 0. 39601 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too."
+    },
+    {
+      "binary_sha256": "ad331282c609b7f884c50aa45a88312356dfde9ed61b0b7d5e9a134e77f1b0f0",
+      "declarations_before": "46ce4c2b",
+      "witness": "capture built at 64fc5d55, 3fd7073f and ddd346de (gate-1 CI bins hash to this digest): the recorder of tape-20261214T0436Z, whose run began at seq 0. Its rows/sources/ibkr.json names each measured award's series by reference (codec/tests/fixtures/declarations/ibkr_64fc5d55.json), so its declarations are written before 46ce4c2b."
+    },
+    {
+      "binary_sha256": "169e1f77a753e55e024b78b59bc4b74f90aba81d0a18ad0de48a9222be3bfa9d",
+      "declarations_before": "b569f5ff",
+      "witness": "capture built at b8c89f05 and 90c88081 (gate-1 CI bins hash to this digest): the recorder of tape-20261214T0536Z and tape-20261214T0615Z, each run beginning at seq 0. Its rows/sources/ibkr.json states each measured award's observation and no threshold (codec/tests/fixtures/declarations/ibkr_b8c89f05.json), so its declarations are written after 46ce4c2b and before b569f5ff."
     }
   ],
   "schema_version": 1
