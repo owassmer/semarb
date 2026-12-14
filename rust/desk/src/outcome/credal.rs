@@ -112,6 +112,20 @@ pub enum Law {
     },
     /// `lower <= P(every part holds) <= upper`, for the orders the parts name sent together.
     Event { parts: Vec<Part>, lower: Q, upper: Q },
+    /// What a venue pays a resting order for resting.
+    Accrual(Box<Accrual>),
+}
+
+/// `lower <= P(the order rests unfilled and is paid `amount` of `asset` for resting)`: what a
+/// venue's incentive program pays the whole order, credited `release` seconds from now (`None`:
+/// at no stated time). A part of the order is paid at least its part of it.
+#[derive(Clone)]
+pub struct Accrual {
+    pub order: OrderRef,
+    pub asset: Key,
+    pub amount: Q,
+    pub release: Option<Q>,
+    pub lower: Q,
 }
 
 /// A conditional joint read at a cut: for the orders of one act, the chance of each joint cell

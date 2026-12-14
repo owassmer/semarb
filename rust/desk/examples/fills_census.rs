@@ -20,7 +20,7 @@ fn main() -> Result<(), String> {
     }
     let mut reader = TapeReader::open(std::path::Path::new(&tape)).map_err(|e| e.to_string())?;
     let mut fold = Intake::with_blob_store(reader.blob_store());
-    let mut panel = Markout::new(vec![1], Routes::default())?;
+    let mut panel = Markout::new(vec![1], Routes::default())?.fills_alone();
     let mut fills = Fills::default();
     let mut spent = [std::time::Duration::ZERO; 4];
     let mut issued = 0u64;

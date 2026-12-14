@@ -336,6 +336,8 @@ struct Trial {
 struct Terms<'a> {
     venue: Option<&'a Venue>,
     unpriced: &'a mut BTreeMap<String, u64>,
+    // Whether labels carry cash and a markout, or the filled quantity alone.
+    priced: bool,
 }
 impl Terms<'_> {
     fn priced(&mut self, cash: Result<Option<Q>, String>) -> Option<Q> {
@@ -432,7 +434,7 @@ impl Trial {
             let buy = a.side == Side::Buy;
             let levels = if buy { &*book.asks } else { &*book.bids };
             let (filled, slices) = sweep(levels, buy, &a.limit, &a.quantity);
-            let cash = match terms.venue {
+            let cash = match terms.venue.filter(|_| terms.priced) {
                 Some(venue) => terms.priced(
                     venue
                         .execution(a.side, TermRole::Taker, &slices, false)
@@ -442,7 +444,7 @@ impl Trial {
             };
             (filled, Basis::Displayed { book_seq: book.seq }, cash)
         } else {
-            let cash = match terms.venue {
+            let cash = match terms.venue.filter(|_| terms.priced) {
                 None => None,
                 Some(_) if self.quantity.is_zero() => Some(Q::zero()),
                 Some(venue) => {
@@ -494,15 +496,20 @@ impl Trial {
             Side::Buy => &book.bids,
             Side::Sell => &book.asks,
         };
-        let exit = match terms.venue {
-            Some(venue) => terms.priced(venue.close(self.action.side, &filled, opposite)),
-            None => None,
+        let markout = if terms.priced {
+            let exit = match terms.venue {
+                Some(venue) => terms.priced(venue.close(self.action.side, &filled, opposite)),
+                None => None,
+            };
+            Some(book.mark(exit))
+        } else {
+            None
         };
         // A resting order with no trade through its limit is a zero only
         // where the origin's prints were being observed.
         let unobserved =
             !self.own && !self.action.mode.immediate() && self.witness.is_none() && !self.covered;
-        for kind in [fill, book.mark(exit)] {
+        for kind in [Some(fill), markout].into_iter().flatten() {
             // An own order terminated by PreSendRefused / VenueRejected has
             // proven zero fill even if the market stream later closes early.
             let fill_known_zero = self.own && self.terminated && matches!(kind, Kind::Fill { .. });
@@ -684,6 +691,8 @@ pub struct Fold {
     pub refusals: BTreeMap<String, u64>,
     /// Labels and awards the venue's terms did not price, by reason.
     pub unpriced: BTreeMap<String, u64>,
+    // Whether a label carries its cash and its markout, or what filled alone.
+    priced: bool,
 }
 impl Fold {
     pub fn new(horizons: Vec<u64>, routes: Routes) -> Result<Self, String> {
@@ -709,7 +718,16 @@ impl Fold {
             compiler: Compiler::default(),
             refusals: BTreeMap::new(),
             unpriced: BTreeMap::new(),
+            priced: true,
         })
+    }
+    /// Label what each order filled and nothing else: no cash of the fill, no markout of the
+    /// book it met. A reader that counts fills needs neither, and pricing both in exact
+    /// arithmetic is most of a label's cost (on tape-20261214T0536Z, 28.8 s of the fold's
+    /// 53.6 s over its first 120,000 records).
+    pub fn fills_alone(mut self) -> Self {
+        self.priced = false;
+        self
     }
     pub fn horizons(&self) -> &[u64] {
         &self.horizons
@@ -828,10 +846,17 @@ impl Fold {
         }
         (arrival, all.into())
     }
-    fn close(w: Window, unpriced: &mut BTreeMap<String, u64>, at: u64, out: &mut Vec<Emitted>) {
+    fn close(
+        w: Window,
+        unpriced: &mut BTreeMap<String, u64>,
+        priced: bool,
+        at: u64,
+        out: &mut Vec<Emitted>,
+    ) {
         let mut terms = Terms {
             venue: w.venue.as_deref(),
             unpriced,
+            priced,
         };
         for mut trial in w.trials.into_values() {
             while trial.cursor < trial.action.horizons.len() {
@@ -841,13 +866,13 @@ impl Fold {
     }
     fn censor(&mut self, key: &Market, at: u64, out: &mut Vec<Emitted>) {
         if let Some(w) = self.windows.remove(key) {
-            Self::close(w, &mut self.unpriced, at, out);
+            Self::close(w, &mut self.unpriced, self.priced, at, out);
         }
     }
     pub fn interrupt(&mut self, at: u64) -> Vec<Emitted> {
         let mut out = Vec::new();
         while let Some((_, w)) = self.windows.pop_first() {
-            Self::close(w, &mut self.unpriced, at, &mut out);
+            Self::close(w, &mut self.unpriced, self.priced, at, &mut out);
         }
         self.last.clear();
         self.live.clear();
@@ -1281,6 +1306,7 @@ impl Fold {
         let mut terms = Terms {
             venue: w.venue.as_deref(),
             unpriced: &mut self.unpriced,
+            priced: self.priced,
         };
         out.push(Emitted::Label(Box::new(tagged(
             trial.id,
@@ -1355,6 +1381,7 @@ impl Fold {
         let mut terms = Terms {
             venue: w.venue.as_deref(),
             unpriced: &mut self.unpriced,
+            priced: self.priced,
         };
         out.push(Emitted::Label(Box::new(tagged(
             trial.id,
@@ -1417,6 +1444,7 @@ impl Fold {
             let mut terms = Terms {
                 venue: w.venue.as_deref(),
                 unpriced: &mut self.unpriced,
+                priced: self.priced,
             };
             if let Some(trial) = w.trials.get_mut(&serial) {
                 trial.mark(&mut terms, t.cut, book, false, out);

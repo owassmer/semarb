@@ -118,6 +118,16 @@ fn positive(q: &Q) -> Result<PosQ, String> {
     }
 }
 
+fn positive_or_none(q: &Q) -> Option<PosQ> {
+    match q {
+        Q::Of {
+            sign: Sign::Pos,
+            size,
+        } => Some(size.clone()),
+        Q::Zero | Q::Of { .. } => None,
+    }
+}
+
 fn whole(q: &Q) -> Result<PosMag, String> {
     match q {
         Q::Of {
@@ -658,7 +668,7 @@ pub fn assemble(
                 Law::Event { parts, .. } => parts
                     .iter()
                     .any(|p| p.filled.is_some() && p.order.covers(leg)),
-                Law::World { .. } | Law::Rows { .. } => false,
+                Law::World { .. } | Law::Rows { .. } | Law::Accrual(_) => false,
             })
         })
     };
@@ -861,8 +871,42 @@ pub fn assemble(
                 orders.push((c, leg));
             }
         }
+        // What a venue pays a resting order for resting: one more leg of the order's column, set
+        // where the reward accrues, with the law that it accrues, unfilled, at least so often.
+        let mut accruals: Vec<(usize, FactoredLeg, Q)> = Vec::new();
         for law in &credal.laws {
             match law {
+                Law::Accrual(accrual) => {
+                    let super::credal::Accrual {
+                        order,
+                        asset,
+                        amount,
+                        release,
+                        lower,
+                    } = &**accrual;
+                    for (l, (c, leg)) in orders.iter().enumerate() {
+                        if leg.mode.immediate() || !order.covers(leg) {
+                            continue;
+                        }
+                        if accruals.iter().any(|(of, _, _)| *of == l) {
+                            continue;
+                        }
+                        let Some(whole) = positive_or_none(&order.quantity) else {
+                            continue;
+                        };
+                        let part = amount.mul(&leg.quantity).over(Sign::Pos, &whole);
+                        let rate = rate_of(clock.rates, &leg.origin, asset, &clock.zero);
+                        let mut cash = Vec::with_capacity(worlds);
+                        for world in &menu.domain.worlds {
+                            let value = in_numeraire(bankroll, world, &leg.origin, asset, &part)?;
+                            cash.push(
+                                discounted(&value, release.as_ref(), rate, &clock.precision)?
+                                    .over(Sign::Pos, &total),
+                            );
+                        }
+                        accruals.push((l, FactoredLeg { column: *c, cash }, lower.clone()));
+                    }
+                }
                 Law::World { at, lower, upper } => {
                     let mut indices = Vec::with_capacity(at.len());
                     for (origin, listing, _) in at {
@@ -1001,6 +1045,27 @@ pub fn assemble(
                         }
                     }
                 }
+            }
+        }
+        for (order_leg, accrual, lower) in accruals {
+            // P(accrued and unfilled) >= lower: at every world, the accrual's bit less the
+            // product of it and the order's fill bit.
+            let reward_leg = legs.len();
+            legs.push(accrual);
+            let row = credal_rows.row(lower);
+            for w in 0..worlds {
+                credal_rows.terms[s].push(FactoredTerm {
+                    row,
+                    world: w,
+                    legs: vec![reward_leg],
+                    coefficient: Q::one(),
+                });
+                credal_rows.terms[s].push(FactoredTerm {
+                    row,
+                    world: w,
+                    legs: vec![order_leg, reward_leg],
+                    coefficient: Q::one().neg(),
+                });
             }
         }
         scopes.push(FactoredScope {

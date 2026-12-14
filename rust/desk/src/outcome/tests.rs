@@ -280,7 +280,7 @@ fn a_claim_pays_its_award_at_settlement_and_closing_it_returns_its_collateral() 
 /// lockup to the latest declared expiration does not repay.
 mod decision {
     use super::super::{
-        credal::{CredalSet, JointRead, OrderRef},
+        credal::{Accrual, CredalSet, JointRead, Law, OrderRef, Part},
         joint::{after_business_days, assemble, decide, exp_neg, Tier},
         menu::{declared_release, ActKind, Alternative, Menu, Scoped},
         world::{BankrollState, ClaimEntry, PoolAccount, WorldDomain},
@@ -403,6 +403,97 @@ mod decision {
             radius: q(1, 100),
         };
         CredalSet::from_reads(&[read], 1).unwrap()
+    }
+
+    /// The market's menu with one more act: resting a bid of `lots` least fills at its yes bid.
+    fn one_quote(lots: u64) -> (Scoped, BankrollState, Leg) {
+        let (mut scoped, bankroll, take) = one_take(lots);
+        let (_, _, venue, settlement, lot, _, bid) = eth_market();
+        let leg = Leg::claim(
+            Order {
+                origin: "kalshi".into(),
+                listing: take.listing.clone(),
+                side: Side::Buy,
+                mode: LimitMode::GTC,
+                limit: bid,
+                quantity: lot.to_q().mul(&Q::from_u64(lots)),
+                closing: false,
+            },
+            venue,
+            settlement,
+        )
+        .unwrap();
+        let quote =
+            Alternative::orders(ActKind::PassiveQuote, vec![leg.clone()], vec![lot], Vec::new()).unwrap();
+        let menu = &scoped.menus[0];
+        let rebuilt = Menu::build(
+            menu.cut,
+            menu.at,
+            menu.now.clone(),
+            [0; 32],
+            bankroll.numeraire.clone(),
+            menu.domain.clone(),
+            menu.inventory.clone(),
+            menu.reserved_uses.clone(),
+            vec![Alternative::hold(), quote],
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        scoped.menus[0] = rebuilt;
+        (scoped, bankroll, leg)
+    }
+
+    /// The laws of a resting quote: it fills while it rests at most `fill_most` of the time,
+    /// and rests unfilled with `amount` dollars accrued at least `accrued` of the time.
+    fn rested(leg: &Leg, fill_most: Q, amount: Q, accrued: Q, numeraire: &Key) -> CredalSet {
+        CredalSet {
+            laws: vec![
+                Law::Event {
+                    parts: vec![Part {
+                        order: OrderRef::of(leg),
+                        filled: Some(true),
+                        paid: None,
+                    }],
+                    lower: Q::zero(),
+                    upper: fill_most,
+                },
+                Law::Accrual(Box::new(Accrual {
+                    order: OrderRef::of(leg),
+                    asset: numeraire.clone(),
+                    amount,
+                    release: Some(Q::zero()),
+                    lower: accrued,
+                })),
+            ],
+        }
+    }
+
+    #[test]
+    fn a_resting_quote_beats_holding_by_its_reward_only_while_its_fill_is_bounded() {
+        let (scoped, bankroll, leg) = one_quote(10);
+        let numeraire = bankroll.numeraire.clone();
+        let decide_under = |credal: &CredalSet| {
+            let joint = assemble(&scoped, &bankroll, credal, &BTreeMap::new()).unwrap();
+            let decision = decide(&joint).unwrap();
+            (decision.tier, decision.units.first().is_some_and(Q::is_positive))
+        };
+        // A dollar accrued nine times in ten, a fill at most once in a hundred: it rests.
+        let paid = rested(&leg, q(1, 100), Q::one(), q(9, 10), &numeraire);
+        assert!(decide_under(&paid) == (Some(Tier::CredalGrowth), true));
+        // The same fill bound with no reward: a fill only ever loses, so it holds.
+        let unpaid = CredalSet {
+            laws: paid.laws[..1].to_vec(),
+        };
+        assert!(decide_under(&unpaid) == (None, false));
+        // The same reward with the fill left to the adversary: it fills, and pays nothing.
+        let unbounded = CredalSet {
+            laws: paid.laws[1..].to_vec(),
+        };
+        assert!(decide_under(&unbounded) == (None, false));
+        // A reward of a hundredth of a cent against a fill half the time: it holds.
+        let thin = rested(&leg, q(1, 2), q(1, 10_000), q(9, 10), &numeraire);
+        assert!(decide_under(&thin) == (None, false));
     }
 
     #[test]

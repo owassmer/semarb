@@ -1,7 +1,7 @@
 //! `decide`: the desk's decision process.
 //!
 //! `decide live --ring RING --tape TAPE --report FILE`
-//! `decide shadow --tape TAPE --report FILE`
+//! `decide shadow --tape TAPE --report FILE [--from RECORD] [--until RECORD]`
 //! `decide replay --tape TAPE`
 //!
 //! A decision is a pure function of the tape up to its cut: the view there, System One's fold of
@@ -16,7 +16,8 @@
 //!
 //! `live` follows capture's ring with its own replica, rebuilding it from the tape after a gap,
 //! and decides at each cut it has caught up to. `shadow` folds a recorded tape and decides as often
-//! as deciding takes, writing what it would have done to the report and sending nothing. `replay`
+//! as deciding takes, writing what it would have done to the report and sending nothing; with
+//! `--from` it decides at no record before that one, and with `--until` it stops there. `replay`
 //! re-runs the decision at every recorded decision's cut and holds its bytes to the record's.
 //!
 //! The rate of capital: a dollar locked forgoes what the bankroll compounds at. Each decision
@@ -28,6 +29,7 @@ use desk::markout::{latency::Routes, Fold as Markout};
 use desk::outcome::{
     credal::{source_risk, CredalSet},
     fills::Fills,
+    reward::Rewards,
     joint::{assemble, decide, orders, Decision, Joint, Source, Tier},
     menu::Scoped,
     world::BankrollState,
@@ -65,7 +67,7 @@ use tape::{
 use view::{encoding::Encoded, scoped_key, Act, DecisionRef, Folded, Key, OrderIntent, OrderRequest, View};
 
 const USAGE: &str = "decide live --ring RING --tape TAPE --report FILE\n\
-                     decide shadow --tape TAPE --report FILE\n\
+                     decide shadow --tape TAPE --report FILE [--from RECORD] [--until RECORD]\n\
                      decide replay --tape TAPE";
 
 /// The numeraire the bankroll is counted in.
@@ -169,6 +171,7 @@ fn decide_at(
     one: &SystemOne,
     kinds: &mut BTreeMap<String, u64>,
     fills: &Fills,
+    rewards: &mut Rewards,
     chain: [u8; 32],
     ledger: &Ledger,
     deadline_monotonic_ns: u64,
@@ -203,6 +206,16 @@ fn decide_at(
     }
     let fill_law_count = fill_laws.laws.len();
     let credal = credal.with(fill_laws);
+    // What venues pay resting quotes on the markets their programs name, the fifth source.
+    let (reward_laws, refused) = rewards.laws(view, &scoped, &source_risk(4))?;
+    for (reason, n) in refused {
+        *scoped.refusals.entry(reason).or_default() += n;
+    }
+    for (reason, n) in &rewards.refusals {
+        *scoped.refusals.entry(reason.clone()).or_default() += n;
+    }
+    let reward_law_count = reward_laws.laws.len();
+    let credal = credal.with(reward_laws);
     let t1b = Instant::now();
     let joint = assemble(&scoped, &bankroll, &credal, &rates)?;
     let t2 = Instant::now();
@@ -224,6 +237,11 @@ fn decide_at(
         "kinds_counted": fills.kinds.len(),
         "unmeasured_orders": fills.unmeasured,
         "laws": fill_law_count,
+    });
+    record["rewards"] = json!({
+        "programs": rewards.programs(),
+        "kinds_counted": rewards.kinds.len(),
+        "laws": reward_law_count,
     });
     Ok(Some(Made {
         record,
@@ -436,6 +454,7 @@ fn read_one(view: &View) -> Result<SystemOne, String> {
 struct Counted {
     panel: Markout,
     fills: Fills,
+    rewards: Rewards,
 }
 
 impl Counted {
@@ -443,8 +462,9 @@ impl Counted {
         Ok(Self {
             // The least delay is registered, so every order has a label at once; the delay the
             // counts are read at is each order's measured arrival.
-            panel: Markout::new(vec![1], Routes::default())?,
+            panel: Markout::new(vec![1], Routes::default())?.fills_alone(),
             fills: Fills::default(),
+            rewards: Rewards::default(),
         })
     }
 
@@ -460,6 +480,7 @@ impl Counted {
         for item in &items {
             self.fills.observe(item, self.panel.routes_mut());
         }
+        self.rewards.observe(view, step);
         Ok(())
     }
 }
@@ -582,6 +603,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                     // The counts stand; the orders awaiting a label across the gap get none.
                     counted.panel.interrupt(follower.resumes_at());
                     counted.fills.interrupt();
+                    counted.rewards.interrupt();
                     chain = None;
                 }
                 Followed::Level => break,
@@ -616,7 +638,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             &mut compiler,
             &one,
             &mut kinds,
-            &counted.fills,
+            &counted.fills, &mut counted.rewards,
             at_chain,
             &ledger,
             deadline,
@@ -660,6 +682,15 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
 fn shadow(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     let tape = path(&mut fields, "--tape")?;
     let report = path(&mut fields, "--report")?;
+    let mut record_bound = |name: &str| match fields.remove(name) {
+        None => Ok(None),
+        Some(text) => text
+            .parse::<u64>()
+            .map(Some)
+            .map_err(|_| format!("{name} is a record of the tape")),
+    };
+    let from = record_bound("--from")?;
+    let until = record_bound("--until")?;
     if !fields.is_empty() {
         return Err(format!("unknown arguments {:?}\n{USAGE}", fields.keys()));
     }
@@ -676,10 +707,25 @@ fn shadow(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     let mut due_ns = Q::zero();
     let mut decided = 0u64;
     let mut unfunded = 0u64;
+    let began = Instant::now();
     while let Some(env) = reader.read_next().map_err(|e| format!("read tape: {e}"))? {
         let step = fold.take(&env);
         fold_one(&mut one, fold.view(), &step.events)?;
         counted.step(&env, fold.folded(), &step)?;
+        // Progress at each power-of-two record, as a line of its own on standard error.
+        if env.seq.0.is_power_of_two() {
+            eprintln!(
+                "decide shadow: record {} folded in {:.0} s, {decided} decisions",
+                env.seq.0,
+                began.elapsed().as_secs_f64()
+            );
+        }
+        if until.is_some_and(|last| env.seq.0 > last) {
+            break;
+        }
+        if from.is_some_and(|first| env.seq.0 < first) {
+            continue;
+        }
         let view = fold.folded();
         let Some(now) = view.current_utc() else {
             continue;
@@ -690,7 +736,7 @@ fn shadow(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         }
         let started = Instant::now();
         let chain: [u8; 32] = Sha256::digest(env.seq.0.to_le_bytes()).into();
-        let line = match decide_at(view, &mut compiler, &one, &mut kinds, &counted.fills, chain, &ledger, 0) {
+        let line = match decide_at(view, &mut compiler, &one, &mut kinds, &counted.fills, &mut counted.rewards, chain, &ledger, 0) {
             Ok(None) => {
                 unfunded += 1;
                 None
@@ -753,7 +799,7 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             let recorded: Value =
                 serde_json::from_slice(bytes).map_err(|e| format!("decision at {cut}: {e}"))?;
             let chain = chain_of(&recorded)?;
-            let made = decide_at(fold.folded(), &mut compiler, &one, &mut kinds, &counted.fills, chain, &ledger, 0)?
+            let made = decide_at(fold.folded(), &mut compiler, &one, &mut kinds, &counted.fills, &mut counted.rewards, chain, &ledger, 0)?
                 .ok_or_else(|| format!("a decision was recorded at cut {cut} with no funded pool"))?;
             if made.record != recorded {
                 return Err(format!("the decision recorded at cut {cut} differs from its replay"));

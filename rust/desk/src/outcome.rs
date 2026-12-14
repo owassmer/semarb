@@ -15,6 +15,7 @@ pub mod fills;
 pub mod joint;
 pub mod menu;
 pub mod observation;
+pub mod reward;
 pub mod world;
 
 use crate::markout::cash::Venue;
