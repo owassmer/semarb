@@ -916,6 +916,15 @@ fn resolve_target_dir(rust_dir: &Path, cargo_target_dir: Option<&std::ffi::OsStr
     }
 }
 
+/// `cargo` run at a lower CPU priority than the gate's other lanes (`nice -n 10`): for a lane that
+/// finishes well before the test lane, so that the test lane, the gate's critical path, gets the
+/// CPUs it can use. Priority changes only when a lane runs, never what it builds or checks.
+fn yielding_cargo(paths: &Paths) -> Command {
+    let mut cmd = Command::new("nice");
+    cmd.args(["-n", "10"]).arg(&paths.cargo_bin);
+    cmd
+}
+
 fn build_release_binaries(
     paths: &Paths,
     accel: &CiAccel,
@@ -923,7 +932,8 @@ fn build_release_binaries(
 ) -> Result<Value, String> {
     // Runs in the main release target dir concurrently with `gate-test` so shipping `--bins`
     // builds never collide with `--tests` dev-dependency feature unification (`serde_json`).
-    let mut cmd = Command::new(&paths.cargo_bin);
+    // The shipping build's own chain is about half the test lane's, so it yields the CPU to it.
+    let mut cmd = yielding_cargo(paths);
     cmd.current_dir(&paths.rust_dir)
         .env("PATH", &paths.path_env)
         .env("CARGO_INCREMENTAL", "0")
@@ -2000,7 +2010,9 @@ fn cmd_gate_inner(
             let t0 = Instant::now();
             let clippy_jobs = (cores / 4).max(2).to_string();
             let clippy_target = xtask_clippy_dir(paths);
-            let mut clippy = Command::new(&paths.cargo_bin);
+            // Clippy checks without generating code and finishes well before the test lane, so it
+            // yields the CPU to it.
+            let mut clippy = yielding_cargo(paths);
             clippy
                 .current_dir(&paths.rust_dir)
                 .env("PATH", &paths.path_env)
@@ -2026,7 +2038,10 @@ fn cmd_gate_inner(
 
         let h_tests = scope.spawn(|| -> Result<(String, u128), String> {
             let t0 = Instant::now();
-            let test_build_jobs = (cores / 2).max(4).to_string();
+            // The test lane is the gate's critical path: a slot per CPU, while the binaries and clippy
+            // lanes beside it yield (`yielding_cargo`). With half the CPUs, the test build of
+            // 2a748578's gate spanned 54.0 s on a 30.4 s dependency chain.
+            let test_build_jobs = cores.max(4).to_string();
             let test_threads = if cores > 4 { cores - 4 } else { 4 }.to_string();
             let gate_test_target = xtask_gate_test_dir(paths);
             // Workspace tests in --release --locked --offline (`CARGO_INCREMENTAL=0`), lock-disjoint
