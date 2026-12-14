@@ -132,6 +132,15 @@ impl Drop for Tap {
 }
 enum Job {
     Data(Receipt, StorageClass),
+    /// A record this process appends durably, in its place in the sequence: the disk's thread
+    /// writes it as a durable append, with the pins its caller named, once it has written
+    /// everything before it.
+    Durable {
+        env: Receipt,
+        class: StorageClass,
+        evidence: Vec<Seq>,
+        prefix: Option<Seq>,
+    },
     Fence(SyncSender<Seq>),
 }
 
@@ -359,6 +368,38 @@ impl Hub {
         f.fanout(Arc::clone(&env));
         Ok(env)
     }
+    /// Give one of this process's own durable records its place in the sequence, now, behind
+    /// whatever is already sequenced, and hand it to the disk's thread and every tap. Nothing
+    /// here waits for the disk: the caller makes the record durable in the custody file.
+    pub(crate) fn sequence_durable(
+        &self,
+        record: Record,
+        class: StorageClass,
+        evidence: Vec<Seq>,
+        prefix: Option<Seq>,
+    ) -> io::Result<Arc<Envelope>> {
+        let mut f = self.lock();
+        f.check()?;
+        let stamp = crate::clock::now();
+        let env = Arc::new(Envelope {
+            seq: f.next,
+            stamp,
+            record,
+        });
+        f.progress.sequenced(stamp);
+        let job = Job::Durable {
+            env: Arc::clone(&env),
+            class,
+            evidence,
+            prefix,
+        };
+        if f.archive.send(job).is_err() {
+            f.revoke();
+            return Err(broken());
+        }
+        f.fanout(Arc::clone(&env));
+        Ok(env)
+    }
     /// An in-process tap on everything sequenced from now on.
     pub(crate) fn tap(&self) -> io::Result<Tap> {
         self.lock().tap()
@@ -380,6 +421,7 @@ fn archive_loop(disk: &TapeWriter, rx: Receiver<Job>, progress: &Progress) -> io
         let mut expected = disk.next_seq();
         let mut batch = Vec::new();
         let mut fence = None;
+        let mut durable = None;
         // One write takes everything that is waiting, up to the next fence: a disk that is
         // behind writes more at once, which is what lets it catch up.
         for job in std::iter::once(first).chain(rx.try_iter()) {
@@ -392,6 +434,19 @@ fn archive_loop(disk: &TapeWriter, rx: Receiver<Job>, progress: &Progress) -> io
                     let row = Arc::unwrap_or_clone(env);
                     batch.push((row.stamp, row.record, class));
                 }
+                Job::Durable {
+                    env,
+                    class,
+                    evidence,
+                    prefix,
+                } => {
+                    if env.seq != expected {
+                        return Err(broken());
+                    }
+                    expected = expected.next();
+                    durable = Some((env, class, evidence, prefix));
+                    break;
+                }
                 Job::Fence(tx) => {
                     fence = Some(tx);
                     break;
@@ -402,6 +457,11 @@ fn archive_loop(disk: &TapeWriter, rx: Receiver<Job>, progress: &Progress) -> io
             let (frames, last) = (batch.len(), *last);
             disk.append_batch_stamped(batch)?;
             progress.archived(frames, last);
+        }
+        if let Some((env, class, evidence, prefix)) = durable {
+            let stamp = env.stamp;
+            disk.append_sequenced_durable(Arc::unwrap_or_clone(env), class, &evidence, prefix)?;
+            progress.archived(1, stamp);
         }
         if let Some(tx) = fence {
             let cut = disk.published_cut()?;

@@ -837,6 +837,9 @@ impl Drop for Inner {
 #[derive(Clone)]
 pub struct TapeWriter {
     live: Option<Arc<crate::live::Hub>>,
+    /// What makes this process's own durable records durable without the disk's thread
+    /// ([`crate::custody`]); held by the writer that sequences live.
+    custody: Option<Arc<Mutex<crate::custody::Custody>>>,
     inner: Arc<Mutex<Inner>>,
 }
 
@@ -1005,14 +1008,30 @@ impl TapeWriter {
             guard.compactor_tx = Some(tx);
             guard.compactor_handle = Some(jh);
         }
-        Ok(Self { inner,live:None })
+        Ok(Self { inner,live:None,custody:None })
     }
 
     /// A single sequencer owns both the asynchronous archive and the live IPC stream.
     pub fn open_live(dir:&Path,config:TapeConfig)->io::Result<Self>{
         let mut writer=Self::open(dir,config)?;
+        // A durable record whose caller was answered and which the disk's thread never reached:
+        // the tape takes it now, before anything is sequenced, and the custody file is emptied.
+        let (mut custody,held)=crate::custody::Custody::open(dir)?;
+        let next=writer.next_seq();
+        let mut taken=0u64;
+        for env in held {
+            if env.seq>=next {
+                writer.append_inner(env.record,StorageClass::Permanent,true,&[],None)?;
+                taken+=1;
+            }
+        }
+        custody.clear()?;
+        if taken>0 {
+            eprintln!("tape: {taken} durable record(s) the tape had not received were taken from its custody file");
+        }
         let hub=crate::live::Hub::start(dir,writer.clone())?;
         writer.live=Some(Arc::new(hub));
+        writer.custody=Some(Arc::new(Mutex::new(custody)));
         Ok(writer)
     }
     pub fn ingest(&self,stamp:crate::clock::Stamp,record:Record,class:StorageClass)->io::Result<()>{
@@ -1319,14 +1338,58 @@ impl TapeWriter {
         evidence_seqs: &[Seq],
         prefix_start: Option<Seq>,
     ) -> io::Result<Envelope> {
+        // A durable record of a live writer waits for its own bytes in the custody file, never
+        // for the receipts sequenced before it to reach the disk: it is sequenced at once and
+        // the disk's thread appends it durably in its place, with its pins.
+        if durable {
+            if let (Some(live),Some(custody))=(&self.live,&self.custody) {
+                let env=live.sequence_durable(record,class,evidence_seqs.to_vec(),prefix_start)?;
+                custody.lock().expect("custody file poisoned").append(&env)?;
+                live.note_committed(env.seq.next());
+                return Ok(Arc::unwrap_or_clone(env));
+            }
+        }
         let mut front=self.ordered()?;
         let guard = self.inner.lock().expect("tape mutex poisoned");
-        let env=Self::append_locked(guard, record, class, durable, evidence_seqs, prefix_start)?;
+        let env=Self::append_locked(guard, record, class, durable, evidence_seqs, prefix_start, None)?;
         if let Some(f)=&mut front {f.committed(&env)?;}
         if durable {
             if let Some(live)=&self.live {live.note_committed(env.seq.next());}
         }
         Ok(env)
+    }
+
+    /// The disk thread's durable append of a record the sequencer has already placed at
+    /// `env.seq` and stamped: the same append, barrier and pins as any durable record, at the
+    /// sequence number and stamp it was given. A pin the tape can no longer make (evidence
+    /// pruned or torn away since) is said and the record is appended without it: the record's
+    /// caller was answered long before, and the tape never loses the record itself.
+    pub(crate) fn append_sequenced_durable(
+        &self,
+        env: Envelope,
+        class: StorageClass,
+        evidence_seqs: &[Seq],
+        prefix_start: Option<Seq>,
+    ) -> io::Result<()> {
+        let Envelope { seq, stamp, record } = env;
+        let guard = self.inner.lock().expect("tape mutex poisoned");
+        if guard.next_seq != seq {
+            return Err(io::Error::other("a durable record reached the disk out of its place"));
+        }
+        let pinned = Self::append_locked(guard, record.clone(), class, true, evidence_seqs, prefix_start, Some(stamp));
+        let written = match pinned {
+            Err(err) if err.kind() == io::ErrorKind::InvalidInput && !(evidence_seqs.is_empty() && prefix_start.is_none()) => {
+                eprintln!("tape: the record at {} is appended without its evidence pins: {err}", seq.0);
+                let guard = self.inner.lock().expect("tape mutex poisoned");
+                Self::append_locked(guard, record, class, true, &[], None, Some(stamp))?
+            }
+            other => other?,
+        };
+        if written.seq == seq {
+            Ok(())
+        } else {
+            Err(io::Error::other("a durable record was written out of its place"))
+        }
     }
 
     fn append_locked(
@@ -1336,6 +1399,7 @@ impl TapeWriter {
         durable: bool,
         evidence_seqs: &[Seq],
         prefix_start: Option<Seq>,
+        stamped: Option<crate::clock::Stamp>,
     ) -> io::Result<Envelope> {
         guard.ensure_writable()?;
         if !evidence_seqs.is_empty() {
@@ -1379,7 +1443,10 @@ impl TapeWriter {
 
         let env = Envelope {
             seq: guard.next_seq,
-            stamp: now(),
+            stamp: match stamped {
+                Some(stamp) => stamp,
+                None => now(),
+            },
             record,
         };
 
