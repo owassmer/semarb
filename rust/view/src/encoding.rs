@@ -1725,7 +1725,7 @@ choice!(CancelValue {
     2 => Listing,
 });
 record!(RestEndpointSpec { channel, path, key_query, host_kind, require_auth, auth_only, priority, pagination, every_n_cycles, phase_offset, accept_statuses, extract_governing_urls, extract_symbols, extract_wallet_uuids, live_rate_limit_path, live_rate_limit_divisor, dedup_unchanged, dedicated_quota, states_whole_set });
-record!(WsStreamSpec { channel, default_hosts, server_override_key, path, subprotocol, auth_mode, shards, chunk_size, max_symbols_per_connection, max_subs_per_connection, subscribe, uses_discovered_symbols, wait_for_symbols });
+record!(WsStreamSpec { channel, default_hosts, server_override_key, path, subprotocol, auth_mode, shards, chunk_size, max_symbols_per_connection, max_subs_per_connection, subscribe, symbols_expiring_within_secs, uses_discovered_symbols, wait_for_symbols });
 record!(BrokerageSessionSpec { channel, max_depth_subs, max_top_subs, market_data_type, account_summary_tags, execution_lookback_days, refresh_interval_secs, discovery_queries });
 record!(GoverningRootSpec { name, kind, every_n_cycles, min_interval_ms });
 record!(NtpServerSpec { channel, host });
@@ -1752,7 +1752,7 @@ choice!(PaginationSpec {
 });
 choice!(SymbolExtractSpec {
     0 => NestedEventMarkets { events_field, markets_field, symbol_field },
-    1 => OnlineProducts { array_field, symbol_field, status_field, online_value, disabled_field, allowed_quotes },
+    1 => OnlineProducts { array_field, symbol_field, status_field, online_value, disabled_field, allowed_quotes, expiry },
 });
 choice!(WsAuthMode {
     0 => None,

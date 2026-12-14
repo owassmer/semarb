@@ -830,6 +830,18 @@ impl<'f> Statement<'f> {
         }
     }
 
+    /// The token of a condition on a member being stated at all: whether the venue writes a
+    /// number or a text there.
+    pub fn condition_stated(&mut self, index: usize, value: Value<'_>) {
+        let stated = match value.kind() {
+            Kind::Number | Kind::String => true,
+            Kind::Null | Kind::Object | Kind::Array | Kind::Flag(_) => false,
+        };
+        if let Some((_, seen)) = self.conditions.get_mut(index) {
+            *seen = Some(stated);
+        }
+    }
+
     /// Whether the record states anything: every condition whose token must be one of its
     /// values has such a token, and no condition whose token must be none of them has one.
     pub fn holds(&self) -> bool {

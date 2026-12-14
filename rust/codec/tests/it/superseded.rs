@@ -255,7 +255,9 @@ fn a_subscription_declared_as_an_envelope_grammar_reads_as_its_messages() {
         let today = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../rows/sources/{origin}.json"));
         let today = ws_streams(&std::fs::read(today).expect("today's declaration"));
         assert!(!now.is_empty(), "{origin} declares sockets");
-        assert_eq!(now.len(), today.len(), "{origin}");
+        // Today's declaration may state streams added since (Deribit's ticker); every stream
+        // declared then is declared today, in its place.
+        assert!(now.len() <= today.len(), "{origin}");
         for (then, today) in now.iter().zip(&today) {
             // A message is its JSON, whatever order its members were written in.
             let messages = |texts: &[String]| -> Vec<Value> {

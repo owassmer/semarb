@@ -870,6 +870,11 @@ pub enum SymbolExtractSpec {
         online_value: String,
         disabled_field: Option<String>,
         allowed_quotes: Vec<String>,
+        /// The member that states when a product expires, and how many of its count are one
+        /// second since the Unix epoch (Deribit: `expiration_timestamp`, 1000), where the list
+        /// states it. A stream can then subscribe only the products about to expire
+        /// ([`WsStreamSpec::symbols_expiring_within_secs`]).
+        expiry: Option<(String, u64)>,
     },
 }
 
@@ -1026,6 +1031,10 @@ pub struct WsStreamSpec {
     /// consolidate into full `chunk_size` messages without ever triggering a venue error frame.
     pub max_subs_per_connection: Option<usize>,
     pub subscribe: WsSubscribe,
+    /// Where set, the stream subscribes only the discovered symbols whose source states an
+    /// expiry (`SymbolExtractSpec::OnlineProducts::expiry`) no later than this many seconds from
+    /// now. A symbol whose expiry no source states is not subscribed by such a stream.
+    pub symbols_expiring_within_secs: Option<u64>,
     pub uses_discovered_symbols: bool,
     /// When `true`, wait for REST discovery to populate at least one symbol for this shard before
     /// dialing the WebSocket connection (prevents idle disconnects on symbol-only endpoints).

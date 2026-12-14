@@ -977,16 +977,26 @@ fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Recor
         for stated in when.as_array().ok_or("when is not a list")? {
             let condition = stated.as_object().ok_or("a condition is not an object")?;
             for key in condition.keys() {
-                if !matches!(key.as_str(), "at" | "in" | "not_in") {
+                if !matches!(key.as_str(), "at" | "in" | "not_in" | "stated") {
                     return Err(format!("a condition states an unknown member {key:?}"));
                 }
             }
             let at = path(condition.get("at").and_then(Value::as_str).ok_or("a condition states no path")?)?;
+            // A condition on the member being stated at all lists no values: the record states
+            // something only where the venue writes a number or a text there.
+            if let Some(stated) = condition.get("stated") {
+                if stated != &Value::Bool(true) || condition.len() != 2 {
+                    return Err("a condition on a member being stated is {\"at\": path, \"stated\": true}".into());
+                }
+                shape.at(&at).conditions.push((conditions.len(), Vec::new()));
+                conditions.push(true);
+                continue;
+            }
             let (must_be, values) = match (condition.get("in"), condition.get("not_in")) {
                 (Some(values), None) => (true, values),
                 (None, Some(values)) => (false, values),
                 (Some(_), Some(_)) | (None, None) => {
-                    return Err("a condition states \"in\" or \"not_in\", one of them".into())
+                    return Err("a condition states \"in\", \"not_in\" or \"stated\", one of them".into())
                 }
             };
             let values: Vec<String> = values
@@ -1095,6 +1105,10 @@ fn read_shape(
         return;
     }
     for (index, values) in &shape.conditions {
+        if values.is_empty() {
+            let _ = writeln!(out, "{pad}st.condition_stated({index}, {var});");
+            continue;
+        }
         let values = values.iter().map(|value| lit(value)).collect::<Vec<_>>().join(", ");
         let _ = writeln!(out, "{pad}st.condition({index}, {var}, &[{values}]);");
     }

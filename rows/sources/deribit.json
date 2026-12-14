@@ -189,7 +189,8 @@
               "symbol_field": "instrument_name",
               "status_field": "is_active",
               "online_value": "true",
-              "allowed_quotes": []
+              "allowed_quotes": [],
+              "expiry": {"field": "expiration_timestamp", "per_second": 1000}
             }
           },
           {
@@ -210,7 +211,8 @@
               "symbol_field": "instrument_name",
               "status_field": "is_active",
               "online_value": "true",
-              "allowed_quotes": []
+              "allowed_quotes": [],
+              "expiry": {"field": "expiration_timestamp", "per_second": 1000}
             }
           },
           {
@@ -263,6 +265,44 @@
             },
             "uses_discovered_symbols": true,
             "wait_for_symbols": false
+          },
+          {
+            "channel": "ws/api/v2",
+            "default_hosts": [
+              "www.deribit.com"
+            ],
+            "server_override_key": "deribit/ws/api/v2",
+            "path": "/ws/api/v2",
+            "subprotocol": null,
+            "auth_mode": "none",
+            "shards": 1,
+            "chunk_size": 100,
+            "max_symbols_per_connection": 500,
+            "subscribe": {
+              "symbols": [
+                {
+                  "jsonrpc": "2.0",
+                  "id": "$id",
+                  "method": "public/subscribe",
+                  "params": {
+                    "channels": "$topics"
+                  }
+                }
+              ],
+              "symbol_topics": [
+                {
+                  "$join": ".",
+                  "parts": [
+                    "ticker",
+                    "$symbol",
+                    "100ms"
+                  ]
+                }
+              ]
+            },
+            "uses_discovered_symbols": true,
+            "wait_for_symbols": true,
+            "symbols_expiring_within_secs": 604800
           }
         ],
         "brokerage_session": null
@@ -648,6 +688,346 @@
         }
       },
       "fields": []
+    },
+    "ticker_mark_iv": {
+      "declares": "tick",
+      "when": [
+        {
+          "at": "$.mark_iv",
+          "stated": true
+        }
+      ],
+      "provenance": [
+        {
+          "doc_key": "deribit_asyncapi",
+          "sha256": "9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b",
+          "file": "sources/9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b.json",
+          "from": "(Only for option) implied volatility for mark price",
+          "through": "(Only for option) implied volatility for mark price"
+        }
+      ],
+      "slots": {
+        "publisher": {
+          "value": "deribit",
+          "as": "name"
+        },
+        "measure": {
+          "value": "deribit mark iv",
+          "as": "name"
+        },
+        "series": {
+          "at": "$.instrument_name",
+          "as": "name"
+        },
+        "value": {
+          "at": "$.mark_iv",
+          "as": "decimal"
+        },
+        "asset": "none",
+        "at": {
+          "at": "$.timestamp",
+          "as": "unix_millis"
+        }
+      },
+      "fields": [],
+      "withheld": [
+        "$.state",
+        "$.stats",
+        "$.greeks",
+        "$.index_price",
+        "$.last_price",
+        "$.settlement_price",
+        "$.min_price",
+        "$.max_price",
+        "$.open_interest",
+        "$.mark_price",
+        "$.interest_rate",
+        "$.interest_value",
+        "$.best_ask_price",
+        "$.best_bid_price",
+        "$.estimated_delivery_price",
+        "$.bid_iv",
+        "$.ask_iv",
+        "$.underlying_price",
+        "$.underlying_index",
+        "$.best_ask_amount",
+        "$.best_bid_amount",
+        "$.current_funding",
+        "$.funding_8h",
+        "$.delivery_price"
+      ]
+    },
+    "ticker_bid_iv": {
+      "declares": "tick",
+      "when": [
+        {
+          "at": "$.bid_iv",
+          "stated": true
+        }
+      ],
+      "provenance": [
+        {
+          "doc_key": "deribit_asyncapi",
+          "sha256": "9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b",
+          "file": "sources/9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b.json",
+          "from": "(Only for option) implied volatility for best bid",
+          "through": "(Only for option) implied volatility for best bid"
+        }
+      ],
+      "slots": {
+        "publisher": {
+          "value": "deribit",
+          "as": "name"
+        },
+        "measure": {
+          "value": "deribit bid iv",
+          "as": "name"
+        },
+        "series": {
+          "at": "$.instrument_name",
+          "as": "name"
+        },
+        "value": {
+          "at": "$.bid_iv",
+          "as": "decimal"
+        },
+        "asset": "none",
+        "at": {
+          "at": "$.timestamp",
+          "as": "unix_millis"
+        }
+      },
+      "fields": [],
+      "withheld": [
+        "$.state",
+        "$.stats",
+        "$.greeks",
+        "$.index_price",
+        "$.last_price",
+        "$.settlement_price",
+        "$.min_price",
+        "$.max_price",
+        "$.open_interest",
+        "$.mark_price",
+        "$.interest_rate",
+        "$.interest_value",
+        "$.best_ask_price",
+        "$.best_bid_price",
+        "$.estimated_delivery_price",
+        "$.mark_iv",
+        "$.ask_iv",
+        "$.underlying_price",
+        "$.underlying_index",
+        "$.best_ask_amount",
+        "$.best_bid_amount",
+        "$.current_funding",
+        "$.funding_8h",
+        "$.delivery_price"
+      ]
+    },
+    "ticker_ask_iv": {
+      "declares": "tick",
+      "when": [
+        {
+          "at": "$.ask_iv",
+          "stated": true
+        }
+      ],
+      "provenance": [
+        {
+          "doc_key": "deribit_asyncapi",
+          "sha256": "9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b",
+          "file": "sources/9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b.json",
+          "from": "(Only for option) implied volatility for best ask",
+          "through": "(Only for option) implied volatility for best ask"
+        }
+      ],
+      "slots": {
+        "publisher": {
+          "value": "deribit",
+          "as": "name"
+        },
+        "measure": {
+          "value": "deribit ask iv",
+          "as": "name"
+        },
+        "series": {
+          "at": "$.instrument_name",
+          "as": "name"
+        },
+        "value": {
+          "at": "$.ask_iv",
+          "as": "decimal"
+        },
+        "asset": "none",
+        "at": {
+          "at": "$.timestamp",
+          "as": "unix_millis"
+        }
+      },
+      "fields": [],
+      "withheld": [
+        "$.state",
+        "$.stats",
+        "$.greeks",
+        "$.index_price",
+        "$.last_price",
+        "$.settlement_price",
+        "$.min_price",
+        "$.max_price",
+        "$.open_interest",
+        "$.mark_price",
+        "$.interest_rate",
+        "$.interest_value",
+        "$.best_ask_price",
+        "$.best_bid_price",
+        "$.estimated_delivery_price",
+        "$.mark_iv",
+        "$.bid_iv",
+        "$.underlying_price",
+        "$.underlying_index",
+        "$.best_ask_amount",
+        "$.best_bid_amount",
+        "$.current_funding",
+        "$.funding_8h",
+        "$.delivery_price"
+      ]
+    },
+    "ticker_underlying_price": {
+      "declares": "tick",
+      "when": [
+        {
+          "at": "$.underlying_price",
+          "stated": true
+        }
+      ],
+      "provenance": [
+        {
+          "doc_key": "deribit_asyncapi",
+          "sha256": "9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b",
+          "file": "sources/9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b.json",
+          "from": "Underlying price for implied volatility calculations (options only)",
+          "through": "Underlying price for implied volatility calculations (options only)"
+        }
+      ],
+      "slots": {
+        "publisher": {
+          "value": "deribit",
+          "as": "name"
+        },
+        "measure": {
+          "value": "deribit underlying price",
+          "as": "name"
+        },
+        "series": {
+          "at": "$.instrument_name",
+          "as": "name"
+        },
+        "value": {
+          "at": "$.underlying_price",
+          "as": "decimal"
+        },
+        "asset": "none",
+        "at": {
+          "at": "$.timestamp",
+          "as": "unix_millis"
+        }
+      },
+      "fields": [],
+      "withheld": [
+        "$.state",
+        "$.stats",
+        "$.greeks",
+        "$.index_price",
+        "$.last_price",
+        "$.settlement_price",
+        "$.min_price",
+        "$.max_price",
+        "$.open_interest",
+        "$.mark_price",
+        "$.interest_rate",
+        "$.interest_value",
+        "$.best_ask_price",
+        "$.best_bid_price",
+        "$.estimated_delivery_price",
+        "$.mark_iv",
+        "$.bid_iv",
+        "$.ask_iv",
+        "$.underlying_index",
+        "$.best_ask_amount",
+        "$.best_bid_amount",
+        "$.current_funding",
+        "$.funding_8h",
+        "$.delivery_price"
+      ]
+    },
+    "ticker_mark_price": {
+      "declares": "tick",
+      "when": [
+        {
+          "at": "$.mark_price",
+          "stated": true
+        }
+      ],
+      "provenance": [
+        {
+          "doc_key": "deribit_asyncapi",
+          "sha256": "9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b",
+          "file": "sources/9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b.json",
+          "from": "The mark price for the instrument",
+          "through": "The mark price for the instrument"
+        }
+      ],
+      "slots": {
+        "publisher": {
+          "value": "deribit",
+          "as": "name"
+        },
+        "measure": {
+          "value": "deribit mark price",
+          "as": "name"
+        },
+        "series": {
+          "at": "$.instrument_name",
+          "as": "name"
+        },
+        "value": {
+          "at": "$.mark_price",
+          "as": "decimal"
+        },
+        "asset": "none",
+        "at": {
+          "at": "$.timestamp",
+          "as": "unix_millis"
+        }
+      },
+      "fields": [],
+      "withheld": [
+        "$.state",
+        "$.stats",
+        "$.greeks",
+        "$.index_price",
+        "$.last_price",
+        "$.settlement_price",
+        "$.min_price",
+        "$.max_price",
+        "$.open_interest",
+        "$.interest_rate",
+        "$.interest_value",
+        "$.best_ask_price",
+        "$.best_bid_price",
+        "$.estimated_delivery_price",
+        "$.mark_iv",
+        "$.bid_iv",
+        "$.ask_iv",
+        "$.underlying_price",
+        "$.underlying_index",
+        "$.best_ask_amount",
+        "$.best_bid_amount",
+        "$.current_funding",
+        "$.funding_8h",
+        "$.delivery_price"
+      ]
     }
   },
   "messages": {
@@ -725,6 +1105,41 @@
           "record": "volatility_index",
           "on": [
             "deribit_volatility_index"
+          ]
+        },
+        {
+          "each": "$.params.data",
+          "record": "ticker_mark_iv",
+          "on": [
+            "ticker"
+          ]
+        },
+        {
+          "each": "$.params.data",
+          "record": "ticker_bid_iv",
+          "on": [
+            "ticker"
+          ]
+        },
+        {
+          "each": "$.params.data",
+          "record": "ticker_ask_iv",
+          "on": [
+            "ticker"
+          ]
+        },
+        {
+          "each": "$.params.data",
+          "record": "ticker_underlying_price",
+          "on": [
+            "ticker"
+          ]
+        },
+        {
+          "each": "$.params.data",
+          "record": "ticker_mark_price",
+          "on": [
+            "ticker"
           ]
         }
       ]

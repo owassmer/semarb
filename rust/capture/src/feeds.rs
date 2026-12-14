@@ -636,6 +636,7 @@ fn extract_symbols_from_page(
             online_value,
             disabled_field,
             allowed_quotes,
+            expiry: _,
         } => {
             if let Some(arr) = val.get(array_field.as_str()).and_then(Value::as_array) {
                 for p in arr {
@@ -674,6 +675,48 @@ fn extract_symbols_from_page(
                     }
                 }
             }
+        }
+    }
+}
+
+/// When each product of a page expires, in seconds since the Unix epoch, where the endpoint's
+/// declaration names the member that states it.
+fn extract_ends_from_page(spec: &SymbolExtractSpec, val: &Value) -> Vec<(String, u64)> {
+    let SymbolExtractSpec::OnlineProducts { array_field, symbol_field, expiry: Some((field, per_second)), .. } = spec else {
+        return Vec::new();
+    };
+    let Some(products) = val.get(array_field.as_str()).and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    products
+        .iter()
+        .filter_map(|product| {
+            let symbol = product.get(symbol_field.as_str()).and_then(Value::as_str)?;
+            let stated = product.get(field.as_str()).and_then(Value::as_u64)?;
+            Some((symbol.to_owned(), stated / per_second))
+        })
+        .collect()
+}
+
+/// The wall clock in whole seconds since the Unix epoch.
+fn wall_secs() -> u64 {
+    clock::now().wall_ns / 1_000_000_000
+}
+
+/// The symbols a stream subscribes of those discovered for its slot: all of them, or where the
+/// stream declares a window, those whose stated expiry falls inside it. With them, the second
+/// at which the next symbol comes inside the window: time brings one in with no change to the
+/// discovered set, so the stream reads the clock again then.
+fn stream_symbols(
+    spec: &WsStreamSpec,
+    symbol_bus: &SymbolBus,
+    discovered: BTreeSet<String>,
+) -> (BTreeSet<String>, Option<u64>) {
+    match spec.symbols_expiring_within_secs {
+        None => (discovered, None),
+        Some(within) => {
+            let (inside, next_end) = symbol_bus.ending_by(discovered, wall_secs() + within);
+            (inside, next_end.map(|end| end - within))
         }
     }
 }
@@ -958,6 +1001,7 @@ pub(crate) fn run_rest_manifest_poller(
                 if let Some(ref sym_spec) = ep.extract_symbols {
                     let prev_len = ep_symbols.len();
                     extract_symbols_from_page(sym_spec, val, &mut ep_symbols, &mut ep_seen_symbols);
+                    symbol_bus.note_ends(&extract_ends_from_page(sym_spec, val));
                     symbol_bus.publish_page(&catalogue, &ep_symbols[prev_len..]);
                 }
                 if live_query.is_some() {
@@ -1798,6 +1842,9 @@ struct LiveWsConn {
     last_ping: Instant,
     /// When the application keepalive a template declares was last sent.
     last_keepalive: Instant,
+    /// The second at which the next symbol comes inside the stream's expiry window, where it
+    /// declares one and a symbol is still outside it.
+    window_due_at: Option<u64>,
 }
 
 /// Send the application keepalive a stream's template declares, once its interval has passed.
@@ -1939,6 +1986,7 @@ fn dial_nonblocking_ws(
         last_activity: now,
         last_ping: now,
         last_keepalive: now,
+        window_due_at: None,
     })
 }
 
@@ -2343,8 +2391,10 @@ pub fn run_dynamic_ws_pool(
                         }
                     }
                 }
+                let window_due = c.window_due_at.is_some_and(|at| wall_secs() >= at);
                 if failure.is_none()
                     && (c.sync_pending
+                        || window_due
                         || c.last_synced_version != slot.revision.load(Ordering::Acquire))
                 {
                     if let Some(wait) = c
@@ -2359,7 +2409,9 @@ pub fn run_dynamic_ws_pool(
                     if c.in_flight_sub_since.is_some() {
                         any_in_flight_sub = true;
                     } else {
-                        let (live_set, s_ver) = symbol_bus.snapshot(assignment, &slot.revision);
+                        let (discovered, s_ver) = symbol_bus.snapshot(assignment, &slot.revision);
+                        let (live_set, window_due_at) = stream_symbols(&spec, &symbol_bus, discovered);
+                        c.window_due_at = window_due_at;
                         match sync_ws_symbol_diff(
                             &mut c.ws,
                             &spec,
@@ -2655,12 +2707,15 @@ pub fn run_sharded_ws_worker(
                         conn.in_flight_sub_since = None;
                     }
                 }
-                if (conn.sync_pending || conn.last_synced_version != symbol_bus.version())
+                let window_due = conn.window_due_at.is_some_and(|at| wall_secs() >= at);
+                if (conn.sync_pending || window_due || conn.last_synced_version != symbol_bus.version())
                     && conn.in_flight_sub_since.is_none()
                     && conn.messages.retry.is_none_or(|at| Instant::now() >= at)
                 {
                     conn.messages.retry = None;
-                    let (live_set, s_ver) = symbol_bus.global_snapshot(assignment);
+                    let (discovered, s_ver) = symbol_bus.global_snapshot(assignment);
+                    let (live_set, window_due_at) = stream_symbols(&spec, &symbol_bus, discovered);
+                    conn.window_due_at = window_due_at;
                     match sync_ws_symbol_diff(
                         &mut conn.ws,
                         &spec,
@@ -3699,8 +3754,8 @@ mod tests {
                 Some(manifest)
             })
             .unwrap();
-        let [stream] = manifest.ws_streams.as_slice() else {
-            panic!("one Deribit socket");
+        let [stream, _ticker] = manifest.ws_streams.as_slice() else {
+            panic!("Deribit's book stream and its ticker stream");
         };
         let view::WsSubscribe { connect, fixed_topics, symbol_topics, .. } = &stream.subscribe;
         let [message] = connect.as_slice() else {
@@ -3933,6 +3988,53 @@ mod tests {
             });
             assert!(made, "{origin} {channel}: no declared message makes {sent}");
         }
+    }
+
+    /// Deribit's instrument list states when each instrument expires, and a stream that declares
+    /// a window subscribes only those expiring inside it: of the recorded BTC futures, a window
+    /// that ends before the nearest expiry holds none, one that ends at it holds that future, and
+    /// the perpetual (which the list gives the year 3000) is in none a desk would declare. A
+    /// symbol whose expiry nothing states is never in a window.
+    #[test]
+    fn a_stream_with_an_expiry_window_subscribes_only_what_expires_inside_it() {
+        let listed = recorded_payload("deribit", "rest_instruments_btc_future");
+        let declarations = codec::terms::decode_venue_terms(include_bytes!("../../../rows/sources/deribit.json")).unwrap();
+        let manifest = declarations
+            .iter()
+            .find_map(|event| {
+                let view::Event::VenueTermDeclared(term) = event else {
+                    return None;
+                };
+                let view::VenueTermRule::FeedManifest(manifest) = &term.rule else {
+                    return None;
+                };
+                Some(manifest)
+            })
+            .unwrap();
+        let extract = manifest.rest_endpoints.iter().find_map(|endpoint| endpoint.extract_symbols.as_ref()).unwrap();
+        let ends = super::extract_ends_from_page(extract, &listed);
+        let stated = listed["result"].as_array().unwrap();
+        assert_eq!(ends.len(), stated.len());
+        for (symbol, end) in &ends {
+            let instrument = stated.iter().find(|i| i["instrument_name"] == symbol.as_str()).unwrap();
+            assert_eq!(*end, instrument["expiration_timestamp"].as_u64().unwrap() / 1000);
+        }
+        let nearest = ends.iter().map(|(_, end)| *end).min().unwrap();
+        let bus = super::SymbolBus::new();
+        bus.note_ends(&ends);
+        let mut all: std::collections::BTreeSet<String> = ends.iter().map(|(symbol, _)| symbol.clone()).collect();
+        all.insert("an instrument no list states".to_owned());
+        // Before the nearest expiry nothing is inside, and the nearest is the next to come in.
+        assert_eq!(bus.ending_by(all.clone(), nearest - 1), (std::collections::BTreeSet::new(), Some(nearest)));
+        let (first, next) = bus.ending_by(all.clone(), nearest);
+        assert!(!first.is_empty() && first.iter().all(|symbol| ends.contains(&(symbol.clone(), nearest))));
+        assert!(next.is_some_and(|later| later > nearest));
+        let (within_a_year, _) = bus.ending_by(all, nearest + 365 * 86_400);
+        assert!(!within_a_year.contains("BTC-PERPETUAL"));
+        assert!(!within_a_year.contains("an instrument no list states"));
+        // The ticker stream declares its window, and the book stream none.
+        let windows: Vec<Option<u64>> = manifest.ws_streams.iter().map(|stream| stream.symbols_expiring_within_secs).collect();
+        assert_eq!(windows, [None, Some(7 * 86_400)]);
     }
 
     /// A declared message's places: a member for an authenticated connection alone or for a
@@ -4547,6 +4649,7 @@ mod tests {
             max_subs_per_connection: None,
             max_symbols_per_connection: None,
             subscribe: json_grammar.clone(),
+            symbols_expiring_within_secs: None,
             uses_discovered_symbols: false,
             wait_for_symbols: false,
         };

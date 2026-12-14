@@ -380,6 +380,7 @@ fn kalshis_running_programs_markets_are_looked_up_before_the_open_walk() {
                 online_value: rule.applies.1.clone(),
                 disabled_field: None,
                 allowed_quotes: Vec::new(),
+                expiry: None,
             })
     );
     assert!(lookup.extract_symbols.is_none());

@@ -103,6 +103,8 @@ pub struct SymbolBus {
     sources: Mutex<BTreeMap<String, BTreeSet<String>>>,
     version: AtomicU64,
     wakes: Mutex<Vec<WakeHandle>>,
+    // When each symbol expires, in seconds since the Unix epoch, where its source states it.
+    ends: Mutex<BTreeMap<String, u64>>,
 }
 
 impl SymbolBus {
@@ -379,6 +381,40 @@ impl SymbolBus {
             retired != 0
         });
         retired
+    }
+
+    /// Record when symbols expire, as their source states it.
+    pub fn note_ends(&self, stated: &[(String, u64)]) {
+        if stated.is_empty() {
+            return;
+        }
+        let mut ends = self.ends.lock().expect("symbol ends");
+        for (symbol, end) in stated {
+            ends.insert(symbol.clone(), *end);
+        }
+    }
+
+    /// Of `symbols`, those whose stated expiry is no later than `horizon_secs`, and the earliest
+    /// stated expiry among the others: the next one to come inside a horizon that moves with
+    /// the clock. A symbol whose expiry no source states is left out.
+    pub fn ending_by(&self, symbols: BTreeSet<String>, horizon_secs: u64) -> (BTreeSet<String>, Option<u64>) {
+        let ends = self.ends.lock().expect("symbol ends");
+        let mut inside = BTreeSet::new();
+        let mut next: Option<u64> = None;
+        for symbol in symbols {
+            match ends.get(&symbol) {
+                Some(end) if *end <= horizon_secs => {
+                    inside.insert(symbol);
+                }
+                Some(end) => {
+                    if next.is_none_or(|earliest| *end < earliest) {
+                        next = Some(*end);
+                    }
+                }
+                None => {}
+            }
+        }
+        (inside, next)
     }
 
     pub(super) fn snapshot(

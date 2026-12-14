@@ -136,7 +136,12 @@ fn the_indices_are_ticks_of_their_series() {
 #[test]
 fn a_reply_states_nothing_and_an_undeclared_channel_is_refused() {
     assert!(read("ws_subscribe_reply").expect("a reply").is_empty());
-    assert!(read("ws_ticker_undeclared").is_err());
+    // The ticker recorded before its channel was declared now reads; the same notification
+    // under a channel the declaration does not read (Deribit's quote channel) is refused.
+    assert!(!read("ws_ticker_undeclared").expect("a ticker").is_empty());
+    let mut quote = fixture("ws_ticker_undeclared");
+    quote["params"]["channel"] = serde_json::json!("quote.BTC-PERPETUAL");
+    assert!(codec::declared_frame("deribit", "ws/api/v2", "", 1, &serde_json::to_vec(&quote).expect("payload")).is_err());
 }
 
 #[test]
@@ -160,4 +165,53 @@ fn each_instrument_is_a_listing_with_its_contract_size_and_expiry() {
         assert!(matches!(param("contract size"), Some(exact::schema::ParamValue::Scalar { value }) if value == q(&instrument_stated["contract_size"])));
         assert!(matches!(param("expiration"), Some(exact::schema::ParamValue::Instant { .. })));
     }
+}
+
+/// The values a ticker notification's ticks state, by their measure.
+fn ticker(name: &str) -> (Value, Vec<(String, Q)>) {
+    let data = fixture(name)["params"]["data"].take();
+    let series = data["instrument_name"].as_str().expect("instrument").to_owned();
+    let events = read(name).expect("ticker");
+    let ticks = events
+        .iter()
+        .map(|event| {
+            let Event::StreamTick { party, quantity, value, valid_at, .. } = event else {
+                panic!("a ticker states ticks");
+            };
+            assert!(party.id().code() == b"deribit");
+            assert!(quantity.id().code() == series.as_bytes());
+            assert!(valid_at.is_some());
+            (String::from_utf8_lossy(quantity.id().registry()).into_owned(), value.clone())
+        })
+        .collect();
+    (data, ticks)
+}
+
+/// An option's ticker states its mark, bid and ask implied volatility, the underlying price they
+/// are computed on and its mark price, each a tick of the option's own series. A perpetual's
+/// ticker states no implied volatility and no underlying, so it states its mark price alone. A
+/// ticker with a member the declaration does not name is refused.
+#[test]
+fn an_options_ticker_states_its_implied_volatility_and_a_futures_only_its_mark() {
+    let (data, ticks) = ticker("ws_ticker_option");
+    let mut stated: Vec<(String, Q)> = [
+        ("deribit mark iv", "mark_iv"),
+        ("deribit bid iv", "bid_iv"),
+        ("deribit ask iv", "ask_iv"),
+        ("deribit underlying price", "underlying_price"),
+        ("deribit mark price", "mark_price"),
+    ]
+    .iter()
+    .map(|(measure, member)| ((*measure).to_owned(), q(&data[*member])))
+    .collect();
+    let mut read_ticks = ticks;
+    stated.sort_by(|a, b| a.0.cmp(&b.0));
+    read_ticks.sort_by(|a, b| a.0.cmp(&b.0));
+    assert!(read_ticks == stated);
+    let (data, ticks) = ticker("ws_ticker_perpetual");
+    assert!(data.get("mark_iv").is_none());
+    assert!(ticks == [("deribit mark price".to_owned(), q(&data["mark_price"]))]);
+    let mut odd = fixture("ws_ticker_option");
+    odd["params"]["data"]["a_member_deribit_adds"] = serde_json::json!(1);
+    assert!(codec::declared_frame("deribit", "ws/api/v2", "", 1, &serde_json::to_vec(&odd).expect("payload")).is_err());
 }

@@ -2363,6 +2363,23 @@ fn parse_feed_manifest(
                                 "allowed_quotes",
                                 es.get("allowed_quotes"),
                             )?,
+                            expiry: match es.get("expiry") {
+                                None => None,
+                                Some(stated) => {
+                                    let field = stated.get("field").and_then(Value::as_str).filter(|f| !f.is_empty());
+                                    let per_second = stated.get("per_second").and_then(Value::as_u64).filter(|n| *n > 0);
+                                    match (field, per_second) {
+                                        (Some(field), Some(per_second)) => Some((field.to_owned(), per_second)),
+                                        (Some(_), None) | (None, Some(_)) | (None, None) => {
+                                            return Err(DecodeError::new(
+                                                origin,
+                                                "venue/terms",
+                                                "online_products expiry states its field and per_second",
+                                            ))
+                                        }
+                                    }
+                                }
+                            },
                         }),
                         other => {
                             return Err(DecodeError::new(
@@ -2584,6 +2601,12 @@ fn parse_feed_manifest(
                 ws.get("uses_discovered_symbols").and_then(Value::as_bool) == Some(true);
             let wait_for_symbols =
                 ws.get("wait_for_symbols").and_then(Value::as_bool) == Some(true);
+            let symbols_expiring_within_secs = match ws.get("symbols_expiring_within_secs") {
+                None => None,
+                Some(stated) => Some(stated.as_u64().filter(|secs| *secs > 0).ok_or_else(|| {
+                    DecodeError::new(origin, "venue/terms", "ws symbols_expiring_within_secs is a count of seconds")
+                })?),
+            };
             ws_streams.push(WsStreamSpec {
                 channel,
                 default_hosts,
@@ -2596,6 +2619,7 @@ fn parse_feed_manifest(
                 max_symbols_per_connection,
                 max_subs_per_connection,
                 subscribe,
+                symbols_expiring_within_secs,
                 uses_discovered_symbols,
                 wait_for_symbols,
             });
