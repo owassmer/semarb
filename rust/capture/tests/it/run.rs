@@ -497,7 +497,9 @@ fn c1_wire_order_bounds_real_pmus_buy_short_coinbase_kalshi_and_declarative_venu
         ),
         Err("unbounded_short_derivative")
     ));
-    // Real Coinbase `BIP-20DEC30-CDE` BUY respects `contract_size = 0.01`: 100 * 0.01 * $50,000 * 1.009 = $50,450!
+    // Real Coinbase `BIP-20DEC30-CDE` BUY respects `contract_size = 0.01`: 100 contracts deliver
+    // 1 BTC, $50,000 at the limit, and each contract pays the 0.9% rate on its $500 ($4.50) plus
+    // the exchange's $0.10 and the clearing house's $0.01: 100 * $4.61 = $461, so $50,461.
     let (cde_buy, _) = recompute_wire_order_bounds_with_view(
         Some(&view),
         "coinbase",
@@ -513,7 +515,7 @@ fn c1_wire_order_bounds_real_pmus_buy_short_coinbase_kalshi_and_declarative_venu
         })),
     )
     .expect("BIP-20DEC30-CDE buy with real contract_size=0.01");
-    assert!(cde_buy == q_dec("50450"));
+    assert!(cde_buy == q_dec("50461"));
 
     // Coinbase spot BUY uses live `fee_tier.taker_fee_rate = 0.009` (`1000 * 1.009 = $1009`):
     let (cb_buy, _) = recompute_wire_order_bounds_with_view(

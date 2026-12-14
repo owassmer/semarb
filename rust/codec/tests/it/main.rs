@@ -4,12 +4,14 @@
 //! test only once it is declared below, and xtask's checks refuse a file that is not.
 
 mod agreement_terms;
+mod coinbase_cde_fees;
 mod coinbase_fee_tiers;
 mod contract_authority;
 mod declared_messages;
 mod denomination;
 mod deribit_messages;
 mod incentive_messages;
+mod kalshi_balances;
 mod mirror_sources;
 mod native_currency;
 mod okx_messages;

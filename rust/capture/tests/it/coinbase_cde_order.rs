@@ -101,37 +101,14 @@ fn coinbase_cde_future_routes_through_recourse_subaccount_and_enforces_bounds() 
     // Seed FCM account fee tier terms (`taker_fee_rate = 0.0005`, `maker_fee_rate = 0.0002`, as
     // returned by GET /api/v3/brokerage/transaction_summary?product_type=FUTURE&product_venue=FCM)
     // and an authoritative full L2 book on `SHP-20DEC30-CDE`.
-    let next_cut = fold.view().cut_u64() + 1;
     let stamp = Stamp {
         wall_ns: last_wall,
         monotonic_ns: last_mono,
     };
+    seed_fee_tier(&mut fold, &fcm_account, stamp, "0.0005", "0.0002");
+    let book_cut = fold.view().cut_u64() + 1;
     fold.folded_mut().apply(
-        next_cut,
-        stamp,
-        &Event::AccountTerms {
-            replace_scope: true,
-            origin: "coinbase".to_owned(),
-            account: fcm_account.clone(),
-            scope: Agreement::of(Scoped::of(b"account", b"terms")),
-            params: vec![
-                Param {
-                    quantity: Quantity::of(Scoped::of(b"term", b"taker_fee_rate")),
-                    value: ParamValue::Scalar {
-                        value: dec("0.0005"),
-                    },
-                },
-                Param {
-                    quantity: Quantity::of(Scoped::of(b"term", b"maker_fee_rate")),
-                    value: ParamValue::Scalar {
-                        value: dec("0.0002"),
-                    },
-                },
-            ],
-        },
-    );
-    fold.folded_mut().apply(
-        next_cut + 1,
+        book_cut,
         stamp,
         &Event::BookSnapshot {
             stream_id: 77,
@@ -192,14 +169,15 @@ fn coinbase_cde_future_routes_through_recourse_subaccount_and_enforces_bounds() 
     assert_eq!(wire_ok["body"]["side"].as_str(), Some("BUY"));
     let admitted = admit(folded, &wire_ok, &local).expect("CDE BuyLong admitted on FCM pool");
     assert_eq!(admitted.account, fcm_account);
-    // 1 * 10000 * 0.0033 = 33.00 plus 5 bps taker fee ($0.0165) = $33.0165.
+    // 1 * 10000 * 0.0033 = 33.00, and the fee is 5 bps of it ($0.0165) plus the exchange's $0.10
+    // and the clearing house's $0.01 for the one contract, $0.1265, up to the cent: $33.13.
     assert!(
-        admitted.effective_debit == dec("33.0165"),
+        admitted.effective_debit == dec("33.13"),
         "unexpected CDE debit: {}",
         admitted.worst_debit
     );
 
-    // Adversarial 1: 4 contracts ($132.066 > $104.99 futures_buying_power) -> insufficient_buying_power.
+    // Adversarial 1: 4 contracts ($132.52 > $104.99 futures_buying_power) -> insufficient_buying_power.
     let req_big = make_req("cde-buy-4", Some(fcm_account.clone()), OrderIntent::BuyLong, "4");
     let wire_big = wire_request(folded, &req_big, &local).expect("wire_request builds 4-lot");
     let Err(big_refusal) = admit(folded, &wire_big, &local) else {
@@ -233,4 +211,162 @@ fn coinbase_cde_future_routes_through_recourse_subaccount_and_enforces_bounds() 
         panic!("spot $0.16 USD must not fund $33 CDE order");
     };
     assert_eq!(spot_refusal.reason, "insufficient_buying_power");
+}
+
+/// The account's fee tier on `account`, as transaction_summary states it.
+fn seed_fee_tier(fold: &mut Fold, account: &str, stamp: Stamp, taker: &str, maker: &str) {
+    let cut = fold.view().cut_u64() + 1;
+    let rate = |code: &[u8], value: &str| Param {
+        quantity: Quantity::of(Scoped::of(b"term", code)),
+        value: ParamValue::Scalar { value: dec(value) },
+    };
+    fold.folded_mut().apply(
+        cut,
+        stamp,
+        &Event::AccountTerms {
+            replace_scope: true,
+            origin: "coinbase".to_owned(),
+            account: account.to_owned(),
+            scope: Agreement::of(Scoped::of(b"account", b"terms")),
+            params: vec![rate(b"taker_fee_rate", taker), rate(b"maker_fee_rate", maker)],
+        },
+    );
+}
+
+/// Every CDE future the account lists is priced by one law at the order boundary and at the
+/// desk, `ResolvedVenueTerms::spot_reserve`, which counts the listing's contracts: the exchange's
+/// and the clearing house's fees are charged per contract whatever a contract delivers (SHP's
+/// 10,000 units, BIP's 0.01 BTC), where the boundary had charged them per unit delivered.
+#[test]
+fn every_cde_future_is_priced_by_one_law_at_the_boundary_and_the_desk() {
+    let records = records();
+    let last = records.last().expect("at least one record");
+    let stamp = Stamp {
+        wall_ns: last.stamp.wall_ns,
+        monotonic_ns: last.stamp.monotonic_ns,
+    };
+    let mut fold = Fold::declared().expect("checked-in declarations");
+    fold.load_default_venue_terms()
+        .expect("published declarations and their documents");
+    for envelope in &records {
+        let _ = fold.take(envelope);
+    }
+    let (spot, fcm) = {
+        let view = fold.view();
+        let ledgers = view.accounts();
+        let spot = ledgers
+            .values()
+            .find(|ledger| {
+                ledger.origin == "coinbase"
+                    && ledger.attested_total_cash == Some(q(104_827_161, 1_000_000))
+            })
+            .expect("the recorded Coinbase spot ledger")
+            .account
+            .clone();
+        let fcm = ledgers
+            .values()
+            .find(|ledger| ledger.origin == "coinbase" && ledger.account != spot)
+            .expect("the recorded Coinbase FCM ledger")
+            .account
+            .clone();
+        (spot, fcm)
+    };
+    assert!(spot != fcm);
+    // The FCM sub-account's tier as transaction_summary states it at product_venue FCM
+    // (rows/evidence/fixtures/coinbase/account/rest_transaction_summary_fcm.json).
+    seed_fee_tier(&mut fold, &fcm, stamp, "0.001", "0.00095");
+    let folded = fold.folded();
+    let view = &folded.view;
+    let at = view::terms::utc_from_wall_ns(stamp.wall_ns);
+    let contracts = dec("3");
+    let body = |code: &str, limit: &str| {
+        serde_json::json!({
+            "product_id": code,
+            "side": "BUY",
+            "order_configuration": {
+                "limit_limit_gtc": { "base_size": "3", "limit_price": limit }
+            }
+        })
+    };
+
+    let mut priced = Vec::new();
+    let mut closed = 0;
+    for listing in view.resolved_listings() {
+        if !listing.belongs_to("coinbase") {
+            continue;
+        }
+        let code = String::from_utf8(listing.agreement.id().code().to_vec()).expect("a product id");
+        let product_type = view.listing_param_quantity("coinbase", &code, b"product_type");
+        if product_type.as_deref() != Some(b"FUTURE".as_slice()) {
+            continue;
+        }
+        let tags = codec::order_wire::decode_order_wire("coinbase", &body(&code, "1"), folded)
+            .expect("a Coinbase order decodes")
+            .tags;
+        let terms = match view.resolve_venue_terms("coinbase", &fcm, &code, None, &tags, &at) {
+            Ok(terms) => terms,
+            Err(reason) => panic!("{code}: a CDE future resolves on the FCM account: {reason}"),
+        };
+        assert!(
+            terms.fee_term_roles.contains_key("coinbase.cde_taker_fee"),
+            "{code}: the CDE term prices every CDE future"
+        );
+        // A thousand price steps: a limit the listing admits.
+        let limit = terms.price_tick.to_q().mul(&dec("1000"));
+        let order = body(
+            &code,
+            &codec::order_wire::format_q_decimal_ceil(&limit, 18).expect("a decimal"),
+        );
+        let bounds = capture::orders::recompute_wire_order_bounds_at(
+            Some(folded),
+            "coinbase",
+            &fcm,
+            "POST",
+            "/api/v3/brokerage/orders",
+            Some(&order),
+            &at,
+        );
+        let wire = codec::order_wire::decode_order_wire("coinbase", &order, folded)
+            .expect("the order decodes");
+        if let Err(reason) = wire.check_conditions(&terms) {
+            // Closed to order entry at the tape's time: the boundary refuses it for that.
+            assert!(bounds == Err(reason), "{code}: refused as its conditions state");
+            closed += 1;
+            continue;
+        }
+        let (debit, loss) = match bounds {
+            Ok(pair) => pair,
+            Err(reason) => panic!("{code}: the boundary prices the order: {reason}"),
+        };
+        let schedules = terms.fee_schedules(false, false).expect("both roles' schedules");
+        let reserve = match terms.spot_reserve(
+            exact::schema::Side::Buy,
+            &contracts,
+            &limit,
+            &schedules,
+            &exact::opt::Opt::None,
+        ) {
+            exact::opt::Opt::Some { value } => value,
+            exact::opt::Opt::None => panic!("{code}: the desk's law prices the order"),
+        };
+        assert!(reserve.base.is_zero());
+        assert!(debit == reserve.quote && loss == debit, "{code}: the boundary holds what the desk holds");
+        // The fee is the rate's part plus $0.10 and $0.01 a contract, each contract's sum up to
+        // the cent: at least $0.11 and at most a cent over the rate's part and $0.11, a contract.
+        let principal = exact::amount::Rounding::Up.apply(
+            &terms.balance_grid,
+            &contracts.mul(&terms.contract_size).mul(&limit),
+        );
+        let fee = debit.sub(&principal);
+        let least = contracts.mul(&dec("0.11"));
+        let most = contracts.mul(&dec("0.001").mul(&terms.contract_size).mul(&limit).add(&dec("0.12")));
+        assert!(
+            !fee.sub(&least).is_negative() && !most.sub(&fee).is_negative(),
+            "{code}: $0.11 a contract, whatever a contract delivers"
+        );
+        priced.push(code);
+    }
+    assert!(priced.len() + closed > 2);
+    assert!(priced.iter().any(|code| code == CDE_PRODUCT));
+    assert!(priced.iter().any(|code| code == "BIP-20DEC30-CDE"));
 }

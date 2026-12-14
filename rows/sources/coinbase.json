@@ -177,6 +177,92 @@
       }
     },
     {
+      "id": "coinbase.cde_taker_fee",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "cde_fee_schedule",
+          "sha256": "e3be6f6665e79a7d08e619921bc289b7466566fd556abf21d90212205897b04a",
+          "file": "sources/e3be6f6665e79a7d08e619921bc289b7466566fd556abf21d90212205897b04a.pdf",
+          "from": "Crypto, Metals, Energy & Index Futures",
+          "through": "1k Shib Futures"
+        },
+        {
+          "doc_key": "coinbase_cde_order_preview_shb",
+          "sha256": "99a0ba73105a34884ca9629cc4a1a0be1b608c304f2057908920c097b843c3c4",
+          "file": "sources/99a0ba73105a34884ca9629cc4a1a0be1b608c304f2057908920c097b843c3c4.json",
+          "from": "\"commission_detail_total\":{",
+          "through": "\"clearing_commission\":\"0.01\""
+        },
+        {
+          "doc_key": "coinbase_rest_tx_summary",
+          "sha256": "2c819c6cecfa52e983e7ca968e0682129f1261de17526bd7e0d80db3322f1cd7",
+          "file": "sources/2c819c6cecfa52e983e7ca968e0682129f1261de17526bd7e0d80db3322f1cd7.md",
+          "from": "has_cost_plus_commission:",
+          "through": "uses cost plus commission pricing model."
+        }
+      ],
+      "why": "A US futures fill on Coinbase Derivatives (product_type FUTURE, on the account's FCM sub-account) is priced cost plus commission: Coinbase Financial Markets' commission, the account's taker fee rate (taker_fee_rate, read from transaction_summary at product_venue FCM: 0.1% taker and 0.095% maker on 2026-12-14) times the fill's notional, plus the exchange's $0.10 per contract per side (Coinbase Derivatives' fee schedule, effective trade date December 9, 2026: electronic, for Non-Professional and Professional alike; a fully automated order generating system is Professional), plus the clearing house's $0.01 per contract, with no regulatory fee; the sum is rounded to the nearest cent. Coinbase's order preview states the parts (client_commission, venue_commission, clearing_commission, regulatory_commission) and their total for each order: on all 11 contracts it detailed on 2026-12-14 (ADA, AVA, BCH, BIP, DOT, ET, HED, LC, OND, SHB, SLP) the venue part is $0.10, the clearing part $0.01 and the total the parts' sum to the cent (BIP's 0.575 is 0.58, half to even). The schedule prices four contracts at $0.75 a side (BTI, ETI, SLC, XRL); none is listed to this account (on 2026-12-14 the FUTURE products list names 53 contract codes, every one in the $0.10 group), and neither is any of the schedule's single-stock perpetual futures, whose exchange fee is waived, so no term states them.",
+      "scope": {
+        "role": "taker",
+        "when": [{ "term": "product_type", "in": ["FUTURE"] }]
+      },
+      "rule": {
+        "kind": "fee_formula",
+        "formula": "sum",
+        "parts": [
+          { "formula": "notional", "rate": { "source": "account_param", "param": "taker_fee_rate" }, "rounding": "half_even", "quantum": "0.000000000000001" },
+          { "formula": "per_contract", "rate": { "source": "const", "value": "0.10" }, "rounding": "half_even", "quantum": "0.01" },
+          { "formula": "per_contract", "rate": { "source": "const", "value": "0.01" }, "rounding": "half_even", "quantum": "0.01" }
+        ],
+        "rounding": { "mode": "half_even", "quantum": "0.01" }
+      }
+    },
+    {
+      "id": "coinbase.cde_maker_fee",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "cde_fee_schedule",
+          "sha256": "e3be6f6665e79a7d08e619921bc289b7466566fd556abf21d90212205897b04a",
+          "file": "sources/e3be6f6665e79a7d08e619921bc289b7466566fd556abf21d90212205897b04a.pdf",
+          "from": "Crypto, Metals, Energy & Index Futures",
+          "through": "1k Shib Futures"
+        },
+        {
+          "doc_key": "coinbase_cde_order_preview_shb",
+          "sha256": "99a0ba73105a34884ca9629cc4a1a0be1b608c304f2057908920c097b843c3c4",
+          "file": "sources/99a0ba73105a34884ca9629cc4a1a0be1b608c304f2057908920c097b843c3c4.json",
+          "from": "\"commission_detail_total\":{",
+          "through": "\"clearing_commission\":\"0.01\""
+        },
+        {
+          "doc_key": "coinbase_rest_tx_summary",
+          "sha256": "2c819c6cecfa52e983e7ca968e0682129f1261de17526bd7e0d80db3322f1cd7",
+          "file": "sources/2c819c6cecfa52e983e7ca968e0682129f1261de17526bd7e0d80db3322f1cd7.md",
+          "from": "has_cost_plus_commission:",
+          "through": "uses cost plus commission pricing model."
+        }
+      ],
+      "why": "A US futures fill on Coinbase Derivatives (product_type FUTURE, on the account's FCM sub-account) is priced cost plus commission: Coinbase Financial Markets' commission, the account's maker fee rate (maker_fee_rate, read from transaction_summary at product_venue FCM: 0.1% taker and 0.095% maker on 2026-12-14) times the fill's notional, plus the exchange's $0.10 per contract per side (Coinbase Derivatives' fee schedule, effective trade date December 9, 2026: electronic, for Non-Professional and Professional alike; a fully automated order generating system is Professional), plus the clearing house's $0.01 per contract, with no regulatory fee; the sum is rounded to the nearest cent. Coinbase's order preview states the parts (client_commission, venue_commission, clearing_commission, regulatory_commission) and their total for each order: on all 11 contracts it detailed on 2026-12-14 (ADA, AVA, BCH, BIP, DOT, ET, HED, LC, OND, SHB, SLP) the venue part is $0.10, the clearing part $0.01 and the total the parts' sum to the cent (BIP's 0.575 is 0.58, half to even). The schedule prices four contracts at $0.75 a side (BTI, ETI, SLC, XRL); none is listed to this account (on 2026-12-14 the FUTURE products list names 53 contract codes, every one in the $0.10 group), and neither is any of the schedule's single-stock perpetual futures, whose exchange fee is waived, so no term states them.",
+      "scope": {
+        "role": "maker",
+        "when": [{ "term": "product_type", "in": ["FUTURE"] }]
+      },
+      "rule": {
+        "kind": "fee_formula",
+        "formula": "sum",
+        "parts": [
+          { "formula": "notional", "rate": { "source": "account_param", "param": "maker_fee_rate" }, "rounding": "half_even", "quantum": "0.000000000000001" },
+          { "formula": "per_contract", "rate": { "source": "const", "value": "0.10" }, "rounding": "half_even", "quantum": "0.01" },
+          { "formula": "per_contract", "rate": { "source": "const", "value": "0.01" }, "rounding": "half_even", "quantum": "0.01" }
+        ],
+        "rounding": { "mode": "half_even", "quantum": "0.01" }
+      }
+    },
+    {
       "id": "coinbase.order_fee_fold",
       "effective_from": null,
       "effective_until": null,

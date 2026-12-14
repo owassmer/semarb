@@ -2,8 +2,8 @@
   "schema_version": 2,
   "generated_utc": "2026-12-07T22:15:55+00:00",
   "note": "Every file in sources/ is the exact whole issuer document as fetched, named by its SHA-256 digest. Cited passages in rows.json are [byte_start, byte_end) spans of these exact bytes.",
-  "document_count": 408,
-  "total_bytes": 34292169,
+  "document_count": 410,
+  "total_bytes": 34511888,
   "documents": [
     {
       "doc_key": "forecastex_cfbtc",
@@ -7643,6 +7643,30 @@
       "http_or_ftp_status": 200,
       "content_type": "text/markdown; charset=utf-8",
       "bytes": 4469
+    },
+    {
+      "doc_key": "cde_fee_schedule",
+      "sha256": "e3be6f6665e79a7d08e619921bc289b7466566fd556abf21d90212205897b04a",
+      "file": "e3be6f6665e79a7d08e619921bc289b7466566fd556abf21d90212205897b04a.pdf",
+      "origin": "coinbase",
+      "issuer": "Coinbase Derivatives, LLC",
+      "url": "https://assets.ctfassets.net/k3n74unfin40/1o3yGM66jBHE7iACz7uQZs/4134c61c7f0ced404f21d332e6817e1c/SSP___Binaries_CDE_Fee_Schedule_Update__4_.pdf",
+      "fetched_utc": "2026-12-14T19:53:57+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "application/pdf",
+      "bytes": 218395
+    },
+    {
+      "doc_key": "coinbase_cde_order_preview_shb",
+      "sha256": "99a0ba73105a34884ca9629cc4a1a0be1b608c304f2057908920c097b843c3c4",
+      "file": "99a0ba73105a34884ca9629cc4a1a0be1b608c304f2057908920c097b843c3c4.json",
+      "origin": "coinbase",
+      "issuer": "Coinbase, Inc. (Advanced Trade API)",
+      "url": "https://api.coinbase.com/api/v3/brokerage/orders/preview (POST product_id SHB-24DEC26-CDE, side BUY, market_market_ioc base_size 1)",
+      "fetched_utc": "2026-12-14T21:09:25.154+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "application/json",
+      "bytes": 1324
     }
   ]
 }
