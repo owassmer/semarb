@@ -932,3 +932,10 @@ impl View {
         }
     }
 }
+
+// ---- The byte form of this module's state (`view::encoding`), which the fold's snapshot is
+// made of. Each statement is checked against its type: a field or variant added and not
+// stated here stops the build at the statement that lacks it.
+crate::encoding::record!(ClaimCash { orders, trades, without_principal, without_matching_commission, discharges, postings });
+crate::encoding::record!(CapitalRelease { at, inventory, available, clients, cash, retracted_at, pool, listing, reserves });
+crate::encoding::record!(Recoveries { active, last_change, history, submitted, entries, limits, contradicted });

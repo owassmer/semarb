@@ -24,4 +24,4 @@ pub use codec::{declared as declared_codecs, Codecs};
 pub use codec::order_wire;
 pub use codec::provenance;
 pub use codec::terms;
-pub use fold::{ChannelStats, Count, Fold, FoldOutcome, LatencyRow, Route, Session, Sessioned};
+pub use fold::{ChannelStats, Count, Fold, FoldOutcome, LatencyRow, Route, Session, Sessioned, SessionElsewhere};

@@ -8416,3 +8416,37 @@ mod tests {
         assert_eq!(view.check_own_fills(), contradiction);
     }
 }
+
+// ---- The byte form of this module's state (`view::encoding`), which the fold's snapshot is
+// made of. Each statement is checked against its type: a field or variant added and not
+// stated here stops the build at the statement that lacks it.
+crate::encoding::record!(PositionRecord { origin, account, asset, listing, qty, cost_basis, realized_pnl, unrealized_pnl, cut, stamp });
+crate::encoding::record!(RfqRecord { origin, listing, rfq_id, action, side, qty, price, details, cut, stamp });
+crate::encoding::record!(AgreementEntry { params, records });
+crate::encoding::record!(Book { origin, stream_id, listing, extent, bids, asks, last_sequence, sequence_run, sending_wall_ns, epoch, updated_at, cut, records });
+crate::encoding::record!(TopQuote { stream_id, origin, listing, bids, asks, sequence, epoch, updated_at, cut });
+crate::encoding::record!(PayoutFix { listing, value, unit, basis, label, preliminary, disputed, stated_underlying, record, stamp });
+crate::encoding::record!(StreamTickState { party, quantity, stream_label, value, unit, valid_at, stamp, cut });
+crate::encoding::record!(ReleaseRevision { revision_seq, value, unit, published_at, valid_at, stamp, cut });
+crate::encoding::record!(OfficialReleaseState { party, quantity, period, first_print, latest_value, unit, valid_at, revisions, stamp, cut });
+crate::encoding::record!(LifecycleRecord { origin, target, kind, detail, effective_at, stamp, cut });
+crate::encoding::record!(ClockTruth { authority, server_utc, offset_ns, uncertainty_ns, stamp, cut });
+crate::encoding::record!(PostingRecord { posting_id, amount, kind, effective_at, cut, order });
+crate::encoding::record!(CashAttested { total_cash, available, hold, as_of, includes, received_wall_ns });
+crate::encoding::record!(FillRecord { trade_id, order_id, listing, side, intent, price, qty, fee, cut });
+crate::encoding::record!(OrderRecord { order_id, client_order_id, listing, side, intent, limit, qty, filled, stated_filled_lower_bound, terminal, status, cut });
+crate::encoding::record!(SettlementClaimRecord { occurrence_id, record_id, posting_id, listing, before_quantity, after_quantity, yes_payout, no_payout, resolution_side, effective_at, stated_cash_amount, received_cut, bound_yes_claim, bound_no_claim, applied_cash });
+crate::encoding::record!(OrderCancellationRecord { order_id, client_order_id, canceled_quantity, effective_at, source, received_cut });
+crate::encoding::record!(PositionLedger { listing, postings, received, attestation });
+crate::encoding::record!(AccountPositions { positions, inventory, inventory_cut, snapshots, latest_posting_cut, last_quantity_change, execution_span, conflicts, posting_terms, occurrences, occurrence_sources, posting_inputs, evidence_cut, published_posting_terms });
+crate::encoding::record!(PostingEvidence { occurrence_id, term_id, order_id });
+crate::encoding::record!(AccountLedger { origin, account, asset, postings, fills, orders, order_cancellations, attested_total_cash, last_total_change, attested_available, attested_hold, attested_net_liquidation, attested_cut, attested_stamp, available_cut, available_stamp, hold_cut, hold_stamp, net_liquidation_cut, net_liquidation_stamp, attestation_sources, cash_attestations, conflicts, posting_terms, occurrences, occurrence_sources, posting_inputs, evidence_cut, published_posting_terms, settlement_claims, order_fee_inputs, execution_postings, separate_commissions, physical_fills, wallet_legs, recourse });
+crate::encoding::record!(SourceRevision { version, version_tag, published_at, effective_at, observed_at, observed_cut, record, supersedes, content_type, body, body_len, body_stored });
+crate::encoding::record!(NormativeConflict { source, competing, detected_cut });
+crate::encoding::record!(SourceArchiveUnavailable { status_code, detail, observed_utc, observed_cut });
+crate::encoding::record!(SourceLineage { source, revisions, active_index, conflicts, unavailable });
+crate::encoding::record!(WordState { acting, started_cut, custody });
+crate::encoding::record!(Reserve { client_order_id, origin, account, asset, worst_debit, original_debit, worst_loss, order_intent, listing, body_sha256, body_bytes, governing_term_sources, dispatch_status, terminal_filled_cut });
+crate::encoding::record!(OrderPostingClosure { asset, posting_ids, remaining_debit });
+crate::encoding::record!(ForecastRecord { cut, model_training_cut, listing, probabilities, stamp });
+crate::encoding::record!(View { cut, session_start, declared, decision_receipt, last_stamp, names, listings, listing_codes, agreements, account_terms, keeper_reports, account_lifecycles, venue_terms, venue_term_records, liquidity_reservations, liquidity_reservation_conflicts, liquidity_dispatches, socket_books, alternate_books, full_books, top_quotes, origin_epoch, maintenance_active, payout_fixes, stream_ticks, official_releases, observations, lifecycle_signals, clock_truths, accounts, account_positions, open_rfqs, source_lineages, account_evidence_lineages, word, open_reserves, order_posting_closures, recoveries, order_id_to_client, order_addresses, released_zero_fill_reserves, committed_filled_loss, forecasts, trade_prints });

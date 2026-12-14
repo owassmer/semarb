@@ -1139,3 +1139,35 @@ mod tests {
         }
     }
 }
+
+// ---- The byte form of this module's state (`view::encoding`), which the fold's snapshot is
+// made of. Each statement is checked against its type: a field or variant added and not
+// stated here stops the build at the statement that lacks it.
+view::encoded_choice!(Piece {
+    0 => Literal(f0),
+    1 => One,
+    2 => Rest,
+});
+view::encoded_record!(Grammar { pieces });
+view::encoded_record!(Public { frames, envelopes, bundle });
+view::encoded_record!(Envelope { json, sbe });
+view::encoded_record!(SbeEnvelope { schema, version, templates });
+view::encoded_record!(JsonEnvelope { tag, values, bodies, metadata, empty });
+view::encoded_record!(Readers { literal, grammars, public });
+view::encoded_record!(Codecs { origins });
+
+/// A reader's byte form is its name ([`Reader::name`], read back by [`Reader::named`]), so the form
+/// does not depend on which readers this build compiles or declares: a name this build does not
+/// know is not a reader.
+impl view::encoding::Encoded for Reader {
+    fn encode(&self, out: &mut Vec<u8>) {
+        view::encoding::Encoded::encode(&self.name(), out);
+    }
+    fn decode(input: &mut view::encoding::Input<'_>) -> Result<Self, view::encoding::Malformed> {
+        let name = <String as view::encoding::Encoded>::decode(input)?;
+        match Reader::named(&name) {
+            Some(reader) => Ok(reader),
+            None => view::encoding::malformed("Reader"),
+        }
+    }
+}

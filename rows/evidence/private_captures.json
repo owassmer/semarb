@@ -1164,6 +1164,14 @@
   "20261210-kalshi-demo-rust-drill/exchanges.jsonl": {
    "bytes": 19330,
    "sha256": "82ba431bb7a1f7e49bb33417be314025d8d929f2be6ee11eee419c79ca818ac9"
+  },
+  "operating-20261213T0105Z-prefix/ledger_00000000.zst": {
+   "bytes": 4467965,
+   "sha256": "f38089910ba92af066a29f21cfcab1cf23ebf4e39e4fcd9337c1b515d8717cdd"
+  },
+  "operating-20261213T0105Z-prefix/ledger_00000001.zst": {
+   "bytes": 2328285,
+   "sha256": "b7a12772a7337612471140898ecef4a85b0e800cf1437dc2312b5bede26cbbeb"
   }
  }
 }

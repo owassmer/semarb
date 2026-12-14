@@ -6215,3 +6215,47 @@ mod tests {
         }
     }
 }
+
+// ---- The byte form of this module's state (`view::encoding`), which the fold's snapshot is
+// made of. Each statement is checked against its type: a field or variant added and not
+// stated here stops the build at the statement that lacks it.
+view::encoded_choice!(MarketDataType {
+    0 => Live,
+    1 => Frozen,
+    2 => Delayed,
+    3 => DelayedFrozen,
+});
+view::encoded_record!(ComboLegSpec { con_id, ratio, action, exchange, open_close });
+view::encoded_record!(ContractSpec { con_id, symbol, sec_type, last_trade_date_or_contract_month, strike, right, multiplier, exchange, primary_exch, currency, local_symbol, trading_class, include_expired, combo_legs });
+view::encoded_choice!(OrderAction {
+    0 => Buy,
+    1 => Sell,
+});
+view::encoded_choice!(Request {
+    0 => StartApi { client_id, optional_capabilities },
+    1 => ReqMarketDataType { market_data_type },
+    2 => ReqMktData { req_id, contract, generic_tick_list, snapshot },
+    3 => CancelMktData { req_id },
+    4 => ReqMktDepth { req_id, contract, num_rows, is_smart_depth },
+    5 => CancelMktDepth { req_id, is_smart_depth },
+    6 => ReqContractData { req_id, contract },
+    7 => CancelContractData { req_id },
+    8 => ReqSecDefOptParams { req_id, underlying_symbol, fut_fop_exchange, underlying_sec_type, underlying_con_id },
+    9 => ReqCurrentTime,
+    10 => ReqCurrentTimeInMillis,
+    11 => ReqPositions,
+    12 => CancelPositions,
+    13 => ReqAccountSummary { req_id, group, tags },
+    14 => CancelAccountSummary { req_id },
+    15 => ReqAccountData { subscribe, acct_code },
+    16 => ReqExecutions { req_id, acct_code, symbol, sec_type, exchange, last_n_days },
+    17 => ReqConfig { req_id },
+    18 => ReqOpenOrders,
+    19 => ReqAllOpenOrders,
+    20 => ReqCompletedOrders { api_only },
+    21 => PlaceOrder { order_id, contract, action, order_type, total_quantity_decimal, limit_price_decimal, tif, account, order_ref, what_if },
+    22 => CancelOrder { order_id },
+});
+view::encoded_record!(DepthSubState { listing_code, bids_by_pos, asks_by_pos, emitted_snapshot });
+view::encoded_record!(TopSubState { reportable_requested, listing_code, live, bid_px, bid_sz, ask_px, ask_sz });
+view::encoded_record!(IbkrSessionFold { reportable, retired_subscription, reports, depth_subs, top_subs, managed_accounts, order_accounts, exec_accounts });

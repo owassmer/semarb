@@ -1760,3 +1760,8 @@ mod tests {
         assert!(default_asks.iter().any(|l| l.price == q("0.001")));
     }
 }
+
+// ---- The byte form of this module's state (`view::encoding`), which the fold's snapshot is
+// made of. Each statement is checked against its type: a field or variant added and not
+// stated here stops the build at the statement that lacks it.
+view::encoded_record!(SessionDecoder { codecs, tws_v228, kalshi_use_yes_price, kalshi_books, kalshi_removed });

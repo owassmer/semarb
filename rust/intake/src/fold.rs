@@ -13,6 +13,7 @@ use exact::schema::{Param, ParamValue};
 use serde_json::Value;
 use tape::blob::BlobStore;
 use tape::record::{Direction, DispatchStatus, Envelope, Record};
+use view::encoding::{Encoded, Input, Malformed};
 use view::terms::utc_from_wall_ns;
 use view::{DispatchOutcome, Event, Op, RfqAction, Stamp, Transition, View};
 
@@ -363,6 +364,26 @@ pub struct Session {
     standing: Option<std::sync::Arc<Codecs>>,
 }
 
+/// Why a fold's carried state was not written ([`Fold::carried`], [`Fold::carried_with`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionElsewhere {
+    /// The fold handed its session to a stage, so its carried state needs the stage's.
+    HeldByStage,
+    /// The fold holds its own session, and no other goes in its place.
+    HeldByFold,
+}
+
+impl std::fmt::Display for SessionElsewhere {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SessionElsewhere::HeldByStage => f.write_str("the fold's session is held by a stage; write its carried state with the stage's session"),
+            SessionElsewhere::HeldByFold => f.write_str("the fold holds its own session; write its carried state without another"),
+        }
+    }
+}
+
+impl std::error::Error for SessionElsewhere {}
+
 impl Session {
     fn fresh(&self) -> SessionDecoder {
         match &self.standing {
@@ -530,6 +551,9 @@ pub struct Fold {
     publications:bool,
     // The calls made into `view` while taking the current receipt.
     ops: Vec<Op>,
+    // Whether `session` was handed to a stage ([`Fold::take_session`]): this fold's own is then
+    // empty, and its carried state must take the stage's ([`Fold::carried_with`]).
+    session_elsewhere: bool,
 }
 
 impl Default for Fold {
@@ -784,6 +808,7 @@ impl Fold {
             blob_store: None,
             publications:false,
             ops: Vec::new(),
+            session_elsewhere: false,
         }
     }
 
@@ -806,6 +831,7 @@ impl Fold {
     /// receipt with the stage's reading ([`Self::take_sessioned`]). The session is the one this
     /// fold has decoded every receipt so far with, so the stage carries on from the next one.
     pub fn take_session(&mut self) -> Session {
+        self.session_elsewhere = true;
         std::mem::take(&mut self.session)
     }
 
@@ -839,6 +865,100 @@ impl Fold {
 
     pub fn view(&self) -> &View {
         &self.view
+    }
+
+    /// The state this fold carries from one receipt to the next, appended to `out` in
+    /// [`view::encoding`]'s form: its view, then [`Self::carried`]. [`Self::resume`] continues
+    /// from those bytes as this fold would: it makes the same transition from every later
+    /// receipt.
+    ///
+    /// Two things a fold holds are not state. The blob store is where governing bodies are read
+    /// from, not anything read, and the caller of [`Self::resume`] attaches it again. The calls
+    /// of the receipt being taken are made and handed out within that receipt, so between
+    /// receipts there are none.
+    pub fn snapshot(&self, out: &mut Vec<u8>) -> Result<(), SessionElsewhere> {
+        Encoded::encode(&self.view, out);
+        self.carried(out)
+    }
+
+    /// Everything [`Self::snapshot`] holds but the view, appended to `out`: the count, the
+    /// session (its decoder, run, closed streams and standing bindings), the fold's own closed
+    /// streams and run, the history compiler and the publications mode. A follower holds a view
+    /// equal to this fold's at the same cut, so it can write the snapshot from its own view and
+    /// these bytes ([`crate::bus::snapshot_of`]). They are small beside the view: about a
+    /// megabyte at the operating tape's 11.4-millionth receipt, where the view is 1.7 GB.
+    ///
+    /// Refused when the session was handed to a stage ([`Self::take_session`]): this fold's
+    /// own is then empty, and the stage's, as of the same cut, goes in ([`Self::carried_with`]).
+    pub fn carried(&self, out: &mut Vec<u8>) -> Result<(), SessionElsewhere> {
+        if self.session_elsewhere {
+            return Err(SessionElsewhere::HeldByStage);
+        }
+        let mut session = Vec::new();
+        Encoded::encode(&self.session, &mut session);
+        self.carried_around(&session, out);
+        Ok(())
+    }
+
+    /// [`Self::carried`] for a fold whose session a stage holds: `session` is that stage's
+    /// [`Session`], encoded when it handed over its reading of this fold's last receipt, so both
+    /// are as of the same cut. Refused for a fold that holds its own session.
+    pub fn carried_with(&self, session: &[u8], out: &mut Vec<u8>) -> Result<(), SessionElsewhere> {
+        if !self.session_elsewhere {
+            return Err(SessionElsewhere::HeldByFold);
+        }
+        self.carried_around(session, out);
+        Ok(())
+    }
+
+    fn carried_around(&self, session: &[u8], out: &mut Vec<u8>) {
+        let Fold {
+            view: _,
+            count,
+            session: _,
+            closed_streams,
+            run,
+            history,
+            blob_store: _,
+            publications,
+            ops: _,
+            session_elsewhere: _,
+        } = self;
+        Encoded::encode(count, out);
+        out.extend_from_slice(session);
+        Encoded::encode(closed_streams, out);
+        Encoded::encode(run, out);
+        Encoded::encode(history, out);
+        Encoded::encode(publications, out);
+    }
+
+    /// The fold a [`Self::snapshot`] states, reading governing bodies from `blob_store`. Bytes
+    /// that are not a snapshot's whole form, or have anything after it, are refused.
+    pub fn resume(bytes: &[u8], blob_store: Option<BlobStore>) -> Result<Self, Malformed> {
+        let mut input = Input::new(bytes);
+        let fold = Self::resume_from(&mut input, blob_store)?;
+        if input.is_empty() {
+            Ok(fold)
+        } else {
+            view::encoding::malformed("bytes after the fold")
+        }
+    }
+
+    /// A resumed fold holds its own session; a capture that decodes on a stage takes it from
+    /// the fold again ([`Self::take_session`]), as from a fold that began at the tape's start.
+    pub(crate) fn resume_from(input: &mut Input<'_>, blob_store: Option<BlobStore>) -> Result<Self, Malformed> {
+        Ok(Fold {
+            view: Encoded::decode(input)?,
+            count: Encoded::decode(input)?,
+            session: Encoded::decode(input)?,
+            closed_streams: Encoded::decode(input)?,
+            run: Encoded::decode(input)?,
+            history: Encoded::decode(input)?,
+            blob_store,
+            publications: Encoded::decode(input)?,
+            ops: Vec::new(),
+            session_elsewhere: false,
+        })
     }
 
     pub fn view_mut(&mut self) -> &mut View {
@@ -1825,3 +1945,10 @@ mod tests {
         );
     }
 }
+
+// ---- The byte form of this module's state (`view::encoding`), which the fold's snapshot is
+// made of. Each statement is checked against its type: a field or variant added and not
+// stated here stops the build at the statement that lacks it.
+view::encoded_record!(Session { decoder, run, closed_streams, standing });
+view::encoded_record!(ChannelStats { frames_in, frames_out, events, errors, bytes });
+view::encoded_record!(Count { records, began, stopped, order_intents, order_outcomes, forecasts, words, economic_decisions, channels });

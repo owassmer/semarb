@@ -449,3 +449,9 @@ impl View {
             .filter_map(move |((o, a, _), p)| (o == origin && a == account).then_some(p))
     }
 }
+
+// ---- The byte form of this module's state (`view::encoding`), which the fold's snapshot is
+// made of. Each statement is checked against its type: a field or variant added and not
+// stated here stops the build at the statement that lacks it.
+crate::encoding::record!(ExecutionSpan { first_cut, last_cut, from_ns, through_ns });
+crate::encoding::record!(Reports { changed_at, designated, managed, summaries, positions, previews, executions, batches });

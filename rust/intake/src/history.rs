@@ -796,3 +796,12 @@ impl HistoryCompiler {
         Ok(emitted)
     }
 }
+
+// ---- The byte form of this module's state (`view::encoding`), which the fold's snapshot is
+// made of. Each statement is checked against its type: a field or variant added and not
+// stated here stops the build at the statement that lacks it.
+view::encoded_record!(Request { key, walk_id, page, cursor, pagination, roster, source, position_inventory });
+view::encoded_record!(Children { roster, at, remaining });
+view::encoded_record!(Walk { wallets, children, id, next_page, next_cursor, seen_cursors, sources, positions, first_request_cut });
+view::encoded_record!(Completion { wallets, id, sources, source_cut });
+view::encoded_record!(HistoryCompiler { pending, walks, complete, revisions, whole_set_starts });

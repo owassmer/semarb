@@ -141,7 +141,16 @@ pub struct Malformed {
     pub reading: &'static str,
 }
 
-fn malformed<T>(reading: &'static str) -> Result<T, Malformed> {
+impl std::fmt::Display for Malformed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "bytes that are not the form of {}", self.reading)
+    }
+}
+
+impl std::error::Error for Malformed {}
+
+/// Bytes that are not the form of `reading`.
+pub fn malformed<T>(reading: &'static str) -> Result<T, Malformed> {
     Err(Malformed { reading })
 }
 
@@ -158,6 +167,11 @@ impl<'a> Input<'a> {
     /// Whether every byte has been read.
     pub fn is_empty(&self) -> bool {
         self.rest.is_empty()
+    }
+
+    /// How many bytes are still to be read.
+    pub fn remaining(&self) -> usize {
+        self.rest.len()
     }
 
     fn take(&mut self, len: usize, reading: &'static str) -> Result<&'a [u8], Malformed> {
@@ -425,6 +439,56 @@ impl<A: Encoded, B: Encoded, C: Encoded> Encoded for (A, B, C) {
         Ok((A::decode(input)?, B::decode(input)?, C::decode(input)?))
     }
 }
+
+impl<A: Encoded, B: Encoded, C: Encoded, D: Encoded> Encoded for (A, B, C, D) {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.0.encode(out);
+        self.1.encode(out);
+        self.2.encode(out);
+        self.3.encode(out);
+    }
+    fn decode(input: &mut Input<'_>) -> Result<Self, Malformed> {
+        Ok((A::decode(input)?, B::decode(input)?, C::decode(input)?, D::decode(input)?))
+    }
+}
+
+impl<T: Encoded> Encoded for Box<[T]> {
+    fn encode(&self, out: &mut Vec<u8>) {
+        put_len(self.len(), out);
+        for item in self.iter() {
+            item.encode(out);
+        }
+    }
+    fn decode(input: &mut Input<'_>) -> Result<Self, Malformed> {
+        Ok(Vec::<T>::decode(input)?.into_boxed_slice())
+    }
+}
+
+/// An array of anything but bytes: its items in order, with no length, as the type fixes it.
+macro_rules! array {
+    ($($item:ty; $len:literal),+ $(,)?) => {
+        $(
+            impl Encoded for [$item; $len] {
+                fn encode(&self, out: &mut Vec<u8>) {
+                    for item in self {
+                        item.encode(out);
+                    }
+                }
+                fn decode(input: &mut Input<'_>) -> Result<Self, Malformed> {
+                    let mut items = Vec::with_capacity($len);
+                    for _ in 0..$len {
+                        items.push(<$item>::decode(input)?);
+                    }
+                    match <[$item; $len]>::try_from(items) {
+                        Ok(array) => Ok(array),
+                        Err(_) => malformed("array"),
+                    }
+                }
+            }
+        )+
+    };
+}
+array!(u64; 3, SourceVersion; 2);
 
 impl<K: Encoded + Ord, V: Encoded> Encoded for BTreeMap<K, V> {
     fn encode(&self, out: &mut Vec<u8>) {
@@ -755,29 +819,42 @@ impl<I: Encoded> Encoded for ScalarExpr<I> {
 // fields of the variant the tag names. A tag is never reused: a variant that is removed leaves
 // its number unused.
 
-macro_rules! record {
+/// A record's form, stated beside the type in whatever crate or module can see its fields:
+/// `encoded_record!(Type { field, field })`. The destructuring is exhaustive, so a field added to
+/// the type and not stated stops the build here.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! encoded_record {
     ($ty:ident { $($field:ident),* $(,)? }) => {
-        impl Encoded for $ty {
-            fn encode(&self, out: &mut Vec<u8>) {
+        impl $crate::encoding::Encoded for $ty {
+            fn encode(&self, out: &mut ::std::vec::Vec<u8>) {
                 let $ty { $($field),* } = self;
-                $($field.encode(out);)*
+                $($crate::encoding::Encoded::encode($field, out);)*
             }
-            fn decode(input: &mut Input<'_>) -> Result<Self, Malformed> {
-                Ok($ty { $($field: Encoded::decode(input)?),* })
+            fn decode(
+                input: &mut $crate::encoding::Input<'_>,
+            ) -> ::std::result::Result<Self, $crate::encoding::Malformed> {
+                ::std::result::Result::Ok($ty { $($field: $crate::encoding::Encoded::decode(input)?),* })
             }
         }
     };
 }
 
-macro_rules! choice {
+/// A choice's form: `encoded_choice!(Type { 0 => Unit, 1 => Tuple(f0), 2 => Named { a, b }, })`.
+/// The match is exhaustive, so a variant added and not stated stops the build here.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! encoded_choice {
     ($ty:ident { $($body:tt)* }) => {
-        impl Encoded for $ty {
-            fn encode(&self, out: &mut Vec<u8>) {
-                choice!(@encode $ty, self, out, [] $($body)*)
+        impl $crate::encoding::Encoded for $ty {
+            fn encode(&self, out: &mut ::std::vec::Vec<u8>) {
+                $crate::encoded_choice!(@encode $ty, self, out, [] $($body)*)
             }
-            fn decode(input: &mut Input<'_>) -> Result<Self, Malformed> {
-                let tag = u8::decode(input)?;
-                choice!(@decode $ty, tag, input, [] $($body)*)
+            fn decode(
+                input: &mut $crate::encoding::Input<'_>,
+            ) -> ::std::result::Result<Self, $crate::encoding::Malformed> {
+                let tag = <u8 as $crate::encoding::Encoded>::decode(input)?;
+                $crate::encoded_choice!(@decode $ty, tag, input, [] $($body)*)
             }
         }
     };
@@ -785,42 +862,52 @@ macro_rules! choice {
         match $me { $($arms)* }
     };
     (@encode $ty:ident, $me:tt, $out:ident, [$($arms:tt)*] $tag:literal => $variant:ident, $($rest:tt)*) => {
-        choice!(@encode $ty, $me, $out, [$($arms)* $ty::$variant => $out.push($tag),] $($rest)*)
+        $crate::encoded_choice!(@encode $ty, $me, $out, [$($arms)* $ty::$variant => $out.push($tag),] $($rest)*)
     };
     (@encode $ty:ident, $me:tt, $out:ident, [$($arms:tt)*] $tag:literal => $variant:ident ( $($field:ident),* ), $($rest:tt)*) => {
-        choice!(@encode $ty, $me, $out, [$($arms)* $ty::$variant($($field),*) => {
+        $crate::encoded_choice!(@encode $ty, $me, $out, [$($arms)* $ty::$variant($($field),*) => {
             $out.push($tag);
-            $($field.encode($out);)*
+            $($crate::encoding::Encoded::encode($field, $out);)*
         }] $($rest)*)
     };
     (@encode $ty:ident, $me:tt, $out:ident, [$($arms:tt)*] $tag:literal => $variant:ident { $($field:ident),* }, $($rest:tt)*) => {
-        choice!(@encode $ty, $me, $out, [$($arms)* $ty::$variant { $($field),* } => {
+        $crate::encoded_choice!(@encode $ty, $me, $out, [$($arms)* $ty::$variant { $($field),* } => {
             $out.push($tag);
-            $($field.encode($out);)*
+            $($crate::encoding::Encoded::encode($field, $out);)*
         }] $($rest)*)
     };
     (@decode $ty:ident, $tag_read:ident, $input:ident, [$($arms:tt)*]) => {
         match $tag_read {
             $($arms)*
-            _ => malformed(stringify!($ty)),
+            _ => $crate::encoding::malformed(stringify!($ty)),
         }
     };
     (@decode $ty:ident, $tag_read:ident, $input:ident, [$($arms:tt)*] $tag:literal => $variant:ident, $($rest:tt)*) => {
-        choice!(@decode $ty, $tag_read, $input, [$($arms)* $tag => Ok($ty::$variant),] $($rest)*)
+        $crate::encoded_choice!(@decode $ty, $tag_read, $input, [$($arms)* $tag => ::std::result::Result::Ok($ty::$variant),] $($rest)*)
     };
     (@decode $ty:ident, $tag_read:ident, $input:ident, [$($arms:tt)*] $tag:literal => $variant:ident ( $($field:ident),* ), $($rest:tt)*) => {
-        choice!(@decode $ty, $tag_read, $input, [$($arms)* $tag => {
-            $(let $field = Encoded::decode($input)?;)*
-            Ok($ty::$variant($($field),*))
+        $crate::encoded_choice!(@decode $ty, $tag_read, $input, [$($arms)* $tag => {
+            $(let $field = $crate::encoding::Encoded::decode($input)?;)*
+            ::std::result::Result::Ok($ty::$variant($($field),*))
         }] $($rest)*)
     };
     (@decode $ty:ident, $tag_read:ident, $input:ident, [$($arms:tt)*] $tag:literal => $variant:ident { $($field:ident),* }, $($rest:tt)*) => {
-        choice!(@decode $ty, $tag_read, $input, [$($arms)* $tag => {
-            $(let $field = Encoded::decode($input)?;)*
-            Ok($ty::$variant { $($field),* })
+        $crate::encoded_choice!(@decode $ty, $tag_read, $input, [$($arms)* $tag => {
+            $(let $field = $crate::encoding::Encoded::decode($input)?;)*
+            ::std::result::Result::Ok($ty::$variant { $($field),* })
         }] $($rest)*)
     };
 }
+
+macro_rules! record {
+    ($($statement:tt)*) => { $crate::encoded_record!($($statement)*); };
+}
+pub(crate) use record;
+
+macro_rules! choice {
+    ($($statement:tt)*) => { $crate::encoded_choice!($($statement)*); };
+}
+pub(crate) use choice;
 
 record!(Transition { cut, stamp, ops });
 record!(Bulletin { version, product, office, heading, issued, issue_label, seq, text, boundaries });

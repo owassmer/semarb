@@ -157,3 +157,8 @@ impl SessionDecoder {
         })
     }
 }
+
+// ---- The byte form of this module's state (`view::encoding`), which the fold's snapshot is
+// made of. Each statement is checked against its type: a field or variant added and not
+// stated here stops the build at the statement that lacks it.
+view::encoded_record!(ReportablePrint { stream, request, event_wall_ns, resolution_ns });

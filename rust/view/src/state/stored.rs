@@ -317,3 +317,51 @@ mod tests {
         assert!(!registry_belongs_to(b"kalshi-margin market", "kalshi"));
     }
 }
+
+// ---- The byte form of this module's state (`view::encoding`), which the fold's snapshot is
+// made of. Each statement is checked against its type: a field or variant added and not
+// stated here stops the build at the statement that lacks it.
+crate::encoding::record!(Name { registry, code });
+crate::encoding::choice!(Value {
+    0 => Scalar(f0),
+    1 => Instant(f0),
+    2 => Asset(f0),
+    3 => Quantity(f0),
+    4 => Flag(f0),
+    5 => Legs(f0),
+    6 => Agreement(f0),
+    7 => Source(f0),
+    8 => Inline { source, text },
+});
+crate::encoding::record!(StoredLeg { instrument, sign, ratio });
+crate::encoding::record!(StoredParam { quantity, value });
+crate::encoding::record!(StoredListing { agreement, constituting_source, params, legs, records });
+crate::encoding::record!(StoredAgreement { params, records });
+
+/// The table's form is its byte strings in number order: a string's number is its place, so the
+/// lookup by bytes is rebuilt from them, and two equal strings (which no table holds, since a
+/// string gets a number once) are not the form of any table.
+impl Encoded for Names {
+    fn encode(&self, out: &mut Vec<u8>) {
+        let Names { numbers: _, bytes } = self;
+        u64::try_from(bytes.len()).expect("a count fits u64").encode(out);
+        for string in bytes {
+            // The form of a `Vec<u8>`: its length, then its bytes, each one byte.
+            u64::try_from(string.len()).expect("a length fits u64").encode(out);
+            out.extend_from_slice(string);
+        }
+    }
+    fn decode(input: &mut crate::encoding::Input<'_>) -> Result<Self, crate::encoding::Malformed> {
+        let strings: Vec<Vec<u8>> = Encoded::decode(input)?;
+        let mut names = Names::default();
+        for string in strings {
+            let number = u32::try_from(names.bytes.len()).map_err(|_| crate::encoding::Malformed { reading: "Names" })?;
+            let shared: Arc<[u8]> = Arc::from(string);
+            if names.numbers.insert(Arc::clone(&shared), number).is_some() {
+                return crate::encoding::malformed("Names");
+            }
+            names.bytes.push(shared);
+        }
+        Ok(names)
+    }
+}

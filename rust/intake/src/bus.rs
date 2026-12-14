@@ -536,6 +536,45 @@ impl Publisher {
         &self.fold
     }
 
+    /// This publisher at its cut, as bytes: one past the last receipt it folded, the chain's
+    /// digest through it, and the fold's state ([`Fold::snapshot`]). A publisher made from them
+    /// by [`Self::resume`] publishes, for every later receipt, the step and the chain this one
+    /// would. The ring and the local followers are where steps go, not state, and are made
+    /// again on the resumed publisher.
+    pub fn snapshot(&self) -> Result<Vec<u8>, crate::fold::SessionElsewhere> {
+        let Publisher {
+            fold,
+            taken,
+            chain,
+            ring: _,
+            locals: _,
+            bytes: _,
+        } = self;
+        let mut carried = Vec::new();
+        fold.carried(&mut carried)?;
+        Ok(snapshot_of(*taken, chain, fold.view(), &carried))
+    }
+
+    /// The publisher a [`Self::snapshot`] states, its fold reading governing bodies from
+    /// `blob_store`. Bytes that are not a snapshot's whole form are refused.
+    pub fn resume(bytes: &[u8], blob_store: Option<BlobStore>) -> Result<Publisher, Malformed> {
+        let mut input = Input::new(bytes);
+        let taken = u64::decode(&mut input)?;
+        let chain = <[u8; 32]>::decode(&mut input)?;
+        let fold = Fold::resume_from(&mut input, blob_store)?;
+        if !input.is_empty() {
+            return view::encoding::malformed("bytes after the publisher");
+        }
+        Ok(Publisher {
+            fold,
+            taken,
+            chain,
+            ring: None,
+            locals: Vec::new(),
+            bytes: Vec::new(),
+        })
+    }
+
     /// Create the ring at `path`, `capacity` bytes of steps, for followers in other processes.
     /// Its first step is the one at `first`: steps this publisher takes before that one (a
     /// tape's earlier runs, read back at start) are folded and not put on the ring, and every
@@ -639,6 +678,20 @@ impl Publisher {
             .retain(|tx| tx.send(Arc::clone(&published)).is_ok());
         Ok(published)
     }
+}
+
+/// A publisher's snapshot ([`Publisher::snapshot`]) as a follower writes it: one past the last
+/// receipt, the chain through it, the follower's own view at that cut, and the fold's carried
+/// state at the same cut ([`Fold::carried`]). Where the follower's view is the publisher's (it
+/// is, at the same cut) the bytes are the publisher's own, so the fold's thread hands over only
+/// its carried state, and the view, nearly all of the bytes, is encoded off that thread.
+pub fn snapshot_of(taken: u64, chain: &[u8; 32], view: &View, carried: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    taken.encode(&mut out);
+    chain.encode(&mut out);
+    view.encode(&mut out);
+    out.extend_from_slice(carried);
+    out
 }
 
 /// The steps of a publisher in this process, in order, none skipped.

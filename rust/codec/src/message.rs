@@ -1412,3 +1412,18 @@ impl<'f> Statement<'f> {
         Ok(())
     }
 }
+
+/// A message's byte form is its declared name, so the form does not depend on how many messages
+/// this build declares or in what order: a name this build does not declare is not a message.
+impl view::encoding::Encoded for Message {
+    fn encode(&self, out: &mut Vec<u8>) {
+        view::encoding::Encoded::encode(&self.name().to_owned(), out);
+    }
+    fn decode(input: &mut view::encoding::Input<'_>) -> Result<Self, view::encoding::Malformed> {
+        let name = <String as view::encoding::Encoded>::decode(input)?;
+        match Message::named(&name) {
+            Some(message) => Ok(message),
+            None => view::encoding::malformed("Message"),
+        }
+    }
+}

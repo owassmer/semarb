@@ -614,3 +614,13 @@ impl Session {
         }
     }
 }
+
+// ---- The byte form of this module's state (`view::encoding`), which the fold's snapshot is
+// made of. Each statement is checked against its type: a field or variant added and not
+// stated here stops the build at the statement that lacks it.
+view::encoded_record!(Session { at, streams, deliveries, retired });
+view::encoded_record!(Stream { began, run_id, roster, accounts, suspended, cash, subscriptions, positions, ambiguous_positions, previews, executions, execution_ids, summary_ids, preview_ids });
+view::encoded_record!(ExecutionRequest { start, days, rows });
+view::encoded_record!(Inventory { start, rows });
+view::encoded_record!(Field { value, receipts });
+view::encoded_record!(SummaryRequest { start, tags, rows });

@@ -140,3 +140,8 @@ impl<const N: usize> PartialEq<[BookLevel; N]> for DepthSide {
         self.len() == N && self.iter().eq(other)
     }
 }
+
+// ---- The byte form of this module's state (`view::encoding`), which the fold's snapshot is
+// made of. Each statement is checked against its type: a field or variant added and not
+// stated here stops the build at the statement that lacks it.
+crate::encoding::record!(DepthSide { pages, length });
