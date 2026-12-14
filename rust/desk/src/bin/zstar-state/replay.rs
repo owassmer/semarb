@@ -11,8 +11,9 @@ use exact::name::Agreement;
 use latent::world::dataset;
 use latent::world::{
     device, lesson_usable, record_seq, value, Estimate, Example, History, Learned, Lesson,
-    Measure, Observation, Processor, Query, Target, Trainer,
+    Award, Measure, Native, Observation, Processor, Query, Target, Trainer,
 };
+use reading::semantic::egraph::{Allowed, NormativeOutcome};
 use reading::semantic::live::SystemOne;
 use reading::{
     archive::Prior,
@@ -169,6 +170,20 @@ struct Run {
     one: SystemOne,
     /// Lessons waiting for the cut they may train at.
     waiting: Vec<(u64, Arc<Lesson>)>,
+    /// The venue each listing was declared by.
+    declared_by: BTreeMap<Key, String>,
+    /// Factors of rows System One has lowered whose claims have not all settled, by their
+    /// claims: every claim observed at the one cut the factor was stated at.
+    natives: BTreeMap<Vec<Key>, Joint>,
+    /// The factors each claim is in.
+    native_of: BTreeMap<Key, BTreeSet<Vec<Key>>>,
+}
+/// A lowered factor awaiting its claims' settlements: each claim's observation at the cut the
+/// factor was stated at, its rows as System One stated them, and what each claim has paid.
+struct Joint {
+    scope: Vec<Arc<Observation>>,
+    rows: Vec<Vec<NormativeOutcome>>,
+    paid: Vec<Option<exact::num::Q>>,
 }
 fn create(path: &std::path::Path) -> Result<File, String> {
     File::options()
@@ -479,6 +494,194 @@ impl Run {
         }
         Ok(())
     }
+    /// Every factor of rows System One's lowering changed in this transition, taken as one joint
+    /// label for its claims: each claim observed now, at one cut, before any of them settles.
+    /// It replaces the settlement labels its claims carried alone. A factor one of whose claims
+    /// has settled, or was declared by no venue this run saw, or that admits one row only, is
+    /// counted and not taken.
+    fn joint_rows(&mut self, folded: &view::Folded, t: &Transition) -> Result<(), String> {
+        let view = &folded.view;
+        let changed = self.one.take_changed_before_settlement()?;
+        let key_of = |c: &reading::semantic::egraph::ClaimKey| -> Key {
+            (c.registry.as_bytes().to_vec(), c.code.as_bytes().to_vec())
+        };
+        // A claim restated while none of a factor's claims has settled leaves that factor: what
+        // stands for it now follows. A settlement restates its claim too, and a factor with a
+        // settled claim stays as it was stated before the settlement, which is the label.
+        let settled = |key: &Key| {
+            view.payout_fix(&Agreement::of(exact::name::Scoped::of(&key.0, &key.1))).is_some()
+        };
+        for claim in &changed.claims {
+            let key = key_of(&claim.claim);
+            let factors: Vec<Vec<Key>> = self.native_of.get(&key).into_iter().flatten().cloned().collect();
+            for factor in factors {
+                if factor.iter().any(settled) {
+                    continue;
+                }
+                self.natives.remove(&factor);
+                for other in &factor {
+                    if let Some(set) = self.native_of.get_mut(other) {
+                        set.remove(&factor);
+                        if set.is_empty() {
+                            self.native_of.remove(other);
+                        }
+                    }
+                }
+            }
+        }
+        let skip = |report: &mut Report, why: &str| {
+            *report.support_errors.entry(format!("joint rows: {why}")).or_default() += 1;
+        };
+        for factor in changed.factors.iter().chain(&changed.credal_factors) {
+            let rows = match &factor.allowed {
+                Allowed::Rows(rows) => rows,
+                Allowed::Function { .. } => {
+                    skip(&mut self.report, "a function of its legs, not rows");
+                    continue;
+                }
+            };
+            // classified(wire_fact): a choice is between two rows at least
+            if rows.len() < 2 {
+                skip(&mut self.report, "one row");
+                continue;
+            }
+            let keys: Vec<Key> = factor.claims.iter().map(key_of).collect();
+            let agreements: Vec<Agreement> = keys
+                .iter()
+                .map(|(registry, code)| Agreement::of(exact::name::Scoped::of(registry, code)))
+                .collect();
+            if agreements.iter().any(|a| view.payout_fix(a).is_some()) {
+                skip(&mut self.report, "a claim settled before the factor was stated");
+                continue;
+            }
+            let origins: Option<Vec<String>> =
+                keys.iter().map(|k| self.declared_by.get(k).cloned()).collect();
+            let Some(origins) = origins else {
+                skip(&mut self.report, "a claim no venue declared in this run");
+                continue;
+            };
+            let mut scope = Vec::with_capacity(keys.len());
+            for (origin, agreement) in origins.iter().zip(&agreements) {
+                scope.push(self.observation(folded, t, origin, agreement, None)?);
+            }
+            for key in &keys {
+                // The claim's own settlement labels give way to the factor's.
+                for replaced in [self.listing_read.remove(key), self.fixing.remove(key)]
+                    .into_iter()
+                    .flatten()
+                {
+                    drop(replaced);
+                    skip(&mut self.report, "a claim's own settlement label replaced");
+                }
+                self.native_of.entry(key.clone()).or_default().insert(keys.clone());
+            }
+            self.natives.insert(
+                keys.clone(),
+                Joint {
+                    scope,
+                    rows: rows.clone(),
+                    paid: vec![None; keys.len()],
+                },
+            );
+        }
+        Ok(())
+    }
+    /// A claim settled on `paid` a contract: every factor it is in learns it, and one whose
+    /// claims have all settled is a label, its rows marked by whether they are what was paid.
+    fn joint_settled(&mut self, key: &Key, paid: &exact::num::Q, usable: u64) -> Result<(), String> {
+        let factors: Vec<Vec<Key>> = self.native_of.get(key).into_iter().flatten().cloned().collect();
+        for keys in factors {
+            let Some(joint) = self.natives.get_mut(&keys) else {
+                continue;
+            };
+            for (place, claim) in keys.iter().enumerate() {
+                if claim == key {
+                    joint.paid[place] = Some(paid.clone());
+                }
+            }
+            if joint.paid.iter().any(Option::is_none) {
+                continue;
+            }
+            let Some(joint) = self.natives.remove(&keys) else {
+                continue;
+            };
+            for claim in &keys {
+                if let Some(set) = self.native_of.get_mut(claim) {
+                    set.remove(&keys);
+                    if set.is_empty() {
+                        self.native_of.remove(claim);
+                    }
+                }
+            }
+            let compatible: Vec<bool> = joint
+                .rows
+                .iter()
+                .map(|row| {
+                    row.iter().zip(&joint.paid).all(|(outcome, paid)| match (outcome, paid) {
+                        (NormativeOutcome::Cash(q), Some(paid)) => q == paid,
+                        (NormativeOutcome::Cash(_), None)
+                        | (
+                            NormativeOutcome::Void | NormativeOutcome::Review | NormativeOutcome::Undefined,
+                            Some(_) | None,
+                        ) => false,
+                    })
+                })
+                .collect();
+            let why = if !compatible.iter().any(|c| *c) {
+                Some("joint rows: no row is what its claims paid")
+            } else if compatible.iter().all(|c| *c) {
+                Some("joint rows: every row is what its claims paid")
+            } else if joint.scope.iter().any(|o| o.cut >= usable) {
+                Some("joint rows: settled at the cut it was stated at")
+            } else if self.previous.is_some_and(|c| usable <= c) {
+                Some("joint rows: before this run's start")
+            } else {
+                None
+            };
+            if let Some(why) = why {
+                *self.report.support_errors.entry(why.to_owned()).or_default() += 1;
+                continue;
+            }
+            let outcomes: Vec<Vec<Award>> = joint
+                .rows
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|outcome| Award {
+                            amount: match outcome {
+                                NormativeOutcome::Cash(q) => Some(q.clone()),
+                                NormativeOutcome::Void
+                                | NormativeOutcome::Review
+                                | NormativeOutcome::Undefined => None,
+                            },
+                            due_after_ns: None,
+                            asset_matches_quote: true,
+                            terms: Vec::new(),
+                        })
+                        .collect()
+                })
+                .collect();
+            let example = Example {
+                usable,
+                target: Target::Native {
+                    domain: Native {
+                        scope: joint.scope,
+                        outcomes,
+                    },
+                    compatible,
+                },
+            };
+            *self.report.targets.entry("joint rows".to_owned()).or_default() += 1;
+            if let Some(rows) = &mut self.rows {
+                rows.write(&example, None)?;
+            } else if self.options.through.is_some_and(|c| usable <= c) {
+                self.queue.push(example);
+            } else {
+                self.report.overlap_with_training += 1;
+            }
+        }
+        Ok(())
+    }
     fn teach(&mut self, lesson: Arc<Lesson>, usable: u64) -> Result<(), String> {
         if self.previous.is_some_and(|c| usable <= c) {
             return Ok(());
@@ -626,10 +829,22 @@ impl Run {
         let mut prints = BTreeMap::new();
         self.retire(t)?;
         self.fold_system_one(view, t)?;
+        if let Some(origin) = origin {
+            for e in t.events() {
+                if let Event::ListingDeclared { listing, .. } = e {
+                    self.declared_by.insert(scoped_key(listing.id()), origin.to_owned());
+                }
+            }
+        }
+        self.joint_rows(folded, t)?;
         for e in t.events() {
             if let Event::ListingDeclared { listing, .. } = e {
                 let key = scoped_key(listing.id());
-                if !self.listing_read.contains_key(&key) && view.payout_fix(listing).is_none() {
+                // A claim in a factor of rows is labelled by the factor's row, not alone.
+                if !self.listing_read.contains_key(&key)
+                    && !self.native_of.contains_key(&key)
+                    && view.payout_fix(listing).is_none()
+                {
                     let origin = origin.ok_or("declaration without publisher")?;
                     let observation = self.observation(folded, t, origin, listing, None)?;
                     if observation.payout_limit.is_some() || observation.settlement_scale.is_some()
@@ -698,13 +913,15 @@ impl Run {
                 if f.preliminary || f.disputed {
                     continue;
                 }
+                let paid = f.unit.quantity(&f.value);
                 for p in [self.listing_read.remove(&key), self.fixing.remove(&key)]
                     .into_iter()
                     .flatten()
                 {
-                    self.reveal(p, t.cut, Some(value(&f.unit.quantity(&f.value))?))?;
+                    self.reveal(p, t.cut, Some(value(&paid)?))?;
                     self.fixed.insert(key.clone());
                 }
+                self.joint_settled(&key, &paid, t.cut)?;
             }
         }
         for (key, listing) in books {
@@ -737,6 +954,7 @@ impl Run {
             };
             // First touch, not the last pre-settlement touch chosen in hindsight.
             if !self.fixing.contains_key(id)
+                && !self.native_of.contains_key(id)
                 && view.payout_fix(listing).is_none()
                 && (o.payout_limit.is_some() || o.settlement_scale.is_some())
             {
@@ -932,6 +1150,9 @@ pub(super) fn run(options: Options) -> Result<(), String> {
         fixed: BTreeSet::new(),
         one: SystemOne::new("system one fold")?,
         waiting: Vec::new(),
+        declared_by: BTreeMap::new(),
+        natives: BTreeMap::new(),
+        native_of: BTreeMap::new(),
     };
     let mut prefix = Sha256::new();
     let start = std::time::Instant::now();

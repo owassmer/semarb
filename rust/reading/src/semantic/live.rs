@@ -885,6 +885,8 @@ pub struct SystemOne {
     under: BTreeMap<Parent, BTreeSet<ClaimKey>>,
     /// The first listing read of each verbatim observation and under each (issuer, agreement).
     verbatim: BTreeMap<String, ClaimKey>,
+    /// The first listing read on each fixing.
+    fixed_on: BTreeMap<String, ClaimKey>,
     anchors: BTreeMap<(String, Parent), ClaimKey>,
     /// For each issuer and kind of agreement: settled pairs under one agreement, and how many
     /// stated two values.
@@ -935,6 +937,12 @@ pub struct SystemOne {
     taught_records: BTreeSet<(ClaimKey, Record)>,
     /// While a transition's events fold together: the clauses to restate once at its end.
     deferred: Option<BTreeSet<ClauseId>>,
+    /// While a transition's events fold together: the constructions whose programs are searched
+    /// again from all their determinations, once, at its end. A family that gains a coordinate
+    /// moves every listing of a construction out of it, one by one; searching it again after
+    /// each costs the square of its size. Until the end a determination of one of them narrows
+    /// the programs it has, which the search then replaces.
+    rebuilds: Option<BTreeSet<String>>,
     /// The published series the tape carries, and the fixing each listing's recorded values
     /// reproduce.
     observed: Observed,
@@ -965,6 +973,7 @@ impl SystemOne {
             observing: BTreeMap::new(),
             under: BTreeMap::new(),
             verbatim: BTreeMap::new(),
+            fixed_on: BTreeMap::new(),
             anchors: BTreeMap::new(),
             counts: BTreeMap::new(),
             stated_under: BTreeMap::new(),
@@ -988,6 +997,7 @@ impl SystemOne {
             taught: BTreeMap::new(),
             taught_records: BTreeSet::new(),
             deferred: None,
+            rebuilds: None,
             observed: Observed::default(),
         })
     }
@@ -1072,6 +1082,30 @@ impl SystemOne {
         Ok((scope, changed))
     }
 
+    /// The lowering of what changed since the last take, for a consumer that labels factors
+    /// before their claims settle: where every listing of the changed clauses has settled (a
+    /// venue's settled history serves a listing and its determination in one frame), no factor
+    /// of theirs can be such a label, and nothing is lowered. It is no part of a kept
+    /// relation: [`Self::take_changed`] gives that.
+    pub fn take_changed_before_settlement(&mut self) -> Result<LoweredJointRelation, String> {
+        let scope = self.graph.take_changed();
+        let open = scope.iter().any(|clause| {
+            self.by_clause
+                .get(clause)
+                .into_iter()
+                .flatten()
+                .any(|claim| {
+                    // Settled: a determination folded, as a trial or counted as untried.
+                    self.listings.get(claim).is_some_and(|l| l.determined.is_none())
+                        && !self.untried.contains_key(claim)
+                })
+        });
+        let lowered = if open { scope } else { BTreeSet::new() };
+        let mut changed = self.graph.lower_changed(&lowered)?;
+        self.state_current(&mut changed);
+        Ok(changed)
+    }
+
     /// The fixing a listing pays on, where the fold reads one, whether or not it is read as a
     /// program: what [`Self::lowered`] states on its claim.
     pub fn observation_term(&self, claim: &ClaimKey) -> Option<crate::semantic::observed::ReadFixing> {
@@ -1090,6 +1124,7 @@ impl SystemOne {
             return Err("a transition folded inside another".into());
         }
         self.deferred = Some(BTreeSet::new());
+        self.rebuilds = Some(BTreeSet::new());
         let mut outcome = Ok(());
         for event in events {
             outcome = self.apply(view, event);
@@ -1097,8 +1132,12 @@ impl SystemOne {
                 break;
             }
         }
-        let touched = self.deferred.take().ok_or("a transition's clauses")?;
+        let mut touched = self.deferred.take().ok_or("a transition's clauses")?;
+        let rebuilds = self.rebuilds.take().ok_or("a transition's constructions")?;
         outcome?;
+        for construction in rebuilds {
+            touched.extend(self.rebuild(&construction)?);
+        }
         self.restate(&touched)
     }
 
@@ -1626,9 +1665,7 @@ impl SystemOne {
                 return self.determined_then(view, agreement, touched, rebuild);
             }
         }
-        for c in rebuild {
-            touched.extend(self.rebuild(&c)?);
-        }
+        self.rebuild_all(rebuild, &mut touched)?;
         self.restate(&touched)
     }
 
@@ -1661,9 +1698,7 @@ impl SystemOne {
             Err(why) => return Err(format!("a listing whose name is not UTF-8: {why:?}")),
         };
         let Some(fix) = view.payout_fix(agreement) else {
-            for c in rebuild {
-                touched.extend(self.rebuild(&c)?);
-            }
+            self.rebuild_all(rebuild, &mut touched)?;
             return self.restate(&touched);
         };
         let listed = self.listings.get(&claim).ok_or("a determined listing not read")?;
@@ -1685,18 +1720,14 @@ impl SystemOne {
                     }
                     rebuild.insert(construction);
                 }
-                for c in rebuild {
-                    touched.extend(self.rebuild(&c)?);
-                }
+                self.rebuild_all(rebuild, &mut touched)?;
                 return self.restate(&touched);
             }
         };
         self.untried.remove(&claim);
         if let Some((_, old, old_stated)) = &previous {
             if *old == new_trial && *old_stated == stated {
-                for c in rebuild {
-                    touched.extend(self.rebuild(&c)?);
-                }
+                self.rebuild_all(rebuild, &mut touched)?;
                 return self.restate(&touched);
             }
         }
@@ -1711,7 +1742,17 @@ impl SystemOne {
                 None => 0,
             };
             if let Ok(places) = u32::try_from(places) {
-                self.observed.determined(&claim, value, places);
+                if self.observed.determined(&claim, value, places) {
+                    // Its group reads another fixing, or its first: every listing of its
+                    // construction is stated again, with the observation that fixing names.
+                    if let Some(c) = self.constructions.get(&construction) {
+                        for member in &c.members {
+                            if let Some(l) = self.listings.get(member) {
+                                touched.insert(l.read.clause()?);
+                            }
+                        }
+                    }
+                }
             }
         }
         // D4 on the declared path: the listing's declared program must pay what the venue paid.
@@ -1839,9 +1880,7 @@ impl SystemOne {
                 }
             }
         }
-        for c in rebuild {
-            touched.extend(self.rebuild(&c)?);
-        }
+        self.rebuild_all(rebuild, &mut touched)?;
         // Every agreement it is under: its stated value against each sibling's already settled,
         // as the tally of what the settled siblings under it stated.
         for p in &read.parents {
@@ -1879,6 +1918,24 @@ impl SystemOne {
             touched.insert(l.read.clause()?);
         }
         self.restate(&touched)
+    }
+
+    /// Search each of these constructions' programs again: now, or once at the end of the
+    /// transition being folded, where the clauses of its listings are restated with the rest.
+    fn rebuild_all(
+        &mut self,
+        rebuild: BTreeSet<String>,
+        touched: &mut BTreeSet<ClauseId>,
+    ) -> Result<(), String> {
+        match &mut self.rebuilds {
+            Some(later) => later.extend(rebuild),
+            None => {
+                for c in rebuild {
+                    touched.extend(self.rebuild(&c)?);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Search a construction's programs again from all its determinations, in record order, after
@@ -2385,6 +2442,38 @@ impl SystemOne {
                             },
                         },
                     });
+                }
+            }
+        }
+        // By its fixing: the first listing read on the fixing its group's recorded values
+        // reproduce. Two listings on one series, window, rounding and instant pay on one number,
+        // whatever their constructions; the fixing is induced, so the join is credal, counted
+        // on the trials this listing's term was held to.
+        if let Some((fixing, pairs)) = self.observed.own_fixing(claim) {
+            let anchor = self.fixed_on.entry(fixing).or_insert_with(|| claim.clone()).clone();
+            if anchor != *claim && pairs > 0 {
+                if let Some(a) = self.listings.get(&anchor) {
+                    let left = a.read.coords(&a.written)?.first().ok_or("an anchor with no observation")?.clone();
+                    let listed = self.listings.get(claim).ok_or("a listing just read")?;
+                    if left != observation {
+                        edges.push(HyperEdge {
+                            id: id("observation on one fixing"),
+                            stratum: Stratum::NormativeConsequence,
+                            kind: HyperEdgeKind::CoordinateUnify {
+                                left,
+                                right: observation.clone(),
+                                authority: WallAuthority::Inferred {
+                                    reader_version: self.version.clone(),
+                                    kind: format!(
+                                        "listings of {} whose recorded values reproduce one fixing read one observation",
+                                        listed.read.pool
+                                    ),
+                                    pairs,
+                                    disagreements: 0,
+                                },
+                            },
+                        });
+                    }
                 }
             }
         }
