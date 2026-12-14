@@ -11,7 +11,7 @@ use exact::instant::UtcInstant;
 use exact::num::{Int, Mag, Part, PosMag, PosQ, Sign, Q};
 use exact::schema::{ParamValue, Side};
 use serde_json::{json, Value};
-use exact::funding::{binary_order_debit, linear_order_bounds, quote_buy_order_bounds, OrderSpec};
+use exact::funding::{binary_order_debit, quote_buy_order_bounds, OrderSpec};
 use exact::opt::Opt;
 use view::{EndpointDecision, OrderIntent, View};
 
@@ -1280,38 +1280,32 @@ pub fn recompute_wire_order_bounds_at(
                 if terms.short_unbounded && matches!(wire.side, Side::Sell) {
                     return Err("unbounded_short_derivative");
                 }
-                let cs_pos = match &terms.contract_size {
-                    Q::Of {
-                        sign: Sign::Pos,
-                        size,
-                    } => size,
-                    Q::Zero
-                    | Q::Of {
-                        sign: Sign::Neg, ..
-                    } => {
-                        return Err("invalid_order_body_bounds");
-                    }
-                };
-                let effective_qty = qty.mul(&terms.contract_size);
-                let effective_least_fill = terms.least_fill.times(cs_pos);
+                let on_grid = terms.tick_at(&limit_price).is_some_and(|tick| {
+                    exact::amount::Rounding::Up.apply(&tick, &limit_price) == limit_price
+                });
+                if !on_grid {
+                    return Err("off_grid_limit");
+                }
+                // A sale states its highest fill price, and the boundary holds it to that.
                 let max_px = match max_fill_price {
                     Some(value) => Opt::Some { value },
+                    None if matches!(wire.side, Side::Sell) => {
+                        return Err("invalid_order_body_bounds");
+                    }
                     None => Opt::None,
                 };
-                match linear_order_bounds(
-                    wire.side,
-                    &effective_qty,
-                    &effective_least_fill,
-                    &limit_price,
-                    &max_px,
-                    false,
-                    &Opt::None,
-                    &schedules,
-                    &terms.balance_grid,
-                ) {
-                    Opt::Some { value } => Ok((value.worst_debit, value.worst_loss)),
-                    Opt::None => Err("invalid_order_body_bounds"),
-                }
+                // The desk's law: the order counts the listing's contracts, and each delivers
+                // contract_size units of base, so a per-contract fee is charged per contract.
+                let Opt::Some { value: reserve } =
+                    terms.spot_reserve(wire.side, &qty, &limit_price, &schedules, &max_px)
+                else {
+                    return Err("invalid_order_body_bounds");
+                };
+                // Funding is checked in the quote asset alone, so the base a sale delivers is
+                // held there at its limit.
+                let delivered = Rounding::Up.apply(&terms.balance_grid, &reserve.base.mul(&limit_price));
+                let debit = delivered.add(&reserve.quote);
+                Ok((debit.clone(), debit))
             }
         }
     }

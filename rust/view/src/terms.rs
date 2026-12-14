@@ -1388,6 +1388,37 @@ impl ResolvedVenueTerms {
             exact::funding::spot_fill_fee(schedule, lots, &self.contract_size, price)
         }
     }
+
+    /// What a paid-in-full order on this listing holds from the moment it is sent, by
+    /// `exact::funding::spot`'s law (refined in lean/SemArb/Realization/Spot.lean): the order
+    /// counts the listing's contracts, each contract delivers `contract_size` units of base, a
+    /// per-contract fee is charged on contracts and a notional one on the units delivered, and
+    /// every least fill rounds up onto the balance grid. The order boundary and the desk both
+    /// price an order by it.
+    pub fn spot_reserve(
+        &self,
+        side: exact::schema::Side,
+        quantity: &Q,
+        limit: &Q,
+        schedules: &[FeeSchedule],
+        max_fill_price: &Opt<Q>,
+    ) -> Opt<exact::funding::SpotReserve> {
+        let order = exact::funding::OrderSpec {
+            side,
+            quantity: quantity.clone(),
+            limit: limit.clone(),
+            least_fill: self.least_fill.clone(),
+            price_tick: self.price_tick.clone(),
+        };
+        exact::funding::spot_reserve(
+            &order,
+            &self.contract_size,
+            schedules,
+            &self.balance_grid,
+            max_fill_price,
+            false,
+        )
+    }
 }
 
 /// Convert a nanosecond Unix UTC timestamp (`u64`) into an exact `UtcInstant`.
