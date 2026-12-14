@@ -3931,7 +3931,6 @@ version = "0.0.0"
 dependencies = [
  "burn",
  "exact",
- "libm",
  "reading",
  "sha2 0.10.9",
  "view",

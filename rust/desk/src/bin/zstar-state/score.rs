@@ -26,6 +26,11 @@ pub struct Score {
     sum_absolute_error: f64,
     sum_negative_log_density: f64,
     within_one_sigma: u64,
+    df_count: u64,
+    df_sum: f64,
+    df_min: Option<f64>,
+    df_max: Option<f64>,
+    heavy_tail_count: u64,
     market: Pair,
     bounded_mean: Pair,
     bounded_n: u64,
@@ -37,23 +42,46 @@ pub struct Score {
 }
 #[derive(Default, Serialize)]
 pub struct Report {
+    pub inspect_only: bool,
+    pub backward_passes: u64,
+    pub differentiated: u64,
+    pub peak_active: usize,
+    pub unpriced: BTreeMap<String, u64>,
+    pub distinct_observations_per_batch: u64,
+    pub source_uses: u64,
+    pub source_encodings: u64,
+    pub tokens: u64,
+    pub wall_ns: u128,
+    pub evidence_ns: u64,
+    pub fold_ns: u128,
+    pub history_ns: u128,
+    pub panel_ns: u128,
+    pub backward_and_forward_ns: u128,
+    pub gpu_wait_ns: u128,
     pub first_seq: Option<u64>,
     pub timing: serde_json::Value,
     pub changes: u64,
     pub last_seq: Option<u64>,
     pub training_examples: u64,
-    pub reader_steps: u64,
+    pub reader_gradient_batches: u64,
+    pub economic_decisions: u64,
     pub steps: u64,
     pub parameters: usize,
     pub training_loss_last: Option<f32>,
+    pub grad_norm_last: Option<f32>,
+    pub grad_norm_max: f32,
+    pub learned_timescales_s: Vec<f32>,
+    pub learned_tail_df: Vec<f32>,
     pub trained_through: Option<u64>,
     pub checkpoint_sha256: Option<[u8; 32]>,
     pub prefix_sha256: Option<[u8; 32]>,
+    pub prior_sha256: Option<[u8; 32]>,
     pub issued_to_file: u64,
     pub predictions: u64,
     pub censored: u64,
     pub gaps: u64,
     pub decode_errors: u64,
+    pub errors_by_channel: BTreeMap<String, u64>,
     pub incomplete_sources: u64,
     pub stale_book_updates: u64,
     pub overlap_with_training: u64,
@@ -131,12 +159,45 @@ impl Report {
             for (i, mass) in probs.iter().enumerate() {
                 s.fill_brier += (f64::from(*mass) - f64::from(i == class)).powi(2);
             }
-        } else {
+        } else if q.bounded().is_none() {
+            // Exact proper Student-t(nu) negative log-density over all nu > 0 using the
+            // model's own predicted degrees of freedom and scale parameter sigma.
+            let nu = f64::from(p.df.ok_or("continuous estimate missing degrees of freedom")?);
             let sigma = f64::from(p.deviation);
+            if !nu.is_finite() || nu <= 0.0 || !sigma.is_finite() || sigma <= 0.0 {
+                return Err("invalid Student-t parameters".into());
+            }
+            let z = err / sigma;
+            let norm_const = ln_gamma_f64(0.5 * nu) - ln_gamma_f64(0.5 * (nu + 1.0))
+                + 0.5 * (std::f64::consts::PI * nu).ln();
             s.sum_negative_log_density +=
-                sigma.ln() + 0.5 * ((err / sigma).powi(2) + std::f64::consts::TAU.ln());
+                norm_const + sigma.ln() + 0.5 * (nu + 1.0) * (z * z / nu).ln_1p();
             s.within_one_sigma += u64::from(err.abs() <= sigma);
+            s.df_count += 1;
+            s.df_sum += nu;
+            s.df_min = Some(match s.df_min {
+                Some(v) => v.min(nu),
+                None => nu,
+            });
+            s.df_max = Some(match s.df_max {
+                Some(v) => v.max(nu),
+                None => nu,
+            });
+            // classified(objective_output): Student-t(nu) variance diverges iff nu <= 2
+            s.heavy_tail_count += u64::from(nu <= 2.0);
         }
         Ok(())
     }
+}
+
+fn ln_gamma_f64(x: f64) -> f64 {
+    let z = x + 3.0;
+    let inv = 1.0 / z;
+    let inv2 = inv * inv;
+    let inv3 = inv2 * inv;
+    let inv5 = inv3 * inv2;
+    let stirling = (z - 0.5) * z.ln() - z + 0.5 * std::f64::consts::TAU.ln() + inv / 12.0
+        - inv3 / 360.0
+        + inv5 / 1260.0;
+    stirling - x.ln() - (x + 1.0).ln() - (x + 2.0).ln()
 }

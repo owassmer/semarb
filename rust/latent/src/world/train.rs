@@ -2,7 +2,7 @@ use super::{
     network::{floats, World},
     value, Estimate, History, Lineage, Measure, Native, Observation, Processor, Query, Target,
 };
-use crate::number::float_of_usize;
+use crate::number::{float_of_usize, index_of};
 use burn::{
     module::Module,
     optim::{AdamConfig, GradientsParams, ModuleOptimizer},
@@ -13,8 +13,59 @@ use burn::{
     },
 };
 use exact::num::Cmp;
-use reading::governance::Reader;
-use std::{path::Path, sync::Arc};
+use reading::governance::{supervision, Reader};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::{Arc, Mutex},
+};
+
+/// Differentiable `ln Gamma(x)` for all `x > 0` via the exact +3 recurrence
+/// `ln Gamma(x) = ln Gamma(x+3) - ln(x) - ln(x+1) - ln(x+2)` and 3-term Stirling series
+/// (`z = x + 3 > 3`, max error `< 3e-7`, matching `f32` precision over all `nu > 0`).
+pub(super) fn ln_gamma_pos(x: Tensor<2>) -> Tensor<2> {
+    let z = x.clone().add_scalar(3.0);
+    let inv = z.clone().recip();
+    let inv2 = inv.clone().mul(inv.clone());
+    let inv3 = inv2.clone().mul(inv.clone());
+    let inv5 = inv3.clone().mul(inv2);
+    let stirling = z
+        .clone()
+        .sub_scalar(0.5)
+        .mul(z.clone().log())
+        .sub(z)
+        .add_scalar(0.5 * std::f32::consts::TAU.ln())
+        .add(inv.mul_scalar(1.0 / 12.0))
+        .sub(inv3.mul_scalar(1.0 / 360.0))
+        .add(inv5.mul_scalar(1.0 / 1260.0));
+    stirling
+        .sub(x.clone().log())
+        .sub(x.clone().add_scalar(1.0).log())
+        .sub(x.add_scalar(2.0).log())
+}
+
+/// Exact Student-t negative log-density for arbitrary positive degrees of freedom `nu > 0`.
+pub(super) fn student_t_nll(
+    mu: Tensor<2>,
+    log_sigma: Tensor<2>,
+    nu: Tensor<2>,
+    truth: Tensor<2>,
+) -> Tensor<2> {
+    let half_nu = nu.clone().mul_scalar(0.5);
+    let half_nu_p1 = half_nu.clone().add_scalar(0.5);
+    let norm_const = ln_gamma_pos(half_nu)
+        .sub(ln_gamma_pos(half_nu_p1.clone()))
+        .add(
+            nu.clone()
+                .mul_scalar(std::f32::consts::PI)
+                .log()
+                .mul_scalar(0.5),
+        );
+    let z = (mu - truth) / log_sigma.clone().exp();
+    norm_const
+        .add(log_sigma)
+        .add(half_nu_p1.mul(z.square().div(nu).log1p()))
+}
 
 pub struct Example {
     pub usable: u64,
@@ -23,18 +74,21 @@ pub struct Example {
 #[derive(Debug)]
 pub struct TrainingStats {
     pub loss: f32,
+    pub grad_norm: f32,
     pub steps: u64,
     pub examples: usize,
     pub parameters: usize,
     pub reader_updated: bool,
+    pub decision_count: usize,
 }
+type CachedState = Option<(std::sync::Weak<Observation>, Tensor<2>)>;
 pub struct Trainer {
     pub(super) net: World,
     pub(super) opt: ModuleOptimizer,
     pub processor: Processor,
     pub(super) lineage: Lineage,
     pub(super) device: Device,
-    cached: std::cell::RefCell<Option<(std::sync::Weak<Observation>, Tensor<2>)>>,
+    cached: Mutex<CachedState>,
 }
 impl Trainer {
     pub fn new(
@@ -52,14 +106,23 @@ impl Trainer {
             processor,
             lineage,
             device,
-            cached: std::cell::RefCell::new(None),
+            cached: Mutex::new(None),
         })
     }
     pub fn lineage(&self) -> &Lineage {
         &self.lineage
     }
-    pub fn history(&self) -> History {
-        History::default()
+    pub fn set_prior(&mut self, digest: Option<[u8; 32]>) {
+        self.lineage.prior = digest;
+    }
+    pub fn decay_rates(&self) -> Result<Vec<f32>, String> {
+        self.net.decay_rates()
+    }
+    pub fn tail_df_base(&self) -> Result<Vec<f32>, String> {
+        self.net.tail_df_base()
+    }
+    pub fn history(&self) -> Result<History, String> {
+        History::with_rates(self.decay_rates()?)
     }
     fn validate_cut(&self, cut: u64) -> Result<(), String> {
         if self.lineage.through.is_none_or(|trained| trained >= cut) {
@@ -76,7 +139,10 @@ impl Trainer {
         // Cache only an inference value for this exact immutable observation;
         // neither gradient propagation nor an optimizer step uses the cache.
         let prepared = if queries.iter().all(|q| Arc::ptr_eq(first, &q.observation)) {
-            let mut cache = self.cached.borrow_mut();
+            let mut cache = match self.cached.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
             let id = Arc::downgrade(first);
             if cache.as_ref().is_none_or(|(key, _)| !key.ptr_eq(&id)) {
                 *cache = Some((id, model.state(&[first])?));
@@ -118,28 +184,98 @@ impl Trainer {
         examples: &[Example],
         rate: f64,
     ) -> Result<TrainingStats, String> {
-        if examples.is_empty()
-            || self.lineage.through.is_some_and(|prev| prev > through)
-            || rate <= 0.
-            || !rate.is_finite()
-        {
+        self.fit_joint(through, examples, rate, None)
+    }
+
+    /// Learn from the same public prefix in a single backward pass and
+    /// optimizer step. Never treat a missing semantic label as a negative.
+    pub fn fit_joint(
+        &mut self,
+        through: u64,
+        examples: &[Example],
+        rate: f64,
+        semantics: Option<(&str, &supervision::Batch)>,
+    ) -> Result<TrainingStats, String> {
+        if rate <= 0. || !rate.is_finite() {
             return Err("invalid training step".into());
+        }
+        if !examples.iter().any(|e|matches!(&e.target,Target::Decision(d) if d.identified()&&d.compatible.contains(&false))){return Err("no identified policy comparison against hold; inspect without updating".into())}
+        let (stats, gradients) = self.differentiate(through, examples, semantics)?;
+        match self.cached.get_mut() {
+            Ok(slot) => {
+                slot.take();
+            }
+            Err(poisoned) => {
+                poisoned.into_inner().take();
+            }
+        }
+        self.net = self.opt.step(rate, self.net.clone(), gradients);
+        self.lineage.steps += 1;
+        self.lineage.through = Some(through);
+        Ok(TrainingStats {
+            steps: self.lineage.steps,
+            ..stats
+        })
+    }
+    /// Evaluate the identical loss and backward pass, then drop the gradients.
+    /// No optimizer or checkpoint mutation is possible through this borrow.
+    pub fn inspect_joint(
+        &self,
+        through: u64,
+        examples: &[Example],
+        tape: &str,
+        semantics: &supervision::Batch,
+    ) -> Result<TrainingStats, String> {
+        self.differentiate(through, examples, Some((tape, semantics)))
+            .map(|(stats, _)| stats)
+    }
+    pub fn inspect(&self, through: u64, examples: &[Example]) -> Result<TrainingStats, String> {
+        self.differentiate(through, examples, None)
+            .map(|(stats, _)| stats)
+    }
+    fn differentiate(
+        &self,
+        through: u64,
+        examples: &[Example],
+        semantics: Option<(&str, &supervision::Batch)>,
+    ) -> Result<(TrainingStats, GradientsParams), String> {
+        if self.lineage.through.is_some_and(|prev| prev > through) {
+            return Err("training cut regression".into());
+        }
+        if let Some((tape, batch)) = semantics {
+            if tape != batch.tape()
+                || batch.through() != through
+                || batch
+                    .tokenizer()
+                    .is_some_and(|digest| digest != self.lineage.tokenizer)
+            {
+                return Err("semantic evidence outside the training prefix".into());
+            }
         }
         let mut queries = Vec::new();
         let mut values = Vec::new();
         let mut fill = Vec::new();
         let mut groups = std::collections::HashMap::new();
         let mut native = Vec::new();
+        let mut decisions = std::collections::BTreeMap::new();
         for ex in examples {
             if ex.usable > through || ex.usable <= ex.target.cut()? {
                 return Err("label outside causal training window".into());
             }
             match &ex.target {
+                Target::Decision(row) => {
+                    if row.observed_through > ex.usable || decisions.insert(row.menu, row).is_some()
+                    {
+                        return Err("future revelation or duplicate economic decision".into());
+                    }
+                }
                 Target::Native { domain, compatible } => {
                     if compatible.len() != domain.outcomes.len() || !compatible.contains(&true) {
                         return Err("inconsistent settlement revelation".into());
                     }
-                    native.push((domain, compatible));
+                    if compatible.contains(&false) {
+                        native.push((domain, compatible));
+                    }
                 }
                 Target::Scalar { query, value: y } => {
                     if query.measure == Measure::Fill {
@@ -183,24 +319,100 @@ impl Trainer {
                 }
             }
         }
+        // Encode every distinct observation across queries, native outcomes and
+        // economic decisions in ONE pass (one batched Reader forward per step).
+        let mut owners = BTreeMap::<*const Observation, usize>::new();
+        let mut unique = Vec::<&Observation>::new();
+        fn register<'a>(
+            owners: &mut BTreeMap<*const Observation, usize>,
+            unique: &mut Vec<&'a Observation>,
+            obs: &'a Arc<Observation>,
+        ) -> i64 {
+            let slot = *owners.entry(Arc::as_ptr(obs)).or_insert_with(|| {
+                unique.push(obs.as_ref());
+                unique.len() - 1
+            });
+            index_of(slot)
+        }
+        let query_indices: Vec<i64> = queries
+            .iter()
+            .map(|q| register(&mut owners, &mut unique, &q.observation))
+            .collect();
+        let native_indices: Vec<Vec<i64>> = native
+            .iter()
+            .map(|(domain, _)| {
+                domain
+                    .scope
+                    .iter()
+                    .map(|obs| register(&mut owners, &mut unique, obs))
+                    .collect()
+            })
+            .collect();
+        let decision_rows: Vec<&Arc<super::decision::Comparison>> = decisions
+            .values()
+            .copied()
+            .filter(|d| d.compatible.contains(&false))
+            .collect();
+        let decision_indices: Vec<Vec<i64>> = decision_rows
+            .iter()
+            .map(|d| {
+                d.domain()
+                    .scope
+                    .iter()
+                    .map(|obs| register(&mut owners, &mut unique, obs))
+                    .collect()
+            })
+            .collect();
+        let all_states = if unique.is_empty() {
+            None
+        } else {
+            Some(self.net.state(&unique)?)
+        };
+        let gather = |indices: Vec<i64>| -> Result<Tensor<2>, String> {
+            let states = all_states
+                .as_ref()
+                .ok_or("missing minibatch state tensor")?;
+            let len = indices.len();
+            Ok(states.clone().select(
+                0,
+                Tensor::<1, Int>::from_data(TensorData::new(indices, [len]), &self.device),
+            ))
+        };
+
         // Sum first, then normalize by observed counts. Missing and censored labels
         // never enter the batch; multiple possible grades are a single observation.
         let mut terms = Vec::new();
         if !queries.is_empty() {
             let n = queries.len();
-            let output = self.net.forward(&queries, None)?;
+            let z_queries = gather(query_indices)?;
+            let output = self.net.forward_raw(&queries, z_queries)?;
             let mut task = Vec::new();
             for q in &queries {
                 let t = std::mem::discriminant(&q.measure);
-                task.push(t);
-                *groups.entry(t).or_insert(0usize) += 1;
+                // One observation at one cut and delay has many action
+                // siblings. Each family gets one unit of mass; finer price
+                // grids do not promote the shared observation to more trials.
+                let scope = (
+                    q.observation.cut,
+                    &q.observation.origin,
+                    &q.observation.listing,
+                    q.horizon_ns,
+                    q.action.as_ref().map(|a| a.basis),
+                );
+                *groups
+                    .entry(t)
+                    .or_insert_with(std::collections::BTreeMap::new)
+                    .entry(scope)
+                    .or_insert(0usize) += 1;
+                task.push((t, scope));
             }
             let mut scalar = vec![0.; n];
             let mut bounded = vec![0.; n];
             let mut partial = vec![0.; n];
             let mut bins = vec![0.; 3 * n];
-            for (i, k) in task.iter().enumerate() {
-                let weight = 1. / float_of_usize(groups[k]);
+            for (i, (k, scope)) in task.iter().enumerate() {
+                let family = &groups[k];
+                let weight = 1. / float_of_usize(family.len()) / float_of_usize(family[scope]);
                 if let Some(j) = fill[i] {
                     bins[3 * i + j] = weight;
                     if j == 1 {
@@ -217,59 +429,197 @@ impl Trainer {
                 |x: Vec<f32>| Tensor::<2>::from_data(TensorData::new(x, [n, 1]), &self.device);
             let truth = column(values);
             let scale = output.clone().narrow(1, 1, 1);
+            // Continuous targets use exact proper Student-t(nu) NLL with learned
+            // degrees of freedom nu > 0 (no finite-variance floor). Bounded settlement
+            // awards in [0, 1] use exact numerically stable Bernoulli log-loss on logits.
             let mask = column(bounded);
-            let mean = output.clone().narrow(1, 0, 1) * (mask.clone().neg().add_scalar(1.))
-                + output.clone().narrow(1, 6, 1) * mask;
-            let z = (mean - truth.clone()) / scale.clone().exp();
-            let density = (z.square().mul_scalar(0.5) + scale) * column(scalar);
+            let nu = output.clone().narrow(1, 7, 1);
+            let t_nll = student_t_nll(output.clone().narrow(1, 0, 1), scale, nu, truth.clone());
+            let odds = output.clone().narrow(1, 6, 1);
+            let bce = odds.clone().clamp_min(0.) - truth.clone() * odds.clone()
+                + odds.abs().neg().exp().log1p();
+            let density = (t_nll * mask.clone().neg().add_scalar(1.) + bce * mask) * column(scalar);
             let class = log_softmax(output.clone().narrow(1, 2, 3), 1)
                 * Tensor::<2>::from_data(TensorData::new(bins, [n, 3]), &self.device);
             let fraction = (output.narrow(1, 5, 1) - truth).square() * column(partial);
             terms.push(density.sum() - class.sum() + fraction.sum());
         }
-        let count = groups.len() + usize::from(!native.is_empty());
+        let mut observed = queries.len() + native.len();
+        let mut count = groups.len() + usize::from(!native.is_empty());
         let native_n = float_of_usize(native.len());
-        for (domain, mask) in native {
-            let scores = self.net.scores(domain)?;
-            let excluded = Tensor::<2, Bool>::from_data(
-                TensorData::new(mask.iter().map(|b| !*b).collect(), [1, mask.len()]),
-                &self.device,
-            );
-            let lp = log_softmax(scores, 1).mask_fill(excluded, f32::NEG_INFINITY);
-            let peak = lp.clone().max_dim(1);
-            terms.push(
-                ((lp - peak.clone()).exp().sum_dim(1).log() + peak)
-                    .sum()
-                    .div_scalar(-native_n),
-            );
+        for ((domain, mask), indices) in native.into_iter().zip(native_indices) {
+            let z_scope = gather(indices)?;
+            let scores = self
+                .net
+                .scores_with_states(domain, z_scope)?
+                .reshape([mask.len()]);
+            if let Some(loss) = supervision::event_loss(scores, mask)? {
+                terms.push(loss.div_scalar(native_n));
+            }
+        }
+        let mut economic = Vec::new();
+        let mut coarsened = Vec::new();
+        for (decision, indices) in decision_rows.into_iter().zip(decision_indices) {
+            let z_scope = gather(indices)?;
+            let logits = self.net.scores_with_states(decision.domain(), z_scope)?;
+            if let Some(s) = decision.score(logits.clone())? {
+                economic.push(s)
+            }
+            if let Some(nll) = supervision::event_loss(
+                logits.reshape([decision.compatible.len()]),
+                &decision.compatible,
+            )? {
+                coarsened.push(nll);
+                observed += 1;
+            }
+        }
+        // The coarsened likelihood constrains the law even if no economic
+        // contrast is identified. It never labels an unseen fill as a miss.
+        let decision_count = economic.len();
+        for scores in [economic, coarsened] {
+            if !scores.is_empty() {
+                terms.push(Tensor::cat(scores, 0).mean());
+                count += 1;
+            }
+        }
+        if let Some((_, batch)) = semantics {
+            for task in self.net.reader.supervise(batch)?.into_values() {
+                if task.observed == 0 {
+                    continue;
+                }
+                terms.push(task.sum.div_scalar(float_of_usize(task.observed)));
+                count += 1;
+                observed += task.observed;
+            }
+        }
+        if terms.is_empty() {
+            return Err("no observed training event".into());
         }
         let loss = Tensor::cat(terms, 0)
             .sum()
             .div_scalar(float_of_usize(count));
         let loss_value = floats(loss.clone())?[0];
         let gradients = GradientsParams::from_grads(loss.backward(), &self.net);
-        struct Tracked<'a>(&'a GradientsParams, bool);
+        struct Tracked<'a> {
+            grads: &'a GradientsParams,
+            seen: bool,
+            sq_sum: Option<Tensor<1>>,
+        }
         impl burn::module::ModuleVisitor for Tracked<'_> {
             fn visit_float<const D: usize>(&mut self, p: &burn::module::Param<Tensor<D>>) {
-                self.1 |= self.0.get::<D>(p.id).is_some();
+                if let Some(g) = self.grads.get::<D>(p.id) {
+                    self.seen = true;
+                    let s = g.square().sum();
+                    self.sq_sum = Some(match self.sq_sum.take() {
+                        Some(acc) => acc + s,
+                        None => s,
+                    });
+                }
             }
         }
-        let mut visitor = Tracked(&gradients, false);
-        self.net.reader.visit(&mut visitor);
-        let reader_updated = visitor.1;
-        if gradients.is_empty() {
+        let mut reader_check = Tracked {
+            grads: &gradients,
+            seen: false,
+            sq_sum: None,
+        };
+        self.net.reader.visit(&mut reader_check);
+        let reader_updated = reader_check.seen;
+        let mut norm_check = Tracked {
+            grads: &gradients,
+            seen: false,
+            sq_sum: None,
+        };
+        self.net.visit(&mut norm_check);
+        if gradients.is_empty() || !norm_check.seen {
             return Err("detached objective".into());
         }
-        self.cached.get_mut().take();
-        self.net = self.opt.step(rate, self.net.clone(), gradients);
-        self.lineage.steps += 1;
-        self.lineage.through = Some(through);
-        Ok(TrainingStats {
-            loss: loss_value,
-            steps: self.lineage.steps,
-            examples: examples.len(),
-            parameters: self.net.num_params(),
-            reader_updated,
-        })
+        let grad_norm = match norm_check.sq_sum {
+            Some(sq) => floats(sq.sqrt())?[0],
+            None => 0.,
+        };
+        Ok((
+            TrainingStats {
+                loss: loss_value,
+                grad_norm,
+                steps: self.lineage.steps,
+                examples: observed,
+                decision_count,
+                parameters: self.net.num_params(),
+                reader_updated,
+            },
+            gradients,
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Differentiable `ln_gamma_pos` and `student_t_nll` must match exact analytical values
+    /// and finite-difference gradients across both infinite-variance (`nu <= 2`) and finite-variance
+    /// regimes (`nu > 2`).
+    #[test]
+    fn student_t_nll_and_ln_gamma_match_exact_values_and_gradients() {
+        let d = Device::flex().autodiff();
+        // Exact checks: Gamma(0.5)=sqrt(pi), Gamma(1)=1, Gamma(2)=1, Gamma(2.5)=3*sqrt(pi)/4, Gamma(5)=24.
+        let xs = [0.5f32, 1.0, 2.0, 2.5, 5.0];
+        let expected = [
+            std::f32::consts::PI.sqrt().ln(),
+            0.0,
+            0.0,
+            (0.75 * std::f32::consts::PI.sqrt()).ln(),
+            24.0f32.ln(),
+        ];
+        let got = floats(ln_gamma_pos(Tensor::from_data(
+            TensorData::new(xs.to_vec(), [xs.len(), 1]),
+            &d,
+        )))
+        .expect("ln_gamma");
+        for ((x, g), e) in xs.iter().zip(&got).zip(&expected) {
+            assert!((g - e).abs() < 1e-5, "x={x}: got {g}, expected {e}");
+        }
+
+        // Exact Student-t(nu=1, Cauchy) NLL at z=2, sigma=1: ln(pi) + ln(1 + 4) = ln(5*pi).
+        let nll_cauchy = floats(student_t_nll(
+            Tensor::from_data(TensorData::new(vec![0.0f32], [1, 1]), &d),
+            Tensor::from_data(TensorData::new(vec![0.0f32], [1, 1]), &d),
+            Tensor::from_data(TensorData::new(vec![1.0f32], [1, 1]), &d),
+            Tensor::from_data(TensorData::new(vec![2.0f32], [1, 1]), &d),
+        ))
+        .expect("cauchy")[0];
+        assert!(
+            (nll_cauchy - (5.0 * std::f32::consts::PI).ln()).abs() < 1e-5,
+            "cauchy nll mismatch: {nll_cauchy}"
+        );
+
+        // Verify analytical gradient d(NLL)/d(nu) at both nu=0.8 (infinite variance) and nu=5.0.
+        for nu_val in [0.8f32, 5.0f32] {
+            let nu_t =
+                Tensor::<2>::from_data(TensorData::new(vec![nu_val], [1, 1]), &d).require_grad();
+            let loss = student_t_nll(
+                Tensor::from_data(TensorData::new(vec![0.2f32], [1, 1]), &d),
+                Tensor::from_data(TensorData::new(vec![-0.3f32], [1, 1]), &d),
+                nu_t.clone(),
+                Tensor::from_data(TensorData::new(vec![3.5f32], [1, 1]), &d),
+            );
+            let grads = loss.backward();
+            let analytic = floats(nu_t.grad(&grads).expect("nu grad")).expect("vec")[0];
+            let eps = 1e-3f32;
+            let eval = |v: f32| {
+                floats(student_t_nll(
+                    Tensor::from_data(TensorData::new(vec![0.2f32], [1, 1]), &d),
+                    Tensor::from_data(TensorData::new(vec![-0.3f32], [1, 1]), &d),
+                    Tensor::from_data(TensorData::new(vec![v], [1, 1]), &d),
+                    Tensor::from_data(TensorData::new(vec![3.5f32], [1, 1]), &d),
+                ))
+                .expect("eval")[0]
+            };
+            let fd = (eval(nu_val + eps) - eval(nu_val - eps)) / (2.0 * eps);
+            assert!(
+                (analytic - fd).abs() < 1e-3,
+                "nu={nu_val}: analytic={analytic}, fd={fd}"
+            );
+        }
     }
 }

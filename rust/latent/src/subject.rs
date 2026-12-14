@@ -13,12 +13,6 @@
 use exact::name::{Agreement, Party, Quantity, Scoped, Source};
 use view::Event;
 
-pub(crate) fn quantity_key(quantity: &Quantity) -> Vec<u8> {
-    let mut out = Vec::new();
-    put_scoped(&mut out, quantity.id());
-    out
-}
-
 /// One subject whose filter the latent state maintains.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Subject {
@@ -94,10 +88,6 @@ impl Subject {
         }
     }
 
-    pub(crate) fn is_world(&self) -> bool {
-        !matches!(self, Subject::Intervention(_))
-    }
-
     /// Storage key (length-prefixed tag + components). Never passed to model weights.
     pub(crate) fn key(&self) -> Vec<u8> {
         let mut out = Vec::new();
@@ -123,24 +113,14 @@ impl Subject {
         }
         out
     }
-
-    pub(crate) fn name_bytes(&self) -> usize {
-        let of = |s: &Scoped| s.registry().len() + s.code().len();
-        match self {
-            Subject::Agreement(agreement) | Subject::Intervention(agreement) => of(agreement.id()),
-            Subject::Source(source) => of(source.id()),
-            Subject::Reported { party, quantity } => of(party.id()) + of(quantity.id()),
-            Subject::Desk => 0,
-        }
-    }
 }
 
-pub(crate) fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(&bytes.len().to_le_bytes());
     out.extend_from_slice(bytes);
 }
 
-pub(crate) fn put_scoped(out: &mut Vec<u8>, scoped: &Scoped) {
+fn put_scoped(out: &mut Vec<u8>, scoped: &Scoped) {
     put_bytes(out, scoped.registry());
     put_bytes(out, scoped.code());
 }

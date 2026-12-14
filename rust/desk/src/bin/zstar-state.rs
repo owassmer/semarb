@@ -1,6 +1,8 @@
-//! Train and replay the shared state over the canonical receipt stream. This
+//! Train, replay, and live-follow the shared state over the canonical receipt stream. This
 //! binary has no writer, order channel, secret, or account-based predictor.
 use desk::markout as observed;
+#[path = "zstar-state/follow.rs"]
+mod follow;
 #[path = "zstar-state/replay.rs"]
 mod replay;
 #[path = "zstar-state/score.rs"]
@@ -9,11 +11,43 @@ mod score;
 #[path = "zstar-state/tests.rs"]
 mod tests;
 use std::{collections::BTreeMap, path::PathBuf};
+struct PriorOptions {
+    dir: PathBuf,
+    sha256: [u8; 32],
+    before_ns: u64,
+}
+fn parse_prior(fields: &mut BTreeMap<String, String>) -> Result<Option<PriorOptions>, String> {
+    let prior_dir = fields.remove("--prior").map(PathBuf::from);
+    let prior_hex = fields.remove("--prior-sha256");
+    let prior_before = fields.remove("--prior-before-ns");
+    match (prior_dir, prior_hex, prior_before) {
+        (None, None, None) => Ok(None),
+        (Some(dir), Some(hex), Some(before)) => {
+            let digest = exact::schema::Digest::from_lower_hex(hex.as_bytes())
+                .ok_or("invalid --prior-sha256 hex digest")?;
+            let sha256: [u8; 32] = digest
+                .bytes()
+                .try_into()
+                .map_err(|_| "prior digest length")?;
+            let before_ns = before
+                .parse::<u64>()
+                .map_err(|_| "invalid --prior-before-ns")?;
+            Ok(Some(PriorOptions {
+                dir,
+                sha256,
+                before_ns,
+            }))
+        }
+        _ => Err("--prior requires --prior-sha256 and --prior-before-ns together".into()),
+    }
+}
 struct Options {
+    inspect: bool,
     architecture: latent::world::Architecture,
     horizons: Vec<u64>,
     tape: PathBuf,
     reader: PathBuf,
+    prior: Option<PriorOptions>,
     checkpoint: PathBuf,
     report: PathBuf,
     reads: Option<PathBuf>,
@@ -39,7 +73,7 @@ impl Options {
                 Some(x) => x,
                 None => default.into(),
             };
-        let batch = optional(&mut fields, "--batch", "32")
+        let batch = optional(&mut fields, "--batch", "256")
             .parse()
             .map_err(|_| "invalid batch")?;
         let rate: f64 = optional(&mut fields, "--rate", "0.00001")
@@ -49,7 +83,7 @@ impl Options {
             return Err("invalid optimizer settings".into());
         }
         let through = match command.as_str() {
-            "train" => Some(
+            "train" | "preflight" => Some(
                 fields
                     .remove("--train-through")
                     .ok_or("missing --train-through")?
@@ -57,14 +91,14 @@ impl Options {
                     .map_err(|_| "invalid training cut")?,
             ),
             "serve" => None,
-            _ => return Err("expected train or serve".into()),
+            _ => return Err("expected preflight, train or serve".into()),
         };
         let end = fields
             .remove("--score-through")
             .ok_or("missing --score-through")?
             .parse()
             .map_err(|_| "invalid scoring cut")?;
-        if through.is_some_and(|t| t >= end) {
+        if through.is_some_and(|t| t > end || (command != "preflight" && t == end)) {
             return Err("scoring prefix must extend training".into());
         }
         let reads = fields.remove("--reads").map(PathBuf::from);
@@ -72,6 +106,7 @@ impl Options {
         if through.is_none() && (reads.is_none() || resume.is_some()) {
             return Err("serve requires --reads and takes its weights from --checkpoint".into());
         }
+        let prior = parse_prior(&mut fields)?;
         let device = optional(&mut fields, "--device", "flex");
         // Experimental markout clocks (one second through one hour), not
         // a guessed latency or a cutoff for eventual settlement.
@@ -90,11 +125,17 @@ impl Options {
                 .ok_or_else(|| format!("missing {name}"))
         };
         let mut options = Self {
+            inspect: command == "preflight",
             horizons,
             architecture: latent::world::Architecture::default(),
             tape: path("--tape")?,
             reader: path("--reader")?,
-            checkpoint: path("--checkpoint")?,
+            prior,
+            checkpoint: if command == "preflight" {
+                PathBuf::new()
+            } else {
+                path("--checkpoint")?
+            },
             report: path("--report")?,
             reads,
             device,
@@ -108,6 +149,7 @@ impl Options {
             ("--width", &mut options.architecture.width),
             ("--heads", &mut options.architecture.heads),
             ("--layers", &mut options.architecture.blocks),
+            ("--scales", &mut options.architecture.scales),
         ] {
             if let Some(s) = fields.remove(flag) {
                 if options.through.is_none() || options.resume.is_some() {
@@ -117,6 +159,13 @@ impl Options {
             }
         }
         options.architecture.check()?;
+        if options.inspect
+            && (options.resume.is_some() || options.reads.is_some() || options.through != Some(end))
+        {
+            return Err(
+                "preflight must end at its training boundary and cannot issue or resume".into(),
+            );
+        }
         if !fields.is_empty() {
             return Err(format!("unknown arguments: {:?}", fields.keys()));
         }
@@ -125,6 +174,11 @@ impl Options {
 }
 fn execute() -> Result<(), String> {
     let words = std::env::args().skip(1).collect::<Vec<_>>();
+    if let Some((cmd, rest)) = words.split_first() {
+        if cmd == "follow" {
+            return follow::FollowOptions::parse(rest.iter().cloned()).and_then(follow::run);
+        }
+    }
     if let [cmd, tape, through] = words.as_slice() {
         if cmd == "timing" {
             let r = observed::latency::Routes::replay(

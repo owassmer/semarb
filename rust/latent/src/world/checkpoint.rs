@@ -8,7 +8,7 @@ use std::{
     io::{Read, Write},
     path::Path,
 };
-const HEADER: &[u8] = b"semarb world 1\n";
+const HEADER: &[u8] = b"semarb world 3\n";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Lineage {
     pub architecture: super::Architecture,
@@ -18,6 +18,7 @@ pub struct Lineage {
     pub config: [u8; 32],
     pub initial: [u8; 32],
     pub prefix: [u8; 32],
+    pub prior: Option<[u8; 32]>,
 }
 fn hash_file(p: &Path) -> Result<[u8; 32], String> {
     let mut hash = Sha256::new();
@@ -39,6 +40,7 @@ impl Lineage {
             config: hash_file(&reader.join("config.json"))?,
             initial: hash_file(&reader.join("model.safetensors"))?,
             prefix: [0; 32],
+            prior: None,
         })
     }
 }
@@ -99,12 +101,20 @@ impl Trainer {
                 &self.lineage.architecture.width.to_le_bytes(),
                 &self.lineage.architecture.heads.to_le_bytes(),
                 &self.lineage.architecture.blocks.to_le_bytes(),
+                &self.lineage.architecture.scales.to_le_bytes(),
                 &self.lineage.tokenizer,
                 &self.lineage.config,
                 &self.lineage.initial,
                 &prefix,
             ] {
                 write_part(&mut file, &mut h, slice)?;
+            }
+            match self.lineage.prior {
+                Some(digest) => {
+                    write_part(&mut file, &mut h, &[1])?;
+                    write_part(&mut file, &mut h, &digest)?;
+                }
+                None => write_part(&mut file, &mut h, &[0])?,
             }
             write_blob(
                 &mut file,
@@ -147,6 +157,7 @@ impl Trainer {
             width: usize::from_le_bytes(read(&mut f, &mut h)?),
             heads: usize::from_le_bytes(read(&mut f, &mut h)?),
             blocks: usize::from_le_bytes(read(&mut f, &mut h)?),
+            scales: usize::from_le_bytes(read(&mut f, &mut h)?),
         };
         let mut trainer = Self::new(reader, device, architecture)?;
         for expected in [
@@ -161,6 +172,11 @@ impl Trainer {
         trainer.lineage.through = Some(through);
         trainer.lineage.steps = steps;
         trainer.lineage.prefix = read(&mut f, &mut h)?;
+        trainer.lineage.prior = match read::<1>(&mut f, &mut h)?[0] {
+            0 => None,
+            1 => Some(read(&mut f, &mut h)?),
+            _ => return Err("invalid prior marker in checkpoint".into()),
+        };
         let weights = bytes(&mut f, &mut h)?;
         let moments = bytes(&mut f, &mut h)?;
         let digest: [u8; 32] = h.finalize().into();

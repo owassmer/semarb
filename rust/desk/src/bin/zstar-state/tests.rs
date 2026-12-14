@@ -1,4 +1,6 @@
-use super::{replay, Options};
+use super::{follow, replay, Options};
+use intake::{bus::Publisher, Fold as Intake};
+use view::encoding::Encoded as _;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -9,15 +11,56 @@ use tape::{
     clock::Stamp,
     record::{Direction, Record},
     retention::StorageClass,
-    store::{TapeConfig, TapeWriter},
+    store::{TapeConfig, TapeReader, TapeWriter},
 };
 
-// Consecutive publisher listings, each with the subsequent independent notice.
-// No synthesized payout, market price, price path or synthetic clock ordering.
-fn recording(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+// Consecutive publisher listings with cited venue terms and governing documents,
+// each with the subsequent independent settlement notice. No synthesized payout,
+// market price, price path or synthetic clock ordering.
+#[cfg(test)]
+fn recording(path: &Path, with_terms: bool) -> Result<u64, Box<dyn std::error::Error>> {
     let w = TapeWriter::open(path, TapeConfig::unbounded())?;
-    intake::fixture::declare(&w, &["kalshi"]);
     let rows: Vec<Value> = serde_json::from_str(include_str!("btc_pair.json"))?;
+    let first_wall = rows[0]["receipt"]["recorded"].as_u64().unwrap();
+    let mut offset = 0u64;
+    if with_terms {
+        intake::fixture::declare(&w, &["kalshi", "governing-document"]);
+        offset += 2;
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("rows/sources");
+        let bundle = intake::provenance::load_scoped_bundle(&dir, |origin| origin == "kalshi")
+            .map_err(|e| format!("load kalshi terms: {e}"))?;
+        let batch: Vec<_> = bundle
+            .frames
+            .into_iter()
+            .enumerate()
+            .map(|(i, f)| {
+                let t = first_wall - 1000 + u64::try_from(i).unwrap();
+                (
+                    Stamp {
+                        wall_ns: t,
+                        monotonic_ns: t,
+                    },
+                    Record::Frame {
+                        stream_id: 1,
+                        origin: f.origin,
+                        channel: f.channel,
+                        account: String::new(),
+                        direction: Direction::In,
+                        kind: 200,
+                        payload: f.payload,
+                    },
+                    StorageClass::Permanent,
+                )
+            })
+            .collect();
+        offset += u64::try_from(batch.len()).unwrap();
+        w.append_batch_stamped(batch)?;
+    } else {
+        intake::fixture::declare(&w, &["kalshi"]);
+        offset += 1;
+    }
     for row in rows {
         let receipt = &row["receipt"];
         let wall_ns = receipt["recorded"].as_u64().unwrap();
@@ -44,20 +87,23 @@ fn recording(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
         )])?;
     }
     w.close("completed")?;
-    Ok(())
+    Ok(offset)
 }
-fn options(root: &Path, reader: &Path, run: &str) -> Options {
+#[cfg(test)]
+fn options(root: &Path, reader: &Path, run: &str, offset: u64) -> Options {
     Options {
+        inspect: false,
         architecture: latent::world::Architecture::default(),
         horizons: vec![1_000_000_000],
         tape: root.join("tape"),
         reader: reader.into(),
+        prior: None,
         checkpoint: root.join("world.pack"),
         report: root.join(format!("{run}.json")),
         reads: Some(root.join(format!("{run}.reads"))),
         device: "flex".into(),
-        through: (run == "train").then_some(1),
-        end: 3,
+        through: (run == "train").then_some(offset + 1),
+        end: offset + 3,
         batch: 2,
         rate: 0.00001,
         resume: None,
@@ -91,33 +137,259 @@ fn chronology_and_launcher() {
     assert!(args("2", "3").is_ok());
 }
 #[test]
-#[ignore = "needs the original GLiNER checkpoint and several GiB to train it"]
-fn train_reader_and_replay_held_out_notice() -> Result<(), Box<dyn std::error::Error>> {
+#[ignore = "requires the pinned public reader"]
+fn preflight_real_notices_never_updates_or_publishes() -> Result<(), Box<dyn std::error::Error>> {
+    let reader = PathBuf::from(std::env::var("SEMARB_TEST_READER")?);
+    let root = std::env::temp_dir().join(format!("audit-{}", tape::clock::now().monotonic_ns));
+    fs::create_dir(&root)?;
+    let offset = recording(&root.join("tape"), true)?;
+    let mut audit = options(&root, &reader, "audit", offset);
+    audit.inspect = true;
+    audit.through = Some(audit.end);
+    audit.reads = None;
+    replay::run(audit)?;
+    let report: Value = serde_json::from_slice(&fs::read(root.join("audit.json"))?)?;
+    for field in [
+        "steps",
+        "training_examples",
+        "issued_to_file",
+        "decode_errors",
+        "economic_decisions",
+    ] {
+        assert_eq!(report[field], 0, "{field}");
+    }
+    assert_eq!(report["differentiated"], 2);
+    assert_eq!(report["backward_passes"], 1);
+    assert_eq!(report["reader_gradient_batches"], 1);
+    assert!(report["grad_norm_last"].as_f64().unwrap() > 0.0);
+    assert_eq!(
+        report["learned_timescales_s"].as_array().unwrap().len(),
+        latent::world::Architecture::default().scales
+    );
+    assert_eq!(
+        report["learned_tail_df"].as_array().unwrap().len(),
+        latent::world::MEASURES
+    );
+    assert!(report["checkpoint_sha256"].is_null());
+    assert!(!root.join("world.pack").exists());
+    assert!(!root.join("audit.reads").exists());
+    // Adversarial control: missing venue terms must surface as a compiler refusal, never
+    // silently invent a scale from a parameter name or constant 1.0.
+    let uncompiled = root.join("uncompiled");
+    fs::create_dir(&uncompiled)?;
+    let missing_offset = recording(&uncompiled.join("tape"), false)?;
+    let mut missing = options(&uncompiled, &reader, "missing", missing_offset);
+    missing.inspect = true;
+    missing.through = Some(missing.end);
+    missing.reads = None;
+    replay::run(missing)?;
+    let missing_report: Value =
+        serde_json::from_slice(&fs::read(uncompiled.join("missing.json"))?)?;
+    assert_eq!(missing_report["differentiated"], 0);
+    assert!(!missing_report["support_errors"]
+        .as_object()
+        .unwrap()
+        .is_empty());
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+#[test]
+#[ignore = "requires a previously fitted checkpoint from the recorded pair; never trains"]
+fn replay_held_out_notice() -> Result<(), Box<dyn std::error::Error>> {
     let reader = PathBuf::from(std::env::var("SEMARB_TEST_READER")?);
     let root = std::env::temp_dir().join(format!("state-{}", tape::clock::now().monotonic_ns));
     fs::create_dir(&root)?;
-    recording(&root.join("tape"))?;
-    let train = options(&root, &reader, "train");
-    replay::run(train)?;
-    let report: Value = serde_json::from_slice(&fs::read(root.join("train.json"))?)?;
-    assert_eq!(report["reader_steps"], 1);
-    assert_eq!(report["training_examples"], 1);
+    let offset = recording(&root.join("tape"), true)?;
+    let checkpoint = std::env::var("SEMARB_TEST_MODEL")?;
+    fs::copy(checkpoint, root.join("world.pack"))?;
+    replay::run(options(&root, &reader, "first", offset))?;
+    let report: Value = serde_json::from_slice(&fs::read(root.join("first.json"))?)?;
+    assert_eq!(report["steps"], 1);
+    assert_eq!(report["training_examples"], 0);
     assert_eq!(report["decode_errors"], 0);
     assert_eq!(report["test"]["kalshi:listing_fix:0"]["observed"], 1);
-    let original = fs::read(root.join("train.reads"))?;
+    let original = fs::read(root.join("first.reads"))?;
     assert!(!original.is_empty());
     let read: Value = serde_json::from_slice(&original[8..])?;
-    assert_eq!(read["trained_through"], 1);
-    assert_eq!(read["evidence"], 2);
+    assert_eq!(read["trained_through"], offset + 1);
+    assert_eq!(read["evidence"], offset + 2);
     assert!(!read["lineage"].as_array().unwrap().is_empty());
-    replay::run(options(&root, &reader, "serve"))?;
+    replay::run(options(&root, &reader, "serve", offset))?;
     assert_eq!(original, fs::read(root.join("serve.reads"))?);
-    let wrong = options(&root, &reader, "corrupt");
+    let wrong = options(&root, &reader, "corrupt", offset);
     fs::OpenOptions::new()
         .write(true)
         .open(&wrong.checkpoint)?
         .set_len(30)?;
     assert!(replay::run(wrong).is_err());
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+/// The bytes a ring needs to hold every step of the recording at once: each step's bytes and
+/// the chain digest after them, under the ring's record prefix, padded to eight (tape::shm).
+#[cfg(test)]
+fn ring_holding(tape_dir: &Path) -> Result<u64, Box<dyn std::error::Error>> {
+    let mut reader = TapeReader::open(tape_dir)?;
+    let mut publisher = Publisher::new(Intake::with_blob_store(reader.blob_store()));
+    let mut buf = Vec::new();
+    let mut total = 0u64;
+    while let Some(env) = reader.read_next()? {
+        let published = publisher.take(&env)?;
+        buf.clear();
+        published.step.encode(&mut buf);
+        let record = u64::try_from(buf.len())? + 32;
+        total += 16 + record.div_ceil(8) * 8;
+    }
+    // classified(wire_fact): tape::shm RingWriter::create takes at least one page, 4096 bytes
+    Ok(total.max(4096).div_ceil(8) * 8)
+}
+#[test]
+fn follow_options_and_bus_gap_resync_parity() -> Result<(), Box<dyn std::error::Error>> {
+    // CLI validation for `zstar-state follow`.
+    let parsed = follow::FollowOptions::parse(
+        [
+            "--ring",
+            "bus.ring",
+            "--tape",
+            "tape",
+            "--reader",
+            "reader",
+            "--checkpoint",
+            "world.pack",
+            "--reads",
+            "out.reads",
+            "--report",
+            "out.json",
+            "--until",
+            "42",
+        ]
+        .map(String::from)
+        .into_iter(),
+    )?;
+    assert_eq!(parsed.until, Some(42));
+    assert_eq!(parsed.device, "flex");
+    assert!(follow::FollowOptions::parse(
+        ["--ring", "bus.ring", "--prior", "p"]
+            .map(String::from)
+            .into_iter()
+    )
+    .is_err());
+
+    // Real Kalshi provenance + btc_pair recording published through intake::bus::Publisher.
+    let root = std::env::temp_dir().join(format!("follow-{}", tape::clock::now().monotonic_ns));
+    fs::create_dir(&root)?;
+    let tape_dir = root.join("tape");
+    let offset = recording(&tape_dir, true)?;
+    let capacity = ring_holding(&tape_dir)?;
+
+    // Path A: full uninterrupted bus from seq 0 through EOF.
+    let ring_full = root.join("full.ring");
+    let mut reader = TapeReader::open(&tape_dir)?;
+    let mut pub_full = Publisher::new(Intake::with_blob_store(reader.blob_store()));
+    pub_full.ring(&ring_full, capacity, 1, 0)?;
+    let mut expected_chains = Vec::new();
+    let mut total_records = 0u64;
+    while let Some(env) = reader.read_next()? {
+        let published = pub_full.take(&env)?;
+        expected_chains.push((env.seq.0, published.chain));
+        total_records += 1;
+    }
+    let rates = vec![1.0f32, 0.1, 0.01];
+    let mut tracker_full =
+        follow::BusTracker::attach(tape_dir.clone(), &ring_full, rates.clone(), None)?;
+    let mut seen_full = Vec::new();
+    while let Some(applied) = tracker_full.next_step(false)? {
+        seen_full.push((applied.outcome.transition.cut, applied.chain));
+    }
+    assert_eq!(seen_full, expected_chains);
+    assert_eq!(tracker_full.gaps, 0);
+    assert_eq!(tracker_full.resyncs, 0);
+    assert_eq!(tracker_full.view().cut_u64(), total_records);
+    assert_eq!(tracker_full.history_next(), total_records);
+
+    // Path B (gap / resync control): ring retains only steps starting at `offset` (as on a
+    // restarted capture run or lapped ring). BusTracker must rebuild Replica + History from
+    // tape through `offset` and then match Path A's final cut, chain, and resolved listings.
+    let ring_late = root.join("late.ring");
+    let mut reader_late = TapeReader::open(&tape_dir)?;
+    let mut pub_late = Publisher::new(Intake::with_blob_store(reader_late.blob_store()));
+    let mut env_idx = 0u64;
+    while let Some(env) = reader_late.read_next()? {
+        if env_idx == offset {
+            pub_late.ring(&ring_late, capacity, 2, offset)?;
+        }
+        pub_late.take(&env)?;
+        env_idx += 1;
+    }
+    let mut tracker_late = follow::BusTracker::attach(tape_dir.clone(), &ring_late, rates, None)?;
+    assert_eq!(tracker_late.resyncs, 1);
+    let mut seen_late = Vec::new();
+    while let Some(applied) = tracker_late.next_step(false)? {
+        seen_late.push((applied.outcome.transition.cut, applied.chain));
+    }
+    assert_eq!(seen_late, expected_chains[usize::try_from(offset)?..]);
+    assert_eq!(tracker_late.view().cut_u64(), tracker_full.view().cut_u64());
+    assert_eq!(tracker_late.history_next(), tracker_full.history_next());
+    assert_eq!(
+        tracker_late.view().resolved_listings().len(),
+        tracker_full.view().resolved_listings().len()
+    );
+
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+#[test]
+#[ignore = "requires a previously fitted checkpoint from the recorded pair; never trains"]
+fn follow_live_bus_matches_offline_serve() -> Result<(), Box<dyn std::error::Error>> {
+    let reader = PathBuf::from(std::env::var("SEMARB_TEST_READER")?);
+    let checkpoint = PathBuf::from(std::env::var("SEMARB_TEST_MODEL")?);
+    let root = std::env::temp_dir().join(format!("follow-live-{}", tape::clock::now().monotonic_ns));
+    fs::create_dir(&root)?;
+    let tape_dir = root.join("tape");
+    let offset = recording(&tape_dir, true)?;
+    let capacity = ring_holding(&tape_dir)?;
+    fs::copy(&checkpoint, root.join("world.pack"))?;
+
+    // Offline serve baseline.
+    replay::run(options(&root, &reader, "serve", offset))?;
+    let serve_bytes = fs::read(root.join("serve.reads"))?;
+    assert!(!serve_bytes.is_empty());
+    let serve_read: Value = serde_json::from_slice(&serve_bytes[8..])?;
+
+    // Live bus follow over the exact same recording.
+    let ring = root.join("live.ring");
+    let mut tr = TapeReader::open(&tape_dir)?;
+    let mut publisher = Publisher::new(Intake::with_blob_store(tr.blob_store()));
+    publisher.ring(&ring, capacity, 1, 0)?;
+    let mut expected_chain = None;
+    while let Some(env) = tr.read_next()? {
+        let published = publisher.take(&env)?;
+        if env.seq.0 == offset + 2 {
+            expected_chain = Some(published.chain);
+        }
+    }
+    follow::run(follow::FollowOptions {
+        ring,
+        tape: tape_dir,
+        reader,
+        checkpoint: root.join("world.pack"),
+        reads: root.join("follow.reads"),
+        report: root.join("follow.json"),
+        device: "flex".into(),
+        prior: None,
+        until: Some(offset + 3),
+    })?;
+    let follow_bytes = fs::read(root.join("follow.reads"))?;
+    assert!(!follow_bytes.is_empty());
+    let follow_read: Value = serde_json::from_slice(&follow_bytes[8..])?;
+    assert_eq!(follow_read["scope"], serve_read["scope"]);
+    assert_eq!(follow_read["kind"], serve_read["kind"]);
+    assert_eq!(follow_read["evidence"], serve_read["evidence"]);
+    assert_eq!(follow_read["trained_through"], serve_read["trained_through"]);
+    assert_eq!(follow_read["lineage"], serve_read["lineage"]);
+    assert_eq!(follow_read["body"]["mean"], serve_read["body"]["mean"]);
+    assert_eq!(follow_read["body"]["deviation"], serve_read["body"]["deviation"]);
+    assert_eq!(follow_read["chain"], serde_json::json!(expected_chain.unwrap()));
     fs::remove_dir_all(root)?;
     Ok(())
 }

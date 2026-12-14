@@ -235,14 +235,37 @@ impl Reader {
     /// can be in different layers, documents, or windows. Score each edge
     /// once and each legal joint assignment once, in canonical order.
     pub fn supervise(&self, batch: &Batch) -> Result<Losses, String> {
-        let mut pages = BTreeMap::<Site, Tensor<2>>::new();
-        let mut mentions = BTreeMap::<Site, Tensor<2>>::new();
-        let mut edges = BTreeMap::<(Site, Site), Tensor<1>>::new();
-        let mut losses = Losses::new();
+        let mut needed_pages = BTreeSet::<Site>::new();
         for choice in batch.choices.values() {
             if choice.compatible.is_empty() {
                 return Err("contradictory choice evidence".into());
             }
+            if choice.compatible == choice.alternatives {
+                continue;
+            }
+            for a in &choice.alternatives {
+                for (&from, &to) in a {
+                    needed_pages.insert(batch.mentions[&from].page);
+                    needed_pages.insert(batch.mentions[&to].page);
+                }
+            }
+        }
+        let mut pages = BTreeMap::<Site, Tensor<2>>::new();
+        if !needed_pages.is_empty() {
+            let ordered: Vec<Site> = needed_pages.into_iter().collect();
+            let slices: Vec<&[u32]> = ordered
+                .iter()
+                .map(|key| batch.pages[key].tokens.as_slice())
+                .collect();
+            let encoded = self.states_batch(&slices)?;
+            for (key, states) in ordered.into_iter().zip(encoded) {
+                pages.insert(key, states);
+            }
+        }
+        let mut mentions = BTreeMap::<Site, Tensor<2>>::new();
+        let mut edges = BTreeMap::<(Site, Site), Tensor<1>>::new();
+        let mut losses = Losses::new();
+        for choice in batch.choices.values() {
             if choice.compatible == choice.alternatives {
                 continue;
             }
@@ -256,11 +279,6 @@ impl Reader {
                             mentions.entry(id)
                         {
                             let site = &batch.mentions[&id];
-                            if let std::collections::btree_map::Entry::Vacant(page) =
-                                pages.entry(site.page)
-                            {
-                                page.insert(self.states(&batch.pages[&site.page].tokens)?);
-                            }
                             let v = pages[&site.page]
                                 .clone()
                                 .narrow(0, site.tokens.start, site.tokens.len())

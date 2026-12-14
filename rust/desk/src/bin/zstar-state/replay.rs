@@ -3,13 +3,18 @@ use super::{
     score::{label, Report},
     Options,
 };
-use desk::Desk;
+use intake::Fold as Intake;
 use latent::world::{Basis, Intervention};
 #[path = "actions.rs"]
 mod actions;
 use exact::name::Agreement;
 use latent::world::{
-    device, value, Estimate, Example, History, Measure, Observation, Query, Target, Trainer,
+    device, value, Estimate, Example, History, Measure, Observation, Processor, Query, Target,
+    Trainer,
+};
+use reading::{
+    archive::Prior,
+    outcome::{Compiler, Law},
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -17,7 +22,11 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{BufWriter, Write},
-    sync::Arc,
+    sync::{
+        mpsc::{self, Receiver, SyncSender},
+        Arc,
+    },
+    thread::{self, JoinHandle},
 };
 use tape::{
     record::{encode_envelope, Record},
@@ -32,17 +41,110 @@ struct Pending {
     estimate: Option<Estimate>,
     table: Option<f32>,
 }
-type Market = (String, Key);
+#[derive(Default)]
+struct WorkerTotals {
+    backward_passes: u64,
+    differentiated: u64,
+    distinct_observations_per_batch: u64,
+    source_uses: u64,
+    source_encodings: u64,
+    tokens: u64,
+    backward_and_forward_ns: u128,
+    parameters: usize,
+    steps: u64,
+    reader_gradient_batches: u64,
+    economic_decisions: u64,
+    training_examples: u64,
+    training_loss_last: Option<f32>,
+    grad_norm_last: Option<f32>,
+    grad_norm_max: f32,
+}
+
+type WorkerHandle = JoinHandle<Result<(Box<Trainer>, WorkerTotals), String>>;
+
+enum Engine {
+    Direct(Box<Trainer>),
+    Pipeline {
+        tx: Option<SyncSender<(u64, Vec<Example>)>>,
+        rx_rates: Receiver<Vec<f32>>,
+        in_flight: usize,
+        handle: Option<WorkerHandle>,
+    },
+}
+
+fn run_batch(
+    model: &mut Trainer,
+    inspect: bool,
+    rate: f64,
+    through: u64,
+    queue: &[Example],
+    totals: &mut WorkerTotals,
+) -> Result<(), String> {
+    let started = std::time::Instant::now();
+    let stats = if inspect {
+        let mut observations = BTreeSet::new();
+        let mut sources = BTreeSet::new();
+        for e in queue {
+            let mut count_obs = |o: &Arc<Observation>| {
+                observations.insert(Arc::as_ptr(o));
+                for t in &o.sources {
+                    totals.source_uses += 1;
+                    if sources.insert(t.key) {
+                        totals.tokens += u64::try_from(t.tokens.len()).expect("physical tokens");
+                    }
+                }
+            };
+            match &e.target {
+                Target::Scalar { query, .. } | Target::Fill { query, .. } => {
+                    count_obs(&query.observation)
+                }
+                Target::Native { domain, .. } => domain.scope.iter().for_each(count_obs),
+                Target::Decision(case) => case.domain().scope.iter().for_each(count_obs),
+            }
+        }
+        totals.distinct_observations_per_batch +=
+            u64::try_from(observations.len()).map_err(|_| "batch size")?;
+        totals.source_encodings += u64::try_from(sources.len()).map_err(|_| "source count")?;
+        let before = model.lineage().clone();
+        let stats = model.inspect(through, queue)?;
+        if &before != model.lineage() {
+            return Err("preflight mutated lineage".into());
+        }
+        totals.differentiated += u64::try_from(stats.examples).map_err(|_| "batch count")?;
+        totals.backward_passes += 1;
+        stats
+    } else {
+        model.fit(through, queue, rate)?
+    };
+    totals.backward_and_forward_ns += started.elapsed().as_nanos();
+    totals.parameters = stats.parameters;
+    totals.steps = stats.steps;
+    totals.reader_gradient_batches += u64::from(stats.reader_updated);
+    totals.economic_decisions +=
+        u64::try_from(stats.decision_count).map_err(|_| "decision count")?;
+    if !inspect {
+        totals.training_examples += u64::try_from(stats.examples).map_err(|_| "batch count")?;
+    }
+    totals.training_loss_last = Some(stats.loss);
+    totals.grad_norm_last = Some(stats.grad_norm);
+    totals.grad_norm_max = totals.grad_norm_max.max(stats.grad_norm);
+    Ok(())
+}
+
 struct Run {
     options: Options,
-    model: Trainer,
+    engine: Engine,
+    processor: Processor,
+    compiler: Compiler,
+    exchanges: BTreeSet<Key>,
     history: History,
     report: Report,
     queue: Vec<Example>,
     writer: Option<BufWriter<File>>,
     previous: Option<u64>,
     next_book: BTreeMap<(String, Key, u64), [Pending; 2]>,
-    next_print: BTreeMap<Market, Pending>,
+    next_print: BTreeMap<(String, Key, u64), Pending>,
+    snapshots: BTreeMap<(String, Key, Option<u64>), Arc<Observation>>,
     fixing: BTreeMap<Key, Pending>,
     listing_read: BTreeMap<Key, Pending>,
     fixed: BTreeSet<Key>,
@@ -58,25 +160,171 @@ fn create(path: &std::path::Path) -> Result<File, String> {
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 impl Run {
+    pub(super) fn trainer(&self) -> Result<&Trainer, String> {
+        match &self.engine {
+            Engine::Direct(model) => Ok(model),
+            Engine::Pipeline { .. } => {
+                Err("inference attempted while training worker is active".into())
+            }
+        }
+    }
+    fn merge_totals(&mut self, totals: WorkerTotals) {
+        self.report.backward_passes += totals.backward_passes;
+        self.report.differentiated += totals.differentiated;
+        self.report.distinct_observations_per_batch += totals.distinct_observations_per_batch;
+        self.report.source_uses += totals.source_uses;
+        self.report.source_encodings += totals.source_encodings;
+        self.report.tokens += totals.tokens;
+        self.report.backward_and_forward_ns += totals.backward_and_forward_ns;
+        if totals.parameters > 0 {
+            self.report.parameters = totals.parameters;
+        }
+        if totals.steps > 0 {
+            self.report.steps = totals.steps;
+        }
+        self.report.reader_gradient_batches += totals.reader_gradient_batches;
+        self.report.economic_decisions += totals.economic_decisions;
+        self.report.training_examples += totals.training_examples;
+        if totals.training_loss_last.is_some() {
+            self.report.training_loss_last = totals.training_loss_last;
+        }
+        if totals.grad_norm_last.is_some() {
+            self.report.grad_norm_last = totals.grad_norm_last;
+        }
+        self.report.grad_norm_max = self.report.grad_norm_max.max(totals.grad_norm_max);
+    }
+    fn record_learned_parameters(&mut self) -> Result<(), String> {
+        let (rates, dfs) = {
+            let model = self.trainer()?;
+            (model.decay_rates()?, model.tail_df_base()?)
+        };
+        self.report.learned_timescales_s = rates.iter().map(|r| 1.0 / *r).collect();
+        self.report.learned_tail_df = dfs;
+        Ok(())
+    }
+    fn trainer_mut(&mut self) -> Result<&mut Trainer, String> {
+        match &mut self.engine {
+            Engine::Direct(model) => Ok(model),
+            Engine::Pipeline { .. } => {
+                Err("mutable access attempted while training worker is active".into())
+            }
+        }
+    }
+    fn drain_pipeline(&mut self) -> Result<(), String> {
+        let (_, rx_dummy) = mpsc::channel();
+        let taken = std::mem::replace(
+            &mut self.engine,
+            Engine::Pipeline {
+                tx: None,
+                rx_rates: rx_dummy,
+                in_flight: 0,
+                handle: None,
+            },
+        );
+        match taken {
+            Engine::Direct(model) => {
+                self.engine = Engine::Direct(model);
+            }
+            Engine::Pipeline {
+                tx,
+                rx_rates,
+                handle,
+                ..
+            } => {
+                drop(tx);
+                let wait_start = std::time::Instant::now();
+                let mut latest_rates = None;
+                for rates in rx_rates {
+                    latest_rates = Some(rates);
+                }
+                let joined = handle
+                    .ok_or("missing training worker handle")?
+                    .join()
+                    .map_err(|_| "training worker panicked".to_owned())?;
+                self.report.gpu_wait_ns += wait_start.elapsed().as_nanos();
+                let (model, totals) = joined?;
+                if let Some(rates) = latest_rates {
+                    self.history.set_rates(rates)?;
+                }
+                self.merge_totals(totals);
+                self.engine = Engine::Direct(model);
+            }
+        }
+        Ok(())
+    }
     fn flush(&mut self, through: u64) -> Result<(), String> {
-        if !self.queue.is_empty() {
-            let stats = self.model.fit(through, &self.queue, self.options.rate)?;
-            self.report.parameters = stats.parameters;
-            self.report.steps = stats.steps;
-            self.report.reader_steps += u64::from(stats.reader_updated);
-            self.report.training_examples +=
-                u64::try_from(stats.examples).map_err(|_| "batch count")?;
-            self.report.training_loss_last = Some(stats.loss);
-            self.queue.clear();
+        if self.queue.is_empty() {
+            return Ok(());
+        }
+        let batch = std::mem::take(&mut self.queue);
+        let mut updated_rates = None;
+        let mut failed_send = false;
+        match &mut self.engine {
+            Engine::Pipeline {
+                tx,
+                rx_rates,
+                in_flight,
+                ..
+            } => {
+                let wait_start = std::time::Instant::now();
+                if *in_flight > 0 {
+                    match rx_rates.recv() {
+                        Ok(rates) => {
+                            *in_flight -= 1;
+                            updated_rates = Some(rates);
+                        }
+                        Err(_) => {
+                            failed_send = true;
+                        }
+                    }
+                }
+                if !failed_send {
+                    let sender = tx.as_ref().ok_or("training pipeline closed")?;
+                    if sender.send((through, batch)).is_ok() {
+                        *in_flight += 1;
+                    } else {
+                        failed_send = true;
+                    }
+                }
+                self.report.gpu_wait_ns += wait_start.elapsed().as_nanos();
+            }
+            Engine::Direct(model) => {
+                let mut totals = WorkerTotals::default();
+                run_batch(
+                    model,
+                    self.options.inspect,
+                    self.options.rate,
+                    through,
+                    &batch,
+                    &mut totals,
+                )?;
+                let rates = model.decay_rates()?;
+                self.merge_totals(totals);
+                updated_rates = Some(rates);
+            }
+        }
+        if failed_send {
+            self.drain_pipeline()?;
+            return Err("training worker exited unexpectedly".into());
+        }
+        if let Some(rates) = updated_rates {
+            self.history.set_rates(rates)?;
         }
         Ok(())
     }
     fn freeze(&mut self, seq: u64, prefix: [u8; 32]) -> Result<(), String> {
         self.flush(seq)?;
+        self.drain_pipeline()?;
+        self.record_learned_parameters()?;
+        if self.options.inspect {
+            self.report.prefix_sha256 = Some(prefix);
+            return Ok(());
+        }
         if self.report.training_examples == 0 {
             return Err("no eligible observations by training cut".into());
         }
-        let digest = self.model.save(&self.options.checkpoint, seq, prefix)?;
+        let checkpoint_path = self.options.checkpoint.clone();
+        let digest = self.trainer_mut()?.save(&checkpoint_path, seq, prefix)?;
         self.report.checkpoint_sha256 = Some(digest);
         self.report.trained_through = Some(seq);
         self.report.prefix_sha256 = Some(prefix);
@@ -103,7 +351,7 @@ impl Run {
             } else {
                 None
             };
-            let body = json!({"mean":p.mean,"deviation":p.deviation,"fill":p.fill,"market":query.center(),"table":table,"horizon_ns":query.horizon_ns,"action":order,"action_id":id,"conditional_fraction":conditional});
+            let body = json!({"mean":p.mean,"deviation":p.deviation,"df":p.df,"fill":p.fill,"market":query.center(),"table":table,"horizon_ns":query.horizon_ns,"action":order,"action_id":id,"conditional_fraction":conditional});
             // This is a spool, never a receipt. Only a sequencer acknowledgment
             // can turn it into a prospective live read.
             let row = json!({"scope":[o.listing],"kind":label(query),"evidence":o.cut,"book":o.book_seq,"trained_through":self.report.trained_through,"weights_sha256":self.report.checkpoint_sha256,"lineage":lineage,"missing_sources":o.missing_sources,"body":body});
@@ -122,7 +370,7 @@ impl Run {
             .trained_through
             .is_some_and(|c| query.observation.cut > c);
         let estimate = if test {
-            let p = self.model.predict(std::slice::from_ref(&query))?[0];
+            let p = self.trainer()?.predict(std::slice::from_ref(&query))?[0];
             self.spool(&query, p, table, None)?;
             Some(p)
         } else {
@@ -154,9 +402,7 @@ impl Run {
                     value: y,
                 },
             });
-            if self.queue.len() >= self.options.batch {
-                self.flush(usable)?;
-            }
+            // Finish the entire transition before closing a minibatch.
         } else if let Some(prediction) = p.estimate {
             self.report.score(&p.query, prediction, y, p.table)?;
         } else {
@@ -176,6 +422,7 @@ impl Run {
             return Err("unclosed action paths after gap".into());
         }
         self.next_print.clear();
+        self.snapshots.clear();
         self.history.reset(seq);
         // The official fixing can still be independently established by a later
         // authoritative publication. Never bridge a path-dependent price or fill.
@@ -185,6 +432,11 @@ impl Run {
         use view::Op;
         for op in &t.ops {
             if let Op::RetireStreamBooks { origin, stream_id } = op {
+                let n = self.next_print.len();
+                self.next_print
+                    .retain(|(o, _, s), _| o != origin || s != stream_id);
+                self.report.censored +=
+                    u64::try_from(n - self.next_print.len()).map_err(|_| "print count")?;
                 let before = self.next_book.len();
                 self.next_book
                     .retain(|(o, _, s), _| o != origin || s != stream_id);
@@ -217,28 +469,28 @@ impl Run {
         a: &Agreement,
         seq: Option<u64>,
     ) -> Result<Arc<Observation>, String> {
+        let key = (origin.to_owned(), scoped_key(a.id()), seq);
+        if let Some(o) = self.snapshots.get(&key) {
+            if o.cut != t.cut {
+                return Err("snapshot crosses observation cut".into());
+            }
+            return Ok(o.clone());
+        }
         let mut o = self
             .history
-            .observe(view, &self.model.processor, t.stamp, origin, a, seq)?;
+            .observe(view, &self.processor, t.stamp, origin, a, seq)?;
         if let Some(listing) = view.listing(a) {
-            // The listing's cited settlement terms, compiled once per term.
-            thread_local! {
-                static COMPILER: std::cell::RefCell<reading::outcome::Compiler> =
-                    std::cell::RefCell::default();
-            }
-            match COMPILER.with_borrow_mut(|c| c.compile(view, &listing)) {
-                Ok(terms) => match &terms.law {
-                    reading::outcome::Law::Complement {
-                        full,
-                        measured: None,
-                    } => {
-                        o.payout_limit = Some(value(full)?);
+            match self.compiler.compile(view, &listing) {
+                Ok(settlement) => match settlement.law {
+                    Law::Complement { full, .. } => {
+                        o.payout_limit = Some(value(&full)?);
                     }
-                    reading::outcome::Law::Complement {
-                        measured: Some(_), ..
+                    Law::Premium { multiplier, .. } => {
+                        o.settlement_scale = Some(value(&multiplier)?);
                     }
-                    | reading::outcome::Law::Premium { .. }
-                    | reading::outcome::Law::Exchange(_) => (),
+                    Law::Exchange(_) => {
+                        self.exchanges.insert(o.listing.clone());
+                    }
                 },
                 Err(reason) => {
                     *self.report.support_errors.entry(reason).or_default() += 1;
@@ -247,15 +499,21 @@ impl Run {
         }
         self.report.observations += 1;
         self.report.incomplete_sources += u64::from(o.missing_sources > 0);
-        Ok(Arc::new(o))
+        let o = Arc::new(o);
+        self.snapshots.insert(key, o.clone());
+        Ok(o)
     }
     fn transition(
         &mut self,
         view: &View,
         t: &Transition,
         origin: Option<&str>,
+        stream: Option<u64>,
     ) -> Result<(), String> {
+        let started = std::time::Instant::now();
+        self.snapshots.clear();
         self.history.advance(view, t)?;
+        self.report.history_ns += started.elapsed().as_nanos();
         self.actions(view, t)?;
         let mut books = BTreeMap::new();
         let mut fixes = BTreeMap::new();
@@ -267,16 +525,19 @@ impl Run {
                 if !self.listing_read.contains_key(&key) && view.payout_fix(listing).is_none() {
                     let origin = origin.ok_or("declaration without publisher")?;
                     let observation = self.observation(view, t, origin, listing, None)?;
-                    let pending = self.issue(
-                        Query {
-                            observation,
-                            measure: Measure::Settlement,
-                            horizon_ns: 0,
-                            action: None,
-                        },
-                        None,
-                    )?;
-                    self.listing_read.insert(key, pending);
+                    if observation.payout_limit.is_some() || observation.settlement_scale.is_some()
+                    {
+                        let pending = self.issue(
+                            Query {
+                                observation,
+                                measure: Measure::Settlement,
+                                horizon_ns: 0,
+                                action: None,
+                            },
+                            None,
+                        )?;
+                        self.listing_read.insert(key, pending);
+                    }
                 }
             }
             if let Event::BookSnapshot {
@@ -304,11 +565,15 @@ impl Run {
                 ..
             } = e
             {
-                let key = (origin.clone(), scoped_key(listing.id()));
+                let key = (
+                    origin.clone(),
+                    scoped_key(listing.id()),
+                    stream.ok_or("missing trade stream")?,
+                );
                 if let Some(p) = self.next_print.remove(&key) {
                     self.reveal(p, t.cut, Some(value(price)?))?;
                 }
-                prints.insert(key, listing);
+                prints.insert(key, (listing, value(price)?));
             }
             if let Event::Determination { listing, .. } | Event::SettlementFinalized { listing } = e
             {
@@ -362,29 +627,52 @@ impl Run {
                 action: None,
             };
             // First touch, not the last pre-settlement touch chosen in hindsight.
-            if !self.fixing.contains_key(id) && view.payout_fix(listing).is_none() {
+            if !self.fixing.contains_key(id)
+                && view.payout_fix(listing).is_none()
+                && (o.payout_limit.is_some() || o.settlement_scale.is_some())
+            {
                 let p = self.issue(q(Measure::Settlement), None)?;
                 self.fixing.insert(id.clone(), p);
             }
-            let pending = [
-                self.issue(q(Measure::Bid), None)?,
-                self.issue(q(Measure::Ask), None)?,
-            ];
-            self.next_book.insert(key, pending);
+            if o.scale().is_some() {
+                let pending = [
+                    self.issue(q(Measure::Bid), None)?,
+                    self.issue(q(Measure::Ask), None)?,
+                ];
+                self.next_book.insert(key, pending);
+            } else if self.exchanges.contains(id) {
+                *self
+                    .report
+                    .support_errors
+                    .entry("exchange book empty before first observed quote".into())
+                    .or_default() += 1;
+            }
         }
-        for (key, listing) in prints {
+        for (key, (listing, price)) in prints {
+            self.history.record_print_scale(listing, price);
             let seq = view.book(&key.0, listing).map(|b| b.cut);
-            let observation = self.observation(view, t, &key.0, listing, seq)?;
-            let p = self.issue(
-                Query {
-                    observation,
-                    measure: Measure::Print,
-                    horizon_ns: 0,
-                    action: None,
-                },
-                None,
-            )?;
-            self.next_print.insert(key, p);
+            let mut observation = self.observation(view, t, &key.0, listing, seq)?;
+            // One stamp can carry several trades. Predict the next frame's
+            // first from this frame's last, never from another market's quote.
+            Arc::make_mut(&mut observation).last_print = Some(price);
+            if observation.scale().is_some() {
+                let p = self.issue(
+                    Query {
+                        observation,
+                        measure: Measure::Print,
+                        horizon_ns: 0,
+                        action: None,
+                    },
+                    None,
+                )?;
+                self.next_print.insert(key, p);
+            } else {
+                *self
+                    .report
+                    .support_errors
+                    .entry("zero-priced print without compiled or observed scale".into())
+                    .or_default() += 1;
+            }
         }
         Ok(())
     }
@@ -392,7 +680,22 @@ impl Run {
 
 pub(super) fn run(options: Options) -> Result<(), String> {
     let device = device(&options.device)?;
-    let mut report = Report::default();
+    let prior = match &options.prior {
+        Some(cfg) => {
+            let opened = Arc::new(Prior::open(&cfg.dir, cfg.before_ns)?);
+            if opened.digest() != cfg.sha256 {
+                return Err("prior archive digest does not match --prior-sha256".into());
+            }
+            Some(opened)
+        }
+        None => None,
+    };
+    let prior_digest = prior.as_ref().map(|p| p.digest());
+    let mut report = Report {
+        inspect_only: options.inspect,
+        prior_sha256: prior_digest,
+        ..Report::default()
+    };
     let resume = if options.through.is_some() {
         options.resume.as_ref()
     } else {
@@ -404,6 +707,9 @@ pub(super) fn run(options: Options) -> Result<(), String> {
         if c >= options.end || options.through.is_some_and(|t| t <= c) {
             return Err("checkpoint is not before requested cut".into());
         }
+        if trainer.lineage().prior != prior_digest {
+            return Err("checkpoint prior archive differs from requested --prior".into());
+        }
         if options.through.is_none() {
             report.checkpoint_sha256 = Some(digest);
             report.trained_through = Some(c);
@@ -412,11 +718,52 @@ pub(super) fn run(options: Options) -> Result<(), String> {
         }
         trainer
     } else {
-        Trainer::new(&options.reader, device, options.architecture)?
+        let mut trainer = Trainer::new(&options.reader, device, options.architecture)?;
+        trainer.set_prior(prior_digest);
+        trainer
     };
     let previous = model.lineage().through;
+    let previous_prefix = model.lineage().prefix;
+    let initial_rates = model.decay_rates()?;
+    report.learned_timescales_s = initial_rates.iter().map(|r| 1.0 / *r).collect();
+    report.learned_tail_df = model.tail_df_base()?;
+    let processor = Processor::load(&options.reader).map_err(|e| e.to_string())?;
+    let engine = if options.through.is_some() {
+        let inspect = options.inspect;
+        let rate = options.rate;
+        let (tx, rx) = mpsc::sync_channel::<(u64, Vec<Example>)>(1);
+        let (tx_rates, rx_rates) = mpsc::channel::<Vec<f32>>();
+        let mut worker_model = Box::new(model);
+        let handle = thread::spawn(move || -> Result<(Box<Trainer>, WorkerTotals), String> {
+            let mut totals = WorkerTotals::default();
+            for (through, batch) in rx {
+                run_batch(
+                    &mut worker_model,
+                    inspect,
+                    rate,
+                    through,
+                    &batch,
+                    &mut totals,
+                )?;
+                let rates = worker_model.decay_rates()?;
+                if tx_rates.send(rates).is_err() {
+                    break;
+                }
+            }
+            Ok((worker_model, totals))
+        });
+        Engine::Pipeline {
+            tx: Some(tx),
+            rx_rates,
+            in_flight: 0,
+            handle: Some(handle),
+        }
+    } else {
+        Engine::Direct(Box::new(model))
+    };
     let mut reader = TapeReader::open(&options.tape).map_err(|e| e.to_string())?;
-    let mut desk = Desk::open(&options.tape).map_err(|e| e.to_string())?;
+    let blobs = reader.blob_store();
+    let mut desk = Intake::with_blob_store(blobs.clone());
     // Venue terms are themselves recorded publications. Never inject the
     // checkout's current source bundle into the past (it also advances cut 0).
     let writer = options
@@ -425,30 +772,46 @@ pub(super) fn run(options: Options) -> Result<(), String> {
         .map(create)
         .transpose()?
         .map(BufWriter::new);
-    let blobs = desk.blob_store();
-    let panel = Fold::new(options.horizons.clone(), Routes::default())?;
+    let mut panel = Fold::new(options.horizons.clone(), Routes::default())?;
+    if let Some(p) = &prior {
+        panel.use_prior(Arc::clone(p));
+    }
     report.horizons = options.horizons.clone();
+    let compiler = match &prior {
+        Some(p) => Compiler::historical(Arc::clone(p)),
+        None => Compiler::default(),
+    };
+    let history = History::with_blobs(
+        initial_rates,
+        move |digest| blobs.get_verified(digest).map_err(|e| e.to_string()),
+        prior,
+    )?;
     let mut run = Run {
         panel,
         table: Table::default(),
         active: BTreeMap::new(),
         options,
-        model,
-        history: History::with_blobs(move |digest| {
-            blobs.get_verified(digest).map_err(|e| e.to_string())
-        }),
+        engine,
+        processor,
+        compiler,
+        exchanges: BTreeSet::new(),
+        history,
         report,
         queue: Vec::new(),
         writer,
         previous,
         next_book: BTreeMap::new(),
         next_print: BTreeMap::new(),
+        snapshots: BTreeMap::new(),
         fixing: BTreeMap::new(),
         listing_read: BTreeMap::new(),
         fixed: BTreeSet::new(),
     };
     let mut prefix = Sha256::new();
+    let start = std::time::Instant::now();
+    let mut first = None;
     loop {
+        let read = std::time::Instant::now();
         let env = reader
             .read_next()
             .map_err(|e| e.to_string())?
@@ -459,30 +822,56 @@ pub(super) fn run(options: Options) -> Result<(), String> {
         if run.report.trained_through.is_none_or(|c| seq <= c) {
             prefix.update(encode_envelope(&env).map_err(|e| e.to_string())?);
         }
-        if previous == Some(seq) && prefix.clone().finalize()[..] != run.model.lineage().prefix {
+        if previous == Some(seq) && prefix.clone().finalize()[..] != previous_prefix {
             return Err("checkpoint belongs to another evidence prefix".into());
         }
-        let out = desk.step_live(&env).map_err(|e| e.to_string())?;
-        if matches!(env.record, Record::Began { .. } | Record::Stopped { .. })
-            || out.decode_error.is_some()
-        {
+        if desk.view().cut_u64() != seq {
+            return Err("noncontiguous training prefix".into());
+        }
+        let out = desk.take(&env);
+        run.report.fold_ns += read.elapsed().as_nanos();
+        let begin = *first.get_or_insert(env.stamp.wall_ns);
+        if env.stamp.wall_ns >= begin {
+            run.report.evidence_ns = run.report.evidence_ns.max(env.stamp.wall_ns - begin);
+        }
+        if matches!(env.record, Record::Began { .. } | Record::Stopped { .. }) {
             if seq > 0 {
                 run.report.gaps += 1;
             }
             run.interrupt(seq)?;
-            if out.decode_error.is_some() {
-                run.report.decode_errors += 1;
-            }
         }
-        let origin = if let Record::Frame { origin, .. } = &env.record {
-            Some(origin.as_str())
+        // The decoder retires the affected stream in the transition. Never
+        // interrupt another origin's pending labels or clear public history
+        // because e.g. a private response was malformed.
+        if let Some(error) = &out.decode_error {
+            run.report.decode_errors += 1;
+            *run.report
+                .errors_by_channel
+                .entry(format!("{}:{}", error.origin, error.channel))
+                .or_default() += 1;
+        }
+        let (origin, stream) = if let Record::Frame {
+            origin, stream_id, ..
+        } = &env.record
+        {
+            (Some(origin.as_str()), Some(*stream_id))
         } else {
-            None
+            (None, None)
         };
         run.panel.routes_mut().observe(&env, &out)?;
-        run.transition(desk.view(), &out.transition, origin)?;
+        run.transition(desk.view(), &out.transition, origin, stream)?;
+        if run.queue.len() >= run.options.batch {
+            run.flush(seq)?;
+        }
         if run.options.through == Some(seq) {
             run.freeze(seq, prefix.clone().finalize().into())?;
+        }
+        run.report.wall_ns = start.elapsed().as_nanos();
+        if run.options.inspect && desk.view().cut_u64().is_power_of_two() {
+            eprintln!(
+                "{}",
+                serde_json::to_string(&run.report).map_err(|e| e.to_string())?
+            );
         }
         if seq == run.options.end {
             break;
@@ -490,6 +879,7 @@ pub(super) fn run(options: Options) -> Result<(), String> {
     }
     run.interrupt(run.options.end)?;
     run.report.timing = run.panel.routes_mut().report();
+    run.report.unpriced = run.panel.unpriced;
     run.report.action_refusals = run.panel.refusals;
     run.report.censored +=
         u64::try_from(run.fixing.len() + run.listing_read.len()).map_err(|_| "unresolved count")?;

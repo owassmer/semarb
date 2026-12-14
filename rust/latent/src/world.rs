@@ -2,6 +2,7 @@
 //! action-conditional reads and optimizer. A query never changes the history.
 //! Numeric outputs are estimates, not settlement programs or certified cash.
 mod checkpoint;
+pub mod decision;
 mod history;
 mod network;
 mod train;
@@ -49,6 +50,21 @@ pub enum Measure {
         fraction: f32,
     },
 }
+pub const MEASURES: usize = Measure::ConditionalMid { fraction: 0.0 }.index() + 1;
+impl Measure {
+    pub const fn index(self) -> usize {
+        match self {
+            Measure::Bid => 0,
+            Measure::Ask => 1,
+            Measure::Print => 2,
+            Measure::Settlement => 3,
+            Measure::Fill => 4,
+            Measure::Entry => 5,
+            Measure::Exit => 6,
+            Measure::ConditionalMid { .. } => 7,
+        }
+    }
+}
 #[derive(Clone)]
 pub struct Query {
     pub observation: Arc<Observation>,
@@ -56,6 +72,7 @@ pub struct Query {
     pub horizon_ns: u64,
     pub action: Option<Intervention>,
 }
+// classified(measured_machine): fixed query feature vector width (27 slots in Query::encode)
 const QUERY: usize = 27;
 impl Query {
     pub fn bounded(&self) -> Option<f32> {
@@ -133,9 +150,8 @@ impl Query {
             Measure::Bid => self.observation.bid,
             Measure::Ask => self.observation.ask,
             Measure::Entry | Measure::Exit | Measure::Fill => None,
-            Measure::Print | Measure::Settlement | Measure::ConditionalMid { .. } => {
-                self.observation.midpoint()
-            }
+            Measure::Print => self.observation.last_print,
+            Measure::Settlement | Measure::ConditionalMid { .. } => self.observation.midpoint(),
         }
     }
     pub fn scale(&self) -> Result<f32, String> {
@@ -145,10 +161,43 @@ impl Query {
         if self.measure == Measure::Fill {
             return Ok(1.);
         }
-        let mut s = self.observation.scale();
-        if matches!(self.measure, Measure::Entry | Measure::Exit) {
-            s *= value(&self.action.as_ref().ok_or("exit without order")?.quantity)?;
-        }
+        let s = match self.measure {
+            Measure::Print => {
+                let reference = self
+                    .observation
+                    .last_print
+                    .ok_or("next-print read lacks its own anchor")?;
+                if reference != 0. {
+                    reference.abs()
+                } else {
+                    self.observation
+                        .scale()
+                        .ok_or("next-print read lacks positive scale")?
+                }
+            }
+            Measure::Entry | Measure::Exit => {
+                let act = self.action.as_ref().ok_or("exit without order")?;
+                let qty = value(&act.quantity)?;
+                let price = value(&act.price)?.abs();
+                let unit = if price > 0. {
+                    price
+                } else {
+                    self.observation
+                        .scale()
+                        .ok_or("order read lacks positive scale")?
+                };
+                unit * qty
+            }
+            Measure::Settlement => self
+                .observation
+                .settlement_scale
+                .ok_or("settlement read lacks compiled outcome scale")?,
+            Measure::Bid | Measure::Ask | Measure::ConditionalMid { .. } => self
+                .observation
+                .scale()
+                .ok_or("continuous read lacks compiled or observed quotation scale")?,
+            Measure::Fill => 1.,
+        };
         if !s.is_finite() || s <= 0. {
             return Err("invalid target scale".into());
         }
@@ -157,9 +206,13 @@ impl Query {
 }
 #[derive(Debug, Clone, Copy)]
 pub struct Estimate {
-    /// Conditional mean and standard deviation in the target's own units.
+    /// Conditional location in the target's own units (for Fill, expected fill fraction).
     pub mean: f32,
+    /// Conditional Student-t scale parameter in the target's own units (always finite for
+    /// all df > 0, never assuming finite variance); for Fill, mixture standard deviation.
     pub deviation: f32,
+    /// For continuous targets, learned Student-t degrees of freedom (> 0).
+    pub df: Option<f32>,
     /// For Fill only, probability of zero, partial, full in that order.
     pub fill: Option<[f32; 3]>,
 }
@@ -182,6 +235,7 @@ pub struct Award {
 }
 #[derive(Clone)]
 pub enum Target {
+    Decision(Arc<decision::Comparison>),
     Scalar {
         query: Query,
         value: f32,
@@ -201,6 +255,7 @@ impl Target {
         match self {
             Self::Scalar { query, .. } | Self::Fill { query, .. } => Ok(query.observation.cut),
             Self::Native { domain, .. } => domain.cut(),
+            Self::Decision(row) => row.domain().cut(),
         }
     }
 }

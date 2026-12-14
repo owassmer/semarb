@@ -13,12 +13,14 @@ use exact::{
     schema::{BookLevel, ParamValue, SourceVersion},
 };
 use reading::{
+    archive::Prior,
     corpus::{Corpus, Document, Rulebook},
     processor::Processor,
-    source_text::SourceText,
+    source_text::{PassageText, SourceText},
 };
+use sha2::{Digest as _, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Weak},
 };
 use view::{scoped_key, Key, Stamp, Transition, View};
@@ -34,7 +36,7 @@ pub fn value(q: &Q) -> Result<f32, String> {
     }
     Ok(if negative == 1. { -v } else { v })
 }
-const CHANNELS: usize = 4; // bid, offer, terms, legs. Source bytes go through the Reader.
+const CHANNELS: usize = encode::SETS; // bid, offer, terms, legs. Source bytes go through the Reader.
 pub(super) const F: usize = encode::KINDS + encode::WIDTH + CHANNELS * (1 + encode::MEMBER);
 type Features = [f32; F];
 fn vector(row: encode::Encoded) -> Features {
@@ -44,7 +46,6 @@ fn vector(row: encode::Encoded) -> Features {
     x[encode::KINDS..sets].copy_from_slice(&row.row);
     // Members form multisets. Sort the summands, never the event stream.
     let mut members = row.members;
-    members.retain(|m| !matches!(m.set, encode::Set::Content));
     members.sort_unstable_by(|a, b| {
         a.at.iter()
             .zip(&b.at)
@@ -77,66 +78,34 @@ fn vector(row: encode::Encoded) -> Features {
     x
 }
 
-// Sum by IEEE exponent. Signed mantissas are integers, so replacing a
-// subject never accumulates roundoff or leaves a cancelled contribution.
-// Each observation reads occupied bins in canonical exponent order.
-#[derive(Default)]
-struct Sum(BTreeMap<i32, i128>);
-impl Sum {
-    fn update(&mut self, x: f32, sign: i128) {
-        if x == 0. {
-            return;
-        }
-        let bits = x.abs().to_bits();
-        let field = bits >> 23;
-        let exponent = i32::try_from(field.max(1)).expect("exponent byte") - 127 - 23;
-        let mantissa = i128::from((bits & 0x7fffff) | if field == 0 { 0 } else { 1 << 23 });
-        let m = self.0.entry(exponent).or_default();
-        *m += if x < 0. {
-            -sign * mantissa
-        } else {
-            sign * mantissa
-        };
-        if *m == 0 {
-            self.0.remove(&exponent);
-        }
-    }
-    fn mean(&self, n: usize) -> f32 {
-        use burn::tensor::ElementConversion;
-        let mut value = 0.;
-        for (e, m) in &self.0 {
-            let bytes = m.unsigned_abs().to_le_bytes();
-            let mut a = 0f64;
-            for b in bytes.into_iter().rev() {
-                a = a * 256. + f64::from(b);
-            }
-            value += if *m < 0 { -a } else { a } * 2f64.powi(*e);
-        }
-        (value / f64::from(float_of_usize(n))).elem::<f32>()
-    }
-}
 struct Track {
     wall: u64,
     latest: Features,
-    previous: Features,
     mean: Features,
     variance: Features,
     samples: u64,
+    filtered: Vec<Features>,
+    filtered_grad: Vec<Features>,
 }
 type BlobLoader = Box<dyn Fn(&[u8; 32]) -> Result<Vec<u8>, String> + Send>;
 #[derive(Default)]
 pub struct History {
     loader: Option<BlobLoader>,
+    prior: Option<Arc<Prior>>,
+    rates: Vec<f32>,
     stamp: Option<Stamp>,
     next: u64,
     tracks: BTreeMap<Vec<u8>, Track>,
-    sum: Vec<Sum>,
-    public: usize,
-    sources: BTreeMap<Vec<u8>, Weak<Vec<u32>>>,
+    last_scale: BTreeMap<Key, f32>,
+    reported_by_quantity: BTreeMap<Key, BTreeSet<Vec<u8>>>,
+    sources: BTreeMap<[u8; 32], Weak<Vec<u32>>>,
 }
 #[derive(Clone)]
 pub struct Text {
     pub version: SourceVersion,
+    /// Distinct content/span identity so two cited passages from one reference
+    /// document never collide during minibatch deduplication.
+    pub key: [u8; 32],
     pub tokens: Arc<Vec<u32>>,
 }
 #[derive(Clone)]
@@ -150,24 +119,47 @@ pub struct Observation {
     pub missing_sources: usize,
     pub bid: Option<f32>,
     pub ask: Option<f32>,
-    /// Public award bound in quotation units, never an observed grade.
+    pub last_print: Option<f32>,
+    /// Public complement award cap from `reading::outcome::Compiler`, never an observed grade.
     pub payout_limit: Option<f32>,
-    pub(super) history: Arc<[Features; 7]>,
+    /// Public premium/contract award scale from `reading::outcome::Compiler`, never a spelling match.
+    pub settlement_scale: Option<f32>,
+    /// Last positive wire quote or print observed for this listing before or at this cut.
+    pub reference_scale: Option<f32>,
+    pub(super) latest: Arc<Features>,
+    pub(super) related: Arc<Features>,
+    pub(super) declaration: Arc<Features>,
+    pub(super) variance: Arc<Features>,
+    pub(super) filtered: Arc<Vec<Features>>,
+    pub(super) filtered_grad: Arc<Vec<Features>>,
+    pub(super) filter_rates: Arc<Vec<f32>>,
     pub(super) own: Arc<Features>,
     pub(super) touch: [f32; TOUCH],
 }
-pub(super) const TOUCH: usize = 24;
+// classified(measured_machine): fixed book-touch feature vector width (36 slots in History::observe)
+pub(super) const TOUCH: usize = 36;
 impl Observation {
     pub fn midpoint(&self) -> Option<f32> {
         Some(self.bid? * 0.5 + self.ask? * 0.5)
     }
-    pub fn scale(&self) -> f32 {
-        match (self.bid, self.ask) {
-            (Some(x), Some(y)) => x.abs().max(y.abs()),
-            (Some(x), None) | (None, Some(x)) => x.abs(),
-            (None, None) => 0.,
-        }
-        .max(1.)
+    /// Positive quotation/award scale of this observation strictly from compiled settlement
+    /// terms or observed wire quotes/prints, never a fabricated constant or name spelling.
+    pub fn scale(&self) -> Option<f32> {
+        let quote = match (self.bid, self.ask) {
+            (Some(x), Some(y)) => Some(x.abs().max(y.abs())),
+            (Some(x), None) | (None, Some(x)) => Some(x.abs()),
+            (None, None) => None,
+        };
+        quote
+            .filter(|s| s.is_finite() && *s > 0.)
+            .or_else(|| {
+                self.last_print
+                    .map(f32::abs)
+                    .filter(|s| s.is_finite() && *s > 0.)
+            })
+            .or_else(|| self.payout_limit.filter(|s| s.is_finite() && *s > 0.))
+            .or_else(|| self.settlement_scale.filter(|s| s.is_finite() && *s > 0.))
+            .or_else(|| self.reference_scale.filter(|s| s.is_finite() && *s > 0.))
     }
 }
 fn level(out: &mut [f32], side: Option<&BookLevel>) -> Result<Option<f32>, String> {
@@ -177,66 +169,130 @@ fn level(out: &mut [f32], side: Option<&BookLevel>) -> Result<Option<f32>, Strin
     out[4..7].copy_from_slice(&rational(&v.qty));
     Ok(Some(value(&v.price)?))
 }
+fn total_qty<'a>(levels: impl Iterator<Item = &'a BookLevel>) -> Q {
+    let mut sum = Q::zero();
+    for lvl in levels {
+        sum = sum.add(&lvl.qty);
+    }
+    sum
+}
 impl History {
-    pub fn with_blobs(
-        load: impl Fn(&[u8; 32]) -> Result<Vec<u8>, String> + Send + 'static,
-    ) -> Self {
-        Self {
-            loader: Some(Box::new(load)),
+    pub fn with_rates(rates: Vec<f32>) -> Result<Self, String> {
+        Self::check_rates(&rates)?;
+        Ok(Self {
+            rates,
             ..Self::default()
+        })
+    }
+    pub fn with_blobs(
+        rates: Vec<f32>,
+        load: impl Fn(&[u8; 32]) -> Result<Vec<u8>, String> + Send + 'static,
+        prior: Option<Arc<Prior>>,
+    ) -> Result<Self, String> {
+        Self::check_rates(&rates)?;
+        Ok(Self {
+            loader: Some(Box::new(load)),
+            prior,
+            rates,
+            ..Self::default()
+        })
+    }
+    fn check_rates(rates: &[f32]) -> Result<(), String> {
+        if rates.is_empty() || rates.iter().any(|r| !r.is_finite() || *r <= 0.0) {
+            return Err("invalid learned filter decay rates".into());
         }
+        Ok(())
+    }
+    /// Update the positive continuous-time decay rates (in s^-1) from the model's
+    /// learned `log_rates` parameter after an optimizer step.
+    pub fn set_rates(&mut self, rates: Vec<f32>) -> Result<(), String> {
+        if !self.rates.is_empty() && rates.len() != self.rates.len() {
+            return Err("filter scale count changed".into());
+        }
+        Self::check_rates(&rates)?;
+        self.rates = rates;
+        Ok(())
+    }
+    pub fn next(&self) -> u64 {
+        self.next
     }
     pub fn reset(&mut self, next: u64) {
+        let loader = self.loader.take();
+        let prior = self.prior.take();
+        let rates = std::mem::take(&mut self.rates);
         *self = Self {
             next,
-            loader: self.loader.take(),
+            loader,
+            prior,
+            rates,
             ..Self::default()
         }
     }
     pub fn advance(&mut self, view: &View, transition: &Transition) -> Result<(), String> {
+        use burn::tensor::ElementConversion;
+        if self.rates.is_empty() {
+            return Err("history missing learned filter rates".into());
+        }
         let seq = transition.cut;
         let stamp = transition.stamp;
         if self.next != seq || seq.checked_add(1) != Some(view.cut_u64()) {
             return Err("non-contiguous observation or future view".into());
         }
-        if self.sum.is_empty() {
-            self.sum.resize_with(F, Sum::default);
-        }
         let now = Mag::from_u64(stamp.wall_ns);
+        let scales = self.rates.len();
         for event in transition.events() {
             for subject in Subject::of_event(event) {
                 let key = subject.key();
+                if let Subject::Reported { quantity, .. } = &subject {
+                    self.reported_by_quantity
+                        .entry(scoped_key(quantity.id()))
+                        .or_default()
+                        .insert(key.clone());
+                }
                 let old = self.tracks.get(&key);
                 let dt = old.map(|prev| since(&now, &Mag::from_u64(prev.wall)));
-                let encoded = encode::numeric(event, &subject, stamp, dt.as_ref(), view)
+                let encoded = encode::event(event, &subject, stamp, dt.as_ref(), view)
                     .map_err(|e| format!("event layout {} overflow", e.kind.index()))?
                     .ok_or("private event has no predictive coordinates")?;
                 let latest = vector(encoded);
-                // Prefix moments and the ordered innovation; no fixed decay
-                // implies that an observation expires after N ticks or seconds.
+                // Continuous-time exponential filters parameterized by the model's learned
+                // decay rates, paired with exact closed-form RTRL sensitivities ds_k/dlambda_k
+                // so the optimizer learns the timescales directly from the recording.
+                let mut filtered = vec![latest; scales];
+                let mut filtered_grad = vec![[0.; F]; scales];
                 let mut mean = latest;
                 let mut variance = [0.; F];
-                let mut previous = [0.; F];
                 let mut samples = 1;
                 if let Some(prev) = old {
                     samples += prev.samples;
-                    previous = prev.latest;
+                    let dt_s = if stamp.wall_ns > prev.wall {
+                        f64::from(float_of(stamp.wall_ns - prev.wall)) * 1e-9
+                    } else {
+                        0.0
+                    };
                     let n = float_of(samples);
                     for i in 0..F {
-                        let change = latest[i] - prev.mean[i];
+                        let x = latest[i];
+                        let change = x - prev.mean[i];
                         mean[i] = prev.mean[i] + change / n;
-                        variance[i] = prev.variance[i]
-                            + (change * (latest[i] - mean[i]) - prev.variance[i]) / n;
+                        variance[i] =
+                            prev.variance[i] + (change * (x - mean[i]) - prev.variance[i]) / n;
                     }
-                } else if subject.is_world() {
-                    self.public += 1;
-                }
-                if subject.is_world() {
-                    for (i, x) in self.sum.iter_mut().enumerate() {
-                        if let Some(t) = old {
-                            x.update(t.mean[i], -1);
+                    for k in 0..scales {
+                        let lam = f64::from(self.rates[k]);
+                        let d = (-lam * dt_s).exp();
+                        let d_f32 = d.elem::<f32>();
+                        let om_d = (1.0 - d).elem::<f32>();
+                        let dt_d = (dt_s * d).elem::<f32>();
+                        let p_val = &prev.filtered[k];
+                        let p_grad = &prev.filtered_grad[k];
+                        let out_val = &mut filtered[k];
+                        let out_grad = &mut filtered_grad[k];
+                        for i in 0..F {
+                            let diff = latest[i] - p_val[i];
+                            out_val[i] = p_val[i] + om_d * diff;
+                            out_grad[i] = d_f32 * p_grad[i] + dt_d * diff;
                         }
-                        x.update(mean[i], 1);
                     }
                 }
                 self.tracks.insert(
@@ -244,10 +300,11 @@ impl History {
                     Track {
                         wall: stamp.wall_ns,
                         latest,
-                        previous,
                         mean,
                         variance,
                         samples,
+                        filtered,
+                        filtered_grad,
                     },
                 );
             }
@@ -258,9 +315,17 @@ impl History {
     }
     fn text(&mut self, doc: &Document, processor: &Processor) -> Result<Text, String> {
         let version = doc.version().clone();
-        let id = version.digest.bytes().to_vec();
-        if let Some(tokens) = self.sources.get(&id).and_then(Weak::upgrade) {
-            return Ok(Text { version, tokens });
+        let key: [u8; 32] = version
+            .digest
+            .bytes()
+            .try_into()
+            .map_err(|_| "source digest length")?;
+        if let Some(tokens) = self.sources.get(&key).and_then(Weak::upgrade) {
+            return Ok(Text {
+                version,
+                key,
+                tokens,
+            });
         }
         let text = SourceText::read(doc).map_err(|e| e.to_string())?;
         let mut ids = Vec::new();
@@ -268,8 +333,82 @@ impl History {
             ids.extend(processor.raw_ids(text.page(page).ok_or("missing source page")?)?);
         }
         let tokens = Arc::new(ids);
-        self.sources.insert(id, Arc::downgrade(&tokens));
-        Ok(Text { version, tokens })
+        self.sources.insert(key, Arc::downgrade(&tokens));
+        Ok(Text {
+            version,
+            key,
+            tokens,
+        })
+    }
+    /// Read only the exact verbatim span `[from..through]` established by a
+    /// `TermCitation` (e.g. a two-sentence clause inside a 500 KB OpenAPI spec),
+    /// preserving full fidelity without feeding unrelated specification boilerplate.
+    fn cited_text(
+        &mut self,
+        doc: &Document,
+        citation: &view::TermCitation,
+        processor: &Processor,
+    ) -> Result<Text, String> {
+        let version = doc.version().clone();
+        let mut h = Sha256::new();
+        h.update(b"cited_passage\0");
+        h.update(version.digest.bytes());
+        h.update(citation.from.as_bytes());
+        h.update([0]);
+        h.update(citation.through.as_bytes());
+        let key: [u8; 32] = h.finalize().into();
+        if let Some(tokens) = self.sources.get(&key).and_then(Weak::upgrade) {
+            return Ok(Text {
+                version,
+                key,
+                tokens,
+            });
+        }
+        let layer = SourceText::read(doc).map_err(|e| e.to_string())?;
+        let [first, last] = layer.quoted_passages(citation).map_err(|e| e.to_string())?;
+        let bounds = |p: &PassageText| -> Result<(usize, std::ops::Range<usize>), String> {
+            let small = |m: &Mag| -> Result<usize, String> {
+                match m {
+                    Mag::Small { value } => {
+                        usize::try_from(*value).map_err(|_| "span overflow".into())
+                    }
+                    Mag::Wide { .. } => Err("wide span offset".into()),
+                }
+            };
+            match p {
+                PassageText::Verbatim(v) => Ok((1, small(v.span.start())?..small(v.span.stop())?)),
+                PassageText::Pdf { page, bytes, .. } | PassageText::Cell { page, bytes, .. } => {
+                    Ok((*page, bytes.clone()))
+                }
+            }
+        };
+        let (start_page, start_range) = bounds(&first)?;
+        let (end_page, end_range) = bounds(&last)?;
+        let mut ids = Vec::new();
+        for page in start_page..=end_page {
+            let body = layer.page(page).ok_or("missing cited source page")?;
+            let lo = if page == start_page {
+                start_range.start
+            } else {
+                0
+            };
+            let hi = if page == end_page {
+                end_range.end
+            } else {
+                body.len()
+            };
+            let span = body
+                .get(lo..hi)
+                .ok_or("cited passage range out of bounds")?;
+            ids.extend(processor.raw_ids(span)?);
+        }
+        let tokens = Arc::new(ids);
+        self.sources.insert(key, Arc::downgrade(&tokens));
+        Ok(Text {
+            version,
+            key,
+            tokens,
+        })
     }
     pub fn observe(
         &mut self,
@@ -290,35 +429,81 @@ impl History {
         let mut touch = [0.; TOUCH];
         let mut bid = None;
         let mut ask = None;
+        let listing_key = scoped_key(listing.id());
         if let Some(seq) = book_seq {
-            let (b, a, when) = if let Some(b) = view.book(origin, listing).filter(|b| b.cut == seq)
-            {
-                (b.bids.first(), b.asks.first(), b.updated_at)
-            } else if let Some(t) = view.top_quote(origin, listing).filter(|t| t.cut == seq) {
-                (t.bids.first(), t.asks.first(), t.updated_at)
-            } else {
-                return Err("foreign book version".into());
-            };
-            bid = level(&mut touch[..7], b)?;
-            ask = level(&mut touch[7..14], a)?;
+            let (best_bid, best_ask, bid_count, ask_count, bid_total_q, ask_total_q, when, is_full) =
+                if let Some(b) = view.book(origin, listing).filter(|b| b.cut == seq) {
+                    (
+                        b.bids.first(),
+                        b.asks.first(),
+                        b.bids.len(),
+                        b.asks.len(),
+                        total_qty(b.bids.iter()),
+                        total_qty(b.asks.iter()),
+                        b.updated_at,
+                        true,
+                    )
+                } else if let Some(t) = view.top_quote(origin, listing).filter(|t| t.cut == seq) {
+                    (
+                        t.bids.first(),
+                        t.asks.first(),
+                        t.bids.len(),
+                        t.asks.len(),
+                        total_qty(t.bids.iter()),
+                        total_qty(t.asks.iter()),
+                        t.updated_at,
+                        false,
+                    )
+                } else {
+                    return Err("foreign book version".into());
+                };
+            bid = level(&mut touch[..7], best_bid)?;
+            ask = level(&mut touch[7..14], best_ask)?;
             touch[14] = 1.;
             touch[15..18].copy_from_slice(&integer(&since(
                 &Mag::from_u64(at.wall_ns),
                 &Mag::from_u64(when.wall_ns),
             )));
-        }
-        let mut history = [[0.; F]; 7];
-        if let Some(t) = self.tracks.get(&Subject::Agreement(listing.clone()).key()) {
-            history[0] = t.latest;
-            history[1] = t.mean;
-            history[5] = t.previous;
-            history[6] = t.variance;
-        }
-        if self.public > 0 {
-            for (x, y) in history[2].iter_mut().zip(&self.sum) {
-                *x = y.mean(self.public);
+            touch[24] = f32::from(is_full);
+            touch[25] = count_of(bid_count);
+            touch[26] = count_of(ask_count);
+            touch[27..30].copy_from_slice(&rational(&bid_total_q));
+            touch[30..33].copy_from_slice(&rational(&ask_total_q));
+            let bid_total = value(&bid_total_q)?;
+            let ask_total = value(&ask_total_q)?;
+            let total_depth = bid_total + ask_total;
+            if total_depth > 0. {
+                touch[33] = (bid_total - ask_total) / total_depth;
+            }
+            if let (Some(b), Some(a)) = (bid, ask) {
+                touch[34] = 1.;
+                let mid = (b + a) * 0.5;
+                if mid.abs() > 0. {
+                    touch[35] = (a - b) / mid.abs();
+                }
+            }
+            let live_quote = match (bid, ask) {
+                (Some(x), Some(y)) => Some(x.abs().max(y.abs())),
+                (Some(x), None) | (None, Some(x)) => Some(x.abs()),
+                (None, None) => None,
+            };
+            if let Some(s) = live_quote.filter(|v| v.is_finite() && *v > 0.) {
+                self.last_scale.insert(listing_key.clone(), s);
             }
         }
+        let scales = self.rates.len();
+        let mut latest = [0.; F];
+        let mut variance = [0.; F];
+        let mut filtered = vec![[0.; F]; scales];
+        let mut filtered_grad = vec![[0.; F]; scales];
+        if let Some(t) = self.tracks.get(&Subject::Agreement(listing.clone()).key()) {
+            latest = t.latest;
+            variance = t.variance;
+            filtered = t.filtered.clone();
+            filtered_grad = t.filtered_grad.clone();
+        }
+        let mut related_vec = [0.; F];
+        let mut declaration = [0.; F];
         let own = match self
             .tracks
             .get(&Subject::Intervention(listing.clone()).key())
@@ -330,12 +515,32 @@ impl History {
         let mut missing_sources = 0;
         if let Some(book) = Rulebook::listing(view, listing) {
             let mut related = Vec::new();
+            related.push(Subject::Source(book.listing.constituting_source.clone()).key());
+            for leg in &book.listing.legs {
+                related.push(Subject::Agreement(Agreement::of(leg.instrument.id().clone())).key());
+            }
             for p in &book.listing.params {
                 if let ParamValue::Agreement { agreement } = &p.value {
                     related.push(Subject::Agreement(agreement.clone()).key());
                 }
+                if let ParamValue::Legs { items } = &p.value {
+                    for leg in items {
+                        related.push(
+                            Subject::Agreement(Agreement::of(leg.instrument.id().clone())).key(),
+                        );
+                    }
+                }
                 if let ParamValue::Source { source } = &p.value {
                     related.push(Subject::Source(source.clone()).key());
+                }
+                if let ParamValue::Quantity { quantity } = &p.value {
+                    if let Some(reporters) =
+                        self.reported_by_quantity.get(&scoped_key(quantity.id()))
+                    {
+                        for rep in reporters {
+                            related.push(rep.clone());
+                        }
+                    }
                 }
             }
             related.sort();
@@ -344,18 +549,18 @@ impl History {
             for k in related {
                 if let Some(t) = self.tracks.get(&k) {
                     n += 1;
-                    for (x, v) in history[3].iter_mut().zip(t.mean) {
+                    for (x, v) in related_vec.iter_mut().zip(t.latest) {
                         *x += v;
                     }
                 }
             }
             if n > 0 {
-                for x in &mut history[3] {
+                for x in &mut related_vec {
                     *x /= float_of_usize(n)
                 }
             }
-            history[4] = vector(
-                encode::numeric_declaration(
+            declaration = vector(
+                encode::declaration(
                     &book.listing.params,
                     &book.listing.legs,
                     &Subject::Agreement(listing.clone()),
@@ -370,40 +575,63 @@ impl History {
             for doc in closure.documents {
                 sources.push(self.text(doc, processor)?);
             }
+            // Pre-tape archived documents are consulted ONLY when no on-tape lineage exists
+            // for that source and the listing's own cited venue terms name that exact digest.
+            let citations = match view.public_spec(&book.listing) {
+                Ok(Some((term, _))) => term.provenance.as_slice(),
+                Ok(None) | Err(_) => &[],
+            };
             for source in closure.owed {
-                if let Some(r) = view
-                    .source_lineage(&source)
-                    .filter(|s| !s.has_conflict())
-                    .and_then(|s| s.active())
-                    .filter(|r| r.observed_cut <= cut)
-                {
-                    let bytes: Option<Arc<[u8]>> = if let Some(body) = &r.body {
-                        Some(Arc::from(body.bytes()))
-                    } else if r.body_stored {
-                        let load = self
-                            .loader
-                            .as_ref()
-                            .ok_or("stored source requires blob reader")?;
-                        let digest = r
-                            .version
-                            .digest
-                            .bytes()
-                            .try_into()
-                            .map_err(|_| "source digest length")?;
-                        Some(Arc::from(load(digest)?))
-                    } else {
-                        None
-                    };
-                    if let Some(bytes) = bytes {
-                        if r.body_len
-                            .is_some_and(|n| usize::try_from(n) != Ok(bytes.len()))
-                        {
-                            return Err("wrong source length".into());
+                let matching_citation = citations.iter().find(|c| c.version.source == source);
+                if let Some(lineage) = view.source_lineage(&source) {
+                    if let Some(r) = (!lineage.has_conflict())
+                        .then(|| lineage.active())
+                        .flatten()
+                        .filter(|r| r.observed_cut <= cut)
+                    {
+                        let bytes: Option<Arc<[u8]>> = if let Some(body) = &r.body {
+                            Some(Arc::from(body.bytes()))
+                        } else if r.body_stored {
+                            let load = self
+                                .loader
+                                .as_ref()
+                                .ok_or("stored source requires blob reader")?;
+                            let digest = r
+                                .version
+                                .digest
+                                .bytes()
+                                .try_into()
+                                .map_err(|_| "source digest length")?;
+                            Some(Arc::from(load(digest)?))
+                        } else {
+                            None
+                        };
+                        if let Some(bytes) = bytes {
+                            if r.body_len
+                                .is_some_and(|n| usize::try_from(n) != Ok(bytes.len()))
+                            {
+                                return Err("wrong source length".into());
+                            }
+                            let doc = Document::of(r.version.clone(), bytes)
+                                .map_err(|e| format!("source digest: {e:?}"))?;
+                            let item = match matching_citation.filter(|c| c.version == r.version) {
+                                Some(citation) => self.cited_text(&doc, citation, processor)?,
+                                None => self.text(&doc, processor)?,
+                            };
+                            sources.push(item);
+                            continue;
                         }
-                        let doc = Document::of(r.version.clone(), bytes)
-                            .map_err(|e| format!("source digest: {e:?}"))?;
-                        sources.push(self.text(&doc, processor)?);
-                        continue;
+                    }
+                    // Never fall back to Prior when an on-tape lineage exists.
+                    missing_sources += 1;
+                    continue;
+                }
+                if let Some(prior) = &self.prior {
+                    if let Some(citation) = matching_citation {
+                        if let Ok(doc) = prior.document(citation, at.wall_ns) {
+                            sources.push(self.cited_text(&doc, citation, processor)?);
+                            continue;
+                        }
                     }
                 }
                 missing_sources += 1;
@@ -411,28 +639,121 @@ impl History {
             touch[18] = 1.;
             touch[19] = count_of(book.listing.obligations.len());
         }
-        sources.sort_by(|a, b| a.version.digest.bytes().cmp(b.version.digest.bytes()));
-        sources.dedup_by(|a, b| a.version == b.version);
+        sources.sort_by_key(|a| a.key);
+        sources.dedup_by(|a, b| a.key == b.key);
         touch[20] = count_of(sources.len());
         touch[21] = count_of(missing_sources);
         let phase =
             float_of(at.wall_ns % 86_400_000_000_000) / 86_400_000_000_000. * std::f32::consts::TAU;
         touch[22] = phase.sin();
         touch[23] = phase.cos();
+        let reference_scale = self.last_scale.get(&listing_key).copied();
         Ok(Observation {
             cut,
             at,
             origin: origin.to_owned(),
-            listing: scoped_key(listing.id()),
+            listing: listing_key,
             book_seq,
             sources,
             missing_sources,
             bid,
             ask,
+            last_print: None,
             payout_limit: None,
-            history: Arc::new(history),
+            settlement_scale: None,
+            reference_scale,
+            latest: Arc::new(latest),
+            related: Arc::new(related_vec),
+            declaration: Arc::new(declaration),
+            variance: Arc::new(variance),
+            filtered: Arc::new(filtered),
+            filtered_grad: Arc::new(filtered_grad),
+            filter_rates: Arc::new(self.rates.clone()),
             own: Arc::new(own),
             touch,
         })
+    }
+    /// Record an observed positive print price as a wire quotation scale for this listing.
+    pub fn record_print_scale(&mut self, listing: &Agreement, price: f32) {
+        let mag = price.abs();
+        if mag.is_finite() && mag > 0. {
+            self.last_scale.insert(scoped_key(listing.id()), mag);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use exact::name::Scoped;
+    use exact::num::Q;
+    use view::{Event, Op};
+
+    /// Exact RTRL sensitivity `filtered_grad` must match central finite differences
+    /// `(s(lambda + eps) - s(lambda - eps)) / (2 * eps)` across irregular timestamps.
+    #[test]
+    fn rtrl_filter_gradient_matches_finite_difference() {
+        let listing = Agreement::of(Scoped::of(b"test", b"rtrl"));
+        let steps: &[(u64, u64)] = &[
+            (1_000_000_000, 10),
+            (1_350_000_000, 25),
+            (4_800_000_000, 7),
+            (19_200_000_000, 42),
+        ];
+        let run = |lam: f32| -> (Features, Features) {
+            let mut h = History::with_rates(vec![lam]).expect("rates");
+            let mut view = View::new();
+            for (seq, &(wall_ns, price)) in steps.iter().enumerate() {
+                let cut = u64::try_from(seq).expect("seq");
+                let stamp = Stamp {
+                    wall_ns,
+                    monotonic_ns: wall_ns,
+                };
+                let ev = Event::TradePrint {
+                    origin: "test".into(),
+                    listing: listing.clone(),
+                    price: Q::from_u64(price),
+                    qty: Q::one(),
+                    side: None,
+                    trade_id: String::new(),
+                    event_ts: None,
+                    sending_ts: None,
+                };
+                view.apply(cut, stamp, &ev);
+                let transition = Transition {
+                    cut,
+                    stamp,
+                    ops: vec![Op::Apply {
+                        event: ev,
+                        sequenced: true,
+                        sending_wall_ns: None,
+                    }],
+                };
+                h.advance(&view, &transition).expect("advance");
+            }
+            let t = &h.tracks[&Subject::Agreement(listing.clone()).key()];
+            (t.filtered[0], t.filtered_grad[0])
+        };
+
+        let lam = 0.25f32;
+        let eps = 1e-3f32;
+        let (_, analytic) = run(lam);
+        let (plus, _) = run(lam + eps);
+        let (minus, _) = run(lam - eps);
+        let mut max_err = 0.0f32;
+        let mut max_mag = 0.0f32;
+        for i in 0..F {
+            let fd = (plus[i] - minus[i]) / (2.0 * eps);
+            max_err = max_err.max((analytic[i] - fd).abs());
+            max_mag = max_mag.max(analytic[i].abs());
+        }
+        assert!(
+            max_mag > 1e-3,
+            "expected nontrivial sensitivity, got {max_mag}"
+        );
+        assert!(
+            max_err < 1e-3,
+            "RTRL vs finite-difference mismatch: {max_err}"
+        );
     }
 }

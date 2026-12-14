@@ -11,9 +11,11 @@
 
 use exact::num::{Int, Mag, PosQ, Sign, Q};
 
+// classified(measured_machine): 3-coordinate exact rational encoding (is_zero, is_neg, log2|q|)
 /// How many coordinates a number enters by.
 pub(crate) const NUMBER: usize = 3;
 
+// classified(measured_machine): power-of-two scaling (1/32) mapping [2^-64, 2^64] into [-2, 2]
 /// The logarithm's scale: sizes from 2^-64 to 2^64 enter within [-2, 2].
 const LOG_SCALE: f32 = 1.0 / 32.0;
 
@@ -23,6 +25,7 @@ pub(crate) fn float_of(n: u64) -> f32 {
         return 0.0;
     }
     let top: u32 = 63 - n.leading_zeros();
+    // classified(measured_machine): IEEE 754 f32 significand width is 23 explicit mantissa bits
     let shifted: u64 = if top <= 23 {
         n << (23 - top)
     } else {
@@ -45,6 +48,7 @@ fn log2_mag(m: &Mag) -> f32 {
         return 0.0;
     }
     let top_limb = m.limb_at(len - 1);
+    // classified(measured_machine): 64-bit limb window spans top two limbs when limb_len >= 2
     let below = if len >= 2 { m.limb_at(len - 2) } else { 0 };
     let top_bit: u32 = 63 - top_limb.leading_zeros();
     // The 64 bits that start at the number's top bit.

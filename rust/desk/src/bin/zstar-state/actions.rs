@@ -51,7 +51,10 @@ impl Experiment {
 impl Run {
     pub(super) fn actions(&mut self, view: &View, t: &Transition) -> Result<(), String> {
         let mut observations = BTreeMap::new();
-        for row in self.panel.step(view, t)? {
+        let started = std::time::Instant::now();
+        let rows = self.panel.step(view, t)?;
+        self.report.panel_ns += started.elapsed().as_nanos();
+        for row in rows {
             self.table.observe(&row);
             if let Emitted::Action(action, baseline) = row {
                 let key = (
@@ -102,7 +105,7 @@ impl Run {
                             qs.push(case.query(*h, m));
                         }
                     }
-                    let predictions = self.model.predict(&qs)?;
+                    let predictions = self.trainer()?.predict(&qs)?;
                     for (q, p) in qs.iter().zip(predictions) {
                         let reference = if q.measure == Measure::Fill {
                             case.reference.get(&q.horizon_ns).copied()
@@ -117,6 +120,7 @@ impl Run {
                     return Err("duplicate action identity".into());
                 }
                 self.report.actions += 1;
+                self.report.peak_active = self.report.peak_active.max(self.active.len());
             } else {
                 self.apply_label(row)?;
             }
@@ -131,6 +135,10 @@ impl Run {
         let seq = row.usable;
         if row.observed_through > seq {
             return Err("label observed after use".into());
+        }
+        if row.change {
+            self.report.changes += 1;
+            return Ok(());
         }
         match row.kind {
             Kind::Settled { .. } => {
@@ -150,10 +158,7 @@ impl Run {
                     return Ok(());
                 }
                 if case.action.horizons.binary_search(&h).is_err() {
-                    // Event-selected stopping times are actual deterioration
-                    // observations, not trials at a prospectively chosen h.
-                    self.report.changes += 1;
-                    return Ok(());
+                    return Err("non-registered delay on scheduled observation".into());
                 }
                 let debit = case.pending(h, Measure::Entry, 5);
                 let p = case.pending(h, Measure::Fill, 0);
@@ -178,9 +183,7 @@ impl Run {
                             filled,
                         },
                     });
-                    if self.queue.len() >= self.options.batch {
-                        self.flush(seq)?;
-                    }
+                    // All sibling actions from this cut share one graph.
                 } else if let Some(prediction) = p.estimate {
                     self.report.score(&p.query, prediction, fraction, p.table)?;
                 } else {

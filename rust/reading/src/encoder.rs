@@ -18,9 +18,11 @@
 //!   feed-forward of width 3072 with GELU, and a residual and layer norm;
 //! - the last layer's states, `[n, 768]`.
 
+use std::collections::BTreeMap;
 use std::f32::consts::FRAC_1_SQRT_2;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use burn::module::{Module, Param};
 use burn::prelude::*;
@@ -193,6 +195,55 @@ fn relative_indices(n: usize) -> Result<(Vec<i64>, Vec<i64>), EncoderError> {
     Ok((c2p, p2c))
 }
 
+/// Cache of pure `(c2p, p2c)` gather tables by sequence length so repeated calls at the
+/// same length do not rebuild `n × n` log-bucket indices on the host.
+type RelativePair = (Arc<Vec<i64>>, Arc<Vec<i64>>);
+type RelativeCache = Mutex<BTreeMap<usize, RelativePair>>;
+
+fn cached_relative_indices(n: usize) -> Result<RelativePair, EncoderError> {
+    static CACHE: OnceLock<RelativeCache> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let mut guard = match cache.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if let Some((c2p, p2c)) = guard.get(&n) {
+        return Ok((Arc::clone(c2p), Arc::clone(p2c)));
+    }
+    let (c2p, p2c) = relative_indices(n)?;
+    let pair = (Arc::new(c2p), Arc::new(p2c));
+    guard.insert(n, (Arc::clone(&pair.0), Arc::clone(&pair.1)));
+    Ok(pair)
+}
+
+// classified(measured_machine): 256 MiB f32 attention-score budget fits 24 GiB L4 VRAM while batching all 12 heads up to b=16, n=512 or b=1, n=2048
+/// Element budget for simultaneous multi-head attention score tensors `[b, heads, n, n]`
+/// (~256 MiB in `f32`). Allows all twelve heads to run in one batched kernel up to `b=16, n=512`
+/// or `b=1, n=2048`, while automatically chunking heads for full `n=4096` sequences.
+const ATTENTION_ELEMENTS_BUDGET: usize = 64_000_000;
+
+/// Largest divisor of [`HEADS`] whose `[b, chunk, n, n]` attention scores stay inside
+/// [`ATTENTION_ELEMENTS_BUDGET`].
+fn head_chunk_size(b: usize, n: usize) -> usize {
+    let Some(per_head) = b.checked_mul(n).and_then(|v| v.checked_mul(n)) else {
+        return 1;
+    };
+    for chunk in [12usize, 6, 4, 3, 2, 1] {
+        if per_head
+            .checked_mul(chunk)
+            .is_some_and(|total| total <= ATTENTION_ELEMENTS_BUDGET)
+        {
+            return chunk;
+        }
+    }
+    1
+}
+
+// classified(measured_machine): IEEE 754 f32 softmax mask where exp(-1e9) == 0.0 without Inf/NaN backward hazards
+/// Additive logit mask for padded key positions (`exp(-1e9) == 0.0` in `f32` without `Inf`/`NaN`
+/// hazards in softmax backward).
+const PAD_ATTENTION_BIAS: f32 = -1.0e9;
+
 /// A linear map as `torch.nn.Linear` computes it, `x · Wᵀ + b`, with `Wᵀ` held as `[in, out]`.
 #[derive(Module, Debug)]
 pub(crate) struct Linear {
@@ -267,20 +318,21 @@ fn gelu<const D: usize>(x: Tensor<D>) -> Tensor<D> {
     x.mul_scalar(0.5).mul(erf)
 }
 
-/// What every layer reads besides its input: the normalized relative position embeddings and
-/// the two gather tables, `[b, 1, n, n]`, which every head reads. Rows attend only within their
-/// own sequence and all tokens are real, so no padding mask is needed.
+/// What every layer reads besides its input: the normalized relative position embeddings,
+/// the two gather tables `[b, chunk_heads, n, n]`, and an optional additive key mask
+/// `[b, 1, 1, n]` for variable-length padded batches.
 struct Context {
     relative: Tensor<2>,
     c2p: Tensor<4, Int>,
     p2c: Tensor<4, Int>,
+    chunk_heads: usize,
+    attention_bias: Option<Tensor<4>>,
 }
 
 impl Layer {
-    /// One layer. The heads are attended one at a time: each head's scores are its own (the
-    /// reference computes the twelve as one batch of independent products), so a head at a time
-    /// computes the same values while holding one head's `n × n` scores and gather tables at
-    /// once, not twelve: at 4,096 tokens that is 0.2 GB where the batch held 2.4 GB.
+    /// One layer. Computes all heads in a single batched `[b, HEADS, n, n]` kernel whenever
+    /// within [`ATTENTION_ELEMENTS_BUDGET`], falling back to head chunks of exact divisors of
+    /// [`HEADS`] for long sequences (e.g. `n = 4096`) to hold peak score memory bounded.
     fn forward(&self, h: Tensor<3>, context: &Context) -> Tensor<3> {
         let [b, n, _] = h.dims();
         let scale = scale();
@@ -289,32 +341,63 @@ impl Layer {
         let v = heads(self.value.forward3(h.clone()));
         // The position queries and keys, through the content's own maps (`share_att_key`).
         let positions = context.relative.clone().reshape([1, RELATIVE_ROWS, HIDDEN]);
-        let position_q = heads(self.query.forward3(positions.clone())).repeat_dim(0, b);
-        let position_k = heads(self.key.forward3(positions)).repeat_dim(0, b);
-        let mut attended = Vec::with_capacity(HEADS);
-        for head in 0..HEADS {
-            let q = q.clone().narrow(1, head, 1);
-            let k = k.clone().narrow(1, head, 1);
-            // Content to content: q · (kᵀ / s).
+        let position_q_1 = heads(self.query.forward3(positions.clone()));
+        let position_k_1 = heads(self.key.forward3(positions));
+        let position_q = if b > 1 {
+            position_q_1.repeat_dim(0, b)
+        } else {
+            position_q_1
+        };
+        let position_k = if b > 1 {
+            position_k_1.repeat_dim(0, b)
+        } else {
+            position_k_1
+        };
+        let attended = if context.chunk_heads == HEADS {
             let scores = q
                 .clone()
                 .matmul(k.clone().swap_dims(2, 3).div_scalar(scale));
-            // Content to position, gathered at each pair's bucket.
             let c2p = q
-                .matmul(position_k.clone().narrow(1, head, 1).swap_dims(2, 3))
+                .matmul(position_k.swap_dims(2, 3))
                 .gather(3, context.c2p.clone());
-            // Position to content, gathered by the key's row and then turned to the query's.
             let p2c = k
-                .matmul(position_q.clone().narrow(1, head, 1).swap_dims(2, 3))
+                .matmul(position_q.swap_dims(2, 3))
                 .gather(3, context.p2c.clone())
                 .swap_dims(2, 3);
             let relative = c2p.div_scalar(scale).add(p2c.div_scalar(scale));
-            let probabilities = softmax(scores.add(relative), 3);
-            attended.push(probabilities.matmul(v.clone().narrow(1, head, 1)));
-        }
-        let attended = Tensor::cat(attended, 1)
-            .swap_dims(1, 2)
-            .reshape([b, n, HIDDEN]);
+            let mut logits = scores.add(relative);
+            if let Some(bias) = &context.attention_bias {
+                logits = logits.add(bias.clone());
+            }
+            softmax(logits, 3).matmul(v)
+        } else {
+            let chunk = context.chunk_heads;
+            let mut parts = Vec::with_capacity(HEADS / chunk);
+            let mut start = 0;
+            while start < HEADS {
+                let qh = q.clone().narrow(1, start, chunk);
+                let kh = k.clone().narrow(1, start, chunk);
+                let scores = qh
+                    .clone()
+                    .matmul(kh.clone().swap_dims(2, 3).div_scalar(scale));
+                let c2p = qh
+                    .matmul(position_k.clone().narrow(1, start, chunk).swap_dims(2, 3))
+                    .gather(3, context.c2p.clone());
+                let p2c = kh
+                    .matmul(position_q.clone().narrow(1, start, chunk).swap_dims(2, 3))
+                    .gather(3, context.p2c.clone())
+                    .swap_dims(2, 3);
+                let relative = c2p.div_scalar(scale).add(p2c.div_scalar(scale));
+                let mut logits = scores.add(relative);
+                if let Some(bias) = &context.attention_bias {
+                    logits = logits.add(bias.clone());
+                }
+                parts.push(softmax(logits, 3).matmul(v.clone().narrow(1, start, chunk)));
+                start += chunk;
+            }
+            Tensor::cat(parts, 1)
+        };
+        let attended = attended.swap_dims(1, 2).reshape([b, n, HIDDEN]);
         let attention = self
             .attention_norm
             .forward(self.attention_output.forward3(attended).add(h));
@@ -641,14 +724,6 @@ impl Deberta {
         sequences: &[&[u32]],
         n: usize,
     ) -> Result<Tensor<3>, EncoderError> {
-        if n == 0 || n > MAX_LEN {
-            return Err(EncoderError::Length { length: n });
-        }
-        let b = sequences.len();
-        let embeddings = self.word_embeddings.val();
-        let device = embeddings.device();
-        let vocabulary = embeddings.dims()[0];
-        let mut ids = Vec::with_capacity(b * n);
         for (row, sequence) in sequences.iter().enumerate() {
             if sequence.len() != n {
                 return Err(EncoderError::BatchLength {
@@ -657,28 +732,97 @@ impl Deberta {
                     actual: sequence.len(),
                 });
             }
+        }
+        self.batch_states_padded(sequences, n)
+    }
+
+    /// Encode a batch of variable-length sequences padded to `padded_len` (`1 <= len <= padded_len
+    /// <= MAX_LEN`). Padded positions are masked to zero after embedding LayerNorm and given
+    /// [`PAD_ATTENTION_BIAS`] on key attention so real tokens receive mathematically identical
+    /// hidden states and gradients to unpadded single-sequence execution.
+    pub(crate) fn batch_states_padded(
+        &self,
+        sequences: &[&[u32]],
+        padded_len: usize,
+    ) -> Result<Tensor<3>, EncoderError> {
+        if padded_len == 0 || padded_len > MAX_LEN {
+            return Err(EncoderError::Length { length: padded_len });
+        }
+        let b = sequences.len();
+        if b == 0 {
+            return Err(EncoderError::Length { length: 0 });
+        }
+        let embeddings = self.word_embeddings.val();
+        let device = embeddings.device();
+        let vocabulary = embeddings.dims()[0];
+        let mut ids = Vec::with_capacity(b * padded_len);
+        let mut has_padding = false;
+        for sequence in sequences {
+            if sequence.is_empty() || sequence.len() > padded_len {
+                return Err(EncoderError::Length {
+                    length: sequence.len(),
+                });
+            }
+            if sequence.len() < padded_len {
+                has_padding = true;
+            }
             for &id in *sequence {
                 if !matches!(usize::try_from(id), Ok(at) if at < vocabulary) {
                     return Err(EncoderError::Token { id, vocabulary });
                 }
                 ids.push(i64::from(id));
             }
+            ids.resize(ids.len() + (padded_len - sequence.len()), 0);
         }
-        let ids: Tensor<1, Int> = Tensor::from_data(TensorData::new(ids, [b * n]), &device);
-        let embedded = embeddings.select(0, ids).reshape([b, n, HIDDEN]);
-        // Every token is real, so the mask multiplies by one: it is applied, as the reference
-        // applies it, and changes nothing.
+        let ids: Tensor<1, Int> =
+            Tensor::from_data(TensorData::new(ids, [b * padded_len]), &device);
+        let embedded = embeddings.select(0, ids).reshape([b, padded_len, HIDDEN]);
         let mut h = self.embedding_norm.forward(embedded);
-        let (c2p, p2c) = relative_indices(n)?;
-        let gather = |table: Vec<i64>| -> Tensor<4, Int> {
-            Tensor::<2, Int>::from_data(TensorData::new(table, [n, n]), &device)
-                .reshape([1, 1, n, n])
-                .repeat_dim(0, b)
+        let attention_bias = if has_padding {
+            let mut token_mask = Vec::with_capacity(b * padded_len);
+            let mut bias = Vec::with_capacity(b * padded_len);
+            for sequence in sequences {
+                let real = sequence.len();
+                token_mask.resize(token_mask.len() + real, 1.0f32);
+                token_mask.resize(token_mask.len() + (padded_len - real), 0.0f32);
+                bias.resize(bias.len() + real, 0.0f32);
+                bias.resize(bias.len() + (padded_len - real), PAD_ATTENTION_BIAS);
+            }
+            let mask =
+                Tensor::<3>::from_data(TensorData::new(token_mask, [b, padded_len, 1]), &device);
+            h = h.mul(mask);
+            Some(Tensor::<4>::from_data(
+                TensorData::new(bias, [b, 1, 1, padded_len]),
+                &device,
+            ))
+        } else {
+            None
+        };
+        let (c2p, p2c) = cached_relative_indices(padded_len)?;
+        let chunk_heads = head_chunk_size(b, padded_len);
+        let gather = |table: &Arc<Vec<i64>>| -> Tensor<4, Int> {
+            let base = Tensor::<2, Int>::from_data(
+                TensorData::new(table.as_ref().clone(), [padded_len, padded_len]),
+                &device,
+            )
+            .reshape([1, 1, padded_len, padded_len]);
+            let with_heads = if chunk_heads > 1 {
+                base.repeat_dim(1, chunk_heads)
+            } else {
+                base
+            };
+            if b > 1 {
+                with_heads.repeat_dim(0, b)
+            } else {
+                with_heads
+            }
         };
         let context = Context {
             relative: self.relative_norm.forward(self.relative_embeddings.val()),
-            c2p: gather(c2p),
-            p2c: gather(p2c),
+            c2p: gather(&c2p),
+            p2c: gather(&p2c),
+            chunk_heads,
+            attention_bias,
         };
         for layer in &self.layers {
             h = layer.forward(h, &context);
@@ -737,5 +881,174 @@ mod tests {
             assert_eq!(c2p[i * n + j], (b + span).clamp(0, 511));
             assert_eq!(p2c[i * n + j], (span - b).clamp(0, 511));
         }
+    }
+
+    /// Head-chunk sizing stays inside the score budget and always divides `HEADS`.
+    #[test]
+    fn head_chunks_divide_heads_and_respect_budget() {
+        use super::{head_chunk_size, HEADS};
+        for (b, n, expected) in [
+            (1, 64, 12),
+            (16, 512, 12),
+            (1, 2048, 12),
+            (1, 4096, 3),
+            (4, 4096, 1),
+        ] {
+            let chunk = head_chunk_size(b, n);
+            assert_eq!(HEADS % chunk, 0);
+            assert_eq!(chunk, expected, "b={b}, n={n}");
+        }
+    }
+
+    /// Padded variable-length batching must reproduce unpadded single-sequence forward states
+    /// and backward gradients (including zero gradient leakage into pad token 0).
+    #[test]
+    fn padded_batch_matches_single_sequence_forward_and_gradients() {
+        use super::{Deberta, Layer, Linear, Norm, HIDDEN, INTERMEDIATE, RELATIVE_ROWS};
+        use burn::module::Param;
+        use burn::prelude::*;
+        use burn::tensor::TensorData;
+
+        let device = Device::flex().autodiff();
+        let det = |len: usize, seed: u32| -> Vec<f32> {
+            let mut s = seed;
+            let mut out = Vec::with_capacity(len);
+            for _ in 0..len {
+                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let signed = i32::from_ne_bytes(s.to_ne_bytes());
+                let top = i16::try_from(signed >> 16).expect("16-bit");
+                out.push(f32::from(top) / 32768.0 * 0.05);
+            }
+            out
+        };
+        let lin = |r: usize, c: usize, seed: u32| -> Linear {
+            Linear {
+                weight: Param::from_tensor(Tensor::from_data(
+                    TensorData::new(det(r * c, seed), [r, c]),
+                    &device,
+                )),
+                bias: Param::from_tensor(Tensor::from_data(
+                    TensorData::new(det(c, seed + 1), [c]),
+                    &device,
+                )),
+            }
+        };
+        let norm = |seed: u32| -> Norm {
+            Norm {
+                gamma: Param::from_tensor(Tensor::from_data(
+                    TensorData::new(vec![1.0f32; HIDDEN], [HIDDEN]),
+                    &device,
+                )),
+                beta: Param::from_tensor(Tensor::from_data(
+                    TensorData::new(det(HIDDEN, seed), [HIDDEN]),
+                    &device,
+                )),
+            }
+        };
+        let layer = |seed: u32| -> Layer {
+            Layer {
+                query: lin(HIDDEN, HIDDEN, seed),
+                key: lin(HIDDEN, HIDDEN, seed + 2),
+                value: lin(HIDDEN, HIDDEN, seed + 4),
+                attention_output: lin(HIDDEN, HIDDEN, seed + 6),
+                attention_norm: norm(seed + 8),
+                intermediate: lin(HIDDEN, INTERMEDIATE, seed + 10),
+                output: lin(INTERMEDIATE, HIDDEN, seed + 12),
+                output_norm: norm(seed + 14),
+            }
+        };
+        let vocab = 16usize;
+        let model = Deberta {
+            word_embeddings: Param::from_tensor(Tensor::from_data(
+                TensorData::new(det(vocab * HIDDEN, 7), [vocab, HIDDEN]),
+                &device,
+            )),
+            embedding_norm: norm(19),
+            relative_embeddings: Param::from_tensor(Tensor::from_data(
+                TensorData::new(det(RELATIVE_ROWS * HIDDEN, 23), [RELATIVE_ROWS, HIDDEN]),
+                &device,
+            )),
+            relative_norm: norm(29),
+            layers: vec![layer(41), layer(71)],
+        };
+
+        // Token 0 is intentionally absent from all real sequences so any padding gradient leaks
+        // directly into row 0 of word_embeddings.
+        let seq_a: &[u32] = &[1, 3, 5, 7, 9];
+        let seq_b: &[u32] = &[2, 4, 6, 8, 10, 11, 12, 13, 14, 15, 3];
+        let seq_c: &[u32] = &[4, 1, 9];
+
+        let solo_a = model
+            .batch_states(&[seq_a], seq_a.len())
+            .expect("solo a")
+            .reshape([seq_a.len(), HIDDEN]);
+        let solo_b = model
+            .batch_states(&[seq_b], seq_b.len())
+            .expect("solo b")
+            .reshape([seq_b.len(), HIDDEN]);
+        let solo_c = model
+            .batch_states(&[seq_c], seq_c.len())
+            .expect("solo c")
+            .reshape([seq_c.len(), HIDDEN]);
+        let solo_loss = solo_a.clone().square().sum()
+            + solo_b.clone().square().sum()
+            + solo_c.clone().square().sum();
+        let solo_grads = solo_loss.backward();
+
+        let batched = model
+            .batch_states_padded(&[seq_a, seq_b, seq_c], 16)
+            .expect("batched");
+        let bat_a = batched
+            .clone()
+            .narrow(0, 0, 1)
+            .narrow(1, 0, seq_a.len())
+            .reshape([seq_a.len(), HIDDEN]);
+        let bat_b = batched
+            .clone()
+            .narrow(0, 1, 1)
+            .narrow(1, 0, seq_b.len())
+            .reshape([seq_b.len(), HIDDEN]);
+        let bat_c = batched
+            .narrow(0, 2, 1)
+            .narrow(1, 0, seq_c.len())
+            .reshape([seq_c.len(), HIDDEN]);
+        let bat_loss = bat_a.clone().square().sum()
+            + bat_b.clone().square().sum()
+            + bat_c.clone().square().sum();
+        let bat_grads = bat_loss.backward();
+
+        for (solo, bat) in [(&solo_a, &bat_a), (&solo_b, &bat_b), (&solo_c, &bat_c)] {
+            let s = solo.clone().try_into_vec_as::<f32>().expect("solo vec");
+            let b = bat.clone().try_into_vec_as::<f32>().expect("bat vec");
+            let max_diff = s
+                .iter()
+                .zip(&b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_diff < 1e-4, "forward mismatch: {max_diff}");
+        }
+
+        let emb_solo = model
+            .word_embeddings
+            .grad(&solo_grads)
+            .expect("solo emb grad")
+            .try_into_vec_as::<f32>()
+            .expect("solo emb vec");
+        let emb_bat = model
+            .word_embeddings
+            .grad(&bat_grads)
+            .expect("bat emb grad")
+            .try_into_vec_as::<f32>()
+            .expect("bat emb vec");
+        // Pad token 0 must receive exact zero gradient.
+        for &g in &emb_bat[..HIDDEN] {
+            assert_eq!(g, 0.0, "padding leaked gradient into token 0");
+        }
+        let max_grad_diff = emb_solo
+            .iter()
+            .zip(&emb_bat)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_grad_diff < 1e-4, "gradient mismatch: {max_grad_diff}");
     }
 }

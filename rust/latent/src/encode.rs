@@ -19,10 +19,12 @@ use crate::subject::Subject;
 
 /// Number of encoded kinds; custody never occupies a trainable row.
 pub(crate) const KINDS: usize = Kind::Clock.index() + 1;
+// classified(measured_machine): fixed event-header feature row width (64 floats)
 /// Width of each record feature row.
 pub(crate) const WIDTH: usize = 64;
-/// Public set channels, including position-bearing content blocks.
-pub(crate) const SETS: usize = 5;
+/// Public numeric and structural set channels. Governing text enters through `reading::governance::Reader`.
+pub(crate) const SETS: usize = Set::Legs.index() + 1;
+// classified(measured_machine): fixed set-member feature row width (21 floats)
 /// Width of each set member row:
 /// `term`: 9 kind indicators + 3 scalar + 1 has_instant_offset + 6 instant + 1 flag + 1 extra = 21.
 /// `level_update`: 3 price + 3 qty + 2 op indicators = 8 (<= 21).
@@ -79,17 +81,15 @@ pub(crate) enum Set {
     Asks,
     Params,
     Legs,
-    Content,
 }
 
 impl Set {
-    pub(crate) fn index(self) -> usize {
+    pub(crate) const fn index(self) -> usize {
         match self {
             Set::Bids => 0,
             Set::Asks => 1,
             Set::Params => 2,
             Set::Legs => 3,
-            Set::Content => 4,
         }
     }
 }
@@ -191,6 +191,13 @@ fn leg_row(leg: &Leg) -> Vec<f32> {
     v
 }
 
+/// The venue adapter, not the statistical model, resolves leg identities.
+fn rfq_instrument(leg: &view::RfqLegSelection) -> Option<&Agreement> {
+    leg.listing
+        .as_ref()
+        .filter(|m| !leg.market_id.is_empty() && m.id().code() == leg.market_id.as_bytes())
+}
+
 fn param_is_subject_agreement(subject: &Subject, agreement: &Agreement) -> bool {
     match subject {
         Subject::Agreement(own) => own == agreement,
@@ -212,7 +219,7 @@ fn param_is_subject_quantity(subject: &Subject, quantity: &Quantity) -> bool {
 
 /// Encode one [`Param`] into a fixed-width `MEMBER` vector using an exact `Option<&Mag>` wall
 /// reference (zero `Mag::Wide` truncation, explicit `has_instant_offset` presence bit).
-pub(crate) fn term(
+fn term(
     p: &Param,
     subject: &Subject,
     now_wall: Option<&Mag>,
@@ -398,51 +405,21 @@ impl Builder {
         self.members.push(Member { set, at });
     }
 
-    /// Every byte participates, including repeated blocks and trailing NULs. Absolute
-    /// block coordinates preserve word order without relying on catalog identifiers.
-    fn content(&mut self, bytes: &[u8]) {
-        self.content_field(bytes, 0.0);
-    }
-
-    fn content_field(&mut self, bytes: &[u8], field: f32) {
-        for (i, chunk) in bytes.chunks(8).enumerate() {
-            let mut at = [0.0; MEMBER];
-            for (slot, b) in at.iter_mut().zip(i.to_le_bytes()) {
-                *slot = f32::from(b) / 255.0;
-            }
-            for (slot, &b) in at[8..16].iter_mut().zip(chunk) {
-                *slot = (f32::from(b) - 127.5) / 127.5;
-            }
-            at[16] = count_of(chunk.len());
-            at[17] = count_of(bytes.len());
-            at[18] = field;
-            self.members.push(Member {
-                set: Set::Content,
-                at,
-            });
-        }
-    }
-
     fn parameter(
         &mut self,
         p: &Param,
         subject: &Subject,
         wall: Option<&Mag>,
-        bytes: bool,
     ) -> Result<(), EncodingOverflow> {
         self.member(Set::Params, &term(p, subject, wall)?);
         match &p.value {
-            ParamValue::Inline { text, .. } => {
-                if bytes {
-                    self.content(text.bytes());
-                }
-            }
             ParamValue::Legs { items } => {
                 for leg in items {
                     self.member(Set::Legs, &leg_row(leg));
                 }
             }
-            ParamValue::Agreement { .. }
+            ParamValue::Inline { .. }
+            | ParamValue::Agreement { .. }
             | ParamValue::Scalar { .. }
             | ParamValue::Flag { .. }
             | ParamValue::Instant { .. }
@@ -475,32 +452,11 @@ pub(crate) fn declaration(
     since_ns: Option<&Int>,
     wall: Option<&Mag>,
 ) -> Result<Encoded, EncodingOverflow> {
-    declaration_fields(params, legs, subject, since_ns, wall, true)
-}
-
-pub(crate) fn numeric_declaration(
-    params: &[Param],
-    legs: &[Leg],
-    subject: &Subject,
-    since_ns: Option<&Int>,
-    wall: Option<&Mag>,
-) -> Result<Encoded, EncodingOverflow> {
-    declaration_fields(params, legs, subject, since_ns, wall, false)
-}
-
-fn declaration_fields(
-    params: &[Param],
-    legs: &[Leg],
-    subject: &Subject,
-    since_ns: Option<&Int>,
-    wall: Option<&Mag>,
-    bytes: bool,
-) -> Result<Encoded, EncodingOverflow> {
     let mut b = Builder::new(Kind::ListingDeclared, subject, since_ns);
     b.push(count_of(params.len()));
     b.push(count_of(legs.len()));
     for p in params {
-        b.parameter(p, subject, wall, bytes)?;
+        b.parameter(p, subject, wall)?;
     }
     for leg in legs {
         b.member(Set::Legs, &leg_row(leg));
@@ -516,37 +472,16 @@ pub(crate) fn event(
     since_ns: Option<&Int>,
     view: &view::View,
 ) -> Result<Option<Encoded>, EncodingOverflow> {
-    event_fields(ev, subject, stamp, since_ns, view, true)
-}
-
-pub(crate) fn numeric(
-    ev: &Event,
-    subject: &Subject,
-    stamp: Stamp,
-    since_ns: Option<&Int>,
-    view: &view::View,
-) -> Result<Option<Encoded>, EncodingOverflow> {
-    event_fields(ev, subject, stamp, since_ns, view, false)
-}
-
-fn event_fields(
-    ev: &Event,
-    subject: &Subject,
-    stamp: Stamp,
-    since_ns: Option<&Int>,
-    view: &view::View,
-    bytes: bool,
-) -> Result<Option<Encoded>, EncodingOverflow> {
     let wall = Mag::from_u64(stamp.wall_ns);
     match ev {
         Event::ListingDeclared { params, legs, .. } => {
-            declaration_fields(params, legs, subject, since_ns, Some(&wall), bytes)
+            declaration(params, legs, subject, since_ns, Some(&wall))
         }
         Event::AgreementTerms { params, .. } => {
             let mut b = Builder::new(Kind::AgreementTerms, subject, since_ns);
             b.push(count_of(params.len()));
             for p in params {
-                b.parameter(p, subject, Some(&wall), bytes)?;
+                b.parameter(p, subject, Some(&wall))?;
             }
             b.finish()
         }
@@ -669,7 +604,7 @@ fn event_fields(
                         row[3..6].copy_from_slice(&rational(grade));
                     }
                     if let Some(book) =
-                        crate::factor::instrument(leg).and_then(|claim| view.book(origin, claim))
+                        rfq_instrument(leg).and_then(|claim| view.book(origin, claim))
                     {
                         for (i, level) in [(6, book.bids.first()), (13, book.asks.first())] {
                             if let Some(level) = level {
@@ -692,7 +627,6 @@ fn event_fields(
             unit,
             basis,
             preliminary,
-            label,
             stated_underlying,
             ..
         } => {
@@ -700,14 +634,9 @@ fn event_fields(
             b.valued(value, unit);
             b.extend(&basis_bits(*basis));
             b.flag(*preliminary);
-            // The issuer can report the same award for different fixings.
-            // Preserve the published spelling, numeric value and their
-            // presence independently, only on receipt of the determination.
-            b.content(label.as_bytes());
             b.flag(stated_underlying.is_some());
             if let Some(report) = stated_underlying {
                 b.opt_q(report.value.as_ref());
-                b.content_field(report.text.as_bytes(), 1.0);
             }
             b.finish()
         }
@@ -730,13 +659,11 @@ fn event_fields(
             value,
             unit,
             valid_at,
-            period,
             revision_seq,
             published_at,
             ..
         } => {
             let mut b = Builder::new(Kind::Release, subject, since_ns);
-            b.content(period.as_bytes());
             b.q(&Q::from_u64(u64::from(*revision_seq)));
             b.opt_instant(published_at.as_ref(), &wall);
             b.valued(value, unit);
@@ -829,11 +756,6 @@ fn event_fields(
             b.opt_instant(effective_at.as_ref(), &wall);
             b.flag(supersedes.is_some());
             b.flag(body.is_some());
-            if bytes {
-                if let Some(body) = body {
-                    b.content(body);
-                }
-            }
             b.finish()
         }
         Event::SourceUnavailable {

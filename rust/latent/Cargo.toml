@@ -19,7 +19,6 @@ cuda = ["burn/cuda"]
 reading = { path = "../reading" }
 burn = { version = "=0.22.1", default-features = false, features = ["std", "autodiff", "optim", "flex", "simd", "rayon"] }
 exact = { path = "../exact" }
-libm = "0.2"
 sha2 = "0.10"
 view = { path = "../view" }
 
