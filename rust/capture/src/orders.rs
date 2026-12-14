@@ -161,6 +161,11 @@ pub fn check_acting_feeds(
 /// The identity of a custody tape: its first envelope, and the SHA-256 of that envelope's bytes,
 /// which is what a word names.
 pub fn tape_identity(writer: &TapeWriter) -> Result<(tape::record::Envelope, [u8; 32]), String> {
+    // A live writer's `append_durable(Record::Began)` returns once synced to `write_ahead` while
+    // the archive thread writes segment 0 asynchronously; flush before opening `TapeReader`.
+    writer
+        .flush()
+        .map_err(|err| format!("flush tape before reading identity: {err}"))?;
     let first = tape::store::TapeReader::open(&writer.dir())
         .and_then(|mut reader| reader.read_next())
         .map_err(|err| format!("read the tape's first record: {err}"))?
@@ -183,7 +188,11 @@ pub fn record_word(writer: &TapeWriter, word: &WordSpec, run_id: u64) -> Result<
             }
         }
         None => {
-            // The first run boundary on the tape is this run's own.
+            // The first run boundary on the tape is this run's own; flush so this run's `Began`
+            // record is visible on the archive segments `TapeReader` reads.
+            writer
+                .flush()
+                .map_err(|err| format!("flush tape before reading first run: {err}"))?;
             let mut reader = tape::store::TapeReader::open(&writer.dir())
                 .map_err(|err| format!("read the tape: {err}"))?;
             let first_run = loop {
