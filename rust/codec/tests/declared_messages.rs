@@ -199,6 +199,31 @@ fn the_kalshi_catalog_is_read_by_its_declaration() {
                 assert!(params.iter().any(|p| name(p) == stated), "{ticker} {stated}");
             }
         }
+        // A market Kalshi states as a combination declares its legs: each selected market held
+        // long where its side is yes and short where it is no, one of each to one combination.
+        let declared_legs = stated
+            .events
+            .iter()
+            .find_map(|event| {
+                if let Event::ListingDeclared { listing, legs, .. } = event {
+                    (listing.id().code() == ticker.as_bytes()).then(|| legs.clone())
+                } else {
+                    None
+                }
+            })
+            .expect("the market's declaration");
+        assert!(declared_legs.len() == legs, "{ticker}");
+        for (leg, selected) in declared_legs.iter().zip(market["mve_selected_legs"].as_array().into_iter().flatten()) {
+            assert!(leg.instrument.id().registry() == b"kalshi market", "{ticker}");
+            assert!(leg.instrument.id().code() == selected["market_ticker"].as_str().expect("leg market").as_bytes(), "{ticker}");
+            let long = match selected["side"].as_str() {
+                Some("yes") => true,
+                Some("no") => false,
+                other => panic!("{ticker}: a recorded leg side {other:?}"),
+            };
+            assert!(matches!(leg.sign, exact::num::Sign::Pos) == long, "{ticker}");
+            assert!(leg.ratio == exact::num::PosQ::one(), "{ticker}");
+        }
         for unstated in ["least_fill", "full_payout", "payoff sides", "mve_selected_legs"] {
             assert!(params.iter().all(|p| name(p) != unstated), "{ticker} {unstated}");
         }

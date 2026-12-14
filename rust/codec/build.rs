@@ -389,8 +389,11 @@ impl Shape {
 /// What a record declares of its subject.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Declares {
-    /// A listing, constituted by the source `code` in `registry`.
-    Listing { registry: String, code: String },
+    /// A listing, constituted by the source `code` in `registry`. Where the venue states the
+    /// listing as a combination of others, `legs` names the declared parameters that hold each
+    /// leg's instrument and its side, and the side's token for a leg held long and for one
+    /// held short.
+    Listing { registry: String, code: String, legs: Option<[String; 4]> },
     /// Terms of an agreement that listings are under.
     Agreement,
     /// Terms of an account at the venue, scoped by the subject. `whole` where each record is
@@ -483,6 +486,7 @@ fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Recor
                 | "fields"
                 | "withheld"
                 | "when"
+                | "legs"
         ) {
             return Err(format!("unknown member {key:?}"));
         }
@@ -522,6 +526,24 @@ fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Recor
         ((Some("listing"), Some(source), None, None), None) => Declares::Listing {
             registry: text(source, "registry").ok_or("constituting_source states no registry")?,
             code: text(source, "code").ok_or("constituting_source states no code")?,
+            legs: match map.get("legs") {
+                None => None,
+                Some(stated) => {
+                    let stated = stated.as_object().ok_or("legs is not an object")?;
+                    if let Some(key) = stated.keys().find(|key| !matches!(key.as_str(), "instrument" | "side" | "long" | "short")) {
+                        return Err(format!("legs states an unknown member {key:?}"));
+                    }
+                    let named = |key: &str| {
+                        stated
+                            .get(key)
+                            .and_then(Value::as_str)
+                            .filter(|text| !text.is_empty())
+                            .map(str::to_owned)
+                            .ok_or(format!("legs states no {key}"))
+                    };
+                    Some([named("instrument")?, named("side")?, named("long")?, named("short")?])
+                }
+            },
         },
         ((Some("listing"), None, _, _), None) => {
             return Err("a listing states no constituting_source".into())
@@ -1133,8 +1155,14 @@ fn write_record(out: &mut String, record: &Record) {
 /// The statement a record's reading ends in.
 fn finish(record: &Record) -> String {
     let end = match &record.declares {
-        Declares::Listing { registry, code } => {
-            format!("st.listing({}, {}, out)?;", lit(registry), lit(code))
+        Declares::Listing { registry, code, legs } => {
+            let legs = match legs {
+                None => "None".to_owned(),
+                Some([instrument, side, long, short]) => {
+                    format!("Some([{}, {}, {}, {}])", lit(instrument), lit(side), lit(long), lit(short))
+                }
+            };
+            format!("st.listing({}, {}, {legs}, out)?;", lit(registry), lit(code))
         }
         Declares::Agreement => "st.agreement_terms(out)?;".into(),
         Declares::AccountTerms { whole } => format!("st.account_terms({whole}, out)?;"),

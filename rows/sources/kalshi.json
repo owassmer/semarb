@@ -172,6 +172,7 @@
       "declares": "listing",
       "subject": {"at": "$.ticker", "registry": "kalshi market"},
       "constituting_source": {"registry": "kalshi source", "code": "kalshi_rulebook"},
+      "legs": {"instrument": "leg market", "side": "leg side", "long": "yes", "short": "no"},
       "provenance": [
         {"doc_key": "kalshi_openapi", "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3", "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml", "from": "    Market:", "through": "x-omitempty: false"}
       ],

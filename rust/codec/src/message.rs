@@ -20,7 +20,7 @@ pub mod scan;
 use exact::instant::UtcInstant;
 use exact::name::{Agreement, Asset, Quantity, Scoped, Source};
 use exact::num::{Cmp, Part, Q, Sign};
-use exact::schema::{Param, ParamValue};
+use exact::schema::{Leg, Param, ParamValue};
 use exact::text::Text;
 use view::{Event, LifecycleKind, StatedValue};
 
@@ -1051,19 +1051,70 @@ impl<'f> Statement<'f> {
         Ok(Agreement::of(Scoped::of(registry.as_bytes(), subject.as_bytes())))
     }
 
+    /// The legs of a listing the venue states as a combination of others: the declaration names
+    /// the parameter that holds each leg's instrument (an agreement, in the order the venue
+    /// lists the legs) and the one that holds its side, with the side's token for a leg held
+    /// long and for one held short. One of each leg to one of the whole. A record that states
+    /// instruments and sides of different counts, or a side that is neither token, is refused.
+    fn legs(&self, [instrument, side, long, short]: [&str; 4]) -> Result<Vec<Leg>, DecodeError> {
+        // An element of a list the venue writes is stated under the field's name and its place,
+        // `name[0]`, `name[1]`, so the legs are read in the venue's order until neither is stated.
+        let stated = |name: &str, index: usize| {
+            let named = term(&format!("{name}[{index}]"));
+            self.params.iter().find(|param| param.quantity == named).map(|param| &param.value)
+        };
+        let mut legs = Vec::new();
+        loop {
+            let index = legs.len();
+            let (agreement, sign) = match (stated(instrument, index), stated(side, index)) {
+                (None, None) => break,
+                (Some(ParamValue::Agreement { agreement }), Some(ParamValue::Quantity { quantity })) => {
+                    let token = quantity.id().code();
+                    if token == long.as_bytes() {
+                        (agreement, Sign::Pos)
+                    } else if token == short.as_bytes() {
+                        (agreement, Sign::Neg)
+                    } else {
+                        return Err(self.refused(format!("states the side of leg {index} as neither declared token")));
+                    }
+                }
+                (Some(_), Some(_)) | (Some(_), None) | (None, Some(_)) => {
+                    return Err(self.refused(format!("states leg {index} without both its instrument and its side")));
+                }
+            };
+            legs.push(Leg {
+                instrument: Asset::of(Scoped::of(agreement.id().registry(), agreement.id().code())),
+                sign,
+                ratio: exact::num::PosQ::one(),
+            });
+        }
+        Ok(legs)
+    }
+
     /// End the statement as the declaration of a listing constituted by the source `code` of
-    /// `registry`. A record that states no parameter of the listing declares nothing of it; what
-    /// it states beside the listing (a lifecycle signal, a determination) stands.
-    pub fn listing(mut self, registry: &str, code: &str, out: &mut Stated) -> Result<(), DecodeError> {
+    /// `registry`, with the legs it states where the declaration names them. A record that
+    /// states no parameter of the listing declares nothing of it; what it states beside the
+    /// listing (a lifecycle signal, a determination) stands.
+    pub fn listing(
+        mut self,
+        registry: &str,
+        code: &str,
+        legs: Option<[&str; 4]>,
+        out: &mut Stated,
+    ) -> Result<(), DecodeError> {
         self.reduce()?;
         let listing = self.subject()?;
+        let legs = match legs {
+            Some(named) => self.legs(named)?,
+            None => Vec::new(),
+        };
         if !self.params.is_empty() {
             out.cited.push(self.cited());
             out.events.push(Event::ListingDeclared {
                 listing: listing.clone(),
                 constituting_source: Source::of(Scoped::of(registry.as_bytes(), code.as_bytes())),
                 params: std::mem::take(&mut self.params),
-                legs: Vec::new(),
+                legs,
             });
         }
         self.lifecycle(&listing, out)?;
