@@ -17,6 +17,12 @@ mod score;
 #[path = "zstar-state/tests.rs"]
 mod tests;
 use std::{collections::BTreeMap, path::PathBuf};
+
+/// The allocator capture and decide run on. A label pass's catalog burst allocates and frees small
+/// maps and readings by the million across the fold, the history and the coder, and glibc's
+/// allocator was about 15% of its time on tape 2002Z (perf, 2026-12-14).
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 struct PriorOptions {
     dir: PathBuf,
     sha256: [u8; 32],
