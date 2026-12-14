@@ -91,6 +91,14 @@ fn each_polymarket_us_time_period_is_its_markets_own_agreement() {
     assert!(scalar(live, "target_size") == q("10000"));
     assert!(value(live, "max_spread").is_none());
     assert!(value(live, "end").is_none());
+    // The period states when its market's event starts, an instant however the venue writes it:
+    // this market's as "2026-12-16 07:30:00+00", another's as "2026-09-25T22:10:00.000Z".
+    let start_of = |params: &[Param]| match value(params, "event_start") {
+        Some(ParamValue::Instant { value }) => Some(value.clone()),
+        Some(_) | None => None,
+    };
+    assert!(start_of(live) == codec::num::parse_rfc3339("polymarket-us", "2026-12-16T07:30:00Z"));
+    assert!(start_of(live).is_some());
     // The same market's other periods keep their own pools and discounts.
     let early = terms(&events, "polymarket-us incentive period", &format!("{slug}/cricket_moneyline_early_20260924"));
     assert!(scalar(early, "reward_pool_usd") == q("5"));
@@ -104,6 +112,8 @@ fn each_polymarket_us_time_period_is_its_markets_own_agreement() {
         "lawec-anyst-vaxmandban-2026-12-31/politics_10_20261208-1",
     );
     assert!(scalar(spread, "max_spread") == q("0.055"));
+    assert!(start_of(spread) == codec::num::parse_rfc3339("polymarket-us", "2026-09-25T22:10:00.000Z"));
+    assert!(start_of(spread).is_some());
     let ending = terms(
         &events,
         "polymarket-us incentive period",
@@ -275,7 +285,17 @@ fn each_venues_liquidity_program_is_declared_with_its_stated_rule() {
     let pmus = rule("polymarket-us");
     assert!(pmus.program_registry == "polymarket-us incentive period");
     assert!(pmus.reward == ("reward_pool_usd".to_owned(), pos("1")));
-    assert!(pmus.anchor_share_of_target.is_none() && !pmus.both_sides && pmus.side_share.is_none());
+    assert!(pmus.anchor_share_of_target.is_none() && !pmus.both_sides && pmus.side_share == Some(pos("0.5")));
+    // A Polymarket US period that states no end ends as its kind does; Kalshi's programs state
+    // their end, and its rule names no kinds.
+    assert!(kalshi.period_kind.is_none() && kalshi.period_ends.is_empty() && kalshi.event_start.is_none());
+    assert!(pmus.period_kind.as_deref() == Some("period") && pmus.event_start.as_deref() == Some("event_start"));
+    let ends = |kind: &str| pmus.period_ends.iter().find(|(stated, _)| stated == kind).map(|(_, end)| end.clone());
+    assert!(ends("early") == Some(view::PeriodEnd::BeforeEventStart { seconds: 6 * 3600 }));
+    assert!(ends("day_of") == Some(view::PeriodEnd::BeforeEventStart { seconds: 0 }));
+    assert!(ends("live") == Some(view::PeriodEnd::Settlement));
+    assert!(ends("daily_event") == Some(view::PeriodEnd::LocalMidnight { zone: "America/New_York".to_owned() }));
+    assert!(ends("daily").is_none());
     assert!(pmus.max_spread.as_deref() == Some("max_spread"));
     assert!(pmus.minimum_payout == pos("1") && pmus.credited_within_business_days == Some(7));
     // The program records state the parameters the rule names.
@@ -286,7 +306,7 @@ fn each_venues_liquidity_program_is_declared_with_its_stated_rule() {
     }
     let periods = read("polymarket-us", &fixture("polymarket-us", "incentives")).expect("programs");
     let period = terms(&periods, "polymarket-us incentive period", "lawec-anyst-vaxmandban-2026-12-31/politics_10_20261208-1");
-    for name in [&pmus.market, &pmus.reward.0, &pmus.start, &pmus.target_size, &pmus.discount_factor.0, &pmus.applies.0, "max_spread"] {
+    for name in [&pmus.market, &pmus.reward.0, &pmus.start, &pmus.target_size, &pmus.discount_factor.0, &pmus.applies.0, "max_spread", "period", "event_start"] {
         assert!(value(period, name).is_some(), "a Polymarket US period states {name}");
     }
 }

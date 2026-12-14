@@ -143,6 +143,30 @@ pub fn unix_nanos_instant(clock_name: &str, nanos: u128) -> UtcInstant {
     )
 }
 
+/// Parse an ISO 8601 date and time into `UtcInstant`: RFC 3339, or the same with a space for
+/// the `T` (which RFC 3339 section 5.6 allows) and with an offset of hours alone (`+00`), as
+/// ISO 8601 writes one.
+pub fn parse_iso8601(clock_name: &str, text: &str) -> Option<UtcInstant> {
+    let mut bytes = text.as_bytes().to_vec();
+    // The separator after the date, where parse_rfc3339 reads its `T`.
+    if let Some(separator) = bytes.get_mut(10) {
+        if *separator == b' ' {
+            *separator = b'T';
+        }
+    }
+    // An offset of hours alone ends the text with a sign and two digits; one with minutes ends
+    // with a colon and two digits.
+    if let [.., b'+' | b'-', tens, units] = bytes.as_slice() {
+        if tens.is_ascii_digit() && units.is_ascii_digit() {
+            bytes.extend_from_slice(b":00");
+        }
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return None;
+    };
+    parse_rfc3339(clock_name, text)
+}
+
 /// Parse an RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM)`) into `UtcInstant`.
 pub fn parse_rfc3339(clock_name: &str, text: &str) -> Option<UtcInstant> {
     let bytes = text.as_bytes();

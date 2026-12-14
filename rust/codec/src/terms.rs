@@ -1534,7 +1534,8 @@ fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
                     "kind" | "program_registry" | "applies" | "market" | "asset" | "reward" | "start" | "end"
                         | "target_size" | "discount_factor" | "max_spread" | "max_reward_per_account"
                         | "snapshot_seconds" | "anchor_share_of_target" | "both_sides" | "side_share"
-                        | "minimum_payout" | "credited_within_business_days"
+                        | "minimum_payout" | "credited_within_business_days" | "period_kind" | "period_ends"
+                        | "event_start"
                 )
             }) {
                 return Err(refuse(&format!("unknown field {key:?}")));
@@ -1594,6 +1595,43 @@ fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
                 None => None,
                 Some(stated) => Some(counted("max_reward_per_account", stated)?),
             };
+            let optional_text = |field: &str| match obj.get(field) {
+                None => Ok(None),
+                Some(_) => text(field).map(Some),
+            };
+            let mut period_ends = Vec::new();
+            if let Some(stated) = obj.get("period_ends") {
+                for (kind, end) in stated.as_object().ok_or_else(|| refuse("period_ends is an object of period kinds"))? {
+                    let end = match end.get("ends").and_then(Value::as_str) {
+                        Some("local_midnight") => view::PeriodEnd::LocalMidnight {
+                            zone: end
+                                .get("zone")
+                                .and_then(Value::as_str)
+                                .filter(|zone| !zone.is_empty())
+                                .ok_or_else(|| refuse("a local midnight names its zone"))?
+                                .to_owned(),
+                        },
+                        Some("before_event_start") => view::PeriodEnd::BeforeEventStart {
+                            seconds: end
+                                .get("seconds")
+                                .and_then(Value::as_u64)
+                                .ok_or_else(|| refuse("an end before the event's start states its seconds"))?,
+                        },
+                        Some("settlement") => view::PeriodEnd::Settlement,
+                        Some(other) => return Err(refuse(&format!("no period end {other:?}"))),
+                        None => return Err(refuse("a period kind states how it ends")),
+                    };
+                    period_ends.push((kind.clone(), end));
+                }
+            }
+            let period_kind = optional_text("period_kind")?;
+            let event_start = optional_text("event_start")?;
+            if period_ends.is_empty() != period_kind.is_none() {
+                return Err(refuse("period_kind and period_ends are stated together"));
+            }
+            if event_start.is_none() && period_ends.iter().any(|(_, end)| matches!(end, view::PeriodEnd::BeforeEventStart { .. })) {
+                return Err(refuse("an end before the event's start needs event_start"));
+            }
             let anchor_share_of_target = match obj.get("anchor_share_of_target") {
                 None => None,
                 Some(stated) => Some(parse_pos_q(origin, "resting_reward anchor_share_of_target", stated)?),
@@ -1610,6 +1648,9 @@ fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
                 reward: counted("reward", required("reward")?)?,
                 start: text("start")?,
                 end: text("end")?,
+                period_kind,
+                period_ends,
+                event_start,
                 target_size: text("target_size")?,
                 discount_factor: counted("discount_factor", required("discount_factor")?)?,
                 max_spread,

@@ -84,6 +84,9 @@ enum Encoding {
     Cents,
     Flag,
     Rfc3339,
+    /// An ISO 8601 date and time as venues also write it: a space for the `T`, an offset of
+    /// hours alone. Read as a parameter only.
+    Iso8601,
     UnixSeconds,
     UnixMillis,
     Asset,
@@ -109,6 +112,7 @@ fn encoding(stated: &Value) -> Result<Encoding, String> {
             "cents" => Ok(Encoding::Cents),
             "flag" => Ok(Encoding::Flag),
             "rfc3339" => Ok(Encoding::Rfc3339),
+            "iso8601" => Ok(Encoding::Iso8601),
             "unix_seconds" => Ok(Encoding::UnixSeconds),
             "unix_millis" => Ok(Encoding::UnixMillis),
             "asset" => Ok(Encoding::Asset),
@@ -297,6 +301,7 @@ impl SlotType {
                 | Encoding::Cents
                 | Encoding::Flag
                 | Encoding::Rfc3339
+                | Encoding::Iso8601
                 | Encoding::UnixSeconds
                 | Encoding::UnixMillis
                 | Encoding::Asset
@@ -1011,6 +1016,7 @@ fn read_field(out: &mut String, pad: &str, field: &Field, name: &str, var: &str)
         Encoding::Cents => format!("st.cents({name}, {var});"),
         Encoding::Flag => format!("st.flag({name}, {var});"),
         Encoding::Rfc3339 => format!("st.rfc3339({name}, {var});"),
+        Encoding::Iso8601 => format!("st.iso8601({name}, {var});"),
         Encoding::UnixSeconds => format!("st.unix_seconds({name}, {var});"),
         Encoding::UnixMillis => format!("st.unix_millis({name}, {var});"),
         Encoding::Asset => format!("st.asset({name}, {var});"),
@@ -1062,6 +1068,7 @@ fn read_shape(
             Encoding::Decimal
             | Encoding::Flag
             | Encoding::Rfc3339
+            | Encoding::Iso8601
             | Encoding::UnixSeconds
             | Encoding::UnixMillis
             | Encoding::Asset
@@ -1103,6 +1110,7 @@ fn read_shape(
             // to reach here, the build stops.
             Attached::Read(
                 Encoding::Cents
+                | Encoding::Iso8601
                 | Encoding::Flag
                 | Encoding::Asset
                 | Encoding::Tree
@@ -1168,6 +1176,7 @@ fn read_shape(
             // record() admits only the encodings a slot's kind reads; were another to reach
             // here, the build stops.
             Encoding::Flag
+            | Encoding::Iso8601
             | Encoding::Tree
             | Encoding::Denomination(_)
             | Encoding::Text(_)

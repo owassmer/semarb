@@ -1067,6 +1067,15 @@ impl<'f> Statement<'f> {
         }
     }
 
+    /// An instant written as an ISO 8601 date and time, on the venue's clock.
+    pub fn iso8601(&mut self, name: &str, value: Value<'_>) {
+        let read = stated_text(value).and_then(|text| num::parse_iso8601(self.venue, &text));
+        match read {
+            Some(instant) => self.push(name, ParamValue::Instant { value: instant }, value),
+            None => self.unlisted(name, value),
+        }
+    }
+
     /// An instant written as whole seconds since the Unix epoch, on the venue's clock.
     pub fn unix_seconds(&mut self, name: &str, value: Value<'_>) {
         match value.number().map(str::parse::<i64>) {

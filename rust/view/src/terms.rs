@@ -649,6 +649,13 @@ pub struct RestingRewardSpec {
     /// The parameters that state when the period starts and when it ends.
     pub start: String,
     pub end: String,
+    /// Where a program names the kind of period it is and the venue's page states when each
+    /// kind ends, a period that states no `end` ends as its kind does: the parameter that names
+    /// the kind, each kind with its end, and the parameter that states when the program's event
+    /// starts.
+    pub period_kind: Option<String>,
+    pub period_ends: Vec<(String, PeriodEnd)>,
+    pub event_start: Option<String>,
     /// The parameter that states the target size, in contracts.
     pub target_size: String,
     /// The discount factor: the parameter, and how many of its count are a factor of one.
@@ -670,6 +677,18 @@ pub struct RestingRewardSpec {
     /// The most business days after a period ends by which the venue states the reward is
     /// credited, where it states a bound.
     pub credited_within_business_days: Option<u64>,
+}
+
+/// When a reward period of one kind ends, as the venue's page states it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PeriodEnd {
+    /// At the first midnight in `zone` (an IANA zone name) after the period starts: a pool for
+    /// one local day.
+    LocalMidnight { zone: String },
+    /// This many seconds before the program's event starts; zero is the start itself.
+    BeforeEventStart { seconds: u64 },
+    /// When the market settles.
+    Settlement,
 }
 
 /// A value of a transfer that enters its request body by slot.
