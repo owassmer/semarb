@@ -1281,7 +1281,19 @@ fn decode_subaccount_balances(
             "missing subaccount_balances array",
         ));
     };
+    // Each row is one subaccount's balance on one exchange instance (exchange_index), so a
+    // subaccount's cash is the sum of its rows, as GetBalance's balance_dollars is the sum of its
+    // balance_breakdown; each row is also the subaccount's balance on that instance. Subaccount 0 is
+    // the primary account; non-zero subaccounts occupy orthogonal `{account}:sub:{n}` coordinates.
+    let sub_account = |sub_num: u64| {
+        if sub_num == 0 {
+            account.to_owned()
+        } else {
+            format!("{account}:sub:{sub_num}")
+        }
+    };
     let mut events = Vec::new();
+    let mut totals: std::collections::BTreeMap<u64, Q> = std::collections::BTreeMap::new();
     for entry in list {
         let sub_num = entry
             .get("subaccount_number")
@@ -1304,19 +1316,28 @@ fn decode_subaccount_balances(
                 "subaccount balance missing balance",
             ));
         };
-        // Subaccount 0 is the primary account (already attested via rest/balance); non-zero
-        // subaccounts occupy orthogonal `{account}:sub:{n}` coordinates.
-        let sub_acct = if sub_num == 0 {
-            account.to_owned()
-        } else {
-            format!("{account}:sub:{sub_num}")
+        if let Some(idx) = entry.get("exchange_index").and_then(Value::as_u64) {
+            events.push(Event::AccountTerms {
+                replace_scope: false,
+                origin: ORIGIN.to_owned(),
+                account: sub_account(sub_num),
+                scope: Agreement::of(Scoped::of(b"shard", idx.to_string().as_bytes())),
+                params: vec![term_param(b"shard_balance", ParamValue::Scalar { value: bal.clone() })],
+            });
+        }
+        let total = match totals.remove(&sub_num) {
+            Some(before) => before.add(&bal),
+            None => bal,
         };
+        totals.insert(sub_num, total);
+    }
+    for (sub_num, total) in totals {
         events.push(Event::BalanceAttested {
             origin: ORIGIN.to_owned(),
-            account: sub_acct,
+            account: sub_account(sub_num),
             asset: usd_asset(),
-            total_cash: Some(bal.clone()),
-            available: Some(bal),
+            total_cash: Some(total.clone()),
+            available: Some(total),
             hold: None,
             net_liquidation: None,
             as_of: None,
