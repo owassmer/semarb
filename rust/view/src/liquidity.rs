@@ -12,7 +12,7 @@ use std::sync::Arc;
 use exact::instant::UtcInstant;
 use exact::liquidity::{ResourceCapacity, RouteCapacity, RouteUse};
 use exact::name::Agreement;
-use exact::num::{Cmp, Mag, Q};
+use exact::num::{Cmp, Mag, Sign, Q};
 use exact::schema::{ParamValue, Side};
 
 use crate::market::{Folded, Market, SocketBook};
@@ -767,6 +767,15 @@ impl LiquidityInventory {
         self.routes.get(index).filter(|route| route.id == id)
     }
 
+    pub fn resource_capacity(&self, id: u64) -> Option<&ResourceCapacity> {
+        let index = id.checked_sub(1)?;
+        let index = match usize::try_from(index) {
+            Ok(index) => index,
+            Err(_) => return None,
+        };
+        self.resources.get(index).filter(|resource| resource.id == id)
+    }
+
     pub fn resource(&self, key: &SharedResourceKey) -> Option<&ResourceBinding> {
         let native = native_resource_key(key);
         match self
@@ -828,13 +837,50 @@ impl Folded {
     }
 }
 
-/// Rebind one recorded liquidity reservation onto `inventory`, appending its `RouteUse`s to
-/// `uses`. Used both for folded reservations in [`reserved_uses`] and for pending boundary
-/// commitments not yet folded into the view.
-pub fn bind_reservation_uses(
+fn cap_use(
+    inventory: &LiquidityInventory,
+    route_rem: &mut BTreeMap<u64, Q>,
+    resource_rem: &mut BTreeMap<u64, Q>,
+    route_id: u64,
+    wanted: &Q,
+) -> Option<RouteUse> {
+    if !wanted.is_positive() {
+        return None;
+    }
+    let route = inventory.route_capacity(route_id)?;
+    let resource = inventory.resource_capacity(route.resource_id)?;
+    let Q::Of {
+        sign: Sign::Pos,
+        size: units,
+    } = &route.units
+    else {
+        return None;
+    };
+    let r_left = route_rem
+        .entry(route_id)
+        .or_insert_with(|| route.capacity.clone());
+    let res_left = resource_rem
+        .entry(route.resource_id)
+        .or_insert_with(|| resource.capacity.clone());
+    let max_by_resource = res_left.over(Sign::Pos, units);
+    let take = wanted.min(r_left).min(&max_by_resource);
+    if !take.is_positive() {
+        return None;
+    }
+    *r_left = r_left.sub(&take);
+    *res_left = res_left.sub(&take.mul(&route.units));
+    Some(RouteUse {
+        route_id,
+        quantity: take,
+    })
+}
+
+fn bind_reservation_uses_into(
     key: &ReserveKey,
     reservation: &RecordedLiquidityReservation,
     inventory: &LiquidityInventory,
+    route_rem: &mut BTreeMap<u64, Q>,
+    resource_rem: &mut BTreeMap<u64, Q>,
     uses: &mut Vec<RouteUse>,
 ) -> Result<(), ReservationBindingError> {
     for (index, usage) in reservation.uses.iter().enumerate() {
@@ -846,14 +892,25 @@ pub fn bind_reservation_uses(
         if usage.quantity.is_negative() {
             return Err(fail(ReservationBindingReason::InvalidQuantity));
         }
-        let Some(route) = inventory.route(&usage.native) else {
-            return Err(fail(ReservationBindingReason::MissingNativeRoute));
-        };
-        if route.resource_key != usage.resource
-            || usage.native.origin != key.0
+        if usage.native.origin != key.0
             || usage.observation.origin != usage.resource.origin
             || usage.observation.listing != usage.resource.canonical_listing
         {
+            return Err(fail(ReservationBindingReason::ResourceChanged));
+        }
+        let Some(route) = inventory.route(&usage.native) else {
+            // If the underlying shared resource is still displayed in `inventory` under another
+            // route (for example, a mirrored alias halted or its mirror law vanished while the
+            // canonical book still quotes that level), fail closed so the shared depth cannot be
+            // double-spent. Otherwise neither this route nor any mirror displays depth on that
+            // level (the level was swept/cancelled, or its market retired), so zero displayed
+            // liquidity remains to exclude and unrelated levels/venues stay admissible.
+            if inventory.resource(&usage.resource).is_some() {
+                return Err(fail(ReservationBindingReason::MissingNativeRoute));
+            }
+            continue;
+        };
+        if route.resource_key != usage.resource {
             return Err(fail(ReservationBindingReason::ResourceChanged));
         }
         if route.mirror.as_ref().map(|mirror| &mirror.term) != usage.mirror_term.as_ref() {
@@ -862,12 +919,37 @@ pub fn bind_reservation_uses(
         if route.authoritative.cut < usage.observation.cut {
             return Err(fail(ReservationBindingReason::ObservationRegressed));
         }
-        uses.push(RouteUse {
-            route_id: route.id,
-            quantity: usage.quantity.clone(),
-        });
+        // A standing reservation cannot exclude more than 100% of the level's currently displayed
+        // route and shared-resource capacity: saturating to displayed capacity leaves zero
+        // available depth on that level/resource (blocking any new take there) without making
+        // unrelated levels, listings, or venues infeasible when displayed depth shrinks.
+        if let Some(capped) = cap_use(inventory, route_rem, resource_rem, route.id, &usage.quantity)
+        {
+            uses.push(capped);
+        }
     }
     Ok(())
+}
+
+/// Rebind one recorded liquidity reservation onto `inventory`, appending its `RouteUse`s to
+/// `uses`. Used both for folded reservations in [`reserved_uses`] and for pending boundary
+/// commitments not yet folded into the view.
+pub fn bind_reservation_uses(
+    key: &ReserveKey,
+    reservation: &RecordedLiquidityReservation,
+    inventory: &LiquidityInventory,
+    uses: &mut Vec<RouteUse>,
+) -> Result<(), ReservationBindingError> {
+    let mut route_rem = BTreeMap::new();
+    let mut resource_rem = BTreeMap::new();
+    bind_reservation_uses_into(
+        key,
+        reservation,
+        inventory,
+        &mut route_rem,
+        &mut resource_rem,
+        uses,
+    )
 }
 
 /// Rebind every outstanding use to the current complete inventory. Integer IDs never persist
@@ -910,6 +992,8 @@ pub fn reserved_uses_with_extra(
         }
     }
     let mut uses = Vec::new();
+    let mut route_rem = BTreeMap::new();
+    let mut resource_rem = BTreeMap::new();
     for (key, reservation) in view.liquidity_reservations() {
         if !view.open_reserves().contains_key(key) {
             let dispatches = match view.liquidity_dispatches().get(key) {
@@ -951,17 +1035,32 @@ pub fn reserved_uses_with_extra(
                 reason: ReservationBindingReason::ClosureEvidenceMissing,
             });
         }
-        bind_reservation_uses(key, reservation, inventory, &mut uses)?;
+        bind_reservation_uses_into(
+            key,
+            reservation,
+            inventory,
+            &mut route_rem,
+            &mut resource_rem,
+            &mut uses,
+        )?;
     }
     for (key, reservation) in extra {
         if !view.liquidity_reservations().contains_key(key) {
-            bind_reservation_uses(key, reservation, inventory, &mut uses)?;
+            bind_reservation_uses_into(
+                key,
+                reservation,
+                inventory,
+                &mut route_rem,
+                &mut resource_rem,
+                &mut uses,
+            )?;
         }
     }
     // The desk's own resting size is in the depth its book displays. An open order of the
     // desk's occupies the level it rests at by what remains of it, so that much of the level is
-    // not depth to take: it is a use of the route that displays it, no more than the level
-    // shows. A level the inventory does not hold displays nothing to exclude.
+    // not depth to take: it is a use of the route that displays it, cumulatively bounded by the
+    // level's displayed route and shared-resource capacity. A level the inventory does not hold
+    // displays nothing to exclude.
     for resting in view.resting_orders() {
         let native = NativeRouteKey {
             origin: resting.key.0.clone(),
@@ -972,13 +1071,15 @@ pub fn reserved_uses_with_extra(
         let Some(route) = inventory.route(&native) else {
             continue;
         };
-        let Some(displayed) = inventory.route_capacity(route.id) else {
-            continue;
-        };
-        uses.push(RouteUse {
-            route_id: route.id,
-            quantity: resting.quantity.min(&displayed.capacity),
-        });
+        if let Some(capped) = cap_use(
+            inventory,
+            &mut route_rem,
+            &mut resource_rem,
+            route.id,
+            &resting.quantity,
+        ) {
+            uses.push(capped);
+        }
     }
     Ok(uses)
 }
@@ -1771,5 +1872,199 @@ mod tests {
             },
         );
         assert!(!inventory(&view).has_native_book("venue", &agreement("X_YES")));
+    }
+
+    #[test]
+    fn vanished_reserved_level_does_not_block_other_markets_and_rebinds_when_level_returns() {
+        let mut view = setup(true);
+        declare(&mut view, "A", 25);
+        book(&mut view, "A", 26, ("0.1", "10"), ("0.2", "10"));
+        let before = inventory(&view);
+        let _key = reserve(&mut view, &before);
+
+        // The 0.60 bid on X_YES (which backed X_NO Buy @ 0.40) disappears from the book (swept
+        // or moved down to 0.50). Neither X_NO @ 0.40 nor X_YES @ 0.60 exists in the inventory.
+        book(&mut view, "X_YES", 31, ("0.5", "4"), ("0.7", "8"));
+        let swept = inventory(&view);
+        let held = reserved_uses(&view, &swept)
+            .expect("swept level displays zero depth and must not deadlock other markets");
+        assert!(held.is_empty());
+        let a_route = swept.route(&key("A", Side::Buy, "0.2")).expect("A ask").id;
+        assert!(matches!(
+            check_inventory_uses(
+                &swept.resources,
+                &swept.routes,
+                &held,
+                &[RouteUse {
+                    route_id: a_route,
+                    quantity: q("4"),
+                }]
+            ),
+            exact::certificate::Verdict::Established { .. }
+        ));
+
+        // If 0.60 liquidity later reappears while the reservation is still open, it rebinds
+        // immediately so those 2 contracts remain excluded from displayed depth.
+        book(&mut view, "X_YES", 32, ("0.6", "5"), ("0.7", "8"));
+        let returned = inventory(&view);
+        let rebound = reserved_uses(&view, &returned).expect("rebinds when level returns");
+        assert_eq!(rebound.len(), 1);
+        assert!(rebound[0].quantity == q("2"));
+        let no_route = returned.route(&key_for_reserve()).expect("X_NO 0.40").id;
+        assert!(matches!(
+            check_inventory_uses(
+                &returned.resources,
+                &returned.routes,
+                &rebound,
+                &[RouteUse {
+                    route_id: no_route,
+                    quantity: q("3"),
+                }]
+            ),
+            exact::certificate::Verdict::Established { .. }
+        ));
+        assert!(matches!(
+            check_inventory_uses(
+                &returned.resources,
+                &returned.routes,
+                &rebound,
+                &[RouteUse {
+                    route_id: no_route,
+                    quantity: q("4"),
+                }]
+            ),
+            exact::certificate::Verdict::Refuted { .. }
+        ));
+    }
+
+    #[test]
+    fn shrunk_level_and_multiple_resting_orders_saturate_without_blocking_other_markets() {
+        let mut view = setup(true);
+        declare(&mut view, "A", 25);
+        book(&mut view, "A", 26, ("0.1", "10"), ("0.2", "10"));
+        let before = inventory(&view);
+        let _key = reserve(&mut view, &before); // reserves 2 on X_NO @ 0.40 (resource X_YES bid 0.60)
+
+        // X_YES bid at 0.60 shrinks from 3 to 1 while the reservation for 2 is still open.
+        book(&mut view, "X_YES", 31, ("0.6", "1"), ("0.7", "8"));
+        let shrunk = inventory(&view);
+        let held = reserved_uses(&view, &shrunk).expect("shrunk level saturates cleanly");
+        assert_eq!(held.len(), 1);
+        assert!(held[0].quantity == q("1"));
+        let a_route = shrunk.route(&key("A", Side::Buy, "0.2")).expect("A ask").id;
+        let no_route = shrunk.route(&key_for_reserve()).expect("X_NO 0.40").id;
+        let yes_route = shrunk.route(&key("X_YES", Side::Sell, "0.6")).expect("X_YES 0.60").id;
+        // Unrelated market A stays admissible.
+        assert!(matches!(
+            check_inventory_uses(
+                &shrunk.resources,
+                &shrunk.routes,
+                &held,
+                &[RouteUse {
+                    route_id: a_route,
+                    quantity: q("2"),
+                }]
+            ),
+            exact::certificate::Verdict::Established { .. }
+        ));
+        // Taking any positive qty on the saturated native route OR its canonical mirror is refused.
+        assert!(matches!(
+            check_inventory_uses(
+                &shrunk.resources,
+                &shrunk.routes,
+                &held,
+                &[RouteUse {
+                    route_id: no_route,
+                    quantity: q("1"),
+                }]
+            ),
+            exact::certificate::Verdict::Refuted { .. }
+        ));
+        assert!(matches!(
+            check_inventory_uses(
+                &shrunk.resources,
+                &shrunk.routes,
+                &held,
+                &[RouteUse {
+                    route_id: yes_route,
+                    quantity: q("1"),
+                }]
+            ),
+            exact::certificate::Verdict::Refuted { .. }
+        ));
+
+        // Two resting bids of 2 each (total 4) at X_YES 0.60 when the book displays 3 must
+        // saturate to 3 rather than emitting 4 > 3 and blocking unrelated orders on A.
+        let mut resting_view = setup(false);
+        declare(&mut resting_view, "A", 25);
+        book(&mut resting_view, "A", 26, ("0.1", "10"), ("0.2", "10"));
+        rest(&mut resting_view, "bid-1", crate::OrderIntent::BuyLong, "0.6", 30);
+        rest(&mut resting_view, "bid-2", crate::OrderIntent::BuyLong, "0.6", 31);
+        let inv = inventory(&resting_view);
+        let uses = reserved_uses(&resting_view, &inv).expect("cumulative resting cap");
+        let bid_route = inv.route(&key("X_YES", Side::Sell, "0.6")).expect("bid").id;
+        let a_route = inv.route(&key("A", Side::Buy, "0.2")).expect("A ask").id;
+        assert!(matches!(
+            check_inventory_uses(
+                &inv.resources,
+                &inv.routes,
+                &uses,
+                &[RouteUse {
+                    route_id: a_route,
+                    quantity: q("5"),
+                }]
+            ),
+            exact::certificate::Verdict::Established { .. }
+        ));
+        assert!(matches!(
+            check_inventory_uses(
+                &inv.resources,
+                &inv.routes,
+                &uses,
+                &[RouteUse {
+                    route_id: bid_route,
+                    quantity: q("1"),
+                }]
+            ),
+            exact::certificate::Verdict::Refuted { .. }
+        ));
+    }
+
+    #[test]
+    fn missing_native_route_fails_closed_when_underlying_shared_resource_stays_displayed() {
+        let mut view = setup(true);
+        let before = inventory(&view);
+        let _key = reserve(&mut view, &before);
+
+        // X_NO is halted (retired from the inventory), while X_YES stays active and still displays
+        // the underlying 0.60 bid resource that X_NO's open reservation consumes.
+        view.apply(
+            31,
+            stamp(31),
+            &Event::LifecycleSignal {
+                origin: "venue".to_owned(),
+                target: agreement("X_NO"),
+                kind: LifecycleKind::Halted,
+                detail: "halted".to_owned(),
+                effective_at: None,
+            },
+        );
+        let after = inventory(&view);
+        assert!(after.route(&key_for_reserve()).is_none());
+        assert!(after
+            .resource(&SharedResourceKey {
+                origin: "venue".to_owned(),
+                canonical_listing: agreement("X_YES"),
+                canonical_side: Side::Sell,
+                canonical_price: q("0.6"),
+            })
+            .is_some());
+        assert!(matches!(
+            reserved_uses(&view, &after),
+            Err(ReservationBindingError {
+                reason: ReservationBindingReason::MissingNativeRoute,
+                ..
+            })
+        ));
     }
 }
