@@ -1092,6 +1092,24 @@ impl Fold {
         Encoded::encode(publications, out);
     }
 
+    /// The form of what [`Self::snapshot`] writes, in its order: the view, then what
+    /// [`Self::carried`] writes ([`view::encoding::Encoded::form`]).
+    pub(crate) fn snapshot_form(form: &mut view::encoding::Form) {
+        use view::encoding::field;
+        form.record(
+            "intake::fold::Fold::snapshot",
+            vec![
+                ("view", field(|fold: Fold| fold.view)),
+                ("count", field(|fold: Fold| fold.count)),
+                ("session", field(|fold: Fold| fold.session)),
+                ("closed_streams", field(|fold: Fold| fold.closed_streams)),
+                ("run", field(|fold: Fold| fold.run)),
+                ("history", field(|fold: Fold| fold.history)),
+                ("publications", field(|fold: Fold| fold.publications)),
+            ],
+        );
+    }
+
     /// The fold a [`Self::snapshot`] states, reading governing bodies from `blob_store`. Bytes
     /// that are not a snapshot's whole form, or have anything after it, are refused.
     pub fn resume(bytes: &[u8], blob_store: Option<BlobStore>) -> Result<Self, Malformed> {

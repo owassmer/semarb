@@ -21,6 +21,12 @@
 //! publisher's state, stores each step it is handed, and writes checkpoints from its replica, so
 //! the publisher's thread never encodes the state.
 //!
+//! A store states the forms of everything it holds ([`forms`]) in its `forms` file, written
+//! when the store is made. A reader of another build reads a store whose forms its own read
+//! ([`view::encoding::Forms::reads`]), so history written by one release is read by the next
+//! without decoding the tape again, and a store written in forms it does not read is refused
+//! with the type that differs named. [`identity`] is the forms' SHA-256.
+//!
 //! A store is opened at the receipt it continues from ([`Store::open_at`]): every record and
 //! checkpoint at or after it, and any record a crash left torn, is moved to
 //! `superseded/<receipt>/` and the segment that held them is rewritten with the whole records
@@ -48,7 +54,7 @@ use tape::record::MAX_ENVELOPE_BYTES;
 use tape::segment::{sync_parent_dir, SegmentReader, SegmentWriter};
 use tape::sha256::Sha256;
 use tape::store::{DEFAULT_ROLLING_SEGMENT_BYTES, DEFAULT_SEGMENT_BYTES};
-use view::encoding::{decode_all, Encoded, Input, Malformed};
+use view::encoding::{decode_all, Encoded, Forms, Input, Malformed};
 use view::Op;
 
 use crate::bus::{snapshot_of, Publisher, Published, Receipt, Replica, Step};
@@ -62,6 +68,61 @@ const SUPERSEDED: &str = "superseded";
 
 /// Where a checkpoint is written before it is renamed into the store.
 const WRITING: &str = "writing";
+
+/// The file of a store that states its forms.
+const FORMS: &str = "forms";
+
+/// The forms of everything a store holds: its two streams' records, its checkpoints' marks, and
+/// the publisher's snapshot each checkpoint carries.
+pub fn forms() -> Forms {
+    Forms::of(&[Entry::form, MarketEntry::form, Mark::form, Publisher::snapshot_form])
+}
+
+/// The SHA-256 of this build's [`forms`]: two builds with the same identity write the same store
+/// for the same steps.
+pub fn identity() -> [u8; 32] {
+    forms().identity()
+}
+
+/// The forms the store `dir` states, if it states them.
+pub fn stored_forms(dir: &Path) -> io::Result<Option<Forms>> {
+    let path = dir.join(FORMS);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let bytes = fs::read(&path)?;
+    decode_all(&bytes)
+        .map(Some)
+        .map_err(|err| invalid(format!("{}: {err}", path.display())))
+}
+
+/// Refuse the store `dir` unless this build's forms read the forms it states.
+fn readable(dir: &Path) -> io::Result<()> {
+    let Some(stated) = stored_forms(dir)? else {
+        return Err(invalid(format!("{} states no forms", dir.display())));
+    };
+    forms()
+        .reads(&stated)
+        .map_err(|why| invalid(format!("{} is written in forms this build does not read: {why}", dir.display())))
+}
+
+/// Every store of `tape_dir`, with the forms it states.
+pub fn stores(tape_dir: &Path) -> io::Result<Vec<(PathBuf, Option<Forms>)>> {
+    let mut found = Vec::new();
+    let dir = tape_dir.join(DIR);
+    if !dir.is_dir() {
+        return Ok(found);
+    }
+    for entry in fs::read_dir(&dir)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            let forms = stored_forms(&path)?;
+            found.push((path, forms));
+        }
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(found)
+}
 
 /// A record is written in chunks, each its own frame: as large as a segment's frame may be
 /// ([`MAX_ENVELOPE_BYTES`]), less the byte that says whether another chunk follows.
@@ -403,7 +464,9 @@ pub struct LedgerReader {
 }
 
 impl LedgerReader {
+    /// The ledger stream of the store `dir`, which must be written in forms this build reads.
     pub fn open(dir: &Path) -> io::Result<LedgerReader> {
+        readable(dir)?;
         Ok(LedgerReader { records: Records::open(dir, "ledger")? })
     }
 
@@ -412,6 +475,7 @@ impl LedgerReader {
     /// stream unbroken from its start checks the chain it holds at a record against one it
     /// already trusts, as a restart does against its checkpoint.
     pub fn open_from(dir: &Path, cut: u64) -> io::Result<LedgerReader> {
+        readable(dir)?;
         Ok(LedgerReader { records: Records::open_from(dir, "ledger", cut)? })
     }
 
@@ -434,12 +498,14 @@ pub struct MarketReader {
 
 impl MarketReader {
     pub fn open(dir: &Path) -> io::Result<MarketReader> {
+        readable(dir)?;
         Ok(MarketReader { records: Records::open(dir, "market")? })
     }
 
     /// [`LedgerReader::open_from`] for the market stream: from the segment holding its last
     /// record at or before `cut`.
     pub fn open_from(dir: &Path, cut: u64) -> io::Result<MarketReader> {
+        readable(dir)?;
         Ok(MarketReader { records: Records::open_from(dir, "market", cut)? })
     }
 
@@ -609,6 +675,33 @@ impl Store {
         let writing = dir.join(WRITING);
         if writing.exists() {
             fs::remove_dir_all(&writing)?;
+        }
+        // A new store states its forms before it holds anything; one that exists is in this
+        // build's forms, since it is this build's store.
+        let own = forms();
+        match stored_forms(&dir)? {
+            Some(stated) if stated == own => {}
+            Some(stated) => {
+                let why = match own.reads(&stated) {
+                    Ok(()) => "forms that differ from this build's".to_owned(),
+                    Err(why) => why,
+                };
+                return Err(invalid(format!("{} is written in other forms: {why}", dir.display())));
+            }
+            None => {
+                fs::create_dir_all(&writing)?;
+                let tmp = writing.join(FORMS);
+                let mut bytes = Vec::new();
+                own.encode(&mut bytes);
+                {
+                    let mut file = fs::File::create(&tmp)?;
+                    io::Write::write_all(&mut file, &bytes)?;
+                    file.sync_all()?;
+                }
+                let path = dir.join(FORMS);
+                fs::rename(&tmp, &path)?;
+                sync_parent_dir(&path)?;
+            }
         }
         let mut aside = Aside::new(&dir, from);
         let ledger = cut_stream(&dir, "ledger", from, &mut aside, ledger_cut)?;

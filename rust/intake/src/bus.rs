@@ -26,7 +26,7 @@ use tape::blob::BlobStore;
 use tape::record::{Direction, Envelope, Record};
 use tape::sha256::Sha256;
 use tape::shm::{Next, RingReader, RingWriter};
-use view::encoding::{decode_all, Encoded, Input, Malformed};
+use view::encoding::{decode_all, field, variant_field, Encoded, Form, Input, Malformed};
 use view::release::Bulletin;
 use view::{Event, Op, Transition, View};
 
@@ -283,6 +283,46 @@ impl Encoded for Receipt {
             _ => return Err(Malformed { reading: "Receipt" }),
         })
     }
+
+    fn form(form: &mut Form) {
+        // Every variant is stated below: one added stops the build here.
+        let _ = |receipt: Receipt| match receipt {
+            Receipt::Began { .. }
+            | Receipt::Frame { .. }
+            | Receipt::OrderIntent
+            | Receipt::OrderOutcome
+            | Receipt::Forecast
+            | Receipt::EconomicDecision
+            | Receipt::Word
+            | Receipt::Stopped { .. } => {}
+        };
+        form.choice(
+            std::any::type_name::<Self>(),
+            vec![
+                (0, "Began", vec![
+                    ("run_id", variant_field(|r: Receipt| if let Receipt::Began { run_id, .. } = r { Some(run_id) } else { None })),
+                    ("monotonic_clock", variant_field(|r: Receipt| if let Receipt::Began { monotonic_clock, .. } = r { Some(monotonic_clock) } else { None })),
+                    ("binary_sha256", variant_field(|r: Receipt| if let Receipt::Began { binary_sha256, .. } = r { Some(binary_sha256) } else { None })),
+                ]),
+                (1, "Frame", vec![
+                    ("stream_id", variant_field(|r: Receipt| if let Receipt::Frame { stream_id, .. } = r { Some(stream_id) } else { None })),
+                    ("origin", variant_field(|r: Receipt| if let Receipt::Frame { origin, .. } = r { Some(origin) } else { None })),
+                    ("channel", variant_field(|r: Receipt| if let Receipt::Frame { channel, .. } = r { Some(channel) } else { None })),
+                    ("account", variant_field(|r: Receipt| if let Receipt::Frame { account, .. } = r { Some(account) } else { None })),
+                    ("direction", |form: &mut Form| form.word("u8: 0 in, 1 out")),
+                    ("kind", variant_field(|r: Receipt| if let Receipt::Frame { kind, .. } = r { Some(kind) } else { None })),
+                ]),
+                (2, "OrderIntent", Vec::new()),
+                (3, "OrderOutcome", Vec::new()),
+                (4, "Forecast", Vec::new()),
+                (5, "EconomicDecision", Vec::new()),
+                (6, "Word", Vec::new()),
+                (7, "Stopped", vec![
+                    ("reason", variant_field(|r: Receipt| if let Receipt::Stopped { reason } = r { Some(reason) } else { None })),
+                ]),
+            ],
+        );
+    }
 }
 
 impl Encoded for LatencyRow {
@@ -315,6 +355,25 @@ impl Encoded for LatencyRow {
             p999_ns: Encoded::decode(input)?,
             max_ns: Encoded::decode(input)?,
         })
+    }
+
+    fn form(form: &mut Form) {
+        // Every field is stated below: one added stops the build here.
+        let _ = |row: LatencyRow| {
+            let LatencyRow { origin: _, path: _, count: _, p50_ns: _, p99_ns: _, p999_ns: _, max_ns: _ } = row;
+        };
+        form.record(
+            std::any::type_name::<Self>(),
+            vec![
+                ("origin", field(|r: LatencyRow| r.origin)),
+                ("path", field(|r: LatencyRow| r.path)),
+                ("count", field(|r: LatencyRow| r.count)),
+                ("p50_ns", field(|r: LatencyRow| r.p50_ns)),
+                ("p99_ns", field(|r: LatencyRow| r.p99_ns)),
+                ("p999_ns", field(|r: LatencyRow| r.p999_ns)),
+                ("max_ns", field(|r: LatencyRow| r.max_ns)),
+            ],
+        );
     }
 }
 
@@ -385,6 +444,36 @@ impl Encoded for Route {
             }),
             _ => Err(Malformed { reading: "Route" }),
         }
+    }
+
+    fn form(form: &mut Form) {
+        let _ = |route: Route| match route {
+            Route::TcpRoundTrip { .. } | Route::OrderRoundTrip { .. } => {}
+        };
+        form.choice(
+            std::any::type_name::<Self>(),
+            vec![
+                (0, "TcpRoundTrip", vec![
+                    ("origin", variant_field(|r: Route| if let Route::TcpRoundTrip { origin, .. } = r { Some(origin) } else { None })),
+                    ("endpoint", variant_field(|r: Route| if let Route::TcpRoundTrip { endpoint, .. } = r { Some(endpoint) } else { None })),
+                    ("stream_id", variant_field(|r: Route| if let Route::TcpRoundTrip { stream_id, .. } = r { Some(stream_id) } else { None })),
+                    ("kernel_stamps", variant_field(|r: Route| if let Route::TcpRoundTrip { kernel_stamps, .. } = r { Some(kernel_stamps) } else { None })),
+                    ("sampled_ns", variant_field(|r: Route| if let Route::TcpRoundTrip { sampled_ns, .. } = r { Some(sampled_ns) } else { None })),
+                    ("smoothed_ns", variant_field(|r: Route| if let Route::TcpRoundTrip { smoothed_ns, .. } = r { Some(smoothed_ns) } else { None })),
+                    ("variation_ns", variant_field(|r: Route| if let Route::TcpRoundTrip { variation_ns, .. } = r { Some(variation_ns) } else { None })),
+                    ("least_ns", variant_field(|r: Route| if let Route::TcpRoundTrip { least_ns, .. } = r { Some(least_ns) } else { None })),
+                ]),
+                (1, "OrderRoundTrip", vec![
+                    ("origin", variant_field(|r: Route| if let Route::OrderRoundTrip { origin, .. } = r { Some(origin) } else { None })),
+                    ("client_order_id", variant_field(|r: Route| if let Route::OrderRoundTrip { client_order_id, .. } = r { Some(client_order_id) } else { None })),
+                    ("intent_seq", variant_field(|r: Route| if let Route::OrderRoundTrip { intent_seq, .. } = r { Some(intent_seq) } else { None })),
+                    ("write_start_ns", variant_field(|r: Route| if let Route::OrderRoundTrip { write_start_ns, .. } = r { Some(write_start_ns) } else { None })),
+                    ("write_end_ns", variant_field(|r: Route| if let Route::OrderRoundTrip { write_end_ns, .. } = r { Some(write_end_ns) } else { None })),
+                    ("flushed", variant_field(|r: Route| if let Route::OrderRoundTrip { flushed, .. } = r { Some(flushed) } else { None })),
+                    ("receive_ns", variant_field(|r: Route| if let Route::OrderRoundTrip { receive_ns, .. } = r { Some(receive_ns) } else { None })),
+                ]),
+            ],
+        );
     }
 }
 
@@ -526,6 +615,98 @@ impl Encoded for Step {
             public,
         })
     }
+
+    fn form(form: &mut Form) {
+        // Every field is stated below, and each of codec's types it carries inline: one added
+        // stops the build here.
+        let _ = |step: Step| {
+            let Step {
+                receipt: _,
+                transition: _,
+                trade,
+                reportable,
+                bulletins: _,
+                latency: _,
+                routes: _,
+                decode_error,
+                forecast_receipt: _,
+                stated_by,
+                public: _,
+            } = step;
+            if let Some(TradeDelivery { stream: _, sid: _, sequence: _, event_wall_ns: _, sending_wall_ns: _, resolution_ns: _ }) = trade {}
+            if let Some(ReportablePrint { stream: _, request: _, event_wall_ns: _, resolution_ns: _ }) = reportable {}
+            if let Some(DecodeError { origin: _, channel: _, detail: _ }) = decode_error {}
+            if let Some(codec::StatedBy { origin: _, grammar: _, reader: _ }) = stated_by {}
+        };
+        fn trade(form: &mut Form) {
+            form.word("option(");
+            form.record(
+                std::any::type_name::<TradeDelivery>(),
+                vec![
+                    ("stream", field(|t: TradeDelivery| t.stream)),
+                    ("sid", field(|t: TradeDelivery| t.sid)),
+                    ("sequence", field(|t: TradeDelivery| t.sequence)),
+                    ("event_wall_ns", field(|t: TradeDelivery| t.event_wall_ns)),
+                    ("sending_wall_ns", field(|t: TradeDelivery| t.sending_wall_ns)),
+                    ("resolution_ns", field(|t: TradeDelivery| t.resolution_ns)),
+                ],
+            );
+            form.word(")");
+        }
+        fn reportable(form: &mut Form) {
+            form.word("option(");
+            form.record(
+                std::any::type_name::<ReportablePrint>(),
+                vec![
+                    ("stream", field(|r: ReportablePrint| r.stream)),
+                    ("request", field(|r: ReportablePrint| r.request)),
+                    ("event_wall_ns", field(|r: ReportablePrint| r.event_wall_ns)),
+                    ("resolution_ns", field(|r: ReportablePrint| r.resolution_ns)),
+                ],
+            );
+            form.word(")");
+        }
+        fn decode_error(form: &mut Form) {
+            form.word("option(");
+            form.record(
+                std::any::type_name::<DecodeError>(),
+                vec![
+                    ("origin", field(|e: DecodeError| e.origin)),
+                    ("channel", field(|e: DecodeError| e.channel)),
+                    ("detail", field(|e: DecodeError| e.detail)),
+                ],
+            );
+            form.word(")");
+        }
+        fn stated_by(form: &mut Form) {
+            form.word("option(");
+            form.record(
+                std::any::type_name::<codec::StatedBy>(),
+                vec![
+                    ("origin", field(|b: codec::StatedBy| b.origin)),
+                    ("grammar", field(|b: codec::StatedBy| b.grammar)),
+                    ("reader", field(|b: codec::StatedBy| b.reader)),
+                ],
+            );
+            form.word(")");
+        }
+        form.record(
+            std::any::type_name::<Self>(),
+            vec![
+                ("receipt", field(|s: Step| s.receipt)),
+                ("transition", field(|s: Step| s.transition)),
+                ("trade", trade),
+                ("reportable", reportable),
+                ("bulletins", field(|s: Step| s.bulletins)),
+                ("latency", field(|s: Step| s.latency)),
+                ("routes", field(|s: Step| s.routes)),
+                ("decode_error", decode_error),
+                ("forecast_receipt", field(|s: Step| s.forecast_receipt)),
+                ("stated_by", stated_by),
+                ("public", field(|s: Step| s.public)),
+            ],
+        );
+    }
 }
 
 /// The one fold of a tape, and where its steps go.
@@ -602,6 +783,18 @@ impl Publisher {
         let mut carried = Vec::new();
         fold.carried(&mut carried)?;
         Ok(snapshot_of(*taken, chain, fold.view(), &carried))
+    }
+
+    /// The form of what [`Self::snapshot`] writes, in its order.
+    pub fn snapshot_form(form: &mut Form) {
+        form.record(
+            "intake::bus::Publisher::snapshot",
+            vec![
+                ("taken", field(|publisher: Publisher| publisher.taken)),
+                ("chain", field(|publisher: Publisher| publisher.chain)),
+                ("fold", Fold::snapshot_form),
+            ],
+        );
     }
 
     /// The publisher a [`Self::snapshot`] states, its fold reading governing bodies from

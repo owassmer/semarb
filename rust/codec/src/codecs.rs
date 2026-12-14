@@ -1228,4 +1228,11 @@ impl view::encoding::Encoded for Reader {
             None => view::encoding::malformed("Reader"),
         }
     }
+    fn form(form: &mut view::encoding::Form) {
+        // Written by name, so a reader added later needs nothing here.
+        form.stated(std::any::type_name::<Self>(), |form| {
+            form.word("by name: ");
+            form.of::<String>();
+        });
+    }
 }

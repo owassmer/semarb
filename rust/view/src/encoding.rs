@@ -10,9 +10,14 @@
 //! field or variant added to a type and not stated here stops the build at the statement that
 //! lacks it.
 //!
-//! The bytes are read only by the release that wrote them. A ring or a store of transitions
-//! names its release, and a reader of another release rebuilds from the recording, which is the
-//! durable form of everything here.
+//! Every type also states its form as data ([`Encoded::form`]): the statements write it from
+//! the same names they encode by, the compiler supplying each field's type, and a form written
+//! by hand is stated beside the hand-written encoder. [`Forms::of`] collects the forms of a set
+//! of root types and every type within them, and [`Forms::identity`] is their SHA-256: two
+//! builds whose forms of the same roots are equal write the same bytes for the same values. A
+//! reader of bytes another build wrote reads them when its forms read that build's
+//! ([`Forms::reads`]): the same records, and every variant of a choice the writer had, with the
+//! same fields. A form changed anywhere else is named, with the type it is in.
 //!
 //! Integers are little-endian base-128, lengths included. A length is checked against the bytes
 //! that remain before anything is allocated for it.
@@ -195,10 +200,215 @@ impl<'a> Input<'a> {
 }
 
 /// A type with a byte form: what [`Encoded::decode`] reads back from the bytes
-/// [`Encoded::encode`] appended is equal to the value encoded.
+/// [`Encoded::encode`] appended is equal to the value encoded, and [`Encoded::form`] states that
+/// form as data.
 pub trait Encoded: Sized {
     fn encode(&self, out: &mut Vec<u8>);
     fn decode(input: &mut Input<'_>) -> Result<Self, Malformed>;
+    /// Write this type's form at `form`'s place: a word for a form of its own, or the name of a
+    /// record, a choice or a form stated by hand, whose form is stated once.
+    fn form(form: &mut Form);
+}
+
+/// A named type's form.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Stated {
+    /// A record: its fields in order, each named, with its type's form.
+    Record { fields: Vec<(String, String)> },
+    /// A choice: each variant by its tag, with its name and its fields.
+    Choice { variants: BTreeMap<u8, (String, Vec<(String, String)>)> },
+    /// A form stated by hand beside its encoder.
+    Words { words: String },
+}
+
+/// The forms of a set of root types and of every named type within them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Forms {
+    /// Each root's form, in order.
+    pub roots: Vec<String>,
+    /// Every named type's form, by its name ([`std::any::type_name`]).
+    pub named: BTreeMap<String, Stated>,
+}
+
+/// A form being written: the text at the current place, and every named type stated so far
+/// (`None` while its own form is being written, so a type that holds itself is named, not
+/// written again).
+pub struct Form {
+    text: String,
+    named: BTreeMap<String, Option<Stated>>,
+}
+
+/// What a field's form is written by: its type's [`Encoded::form`].
+pub type FieldForm = fn(&mut Form);
+
+/// A field of a record or a variant: its name and its form.
+pub type Field = (&'static str, FieldForm);
+
+/// A variant of a choice: its tag, its name and its fields.
+pub type Variant = (u8, &'static str, Vec<Field>);
+
+impl Form {
+    /// Append `word` at the current place.
+    pub fn word(&mut self, word: &str) {
+        self.text.push_str(word);
+    }
+
+    /// `T`'s form at the current place.
+    pub fn of<T: Encoded>(&mut self) {
+        T::form(self);
+    }
+
+    /// What `write` writes, as its own text, leaving the current place as it was.
+    fn apart(&mut self, write: impl FnOnce(&mut Form)) -> String {
+        let outer = std::mem::take(&mut self.text);
+        write(self);
+        std::mem::replace(&mut self.text, outer)
+    }
+
+    /// The type `name` at the current place, its form stated by `state` the first time.
+    fn named(&mut self, name: &str, state: impl FnOnce(&mut Form) -> Stated) {
+        self.text.push_str(name);
+        if self.named.contains_key(name) {
+            return;
+        }
+        self.named.insert(name.to_owned(), None);
+        let outer = std::mem::take(&mut self.text);
+        let stated = state(self);
+        self.text = outer;
+        self.named.insert(name.to_owned(), Some(stated));
+    }
+
+    fn fields(&mut self, fields: Vec<Field>) -> Vec<(String, String)> {
+        fields
+            .into_iter()
+            .map(|(field, form)| (field.to_owned(), self.apart(form)))
+            .collect()
+    }
+
+    /// A record named `name`: its fields in order.
+    pub fn record(&mut self, name: &str, fields: Vec<Field>) {
+        self.named(name, |form| Stated::Record { fields: form.fields(fields) });
+    }
+
+    /// A choice named `name`: each variant's tag, name and fields.
+    pub fn choice(&mut self, name: &str, variants: Vec<Variant>) {
+        self.named(name, |form| Stated::Choice {
+            variants: variants
+                .into_iter()
+                .map(|(tag, variant, fields)| (tag, (variant.to_owned(), form.fields(fields))))
+                .collect(),
+        });
+    }
+
+    /// A type named `name` whose form is stated by hand: what `words` writes.
+    pub fn stated(&mut self, name: &str, words: impl FnOnce(&mut Form)) {
+        self.named(name, |form| Stated::Words { words: form.apart(words) });
+    }
+}
+
+/// The form of the field `of` reads: what a statement passes for each field of a record, the
+/// compiler finding the field's type from `of`, which is never called.
+#[doc(hidden)]
+pub fn field<S, T: Encoded>(_of: fn(S) -> T) -> FieldForm {
+    T::form
+}
+
+/// [`field`] for a field of a choice's variant.
+#[doc(hidden)]
+pub fn variant_field<S, T: Encoded>(_of: fn(S) -> Option<T>) -> FieldForm {
+    T::form
+}
+
+/// The fields of a tuple variant, named as its statement names them.
+#[doc(hidden)]
+pub fn tuple_fields<S, F: Fields>(names: &[&'static str], _of: fn(S) -> Option<F>) -> Vec<Field> {
+    names.iter().copied().zip(F::forms()).collect()
+}
+
+/// The fields of a tuple variant, as a tuple of their types.
+#[doc(hidden)]
+pub trait Fields {
+    fn forms() -> Vec<FieldForm>;
+}
+
+macro_rules! fields {
+    ($($t:ident),+) => {
+        impl<$($t: Encoded),+> Fields for ($($t,)+) {
+            fn forms() -> Vec<FieldForm> {
+                let forms: Vec<FieldForm> = vec![$(<$t as Encoded>::form),+];
+                forms
+            }
+        }
+    };
+}
+fields!(A);
+fields!(A, B);
+fields!(A, B, C);
+fields!(A, B, C, D);
+fields!(A, B, C, D, E);
+fields!(A, B, C, D, E, F);
+
+/// A byte string: a length, then the bytes.
+fn bytes_form(form: &mut Form) {
+    form.word("bytes");
+}
+
+impl Forms {
+    /// The forms of the types whose forms `roots` write, and of every type within them.
+    pub fn of(roots: &[FieldForm]) -> Forms {
+        let mut form = Form { text: String::new(), named: BTreeMap::new() };
+        let roots = roots.iter().map(|root| form.apart(*root)).collect();
+        let named = form
+            .named
+            .into_iter()
+            .filter_map(|(name, stated)| stated.map(|stated| (name, stated)))
+            .collect();
+        Forms { roots, named }
+    }
+
+    /// The SHA-256 of these forms' own bytes: equal exactly when the forms are.
+    pub fn identity(&self) -> [u8; 32] {
+        use sha2::Digest as _;
+        let mut bytes = Vec::new();
+        self.encode(&mut bytes);
+        sha2::Sha256::digest(&bytes).into()
+    }
+
+    /// Whether every value `older`'s forms write reads back, the same, through these: the same
+    /// roots, and for every named type of `older`, the same form here, except that a choice may
+    /// have variants `older` lacks. The first difference otherwise, named with its type.
+    pub fn reads(&self, older: &Forms) -> Result<(), String> {
+        if self.roots != older.roots {
+            return Err(format!("the roots are {:?} here and {:?} in the bytes' forms", self.roots, older.roots));
+        }
+        for (name, theirs) in &older.named {
+            let Some(ours) = self.named.get(name) else {
+                return Err(format!("{name} is not among this build's types"));
+            };
+            match (ours, theirs) {
+                (Stated::Choice { variants: ours }, Stated::Choice { variants: theirs }) => {
+                    for (tag, variant) in theirs {
+                        match ours.get(tag) {
+                            Some(our) if our == variant => {}
+                            Some(our) => {
+                                return Err(format!("{name}'s variant {tag} is {our:?} here and {variant:?} in the bytes' forms"));
+                            }
+                            None => return Err(format!("{name} has no variant {tag} here; the bytes' forms have {variant:?}")),
+                        }
+                    }
+                }
+                (
+                    Stated::Record { .. } | Stated::Words { .. } | Stated::Choice { .. },
+                    Stated::Record { .. } | Stated::Words { .. } | Stated::Choice { .. },
+                ) => {
+                    if ours != theirs {
+                        return Err(format!("{name} is {ours:?} here and {theirs:?} in the bytes' forms"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The whole of `bytes` as one `T`.
@@ -260,6 +470,9 @@ impl Encoded for u64 {
             shift += 7;
         }
     }
+    fn form(form: &mut Form) {
+        form.word("u64");
+    }
 }
 
 macro_rules! narrower {
@@ -275,6 +488,9 @@ macro_rules! narrower {
                         Err(_) => malformed(stringify!($ty)),
                     }
                 }
+                fn form(form: &mut Form) {
+                    form.word(stringify!($ty));
+                }
             }
         )+
     };
@@ -288,6 +504,9 @@ impl Encoded for u8 {
     fn decode(input: &mut Input<'_>) -> Result<Self, Malformed> {
         Ok(input.take(1, "u8")?[0])
     }
+    fn form(form: &mut Form) {
+        form.word("u8");
+    }
 }
 
 impl<const N: usize> Encoded for [u8; N] {
@@ -296,6 +515,9 @@ impl<const N: usize> Encoded for [u8; N] {
     }
     fn decode(input: &mut Input<'_>) -> Result<Self, Malformed> {
         Ok(input.take(N, "byte array")?.try_into().expect("its length was taken"))
+    }
+    fn form(form: &mut Form) {
+        form.word(&format!("bytes[{N}]"));
     }
 }
 
@@ -309,6 +531,9 @@ impl Encoded for usize {
             Err(_) => malformed("usize"),
         }
     }
+    fn form(form: &mut Form) {
+        form.word("usize");
+    }
 }
 
 impl Encoded for NonZeroUsize {
@@ -320,6 +545,9 @@ impl Encoded for NonZeroUsize {
             Some(value) => Ok(value),
             None => malformed("NonZeroUsize"),
         }
+    }
+    fn form(form: &mut Form) {
+        form.word("nonzero usize");
     }
 }
 
@@ -333,6 +561,9 @@ macro_rules! signed {
                 fn decode(input: &mut Input<'_>) -> Result<Self, Malformed> {
                     let bytes = input.take(size_of::<$ty>(), stringify!($ty))?;
                     Ok($ty::from_le_bytes(bytes.try_into().expect("its width was taken")))
+                }
+                fn form(form: &mut Form) {
+                    form.word(concat!(stringify!($ty), " little-endian"));
                 }
             }
         )+
@@ -351,6 +582,9 @@ impl Encoded for bool {
             _ => malformed("bool"),
         }
     }
+    fn form(form: &mut Form) {
+        form.word("bool");
+    }
 }
 
 impl Encoded for String {
@@ -362,6 +596,9 @@ impl Encoded for String {
             Ok(text) => Ok(text.to_owned()),
             Err(_) => malformed("String"),
         }
+    }
+    fn form(form: &mut Form) {
+        form.word("string");
     }
 }
 
@@ -379,6 +616,11 @@ impl<T: Encoded> Encoded for Vec<T> {
             items.push(T::decode(input)?);
         }
         Ok(items)
+    }
+    fn form(form: &mut Form) {
+        form.word("seq(");
+        form.of::<T>();
+        form.word(")");
     }
 }
 
@@ -399,6 +641,11 @@ impl<T: Encoded> Encoded for Option<T> {
             _ => malformed("Option"),
         }
     }
+    fn form(form: &mut Form) {
+        form.word("option(");
+        form.of::<T>();
+        form.word(")");
+    }
 }
 
 impl<T: Encoded> Encoded for Box<T> {
@@ -408,6 +655,9 @@ impl<T: Encoded> Encoded for Box<T> {
     fn decode(input: &mut Input<'_>) -> Result<Self, Malformed> {
         Ok(Box::new(T::decode(input)?))
     }
+    fn form(form: &mut Form) {
+        form.of::<T>();
+    }
 }
 
 impl<T: Encoded> Encoded for Arc<T> {
@@ -416,6 +666,9 @@ impl<T: Encoded> Encoded for Arc<T> {
     }
     fn decode(input: &mut Input<'_>) -> Result<Self, Malformed> {
         Ok(Arc::new(T::decode(input)?))
+    }
+    fn form(form: &mut Form) {
+        form.of::<T>();
     }
 }
 
@@ -427,6 +680,13 @@ impl<A: Encoded, B: Encoded> Encoded for (A, B) {
     fn decode(input: &mut Input<'_>) -> Result<Self, Malformed> {
         Ok((A::decode(input)?, B::decode(input)?))
     }
+    fn form(form: &mut Form) {
+        form.word("(");
+        form.of::<A>();
+        form.word(", ");
+        form.of::<B>();
+        form.word(")");
+    }
 }
 
 impl<A: Encoded, B: Encoded, C: Encoded> Encoded for (A, B, C) {
@@ -437,6 +697,15 @@ impl<A: Encoded, B: Encoded, C: Encoded> Encoded for (A, B, C) {
     }
     fn decode(input: &mut Input<'_>) -> Result<Self, Malformed> {
         Ok((A::decode(input)?, B::decode(input)?, C::decode(input)?))
+    }
+    fn form(form: &mut Form) {
+        form.word("(");
+        form.of::<A>();
+        form.word(", ");
+        form.of::<B>();
+        form.word(", ");
+        form.of::<C>();
+        form.word(")");
     }
 }
 
@@ -450,6 +719,17 @@ impl<A: Encoded, B: Encoded, C: Encoded, D: Encoded> Encoded for (A, B, C, D) {
     fn decode(input: &mut Input<'_>) -> Result<Self, Malformed> {
         Ok((A::decode(input)?, B::decode(input)?, C::decode(input)?, D::decode(input)?))
     }
+    fn form(form: &mut Form) {
+        form.word("(");
+        form.of::<A>();
+        form.word(", ");
+        form.of::<B>();
+        form.word(", ");
+        form.of::<C>();
+        form.word(", ");
+        form.of::<D>();
+        form.word(")");
+    }
 }
 
 impl<T: Encoded> Encoded for Box<[T]> {
@@ -461,6 +741,11 @@ impl<T: Encoded> Encoded for Box<[T]> {
     }
     fn decode(input: &mut Input<'_>) -> Result<Self, Malformed> {
         Ok(Vec::<T>::decode(input)?.into_boxed_slice())
+    }
+    fn form(form: &mut Form) {
+        form.word("seq(");
+        form.of::<T>();
+        form.word(")");
     }
 }
 
@@ -483,6 +768,11 @@ macro_rules! array {
                         Ok(array) => Ok(array),
                         Err(_) => malformed("array"),
                     }
+                }
+                fn form(form: &mut Form) {
+                    form.word("[");
+                    form.of::<$item>();
+                    form.word(concat!("; ", stringify!($len), "]"));
                 }
             }
         )+
@@ -511,6 +801,13 @@ impl<K: Encoded + Ord, V: Encoded> Encoded for BTreeMap<K, V> {
         }
         Ok(map)
     }
+    fn form(form: &mut Form) {
+        form.word("map(");
+        form.of::<K>();
+        form.word(", ");
+        form.of::<V>();
+        form.word(")");
+    }
 }
 
 impl<T: Encoded + Ord> Encoded for BTreeSet<T> {
@@ -531,6 +828,11 @@ impl<T: Encoded + Ord> Encoded for BTreeSet<T> {
             set.insert(item);
         }
         Ok(set)
+    }
+    fn form(form: &mut Form) {
+        form.word("set(");
+        form.of::<T>();
+        form.word(")");
     }
 }
 
@@ -558,6 +860,12 @@ impl Encoded for Mag {
             malformed("Mag")
         }
     }
+    fn form(form: &mut Form) {
+        form.stated(std::any::type_name::<Self>(), |form| {
+            form.word("limbs, no high zero limb: ");
+            form.of::<Vec<u64>>();
+        });
+    }
 }
 
 impl Encoded for PosMag {
@@ -569,6 +877,12 @@ impl Encoded for PosMag {
             Some(value) => Ok(value),
             None => malformed("PosMag"),
         }
+    }
+    fn form(form: &mut Form) {
+        form.stated(std::any::type_name::<Self>(), |form| {
+            form.word("positive ");
+            form.of::<Mag>();
+        });
     }
 }
 
@@ -582,6 +896,9 @@ impl Encoded for PosQ {
         let denom = PosMag::decode(input)?;
         Ok(PosQ::of(numer, denom))
     }
+    fn form(form: &mut Form) {
+        form.record(std::any::type_name::<Self>(), vec![("numer", PosMag::form), ("denom", PosMag::form)]);
+    }
 }
 
 impl Encoded for Text {
@@ -590,6 +907,9 @@ impl Encoded for Text {
     }
     fn decode(input: &mut Input<'_>) -> Result<Self, Malformed> {
         Ok(Text::from_bytes(take_bytes(input, "Text")?))
+    }
+    fn form(form: &mut Form) {
+        form.stated(std::any::type_name::<Self>(), bytes_form);
     }
 }
 
@@ -603,6 +923,9 @@ impl Encoded for Scoped {
         let code = take_bytes(input, "Scoped")?;
         Ok(Scoped::of(registry, code))
     }
+    fn form(form: &mut Form) {
+        form.record(std::any::type_name::<Self>(), vec![("registry", bytes_form), ("code", bytes_form)]);
+    }
 }
 
 macro_rules! name {
@@ -614,6 +937,9 @@ macro_rules! name {
                 }
                 fn decode(input: &mut Input<'_>) -> Result<Self, Malformed> {
                     Ok($ty::of(Scoped::decode(input)?))
+                }
+                fn form(form: &mut Form) {
+                    form.stated(std::any::type_name::<Self>(), |form| form.of::<Scoped>());
                 }
             }
         )+
@@ -631,6 +957,9 @@ impl Encoded for Digest {
             None => malformed("Digest"),
         }
     }
+    fn form(form: &mut Form) {
+        form.stated(std::any::type_name::<Self>(), |form| form.word("bytes[32]"));
+    }
 }
 
 impl Encoded for ByteSpan {
@@ -646,6 +975,9 @@ impl Encoded for ByteSpan {
             None => malformed("ByteSpan"),
         }
     }
+    fn form(form: &mut Form) {
+        form.record(std::any::type_name::<Self>(), vec![("start", Mag::form), ("stop", Mag::form)]);
+    }
 }
 
 impl Encoded for Precision {
@@ -654,6 +986,9 @@ impl Encoded for Precision {
     }
     fn decode(input: &mut Input<'_>) -> Result<Self, Malformed> {
         Ok(Precision::of(PosMag::decode(input)?))
+    }
+    fn form(form: &mut Form) {
+        form.record(std::any::type_name::<Self>(), vec![("step_ns", PosMag::form)]);
     }
 }
 
@@ -669,6 +1004,12 @@ impl Encoded for UtcInstant {
         let precision = Precision::decode(input)?;
         Ok(UtcInstant::on(clock, ticks_ns, precision))
     }
+    fn form(form: &mut Form) {
+        form.record(
+            std::any::type_name::<Self>(),
+            vec![("clock", Clock::form), ("ticks_ns", Int::form), ("precision", Precision::form)],
+        );
+    }
 }
 
 impl Encoded for UnitSpec {
@@ -682,6 +1023,12 @@ impl Encoded for UnitSpec {
         let denominator = Denominator::decode(input)?;
         let scale = PosQ::decode(input)?;
         Ok(UnitSpec::of(numerator, denominator, scale))
+    }
+    fn form(form: &mut Form) {
+        form.record(
+            std::any::type_name::<Self>(),
+            vec![("numerator", Dimension::form), ("denominator", Denominator::form), ("scale", PosQ::form)],
+        );
     }
 }
 
@@ -703,6 +1050,11 @@ impl<T: Encoded> Encoded for Opt<T> {
             }),
             _ => malformed("Opt"),
         }
+    }
+    fn form(form: &mut Form) {
+        form.word("option(");
+        form.of::<T>();
+        form.word(")");
     }
 }
 
@@ -813,6 +1165,48 @@ impl<I: Encoded> Encoded for ScalarExpr<I> {
             _ => return malformed("ScalarExpr"),
         })
     }
+    fn form(form: &mut Form) {
+        form.choice(
+            std::any::type_name::<Self>(),
+            vec![
+                (0, "Const", vec![("value", variant_field(|e: Self| if let ScalarExpr::Const { value } = e { Some(value) } else { None }))]),
+                (1, "Input", vec![("name", variant_field(|e: Self| if let ScalarExpr::Input { name } = e { Some(name) } else { None }))]),
+                (2, "Add", vec![
+                    ("a", variant_field(|e: Self| if let ScalarExpr::Add { a, .. } = e { Some(a) } else { None })),
+                    ("b", variant_field(|e: Self| if let ScalarExpr::Add { b, .. } = e { Some(b) } else { None })),
+                ]),
+                (3, "Mul", vec![
+                    ("a", variant_field(|e: Self| if let ScalarExpr::Mul { a, .. } = e { Some(a) } else { None })),
+                    ("b", variant_field(|e: Self| if let ScalarExpr::Mul { b, .. } = e { Some(b) } else { None })),
+                ]),
+                (4, "Neg", vec![("a", variant_field(|e: Self| if let ScalarExpr::Neg { a } = e { Some(a) } else { None }))]),
+                (5, "DivOr", vec![
+                    ("a", variant_field(|e: Self| if let ScalarExpr::DivOr { a, .. } = e { Some(a) } else { None })),
+                    ("b", variant_field(|e: Self| if let ScalarExpr::DivOr { b, .. } = e { Some(b) } else { None })),
+                    ("otherwise", variant_field(|e: Self| if let ScalarExpr::DivOr { otherwise, .. } = e { Some(otherwise) } else { None })),
+                ]),
+                (6, "Least", vec![
+                    ("a", variant_field(|e: Self| if let ScalarExpr::Least { a, .. } = e { Some(a) } else { None })),
+                    ("b", variant_field(|e: Self| if let ScalarExpr::Least { b, .. } = e { Some(b) } else { None })),
+                ]),
+                (7, "Greatest", vec![
+                    ("a", variant_field(|e: Self| if let ScalarExpr::Greatest { a, .. } = e { Some(a) } else { None })),
+                    ("b", variant_field(|e: Self| if let ScalarExpr::Greatest { b, .. } = e { Some(b) } else { None })),
+                ]),
+                (8, "IfLe", vec![
+                    ("a", variant_field(|e: Self| if let ScalarExpr::IfLe { a, .. } = e { Some(a) } else { None })),
+                    ("b", variant_field(|e: Self| if let ScalarExpr::IfLe { b, .. } = e { Some(b) } else { None })),
+                    ("when_le", variant_field(|e: Self| if let ScalarExpr::IfLe { when_le, .. } = e { Some(when_le) } else { None })),
+                    ("otherwise", variant_field(|e: Self| if let ScalarExpr::IfLe { otherwise, .. } = e { Some(otherwise) } else { None })),
+                ]),
+                (9, "Round", vec![
+                    ("mode", variant_field(|e: Self| if let ScalarExpr::Round { mode, .. } = e { Some(mode) } else { None })),
+                    ("quantum", variant_field(|e: Self| if let ScalarExpr::Round { quantum, .. } = e { Some(quantum) } else { None })),
+                    ("a", variant_field(|e: Self| if let ScalarExpr::Round { a, .. } = e { Some(a) } else { None })),
+                ]),
+            ],
+        );
+    }
 }
 
 // ---- The statements. A record is its fields in this order; a choice is its tag, then the
@@ -836,6 +1230,12 @@ macro_rules! encoded_record {
             ) -> ::std::result::Result<Self, $crate::encoding::Malformed> {
                 ::std::result::Result::Ok($ty { $($field: $crate::encoding::Encoded::decode(input)?),* })
             }
+            fn form(form: &mut $crate::encoding::Form) {
+                form.record(
+                    ::std::any::type_name::<$ty>(),
+                    ::std::vec![$((stringify!($field), $crate::encoding::field(|value: $ty| value.$field))),*],
+                );
+            }
         }
     };
 }
@@ -856,7 +1256,45 @@ macro_rules! encoded_choice {
                 let tag = <u8 as $crate::encoding::Encoded>::decode(input)?;
                 $crate::encoded_choice!(@decode $ty, tag, input, [] $($body)*)
             }
+            fn form(form: &mut $crate::encoding::Form) {
+                form.choice(::std::any::type_name::<$ty>(), $crate::encoded_choice!(@form $ty, [] $($body)*));
+            }
         }
+    };
+    (@form $ty:ident, [$($arms:tt)*]) => {
+        ::std::vec![$($arms)*]
+    };
+    (@form $ty:ident, [$($arms:tt)*] $tag:literal => $variant:ident, $($rest:tt)*) => {
+        $crate::encoded_choice!(@form $ty, [$($arms)* ($tag, stringify!($variant), ::std::vec::Vec::new()),] $($rest)*)
+    };
+    (@form $ty:ident, [$($arms:tt)*] $tag:literal => $variant:ident ( $($field:ident),* ), $($rest:tt)*) => {
+        $crate::encoded_choice!(@form $ty, [$($arms)* (
+            $tag,
+            stringify!($variant),
+            $crate::encoding::tuple_fields(&[$(stringify!($field)),*], |value: $ty| {
+                if let $ty::$variant($($field),*) = value {
+                    ::std::option::Option::Some(($($field,)*))
+                } else {
+                    ::std::option::Option::None
+                }
+            }),
+        ),] $($rest)*)
+    };
+    (@form $ty:ident, [$($arms:tt)*] $tag:literal => $variant:ident { $($field:ident),* }, $($rest:tt)*) => {
+        $crate::encoded_choice!(@form $ty, [$($arms)* (
+            $tag,
+            stringify!($variant),
+            ::std::vec![$((
+                stringify!($field),
+                $crate::encoding::variant_field(|value: $ty| {
+                    if let $ty::$variant { $field, .. } = value {
+                        ::std::option::Option::Some($field)
+                    } else {
+                        ::std::option::Option::None
+                    }
+                }),
+            )),*],
+        ),] $($rest)*)
     };
     (@encode $ty:ident, $me:tt, $out:ident, [$($arms:tt)*]) => {
         match $me { $($arms)* }
@@ -909,6 +1347,12 @@ macro_rules! choice {
 }
 pub(crate) use choice;
 
+record!(Forms { roots, named });
+choice!(Stated {
+    0 => Record { fields },
+    1 => Choice { variants },
+    2 => Words { words },
+});
 record!(Transition { cut, stamp, ops });
 record!(Bulletin { version, product, office, heading, issued, issue_label, seq, text, boundaries });
 record!(Stamp { wall_ns, monotonic_ns });
@@ -1305,6 +1749,62 @@ mod tests {
         assert!(decode_all::<Op>(&[200]).is_err());
         // A map whose keys are out of order is not a map's form.
         assert!(decode_all::<BTreeMap<u64, u64>>(&[2, 5, 0, 4, 0]).is_err());
+    }
+
+    /// A record that holds itself, stated as every record is.
+    struct Probe {
+        count: u64,
+        label: String,
+        inner: Option<Vec<Probe>>,
+    }
+    record!(Probe { count, label, inner });
+
+    #[test]
+    fn a_statement_states_each_fields_type_and_a_type_that_holds_itself_is_named() {
+        let forms = Forms::of(&[Probe::form]);
+        let name = std::any::type_name::<Probe>();
+        assert_eq!(forms.roots, vec![name.to_owned()]);
+        assert_eq!(forms.named.len(), 1);
+        assert_eq!(
+            forms.named.get(name),
+            Some(&Stated::Record {
+                fields: vec![
+                    ("count".to_owned(), "u64".to_owned()),
+                    ("label".to_owned(), "string".to_owned()),
+                    ("inner".to_owned(), format!("option(seq({name}))")),
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn forms_read_what_they_read_and_name_what_they_do_not() {
+        let ours = Forms::of(&[Transition::form]);
+        assert!(ours == Forms::of(&[Transition::form]) && ours.identity() == Forms::of(&[Transition::form]).identity());
+        let mut bytes = Vec::new();
+        ours.encode(&mut bytes);
+        assert!(matches!(decode_all::<Forms>(&bytes), Ok(back) if back == ours));
+        let op = std::any::type_name::<Op>();
+        assert!(matches!(ours.named.get(op), Some(Stated::Choice { variants }) if variants.contains_key(&14)));
+
+        // Bytes written by a build whose choice had a variant fewer read here; bytes written here
+        // do not read there, and the variant is named.
+        let mut fewer = ours.clone();
+        if let Some(Stated::Choice { variants }) = fewer.named.get_mut(op) {
+            variants.remove(&14);
+        }
+        assert!(ours.reads(&fewer).is_ok());
+        assert!(fewer.reads(&ours).is_err_and(|why| why.split_whitespace().any(|word| word == "14")));
+        assert!(fewer.identity() != ours.identity());
+
+        // A field whose type changed under the same name is refused, with its type named.
+        let stamp = std::any::type_name::<Stamp>();
+        let mut changed = ours.clone();
+        if let Some(Stated::Record { fields }) = changed.named.get_mut(stamp) {
+            fields[0].1 = "string".to_owned();
+        }
+        assert!(ours.reads(&changed).is_err_and(|why| why.split_whitespace().next() == Some(stamp)));
+        assert!(changed.reads(&ours).is_err());
     }
 
     #[test]

@@ -312,6 +312,11 @@ fn restored(
     first: u64,
 ) -> Result<(Publisher, ops::Writer, Option<Restart>), String> {
     let fresh = || Publisher::new(Fold::with_blob_store(blobs.clone()));
+    println!(
+        "capture: ops store {} in forms {}",
+        ops::store_dir(dir, &ops.build).display(),
+        ops::identity().iter().map(|b| format!("{b:02x}")).collect::<String>()
+    );
     let started = std::time::Instant::now();
     let restarted = ops::restore(dir, &ops.build, Some(blobs.clone()), first, |cut| {
         begins_run(dir, cut)

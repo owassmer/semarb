@@ -313,8 +313,32 @@ fn a_publisher_restarted_from_the_store_publishes_what_one_that_never_stopped_do
     drop(store);
     holds_the_straight_fold(&stopped, &published_steps, &chains, "the store repaired after a torn record");
 
-    // A byte changed in a ledger segment stops the reader there, and says why.
+    // A store written in forms this build does not read is refused, with the type named: here
+    // a build whose Op had a variant this one lacks.
     let dir = store_dir(&full, &BUILD);
+    let stated = intake::ops::stored_forms(&dir).expect("read the forms").expect("the store states its forms");
+    assert!(stated == intake::ops::forms(), "the store's forms are not this build's");
+    let op = std::any::type_name::<view::Op>();
+    let mut other = stated.clone();
+    if let Some(view::encoding::Stated::Choice { variants }) = other.named.get_mut(op) {
+        variants.insert(250, ("Unknown".to_owned(), Vec::new()));
+    }
+    let mut bytes = Vec::new();
+    view::encoding::Encoded::encode(&other, &mut bytes);
+    fs::write(dir.join("forms"), &bytes).expect("write other forms");
+    let refused = match LedgerReader::open(&dir) {
+        Ok(_) => None,
+        Err(err) => Some(err.to_string()),
+    };
+    assert!(
+        refused.as_deref().is_some_and(|why| why.split_whitespace().any(|word| word == "250")),
+        "a store in forms this build does not read was opened: {refused:?}"
+    );
+    let mut bytes = Vec::new();
+    view::encoding::Encoded::encode(&stated, &mut bytes);
+    fs::write(dir.join("forms"), &bytes).expect("restore the forms");
+
+    // A byte changed in a ledger segment stops the reader there, and says why.
     let segment = fs::read_dir(&dir)
         .expect("store dir")
         .map(|entry| entry.expect("entry").path())

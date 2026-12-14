@@ -1426,4 +1426,11 @@ impl view::encoding::Encoded for Message {
             None => view::encoding::malformed("Message"),
         }
     }
+    fn form(form: &mut view::encoding::Form) {
+        // Written by name, so a message added later needs nothing here.
+        form.stated(std::any::type_name::<Self>(), |form| {
+            form.word("by name: ");
+            form.of::<String>();
+        });
+    }
 }

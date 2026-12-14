@@ -364,4 +364,11 @@ impl Encoded for Names {
         }
         Ok(names)
     }
+    fn form(form: &mut crate::encoding::Form) {
+        // Each name's bytes in number order: the form of `Vec<Vec<u8>>`.
+        form.stated(std::any::type_name::<Self>(), |form| {
+            form.word("in number order: ");
+            form.of::<Vec<Vec<u8>>>();
+        });
+    }
 }
