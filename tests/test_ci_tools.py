@@ -491,3 +491,44 @@ def test_every_job_environment_fingerprints_by_content_on_the_runners_own_sccach
     assert env["CARGO_BUILD_FINGERPRINT"] == "content"
     assert env["SCCACHE_SERVER_PORT"] == runner.CI_SCCACHE_PORT != "4226"
     assert env["SEMARB_TEST_READER"].endswith("/ci-models/gliner2.5-7274094de2e0")
+
+
+def test_lake_build_dir_follows_the_extracted_model_and_alternation_reuses_it(tmp_path: Path) -> None:
+    runner = _load("ci_runner")
+    work = tmp_path / "work"
+    exact = work / "lean" / "Exact"
+    exact.mkdir(parents=True)
+    builds = tmp_path / "builds"
+    link = work / "lean" / ".lake" / "build"
+
+    def model(text: str) -> None:
+        (exact / "Funs.lean").write_text(text, encoding="utf-8")
+        (exact / "Types.lean").write_text("types\n", encoding="utf-8")
+
+    # The directory every earlier job used is adopted, not thrown away.
+    model("model before the law\n")
+    link.mkdir(parents=True)
+    (link / "Exact.olean").write_text("built before", encoding="utf-8")
+    first = runner.select_lake_build_dir(work, builds, kept=2)
+    assert link.is_symlink() and Path(first["dir"]).is_dir()
+    assert first["seeded_from"] == "lean/.lake/build"
+    assert (link / "Exact.olean").read_text(encoding="utf-8") == "built before"
+
+    # A new model starts from a copy of the most recent build; Lake rebuilds what differs there.
+    model("model after the law\n")
+    second = runner.select_lake_build_dir(work, builds, kept=2)
+    assert second["dir"] != first["dir"] and second["seeded_from"] == Path(first["dir"]).name
+    (link / "Exact.olean").write_text("built after", encoding="utf-8")
+
+    # Going back to the first model finds its own build as it was left.
+    model("model before the law\n")
+    again = runner.select_lake_build_dir(work, builds, kept=2)
+    assert again["dir"] == first["dir"] and again["seeded_from"] == ""
+    assert (link / "Exact.olean").read_text(encoding="utf-8") == "built before"
+    assert again["exact_digest"] == first["exact_digest"]
+
+    # Only the most recently used `kept` builds stay.
+    model("a third model\n")
+    runner.select_lake_build_dir(work, builds, kept=2)
+    assert sorted(d.name for d in builds.iterdir()) == sorted([Path(again["dir"]).name, Path(link.resolve()).name])
+    assert not Path(second["dir"]).exists()

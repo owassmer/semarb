@@ -45,6 +45,8 @@ LOGS_ROOT = Path(os.environ.get("SEMARB_CI_LOGS", "/work/data/ci"))
 FAST_ROOT = Path(os.environ.get("SEMARB_CI_FAST", "/fast"))
 FAST_WORK_DIR = FAST_ROOT / "ci-work"
 FAST_LAKE_PACKAGES = FAST_ROOT / "ci-lake-packages"
+FAST_LAKE_BUILDS = FAST_ROOT / "ci-lake-builds"
+LAKE_BUILDS_KEPT = 6
 SHM_ROOT = Path(os.environ.get("SEMARB_CI_SHM", "/dev/shm/ci-tmp"))
 SHM_LAKE_PACKAGES = Path(os.environ.get("SEMARB_CI_SHM_LAKE", "/dev/shm/ci-lake-packages"))
 VENV_BIN = CI_ROOT / "venv" / "bin"
@@ -449,6 +451,68 @@ def ensure_ssd_work_and_ram_lake() -> None:
             lake_pkgs.symlink_to(SHM_LAKE_PACKAGES)
 
 
+def lean_exact_digest(work_dir: Path) -> str:
+    """sha256 over every file of lean/Exact (the model Aeneas extracts from exact), path and bytes."""
+    h = hashlib.sha256()
+    root = work_dir / "lean" / "Exact"
+    for path in sorted(p for p in root.rglob("*") if p.is_file()):
+        h.update(str(path.relative_to(root)).encode("utf-8") + b"\0")
+        h.update(path.read_bytes() + b"\0")
+    return h.hexdigest()
+
+
+def select_lake_build_dir(work_dir: Path, builds_root: Path, kept: int = LAKE_BUILDS_KEPT) -> dict[str, Any]:
+    """Point lean/.lake/build at the build directory kept for this commit's lean/Exact.
+
+    Every proof imports Exact, and Lake keeps one build per module, so jobs alternating between
+    trees with two versions of the extracted model rebuilt every proof each time (lake_build
+    123.9 s on 708f497a, against 7-20 s warm). One directory is kept per Exact digest, the most
+    recently used `kept`; a new digest starts from a copy of the most recently used one. Lake
+    still checks each module's trace against the actual inputs, so the directory a build starts
+    from decides only how much it rebuilds, never what it accepts.
+    """
+    link = work_dir / "lean" / ".lake" / "build"
+    exact_dir = work_dir / "lean" / "Exact"
+    if not exact_dir.is_dir():
+        return {"error": f"no {exact_dir}"}
+    digest = lean_exact_digest(work_dir)
+    builds_root.mkdir(parents=True, exist_ok=True)
+    chosen = builds_root / digest[:16]
+    seeded_from = ""
+    if link.exists() and not link.is_symlink():
+        # The directory every earlier job used: keep it as the build of whatever it holds now.
+        if chosen.exists():
+            shutil.rmtree(link)
+        else:
+            os.replace(link, chosen)
+            seeded_from = "lean/.lake/build"
+    if not chosen.exists():
+        earlier = sorted((d for d in builds_root.iterdir() if d.is_dir() and not d.name.startswith(".")),
+                         key=lambda d: d.stat().st_mtime_ns)
+        tmp = builds_root / f".{chosen.name}.{os.getpid()}.tmp"
+        shutil.rmtree(tmp, ignore_errors=True)
+        if earlier:
+            shutil.copytree(earlier[-1], tmp, symlinks=True)
+            seeded_from = earlier[-1].name
+        else:
+            tmp.mkdir()
+        os.replace(tmp, chosen)
+    # Last use is the directory's mtime, set from the fine clock: a bare utime takes the kernel's
+    # coarse one, which can give two uses milliseconds apart the same time.
+    now_ns = time.time_ns()
+    os.utime(chosen, ns=(now_ns, now_ns))
+    link.parent.mkdir(parents=True, exist_ok=True)
+    if link.is_symlink() and os.readlink(link) != str(chosen):
+        link.unlink()
+    if not link.is_symlink():
+        link.symlink_to(chosen)
+    kept_dirs = sorted((d for d in builds_root.iterdir() if d.is_dir() and not d.name.startswith(".")),
+                       key=lambda d: d.stat().st_mtime_ns, reverse=True)
+    for old in kept_dirs[kept:]:
+        shutil.rmtree(old, ignore_errors=True)
+    return {"exact_digest": digest, "dir": str(chosen), "seeded_from": seeded_from}
+
+
 def checkout_commit(sha: str, log_dir: Path) -> dict[str, Any]:
     t0 = monotonic_ms()
     ensure_ssd_work_and_ram_lake()
@@ -502,7 +566,13 @@ def checkout_commit(sha: str, log_dir: Path) -> dict[str, Any]:
         check=False,
     ).stdout.strip()
     log_dir.mkdir(parents=True, exist_ok=True)
-    return {"ok": resolved == sha, "resolved": resolved, "elapsed_ms": monotonic_ms() - t0}
+    lake_build = select_lake_build_dir(WORK_DIR, FAST_LAKE_BUILDS) if FAST_ROOT.is_dir() else {}
+    return {
+        "ok": resolved == sha,
+        "resolved": resolved,
+        "elapsed_ms": monotonic_ms() - t0,
+        "lake_build": lake_build,
+    }
 
 
 def has_xtask_subcommand(work_dir: Path, token: str) -> bool:
