@@ -20,16 +20,32 @@ pub mod scan;
 use exact::instant::UtcInstant;
 use exact::name::{Agreement, Asset, Quantity, Scoped, Source};
 use exact::num::{Cmp, Part, Q, Sign};
-use exact::schema::{Leg, Param, ParamValue};
+use exact::schema::{BookExtent, BookLevel, Leg, Param, ParamValue, Side};
+use exact::unit::{Denominator, Dimension, UnitSpec};
 use exact::text::Text;
-use view::{Event, LifecycleKind, StatedValue};
+use view::{Event, LevelOp, LevelUpdate, LifecycleKind, StatedValue};
 
 use crate::num;
 use crate::DecodeError;
 use scan::{Doc, Kind, Value};
 
+/// The token a message's frames are told apart by: the text at the members `path` of the
+/// frame, cut at `cut`, its piece at `index`, whole. A frame that states no such text has none.
+fn dispatch_token(root: Value<'_>, path: &[&str], cut: char, index: usize) -> Option<String> {
+    text_at(root, path)?.split(cut).nth(index).map(str::to_owned)
+}
+
+/// The whole text at the members `path` of a frame, where it states one.
+fn text_at(root: Value<'_>, path: &[&str]) -> Option<String> {
+    let mut at = root;
+    for name in path {
+        at = at.member(name)?;
+    }
+    stated_text(at).map(std::borrow::Cow::into_owned)
+}
+
 mod generated {
-    use super::{Frame, Kind, Stated, Statement, Value};
+    use super::{dispatch_token, Frame, Kind, Stated, Statement, Value};
     use crate::DecodeError;
 
     include!(concat!(env!("OUT_DIR"), "/messages.rs"));
@@ -44,6 +60,8 @@ pub struct Frame<'a> {
     pub origin: &'a str,
     pub channel: &'a str,
     pub account: &'a str,
+    /// The connection or poll the frame was read on; a book is kept per stream.
+    pub stream_id: u64,
 }
 
 /// A run of a payload's bytes: its first, and one past its last.
@@ -110,6 +128,9 @@ pub struct Stated {
 
 /// Read one payload as the message a declaration says it is.
 pub fn read(message: Message, frame: Frame<'_>, payload: &[u8]) -> Result<Stated, DecodeError> {
+    if generated::literal(message, payload) {
+        return Ok(Stated::default());
+    }
     let doc = Doc::scan(payload)
         .map_err(|why| DecodeError::new(frame.origin, frame.channel, format!("json: {why}")))?;
     let mut stated = Stated::default();
@@ -709,7 +730,13 @@ impl<'f> Statement<'f> {
         rank: usize,
         value: Value<'_>,
     ) -> Result<(), DecodeError> {
-        let read = match value.number().map(str::parse::<i64>) {
+        // A venue that writes its integers as JSON strings (OKX) writes the same digits.
+        let written = match value.kind() {
+            Kind::Number => Some(value.written().to_owned()),
+            Kind::String => value.text().map(std::borrow::Cow::into_owned),
+            Kind::Object | Kind::Array | Kind::Flag(_) | Kind::Null => None,
+        };
+        let read = match written.as_deref().map(str::parse::<i64>) {
             Some(Ok(millis)) => Some(num::unix_millis_instant(self.venue, millis)),
             Some(Err(_)) | None => None,
         };
@@ -767,11 +794,12 @@ impl<'f> Statement<'f> {
     }
 
     /// The token of one declared condition: whether it is one of the condition's values, as a
-    /// string's text or a number as written.
+    /// string's text or a number as written. A string the venue writes empty is a token like any
+    /// other, so a condition can list it (OKX writes an unopened swap's contract as "").
     pub fn condition(&mut self, index: usize, value: Value<'_>, values: &[&str]) {
         let text = match value.kind() {
             Kind::Number => Some(value.written().to_owned()),
-            Kind::String => stated_text(value).map(std::borrow::Cow::into_owned),
+            Kind::String => value.text().map(std::borrow::Cow::into_owned),
             Kind::Null | Kind::Object | Kind::Array | Kind::Flag(_) => None,
         };
         let listed = text.is_some_and(|text| values.contains(&text.as_str()));
@@ -814,6 +842,109 @@ impl<'f> Statement<'f> {
     }
 
     /// The value of the lowest-ranked place that filled `slot`; every other filling is set aside.
+    /// A name slot's token in the venue's own words, stated as the name its declaration maps it
+    /// to. A token the map does not name is refused: the declaration says what each word means,
+    /// and a word it has not seen means nothing yet.
+    pub fn slot_name_mapped(
+        &mut self,
+        slot: &'static str,
+        rank: usize,
+        value: Value<'_>,
+        table: &[(&str, &str)],
+    ) -> Result<(), DecodeError> {
+        let token = match value.kind() {
+            Kind::Null => return Ok(()),
+            Kind::Number => value.written().to_owned(),
+            Kind::String => match stated_text(value) {
+                Some(text) => text.into_owned(),
+                None => return Ok(()),
+            },
+            Kind::Object | Kind::Array | Kind::Flag(_) => {
+                return Err(self.refused(format!("states {slot} as {}", value.written())))
+            }
+        };
+        let Some((_, name)) = table.iter().find(|(written, _)| *written == token) else {
+            return Err(self.refused(format!("states {slot} as {token:?}, a word its declaration does not map")));
+        };
+        self.fill(slot, rank, SlotValue::Name((*name).to_owned()), Some(value.span()));
+        Ok(())
+    }
+
+    /// Every fill of a slot read once per element of an array (a book's levels), each with the
+    /// element it was read in, in the order of the elements.
+    fn take_all(&mut self, slot: &str) -> Vec<(usize, SlotValue)> {
+        let (taken, kept): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.slots).into_iter().partition(|(name, _, _, _)| *name == slot);
+        self.slots = kept;
+        let mut taken: Vec<(usize, SlotValue)> =
+            taken.into_iter().map(|(_, value, _, rank)| (rank, value)).collect();
+        taken.sort_by_key(|(rank, _)| *rank);
+        taken
+    }
+
+    /// A market record states only what its declaration names: a member it neither reads nor
+    /// withholds is refused, so a field a venue adds is seen at its first frame and declared,
+    /// never folded unread.
+    fn market_members(&mut self) -> Result<(), DecodeError> {
+        if self.params.is_empty() {
+            return Ok(());
+        }
+        let names = self
+            .params
+            .iter()
+            .map(|param| String::from_utf8_lossy(param.quantity.id().code()).into_owned())
+            .collect::<Vec<_>>()
+            .join(", ");
+        Err(self.refused(format!("states members its declaration does not name: {names}")))
+    }
+
+    /// The listing a market record is about.
+    fn take_listing(&mut self) -> Result<Agreement, DecodeError> {
+        match self.take("listing") {
+            Some(SlotValue::Agreement(listing)) => Ok(listing),
+            Some(SlotValue::Decimal(_) | SlotValue::Instant(_) | SlotValue::Asset(_) | SlotValue::Name(_)) | None => {
+                Err(self.refused("names no listing".into()))
+            }
+        }
+    }
+
+    fn take_name(&mut self, slot: &str) -> Result<Option<String>, DecodeError> {
+        match self.take(slot) {
+            None => Ok(None),
+            Some(SlotValue::Name(name)) => Ok(Some(name)),
+            Some(SlotValue::Decimal(_) | SlotValue::Instant(_) | SlotValue::Asset(_) | SlotValue::Agreement(_)) => {
+                Err(self.refused(format!("fills {slot} with another kind of value")))
+            }
+        }
+    }
+
+    fn take_instant(&mut self, slot: &str) -> Result<Option<UtcInstant>, DecodeError> {
+        match self.take(slot) {
+            None => Ok(None),
+            Some(SlotValue::Instant(instant)) => Ok(Some(instant)),
+            Some(SlotValue::Decimal(_) | SlotValue::Name(_) | SlotValue::Asset(_) | SlotValue::Agreement(_)) => {
+                Err(self.refused(format!("fills {slot} with another kind of value")))
+            }
+        }
+    }
+
+    /// The levels a record states on one side, each a price and a size read in one element.
+    fn side_levels(&mut self, price: &str, size: &str) -> Result<Vec<(Q, Q)>, DecodeError> {
+        let prices = self.take_all(price);
+        let sizes = self.take_all(size);
+        if prices.len() != sizes.len() {
+            return Err(self.refused(format!("states {} {price} against {} {size}", prices.len(), sizes.len())));
+        }
+        let mut levels = Vec::with_capacity(prices.len());
+        for ((at, price_value), (size_at, size_value)) in prices.into_iter().zip(sizes) {
+            let (SlotValue::Decimal(price_q), SlotValue::Decimal(size_q), true) = (price_value, size_value, at == size_at) else {
+                return Err(self.refused(format!("states a level's {price} and {size} in different elements")));
+            };
+            levels.push((price_q, size_q));
+        }
+        Ok(levels)
+    }
+
     fn take(&mut self, slot: &str) -> Option<SlotValue> {
         let rank = self
             .slots
@@ -1415,6 +1546,173 @@ impl<'f> Statement<'f> {
                 params: std::mem::take(&mut self.params),
             });
         }
+        Ok(())
+    }
+
+    /// End the statement as one frame's statement of a listing's book: the whole book
+    /// ("snapshot"), or changes to its levels ("update"), each level's new resting size, zero
+    /// where the level is gone, with the venue's sequence where it numbers its frames. The levels
+    /// are stated per side, one per element of the venue's arrays, or each with its side. Changes
+    /// one frame states for one listing are one atomic batch, so a frame that states them record
+    /// by record extends the batch its previous record began.
+    pub fn book(mut self, out: &mut Stated) -> Result<(), DecodeError> {
+        self.reduce()?;
+        self.market_members()?;
+        let cited = self.cited();
+        let listing = self.take_listing()?;
+        let book = self.take_name("book")?.ok_or_else(|| self.refused("states no book".into()))?;
+        let extent = match self.take_name("extent")?.as_deref() {
+            Some("full") => BookExtent::Full,
+            Some("top") => BookExtent::Top,
+            Some(other) => return Err(self.refused(format!("states a book's extent {other:?}, neither full nor top"))),
+            None => return Err(self.refused("states no book extent".into())),
+        };
+        let sequence = match self.take_name("sequence")? {
+            None => None,
+            Some(written) => Some(
+                written
+                    .parse::<u64>()
+                    .map_err(|_| self.refused(format!("numbers its frame {written:?}, not a whole number")))?,
+            ),
+        };
+        let bids = self.side_levels("bid_price", "bid_size")?;
+        let asks = self.side_levels("ask_price", "ask_size")?;
+        let sides = self.take_all("side");
+        let prices = self.take_all("price");
+        let sizes = self.take_all("size");
+        if sides.len() != prices.len() || prices.len() != sizes.len() {
+            return Err(self.refused("states a level without its side, price or size".into()));
+        }
+        let mut sided = Vec::with_capacity(sides.len());
+        for (((at, side), (price_at, price)), (size_at, size)) in sides.into_iter().zip(prices).zip(sizes) {
+            let (SlotValue::Name(side), SlotValue::Decimal(price), SlotValue::Decimal(size), true) =
+                (side, price, size, at == price_at && at == size_at)
+            else {
+                return Err(self.refused("states a level's side, price and size in different elements".into()));
+            };
+            let side = match side.as_str() {
+                "bid" => Side::Buy,
+                "ask" => Side::Sell,
+                other => return Err(self.refused(format!("names a level's side {other:?}, neither bid nor ask"))),
+            };
+            sided.push((side, price, size));
+        }
+        let origin = self.frame.origin.to_owned();
+        let stream_id = self.frame.stream_id;
+        let levels = bids
+            .into_iter()
+            .map(|(price, qty)| (Side::Buy, price, qty))
+            .chain(asks.into_iter().map(|(price, qty)| (Side::Sell, price, qty)))
+            .chain(sided);
+        match book.as_str() {
+            "snapshot" => {
+                let (mut bid_levels, mut ask_levels) = (Vec::new(), Vec::new());
+                for (side, price, qty) in levels {
+                    match side {
+                        Side::Buy => bid_levels.push(BookLevel { price, qty }),
+                        Side::Sell => ask_levels.push(BookLevel { price, qty }),
+                    }
+                }
+                out.cited.push(cited);
+                out.events.push(Event::BookSnapshot {
+                    origin,
+                    stream_id,
+                    listing,
+                    extent,
+                    bids: bid_levels,
+                    asks: ask_levels,
+                    sequence,
+                });
+            }
+            "update" => {
+                if matches!(extent, BookExtent::Top) {
+                    return Err(self.refused("states changes to a top of book, which has no levels to change".into()));
+                }
+                let updates: Vec<LevelUpdate> = levels
+                    .map(|(side, price, qty)| LevelUpdate { side, price, qty, op: LevelOp::SetLevel })
+                    .collect();
+                if let Some(Event::BookUpdates { stream_id: last_stream, listing: last_listing, updates: batch, sequence: last_sequence, .. }) =
+                    out.events.last_mut()
+                {
+                    if *last_stream == stream_id && *last_listing == listing && *last_sequence == sequence {
+                        batch.extend(updates);
+                        if let Some(batch_cited) = out.cited.last_mut() {
+                            batch_cited.spans.extend(cited.spans);
+                            batch_cited.slots.extend(cited.slots);
+                        }
+                        return Ok(());
+                    }
+                }
+                out.cited.push(cited);
+                out.events.push(Event::BookUpdates { origin, stream_id, listing, updates, sequence });
+            }
+            other => return Err(self.refused(format!("states a book {other:?}, neither snapshot nor update"))),
+        }
+        Ok(())
+    }
+
+    /// End the statement as a public trade on a listing: the taker's side where the venue states
+    /// it, the price, the quantity in the listing's contracts, the venue's trade id and when it
+    /// traded.
+    pub fn trade(mut self, out: &mut Stated) -> Result<(), DecodeError> {
+        self.reduce()?;
+        self.market_members()?;
+        let cited = self.cited();
+        let listing = self.take_listing()?;
+        let side = match self.take_name("side")?.as_deref() {
+            None => None,
+            Some("buy") => Some(Side::Buy),
+            Some("sell") => Some(Side::Sell),
+            Some(other) => return Err(self.refused(format!("names a taker side {other:?}, neither buy nor sell"))),
+        };
+        let price = self.take_decimal("price")?.ok_or_else(|| self.refused("states no price".into()))?;
+        let qty = self.take_decimal("quantity")?.ok_or_else(|| self.refused("states no quantity".into()))?;
+        let trade_id = self.take_name("id")?.ok_or_else(|| self.refused("states no trade id".into()))?;
+        let event_ts = self.take_instant("at")?;
+        out.cited.push(cited);
+        out.events.push(Event::TradePrint {
+            origin: self.frame.origin.to_owned(),
+            listing,
+            side,
+            price,
+            qty,
+            trade_id,
+            event_ts,
+            sending_ts: None,
+        });
+        Ok(())
+    }
+
+    /// End the statement as a value of a series its publisher states continuously: the value, in
+    /// the asset it is an amount of where it is one and as a plain number otherwise, at the
+    /// instant the publisher says it is the value at.
+    pub fn tick(mut self, out: &mut Stated) -> Result<(), DecodeError> {
+        self.reduce()?;
+        self.market_members()?;
+        let cited = self.cited();
+        let publisher = self.take_name("publisher")?.ok_or_else(|| self.refused("names no publisher".into()))?;
+        let measure = self.take_name("measure")?.ok_or_else(|| self.refused("names no measure".into()))?;
+        let series = self.take_name("series")?.ok_or_else(|| self.refused("names no series".into()))?;
+        let value = self.take_decimal("value")?.ok_or_else(|| self.refused("states no value".into()))?;
+        let unit = match self.take("asset") {
+            None => num::pure_unit(),
+            Some(SlotValue::Asset(asset)) => {
+                UnitSpec::of(Dimension::Asset { asset }, Denominator::One, exact::num::PosQ::one())
+            }
+            Some(SlotValue::Decimal(_) | SlotValue::Instant(_) | SlotValue::Name(_) | SlotValue::Agreement(_)) => {
+                return Err(self.refused("fills asset with another kind of value".into()))
+            }
+        };
+        let valid_at = self.take_instant("at")?;
+        out.cited.push(cited);
+        out.events.push(Event::StreamTick {
+            party: exact::name::Party::of(Scoped::of(b"party", publisher.as_bytes())),
+            quantity: Quantity::of(Scoped::of(measure.as_bytes(), series.as_bytes())),
+            stream_label: series,
+            value,
+            unit,
+            valid_at,
+        });
         Ok(())
     }
 

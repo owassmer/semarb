@@ -99,7 +99,7 @@ pub fn read(
         Reader::Incentives => decode_incentives(channel, &val),
         Reader::Rfqs => decode_rfqs(channel, &val),
         Reader::WsMarkets => decode_ws_markets(channel, stream_id, &val),
-        Reader::WsPrivate => decode_ws_private(channel, account, payload, &val),
+        Reader::WsPrivate => decode_ws_private(channel, account, stream_id, payload, &val),
     }
 }
 
@@ -1845,6 +1845,7 @@ fn decode_ws_markets(
 fn decode_ws_private(
     channel: &str,
     account: &str,
+    stream_id: u64,
     payload: &[u8],
     val: &Value,
 ) -> Result<Vec<Event>, DecodeError> {
@@ -1972,7 +1973,7 @@ fn decode_ws_private(
         let message = crate::message::Message::named("polymarket-us.balances").ok_or_else(|| {
             DecodeError::new(ORIGIN, channel, "polymarket-us.balances is not declared")
         })?;
-        let frame = crate::message::Frame { origin: ORIGIN, channel, account };
+        let frame = crate::message::Frame { origin: ORIGIN, channel, account, stream_id };
         return crate::message::read(message, frame, payload).map(|stated| stated.events);
     }
     if let Some(rfq_ev) = val.get("rfqEvent") {

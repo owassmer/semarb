@@ -19,18 +19,20 @@ use std::path::PathBuf;
 
 use serde_json::Value;
 
-/// One step of a path into a record: `.name` or `[*]`.
+/// One step of a path into a record: `.name`, `[*]`, or `[n]`, the element at position `n` of
+/// an array the venue writes as a tuple (a book level's `[action, price, amount]`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Step {
     Member(String),
     Each,
+    Index(usize),
 }
 
 /// The paths this program reads: `$`, then member names and `[*]` (RFC 9535's name and
 /// wildcard selectors, in its shorthand). A name is letters, digits, `_` and `-`.
 fn path(text: &str) -> Result<Vec<Step>, String> {
     let bytes = text.as_bytes();
-    let bad = || format!("{text:?} is not a path of member names and [*] from $");
+    let bad = || format!("{text:?} is not a path of member names, [*] and [n] from $");
     if bytes.first() != Some(&b'$') {
         return Err(bad());
     }
@@ -55,6 +57,18 @@ fn path(text: &str) -> Result<Vec<Step>, String> {
             b'[' if bytes.get(i..i + 3) == Some(b"[*]".as_slice()) => {
                 steps.push(Step::Each);
                 i += 3;
+            }
+            b'[' => {
+                let from = i + 1;
+                let mut to = from;
+                while let Some(b'0'..=b'9') = bytes.get(to) {
+                    to += 1;
+                }
+                if to == from || bytes.get(to) != Some(&b']') {
+                    return Err(bad());
+                }
+                steps.push(Step::Index(text[from..to].parse().map_err(|_| bad())?));
+                i = to + 1;
             }
             _ => return Err(bad()),
         }
@@ -162,6 +176,13 @@ fn field(stated: &Value) -> Result<(Vec<Step>, Field), String> {
 struct Shape {
     members: BTreeMap<String, Shape>,
     each: Option<Box<Shape>>,
+    /// The elements of an array the venue writes as a tuple, by position.
+    positions: BTreeMap<usize, Shape>,
+    /// Whether the slot this place fills is ranked by the element of the array it is in (a book
+    /// level, one per element), not by a declared rank.
+    by_element: bool,
+    /// How a name slot's token maps to the name it states, where the declaration maps it.
+    mapped: Vec<(String, String)>,
     /// The parameters this place's token states; one token can state several, as a figure and
     /// the unit its schema gives it.
     fields: Vec<Field>,
@@ -339,7 +360,59 @@ const EVENTS: &[(&str, &[(&str, SlotType)])] = &[
             ("at", SlotType::Instant),
         ],
     ),
+    // A listing's order book as one frame states it: the whole book ("snapshot") or changes to
+    // its levels ("update", each level's new resting size, zero where the level is gone), with the
+    // venue's sequence where it numbers its frames. Levels are stated per side (bid_price and
+    // bid_size, ask_price and ask_size, one level per element of the venue's arrays) or each with
+    // its side (side, price and size).
+    (
+        "book",
+        &[
+            ("listing", SlotType::Agreement),
+            ("book", SlotType::Name),
+            ("extent", SlotType::Name),
+            ("sequence", SlotType::Name),
+            ("bid_price", SlotType::Decimal),
+            ("bid_size", SlotType::Decimal),
+            ("ask_price", SlotType::Decimal),
+            ("ask_size", SlotType::Decimal),
+            ("side", SlotType::Name),
+            ("price", SlotType::Decimal),
+            ("size", SlotType::Decimal),
+        ],
+    ),
+    // A public trade on a listing: the taker's side where the venue states it ("buy" or "sell"),
+    // the price, the quantity in the listing's contracts, the venue's trade id, and when it traded.
+    (
+        "trade",
+        &[
+            ("listing", SlotType::Agreement),
+            ("side", SlotType::Name),
+            ("price", SlotType::Decimal),
+            ("quantity", SlotType::Decimal),
+            ("id", SlotType::Name),
+            ("at", SlotType::Instant),
+        ],
+    ),
+    // A value of a series its publisher states continuously (an index, a benchmark): the
+    // publisher, what it measures (the registry its series are named in) and the series, the
+    // value, the asset it is an amount of where it is one (else a plain number), and the instant
+    // it is the value at.
+    (
+        "tick",
+        &[
+            ("publisher", SlotType::Name),
+            ("measure", SlotType::Name),
+            ("series", SlotType::Name),
+            ("value", SlotType::Decimal),
+            ("asset", SlotType::Asset),
+            ("at", SlotType::Instant),
+        ],
+    ),
 ];
+
+/// The slots of a book read once per element of the venue's arrays.
+const LEVEL_SLOTS: &[&str] = &["bid_price", "bid_size", "ask_price", "ask_size", "side", "price", "size"];
 
 impl Shape {
     fn at(&mut self, steps: &[Step]) -> &mut Shape {
@@ -348,6 +421,7 @@ impl Shape {
             node = match step {
                 Step::Member(name) => node.members.entry(name.clone()).or_default(),
                 Step::Each => &mut **node.each.get_or_insert_with(Box::default),
+                Step::Index(position) => node.positions.entry(*position).or_default(),
             };
         }
         node
@@ -372,7 +446,8 @@ impl Shape {
         let ways = usize::from(leaf)
             + usize::from(self.withheld)
             + usize::from(!self.members.is_empty())
-            + usize::from(self.each.is_some());
+            + usize::from(self.each.is_some())
+            + usize::from(!self.positions.is_empty());
         if ways > 1 {
             return Err(format!("{place} is declared in more than one way"));
         }
@@ -381,6 +456,12 @@ impl Shape {
         }
         if let Some(each) = &self.each {
             each.check(&format!("{place}[*]"))?;
+        }
+        for (position, element) in &self.positions {
+            element.check(&format!("{place}[{position}]"))?;
+        }
+        if (self.by_element || !self.mapped.is_empty()) && self.slot.is_none() {
+            return Err(format!("{place} maps or ranks a token that fills no slot"));
         }
         Ok(())
     }
@@ -567,10 +648,29 @@ fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Recor
                     Some(Value::String(none)) if none == "none" => {}
                     Some(Value::Object(declared)) => {
                         for key in declared.keys() {
-                            if !matches!(key.as_str(), "at" | "value" | "sum" | "first_of" | "as") {
+                            if !matches!(key.as_str(), "at" | "value" | "sum" | "first_of" | "as" | "map") {
                                 return Err(within(&format!("unknown member {key:?}")));
                             }
                         }
+                        // A name slot whose token the venue writes in its own words, each mapped to
+                        // the name the slot states; a token the map does not name is refused.
+                        let mapped = match declared.get("map") {
+                            None => Vec::new(),
+                            Some(Value::Object(pairs)) if *slot_type == SlotType::Name && declared.get("at").is_some() => {
+                                let mut table = Vec::new();
+                                for (token, name) in pairs {
+                                    table.push((
+                                        token.clone(),
+                                        name.as_str().ok_or(within("a map gives each token a name"))?.to_owned(),
+                                    ));
+                                }
+                                if table.is_empty() {
+                                    return Err(within("a map names at least one token"));
+                                }
+                                table
+                            }
+                            Some(_) => return Err(within("only a name slot read from a path maps its token")),
+                        };
                         let encoding = encoding(declared.get("as").ok_or(within("no encoding"))?)
                             .map_err(|why| within(&why))?;
                         if !slot_type.reads(&encoding) {
@@ -640,11 +740,22 @@ fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Recor
                         match (declared.get("at"), declared.get("value")) {
                             (Some(at), None) => {
                                 let at = path(at.as_str().ok_or(within("a path is text"))?)?;
+                                // A slot read under an array is one level of a book, one per
+                                // element, and only a book's level slots are.
+                                let by_element = at.iter().any(|step| match step {
+                                    Step::Each => true,
+                                    Step::Member(_) | Step::Index(_) => false,
+                                });
+                                if by_element && !(kind == "book" && LEVEL_SLOTS.contains(slot)) {
+                                    return Err(within("only a book's level slots are read under an array"));
+                                }
                                 let node = shape.at(&at);
                                 if node.slot.is_some() {
                                     return Err(within("its place fills another slot too"));
                                 }
                                 node.slot = Some(((*slot).to_owned(), encoding, 0));
+                                node.by_element = by_element;
+                                node.mapped = mapped;
                             }
                             (None, Some(Value::String(code)))
                                 if matches!(slot_type, SlotType::Asset | SlotType::Name) =>
@@ -693,7 +804,7 @@ fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Recor
                 || stated.get("as").and_then(Value::as_str) != Some("decimal")
                 || !at.iter().any(|step| match step {
                     Step::Each => true,
-                    Step::Member(_) => false,
+                    Step::Member(_) | Step::Index(_) => false,
                 })
             {
                 return Err(within("a reduction is \"coarsest\" of decimals under an array"));
@@ -991,12 +1102,37 @@ fn read_shape(
         }
         return;
     }
+    // A book level's slot is ranked by the element of the array it is read in, one level per
+    // element; every other slot by its declared rank.
+    let ranked = |rank: &usize| match (shape.by_element, indices.checked_sub(1)) {
+        (true, Some(innermost)) => format!("_i{innermost}"),
+        // record() admits a level slot only under an array; were one to reach here outside it,
+        // the build stops.
+        (true, None) => "compile_error!(\"a level slot is read outside an array\")".to_owned(),
+        (false, _) => rank.to_string(),
+    };
     if let Some((slot, Encoding::Agreement(registry), rank)) = &shape.slot {
         let _ = writeln!(
             out,
-            "{pad}st.slot_agreement({}, {}, {rank}, {var})?;",
+            "{pad}st.slot_agreement({}, {}, {}, {var})?;",
             lit(slot),
-            lit(registry)
+            lit(registry),
+            ranked(rank)
+        );
+        return;
+    }
+    if let (Some((slot, Encoding::Name, rank)), false) = (&shape.slot, shape.mapped.is_empty()) {
+        let table = shape
+            .mapped
+            .iter()
+            .map(|(token, name)| format!("({}, {})", lit(token), lit(name)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(
+            out,
+            "{pad}st.slot_name_mapped({}, {}, {var}, &[{table}])?;",
+            lit(slot),
+            ranked(rank)
         );
         return;
     }
@@ -1022,7 +1158,42 @@ fn read_shape(
                 return;
             }
         };
-        let _ = writeln!(out, "{pad}st.{read}({}, {rank}, {var})?;", lit(slot));
+        let _ = writeln!(out, "{pad}st.{read}({}, {}, {var})?;", lit(slot), ranked(rank));
+        return;
+    }
+    if !shape.positions.is_empty() {
+        // An array the venue writes as a tuple: each declared position read as declared, and an
+        // element at a position the declaration does not name kept as its tokens say.
+        let here = name_expr(None, place, indices);
+        let element = format!("t{depth}");
+        let position = format!("_p{depth}");
+        let _ = writeln!(out, "{pad}match {var}.kind() {{");
+        let _ = writeln!(out, "{pad}    Kind::Array => {{");
+        let _ = writeln!(out, "{pad}        for ({position}, {element}) in {var}.elements().enumerate() {{");
+        let _ = writeln!(out, "{pad}            match {position} {{");
+        for (at, inner_shape) in &shape.positions {
+            let mut inner = place.to_vec();
+            inner.push(format!("[{at}]"));
+            let _ = writeln!(out, "{pad}                {at} => {{");
+            read_shape(out, depth + 5, inner_shape, &element, &inner, indices);
+            let _ = writeln!(out, "{pad}                }}");
+        }
+        let mut format = place.iter().map(|part| part.as_str()).collect::<String>();
+        let _ = write!(format, "[{{{position}}}]");
+        let _ = writeln!(
+            out,
+            "{pad}                _ => st.unlisted(&format!({}), {element}),",
+            lit(&format)
+        );
+        let _ = writeln!(out, "{pad}            }}");
+        let _ = writeln!(out, "{pad}        }}");
+        let _ = writeln!(out, "{pad}    }}");
+        let _ = writeln!(out, "{pad}    Kind::Null => {{}}");
+        let _ = writeln!(
+            out,
+            "{pad}    Kind::Object | Kind::String | Kind::Number | Kind::Flag(_) => st.unlisted({here}, {var}),"
+        );
+        let _ = writeln!(out, "{pad}}}");
         return;
     }
     if shape.members.is_empty() && shape.each.is_none() {
@@ -1182,12 +1353,15 @@ struct Place {
     record: String,
     inherits: Vec<(String, Field)>,
     holds: Vec<Place>,
+    /// The dispatch tokens of the frames this place holds records in, where its message tells
+    /// its frames apart; every frame where it does not.
+    on: Vec<String>,
 }
 
 fn place(stated: &Value, nested: bool) -> Result<Place, String> {
     let map = stated.as_object().ok_or("a place is not an object")?;
     for key in map.keys() {
-        if !matches!(key.as_str(), "each" | "record" | "holds" | "inherits") {
+        if !matches!(key.as_str(), "each" | "record" | "holds" | "inherits" | "on") {
             return Err(format!("a place states an unknown member {key:?}"));
         }
     }
@@ -1221,7 +1395,16 @@ fn place(stated: &Value, nested: bool) -> Result<Place, String> {
             holds.push(place(stated, true)?);
         }
     }
-    Ok(Place { each, record, inherits, holds })
+    let mut on = Vec::new();
+    if let Some(stated) = map.get("on") {
+        if nested {
+            return Err("only a message's own place reads its dispatch token".into());
+        }
+        for token in stated.as_array().filter(|tokens| !tokens.is_empty()).ok_or("on is a list of tokens")? {
+            on.push(token.as_str().ok_or("a dispatch token is text")?.to_owned());
+        }
+    }
+    Ok(Place { each, record, inherits, holds, on })
 }
 
 /// The walk from `from` to each record of one place, and the read of each.
@@ -1243,9 +1426,19 @@ fn write_place(
     // A block left at the first member the payload does not hold. Only a path with a member
     // step leaves it, and a label nothing breaks to is not written.
     let leaves = stated.each.iter().any(|step| match step {
-        Step::Member(_) => true,
+        Step::Member(_) | Step::Index(_) => true,
         Step::Each => false,
     });
+    let on = stated
+        .on
+        .iter()
+        .map(|token| lit(token))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    // A place of a message that tells its frames apart reads only the frames its tokens name.
+    if !on.is_empty() {
+        let _ = writeln!(out, "{pad}if matches!(dispatch.as_str(), {on}) {{");
+    }
     if leaves {
         let _ = writeln!(out, "{pad}{label}: {{");
     } else {
@@ -1262,6 +1455,11 @@ fn write_place(
         match step {
             Step::Member(name) => {
                 let _ = writeln!(out, "{pad}let Some({next}) = {var}.member({}) else {{", lit(name));
+                let _ = writeln!(out, "{pad}    break {label};");
+                let _ = writeln!(out, "{pad}}};");
+            }
+            Step::Index(position) => {
+                let _ = writeln!(out, "{pad}let Some({next}) = {var}.elements().nth({position}) else {{");
                 let _ = writeln!(out, "{pad}    break {label};");
                 let _ = writeln!(out, "{pad}}};");
             }
@@ -1315,6 +1513,9 @@ fn write_place(
         let _ = writeln!(out, "{}}}", "    ".repeat(*level));
     }
     let _ = writeln!(out, "{}}}", "    ".repeat(depth));
+    if !on.is_empty() {
+        let _ = writeln!(out, "{}}}", "    ".repeat(depth));
+    }
     Ok(())
 }
 
@@ -1323,6 +1524,8 @@ fn generate(sources: &[(String, Value)]) -> Result<String, String> {
         "// Written by build.rs from the records and messages rows/sources declares. Not edited.\n",
     );
     let mut messages: BTreeMap<String, String> = BTreeMap::new();
+    // Each message's frames that are whole texts and state nothing (a keepalive's reply).
+    let mut literals: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (file, doc) in sources {
         let within = |why: String| format!("{file}: {why}");
         let (Some(stated_records), stated_messages) = (doc.get("records"), doc.get("messages"))
@@ -1360,11 +1563,57 @@ fn generate(sources: &[(String, Value)]) -> Result<String, String> {
             let mut counter = 0;
             let map = stated.as_object().ok_or(within("not an object".into()))?;
             for key in map.keys() {
-                if !matches!(key.as_str(), "provenance" | "places") {
+                if !matches!(key.as_str(), "provenance" | "places" | "dispatch" | "session" | "literals") {
                     return Err(within(format!("unknown member {key:?}")));
                 }
             }
+            // A message whose frames share one socket and one envelope tells them apart by a
+            // token of a text each frame states (a channel name), cut at its separator and
+            // compared whole. A frame that states no such text is one of the session's own (a
+            // reply, a heartbeat), which the declaration says states nothing.
+            let dispatch = match map.get("dispatch") {
+                None => None,
+                Some(stated) => {
+                    let stated = stated.as_object().ok_or(within("dispatch is not an object".into()))?;
+                    for key in stated.keys() {
+                        if !matches!(key.as_str(), "at" | "cut" | "token" | "absent") {
+                            return Err(within(format!("dispatch states an unknown member {key:?}")));
+                        }
+                    }
+                    let at = path(stated.get("at").and_then(Value::as_str).ok_or(within("dispatch states no path".into()))?)
+                        .map_err(within)?;
+                    let mut members = Vec::new();
+                    for step in &at {
+                        match step {
+                            Step::Member(name) => members.push(lit(name)),
+                            Step::Each | Step::Index(_) => {
+                                return Err(within("a dispatch path is member names alone".into()))
+                            }
+                        }
+                    }
+                    let cut = stated
+                        .get("cut")
+                        .and_then(Value::as_str)
+                        .filter(|cut| cut.chars().count() == 1)
+                        .ok_or(within("dispatch cuts at one character".into()))?;
+                    let token = stated
+                        .get("token")
+                        .and_then(Value::as_u64)
+                        .ok_or(within("dispatch names the token by its position".into()))?;
+                    if stated.get("absent").and_then(Value::as_str) != Some("states nothing") {
+                        return Err(within("dispatch says what a frame without the text states: \"states nothing\"".into()));
+                    }
+                    Some((members.join(", "), cut.to_owned(), token))
+                }
+            };
             provenance(map.get("provenance")).map_err(within)?;
+            let mut stated_literals = Vec::new();
+            if let Some(stated) = map.get("literals") {
+                for text in stated.as_array().filter(|texts| !texts.is_empty()).ok_or(within("literals is a list of texts".into()))? {
+                    stated_literals.push(text.as_str().ok_or(within("a literal is text".into()))?.to_owned());
+                }
+            }
+            literals.insert(name.clone(), stated_literals);
             let places = map
                 .get("places")
                 .and_then(Value::as_array)
@@ -1372,6 +1621,9 @@ fn generate(sources: &[(String, Value)]) -> Result<String, String> {
                 .ok_or(within("states no places".into()))?;
             for stated in places {
                 let stated = place(stated, false).map_err(within)?;
+                if stated.on.is_empty() == dispatch.is_some() {
+                    return Err(within("a message that tells its frames apart names the tokens of each place, and only it".into()));
+                }
                 write_place(&mut body, 1, &mut counter, &records, &stated, "root", true)
                     .map_err(within)?;
                 let mut pending = vec![&stated];
@@ -1386,6 +1638,46 @@ fn generate(sources: &[(String, Value)]) -> Result<String, String> {
                 "fn {function}(frame: Frame<'_>, root: Value<'_>, out: &mut Stated) -> Result<(), DecodeError> {{"
             );
             let _ = writeln!(out, "    let mut found = false;");
+            // Frames that are the session's own (a subscription's acknowledgement), by a token
+            // the declaration lists, state nothing.
+            if let Some(stated) = map.get("session") {
+                let at = path(stated.get("at").and_then(Value::as_str).ok_or(within("session states no path".into()))?)
+                    .map_err(within)?;
+                let mut members = Vec::new();
+                for step in &at {
+                    match step {
+                        Step::Member(name) => members.push(lit(name)),
+                        Step::Each | Step::Index(_) => {
+                            return Err(within("a session path is member names alone".into()))
+                        }
+                    }
+                }
+                let tokens = stated
+                    .get("in")
+                    .and_then(Value::as_array)
+                    .filter(|tokens| !tokens.is_empty())
+                    .ok_or(within("session lists the tokens of the session's frames".into()))?
+                    .iter()
+                    .map(|token| token.as_str().map(lit).ok_or(within("a session token is text".into())))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let _ = writeln!(
+                    out,
+                    "    if matches!(super::text_at(root, &[{}]).as_deref(), Some({})) {{",
+                    members.join(", "),
+                    tokens.join(" | ")
+                );
+                let _ = writeln!(out, "        return Ok(());");
+                let _ = writeln!(out, "    }}");
+            }
+            if let Some((members, cut, token)) = &dispatch {
+                let _ = writeln!(
+                    out,
+                    "    let Some(dispatch) = dispatch_token(root, &[{members}], {}, {token}) else {{",
+                    format!("{cut:?}").replace('"', "'")
+                );
+                let _ = writeln!(out, "        return Ok(());");
+                let _ = writeln!(out, "    }};");
+            }
             out.push_str(&body);
             let _ = writeln!(out, "    if found {{");
             let _ = writeln!(out, "        Ok(())");
@@ -1435,6 +1727,25 @@ fn generate(sources: &[(String, Value)]) -> Result<String, String> {
         let _ = writeln!(out, "            Self::{} => {},", variant(name), lit(name));
     }
     let _ = writeln!(out, "        }}");
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out, "\n/// Whether a payload is, whole, one of the texts its message declares states nothing.");
+    // A parameter no arm reads is named as unread, so a build with no declared literal has no
+    // unused variable.
+    let payload = if literals.values().any(|texts| !texts.is_empty()) { "payload" } else { "_payload" };
+    let _ = writeln!(out, "pub(super) fn literal(message: Message, {payload}: &[u8]) -> bool {{");
+    let _ = writeln!(out, "    match message {{");
+    for name in messages.keys() {
+        let Some(texts) = literals.get(name) else {
+            return Err(format!("message {name:?} states no literals list"));
+        };
+        if texts.is_empty() {
+            let _ = writeln!(out, "        Message::{} => false,", variant(name));
+        } else {
+            let alternatives = texts.iter().map(|text| format!("b{}", lit(text))).collect::<Vec<_>>().join(" | ");
+            let _ = writeln!(out, "        Message::{} => matches!(payload, {alternatives}),", variant(name));
+        }
+    }
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "}}");
     let _ = writeln!(out, "\n/// Read one payload as the message it is declared to be.");

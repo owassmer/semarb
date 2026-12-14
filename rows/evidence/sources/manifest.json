@@ -2,8 +2,8 @@
   "schema_version": 2,
   "generated_utc": "2026-12-07T22:15:55+00:00",
   "note": "Every file in sources/ is the exact whole issuer document as fetched, named by its SHA-256 digest. Cited passages in rows.json are [byte_start, byte_end) spans of these exact bytes.",
-  "document_count": 397,
-  "total_bytes": 22345258,
+  "document_count": 400,
+  "total_bytes": 30069220,
   "documents": [
     {
       "doc_key": "forecastex_cfbtc",
@@ -7511,6 +7511,42 @@
       "http_or_ftp_status": 200,
       "content_type": "text/html; charset=utf-8",
       "bytes": 33190
+    },
+    {
+      "doc_key": "deribit_asyncapi",
+      "sha256": "9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b",
+      "file": "9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b.json",
+      "origin": "deribit",
+      "issuer": "Deribit",
+      "url": "https://docs.deribit.com/specifications/deribit_asyncapi.json",
+      "fetched_utc": "2026-12-14T05:56:39.983751+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "application/json",
+      "bytes": 721024
+    },
+    {
+      "doc_key": "deribit_openapi",
+      "sha256": "5fa1a88a61ab55e13af5a5aacfb93254f83b5b4a8df78f54182f81126c751649",
+      "file": "5fa1a88a61ab55e13af5a5aacfb93254f83b5b4a8df78f54182f81126c751649.json",
+      "origin": "deribit",
+      "issuer": "Deribit",
+      "url": "https://docs.deribit.com/specifications/deribit_openapi.json",
+      "fetched_utc": "2026-12-14T05:56:39.983751+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "application/json",
+      "bytes": 1614829
+    },
+    {
+      "doc_key": "okx_docs",
+      "sha256": "a4cbe15f2c38581321ca4782893f5a93d9cd0151822ba0476ec33d4638cd0efc",
+      "file": "a4cbe15f2c38581321ca4782893f5a93d9cd0151822ba0476ec33d4638cd0efc.html",
+      "origin": "okx",
+      "issuer": "OKX",
+      "url": "https://www.okx.com/docs-v5/en/",
+      "fetched_utc": "2026-12-14T06:29:10+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/html",
+      "bytes": 5388109
     }
   ]
 }

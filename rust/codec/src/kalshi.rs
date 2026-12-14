@@ -1540,10 +1540,16 @@ fn decode_order_groups(
 }
 
 /// Read a payload as a message whose layout a declaration states ([`crate::message`]).
-fn declared(name: &str, channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>, DecodeError> {
+fn declared(
+    name: &str,
+    channel: &str,
+    account: &str,
+    stream_id: u64,
+    payload: &[u8],
+) -> Result<Vec<Event>, DecodeError> {
     let message = crate::message::Message::named(name)
         .ok_or_else(|| DecodeError::new(ORIGIN, channel, format!("{name} is not declared")))?;
-    let frame = crate::message::Frame { origin: ORIGIN, channel, account };
+    let frame = crate::message::Frame { origin: ORIGIN, channel, account, stream_id };
     crate::message::read(message, frame, payload).map(|stated| stated.events)
 }
 
@@ -1799,9 +1805,9 @@ fn decode_ws(
         // "kalshi.market_lifecycle"): the terms it states, and the lifecycle signal and
         // determination its event_type and fields state beside them.
         "market_lifecycle_v2" | "multivariate_market_lifecycle" | "cover_market_lifecycle" => {
-            declared("kalshi.market_lifecycle", channel, account, payload)
+            declared("kalshi.market_lifecycle", channel, account, stream_id, payload)
         }
-        "event_lifecycle" => declared("kalshi.event_lifecycle", channel, account, payload),
+        "event_lifecycle" => declared("kalshi.event_lifecycle", channel, account, stream_id, payload),
         "event_fee_update" => {
             let m = msg.ok_or_else(|| DecodeError::new(ORIGIN, channel, "missing msg"))?;
             let ev_ticker = m

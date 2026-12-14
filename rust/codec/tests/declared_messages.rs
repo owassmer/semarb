@@ -129,7 +129,7 @@ fn catalog_page() -> Vec<u8> {
     serde_json::to_vec(&fixture["payload"]).expect("payload")
 }
 
-const FRAME: Frame<'static> = Frame { origin: "kalshi", channel: "rest/markets", account: "" };
+const FRAME: Frame<'static> = Frame { origin: "kalshi", channel: "rest/markets", account: "", stream_id: 1 };
 
 fn page_message() -> Message {
     Message::named("kalshi.markets_or_events").expect("declared in rows/sources/kalshi.json")
@@ -406,7 +406,7 @@ fn decimal(name: &str, written: &str) -> Param {
 /// position, every field the schema defines stated and cited.
 #[test]
 fn archived_positions_are_account_terms_stating_every_field_of_the_schema() {
-    let frame = Frame { origin: "kalshi", channel: "rest/historical_positions", account: "acct" };
+    let frame = Frame { origin: "kalshi", channel: "rest/historical_positions", account: "acct", stream_id: 1 };
     let codecs = codec::declared().expect("declarations");
     let (reader, _) = codecs.reader(frame.origin, frame.channel).expect("bound");
     assert_eq!(reader.name(), "kalshi.archived_positions");
@@ -603,7 +603,7 @@ fn recorded_payload(fixture: &str) -> Vec<u8> {
 #[test]
 fn pmus_balances_state_the_figures_the_page_states_and_compute_none() {
     let payload = recorded_payload("polymarket-us/account/rest_account_balances.json");
-    let frame = Frame { origin: "polymarket-us", channel: "rest/balances", account: "acct" };
+    let frame = Frame { origin: "polymarket-us", channel: "rest/balances", account: "acct", stream_id: 1 };
     let codecs = codec::declared().expect("declarations");
     let (reader, _) = codecs.reader(frame.origin, frame.channel).expect("bound");
     assert_eq!(reader.name(), "polymarket-us.balances");
@@ -675,7 +675,7 @@ fn a_pmus_balance_snapshot_is_read_by_the_same_declaration() {
 #[test]
 fn coinbase_accounts_state_available_hold_and_their_sum() {
     let payload = recorded_payload("coinbase/account/rest_accounts.json");
-    let frame = Frame { origin: "coinbase", channel: "rest/accounts", account: "acct" };
+    let frame = Frame { origin: "coinbase", channel: "rest/accounts", account: "acct", stream_id: 1 };
     let codecs = codec::declared().expect("declarations");
     assert_eq!(codecs.reader(frame.origin, frame.channel).expect("bound").0.name(), "coinbase.accounts");
     let stated = message::read(Message::named("coinbase.accounts").expect("declared"), frame, &payload)

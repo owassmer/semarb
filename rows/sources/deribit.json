@@ -7,16 +7,24 @@
     "rest/futures_usdc": "deribit.quotes",
     "rest/options_btc": "deribit.quotes",
     "rest/options_eth": "deribit.quotes",
-    "rest/options_usdc": "deribit.quotes"
+    "rest/options_usdc": "deribit.quotes",
+    "rest/instruments_btc": "deribit.instruments",
+    "rest/instruments_eth": "deribit.instruments",
+    "rest/instruments_usdc": "deribit.instruments",
+    "ws/api/v2": "deribit.subscriptions"
   },
   "public": {
     "frames": [
       "rest/futures_btc",
       "rest/futures_eth",
       "rest/futures_usdc",
+      "rest/instruments_btc",
+      "rest/instruments_eth",
+      "rest/instruments_usdc",
       "rest/options_btc",
       "rest/options_eth",
-      "rest/options_usdc"
+      "rest/options_usdc",
+      "ws/api/v2"
     ],
     "envelopes": {}
   },
@@ -35,7 +43,10 @@
         }
       ],
       "why": "Polite read-only public REST rate quota for Deribit global crypto options implied-vol surfaces and perpetual/futures price discovery (non-executable observable feed).",
-      "scope": { "role": null, "when": [] },
+      "scope": {
+        "role": null,
+        "when": []
+      },
       "rule": {
         "kind": "rate_quota",
         "permits_per_sec": 5,
@@ -58,7 +69,10 @@
         }
       ],
       "why": "Unrestricted global observable options surface (all active Deribit option & futures/perpetual currencies: BTC, ETH, and USDC linear covering SOL/XRP/PAXG/AVAX/BNB/etc. carrying bid/ask/mark/mark_iv/underlying_price/estimated_delivery_price) on Deribit public REST v2.",
-      "scope": { "role": null, "when": [] },
+      "scope": {
+        "role": null,
+        "when": []
+      },
       "rule": {
         "kind": "feed_manifest",
         "rest_host": "www.deribit.com",
@@ -72,7 +86,9 @@
             "require_auth": false,
             "auth_only": false,
             "priority": "live_discovery",
-            "pagination": { "kind": "single" },
+            "pagination": {
+              "kind": "single"
+            },
             "every_n_cycles": 1,
             "phase_offset": 0
           },
@@ -83,7 +99,9 @@
             "require_auth": false,
             "auth_only": false,
             "priority": "live_discovery",
-            "pagination": { "kind": "single" },
+            "pagination": {
+              "kind": "single"
+            },
             "every_n_cycles": 1,
             "phase_offset": 0
           },
@@ -94,7 +112,9 @@
             "require_auth": false,
             "auth_only": false,
             "priority": "live_discovery",
-            "pagination": { "kind": "single" },
+            "pagination": {
+              "kind": "single"
+            },
             "every_n_cycles": 1,
             "phase_offset": 0
           },
@@ -105,7 +125,9 @@
             "require_auth": false,
             "auth_only": false,
             "priority": "live_discovery",
-            "pagination": { "kind": "single" },
+            "pagination": {
+              "kind": "single"
+            },
             "every_n_cycles": 1,
             "phase_offset": 0
           },
@@ -116,7 +138,9 @@
             "require_auth": false,
             "auth_only": false,
             "priority": "live_discovery",
-            "pagination": { "kind": "single" },
+            "pagination": {
+              "kind": "single"
+            },
             "every_n_cycles": 1,
             "phase_offset": 0
           },
@@ -127,14 +151,581 @@
             "require_auth": false,
             "auth_only": false,
             "priority": "live_discovery",
-            "pagination": { "kind": "single" },
+            "pagination": {
+              "kind": "single"
+            },
             "every_n_cycles": 1,
             "phase_offset": 0
+          },
+          {
+            "channel": "rest/instruments_btc",
+            "path": "/api/v2/public/get_instruments?currency=BTC&expired=false",
+            "host_kind": "primary",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "live_discovery",
+            "pagination": {
+              "kind": "single"
+            },
+            "every_n_cycles": 60,
+            "phase_offset": 0,
+            "extract_symbols": {
+              "kind": "online_products",
+              "array_field": "result",
+              "symbol_field": "instrument_name",
+              "status_field": "is_active",
+              "online_value": "true",
+              "allowed_quotes": []
+            }
+          },
+          {
+            "channel": "rest/instruments_eth",
+            "path": "/api/v2/public/get_instruments?currency=ETH&expired=false",
+            "host_kind": "primary",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "live_discovery",
+            "pagination": {
+              "kind": "single"
+            },
+            "every_n_cycles": 60,
+            "phase_offset": 20,
+            "extract_symbols": {
+              "kind": "online_products",
+              "array_field": "result",
+              "symbol_field": "instrument_name",
+              "status_field": "is_active",
+              "online_value": "true",
+              "allowed_quotes": []
+            }
+          },
+          {
+            "channel": "rest/instruments_usdc",
+            "path": "/api/v2/public/get_instruments?currency=USDC&expired=false",
+            "host_kind": "primary",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "live_discovery",
+            "pagination": {
+              "kind": "single"
+            },
+            "every_n_cycles": 60,
+            "phase_offset": 40
           }
         ],
-        "ws_streams": [],
+        "ws_streams": [
+          {
+            "channel": "ws/api/v2",
+            "default_hosts": [
+              "www.deribit.com"
+            ],
+            "server_override_key": "deribit/ws/api/v2",
+            "path": "/ws/api/v2",
+            "subprotocol": null,
+            "auth_mode": "none",
+            "shards": 1,
+            "chunk_size": 100,
+            "max_symbols_per_connection": 500,
+            "grammar": {
+              "kind": "template",
+              "message": {
+                "jsonrpc": "2.0",
+                "id": "$id",
+                "method": "public/subscribe",
+                "params": {
+                  "channels": "$topics"
+                }
+              },
+              "fixed_topics": [
+                "deribit_price_index.btc_usd",
+                "deribit_price_index.eth_usd",
+                "deribit_volatility_index.btc_usd",
+                "deribit_volatility_index.eth_usd",
+                "trades.future.BTC.100ms",
+                "trades.future.ETH.100ms",
+                "trades.option.BTC.100ms",
+                "trades.option.ETH.100ms"
+              ],
+              "symbol_topics": [
+                {
+                  "$join": ".",
+                  "parts": [
+                    "book",
+                    "$symbol",
+                    "100ms"
+                  ]
+                }
+              ]
+            },
+            "global_channels": [],
+            "authed_channels": [],
+            "uses_discovered_symbols": true,
+            "wait_for_symbols": false
+          }
+        ],
         "brokerage_session": null
       }
     }
-  ]
+  ],
+  "venue": "deribit",
+  "records": {
+    "instrument": {
+      "declares": "listing",
+      "subject": {
+        "at": "$.instrument_name",
+        "registry": "deribit instrument"
+      },
+      "constituting_source": {
+        "registry": "deribit source",
+        "code": "deribit_openapi"
+      },
+      "provenance": [
+        {
+          "doc_key": "deribit_openapi",
+          "sha256": "5fa1a88a61ab55e13af5a5aacfb93254f83b5b4a8df78f54182f81126c751649",
+          "file": "sources/5fa1a88a61ab55e13af5a5aacfb93254f83b5b4a8df78f54182f81126c751649.json",
+          "from": "Contract size for the instrument, expressed in the same unit as the order amount.",
+          "through": "Contract size for the instrument, expressed in the same unit as the order amount."
+        },
+        {
+          "doc_key": "deribit_openapi",
+          "sha256": "5fa1a88a61ab55e13af5a5aacfb93254f83b5b4a8df78f54182f81126c751649",
+          "file": "sources/5fa1a88a61ab55e13af5a5aacfb93254f83b5b4a8df78f54182f81126c751649.json",
+          "from": "Minimum amount for trading and the quantity increment (step size) for order amounts.",
+          "through": "Minimum amount for trading and the quantity increment (step size) for order amounts."
+        },
+        {
+          "doc_key": "deribit_openapi",
+          "sha256": "5fa1a88a61ab55e13af5a5aacfb93254f83b5b4a8df78f54182f81126c751649",
+          "file": "sources/5fa1a88a61ab55e13af5a5aacfb93254f83b5b4a8df78f54182f81126c751649.json",
+          "from": "Specifies minimal price change and, as follows, the number of decimal places for instrument prices",
+          "through": "Specifies minimal price change and, as follows, the number of decimal places for instrument prices"
+        },
+        {
+          "doc_key": "deribit_openapi",
+          "sha256": "5fa1a88a61ab55e13af5a5aacfb93254f83b5b4a8df78f54182f81126c751649",
+          "file": "sources/5fa1a88a61ab55e13af5a5aacfb93254f83b5b4a8df78f54182f81126c751649.json",
+          "from": "The strike value (only for options).",
+          "through": "The strike value (only for options)."
+        },
+        {
+          "doc_key": "deribit_openapi",
+          "sha256": "5fa1a88a61ab55e13af5a5aacfb93254f83b5b4a8df78f54182f81126c751649",
+          "file": "sources/5fa1a88a61ab55e13af5a5aacfb93254f83b5b4a8df78f54182f81126c751649.json",
+          "from": "The option type (only for options).",
+          "through": "The option type (only for options)."
+        },
+        {
+          "doc_key": "deribit_openapi",
+          "sha256": "5fa1a88a61ab55e13af5a5aacfb93254f83b5b4a8df78f54182f81126c751649",
+          "file": "sources/5fa1a88a61ab55e13af5a5aacfb93254f83b5b4a8df78f54182f81126c751649.json",
+          "from": "The time when the instrument will expire (milliseconds since the UNIX epoch).",
+          "through": "The time when the instrument will expire (milliseconds since the UNIX epoch)."
+        }
+      ],
+      "fields": [
+        {
+          "at": "$.kind",
+          "states": "kind",
+          "as": {
+            "quantity": "deribit kind"
+          }
+        },
+        {
+          "at": "$.option_type",
+          "states": "option type",
+          "as": {
+            "quantity": "deribit option type"
+          }
+        },
+        {
+          "at": "$.strike",
+          "states": "strike",
+          "as": "decimal"
+        },
+        {
+          "at": "$.expiration_timestamp",
+          "states": "expiration",
+          "as": "unix_millis"
+        },
+        {
+          "at": "$.contract_size",
+          "states": "contract size",
+          "as": "decimal"
+        },
+        {
+          "at": "$.min_trade_amount",
+          "states": "min trade amount",
+          "as": "decimal"
+        },
+        {
+          "at": "$.tick_size",
+          "states": "tick size",
+          "as": "decimal"
+        },
+        {
+          "at": "$.settlement_currency",
+          "states": "settlement currency",
+          "as": "asset"
+        },
+        {
+          "at": "$.base_currency",
+          "states": "base currency",
+          "as": "asset"
+        },
+        {
+          "at": "$.quote_currency",
+          "states": "quote currency",
+          "as": "asset"
+        },
+        {
+          "at": "$.price_index",
+          "states": "price index",
+          "as": {
+            "quantity": "deribit price index"
+          }
+        }
+      ]
+    },
+    "book": {
+      "declares": "book",
+      "provenance": [
+        {
+          "doc_key": "deribit_asyncapi",
+          "sha256": "9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b",
+          "file": "sources/9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b.json",
+          "from": "The first notification contains a full snapshot of the book",
+          "through": "The first notification contains a full snapshot of the book"
+        },
+        {
+          "doc_key": "deribit_asyncapi",
+          "sha256": "9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b",
+          "file": "sources/9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b.json",
+          "from": "Updates are tuples in the form `[action, price, amount]`, where `action` is one of: `new`, `change`, `delete`.",
+          "through": "Updates are tuples in the form `[action, price, amount]`, where `action` is one of: `new`, `change`, `delete`."
+        },
+        {
+          "doc_key": "deribit_asyncapi",
+          "sha256": "9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b",
+          "file": "sources/9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b.json",
+          "from": "Each notification includes a `change_id`.",
+          "through": "Each notification includes a `change_id`."
+        },
+        {
+          "doc_key": "deribit_asyncapi",
+          "sha256": "9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b",
+          "file": "sources/9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b.json",
+          "from": "Type of notification: `snapshot` for initial, `change` for others",
+          "through": "Type of notification: `snapshot` for initial, `change` for others"
+        },
+        {
+          "doc_key": "deribit_asyncapi",
+          "sha256": "9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b",
+          "file": "sources/9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b.json",
+          "from": "For perpetuals and futures, `amount` is in USD units. For options, `amount` is in the corresponding cryptocurrency contracts (e.g., BTC or ETH).",
+          "through": "For perpetuals and futures, `amount` is in USD units. For options, `amount` is in the corresponding cryptocurrency contracts (e.g., BTC or ETH)."
+        }
+      ],
+      "slots": {
+        "listing": {
+          "at": "$.instrument_name",
+          "as": {
+            "agreement": "deribit instrument"
+          }
+        },
+        "book": {
+          "at": "$.type",
+          "as": "name",
+          "map": {
+            "snapshot": "snapshot",
+            "change": "update"
+          }
+        },
+        "extent": {
+          "value": "full",
+          "as": "name"
+        },
+        "sequence": {
+          "at": "$.change_id",
+          "as": "name"
+        },
+        "bid_price": {
+          "at": "$.bids[*][1]",
+          "as": "decimal"
+        },
+        "bid_size": {
+          "at": "$.bids[*][2]",
+          "as": "decimal"
+        },
+        "ask_price": {
+          "at": "$.asks[*][1]",
+          "as": "decimal"
+        },
+        "ask_size": {
+          "at": "$.asks[*][2]",
+          "as": "decimal"
+        },
+        "side": "none",
+        "price": "none",
+        "size": "none"
+      },
+      "fields": [],
+      "withheld": [
+        "$.bids[*][0]",
+        "$.asks[*][0]",
+        "$.timestamp",
+        "$.prev_change_id"
+      ]
+    },
+    "trade": {
+      "declares": "trade",
+      "provenance": [
+        {
+          "doc_key": "deribit_asyncapi",
+          "sha256": "9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b",
+          "file": "sources/9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b.json",
+          "from": "Trade direction of the taker",
+          "through": "Trade direction of the taker"
+        },
+        {
+          "doc_key": "deribit_asyncapi",
+          "sha256": "9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b",
+          "file": "sources/9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b.json",
+          "from": "Unique (per currency) trade identifier",
+          "through": "Unique (per currency) trade identifier"
+        },
+        {
+          "doc_key": "deribit_asyncapi",
+          "sha256": "9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b",
+          "file": "sources/9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b.json",
+          "from": "Trade amount. For perpetual and inverse futures the amount is in USD units. For options and linear futures it is the underlying base currency coin.",
+          "through": "Trade amount. For perpetual and inverse futures the amount is in USD units. For options and linear futures it is the underlying base currency coin."
+        },
+        {
+          "doc_key": "deribit_asyncapi",
+          "sha256": "9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b",
+          "file": "sources/9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b.json",
+          "from": "The timestamp of the trade (milliseconds since the UNIX epoch)",
+          "through": "The timestamp of the trade (milliseconds since the UNIX epoch)"
+        }
+      ],
+      "slots": {
+        "listing": {
+          "at": "$.instrument_name",
+          "as": {
+            "agreement": "deribit instrument"
+          }
+        },
+        "side": {
+          "at": "$.direction",
+          "as": "name",
+          "map": {
+            "buy": "buy",
+            "sell": "sell"
+          }
+        },
+        "price": {
+          "at": "$.price",
+          "as": "decimal"
+        },
+        "quantity": {
+          "at": "$.amount",
+          "as": "decimal"
+        },
+        "id": {
+          "at": "$.trade_id",
+          "as": "name"
+        },
+        "at": {
+          "at": "$.timestamp",
+          "as": "unix_millis"
+        }
+      },
+      "fields": [],
+      "withheld": [
+        "$.block_delayed",
+        "$.block_rfq_id",
+        "$.block_trade_id",
+        "$.block_trade_leg_count",
+        "$.combo_id",
+        "$.combo_trade_id",
+        "$.contracts",
+        "$.index_price",
+        "$.iv",
+        "$.legs",
+        "$.liquidation",
+        "$.mark_price",
+        "$.starbase_match_id",
+        "$.starbase_timestamp",
+        "$.tick_direction",
+        "$.trade_seq"
+      ]
+    },
+    "price_index": {
+      "declares": "tick",
+      "provenance": [
+        {
+          "doc_key": "deribit_asyncapi",
+          "sha256": "9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b",
+          "file": "sources/9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b.json",
+          "from": "Deribit index price updates for the given `index_name` (current index value).",
+          "through": "Deribit index price updates for the given `index_name` (current index value)."
+        },
+        {
+          "doc_key": "deribit_asyncapi",
+          "sha256": "9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b",
+          "file": "sources/9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b.json",
+          "from": "Current index price",
+          "through": "Current index price"
+        },
+        {
+          "doc_key": "deribit_asyncapi",
+          "sha256": "9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b",
+          "file": "sources/9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b.json",
+          "from": "Index identifier, matches (base) cryptocurrency with quote currency",
+          "through": "Index identifier, matches (base) cryptocurrency with quote currency"
+        }
+      ],
+      "slots": {
+        "publisher": {
+          "value": "deribit",
+          "as": "name"
+        },
+        "measure": {
+          "value": "deribit price index",
+          "as": "name"
+        },
+        "series": {
+          "at": "$.index_name",
+          "as": "name"
+        },
+        "value": {
+          "at": "$.price",
+          "as": "decimal"
+        },
+        "asset": "none",
+        "at": {
+          "at": "$.timestamp",
+          "as": "unix_millis"
+        }
+      },
+      "fields": []
+    },
+    "volatility_index": {
+      "declares": "tick",
+      "provenance": [
+        {
+          "doc_key": "deribit_asyncapi",
+          "sha256": "9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b",
+          "file": "sources/9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b.json",
+          "from": "Value of the corresponding volatility",
+          "through": "Value of the corresponding volatility"
+        }
+      ],
+      "slots": {
+        "publisher": {
+          "value": "deribit",
+          "as": "name"
+        },
+        "measure": {
+          "value": "deribit volatility index",
+          "as": "name"
+        },
+        "series": {
+          "at": "$.index_name",
+          "as": "name"
+        },
+        "value": {
+          "at": "$.volatility",
+          "as": "decimal"
+        },
+        "asset": "none",
+        "at": {
+          "at": "$.timestamp",
+          "as": "unix_millis"
+        }
+      },
+      "fields": []
+    }
+  },
+  "messages": {
+    "deribit.instruments": {
+      "provenance": [
+        {
+          "doc_key": "deribit_openapi",
+          "sha256": "5fa1a88a61ab55e13af5a5aacfb93254f83b5b4a8df78f54182f81126c751649",
+          "file": "sources/5fa1a88a61ab55e13af5a5aacfb93254f83b5b4a8df78f54182f81126c751649.json",
+          "from": "The time when the instrument will expire (milliseconds since the UNIX epoch).",
+          "through": "The time when the instrument will expire (milliseconds since the UNIX epoch)."
+        }
+      ],
+      "places": [
+        {
+          "each": "$.result[*]",
+          "record": "instrument"
+        }
+      ]
+    },
+    "deribit.subscriptions": {
+      "provenance": [
+        {
+          "doc_key": "deribit_asyncapi",
+          "sha256": "9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b",
+          "file": "sources/9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b.json",
+          "from": "Each notification includes a `change_id`.",
+          "through": "Each notification includes a `change_id`."
+        },
+        {
+          "doc_key": "deribit_asyncapi",
+          "sha256": "9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b",
+          "file": "sources/9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b.json",
+          "from": "Current index price",
+          "through": "Current index price"
+        },
+        {
+          "doc_key": "deribit_asyncapi",
+          "sha256": "9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b",
+          "file": "sources/9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b.json",
+          "from": "Trade direction of the taker",
+          "through": "Trade direction of the taker"
+        }
+      ],
+      "dispatch": {
+        "at": "$.params.channel",
+        "cut": ".",
+        "token": 0,
+        "absent": "states nothing"
+      },
+      "places": [
+        {
+          "each": "$.params.data",
+          "record": "book",
+          "on": [
+            "book"
+          ]
+        },
+        {
+          "each": "$.params.data[*]",
+          "record": "trade",
+          "on": [
+            "trades"
+          ]
+        },
+        {
+          "each": "$.params.data",
+          "record": "price_index",
+          "on": [
+            "deribit_price_index"
+          ]
+        },
+        {
+          "each": "$.params.data",
+          "record": "volatility_index",
+          "on": [
+            "deribit_volatility_index"
+          ]
+        }
+      ]
+    }
+  }
 }

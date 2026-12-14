@@ -3812,6 +3812,59 @@ mod tests {
         template_message, template_topic,
     };
 
+    /// Deribit's declared template (rows/sources/deribit.json) makes the request Deribit accepted on
+    /// its public socket: expanded with the recorded request's number and topics it is that request,
+    /// and the book topic it makes for a symbol, with each declared BTC topic, is one Deribit's
+    /// recorded reply confirms it subscribed (rows/evidence/fixtures/deribit).
+    #[test]
+    fn deribits_declared_template_makes_the_request_deribit_accepted() {
+        use serde_json::Value;
+        let fixture = |name: &str| -> Value {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../rows/evidence/fixtures/deribit")
+                .join(format!("{name}.json"));
+            let mut frame: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            frame["payload"].take()
+        };
+        let declarations =
+            codec::terms::decode_venue_terms(include_bytes!("../../../rows/sources/deribit.json")).unwrap();
+        let manifest = declarations
+            .iter()
+            .find_map(|event| {
+                let view::Event::VenueTermDeclared(term) = event else {
+                    return None;
+                };
+                let view::VenueTermRule::FeedManifest(manifest) = &term.rule else {
+                    return None;
+                };
+                Some(manifest)
+            })
+            .unwrap();
+        let [stream] = manifest.ws_streams.as_slice() else {
+            panic!("one Deribit socket");
+        };
+        let view::WsSubscribeGrammar::Template { message, fixed_topics, symbol_topics, .. } = &stream.grammar else {
+            panic!("Deribit subscribes by its declared template");
+        };
+        let request = fixture("ws_subscribe_request");
+        let topics = request["params"]["channels"].as_array().unwrap().clone();
+        let made: Value =
+            serde_json::from_str(&template_message(message, request["id"].as_u64().unwrap(), &topics).unwrap()).unwrap();
+        assert_eq!(made, request);
+        let accepted: Vec<Value> = fixture("ws_subscribe_reply")["result"].as_array().unwrap().clone();
+        let [book] = symbol_topics.as_slice() else {
+            panic!("one topic per instrument");
+        };
+        assert!(accepted.contains(&template_topic(book, Some("BTC-PERPETUAL")).unwrap()));
+        let btc = ["deribit_price_index.btc_usd", "deribit_volatility_index.btc_usd", "trades.future.BTC.100ms", "trades.option.BTC.100ms"];
+        for topic in fixed_topics {
+            let topic = template_topic(topic, None).unwrap();
+            if btc.iter().any(|name| topic == *name) {
+                assert!(accepted.contains(&topic), "{topic} is a topic Deribit accepted");
+            }
+        }
+    }
+
     /// A declared subscribe template fills its whole-string placeholders and nothing else, for the
     /// topic shapes the venues take: Deribit's channel names joined with dots, OKX's objects of a
     /// channel and an instrument, Polymarket's bare asset ids. A fixed topic names no symbol.

@@ -781,7 +781,7 @@ impl Codecs {
             Reader::BundleDocument => sources::decode_bundle_document(origin, channel, payload),
             Reader::Capture(_) => Ok(Vec::new()),
             Reader::Declared(m) => {
-                let frame = message::Frame { origin, channel, account };
+                let frame = message::Frame { origin, channel, account, stream_id };
                 message::read(m, frame, payload).map(|stated| stated.events)
             }
         }?;
