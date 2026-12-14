@@ -57,6 +57,10 @@ FAST_LAKE_PACKAGES = FAST_ROOT / "ci-lake-packages"
 FAST_LAKE_BUILDS = FAST_ROOT / "ci-lake-builds"
 LAKE_BUILDS_KEPT = 6
 SHM_ROOT = Path(os.environ.get("SEMARB_CI_SHM", "/dev/shm/ci-tmp"))
+# Where the desk's shared-memory segments live in production (/dev/shm/semarb-cells-<tape>, the
+# market-data plane), and the names in it the desk's own processes take (see shm_guard).
+SHARED_MEMORY = Path(os.environ.get("SEMARB_CI_SHARED_MEMORY", "/dev/shm"))
+DESK_SHM_PREFIX = "semarb"
 SHM_LAKE_PACKAGES = Path(os.environ.get("SEMARB_CI_SHM_LAKE", "/dev/shm/ci-lake-packages"))
 VENV_BIN = CI_ROOT / "venv" / "bin"
 RUNNER_LOCK = CI_ROOT / "runner.lock"
@@ -317,6 +321,37 @@ def lane_is_red(lane: dict[str, Any]) -> bool:
 
 def lane_was_stopped(lane: dict[str, Any]) -> bool:
     return not lane_is_red(lane) and any(s.get("stopped") for s in _lane_steps(lane))
+
+
+def desk_shm_entries(root: Path | None = None) -> set[str]:
+    """The desk's names in shared memory now: every entry of /dev/shm whose name the desk takes."""
+    root = SHARED_MEMORY if root is None else root
+    if not root.is_dir():
+        return set()
+    return {p.name for p in root.iterdir() if p.name.split("-", 1)[0] == DESK_SHM_PREFIX}
+
+
+def shm_guard(before: set[str], root: Path | None = None) -> dict[str, Any]:
+    """A lane that is red when the job left the desk's names in shared memory, naming each.
+
+    A test puts its segments under its temporary directory, which on gate-1 is the job's own
+    directory on tmpfs (TMPDIR, under SHM_ROOT), removed when the job ends; so concurrent jobs and
+    parallel tests never share a segment. A segment at a production name (/dev/shm/semarb-cells-*)
+    is shared by every job on the box: it is removed here, and the job is red for it."""
+    root = SHARED_MEMORY if root is None else root
+    made = sorted(desk_shm_entries(root) - before)
+    for name in made:
+        path = root / name
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path, ignore_errors=True)
+        else:
+            path.unlink(missing_ok=True)
+    return {
+        "cmd": "desk names left in shared memory",
+        "exit_code": 1 if made else 0,
+        "elapsed_ms": 0,
+        "left": [str(root / name) for name in made],
+    }
 
 
 def lane_outcome(lanes: dict[str, dict[str, Any]], stop: LaneStop) -> dict[str, Any]:
@@ -985,6 +1020,7 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
             # xtask gate manages its own parallel Rust/formal/Lean lanes; overlap Python concurrently.
             # Its tests and its shipping binaries build in this one target, tests first.
             clear_timing_reports(rel_target)
+            shm_before = desk_shm_entries()
             with ThreadPoolExecutor(max_workers=2) as pool:
                 f_gate = pool.submit(
                     run_step,
@@ -1004,7 +1040,7 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
             gate_step["tests"] = parse_nextest_log(log_dir / "xtask_gate.log")
             if gate_step.get("exit_code") == 0:
                 gate_step["tests"]["priorities_written"] = write_test_priorities(gate_step["tests"])
-            gate_lanes = {"xtask_gate": gate_step, "python": py_step}
+            gate_lanes = {"xtask_gate": gate_step, "python": py_step, "shm": shm_guard(shm_before)}
             outcome = lane_outcome(gate_lanes, stop)
             exit_code = outcome["exit_code"]
             published_bins = (
@@ -1305,6 +1341,7 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
         def lane_python() -> dict[str, Any]:
             return run_python_suite(WORK_DIR, env_formal, log_dir / "pytest.log", stop)
 
+        shm_before = desk_shm_entries()
         with ThreadPoolExecutor(max_workers=4) as pool:
             f_clippy = pool.submit(lane_clippy)
             f_tests = pool.submit(lane_tests)
@@ -1320,6 +1357,7 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
             "tests": res_tests,
             "formal": res_formal,
             "python": res_python,
+            "shm": shm_guard(shm_before),
         }
         outcome = lane_outcome(lanes, stop)
         exit_code = outcome["exit_code"]

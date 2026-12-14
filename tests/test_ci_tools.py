@@ -1011,6 +1011,32 @@ def test_a_hold_stops_land_jobs_at_the_queue_and_a_branchs_newer_land_job_replac
     assert sorted(json.loads(p.read_text(encoding="utf-8"))["sha"][0] for p in qdir.glob("*.json")) == ["b", "c", "d"]
 
 
+def test_a_job_that_leaves_the_desks_names_in_shared_memory_is_red_and_they_are_removed(tmp_path: Path) -> None:
+    runner = _load("ci_runner")
+    shm = tmp_path / "shm"
+    (shm / "ci-tmp" / "job-1").mkdir(parents=True)
+    (shm / "semarb-cells-tape-20261214T2202Z").write_bytes(b"live")  # there before the job: not its
+    (shm / "sem.mp-abc").write_bytes(b"")  # another program's name, never the desk's
+    before = runner.desk_shm_entries(shm)
+    assert before == {"semarb-cells-tape-20261214T2202Z"}
+
+    # The job's own segments, under its temporary directory, are the job's to keep: green.
+    (shm / "ci-tmp" / "job-1" / "semarb-cells-test").write_bytes(b"x")
+    assert runner.shm_guard(before, shm)["exit_code"] == 0
+
+    # A test that wrote at a production name is red, named, and its segment is gone.
+    (shm / "semarb-cells-tape-test").write_bytes(b"x")
+    (shm / "semarb-guards").mkdir()
+    lane = runner.shm_guard(before, shm)
+    assert lane["exit_code"] == 1 and lane["left"] == [str(shm / "semarb-cells-tape-test"), str(shm / "semarb-guards")]
+    assert not (shm / "semarb-cells-tape-test").exists() and not (shm / "semarb-guards").exists()
+    assert (shm / "semarb-cells-tape-20261214T2202Z").exists() and (shm / "sem.mp-abc").exists()
+    assert runner.lane_outcome({"shm": lane}, runner.LaneStop(enabled=True))["red_lanes"] == ["shm"]
+    # A name that merely starts with the desk's letters is not the desk's.
+    (shm / "semarbx-other").write_bytes(b"")
+    assert runner.shm_guard(before, shm)["exit_code"] == 0
+
+
 def test_the_release_lane_gates_alone_ahead_of_every_queued_job(tmp_path: Path, monkeypatch) -> None:
     w = _land_world(tmp_path, monkeypatch)
     runner = w["runner"]
