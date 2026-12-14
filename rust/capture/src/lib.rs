@@ -256,18 +256,25 @@ pub fn available_bytes(dir: &Path) -> Result<u64, String> {
         .ok_or_else(|| "statvfs free-byte multiplication overflow".to_owned())
 }
 
-/// Build the next full checkpoints of the ops store this build keeps beside the tape `tape`, from
+/// Build the next full checkpoints of an ops store this build keeps beside the tape `tape`, from
 /// the store alone ([`intake::ops::advance`]), reading governing bodies from `blob_dir` or the
-/// tape's own blob store as capture does. The store is this binary's, since a store is the build
-/// that wrote it.
+/// tape's own blob store as capture does: the store of the whole fold, or with `plane` the store
+/// of that plane's fold ([`intake::ops::plane_dir`]). The store is this binary's ([`build`]),
+/// since a store is the build that wrote it: a plane's checkpoints are built by the binary that
+/// folds the plane.
 pub fn checkpoint(
     tape: &Path,
+    plane: Option<codec::Plane>,
     blob_dir: Option<PathBuf>,
     every: std::num::NonZeroU64,
     keep: intake::ops::Keep,
     each: &mut dyn FnMut(&intake::ops::Advanced),
 ) -> Result<Vec<intake::ops::Advanced>, String> {
-    let dir = intake::ops::store_dir(tape, &current_exe_sha256());
+    let build = build()?;
+    let dir = match plane {
+        Some(plane) => intake::ops::plane_dir(tape, &build, plane),
+        None => intake::ops::store_dir(tape, &build),
+    };
     let blobs = match blob_dir {
         Some(dir) => tape::blob::BlobStore::new(dir),
         None => tape::blob::BlobStore::for_tape_dir(tape),
@@ -275,11 +282,13 @@ pub fn checkpoint(
     intake::ops::advance(&dir, Some(blobs), every, keep, each).map_err(|err| format!("{}: {err}", dir.display()))
 }
 
-fn current_exe_sha256() -> [u8; 32] {
-    match std::env::current_exe().and_then(fs::read) {
-        Ok(bytes) => sha256(&bytes),
-        Err(_) => [0u8; 32],
-    }
+/// This build: the SHA-256 of the running binary, which a run records in its `Began` and every
+/// ops store it writes, or builds checkpoints of, is keyed by. A binary that cannot read itself
+/// has no build to state, and does neither.
+pub fn build() -> Result<[u8; 32], String> {
+    let exe = std::env::current_exe().map_err(|err| format!("this build's binary: {err}"))?;
+    let bytes = fs::read(&exe).map_err(|err| format!("read this build's binary {}: {err}", exe.display()))?;
+    Ok(sha256(&bytes))
 }
 
 /// Publish directly into the one sequence shared by the hot stream and
@@ -452,6 +461,8 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
             config.disk_floor_bytes
         ));
     }
+    // The build this run records in its `Began` and keys its ops store by.
+    let build = build()?;
 
     let tape_cfg = TapeConfig {
         max_segment_bytes: DEFAULT_SEGMENT_BYTES,
@@ -469,7 +480,6 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
     );
 
     let run_id = clock::now().wall_ns;
-    let build = current_exe_sha256();
     let ops = config.ops.map(|carry_every| applier::Ops { build, carry_every });
     // The one fold of this tape starts before the run's first record, so it folds that record
     // and everything after it from the sequencer, and everything before it from the tape.

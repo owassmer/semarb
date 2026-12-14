@@ -56,7 +56,9 @@
 //!
 //! The store of a tape is `<tape>/ops/<build>/`, `<build>` the hex SHA-256 of the binary that
 //! wrote it, as `Began` records it: the bytes are one build's form ([`view::encoding`]), so a
-//! reader refuses another build's store.
+//! reader refuses another build's store. A fold of one plane of the desk keeps its store in
+//! `<tape>/ops/<build>/<plane>/` ([`plane_dir`]), and its checkpoints are built from that store
+//! by the same build, as the whole fold's are.
 //!
 //! Restart ([`restore`]): the newest checkpoint, then the stored records after it, then the tape
 //! from where the store leaves off. The store reproduces the view, the count and the publisher's
@@ -314,9 +316,26 @@ pub fn store_dir(tape_dir: &Path, build: &[u8; 32]) -> PathBuf {
 
 /// The store of one plane of the desk's fold of `tape_dir` (its custody, its catalog), written by
 /// the build `build`: a store of its own beside the build's others, as each plane folds the
-/// records routed to it into a state of its own. A plane is named by whoever folds it.
-pub fn plane_dir(tape_dir: &Path, build: &[u8; 32], plane: &str) -> PathBuf {
-    store_dir(tape_dir, build).join(plane)
+/// records codec's declarations place on it ([`codec::Plane`]) into a state of its own. Its
+/// checkpoints are built from it as any store's are ([`advance`]), by the build that writes it.
+pub fn plane_dir(tape_dir: &Path, build: &[u8; 32], plane: codec::Plane) -> PathBuf {
+    store_dir(tape_dir, build).join(plane_name(plane))
+}
+
+/// The directory a plane's store is kept in, under its build's: the plane's name.
+pub fn plane_name(plane: codec::Plane) -> &'static str {
+    match plane {
+        codec::Plane::Custody => "custody",
+        codec::Plane::Market => "market",
+        codec::Plane::Catalog => "catalog",
+    }
+}
+
+/// The plane named `name` ([`plane_name`]), as a caller names the plane whose store it reads.
+pub fn plane_named(name: &str) -> Option<codec::Plane> {
+    [codec::Plane::Custody, codec::Plane::Market, codec::Plane::Catalog]
+        .into_iter()
+        .find(|plane| plane_name(*plane) == name)
 }
 
 fn invalid(why: String) -> io::Error {

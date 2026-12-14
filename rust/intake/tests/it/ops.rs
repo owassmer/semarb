@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 
 use intake::bus::{Publisher, Replica, Step};
 use intake::ops::{advance, plane_dir, restore, restore_dir, resume_at, store_dir, Counted, Keep, LedgerReader, Steps, Store};
+use codec::Plane;
 use intake::Fold;
 use tape::record::{Envelope, Record};
 
@@ -763,36 +764,69 @@ fn a_live_store_keeps_only_what_a_restart_reads() {
     }
 }
 
+/// Each plane of the desk keeps a store of its own under its build's, and its checkpoints are built
+/// from that store alone, as the whole fold's are: the custody plane's store stops at 500 with a
+/// carried checkpoint there; the catalog plane's, which keeps every checkpoint, goes on to 1,200
+/// with carried checkpoints at 600 and 1,200. The checkpointer builds each plane's from its own
+/// store, each the publisher's own snapshot byte for byte, and each plane restarts from its own;
+/// the build's own store holds neither.
 #[test]
-fn each_plane_keeps_a_store_of_its_own() {
+fn each_plane_keeps_a_store_of_its_own_and_its_checkpoints_are_built_from_it() {
     let records = records();
     let tape = scratch("planes");
-    let (custody, catalog) = (plane_dir(&tape, &BUILD, "custody"), plane_dir(&tape, &BUILD, "catalog"));
+    let (custody, catalog) = (plane_dir(&tape, &BUILD, Plane::Custody), plane_dir(&tape, &BUILD, Plane::Catalog));
     let mut stores = [
-        Store::open_dir(&custody, false, u64::MAX).expect("the custody plane's store"),
+        Store::open_dir(&custody, true, u64::MAX).expect("the custody plane's store"),
         Store::open_dir(&catalog, true, u64::MAX).expect("the catalog plane's store"),
     ];
-    // One plane checkpoints at 500 and stops there; the other goes on to 1,200 and checkpoints there.
+    stores[1].keep(Keep::Every);
+    let (custody_last, catalog_carries) = (500, [600, 1_200]);
+    let mut own = BTreeMap::new();
     let mut publisher = Publisher::new(Fold::new());
     for (position, env) in records.iter().enumerate().take(1_201) {
         let published = publisher.take(env).expect("fold and publish");
         let count = Counted::of(publisher.fold().count(), &published.step.receipt);
+        let carries = [position == custody_last, catalog_carries.contains(&position)];
+        let mut carried = Vec::new();
+        if carries.contains(&true) {
+            publisher.fold().carried(&mut carried).expect("the fold holds its session");
+            own.insert(position, publisher.snapshot().expect("the fold holds its session"));
+        }
         for (index, store) in stores.iter_mut().enumerate() {
-            if index == 0 && position > 500 {
+            if index == 0 && position > custody_last {
                 continue;
             }
             store.append(&published, count.clone()).expect("store the step");
-        }
-        if position == 500 || position == 1_200 {
-            let snapshot = publisher.snapshot().expect("the fold holds its session");
-            let index = usize::from(position == 1_200);
-            stores[index].checkpoint(&published.chain, &snapshot).expect("checkpoint");
+            if carries[index] {
+                store.carry(&published.chain, &carried).expect("a carried checkpoint");
+            }
         }
     }
     for store in &mut stores {
         store.flush().expect("flush");
     }
     drop(stores);
+
+    let built = |dir: &Path, keep: Keep| -> Vec<u64> {
+        advance(dir, None, NonZeroU64::MIN, keep, &mut |_| {})
+            .expect("the checkpointer builds from the plane's store")
+            .iter()
+            .map(|advanced| advanced.cut)
+            .collect()
+    };
+    assert_eq!(built(&custody, Keep::Newest), vec![records[custody_last].seq.0], "the custody plane's checkpoints");
+    let at = |position: usize| records[position].seq.0;
+    assert_eq!(built(&catalog, Keep::Every), catalog_carries.map(at).to_vec(), "the catalog plane's checkpoints");
+    for (dir, position) in catalog_carries.map(|position| (&catalog, position)).into_iter().chain([(&custody, custody_last)]) {
+        let file = fs::read(dir.join(format!("checkpoint_{:020}.snap", at(position)))).expect("the plane's checkpoint");
+        let snapshot = &own[&position];
+        assert!(
+            file.len() > snapshot.len() && file[file.len() - snapshot.len()..] == snapshot[..],
+            "the checkpoint at {position} built from {} is not the publisher's snapshot",
+            dir.display()
+        );
+    }
+
     let tape_next = records[1_201].seq.0;
     let restarts = |dir: &Path| {
         restore_dir(dir, None, tape_next, |_| Ok(false))
@@ -800,8 +834,8 @@ fn each_plane_keeps_a_store_of_its_own() {
             .expect("the plane's store has a checkpoint")
             .checkpoint
     };
-    assert_eq!(restarts(&custody), records[500].seq.0, "the custody plane restarted from another checkpoint");
-    assert_eq!(restarts(&catalog), records[1_200].seq.0, "the catalog plane restarted from another checkpoint");
+    assert_eq!(restarts(&custody), at(custody_last), "the custody plane restarted from another checkpoint");
+    assert_eq!(restarts(&catalog), at(1_200), "the catalog plane restarted from another checkpoint");
     let whole = restore(&tape, &BUILD, None, tape_next, |_| Ok(false)).expect("the build's store reads");
     assert!(whole.is_none(), "the build's own store took a plane's checkpoint");
     let _ = fs::remove_dir_all(tape);

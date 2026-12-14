@@ -6,7 +6,8 @@
 //!         [--tws VERSIONS,MINIMUM,CLIENT_ID] [--tws-demand PATH]
 //!         [--stop-file PATH] [--floor BYTES] [--blob-dir PATH] [--word PATH]
 //!         [--bus RING_PATH=BYTES] [--ops-carry RECEIPTS]
-//! capture checkpoint TAPE_DIR --ops RECEIPTS [--keep newest|every] [--blob-dir PATH]
+//! capture checkpoint TAPE_DIR --ops RECEIPTS [--plane custody|market|catalog]
+//!         [--keep newest|every] [--blob-dir PATH]
 //! ```
 //!
 //! `--ops-carry RECEIPTS` keeps the ops store beside the tape ([`intake::ops`]): the fold restarts
@@ -17,9 +18,11 @@
 //! of its own ([`intake::ops::advance`]): at the newest carried checkpoint once it is RECEIPTS
 //! past the newest full one, or with `--keep every` at each carried checkpoint RECEIPTS past the
 //! one before, keeping them all. It goes on from the state it holds while another is due, and
-//! exits once none is, printing each as it is written. It is the same binary as the capture whose store it
-//! reads, since a store is that build's. Run on a timer beside capture, it is the one process
-//! that holds a second copy of the state, and only while it builds.
+//! exits once none is, printing each as it is written. With `--plane` it builds those of the store
+//! one plane's fold keeps ([`intake::ops::plane_dir`]): the catalog service's, whose state is the
+//! one too large to encode inside the process that folds it. It is the same binary as the process
+//! whose store it reads, since a store is that build's. Run on a timer beside that process, it is
+//! the one process that holds a second copy of the state, and only while it builds.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -45,7 +48,7 @@ const USAGE: &str = "capture DIRECTORY [--public ORIGIN]... [--key ORIGIN=ID_VAR
                      [--host ORIGIN=HOST]... [--server CHANNEL=HOST]... \
                      [--tws VERSIONS,MINIMUM,CLIENT_ID] [--tws-demand PATH] [--tws-exclude-publisher NAME] [--stop-file PATH] \
                      [--floor BYTES] [--blob-dir PATH] [--word PATH]\n                     [--bus RING_PATH=BYTES] [--ops-carry RECEIPTS] [--thread-cpus ROLE=CPUS;...]\n\
-                     capture checkpoint TAPE_DIR --ops RECEIPTS [--keep newest|every] [--blob-dir PATH]";
+                     capture checkpoint TAPE_DIR --ops RECEIPTS [--plane custody|market|catalog] [--keep newest|every] [--blob-dir PATH]";
 
 const DEFAULT_FLOOR: u64 = 1_000_000_000;
 
@@ -217,16 +220,24 @@ fn receipts(flag: &str, val: &str) -> Result<NonZeroU64, String> {
     NonZeroU64::new(count).ok_or_else(|| format!("{flag} takes one or more receipts"))
 }
 
-/// `capture checkpoint TAPE_DIR --ops RECEIPTS [--keep newest|every] [--blob-dir PATH]`.
+/// `capture checkpoint TAPE_DIR --ops RECEIPTS [--plane custody|market|catalog] [--keep newest|every]
+/// [--blob-dir PATH]`.
 fn checkpoint(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let tape = PathBuf::from(args.next().ok_or_else(|| USAGE.to_owned())?);
     let mut every = None;
+    let mut plane = None;
     let mut keep = Keep::Newest;
     let mut blob_dir = None;
     while let Some(flag) = args.next() {
         let val = args.next().ok_or_else(|| format!("{flag} needs a value"))?;
         match flag.as_str() {
             "--ops" => every = Some(receipts("--ops", &val)?),
+            "--plane" => {
+                plane = Some(
+                    intake::ops::plane_named(&val)
+                        .ok_or_else(|| format!("--plane {val:?} is none of custody, market and catalog"))?,
+                )
+            }
             "--keep" => {
                 keep = match val.as_str() {
                     "newest" => Keep::Newest,
@@ -240,7 +251,7 @@ fn checkpoint(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     }
     let every = every.ok_or_else(|| format!("capture checkpoint needs --ops RECEIPTS; {USAGE}"))?;
     let started = std::time::Instant::now();
-    let written = capture::checkpoint(&tape, blob_dir, every, keep, &mut |advanced| {
+    let written = capture::checkpoint(&tape, plane, blob_dir, every, keep, &mut |advanced| {
         println!(
             "capture: checkpoint at {} written from {} stored receipts ({} ms since the start)",
             advanced.cut,
@@ -249,7 +260,11 @@ fn checkpoint(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         );
     })?;
     if written.is_empty() {
-        println!("capture: no checkpoint is due in {} ({} ms)", tape.display(), started.elapsed().as_millis());
+        let store = match plane {
+            Some(plane) => format!("the {} store of {}", intake::ops::plane_name(plane), tape.display()),
+            None => format!("the store of {}", tape.display()),
+        };
+        println!("capture: no checkpoint is due in {store} ({} ms)", started.elapsed().as_millis());
     }
     Ok(())
 }

@@ -12,19 +12,22 @@
 use std::fs;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
 
 use capture::applier::{self, Ops, Restart, Stored};
 use capture::latency::LatencyRegistry;
 use capture::StopSignal;
+use codec::Plane;
 use intake::bus::Publisher;
-use intake::ops::{advance, store_dir, Advanced, Keep, LedgerReader};
+use intake::ops::{advance, plane_dir, store_dir, Advanced, Counted, Keep, LedgerReader, Store};
 use intake::Fold;
 use tape::blob::BlobStore;
 use tape::clock;
 use tape::record::{Record, Seq};
 use tape::retention::StorageClass;
 use tape::store::{TapeConfig, TapeReader, TapeWriter};
+use wire::sign::sha256;
 
 const PREFIX: &str = "operating-20261213T0105Z-prefix";
 /// The first run's receipts recorded before the second run's, and the second run's: the start of
@@ -291,4 +294,68 @@ fn captures_fold_restarts_from_its_ops_store_after_a_stop_and_after_a_crash() {
 
     let _ = fs::remove_dir_all(&tape);
     let _ = fs::remove_dir_all(&crashed);
+}
+
+/// `capture checkpoint --plane` builds the checkpoints of the store one plane's fold keeps, under
+/// the build of the binary that runs it, as the catalog service's timer runs it beside the
+/// service: the catalog plane's store, written under the capture binary's own SHA-256 with a
+/// carried checkpoint at the tape's last receipt, gets its checkpoint there, the publisher's own
+/// snapshot byte for byte, and the build's own store gets none. A plane with no store, and a name
+/// that is no plane, are refused by name.
+#[test]
+fn the_checkpointer_builds_a_planes_checkpoints_under_its_own_build() {
+    let tape = scratch("plane");
+    seeded(&tape);
+    let binary = PathBuf::from(env!("CARGO_BIN_EXE_capture"));
+    let build = sha256(&fs::read(&binary).expect("the capture binary"));
+    let catalog = plane_dir(&tape, &build, Plane::Catalog);
+    let mut store = Store::open_dir(&catalog, true, u64::MAX).expect("the catalog plane's store");
+    let mut reader = TapeReader::open(&tape).expect("open the tape");
+    let mut publisher = Publisher::new(Fold::with_blob_store(reader.blob_store()));
+    let mut last = None;
+    while let Some(env) = reader.read_next().expect("read the tape") {
+        let published = publisher.take(&env).expect("fold");
+        let count = Counted::of(publisher.fold().count(), &published.step.receipt);
+        store.append(&published, count).expect("store the step");
+        last = Some((env.seq.0, published.chain));
+    }
+    let (cut, chain) = last.expect("a tape with receipts");
+    let mut carried = Vec::new();
+    publisher.fold().carried(&mut carried).expect("the fold holds its session");
+    store.carry(&chain, &carried).expect("a carried checkpoint");
+    store.flush().expect("flush");
+    drop(store);
+
+    let checkpoint = |plane: &str| {
+        Command::new(&binary)
+            .arg("checkpoint")
+            .arg(&tape)
+            .args(["--ops", "1", "--plane", plane])
+            .output()
+            .expect("run capture checkpoint")
+    };
+    let built = checkpoint("catalog");
+    assert!(built.status.success(), "capture checkpoint --plane catalog: {}", String::from_utf8_lossy(&built.stderr));
+    let file = fs::read(catalog.join(format!("checkpoint_{cut:020}.snap"))).expect("the catalog plane's checkpoint");
+    let snapshot = publisher.snapshot().expect("the fold holds its session");
+    assert!(
+        file.len() > snapshot.len() && file[file.len() - snapshot.len()..] == snapshot[..],
+        "the catalog plane's checkpoint is not the publisher's snapshot"
+    );
+    let own: Vec<String> = fs::read_dir(store_dir(&tape, &build))
+        .expect("the build's store")
+        .map(|entry| entry.expect("entry").file_name().into_string().expect("a name"))
+        .collect();
+    assert_eq!(own, vec!["catalog".to_owned()], "the build's own store holds more than the catalog plane's");
+
+    let custody = plane_dir(&tape, &build, Plane::Custody).display().to_string();
+    for (plane, refusal) in [
+        ("custody", format!("capture checkpoint: {custody}: reading the store: {custody} states no forms\n")),
+        ("catlog", "capture checkpoint: --plane \"catlog\" is none of custody, market and catalog\n".to_owned()),
+    ] {
+        let refused = checkpoint(plane);
+        assert!(!refused.status.success(), "capture checkpoint --plane {plane} was not refused");
+        assert_eq!(String::from_utf8_lossy(&refused.stderr), refusal, "capture checkpoint --plane {plane}");
+    }
+    let _ = fs::remove_dir_all(&tape);
 }
