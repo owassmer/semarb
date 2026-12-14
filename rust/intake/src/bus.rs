@@ -124,6 +124,13 @@ pub struct Step {
     pub decode_error: Option<DecodeError>,
     /// Only a verified joint manifest is a candidate for prospective grading.
     pub forecast_receipt: Option<([u8; 32], u64)>,
+    /// The binding that read the receipt, when it is an inbound frame its run's declarations
+    /// bind: every event it yielded was stated through it, so two sources' statements of one
+    /// subject stay two histories.
+    pub stated_by: Option<codec::StatedBy>,
+    /// Whether the receipt is an inbound frame its venue sends alike to everyone who asks, as the
+    /// one process that held its bytes judged it, so no follower re-decides it.
+    pub public: bool,
 }
 
 impl Step {
@@ -141,6 +148,8 @@ impl Step {
             forecast_receipt,
             latency,
             routes,
+            stated_by,
+            public,
         } = outcome;
         Step {
             receipt,
@@ -152,6 +161,8 @@ impl Step {
             routes,
             decode_error,
             forecast_receipt,
+            stated_by,
+            public,
         }
     }
 
@@ -389,6 +400,8 @@ impl Encoded for Step {
             routes,
             decode_error,
             forecast_receipt,
+            stated_by,
+            public,
         } = self;
         receipt.encode(out);
         transition.encode(out);
@@ -437,6 +450,18 @@ impl Encoded for Step {
             detail.encode(out);
         }
         forecast_receipt.encode(out);
+        put_tag(stated_by.is_some(), out);
+        if let Some(codec::StatedBy {
+            origin,
+            grammar,
+            reader,
+        }) = stated_by
+        {
+            origin.encode(out);
+            grammar.encode(out);
+            reader.encode(out);
+        }
+        public.encode(out);
     }
 
     fn decode(input: &mut Input<'_>) -> Result<Self, Malformed> {
@@ -477,6 +502,16 @@ impl Encoded for Step {
             None
         };
         let forecast_receipt = Encoded::decode(input)?;
+        let stated_by = if take_tag(input, "Step.stated_by")? {
+            Some(codec::StatedBy {
+                origin: Encoded::decode(input)?,
+                grammar: Encoded::decode(input)?,
+                reader: Encoded::decode(input)?,
+            })
+        } else {
+            None
+        };
+        let public = Encoded::decode(input)?;
         Ok(Step {
             receipt,
             transition,
@@ -487,6 +522,8 @@ impl Encoded for Step {
             routes,
             decode_error,
             forecast_receipt,
+            stated_by,
+            public,
         })
     }
 }
@@ -827,6 +864,8 @@ impl Replica {
             forecast_receipt: step.forecast_receipt,
             latency: step.latency.clone(),
             routes: step.routes.clone(),
+            stated_by: step.stated_by.clone(),
+            public: step.public,
         })
     }
 

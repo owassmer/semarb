@@ -62,6 +62,12 @@ pub struct FoldOutcome {
     pub latency: Vec<LatencyRow>,
     /// The route observations of that report.
     pub routes: Vec<Route>,
+    /// The binding that read the receipt, when it is an inbound frame its run's declarations bind
+    /// ([`codec::SessionDecoder::statement`]): every event it yielded was stated through it.
+    pub stated_by: Option<codec::StatedBy>,
+    /// Whether the receipt is an inbound frame its venue sends alike to everyone who asks, as its
+    /// run's declarations state ([`codec::Codecs::broadcast`]).
+    pub public: bool,
 }
 
 /// One observation of a route capture holds a connection on, taken when the report was made.
@@ -336,6 +342,9 @@ pub struct Sessioned {
         Option<(&'static str, u64)>,
         Vec<view::state::keeper::Delivery>,
     ),
+    /// What reads the receipt and whether it is public ([`codec::SessionDecoder::statement`]):
+    /// stated for an inbound frame, by none and not public for every other receipt.
+    stated: Result<(Option<codec::StatedBy>, bool), DecodeError>,
 }
 
 /// An inbound frame as its reader read it in the session: its events with their delivery and
@@ -430,6 +439,7 @@ impl Session {
             outbound: Vec::new(),
             read: None,
             keeper: (None, Vec::new()),
+            stated: Ok((None, false)),
         };
         match &env.record {
             Record::Began {
@@ -454,9 +464,12 @@ impl Session {
                 channel,
                 account,
                 direction,
+                kind,
                 payload,
-                ..
             } => {
+                if *direction == Direction::In {
+                    made.stated = self.decoder.statement(origin, channel, *kind, payload);
+                }
                 let closed = self
                     .closed_streams
                     .get(origin)
@@ -1918,6 +1931,19 @@ impl Fold {
             }
             Err(error) => decode_error = Some(error),
         }
+        let mut stated_by = None;
+        let mut public = false;
+        match session.stated {
+            Ok((by, broadcast)) => {
+                stated_by = by;
+                public = broadcast;
+            }
+            Err(error) => {
+                if decode_error.is_none() {
+                    decode_error = Some(error);
+                }
+            }
+        }
 
         FoldOutcome {
             transition: Transition {
@@ -1936,6 +1962,8 @@ impl Fold {
             decode_error,
             latency,
             routes,
+            stated_by,
+            public,
         }
     }
 }

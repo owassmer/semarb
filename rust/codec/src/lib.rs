@@ -30,7 +30,7 @@ use std::sync::Arc;
 
 use view::Event;
 
-pub use codecs::{declared, declared_frame, CaptureRecord, Codecs, Reader, DECLARATIONS};
+pub use codecs::{declared, declared_frame, CaptureRecord, Codecs, Reader, StatedBy, DECLARATIONS};
 
 /// Frame `kind` value marking the final page of a complete cursor-to-EOF history traversal
 /// starting from page 1 (`eof == true` / empty cursor). This diagnostic alone establishes no
@@ -239,6 +239,34 @@ impl SessionDecoder {
             }
         }
         Vec::new()
+    }
+
+    /// What reads an inbound frame under the bindings in force for it: the binding its declaration
+    /// states for its channel (none for a source declaration, which the declaration grammar reads,
+    /// and none for a channel no declaration binds, which its decode refuses), and whether its venue
+    /// sends it alike to everyone who asks ([`Codecs::broadcast`]), judged through that binding.
+    pub fn statement(
+        &self,
+        origin: &str,
+        channel: &str,
+        kind: u16,
+        payload: &[u8],
+    ) -> Result<(Option<StatedBy>, bool), DecodeError> {
+        if channel == DECLARATIONS {
+            return Ok((None, self.codecs.broadcast(origin, channel, kind, payload)?));
+        }
+        let Ok((grammar, reader)) = self.codecs.binding(origin, channel) else {
+            return Ok((None, false));
+        };
+        let public = self.codecs.admitted(origin, channel, grammar, kind, payload)?;
+        Ok((
+            Some(StatedBy {
+                origin: origin.to_owned(),
+                grammar: grammar.to_owned(),
+                reader: reader.name(),
+            }),
+            public,
+        ))
     }
 
     /// Decode one inbound (`Direction::In`) wire frame using session-level protocol state where

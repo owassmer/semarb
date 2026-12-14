@@ -493,6 +493,16 @@ impl Readers {
     }
 }
 
+/// The binding that read a frame: the frame's origin, the channel grammar its declaration states
+/// for the frame's channel, and that grammar's reader. Two statements of one subject made through
+/// two bindings are two sources' statements, even where one reader serves both grammars.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct StatedBy {
+    pub origin: String,
+    pub grammar: String,
+    pub reader: String,
+}
+
 /// Reader bindings in force for one tape run, or stated by one bundle of declarations.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Codecs {
@@ -555,7 +565,25 @@ impl Codecs {
         let Ok((grammar, _, _)) = readers.binding(channel) else {
             return Ok(false);
         };
-        if let Some(public) = &readers.public {
+        self.admitted(origin, channel, grammar, kind, payload)
+    }
+
+    /// Whether a frame of `origin` on `channel`, which `grammar` binds, is one its run's
+    /// declaration states public; a run recorded before declarations stated it is judged by what
+    /// this build's declaration of the same origin states for the same grammar.
+    pub fn admitted(
+        &self,
+        origin: &str,
+        channel: &str,
+        grammar: &str,
+        kind: u16,
+        payload: &[u8],
+    ) -> Result<bool, DecodeError> {
+        if let Some(public) = self
+            .origins
+            .get(origin)
+            .and_then(|readers| readers.public.as_ref())
+        {
             return public.admits(origin, channel, grammar, kind, payload);
         }
         let build = declared()?;
