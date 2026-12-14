@@ -125,3 +125,50 @@ fn a_total_the_postings_do_not_explain_is_told_with_its_figures_the_moment_it_ar
     assert_eq!(figures["difference"], format_ratio(&q(1, 100).neg()));
     assert_eq!(figures["postings"].as_array().expect("the postings between").len(), 2);
 }
+
+#[test]
+fn an_unexplained_total_that_later_resolves_stays_named_when_the_pool_funds_again() {
+    // Only the first post-fill balance (cut 4,491,192) is a cent off; the next balance (cut
+    // 5,207,087) is the real 58.43. The watch tells the pool stopping at 4,491,192, then funding
+    // again at 5,207,087 with 4,491,192 named in `never_explained.cash`.
+    let mut records = records();
+    let mut altered = 0;
+    for envelope in &mut records {
+        if envelope.seq.0 != 4_491_192 {
+            continue;
+        }
+        let Record::Frame { origin, payload, .. } = &mut envelope.record else {
+            continue;
+        };
+        if origin != "ibkr" {
+            continue;
+        }
+        let mut at = 0;
+        while at + 5 <= payload.len() {
+            if payload.get(at..at + 5) == Some(b"58.43".as_slice()) {
+                payload
+                    .get_mut(at..at + 5)
+                    .expect("in range")
+                    .copy_from_slice(b"58.42");
+                altered += 1;
+                at += 5;
+            } else {
+                at += 1;
+            }
+        }
+    }
+    assert!(altered > 0, "the first post-fill total at 4,491,192");
+    let lines = told(&records);
+    let ibkr = ibkr(&lines);
+    let stopped = ibkr
+        .iter()
+        .find(|line| !line["now"]["cause"]["unexplained_total"].is_null())
+        .expect("pending at the unexplained total");
+    assert_eq!(stopped["cut"], 4_491_192);
+    assert_eq!(stopped["now"]["fundable"], false);
+    let resumed = ibkr.last().expect("the pool resolves at the next total");
+    assert_eq!(resumed["now"]["fundable"], true);
+    assert_eq!(resumed["now"]["cause"], Value::Null);
+    assert_eq!(resumed["now"]["never_explained"]["cash"], serde_json::json!([4_491_192]));
+    assert_eq!(resumed["now"]["never_explained"]["positions"], serde_json::json!([]));
+}

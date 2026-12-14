@@ -8,9 +8,13 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 mod funding;
 pub mod keeper;
 mod physical;
+mod claims;
 mod law;
+mod position_law;
 mod pool;
-pub use law::CashLaw;
+pub use claims::{Claim, Claims};
+pub use law::{CashFigure, CashLaw};
+pub use position_law::{PositionFigure, PositionLaw};
 pub use pool::{PoolCause, Unexplained};
 mod recovery;
 mod stored;
@@ -19,9 +23,9 @@ use recovery::Held;
 
 use exact::certificate::{check_cancel_relief, RejectReason, Verdict};
 use exact::conservation::{
-    check_explained, check_posting_term,
+    check_posting_term,
     check_posting_uniqueness, conservation_admits, releasable_after_reconciliation, sum_postings,
-    Coordinate, Occurrence, PostingKey, PostingTerm,
+    Occurrence, PostingKey, PostingTerm,
     TermPosting,
 };
 use exact::cumulative::{cumulative, Cumulative};
@@ -428,6 +432,11 @@ pub struct AccountPositions {
     pub posting_inputs: BTreeMap<String, PostingInputs>,
     pub evidence_cut: u64,
     pub published_posting_terms: BTreeMap<u64, (PostingTerm, SourceVersion)>,
+    /// How many position postings, and how many attestations, the ledger has taken.
+    postings_held: u64,
+    attestations_held: u64,
+    /// The conservation law's standing state for the account's positions ([`PositionLaw`]).
+    pub law: PositionLaw,
 }
 
 impl AccountPositions {
@@ -468,6 +477,9 @@ impl AccountPositions {
         };
         if changed {
             self.last_quantity_change = record.cut;
+        }
+        if let Some(held) = self.attestations_held.checked_add(1) {
+            self.attestations_held = held;
         }
         position.attestation = Some(record);
     }
@@ -545,6 +557,9 @@ pub struct AccountLedger {
     pub recourse: BTreeSet<AccountKey>,
     /// The conservation law's standing state for this ledger's cash ([`CashLaw`]).
     pub law: CashLaw,
+    /// The partition of this ledger's cash by settlement claim, as a standing state
+    /// ([`Claims`]).
+    pub claims: Claims,
 }
 
 impl AccountLedger {
@@ -587,17 +602,16 @@ impl AccountLedger {
             wallet_legs: BTreeMap::new(),
             recourse: BTreeSet::new(),
             law: CashLaw::default(),
+            claims: Claims::default(),
         }
     }
 
     /// Re-evaluate every settlement claim on `listing_key` against the ledger's recorded four-way
     /// fills, binding cash application strictly once causal fill intents establish the discharged
     /// `(yes_claim, no_claim)` decomposition. Returns the updated `(posting_id, effective_at,
-    /// cut, applied_cash_opt)` entries.
-    fn reconcile_settlement_claims_for(
-        &mut self,
-        listing_key: &Key,
-    ) -> Vec<(String, Option<UtcInstant>, u64, Option<Q>)> {
+    /// Reconcile any recorded settlement claims for `listing_key`, returning `(posting_id, is_new)`
+    /// for every posting created, updated, or removed so stepped states advance without deriving.
+    fn reconcile_settlement_claims_for(&mut self, listing_key: &Key) -> Vec<(String, bool)> {
         let mut yes_claim = Q::zero();
         let mut no_claim = Q::zero();
         let mut latest_fill_cut = 0u64;
@@ -620,9 +634,6 @@ impl AccountLedger {
             if scoped_key(claim.listing.id()) != *listing_key {
                 continue;
             }
-            // Where a settlement's posting is stated, restated or withdrawn below, it is under
-            // the cut of its claim, not the cut of this record: the law's state is then derived
-            // over the ledger, not stepped. A claim delivered again changes nothing.
             if let Some(explicit) = claim.stated_cash_amount.clone() {
                 match self.postings.get(&claim.posting_id) {
                     Some(existing) if existing.amount != explicit => {
@@ -632,16 +643,9 @@ impl AccountLedger {
                         ));
                     }
                     Some(_) => {
-                        claim.applied_cash = Some(explicit.clone());
-                        updates.push((
-                            claim.posting_id.clone(),
-                            claim.effective_at.clone(),
-                            claim.received_cut,
-                            Some(explicit),
-                        ));
+                        claim.applied_cash = Some(explicit);
                     }
                     None => {
-                        self.law.stale = true;
                         self.postings.insert(
                             claim.posting_id.clone(),
                             PostingRecord {
@@ -653,13 +657,8 @@ impl AccountLedger {
                                 order: None,
                             },
                         );
-                        claim.applied_cash = Some(explicit.clone());
-                        updates.push((
-                            claim.posting_id.clone(),
-                            claim.effective_at.clone(),
-                            claim.received_cut,
-                            Some(explicit),
-                        ));
+                        claim.applied_cash = Some(explicit);
+                        updates.push((claim.posting_id.clone(), true));
                     }
                 }
                 continue;
@@ -672,24 +671,36 @@ impl AccountLedger {
                     .mul(&claim.yes_payout)
                     .add(&no_claim.mul(&claim.no_payout));
                 let posting_cut = claim.received_cut.max(latest_fill_cut);
-                if self.postings.get(&claim.posting_id).is_none_or(|stands| {
-                    stands.amount != cash
-                        || stands.cut != posting_cut
-                        || stands.effective_at != claim.effective_at
-                }) {
-                    self.law.stale = true;
+                let mut is_new = false;
+                let mut changed = false;
+                match self.postings.get(&claim.posting_id) {
+                    None => {
+                        is_new = true;
+                        changed = true;
+                    }
+                    Some(stands)
+                        if stands.amount != cash
+                            || stands.cut != posting_cut
+                            || stands.effective_at != claim.effective_at =>
+                    {
+                        self.law.stale = true;
+                        changed = true;
+                    }
+                    Some(_) => {}
                 }
-                self.postings.insert(
-                    claim.posting_id.clone(),
-                    PostingRecord {
-                        posting_id: claim.posting_id.clone(),
-                        amount: cash.clone(),
-                        kind: "position_resolution".to_owned(),
-                        effective_at: claim.effective_at.clone(),
-                        cut: posting_cut,
-                        order: None,
-                    },
-                );
+                if changed {
+                    self.postings.insert(
+                        claim.posting_id.clone(),
+                        PostingRecord {
+                            posting_id: claim.posting_id.clone(),
+                            amount: cash.clone(),
+                            kind: "position_resolution".to_owned(),
+                            effective_at: claim.effective_at.clone(),
+                            cut: posting_cut,
+                            order: None,
+                        },
+                    );
+                }
                 let next_inputs = crate::source::PostingInputs {
                     occurrence_id: claim.occurrence_id,
                     record_id: claim.record_id.clone(),
@@ -706,21 +717,26 @@ impl AccountLedger {
                     order_id: None,
                 };
                 if self.posting_inputs.get(&claim.posting_id) != Some(&next_inputs) {
-                    self.law.stale = true;
+                    if self
+                        .posting_inputs
+                        .get(&claim.posting_id)
+                        .and_then(|old| old.order_id.as_ref())
+                        .is_some()
+                    {
+                        self.law.stale = true;
+                    }
                     self.posting_inputs
                         .insert(claim.posting_id.clone(), next_inputs);
                     self.occurrences.remove(&claim.occurrence_id);
                     self.posting_terms.remove(&claim.posting_id);
+                    changed = true;
                 }
                 claim.bound_yes_claim = Some(yes_claim.clone());
                 claim.bound_no_claim = Some(no_claim.clone());
-                claim.applied_cash = Some(cash.clone());
-                updates.push((
-                    claim.posting_id.clone(),
-                    claim.effective_at.clone(),
-                    posting_cut,
-                    Some(cash),
-                ));
+                claim.applied_cash = Some(cash);
+                if changed {
+                    updates.push((claim.posting_id.clone(), is_new));
+                }
             } else if claim.applied_cash.is_some() {
                 self.law.stale = true;
                 self.postings.remove(&claim.posting_id);
@@ -730,12 +746,7 @@ impl AccountLedger {
                 claim.bound_yes_claim = None;
                 claim.bound_no_claim = None;
                 claim.applied_cash = None;
-                updates.push((
-                    claim.posting_id.clone(),
-                    claim.effective_at.clone(),
-                    claim.received_cut,
-                    None,
-                ));
+                updates.push((claim.posting_id.clone(), false));
             }
         }
         updates
@@ -1699,6 +1710,7 @@ impl View {
     pub(crate) fn apply_ledger(&mut self, cut: u64, stamp: Stamp, event: &Event) {
         self.advance_clock(cut, stamp);
         let held_before = self.records_held(event);
+        let mut reconciled = Vec::new();
         let rec_mag = Mag::from_u64(cut);
         if let Some((entity, digest)) = event.declares() {
             self.declared.insert(entity, digest);
@@ -2123,7 +2135,7 @@ impl View {
                 asset,
                 fact,
             } => {
-                self.apply_account_fact(origin, account, asset, fact, cut);
+                self.apply_account_fact(origin, account, asset, fact, cut, &mut reconciled);
             }
             Event::PositionEvidence {
                 origin,
@@ -2186,7 +2198,7 @@ impl View {
                                     .execution_postings
                                     .insert(id.clone(), (order_id.clone(), trade_id.clone()));
                             }
-                            ledger.reconcile_settlement_claims_for(&listing_key);
+                            reconciled = ledger.reconcile_settlement_claims_for(&listing_key);
                             // Protect against terminal-before-fills out-of-order venue streams (e.g.
                             // Kalshi) WITHOUT prematurely releasing buying-power reserves on a
                             // non-terminal partial fill!
@@ -2678,7 +2690,9 @@ impl View {
         if held_before.is_some() && held_before == self.records_held(event) {
             return;
         }
-        self.settle_cash_law(event, cut);
+        self.settle_claims(event, &reconciled);
+        self.settle_cash_law(event, cut, &reconciled);
+        self.settle_position_law(event, cut);
         if let Event::BalanceAttested {
             origin, account, ..
         }
@@ -3325,6 +3339,7 @@ impl View {
         asset: &Asset,
         fact: &AccountFact,
         cut: u64,
+        reconciled: &mut Vec<(String, bool)>,
     ) {
         if let AccountFact::HeldOrder {
             client_order_id,
@@ -3740,7 +3755,7 @@ impl View {
                     }
                 }
                 if changed_claim {
-                    ledger.reconcile_settlement_claims_for(&listing_key);
+                    reconciled.extend(ledger.reconcile_settlement_claims_for(&listing_key));
                 }
             }
         }
@@ -3871,6 +3886,9 @@ impl View {
                             .insert(posting_id.clone(), quantity.clone());
                         position.received.insert(posting_id.clone(), cut);
                         ledger.latest_posting_cut = Some(cut);
+                        if let Some(held) = ledger.postings_held.checked_add(1) {
+                            ledger.postings_held = held;
+                        }
                     }
                 }
             }
@@ -3982,250 +4000,303 @@ impl View {
         &self.account_positions
     }
 
-    /// The account's positions from their opening (ACCEPTANCE B2): the first complete inventory
-    /// received since custody began relative to which every position posting received so far is
-    /// placed ([`place`]). Every inventory kept after it, and the current one, states for each
-    /// listing the opening's quantity plus the position postings after the opening received
-    /// before it; one they do not explain leaves the account pending. Each posting after the
-    /// opening is held to the term that governs it. Nothing before the opening is a condition.
+    /// The account's positions from their opening (ACCEPTANCE B2, [`PositionLaw`]): the first
+    /// complete inventory received since custody began relative to which every position posting
+    /// received so far is placed ([`place`]). The current inventory states for each listing the
+    /// opening's quantity plus the position postings after the opening received before it;
+    /// while it does not, the account is pending, until the venue states an inventory that does.
+    /// Each posting after the opening is held to the term that governs it. Nothing before the
+    /// opening is a condition.
     pub fn check_account_positions(&self, origin: &str, account: &str) -> Verdict<Q> {
         let Some(ledger) = self.account_positions(origin, account) else {
             return Verdict::Rejected {
                 reason: RejectReason::AttestationMissing,
             };
         };
-        if !ledger.conflicts.is_empty() {
-            return Verdict::Rejected {
-                reason: RejectReason::AccountConflict,
-            };
+        self.position_law(origin, account, ledger)
+            .verdict(self, origin, ledger)
+    }
+
+    /// The conservation law's state for an account's positions: the one the fold keeps stepped,
+    /// or, where a record it has not read has arrived, the law over the ledger as it stands.
+    pub fn position_law<'a>(
+        &self,
+        origin: &str,
+        account: &str,
+        ledger: &'a AccountPositions,
+    ) -> std::borrow::Cow<'a, PositionLaw> {
+        let (custody, clock) = self.law_basis(origin);
+        if ledger.law.current(ledger, custody, clock) {
+            std::borrow::Cow::Borrowed(&ledger.law)
+        } else {
+            let mut law = PositionLaw::derive(self, origin, account, ledger);
+            law.resettle(self, origin, ledger);
+            std::borrow::Cow::Owned(law)
         }
-        let Some((custody, custody_wall_ns)) = self.custody_start(origin) else {
-            return Verdict::Rejected {
-                reason: RejectReason::IncompleteHistory,
-            };
-        };
-        let clock = self.clock_bound_ns().map(|bound_ns| ClockBound {
-            custody_wall_ns,
-            bound_ns,
-        });
-        // Every position posting as placement reads it, read once: the cut it was received at,
-        // the venue's booking instant, and whether its order is the desk's. None of these
-        // changes within one reading, and each statement below places every posting.
-        struct Posted<'a> {
-            key: &'a Key,
-            id: &'a String,
-            quantity: &'a Q,
-            received: Option<u64>,
-            booked: Option<&'a UtcInstant>,
-            own: bool,
-        }
-        let mut desk_orders: BTreeMap<&str, bool> = BTreeMap::new();
-        let mut postings = Vec::new();
-        for (key, position) in &ledger.positions {
-            for (id, quantity) in &position.postings {
-                let inputs = ledger.posting_inputs.get(id);
-                let own = inputs
-                    .and_then(|inputs| inputs.order_id.as_deref())
-                    .is_some_and(|order| {
-                        *desk_orders
-                            .entry(order)
-                            .or_insert_with(|| self.desk_order(origin, account, order))
-                    });
-                postings.push(Posted {
-                    key,
-                    id,
-                    quantity,
-                    received: position.received.get(id).copied(),
-                    booked: inputs.and_then(|inputs| inputs.effective_at.as_ref()),
-                    own,
-                });
+    }
+
+    /// Every account's stepped positions state has read every record its ledger holds and is
+    /// the law over that ledger ([`PositionLaw::derive`]); the first that is not, named. What
+    /// the fold's steps are held to on recorded tapes.
+    pub fn check_position_laws(&self) -> Result<(), String> {
+        for ((origin, account), ledger) in &self.account_positions {
+            let (custody, clock) = self.law_basis(origin);
+            if !ledger.law.current(ledger, custody, clock) {
+                return Err(format!("{origin}: the stepped positions state is behind its ledger"));
+            }
+            let mut stepped = ledger.law.clone();
+            stepped.resettle(self, origin, ledger);
+            let mut derived = PositionLaw::derive(self, origin, account, ledger);
+            derived.resettle(self, origin, ledger);
+            if !stepped.same(&derived) {
+                return Err(format!(
+                    "{origin}: the stepped positions state is not the law over the ledger"
+                ));
             }
         }
-        let placed = |posted: &Posted<'_>, received: u64, stated: &Stated<'_>| {
-            place(
-                &Placeable {
-                    cut: received,
-                    booked: posted.booked,
-                    own: posted.own,
-                },
-                stated,
-                clock,
-            )
+        Ok(())
+    }
+
+    /// Every inventory and every total the venue stated after an account's opening that the
+    /// postings never explained while it stood, by account and, for cash, asset: the cut each
+    /// was received at. None blocks a pool once a later statement is explained; each is a
+    /// movement the venue posted nothing for, or posted out of the order it stated it in.
+    pub fn never_explained(&self) -> Vec<(String, String, Option<Asset>, u64)> {
+        let mut never = Vec::new();
+        for ledger in self.accounts.values() {
+            for cut in &self.cash_law(ledger).never {
+                never.push((
+                    ledger.origin.clone(),
+                    ledger.account.clone(),
+                    Some(ledger.asset.clone()),
+                    *cut,
+                ));
+            }
+        }
+        for ((origin, account), ledger) in &self.account_positions {
+            for cut in &self.position_law(origin, account, ledger).never {
+                never.push((origin.clone(), account.clone(), None, *cut));
+            }
+        }
+        never
+    }
+
+    /// Position posting `id` of instrument `key`, held to the term that governs it.
+    pub(crate) fn position_posting_term(
+        &self,
+        origin: &str,
+        ledger: &AccountPositions,
+        key: &Key,
+        id: &str,
+    ) -> Verdict<Q> {
+        let missing = Verdict::Rejected {
+            reason: RejectReason::PostingTermMissing,
         };
-        let opening = ledger.snapshots.range(custody..).find(|(cut, (wall, _))| {
-            let stated = Stated {
-                cut: **cut,
-                received_wall_ns: *wall,
-                as_of: None,
-            };
-            postings.iter().all(|posted| {
-                posted.quantity.is_zero()
-                    || posted.received.is_some_and(|received| {
-                        placed(posted, received, &stated) != Placement::Unplaced
+        let Some(quantity) = ledger.positions.get(key).and_then(|p| p.postings.get(id)) else {
+            return missing;
+        };
+        let Some(evidence) = ledger.posting_terms.get(&(key.clone(), id.to_owned())) else {
+            return missing;
+        };
+        let Some(occurrence) = ledger.occurrences.get(&evidence.occurrence_id) else {
+            return missing;
+        };
+        let Some((term, source)) = ledger.published_posting_terms.get(&evidence.term_id) else {
+            return missing;
+        };
+        if !self.has_retained_source(source)
+            || !ledger
+                .occurrence_sources
+                .get(&evidence.occurrence_id)
+                .is_some_and(|sources| {
+                    sources.iter().any(|record| {
+                        !record.record_id.is_empty() && self.has_retained_source(&record.source)
                     })
-            })
-        });
-        let Some((opening_cut, (opening_wall_ns, opened))) = opening else {
-            return Verdict::Rejected {
-                reason: RejectReason::IncompleteHistory,
-            };
-        };
-        let stated = Stated {
-            cut: *opening_cut,
-            received_wall_ns: *opening_wall_ns,
-            as_of: None,
-        };
-        // The postings after the opening, in the order they were received.
-        let mut after: Vec<(&Key, &String, &Q, u64)> = postings
-            .iter()
-            .filter_map(|posted| {
-                let received = posted.received?;
-                (placed(posted, received, &stated) == Placement::After)
-                    .then_some((posted.key, posted.id, posted.quantity, received))
-            })
-            .collect();
-        after.sort_by_key(|(_, _, _, received)| *received);
-        let Some(current_cut) = ledger.inventory_cut else {
-            return Verdict::Rejected {
-                reason: RejectReason::AttestationMissing,
-            };
-        };
-        let Some(current) = ledger.inventory_quantities(current_cut) else {
-            return Verdict::Rejected {
-                reason: RejectReason::IncompleteHistory,
-            };
-        };
-        // Every inventory stated since the opening is the opening's plus the postings after it
-        // received before that inventory, instrument by instrument. The statements are taken in
-        // the order they were received, so the postings before each accumulate once; an
-        // instrument is checked where the opening, the statement or a posting names it.
-        let mut statements: Vec<(u64, &BTreeMap<Key, Q>)> = ledger
-            .snapshots
-            .range(opening_cut + 1..)
-            .map(|(cut, (_, quantities))| (*cut, quantities))
-            .collect();
-        statements.push((current_cut, &current));
-        statements.sort_by_key(|(cut, _)| *cut);
-        let posted_keys: BTreeSet<&Key> = after.iter().map(|(key, ..)| *key).collect();
-        let mut since: BTreeMap<&Key, Vec<Q>> = BTreeMap::new();
-        let mut next = 0;
-        let zero = Q::zero();
-        for (cut, quantities) in statements {
-            while let Some((key, _, quantity, _)) =
-                after.get(next).filter(|(_, _, _, received)| *received < cut)
-            {
-                since.entry(*key).or_default().push((*quantity).clone());
-                next += 1;
-            }
-            let keys = opened
-                .keys()
-                .chain(quantities.keys().filter(|key| !opened.contains_key(*key)))
-                .chain(
-                    posted_keys
-                        .iter()
-                        .copied()
-                        .filter(|key| !opened.contains_key(*key) && !quantities.contains_key(*key)),
-                );
-            for key in keys {
-                let open = match opened.get(key) {
-                    Some(quantity) => quantity,
-                    None => &zero,
-                };
-                let held = match quantities.get(key) {
-                    Some(quantity) => quantity,
-                    None => &zero,
-                };
-                let explained = |posted: &[Q]| {
-                    conservation_admits(&check_explained(Coordinate::Position, open, posted, held))
-                };
-                let holds = match since.get(key) {
-                    Some(posted) => explained(posted),
-                    None => explained(&[]),
-                };
-                if !holds {
-                    return Verdict::Rejected {
-                        reason: RejectReason::IncompleteHistory,
-                    };
-                }
-            }
+                })
+        {
+            return missing;
         }
-        let after_ids: BTreeSet<(&Key, &String)> =
-            after.iter().map(|(key, id, ..)| (*key, *id)).collect();
-        for (key, position) in &ledger.positions {
-            let mut applications = Vec::new();
-            for (id, quantity) in position.postings.iter().filter(|(id, _)| after_ids.contains(&(key, *id))) {
-                let Some(evidence) = ledger.posting_terms.get(&(key.clone(), id.clone())) else {
-                    return Verdict::Rejected {
-                        reason: RejectReason::PostingTermMissing,
-                    };
-                };
-                applications.push(PostingKey {
-                    occurrence_id: evidence.occurrence_id,
-                    term_id: evidence.term_id,
-                });
-                let Some(occurrence) = ledger.occurrences.get(&evidence.occurrence_id) else {
-                    return Verdict::Rejected {
-                        reason: RejectReason::PostingTermMissing,
-                    };
-                };
-                let Some((term, source)) = ledger.published_posting_terms.get(&evidence.term_id)
-                else {
-                    return Verdict::Rejected {
-                        reason: RejectReason::PostingTermMissing,
-                    };
-                };
-                if !self.has_retained_source(source)
-                    || !ledger
-                        .occurrence_sources
-                        .get(&evidence.occurrence_id)
-                        .is_some_and(|sources| {
-                            sources.iter().any(|record| {
-                                !record.record_id.is_empty()
-                                    && self.has_retained_source(&record.source)
-                            })
-                        })
-                {
-                    return Verdict::Rejected {
-                        reason: RejectReason::PostingTermMissing,
-                    };
-                }
-                if ledger.posting_inputs.get(id).is_some_and(|inputs| {
-                    !self.posting_declaration_matches(origin, inputs, occurrence, term, source)
-                }) {
-                    return Verdict::Rejected {
-                        reason: RejectReason::PostingTermMissing,
-                    };
-                }
-                let check = check_posting_term(
-                    &TermPosting {
-                        occurrence_id: evidence.occurrence_id,
-                        term_id: evidence.term_id,
-                        amount: quantity.clone(),
-                    },
-                    occurrence,
-                    term,
-                );
-                if !conservation_admits(&check) {
-                    return check;
-                }
-            }
-            match check_posting_uniqueness(&applications) {
-                Verdict::Established { .. } => {}
-                Verdict::Rejected { reason } => return Verdict::Rejected { reason },
-                Verdict::Refuted {
-                    kind,
-                    loc,
-                    violation,
-                } => {
-                    return Verdict::Refuted {
-                        kind,
-                        loc,
-                        violation,
+        if ledger.posting_inputs.get(id).is_some_and(|inputs| {
+            !self.posting_declaration_matches(origin, inputs, occurrence, term, source)
+        }) {
+            return missing;
+        }
+        let check = check_posting_term(
+            &TermPosting {
+                occurrence_id: evidence.occurrence_id,
+                term_id: evidence.term_id,
+                amount: quantity.clone(),
+            },
+            occurrence,
+            term,
+        );
+        if conservation_admits(&check) {
+            Verdict::Established { checked: Q::zero() }
+        } else {
+            check
+        }
+    }
+
+    /// Step the positions law's state for the accounts `event` reached, by the one record it
+    /// brought ([`PositionLaw`]); where the step does not decide the state, derive it.
+    fn settle_position_law(&mut self, event: &Event, cut: u64) {
+        use position_law::Brought;
+        let one = |origin: &String, account: &String| vec![(origin.clone(), account.clone())];
+        let (keys, brought): (Vec<(String, String)>, Brought<'_>) = match event {
+            Event::PositionEvidence {
+                origin,
+                account,
+                fact,
+            } => (
+                one(origin, account),
+                match fact {
+                    PositionFact::Posting {
+                        listing,
+                        posting_id,
+                        ..
+                    } => Brought::Posting(scoped_key(listing.id()), posting_id),
+                    PositionFact::PostingInputs { posting } => Brought::Inputs(&posting.posting_id),
+                    PositionFact::PostingCause {
+                        listing,
+                        posting_id,
+                        ..
+                    } => Brought::Cause(scoped_key(listing.id()), posting_id),
+                    PositionFact::Inventory { .. } | PositionFact::WholeInventory { .. } => {
+                        Brought::Inventory
                     }
+                    PositionFact::Attestation { listing, .. }
+                    | PositionFact::AbsentFromInventory { listing, .. } => {
+                        Brought::Attested(scoped_key(listing.id()))
+                    }
+                    PositionFact::Occurrence { .. }
+                    | PositionFact::PostingTerm { .. }
+                    | PositionFact::OccurrenceSource { .. } => Brought::Rest,
+                },
+            ),
+            Event::PositionAttested {
+                origin,
+                account,
+                listing,
+                ..
+            } => (
+                one(origin, account),
+                Brought::Attested(scoped_key(listing.id())),
+            ),
+            Event::OrderState {
+                origin,
+                account,
+                order_id,
+                ..
+            } => (one(origin, account), Brought::Order(order_id)),
+            Event::OrderSubmitted {
+                origin, account, ..
+            } => (one(origin, account), Brought::Submissions),
+            Event::AccountEvidence {
+                origin,
+                account,
+                fact,
+                ..
+            } => (
+                one(origin, account),
+                match fact {
+                    AccountFact::HeldOrder { .. } => Brought::Submissions,
+                    AccountFact::Recourse { .. }
+                    | AccountFact::PhysicalFill { .. }
+                    | AccountFact::WalletLeg { .. }
+                    | AccountFact::AttestationSource { .. }
+                    | AccountFact::OrderAddress { .. }
+                    | AccountFact::OccurrenceSource { .. }
+                    | AccountFact::Occurrence { .. }
+                    | AccountFact::PostingTerm { .. }
+                    | AccountFact::OrderCancellation { .. }
+                    | AccountFact::OrderPostingClosure { .. }
+                    | AccountFact::SettlementClaim(_)
+                    | AccountFact::PostingInputs { .. }
+                    | AccountFact::OrderFeeInputs(_)
+                    | AccountFact::PostingCause { .. }
+                    | AccountFact::ExecutionPosting { .. }
+                    | AccountFact::SeparateCommission { .. } => Brought::Rest,
+                },
+            ),
+            Event::BalanceAttested {
+                origin, account, ..
+            }
+            | Event::CashPosting {
+                origin, account, ..
+            }
+            | Event::AccountSourceServed {
+                origin, account, ..
+            }
+            | Event::Fill {
+                origin, account, ..
+            } => (one(origin, account), Brought::Rest),
+            Event::ClockReading { .. } | Event::WordStated { .. } => {
+                (self.account_positions.keys().cloned().collect(), Brought::Rest)
+            }
+            // A term declared may govern a posting already held to another.
+            Event::VenueTermDeclared(_) => {
+                for ledger in self.account_positions.values_mut() {
+                    ledger.law.stale = true;
+                }
+                (self.account_positions.keys().cloned().collect(), Brought::Rest)
+            }
+            // No record of an account's positions.
+            Event::ListingDeclared { .. }
+            | Event::AgreementTerms { .. }
+            | Event::AccountTerms { .. }
+            | Event::AccountLifecycle { .. }
+            | Event::BookSnapshot { .. }
+            | Event::BookUpdates { .. }
+            | Event::TradePrint { .. }
+            | Event::RfqSignal { .. }
+            | Event::Determination { .. }
+            | Event::SettlementFinalized { .. }
+            | Event::StreamTick { .. }
+            | Event::OfficialRelease { .. }
+            | Event::LifecycleSignal { .. }
+            | Event::SourceServed { .. }
+            | Event::SourceUnavailable { .. }
+            | Event::Maintenance { .. }
+            | Event::OrderDispatched { .. }
+            | Event::ForecastIssued { .. } => return,
+        };
+        for key in keys {
+            let Some(mut law) = self
+                .account_positions
+                .get_mut(&key)
+                .map(|ledger| std::mem::take(&mut ledger.law))
+            else {
+                continue;
+            };
+            let Some(ledger) = self.account_positions.get(&key) else {
+                continue;
+            };
+            let (origin, account) = (&key.0, &key.1);
+            let (custody, clock) = self.law_basis(origin);
+            let stepped = !law.stale
+                && law.custody == custody
+                && law.step(self, origin, account, ledger, &brought, cut, clock)
+                && law.current(ledger, custody, clock);
+            if !stepped {
+                let derived = law.derived.checked_add(1);
+                law = PositionLaw::derive(self, origin, account, ledger);
+                if let Some(derived) = derived {
+                    law.derived = derived;
                 }
             }
+            law.resettle(self, origin, ledger);
+            debug_assert!(
+                {
+                    let mut derived = PositionLaw::derive(self, origin, account, ledger);
+                    derived.resettle(self, origin, ledger);
+                    law.same(&derived)
+                },
+                "the positions law's stepped state is not the law over the ledger"
+            );
+            if let Some(ledger) = self.account_positions.get_mut(&key) {
+                ledger.law = law;
+            }
         }
-        Verdict::Established { checked: Q::zero() }
     }
 
     fn refresh_account_reserves(&mut self, origin: &str, account: &str) {
@@ -4586,9 +4657,158 @@ impl View {
         Ok(())
     }
 
+    /// Every stepped state of the conservation law, cash and positions, is the law over its
+    /// ledger ([`Self::check_cash_laws`], [`Self::check_position_laws`]), and every stepped
+    /// partition of cash by claim is the partition over its ledger ([`Self::check_claims`]).
+    pub fn check_laws(&self) -> Result<(), String> {
+        self.check_cash_laws()?;
+        self.check_position_laws()?;
+        self.check_claims()
+    }
+
+    /// Every cash ledger's stepped partition by settlement claim has read every record its
+    /// ledger holds and is [`AccountLedger::claim_cash`] over that ledger; the first that is
+    /// not, named.
+    pub fn check_claims(&self) -> Result<(), String> {
+        for ledger in self.accounts.values() {
+            let name = || {
+                format!(
+                    "{} {}",
+                    ledger.origin,
+                    String::from_utf8_lossy(ledger.asset.id().code())
+                )
+            };
+            if !ledger.claims.current(ledger) {
+                return Err(format!("{}: the stepped claims are behind their ledger", name()));
+            }
+            let over = ledger.claim_cash();
+            let same = match (ledger.claims.groups(), &over) {
+                (Some(stepped), Ok(over)) => stepped == over,
+                (None, Err(_)) => true,
+                (Some(_), Err(_)) | (None, Ok(_)) => false,
+            };
+            if !same {
+                return Err(format!(
+                    "{}: the stepped claims are not the partition over the ledger",
+                    name()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Step the partition by claim of the ledger `event` reached, by the one record it brought
+    /// ([`Claims`]); where a posting was restated or withdrawn, or the step left a record
+    /// unread, derive it.
+    fn settle_claims(&mut self, event: &Event, reconciled: &[(String, bool)]) {
+        use claims::Brought;
+        let (origin, account, asset, brought) = match event {
+            Event::CashPosting {
+                origin,
+                account,
+                asset,
+                posting_id,
+                ..
+            } => (origin, account, asset, Brought::Posting(posting_id)),
+            Event::Fill {
+                origin,
+                account,
+                asset,
+                trade_id,
+                ..
+            } => (origin, account, asset, Brought::Fill(trade_id)),
+            Event::AccountEvidence {
+                origin,
+                account,
+                asset,
+                fact,
+            } => (
+                origin,
+                account,
+                asset,
+                match fact {
+                    AccountFact::PostingInputs { posting } => Brought::Posting(&posting.posting_id),
+                    AccountFact::OrderFeeInputs(inputs) => Brought::Posting(&inputs.posting_id),
+                    AccountFact::ExecutionPosting { posting_id, .. }
+                    | AccountFact::PostingCause { posting_id, .. } => Brought::Posting(posting_id),
+                    AccountFact::SeparateCommission {
+                        trade_id,
+                        posting_id,
+                    } => Brought::Commission {
+                        trade: trade_id,
+                        posting: posting_id,
+                    },
+                    AccountFact::SettlementClaim(claim) => Brought::Posting(&claim.posting_id),
+                    AccountFact::HeldOrder { .. }
+                    | AccountFact::Recourse { .. }
+                    | AccountFact::PhysicalFill { .. }
+                    | AccountFact::WalletLeg { .. }
+                    | AccountFact::AttestationSource { .. }
+                    | AccountFact::OrderAddress { .. }
+                    | AccountFact::OccurrenceSource { .. }
+                    | AccountFact::Occurrence { .. }
+                    | AccountFact::PostingTerm { .. }
+                    | AccountFact::OrderCancellation { .. }
+                    | AccountFact::OrderPostingClosure { .. } => Brought::Rest,
+                },
+            ),
+            // No record a posting's claim is read from.
+            Event::BalanceAttested { .. }
+            | Event::PositionAttested { .. }
+            | Event::PositionEvidence { .. }
+            | Event::AccountSourceServed { .. }
+            | Event::OrderState { .. }
+            | Event::OrderSubmitted { .. }
+            | Event::ClockReading { .. }
+            | Event::WordStated { .. }
+            | Event::ListingDeclared { .. }
+            | Event::AgreementTerms { .. }
+            | Event::AccountTerms { .. }
+            | Event::AccountLifecycle { .. }
+            | Event::VenueTermDeclared(_)
+            | Event::BookSnapshot { .. }
+            | Event::BookUpdates { .. }
+            | Event::TradePrint { .. }
+            | Event::RfqSignal { .. }
+            | Event::Determination { .. }
+            | Event::SettlementFinalized { .. }
+            | Event::StreamTick { .. }
+            | Event::OfficialRelease { .. }
+            | Event::LifecycleSignal { .. }
+            | Event::SourceServed { .. }
+            | Event::SourceUnavailable { .. }
+            | Event::Maintenance { .. }
+            | Event::OrderDispatched { .. }
+            | Event::ForecastIssued { .. } => return,
+        };
+        let key = (origin.clone(), account.clone(), scoped_key(asset.id()));
+        let Some(ledger) = self.accounts.get_mut(&key) else {
+            return;
+        };
+        let mut claims = std::mem::take(&mut ledger.claims);
+        claims.step(ledger, &brought);
+        claims.reconcile(ledger, reconciled);
+        if !claims.current(ledger) {
+            let derived = claims.derived.checked_add(1);
+            claims = Claims::derive(ledger);
+            if let Some(derived) = derived {
+                claims.derived = derived;
+            }
+        }
+        debug_assert!(
+            match (claims.groups(), ledger.claim_cash()) {
+                (Some(stepped), Ok(over)) => *stepped == over,
+                (None, Err(_)) => true,
+                (Some(_), Err(_)) | (None, Ok(_)) => false,
+            },
+            "the stepped claims are not the partition over the ledger"
+        );
+        ledger.claims = claims;
+    }
+
     /// Step the law's state for the ledgers `event` reached, by the one record it brought
     /// (`state::law`); where the step does not decide the state, derive it.
-    fn settle_cash_law(&mut self, event: &Event, cut: u64) {
+    fn settle_cash_law(&mut self, event: &Event, cut: u64, reconciled: &[(String, bool)]) {
         enum Brought<'a> {
             Statement,
             Posting(&'a str),
@@ -4743,13 +4963,23 @@ impl View {
             let (custody, clock) = self.law_basis(&ledger.origin);
             let stepped = !law.stale
                 && law.custody == custody
-                && match brought {
-                    Brought::Statement => law.statement_received(ledger, cut),
-                    Brought::Posting(id) => law.posting_received(self, ledger, id, clock),
-                    Brought::Link(id) => law.posting_linked(self, ledger, id, clock),
-                    Brought::Order(order) => law.order_stated(self, ledger, order),
-                    Brought::Submissions => law.submissions_changed(self, ledger),
-                    Brought::Rest => true,
+                && if !reconciled.is_empty() {
+                    reconciled
+                        .iter()
+                        .filter(|(_, is_new)| *is_new)
+                        .all(|(id, _)| law.posting_received(self, ledger, id, clock))
+                        && reconciled
+                            .iter()
+                            .all(|(id, _)| law.posting_linked(self, ledger, id, clock))
+                } else {
+                    match brought {
+                        Brought::Statement => law.statement_received(ledger, cut),
+                        Brought::Posting(id) => law.posting_received(self, ledger, id, clock),
+                        Brought::Link(id) => law.posting_linked(self, ledger, id, clock),
+                        Brought::Order(order) => law.order_stated(self, ledger, order),
+                        Brought::Submissions => law.submissions_changed(self, ledger),
+                        Brought::Rest => true,
+                    }
                 }
                 && law.current(ledger, custody, clock);
             if !stepped {
@@ -8292,10 +8522,10 @@ crate::encoding::record!(OrderRecord { order_id, client_order_id, listing, side,
 crate::encoding::record!(SettlementClaimRecord { occurrence_id, record_id, posting_id, listing, before_quantity, after_quantity, yes_payout, no_payout, resolution_side, effective_at, stated_cash_amount, received_cut, bound_yes_claim, bound_no_claim, applied_cash });
 crate::encoding::record!(OrderCancellationRecord { order_id, client_order_id, canceled_quantity, effective_at, source, received_cut });
 crate::encoding::record!(PositionLedger { listing, postings, received, attestation });
-crate::encoding::record!(AccountPositions { positions, inventory, inventory_cut, snapshots, latest_posting_cut, last_quantity_change, execution_span, conflicts, posting_terms, occurrences, occurrence_sources, posting_inputs, evidence_cut, published_posting_terms });
+crate::encoding::record!(AccountPositions { positions, inventory, inventory_cut, snapshots, latest_posting_cut, last_quantity_change, execution_span, conflicts, posting_terms, occurrences, occurrence_sources, posting_inputs, evidence_cut, published_posting_terms, postings_held, attestations_held, law });
 crate::encoding::record!(PostingEvidence { occurrence_id, term_id, order_id });
-crate::encoding::record!(AccountLedger { origin, account, asset, postings, fills, orders, order_cancellations, attested_total_cash, last_total_change, attested_available, attested_hold, attested_net_liquidation, attested_cut, attested_stamp, available_cut, available_stamp, hold_cut, hold_stamp, net_liquidation_cut, net_liquidation_stamp, attestation_sources, cash_attestations, conflicts, posting_terms, occurrences, occurrence_sources, posting_inputs, evidence_cut, published_posting_terms, settlement_claims, order_fee_inputs, execution_postings, separate_commissions, physical_fills, wallet_legs, recourse, law });
-crate::encoding::record!(CashLaw { seen, stale, custody, clock, clock_read, orders, own, received, first, opening, after, through, explained, stopped, derived });
+crate::encoding::record!(AccountLedger { origin, account, asset, postings, fills, orders, order_cancellations, attested_total_cash, last_total_change, attested_available, attested_hold, attested_net_liquidation, attested_cut, attested_stamp, available_cut, available_stamp, hold_cut, hold_stamp, net_liquidation_cut, net_liquidation_stamp, attestation_sources, cash_attestations, conflicts, posting_terms, occurrences, occurrence_sources, posting_inputs, evidence_cut, published_posting_terms, settlement_claims, order_fee_inputs, execution_postings, separate_commissions, physical_fills, wallet_legs, recourse, law, claims });
+crate::encoding::record!(CashLaw { seen, stale, custody, clock, clock_read, orders, own, received, first, opening, after, through, explained, stopped, last, figure, never, derived });
 crate::encoding::record!(ClockBound { custody_wall_ns, bound_ns });
 crate::encoding::record!(SourceRevision { version, version_tag, published_at, effective_at, observed_at, observed_cut, record, supersedes, content_type, body, body_len, body_stored });
 crate::encoding::record!(NormativeConflict { source, competing, detected_cut });

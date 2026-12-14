@@ -98,15 +98,24 @@ fn state(view: &View, ledger: &AccountLedger) -> (Value, Value) {
         Some(cause) => step(ledger, &cause),
         None => (Value::Null, Value::Null),
     };
-    (
-        json!({
-            "fundable": fundable,
-            "conservation": conservation,
-            "funding": funding,
-            "cause": cause,
-        }),
-        json!({ "funding": figure, "cause": detail }),
-    )
+    let never_cash: Vec<u64> = ledger.law.never.iter().copied().collect();
+    let never_positions: Vec<u64> = match view.account_positions(origin, account) {
+        Some(positions) => positions.law.never.iter().copied().collect(),
+        None => Vec::new(),
+    };
+    let mut state = json!({
+        "fundable": fundable,
+        "conservation": conservation,
+        "funding": funding,
+        "cause": cause,
+    });
+    if !never_cash.is_empty() || !never_positions.is_empty() {
+        state["never_explained"] = json!({
+            "cash": never_cash,
+            "positions": never_positions,
+        });
+    }
+    (state, json!({ "funding": figure, "cause": detail }))
 }
 
 /// Where the law stops, and the figures it compared there.

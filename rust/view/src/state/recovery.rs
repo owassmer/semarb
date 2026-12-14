@@ -996,7 +996,16 @@ impl View {
             {
                 continue;
             }
-            let groups = ledger.claim_cash();
+            // The partition the fold keeps stepped; where a record it has not read has arrived,
+            // the partition over the ledger.
+            let over = (!ledger.claims.current(ledger)).then(|| ledger.claim_cash());
+            let groups: Option<&BTreeMap<Key, ClaimCash>> = if ledger.claims.current(ledger) {
+                ledger.claims.groups()
+            } else if let Some(Ok(groups)) = &over {
+                Some(groups)
+            } else {
+                None
+            };
             for (i, r) in self
                 .recoveries
                 .history
@@ -1010,7 +1019,7 @@ impl View {
                         .any(|key| self.recoveries.contradicted.contains(key))
                     || (!r.cash.trades.is_empty()
                         && (!ledger.discharged_units(&r.cash)
-                            || !matches!(&groups, Ok(g) if g.get(&r.listing)==Some(&r.cash))
+                            || groups.is_none_or(|g| g.get(&r.listing) != Some(&r.cash))
                             || self
                                 .account_positions(origin, account)
                                 .is_none_or(|inventory| {
@@ -1066,10 +1075,25 @@ impl View {
                     new.push(r);
                 }
             }
-            if let Ok(groups) = groups {
-                for (listing, cash) in groups {
+            if let Some(groups) = groups {
+                // A claim closes only while the desk holds a reserve for each of its orders
+                // (`closed_group`), so the claims read are those of the listings the account's
+                // outstanding reserves are on, not every claim the account ever had.
+                let listings: BTreeSet<Key> = self
+                    .open_reserves
+                    .keys()
+                    .chain(self.committed_filled_loss.keys())
+                    .filter(|key| key.0 == origin && key.1 == account)
+                    .filter_map(|key| ledger.orders.get(self.posting_order(key)?))
+                    .map(|order| scoped_key(order.listing.id()))
+                    .collect();
+                for listing in listings {
+                    let Some(cash) = groups.get(&listing) else {
+                        continue;
+                    };
                     let ids = cash.orders.keys().cloned().collect();
-                    if let Some(r) = self.closed_group(ledger, &listing, cash, cut, &ids, &coverage)
+                    if let Some(r) =
+                        self.closed_group(ledger, &listing, cash.clone(), cut, &ids, &coverage)
                     {
                         new.push(r);
                     }

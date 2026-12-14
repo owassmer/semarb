@@ -124,7 +124,7 @@ fn fold(records: &[Envelope]) -> Fold {
     for envelope in records {
         let _ = fold.take(envelope);
         // The law's stepped state is the law over each ledger, after every record.
-        if let Err(behind) = fold.view().check_cash_laws() {
+        if let Err(behind) = fold.view().check_laws() {
             panic!("at record {}: {behind}", envelope.seq.0);
         }
     }

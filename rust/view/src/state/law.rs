@@ -80,9 +80,28 @@ pub struct CashLaw {
     /// The first statement since the last explained one that the postings do not explain: the
     /// account is pending from there until a later statement is explained.
     pub(super) stopped: Option<u64>,
+    /// The last statement after the opening the walk read.
+    pub(super) last: Option<u64>,
+    /// The total the venue states now, where the postings received before it did not explain it
+    /// when it was first stated: it stands until the venue states another.
+    pub(super) figure: Option<CashFigure>,
+    /// Every total stated after the opening that the postings never explained while it stood:
+    /// the cut each was first stated at. A later explained total re-establishes the account;
+    /// these stay named.
+    pub never: BTreeSet<u64>,
     /// How many times the fold derived this state over the ledger because a step did not
     /// decide it. Its growth against the account's records is the law's cost.
     pub derived: u64,
+}
+
+/// A total the postings received before it did not explain: where it began to stand, the
+/// statement before it, the total, and that total less what the postings gave.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CashFigure {
+    pub start: u64,
+    pub back_to: u64,
+    pub total: Q,
+    pub short: Q,
 }
 
 fn stated(cut: u64, ledger: &AccountLedger) -> Option<Stated<'_>> {
@@ -120,6 +139,8 @@ impl CashLaw {
             && self.through == other.through
             && self.explained == other.explained
             && self.stopped == other.stopped
+            && self.figure == other.figure
+            && self.never == other.never
     }
 
     fn desk(&mut self, view: &View, ledger: &AccountLedger, id: &str) -> bool {
@@ -263,16 +284,33 @@ impl CashLaw {
     /// statement is explained: one that arrives ahead of the posting it reflects, or behind one
     /// it does not, is followed by one that reflects exactly what was received before it.
     fn walk(&mut self, ledger: &AccountLedger, cut: u64) -> bool {
+        let back_to = match (self.last, self.opening) {
+            (Some(last), _) => last,
+            (None, Some(opening)) => opening,
+            (None, None) => cut,
+        };
+        self.last = Some(cut);
         let (Some(previous), Some(later)) =
-            (self.explained.as_ref(), ledger.cash_attestations.get(&cut))
+            (self.explained.clone(), ledger.cash_attestations.get(&cut))
         else {
             self.stopped = Some(cut);
             return false;
         };
-        let mut state = explained_from(previous);
+        // The total that stood until now, if the venue now states another: explained at some
+        // point while it stood, or never.
+        if let Some(figure) = self.figure.take() {
+            if figure.total == later.total_cash {
+                self.figure = Some(figure);
+            } else if !self.explained_while_standing(ledger, &figure, cut) {
+                self.never.insert(figure.start);
+            }
+        }
+        let mut state = explained_from(&previous);
+        let mut expected = previous;
         for (_, id) in self.between(cut) {
             if let Some(posting) = ledger.postings.get(id) {
                 state = explained_posting(&state, &posting.amount);
+                expected = expected.add(&posting.amount);
             }
         }
         if conservation_admits(&explained_statement(
@@ -283,13 +321,52 @@ impl CashLaw {
             self.explained = Some(later.total_cash.clone());
             self.through = Some(cut);
             self.stopped = None;
+            self.figure = None;
             true
         } else {
             if self.stopped.is_none() {
                 self.stopped = Some(cut);
             }
+            if self.figure.is_none() {
+                self.figure = Some(CashFigure {
+                    start: cut,
+                    back_to,
+                    total: later.total_cash.clone(),
+                    short: later.total_cash.sub(&expected),
+                });
+            }
             false
         }
+    }
+
+    /// Whether `figure` was, at some point between the statement before it and `until`, the
+    /// last explained total plus the postings received by then: after it began to stand (it was
+    /// stated ahead of a posting it reflects) or before (it was stated behind one).
+    fn explained_while_standing(&self, ledger: &AccountLedger, figure: &CashFigure, until: u64) -> bool {
+        let start = (figure.start, String::new());
+        let mut ahead = figure.short.clone();
+        for (_, id) in self.after.range(start.clone()..(until, String::new())) {
+            if let Some(posting) = ledger.postings.get(id) {
+                ahead = ahead.sub(&posting.amount);
+                if ahead.is_zero() {
+                    return true;
+                }
+            }
+        }
+        let from = match self.through {
+            Some(through) if through > figure.back_to => through,
+            Some(_) | None => figure.back_to,
+        };
+        let mut behind = figure.short.clone();
+        for (_, id) in self.after.range((from, String::new())..start).rev() {
+            if let Some(posting) = ledger.postings.get(id) {
+                behind = behind.add(&posting.amount);
+                if behind.is_zero() {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// A statement of total cash received at `cut`, later than every record the state has read.
@@ -572,3 +649,4 @@ impl CashLaw {
 }
 
 crate::encoding::record!(Seen { postings, statements, fee_inputs, posting_inputs, posting_terms, execution_postings });
+crate::encoding::record!(CashFigure { start, back_to, total, short });
