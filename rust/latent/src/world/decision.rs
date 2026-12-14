@@ -101,8 +101,11 @@ impl PolicyRows<'_> {
                 .and_then(|r| r.get(j))
                 .ok_or("outcome not in support")?;
             let next = model.actions[a].outcomes[j].next_state;
-            // The selector still uses the exact lower and upper bounds. This
-            // loss uses the midpoint only after projection; no cash is predicted.
+            // `g` encloses one exact log-gain: a logarithm of a rational is irrational, so the
+            // exact core states it as [lower, upper] at the series order `terms` the caller
+            // binds. Its centre is the midpoint of that ball around one number, within half its
+            // width of it, not an average of two prices or two outcomes. The selector keeps both
+            // bounds; only this loss takes the centre, and no cash is predicted.
             let center = g.lower.add(&g.upper).over(
                 Sign::Pos,
                 &exact::num::PosQ::whole(exact::num::PosMag::from_u64(2).expect("positive two")),
