@@ -360,9 +360,12 @@ impl Desk {
                     payload,
                     ..
                 } => {
-                    (origin == "issuer" && channel == "http/governing")
-                        || origin == "governing-document"
-                        || publication::broadcast(origin, channel, *kind, payload)
+                    // A declaration binds how its origin's later frames are read and states the
+                    // terms this projection keeps, so it is read whether or not it is public.
+                    channel != intake::DECLARATIONS
+                        && ((origin == "issuer" && channel == "http/governing")
+                            || origin == "governing-document"
+                            || publication::broadcast(origin, channel, *kind, payload))
                 }
                 Record::Frame { .. }
                 | Record::Began { .. }
@@ -477,7 +480,7 @@ fn is_venue_term_or_doc_frame(record: &Record) -> bool {
             direction: Direction::In,
             kind,
             ..
-        } if (*kind == 200 && channel == "venue/terms") || origin == "governing-document"
+        } if (*kind == 200 && channel == intake::DECLARATIONS) || origin == "governing-document"
     )
 }
 

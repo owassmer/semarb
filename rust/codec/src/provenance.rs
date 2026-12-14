@@ -65,6 +65,69 @@ fn issuer_citation(c: &view::TermCitation) -> bool {
             .is_some_and(|s| s.as_bytes() == c.version.digest.lower_hex())
 }
 
+/// Whether a term's citations make it public: it cites something, and only documents of the
+/// issuers' archives ([`issuer_citation`]).
+fn public_provenance(provenance: &[view::TermCitation]) -> bool {
+    !provenance.is_empty() && provenance.iter().all(issuer_citation)
+}
+
+/// Whether a declaration is public, as the public bundle records one: every term it states is
+/// public by its citations. A declaration that states no term binds readers only and is public.
+pub(crate) fn public_declaration(events: &[Event]) -> bool {
+    for event in events {
+        let Event::VenueTermDeclared(term) = event else {
+            return false;
+        };
+        if !public_provenance(&term.provenance) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The digests of the documents of the issuers' archives these terms cite: public documents,
+/// whichever term cites them.
+pub(crate) fn archive_citations(events: &[Event]) -> std::collections::BTreeSet<Vec<u8>> {
+    let mut out = std::collections::BTreeSet::new();
+    for event in events {
+        let Event::VenueTermDeclared(term) = event else {
+            continue;
+        };
+        for citation in &term.provenance {
+            if issuer_citation(citation) {
+                out.insert(citation.version.digest.bytes().to_vec());
+            }
+        }
+    }
+    out
+}
+
+/// Whether bytes are a manifest of the issuers' archives: a document that lists archived
+/// documents, every one a file named by its own SHA-256 digest, as the archives keep issuer
+/// documents. Such a manifest states where public documents were fetched, and nothing of any
+/// account's.
+pub(crate) fn archive_manifest(payload: &[u8]) -> bool {
+    let Ok(doc) = serde_json::from_slice::<serde_json::Value>(payload) else {
+        return false;
+    };
+    let Some(documents) = doc.get("documents").and_then(serde_json::Value::as_array) else {
+        return false;
+    };
+    !documents.is_empty()
+        && documents.iter().all(|document| {
+            let file = document.get("file").and_then(serde_json::Value::as_str);
+            let digest = document.get("sha256").and_then(serde_json::Value::as_str);
+            let (Some(file), Some(digest)) = (file, digest) else {
+                return false;
+            };
+            let mut path = Path::new(file).components();
+            let (Some(std::path::Component::Normal(name)), None) = (path.next(), path.next()) else {
+                return false;
+            };
+            Path::new(name).file_stem().and_then(|stem| stem.to_str()) == Some(digest)
+        })
+}
+
 /// Select keeper evidence only for the corresponding private account feeds.
 pub fn load_scoped_bundle(
     dir: &Path,
@@ -141,8 +204,7 @@ fn scoped_bundle(
                     let Event::VenueTermDeclared(t) = e else {
                         unreachable!("validated declarations")
                     };
-                    (!t.provenance.is_empty() && t.provenance.iter().all(issuer_citation))
-                        .then_some(t.id.as_str())
+                    public_provenance(&t.provenance).then_some(t.id.as_str())
                 })
                 .collect::<std::collections::BTreeSet<_>>();
             if permitted.len() != events.len() {
@@ -202,47 +264,6 @@ fn scoped_bundle(
         });
     }
     Ok(bundle)
-}
-
-/// Whether a frame's bytes are a document of this build's public bundle, as that frame of it:
-/// the build's own declarations (compiled in, [`crate::codecs::SOURCES`]) with every document
-/// they cite publicly, read from the evidence beside a located `rows/sources` and held to the
-/// digest each citation states, and the build's archive manifest. Never inferred from the
-/// channel's name, an empty account, or a digest on the tape being read. A cited document that
-/// cannot be read is a refusal, never a frame that is not public.
-pub fn is_public_source(origin: &str, channel: &str, bytes: &[u8]) -> Result<bool, DecodeError> {
-    type Digests =
-        std::collections::BTreeMap<(String, String), std::collections::BTreeSet<Vec<u8>>>;
-    static APPROVED: std::sync::OnceLock<Result<Digests, DecodeError>> = std::sync::OnceLock::new();
-    let approved = APPROVED
-        .get_or_init(|| {
-            let dir = crate::terms::locate_sources_dir().ok_or_else(|| {
-                DecodeError::new(
-                    "source-bundle",
-                    "venue/terms",
-                    "no rows/sources with its evidence beside it to read this build's cited documents from",
-                )
-            })?;
-            let declarations = crate::codecs::SOURCES
-                .iter()
-                .map(|(name, payload)| ((*name).to_owned(), payload.to_vec()))
-                .collect();
-            let manifest = Some(crate::codecs::ARCHIVE_MANIFEST.to_vec());
-            let bundle = scoped_bundle(declarations, &dir, manifest, |_| false)?;
-            let mut digests = Digests::new();
-            for f in bundle.frames {
-                digests
-                    .entry((f.origin, f.channel))
-                    .or_default()
-                    .insert(view::source::sha256_digest(&f.payload).bytes().to_vec());
-            }
-            Ok(digests)
-        })
-        .as_ref()
-        .map_err(Clone::clone)?;
-    Ok(approved
-        .get(&(origin.to_owned(), channel.to_owned()))
-        .is_some_and(|hashes| hashes.contains(view::source::sha256_digest(bytes).bytes())))
 }
 
 #[cfg(test)]
@@ -332,15 +353,19 @@ mod tests {
             .frames
             .iter()
             .any(|f| f.channel == key && f.payload == fixture));
-        assert!(!is_public_source(DOCUMENT_ORIGIN, key, fixture).expect("bundle"));
-        assert!(!is_public_source(DOCUMENT_ORIGIN, "forecastex_rulebook_pdf", fixture)
-            .expect("bundle"));
-        assert!(!is_public_source(
+        // An account's document is not public, whatever channel names it, and neither is a
+        // declaration carrying a term that cites one.
+        let codecs = crate::declared().unwrap();
+        let public_frame = |origin: &str, channel: &str, payload: &[u8]| {
+            codecs.broadcast(origin, channel, 200, payload).expect("stated")
+        };
+        assert!(!public_frame(DOCUMENT_ORIGIN, key, fixture));
+        assert!(!public_frame(DOCUMENT_ORIGIN, "forecastex_rulebook_pdf", fixture));
+        assert!(!public_frame(
             "coinbase",
-            "venue/terms",
+            crate::DECLARATIONS,
             include_bytes!("../../../rows/sources/coinbase.json")
-        )
-        .expect("bundle"));
+        ));
         assert!(public
             .frames
             .iter()
@@ -349,10 +374,15 @@ mod tests {
             .frames
             .iter()
             .any(|f| f.origin == "coinbase" && f.channel == "venue/terms"));
-        // The bundle read from the checkout is the one this build compiled in.
+        // Every frame of the public bundle is public by what it is: a declaration of public terms,
+        // a document such a term cites, the archives' manifest.
         for frame in public.frames {
-            assert!(is_public_source(&frame.origin, &frame.channel, &frame.payload)
-                .expect("bundle"));
+            assert!(
+                public_frame(&frame.origin, &frame.channel, &frame.payload),
+                "{} {}",
+                frame.origin,
+                frame.channel
+            );
             assert!(!frame
                 .payload
                 .windows(key.len())

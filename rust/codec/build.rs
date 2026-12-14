@@ -1879,10 +1879,8 @@ fn main() -> Result<(), String> {
     let out_dir = PathBuf::from(var("OUT_DIR")?);
     let out = out_dir.join("messages.rs");
     std::fs::write(&out, written).map_err(|e| format!("{}: {e}", out.display()))?;
-    // This build's declarations and the archive manifest beside the documents they cite, in the
-    // binary, so that what the build states is the same wherever it runs and its digest covers it.
-    let manifest = dir.join("../evidence/sources/manifest.json");
-    println!("cargo:rerun-if-changed={}", manifest.display());
+    // This build's declarations, in the binary, so that what the build states is the same wherever
+    // it runs and its digest covers it.
     let mut embedded = String::from(
         "// Written by build.rs: rows/sources as this build read it. Not edited.\n\
          pub(crate) const SOURCES: &[(&str, &[u8])] = &[\n",
@@ -1893,12 +1891,6 @@ fn main() -> Result<(), String> {
         let _ = writeln!(embedded, "    ({}, include_bytes!({})),", lit(name), lit(file));
     }
     embedded.push_str("];\n");
-    let manifest = manifest.canonicalize().map_err(|e| format!("{}: {e}", manifest.display()))?;
-    let _ = writeln!(
-        embedded,
-        "pub(crate) const ARCHIVE_MANIFEST: &[u8] = include_bytes!({});",
-        lit(&manifest.display().to_string())
-    );
     let out = out_dir.join("sources.rs");
     std::fs::write(&out, embedded).map_err(|e| format!("{}: {e}", out.display()))
 }

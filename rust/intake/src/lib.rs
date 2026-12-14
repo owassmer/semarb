@@ -20,7 +20,7 @@ pub mod wallets;
 pub mod transport;
 
 pub use codec::delivery::{ReportablePrint, TradeDelivery};
-pub use codec::{declared as declared_codecs, Codecs};
+pub use codec::{declared as declared_codecs, Codecs, DECLARATIONS};
 pub use codec::order_wire;
 pub use codec::provenance;
 pub use codec::terms;

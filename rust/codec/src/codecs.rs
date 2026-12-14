@@ -45,9 +45,6 @@ mod embedded {
 /// This build's declarations (`rows/sources`), by file name, compiled in.
 pub(crate) use embedded::SOURCES;
 
-/// The archive manifest beside the documents this build's declarations cite, compiled in.
-pub(crate) use embedded::ARCHIVE_MANIFEST;
-
 /// A record a recorder writes about its own run, under its own origin. `intake::Fold` reads
 /// these itself; none of them is a venue's or a publisher's statement, so the codec draws no
 /// domain event from one.
@@ -331,8 +328,8 @@ struct Public {
     #[serde(default)]
     envelopes: BTreeMap<String, Envelope>,
     /// Channels that carry documents recorded with a source bundle. A frame of one is public
-    /// when its bytes are a document of this build's public bundle, by digest
-    /// ([`provenance::is_public_source`]).
+    /// when a term the run has taken cites its bytes in the issuers' archives
+    /// ([`Codecs::declare`]), or when it is the archives' own manifest.
     #[serde(default)]
     bundle: BTreeSet<String>,
 }
@@ -405,22 +402,25 @@ impl<'de> Visitor<'de> for &JsonEnvelope {
 }
 
 impl Public {
-    /// Whether a frame bound by `grammar` is one this declaration states public.
+    /// Whether a frame bound by `grammar` is one this declaration states public; a document of a
+    /// source bundle is where its digest is one of `cited`, or where it is the manifest of the
+    /// issuers' archives ([`provenance::archive_manifest`]).
     fn admits(
         &self,
-        origin: &str,
-        channel: &str,
+        cited: &BTreeSet<Vec<u8>>,
         grammar: &str,
         kind: u16,
         payload: &[u8],
-    ) -> Result<bool, DecodeError> {
+    ) -> bool {
         if self.bundle.contains(grammar) {
-            return bundled(origin, channel, kind, payload);
+            return kind == 200
+                && (cited.contains(view::source::sha256_digest(payload).bytes())
+                    || provenance::archive_manifest(payload));
         }
         let Some(envelope) = self.envelopes.get(grammar) else {
-            return Ok(self.frames.contains(grammar));
+            return self.frames.contains(grammar);
         };
-        Ok(match kind {
+        match kind {
             1 => envelope.json.as_ref().is_some_and(|rule| {
                 let mut decoder = serde_json::Deserializer::from_slice(payload);
                 matches!(decoder.deserialize_map(rule), Ok(true)) && decoder.end().is_ok()
@@ -435,13 +435,8 @@ impl Public {
                     && payload.len() >= 8 + usize::from(field(0))
             }),
             _ => false,
-        })
+        }
     }
-}
-
-/// Whether a frame is a document of this build's public source bundle, as it was served.
-fn bundled(origin: &str, channel: &str, kind: u16, payload: &[u8]) -> Result<bool, DecodeError> {
-    Ok(kind == 200 && provenance::is_public_source(origin, channel, payload)?)
 }
 
 /// The readers one declaration binds for its origin.
@@ -510,6 +505,9 @@ pub struct StatedBy {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Codecs {
     origins: BTreeMap<String, Readers>,
+    /// The digests of the documents in the issuers' archives that a term the set has taken
+    /// cites: public documents, whichever term cites them.
+    cited: BTreeSet<Vec<u8>>,
 }
 
 impl Codecs {
@@ -551,7 +549,7 @@ impl Codecs {
     /// what is public; a run recorded before declarations did is read by what this build's
     /// declaration of the same origin states for the same channel grammar. A frame of an origin
     /// or channel no declaration binds is not public. A declaration itself, under any origin, is
-    /// public when it is one of this build's public bundle.
+    /// public as [`Self::public_declaration`] judges it.
     pub fn broadcast(
         &self,
         origin: &str,
@@ -560,7 +558,7 @@ impl Codecs {
         payload: &[u8],
     ) -> Result<bool, DecodeError> {
         if channel == DECLARATIONS {
-            return bundled(origin, channel, kind, payload);
+            return Ok(Self::public_declaration(kind, payload));
         }
         let Some(readers) = self.origins.get(origin) else {
             return Ok(false);
@@ -568,16 +566,15 @@ impl Codecs {
         let Ok((grammar, _, _)) = readers.binding(channel) else {
             return Ok(false);
         };
-        self.admitted(origin, channel, grammar, kind, payload)
+        self.admitted(origin, grammar, kind, payload)
     }
 
-    /// Whether a frame of `origin` on `channel`, which `grammar` binds, is one its run's
-    /// declaration states public; a run recorded before declarations stated it is judged by what
-    /// this build's declaration of the same origin states for the same grammar.
+    /// Whether a frame of `origin` on a channel `grammar` binds is one its run's declaration
+    /// states public; a run recorded before declarations stated it is judged by what this build's
+    /// declaration of the same origin states for the same grammar.
     pub fn admitted(
         &self,
         origin: &str,
-        channel: &str,
         grammar: &str,
         kind: u16,
         payload: &[u8],
@@ -587,13 +584,26 @@ impl Codecs {
             .get(origin)
             .and_then(|readers| readers.public.as_ref())
         {
-            return public.admits(origin, channel, grammar, kind, payload);
+            return Ok(public.admits(&self.cited, grammar, kind, payload));
         }
         let build = declared()?;
         match build.origins.get(origin).and_then(|stated| stated.public.as_ref()) {
-            Some(public) => public.admits(origin, channel, grammar, kind, payload),
+            Some(public) => Ok(public.admits(&self.cited, grammar, kind, payload)),
             None => Ok(false),
         }
+    }
+
+    /// Whether a declaration is public, as the public bundle records one: this build reads it,
+    /// and every term it states cites something, and only documents of the issuers' archives
+    /// ([`provenance::public_declaration`]). A declaration that states only readers is public; one
+    /// this build cannot read is not. A declaration an earlier release recorded is read in this
+    /// build's grammar first ([`crate::SessionDecoder::statement`]).
+    pub fn public_declaration(kind: u16, payload: &[u8]) -> bool {
+        kind == 200
+            && match terms::decode_venue_terms(payload) {
+                Ok(events) => provenance::public_declaration(&events),
+                Err(_) => false,
+            }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -605,13 +615,16 @@ impl Codecs {
         for (origin, readers) in &stated.origins {
             self.origins.insert(origin.clone(), readers.clone());
         }
+        self.cited.extend(stated.cited.iter().cloned());
     }
 
     /// Take the bindings of one declaration document. A document that states `readers` replaces
     /// its origin's bindings with them, an empty map leaving the origin with none. A document
     /// that states no `readers` says nothing about how its origin is read, so the bindings in
     /// force stand: that is every declaration recorded before declarations bound readers, and a
-    /// later document that only amends a term.
+    /// later document that only amends a term. The documents its terms cite in the issuers'
+    /// archives are public from then on; a document whose terms this build cannot read cites
+    /// none it can vouch for.
     pub fn declare(&mut self, payload: &[u8]) -> Result<(), DecodeError> {
         let err = |origin: &str, detail: String| DecodeError::new(origin, "venue/terms", detail);
         let doc: Value = serde_json::from_slice(payload)
@@ -631,6 +644,9 @@ impl Codecs {
                 self.origins.insert(origin.to_owned(), readers);
             }
             Some(other) => return Err(err(origin, format!("readers is not a map: {other}"))),
+        }
+        if let Ok(events) = terms::decode_venue_terms(payload) {
+            self.cited.extend(provenance::archive_citations(&events));
         }
         Ok(())
     }
@@ -1163,7 +1179,8 @@ mod tests {
         let mut again = Codecs::default();
         again.declare(&codecs.declaration("o").expect("bound")).expect("declared");
         assert_eq!(again, codecs);
-        // A declaration is public when it is one of this build's public bundle, and not otherwise.
+        // A declaration is public when this build reads it and every term it states cites only
+        // documents of the issuers' archives; bytes that do not read as one are not.
         assert!(!codecs.broadcast("o", DECLARATIONS, 200, b"{}").expect("stated"));
         // A channel stated public that binds no reader is a mistake in the declaration.
         assert!(Codecs::default()
@@ -1174,9 +1191,9 @@ mod tests {
             .is_err());
     }
 
-    /// A governing document is public exactly when its bytes are a document of the public
-    /// bundle, whatever channel names it; a crawled one is public because nothing signs the
-    /// request that fetched it.
+    /// A governing document of a source bundle is public exactly when a term the run has taken
+    /// cites its bytes in the issuers' archives, whatever channel names it; a crawled one is public
+    /// because nothing signs the request that fetched it.
     #[test]
     fn governing_documents_are_public_by_the_bundle_or_by_how_they_were_fetched() {
         let codecs = declared().expect("declarations");
@@ -1277,7 +1294,7 @@ view::encoded_record!(Envelope { json, sbe });
 view::encoded_record!(SbeEnvelope { schema, version, templates });
 view::encoded_record!(JsonEnvelope { tag, values, bodies, metadata, empty });
 view::encoded_record!(Readers { literal, grammars, public, relays });
-view::encoded_record!(Codecs { origins });
+view::encoded_record!(Codecs { origins, cited });
 
 /// A reader's byte form is its name ([`Reader::name`], read back by [`Reader::named`]), so the form
 /// does not depend on which readers this build compiles or declares: a name this build does not

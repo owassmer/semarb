@@ -245,7 +245,9 @@ impl SessionDecoder {
     /// What reads an inbound frame under the bindings in force for it: the binding its declaration
     /// states for its channel (none for a source declaration, which the declaration grammar reads,
     /// and none for a channel no declaration binds, which its decode refuses), and whether its venue
-    /// sends it alike to everyone who asks ([`Codecs::broadcast`]), judged through that binding.
+    /// sends it alike to everyone who asks ([`Codecs::broadcast`]), judged through that binding. A
+    /// declaration is judged as its recorder wrote it, read in this build's grammar
+    /// ([`Codecs::public_declaration`]); one that does not read so is not public.
     pub fn statement(
         &self,
         origin: &str,
@@ -254,12 +256,19 @@ impl SessionDecoder {
         payload: &[u8],
     ) -> Result<(Option<StatedBy>, bool), DecodeError> {
         if channel == DECLARATIONS {
-            return Ok((None, self.codecs.broadcast(origin, channel, kind, payload)?));
+            let public = match self.declarations_before {
+                Some(first) => match superseded::read_now(payload, first) {
+                    Ok(read) => Codecs::public_declaration(kind, &read),
+                    Err(_) => false,
+                },
+                None => Codecs::public_declaration(kind, payload),
+            };
+            return Ok((None, public));
         }
         let Ok((grammar, reader)) = self.codecs.binding(origin, channel) else {
             return Ok((None, false));
         };
-        let public = self.codecs.admitted(origin, channel, grammar, kind, payload)?;
+        let public = self.codecs.admitted(origin, grammar, kind, payload)?;
         Ok((
             Some(StatedBy {
                 origin: origin.to_owned(),
