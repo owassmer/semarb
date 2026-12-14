@@ -443,6 +443,38 @@ pub struct Session {
     run: Option<(u64, u64)>,
     closed_streams: std::collections::BTreeMap<String, std::collections::BTreeSet<u64>>,
     standing: Option<std::sync::Arc<Codecs>>,
+    /// The plane of the desk this session reads ([`Fold::for_plane`]).
+    plane: SessionPlane,
+}
+
+/// The plane a session reads: every receipt's, or one plane's (codec's declared planes). A venue
+/// frame the declarations place on another plane is not read, and its step only advances the cut.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SessionPlane {
+    #[default]
+    Every,
+    Custody,
+    Market,
+    Catalog,
+}
+
+impl SessionPlane {
+    fn of(plane: codec::Plane) -> Self {
+        match plane {
+            codec::Plane::Custody => SessionPlane::Custody,
+            codec::Plane::Market => SessionPlane::Market,
+            codec::Plane::Catalog => SessionPlane::Catalog,
+        }
+    }
+
+    fn plane(self) -> Option<codec::Plane> {
+        match self {
+            SessionPlane::Every => None,
+            SessionPlane::Custody => Some(codec::Plane::Custody),
+            SessionPlane::Market => Some(codec::Plane::Market),
+            SessionPlane::Catalog => Some(codec::Plane::Catalog),
+        }
+    }
 }
 
 /// Why a fold's carried state was not written ([`Fold::carried`], [`Fold::carried_with`]).
@@ -539,6 +571,19 @@ impl Session {
                 kind,
                 payload,
             } => {
+                // A session of one plane reads only its plane's frames: a venue's inbound frame
+                // the declarations place elsewhere is neither stated nor decoded, and its step only
+                // advances the cut. Capture's own records, outbound frames and any frame the
+                // router cannot place are read on every plane, so nothing is dropped unread.
+                let elsewhere = own.is_none()
+                    && *direction == Direction::In
+                    && self.plane.plane().is_some_and(|plane| {
+                        matches!(self.decoder.codecs().plane(origin, channel, payload), Ok(place) if !place.has(plane))
+                    });
+                if elsewhere {
+                    made.keeper = self.decoder.keeper_deliveries();
+                    return made;
+                }
                 if *direction == Direction::In {
                     made.stated = self.decoder.statement(origin, channel, *kind, payload);
                 }
@@ -1091,6 +1136,15 @@ impl Fold {
     /// A Plane 1 Custody fold seeded with the build's checked-in declarations.
     pub fn declared_custody() -> Result<Self, DecodeError> {
         Ok(Self::custody().with_codecs(codec::declared()?))
+    }
+
+    /// A fold of one plane of the desk (codec's declared planes): the custody fold the order
+    /// boundary reads, or the catalog service's. It reads only the frames the declarations place
+    /// on `plane`, and every other receipt only advances its cut, so its steps keep the tape's
+    /// sequence numbers.
+    pub fn for_plane(mut self, plane: codec::Plane) -> Self {
+        self.session.plane = SessionPlane::of(plane);
+        self
     }
 
     /// Read every run under these bindings, plus what each run declares.
@@ -2529,6 +2583,7 @@ mod tests {
 // ---- The byte form of this module's state (`view::encoding`), which the fold's snapshot is
 // made of. Each statement is checked against its type: a field or variant added and not
 // stated here stops the build at the statement that lacks it.
-view::encoded_record!(Session { decoder, run, closed_streams, standing });
+view::encoded_record!(Session { decoder, run, closed_streams, standing, plane });
+view::encoded_choice!(SessionPlane { 0 => Every, 1 => Custody, 2 => Market, 3 => Catalog, });
 view::encoded_record!(ChannelStats { frames_in, frames_out, events, errors, bytes });
 view::encoded_record!(Count { records, began, stopped, order_intents, order_outcomes, forecasts, words, economic_decisions, channels });
