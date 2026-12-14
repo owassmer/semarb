@@ -1,8 +1,8 @@
 //! Physical delivery against quote cash. Both reserves are simultaneous;
 //! no quote mark discharges base inventory. Fees here are always in quote.
-use super::{least_fills, le_q, merge_debit, on_whole, spot_schedule_fee, OrderSpec};
+use super::{component_spot_fee, least_fills, le_q, merge_debit, on_whole, spot_schedule_fee, OrderSpec};
 use crate::amount::Rounding;
-use crate::fees::{fill_fee, max_tiered_rate, FeeSchedule};
+use crate::fees::{component_fill_fee, fill_fee, max_tiered_rate, FeeComponent, FeeSchedule};
 use crate::num::{PosQ, Sign, Q};
 use crate::opt::Opt;
 use crate::schema::Side;
@@ -95,7 +95,86 @@ fn fee_price(s: &FeeSchedule, o: &OrderSpec, high: &Opt<Q>, net: bool) -> Opt<(Q
         } => sale_fee_price(&rate_per_period.mul(periods), quantum, limit, high, net),
         FeeSchedule::Quadratic { .. }
         | FeeSchedule::QuadraticCumulative { .. }
-        | FeeSchedule::QuadraticAccumulator { .. } => Opt::None,
+        | FeeSchedule::QuadraticAccumulator { .. }
+        | FeeSchedule::Composite { .. } => Opt::None,
+    }
+}
+
+/// Per-contract components consume listing quantity; notional components consume delivered
+/// quantity (`quantity * units`), including the contract multiplier.
+fn component_charge_quantity(part: &FeeComponent, quantity: &Q, base: &Q) -> Opt<Q> {
+    match part {
+        FeeComponent::PerContract { .. } | FeeComponent::MinTicketPerContract { .. } => {
+            Opt::Some { value: quantity.clone() }
+        }
+        FeeComponent::Zero
+        | FeeComponent::FlatTicket { .. }
+        | FeeComponent::Notional { .. }
+        | FeeComponent::MinTicketNotional { .. }
+        | FeeComponent::TieredNotional { .. }
+        | FeeComponent::CarryFinancing { .. } => Opt::Some { value: base.clone() },
+        FeeComponent::Quadratic { .. } => Opt::None,
+    }
+}
+
+fn component_sell_slope(part: &FeeComponent) -> Opt<Q> {
+    match part {
+        FeeComponent::Zero
+        | FeeComponent::PerContract { .. }
+        | FeeComponent::MinTicketPerContract { .. }
+        | FeeComponent::FlatTicket { .. } => Opt::Some { value: Q::zero() },
+        FeeComponent::Notional { rate, .. } | FeeComponent::MinTicketNotional { rate, .. } => {
+            if rate.is_negative() {
+                Opt::None
+            } else {
+                Opt::Some { value: rate.clone() }
+            }
+        }
+        FeeComponent::TieredNotional { tiers, .. } => max_tiered_rate(tiers),
+        FeeComponent::CarryFinancing {
+            rate_per_period,
+            periods,
+            ..
+        } => {
+            if rate_per_period.is_negative() || periods.is_negative() {
+                Opt::None
+            } else {
+                Opt::Some {
+                    value: rate_per_period.mul(periods),
+                }
+            }
+        }
+        FeeComponent::Quadratic { .. } => Opt::None,
+    }
+}
+
+fn component_is_notional(part: &FeeComponent) -> bool {
+    matches!(
+        part,
+        FeeComponent::Notional { .. }
+            | FeeComponent::MinTicketNotional { .. }
+            | FeeComponent::TieredNotional { .. }
+            | FeeComponent::CarryFinancing { .. }
+    )
+}
+
+fn component_sell_quantum(part: &FeeComponent) -> Q {
+    match part {
+        FeeComponent::Notional { rate, quantum, .. }
+        | FeeComponent::MinTicketNotional { rate, quantum, .. } => {
+            if rate.is_zero() {
+                Q::zero()
+            } else {
+                quantum.to_q()
+            }
+        }
+        FeeComponent::TieredNotional { quantum, .. }
+        | FeeComponent::CarryFinancing { quantum, .. } => quantum.to_q(),
+        FeeComponent::Zero
+        | FeeComponent::PerContract { .. }
+        | FeeComponent::MinTicketPerContract { .. }
+        | FeeComponent::FlatTicket { .. }
+        | FeeComponent::Quadratic { .. } => Q::zero(),
     }
 }
 
@@ -114,18 +193,177 @@ fn charge_quantity(s: &FeeSchedule, quantity: &Q, base: &Q) -> Opt<Q> {
         | FeeSchedule::CarryFinancing { .. } => Opt::Some { value: base.clone() },
         FeeSchedule::Quadratic { .. }
         | FeeSchedule::QuadraticCumulative { .. }
-        | FeeSchedule::QuadraticAccumulator { .. } => Opt::None,
+        | FeeSchedule::QuadraticAccumulator { .. }
+        | FeeSchedule::Composite { .. } => Opt::None,
     }
+}
+
+fn composite_spot_fill_fee_sum(
+    parts: &[FeeComponent],
+    quantity: &Q,
+    units: &Q,
+    base: &Q,
+    price: &Q,
+) -> Opt<Q> {
+    let mut total = Q::zero();
+    let mut i: usize = 0;
+    while i < parts.len() {
+        let part_qty = match component_charge_quantity(&parts[i], quantity, base) {
+            Opt::None => return Opt::None,
+            Opt::Some { value } => value,
+        };
+        match component_fill_fee(&parts[i], &part_qty, price, units) {
+            Opt::None => return Opt::None,
+            Opt::Some { value } => total = total.add(&value),
+        }
+        i += 1;
+    }
+    Opt::Some { value: total }
 }
 
 pub fn spot_fill_fee(s: &FeeSchedule, quantity: &Q, units: &Q, price: &Q) -> Opt<Q> {
     if !quantity.is_positive() || !units.is_positive() || !price.is_positive() {
         return Opt::None;
     }
-    match charge_quantity(s, quantity, &quantity.mul(units)) {
-        Opt::None => Opt::None,
-        // The binary payoff-dependent laws are excluded by charge_quantity.
-        Opt::Some { value } => fill_fee(s, &value, price, units),
+    let base = quantity.mul(units);
+    match s {
+        FeeSchedule::Composite { parts, rounding } => {
+            if parts.is_empty() {
+                return Opt::None;
+            }
+            let total = match composite_spot_fill_fee_sum(parts, quantity, units, &base, price) {
+                Opt::None => return Opt::None,
+                Opt::Some { value } => value,
+            };
+            match rounding {
+                Opt::None => Opt::Some { value: total },
+                Opt::Some { value: fr } => Opt::Some {
+                    value: fr.rounding.apply(&fr.quantum, &total),
+                },
+            }
+        }
+        FeeSchedule::Zero
+        | FeeSchedule::PerContract { .. }
+        | FeeSchedule::Notional { .. }
+        | FeeSchedule::Quadratic { .. }
+        | FeeSchedule::QuadraticCumulative { .. }
+        | FeeSchedule::QuadraticAccumulator { .. }
+        | FeeSchedule::FlatTicket { .. }
+        | FeeSchedule::MinTicketPerContract { .. }
+        | FeeSchedule::MinTicketNotional { .. }
+        | FeeSchedule::TieredNotional { .. }
+        | FeeSchedule::CarryFinancing { .. } => match charge_quantity(s, quantity, &base) {
+            Opt::None => Opt::None,
+            // The binary payoff-dependent laws are excluded by charge_quantity.
+            Opt::Some { value } => fill_fee(s, &value, price, units),
+        },
+    }
+}
+
+fn composite_sell_slope(parts: &[FeeComponent]) -> Opt<Q> {
+    let mut total_slope = Q::zero();
+    let mut i: usize = 0;
+    while i < parts.len() {
+        match component_sell_slope(&parts[i]) {
+            Opt::None => return Opt::None,
+            Opt::Some { value } => total_slope = total_slope.add(&value),
+        }
+        i += 1;
+    }
+    Opt::Some { value: total_slope }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn composite_part_sum(
+    parts: &[FeeComponent],
+    least_q: &Q,
+    base: &Q,
+    limit: &Q,
+    high_price: &Q,
+    use_high: bool,
+    net_slope_slack: bool,
+) -> Opt<Q> {
+    let mut total = Q::zero();
+    let mut j: usize = 0;
+    while j < parts.len() {
+        let part = &parts[j];
+        let part_qty = match component_charge_quantity(part, least_q, base) {
+            Opt::None => return Opt::None,
+            Opt::Some { value } => value,
+        };
+        let part_price = if use_high && component_is_notional(part) {
+            high_price
+        } else {
+            limit
+        };
+        let part_fee = match component_spot_fee(part, &part_qty, part_price) {
+            Opt::None => return Opt::None,
+            Opt::Some { value } => value,
+        };
+        total = total.add(&part_fee);
+        if net_slope_slack {
+            total = total.add(&component_sell_quantum(part));
+        }
+        j += 1;
+    }
+    Opt::Some { value: total }
+}
+
+fn composite_atomic_charge(
+    parts: &[FeeComponent],
+    rounding: &Opt<crate::fees::FeeRounding>,
+    o: &OrderSpec,
+    base: &Q,
+    high: &Opt<Q>,
+    net: bool,
+) -> Opt<Q> {
+    if parts.is_empty() {
+        return Opt::None;
+    }
+    let total_slope = match composite_sell_slope(parts) {
+        Opt::None => return Opt::None,
+        Opt::Some { value } => value,
+    };
+    let (use_high, net_slope_slack, high_price) = match o.side {
+        Side::Buy => (false, false, o.limit.clone()),
+        Side::Sell => {
+            if total_slope.is_zero() {
+                (false, false, o.limit.clone())
+            } else if net && le_q(&total_slope, &Q::one()) {
+                (false, true, o.limit.clone())
+            } else {
+                match high {
+                    Opt::Some { value } => (true, false, value.clone()),
+                    Opt::None => return Opt::None,
+                }
+            }
+        }
+    };
+    let least_q = o.least_fill.to_q();
+    let total = match composite_part_sum(
+        parts,
+        &least_q,
+        base,
+        &o.limit,
+        &high_price,
+        use_high,
+        net_slope_slack,
+    ) {
+        Opt::None => return Opt::None,
+        Opt::Some { value } => value,
+    };
+    match rounding {
+        Opt::None => Opt::Some { value: total },
+        Opt::Some { value: fr } => {
+            let rounded = Rounding::Up.apply(&fr.quantum, &total);
+            if net_slope_slack {
+                Opt::Some {
+                    value: rounded.add(&fr.quantum.to_q()),
+                }
+            } else {
+                Opt::Some { value: rounded }
+            }
+        }
     }
 }
 
@@ -137,17 +375,37 @@ fn atomic(
     high: &Opt<Q>,
     net: bool,
 ) -> Opt<Q> {
-    let (price, slack) = match fee_price(s, o, high, net) {
-        Opt::Some { value } => value,
-        Opt::None => return Opt::None,
-    };
-    let qty = match charge_quantity(s, &o.least_fill.to_q(), base) {
-        Opt::Some { value } => value,
-        Opt::None => return Opt::None,
-    };
-    let charge = match spot_schedule_fee(s, Side::Buy, &qty, &price, &Opt::None) {
-        Opt::None => return Opt::None,
-        Opt::Some { value } => value.add(&slack),
+    let charge = match s {
+        FeeSchedule::Composite { parts, rounding } => {
+            match composite_atomic_charge(parts, rounding, o, base, high, net) {
+                Opt::None => return Opt::None,
+                Opt::Some { value } => value,
+            }
+        }
+        FeeSchedule::Zero
+        | FeeSchedule::PerContract { .. }
+        | FeeSchedule::Notional { .. }
+        | FeeSchedule::Quadratic { .. }
+        | FeeSchedule::QuadraticCumulative { .. }
+        | FeeSchedule::QuadraticAccumulator { .. }
+        | FeeSchedule::FlatTicket { .. }
+        | FeeSchedule::MinTicketPerContract { .. }
+        | FeeSchedule::MinTicketNotional { .. }
+        | FeeSchedule::TieredNotional { .. }
+        | FeeSchedule::CarryFinancing { .. } => {
+            let (price, slack) = match fee_price(s, o, high, net) {
+                Opt::Some { value } => value,
+                Opt::None => return Opt::None,
+            };
+            let qty = match charge_quantity(s, &o.least_fill.to_q(), base) {
+                Opt::Some { value } => value,
+                Opt::None => return Opt::None,
+            };
+            match spot_schedule_fee(s, Side::Buy, &qty, &price, &Opt::None) {
+                Opt::None => return Opt::None,
+                Opt::Some { value } => value.add(&slack),
+            }
+        }
     };
     let principal = base.mul(&o.limit);
     let round = Rounding::Up;

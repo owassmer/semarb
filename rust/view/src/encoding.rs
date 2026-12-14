@@ -1653,6 +1653,7 @@ choice!(FeeFormulaSpec {
     4 => MinTicketPerContract { rate, min_fee, rounding, quantum },
     5 => MinTicketNotional { rate, min_fee, rounding, quantum },
     6 => FlatTicket { fee },
+    7 => Sum { parts, rounding },
 });
 choice!(OrderFeeFoldSpec {
     0 => PerFill,

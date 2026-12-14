@@ -9,7 +9,8 @@ use std::collections::BTreeMap;
 
 use exact::amount::Rounding;
 use exact::amount::ScalarExpr;
-use exact::fees::FeeSchedule;
+use exact::fees::{FeeComponent, FeeRounding, FeeSchedule};
+use exact::opt::Opt;
 use exact::instant::{Precision, UtcInstant};
 use exact::name::{Asset, Clock, Scoped};
 use exact::num::{Cmp, Int, Mag, PosMag, PosQ, Sign, Q};
@@ -115,6 +116,12 @@ pub enum FeeFormulaSpec {
     },
     FlatTicket {
         fee: Q,
+    },
+    /// Additive sum of elementary fee formulas (e.g. cost-plus broker notional commission +
+    /// per-contract exchange fee + per-contract clearing fee), with optional outer rounding.
+    Sum {
+        parts: Vec<FeeFormulaSpec>,
+        rounding: Option<(Rounding, PosQ)>,
     },
 }
 
@@ -1608,6 +1615,128 @@ pub struct InstantiatedFee {
     pub order_slack: Q,
 }
 
+fn instantiate_fee_component(
+    formula: &FeeFormulaSpec,
+    balance_grid: &PosQ,
+    resolve_rate: &dyn Fn(&RateSource) -> Result<Q, &'static str>,
+) -> Result<(FeeComponent, Q, Q), &'static str> {
+    match formula {
+        FeeFormulaSpec::Zero => Ok((FeeComponent::Zero, Q::zero(), Q::zero())),
+        FeeFormulaSpec::Quadratic {
+            rate,
+            trade_rounding,
+        } => {
+            let resolved = resolve_rate(rate)?;
+            if resolved.is_negative() {
+                return Err("invalid_venue_fee_rate");
+            }
+            if resolved.is_zero() {
+                return Ok((FeeComponent::Zero, Q::zero(), Q::zero()));
+            }
+            let (r, q) = match trade_rounding {
+                Some((r, q)) => (*r, q.clone()),
+                None => (Rounding::Up, balance_grid.clone()),
+            };
+            Ok((
+                FeeComponent::Quadratic {
+                    rate: resolved.clone(),
+                    rounding: r,
+                    quantum: q,
+                },
+                resolved,
+                Q::zero(),
+            ))
+        }
+        FeeFormulaSpec::Notional {
+            rate,
+            rounding,
+            quantum,
+        } => {
+            let resolved = resolve_rate(rate)?;
+            if resolved.is_negative() {
+                return Err("invalid_venue_fee_rate");
+            }
+            Ok((
+                FeeComponent::Notional {
+                    rate: resolved.clone(),
+                    rounding: *rounding,
+                    quantum: quantum.clone(),
+                },
+                resolved,
+                Q::zero(),
+            ))
+        }
+        FeeFormulaSpec::PerContract {
+            rate,
+            rounding,
+            quantum,
+        } => {
+            let resolved = resolve_rate(rate)?;
+            if resolved.is_negative() {
+                return Err("invalid_venue_fee_rate");
+            }
+            Ok((
+                FeeComponent::PerContract {
+                    rate: resolved.clone(),
+                    rounding: *rounding,
+                    quantum: quantum.clone(),
+                },
+                resolved,
+                Q::zero(),
+            ))
+        }
+        FeeFormulaSpec::MinTicketPerContract {
+            rate,
+            min_fee,
+            rounding,
+            quantum,
+        } => {
+            let resolved = resolve_rate(rate)?;
+            if resolved.is_negative() || min_fee.is_negative() {
+                return Err("invalid_venue_fee_rate");
+            }
+            Ok((
+                FeeComponent::MinTicketPerContract {
+                    rate: resolved.clone(),
+                    min_fee: min_fee.clone(),
+                    rounding: *rounding,
+                    quantum: quantum.clone(),
+                },
+                resolved,
+                min_fee.clone(),
+            ))
+        }
+        FeeFormulaSpec::MinTicketNotional {
+            rate,
+            min_fee,
+            rounding,
+            quantum,
+        } => {
+            let resolved = resolve_rate(rate)?;
+            if resolved.is_negative() || min_fee.is_negative() {
+                return Err("invalid_venue_fee_rate");
+            }
+            Ok((
+                FeeComponent::MinTicketNotional {
+                    rate: resolved.clone(),
+                    min_fee: min_fee.clone(),
+                    rounding: *rounding,
+                    quantum: quantum.clone(),
+                },
+                resolved,
+                min_fee.clone(),
+            ))
+        }
+        FeeFormulaSpec::FlatTicket { fee } => {
+            if fee.is_negative() {
+                return Err("invalid_venue_fee_rate");
+            }
+            Ok((FeeComponent::FlatTicket { fee: fee.clone() }, fee.clone(), fee.clone()))
+        }
+        FeeFormulaSpec::Sum { .. } => Err("nested_composite_fee_formula"),
+    }
+}
+
 /// Construct a `FeeSchedule` and its resolved scalar rate + optional trade rounding from a
 /// [`FeeFormulaSpec`], [`OrderFeeFoldSpec`], `balance_grid`, and optional active [`RebateSpec`].
 #[allow(clippy::too_many_arguments)]
@@ -1789,6 +1918,42 @@ pub fn instantiate_fee_schedule(
                 rate: fee.clone(),
                 trade_rounding: None,
                 order_slack: fee.clone(),
+            })
+        }
+        FeeFormulaSpec::Sum { parts, rounding } => {
+            if !matches!(fold, OrderFeeFoldSpec::PerFill) {
+                return Err("unsupported_composite_fee_fold");
+            }
+            if parts.is_empty() {
+                return Err("empty_composite_fee_formula");
+            }
+            let mut compiled = Vec::with_capacity(parts.len());
+            let mut total_rate = Q::zero();
+            let mut total_slack = Q::zero();
+            for part in parts {
+                let (comp, rate, slack) =
+                    instantiate_fee_component(part, balance_grid, resolve_rate)?;
+                compiled.push(comp);
+                total_rate = total_rate.add(&rate);
+                total_slack = total_slack.add(&slack);
+            }
+            let outer = match rounding {
+                Some((r, q)) => Opt::Some {
+                    value: FeeRounding {
+                        rounding: *r,
+                        quantum: q.clone(),
+                    },
+                },
+                None => Opt::None,
+            };
+            Ok(InstantiatedFee {
+                schedule: FeeSchedule::Composite {
+                    parts: compiled,
+                    rounding: outer,
+                },
+                rate: total_rate,
+                trade_rounding: rounding.clone(),
+                order_slack: total_slack,
             })
         }
     }

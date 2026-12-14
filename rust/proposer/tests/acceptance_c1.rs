@@ -980,7 +980,8 @@ fn sweep(book: &InstrumentBook, buy: bool, law: FeeSchedule, qty: &str, expected
         | FeeSchedule::MinTicketPerContract { .. }
         | FeeSchedule::MinTicketNotional { .. }
         | FeeSchedule::TieredNotional { .. }
-        | FeeSchedule::CarryFinancing { .. } => panic!("unrelated fee schedule"),
+        | FeeSchedule::CarryFinancing { .. }
+        | FeeSchedule::Composite { .. } => panic!("unrelated fee schedule"),
     };
     let Opt::Some { value: fees } = fees else {
         panic!("fee fold")

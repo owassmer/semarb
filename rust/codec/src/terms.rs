@@ -628,6 +628,202 @@ fn measurement(origin: &str, v: &Value) -> Result<Box<view::terms::MeasurementRu
     }))
 }
 
+fn parse_fee_formula(
+    origin: &str,
+    obj: &serde_json::Map<String, Value>,
+    allow_sum: bool,
+) -> Result<FeeFormulaSpec, DecodeError> {
+    let formula = obj.get("formula").and_then(Value::as_str).ok_or_else(|| {
+        DecodeError::new(origin, "venue/terms", "fee_formula missing formula")
+    })?;
+    match formula {
+        "zero" => Ok(FeeFormulaSpec::Zero),
+        "quadratic" => {
+            let rate = parse_rate_source(
+                origin,
+                obj.get("rate").ok_or_else(|| {
+                    DecodeError::new(origin, "venue/terms", "quadratic missing rate")
+                })?,
+            )?;
+            let trade_rounding = match obj.get("trade_rounding") {
+                None | Some(Value::Null) => None,
+                Some(tr) => {
+                    let mode = tr.get("mode").and_then(Value::as_str).ok_or_else(|| {
+                        DecodeError::new(origin, "venue/terms", "trade_rounding missing mode")
+                    })?;
+                    let qv = tr.get("quantum").ok_or_else(|| {
+                        DecodeError::new(origin, "venue/terms", "trade_rounding missing quantum")
+                    })?;
+                    Some((
+                        parse_rounding(origin, "trade_rounding.mode", mode)?,
+                        parse_pos_q(origin, "trade_rounding.quantum", qv)?,
+                    ))
+                }
+            };
+            Ok(FeeFormulaSpec::Quadratic {
+                rate,
+                trade_rounding,
+            })
+        }
+        "notional" => {
+            let rate = parse_rate_source(
+                origin,
+                obj.get("rate").ok_or_else(|| {
+                    DecodeError::new(origin, "venue/terms", "notional missing rate")
+                })?,
+            )?;
+            let r_str = obj.get("rounding").and_then(Value::as_str).ok_or_else(|| {
+                DecodeError::new(origin, "venue/terms", "notional missing rounding")
+            })?;
+            let qv = obj.get("quantum").ok_or_else(|| {
+                DecodeError::new(origin, "venue/terms", "notional missing quantum")
+            })?;
+            Ok(FeeFormulaSpec::Notional {
+                rate,
+                rounding: parse_rounding(origin, "rounding", r_str)?,
+                quantum: parse_pos_q(origin, "quantum", qv)?,
+            })
+        }
+        "per_contract" => {
+            let rate = parse_rate_source(
+                origin,
+                obj.get("rate").ok_or_else(|| {
+                    DecodeError::new(origin, "venue/terms", "per_contract missing rate")
+                })?,
+            )?;
+            let r_str = obj.get("rounding").and_then(Value::as_str).ok_or_else(|| {
+                DecodeError::new(origin, "venue/terms", "per_contract missing rounding")
+            })?;
+            let qv = obj.get("quantum").ok_or_else(|| {
+                DecodeError::new(origin, "venue/terms", "per_contract missing quantum")
+            })?;
+            Ok(FeeFormulaSpec::PerContract {
+                rate,
+                rounding: parse_rounding(origin, "rounding", r_str)?,
+                quantum: parse_pos_q(origin, "quantum", qv)?,
+            })
+        }
+        "min_ticket_per_contract" => {
+            let rate = parse_rate_source(
+                origin,
+                obj.get("rate").ok_or_else(|| {
+                    DecodeError::new(
+                        origin,
+                        "venue/terms",
+                        "min_ticket_per_contract missing rate",
+                    )
+                })?,
+            )?;
+            let min_fee = parse_q_value(
+                origin,
+                "venue/terms",
+                "min_fee",
+                obj.get("min_fee")
+                    .ok_or_else(|| DecodeError::new(origin, "venue/terms", "missing min_fee"))?,
+            )?;
+            let r_str = obj
+                .get("rounding")
+                .and_then(Value::as_str)
+                .ok_or_else(|| DecodeError::new(origin, "venue/terms", "missing rounding"))?;
+            let qv = obj
+                .get("quantum")
+                .ok_or_else(|| DecodeError::new(origin, "venue/terms", "missing quantum"))?;
+            Ok(FeeFormulaSpec::MinTicketPerContract {
+                rate,
+                min_fee,
+                rounding: parse_rounding(origin, "rounding", r_str)?,
+                quantum: parse_pos_q(origin, "quantum", qv)?,
+            })
+        }
+        "min_ticket_notional" => {
+            let rate = parse_rate_source(
+                origin,
+                obj.get("rate")
+                    .ok_or_else(|| DecodeError::new(origin, "venue/terms", "missing rate"))?,
+            )?;
+            let min_fee = parse_q_value(
+                origin,
+                "venue/terms",
+                "min_fee",
+                obj.get("min_fee")
+                    .ok_or_else(|| DecodeError::new(origin, "venue/terms", "missing min_fee"))?,
+            )?;
+            let r_str = obj
+                .get("rounding")
+                .and_then(Value::as_str)
+                .ok_or_else(|| DecodeError::new(origin, "venue/terms", "missing rounding"))?;
+            let qv = obj
+                .get("quantum")
+                .ok_or_else(|| DecodeError::new(origin, "venue/terms", "missing quantum"))?;
+            Ok(FeeFormulaSpec::MinTicketNotional {
+                rate,
+                min_fee,
+                rounding: parse_rounding(origin, "rounding", r_str)?,
+                quantum: parse_pos_q(origin, "quantum", qv)?,
+            })
+        }
+        "flat_ticket" => {
+            let fee = parse_q_value(
+                origin,
+                "venue/terms",
+                "fee",
+                obj.get("fee").ok_or_else(|| {
+                    DecodeError::new(origin, "venue/terms", "flat_ticket missing fee")
+                })?,
+            )?;
+            Ok(FeeFormulaSpec::FlatTicket { fee })
+        }
+        "sum" => {
+            if !allow_sum {
+                return Err(DecodeError::new(
+                    origin,
+                    "venue/terms",
+                    "nested sum fee_formula is not allowed",
+                ));
+            }
+            let raw_parts = obj
+                .get("parts")
+                .and_then(Value::as_array)
+                .ok_or_else(|| DecodeError::new(origin, "venue/terms", "sum missing parts array"))?;
+            if raw_parts.is_empty() {
+                return Err(DecodeError::new(
+                    origin,
+                    "venue/terms",
+                    "sum fee_formula requires at least one part",
+                ));
+            }
+            let mut parts = Vec::with_capacity(raw_parts.len());
+            for part_val in raw_parts {
+                let part_obj = part_val.as_object().ok_or_else(|| {
+                    DecodeError::new(origin, "venue/terms", "sum part must be an object")
+                })?;
+                parts.push(parse_fee_formula(origin, part_obj, false)?);
+            }
+            let rounding = match obj.get("rounding") {
+                None | Some(Value::Null) => None,
+                Some(r) => {
+                    let mode = r.get("mode").and_then(Value::as_str).ok_or_else(|| {
+                        DecodeError::new(origin, "venue/terms", "sum rounding missing mode")
+                    })?;
+                    let qv = r.get("quantum").ok_or_else(|| {
+                        DecodeError::new(origin, "venue/terms", "sum rounding missing quantum")
+                    })?;
+                    Some((
+                        parse_rounding(origin, "rounding.mode", mode)?,
+                        parse_pos_q(origin, "rounding.quantum", qv)?,
+                    ))
+                }
+            };
+            Ok(FeeFormulaSpec::Sum { parts, rounding })
+        }
+        other => Err(DecodeError::new(
+            origin,
+            "venue/terms",
+            format!("unsupported fee formula {other:?}"),
+        )),
+    }
+}
+
 fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
     let obj = v
         .as_object()
@@ -692,166 +888,7 @@ fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
                 expression,
             }))
         }
-        "fee_formula" => {
-            let formula = obj.get("formula").and_then(Value::as_str).ok_or_else(|| {
-                DecodeError::new(origin, "venue/terms", "fee_formula missing formula")
-            })?;
-            let spec = match formula {
-                "zero" => FeeFormulaSpec::Zero,
-                "quadratic" => {
-                    let rate = parse_rate_source(
-                        origin,
-                        obj.get("rate").ok_or_else(|| {
-                            DecodeError::new(origin, "venue/terms", "quadratic missing rate")
-                        })?,
-                    )?;
-                    let trade_rounding = match obj.get("trade_rounding") {
-                        None | Some(Value::Null) => None,
-                        Some(tr) => {
-                            let mode = tr.get("mode").and_then(Value::as_str).ok_or_else(|| {
-                                DecodeError::new(
-                                    origin,
-                                    "venue/terms",
-                                    "trade_rounding missing mode",
-                                )
-                            })?;
-                            let qv = tr.get("quantum").ok_or_else(|| {
-                                DecodeError::new(
-                                    origin,
-                                    "venue/terms",
-                                    "trade_rounding missing quantum",
-                                )
-                            })?;
-                            Some((
-                                parse_rounding(origin, "trade_rounding.mode", mode)?,
-                                parse_pos_q(origin, "trade_rounding.quantum", qv)?,
-                            ))
-                        }
-                    };
-                    FeeFormulaSpec::Quadratic {
-                        rate,
-                        trade_rounding,
-                    }
-                }
-                "notional" => {
-                    let rate = parse_rate_source(
-                        origin,
-                        obj.get("rate").ok_or_else(|| {
-                            DecodeError::new(origin, "venue/terms", "notional missing rate")
-                        })?,
-                    )?;
-                    let r_str = obj.get("rounding").and_then(Value::as_str).ok_or_else(|| {
-                        DecodeError::new(origin, "venue/terms", "notional missing rounding")
-                    })?;
-                    let qv = obj.get("quantum").ok_or_else(|| {
-                        DecodeError::new(origin, "venue/terms", "notional missing quantum")
-                    })?;
-                    FeeFormulaSpec::Notional {
-                        rate,
-                        rounding: parse_rounding(origin, "rounding", r_str)?,
-                        quantum: parse_pos_q(origin, "quantum", qv)?,
-                    }
-                }
-                "per_contract" => {
-                    let rate = parse_rate_source(
-                        origin,
-                        obj.get("rate").ok_or_else(|| {
-                            DecodeError::new(origin, "venue/terms", "per_contract missing rate")
-                        })?,
-                    )?;
-                    let r_str = obj.get("rounding").and_then(Value::as_str).ok_or_else(|| {
-                        DecodeError::new(origin, "venue/terms", "per_contract missing rounding")
-                    })?;
-                    let qv = obj.get("quantum").ok_or_else(|| {
-                        DecodeError::new(origin, "venue/terms", "per_contract missing quantum")
-                    })?;
-                    FeeFormulaSpec::PerContract {
-                        rate,
-                        rounding: parse_rounding(origin, "rounding", r_str)?,
-                        quantum: parse_pos_q(origin, "quantum", qv)?,
-                    }
-                }
-                "min_ticket_per_contract" => {
-                    let rate = parse_rate_source(
-                        origin,
-                        obj.get("rate").ok_or_else(|| {
-                            DecodeError::new(
-                                origin,
-                                "venue/terms",
-                                "min_ticket_per_contract missing rate",
-                            )
-                        })?,
-                    )?;
-                    let min_fee = parse_q_value(
-                        origin,
-                        "venue/terms",
-                        "min_fee",
-                        obj.get("min_fee").ok_or_else(|| {
-                            DecodeError::new(origin, "venue/terms", "missing min_fee")
-                        })?,
-                    )?;
-                    let r_str = obj.get("rounding").and_then(Value::as_str).ok_or_else(|| {
-                        DecodeError::new(origin, "venue/terms", "missing rounding")
-                    })?;
-                    let qv = obj.get("quantum").ok_or_else(|| {
-                        DecodeError::new(origin, "venue/terms", "missing quantum")
-                    })?;
-                    FeeFormulaSpec::MinTicketPerContract {
-                        rate,
-                        min_fee,
-                        rounding: parse_rounding(origin, "rounding", r_str)?,
-                        quantum: parse_pos_q(origin, "quantum", qv)?,
-                    }
-                }
-                "min_ticket_notional" => {
-                    let rate = parse_rate_source(
-                        origin,
-                        obj.get("rate").ok_or_else(|| {
-                            DecodeError::new(origin, "venue/terms", "missing rate")
-                        })?,
-                    )?;
-                    let min_fee = parse_q_value(
-                        origin,
-                        "venue/terms",
-                        "min_fee",
-                        obj.get("min_fee").ok_or_else(|| {
-                            DecodeError::new(origin, "venue/terms", "missing min_fee")
-                        })?,
-                    )?;
-                    let r_str = obj.get("rounding").and_then(Value::as_str).ok_or_else(|| {
-                        DecodeError::new(origin, "venue/terms", "missing rounding")
-                    })?;
-                    let qv = obj.get("quantum").ok_or_else(|| {
-                        DecodeError::new(origin, "venue/terms", "missing quantum")
-                    })?;
-                    FeeFormulaSpec::MinTicketNotional {
-                        rate,
-                        min_fee,
-                        rounding: parse_rounding(origin, "rounding", r_str)?,
-                        quantum: parse_pos_q(origin, "quantum", qv)?,
-                    }
-                }
-                "flat_ticket" => {
-                    let fee = parse_q_value(
-                        origin,
-                        "venue/terms",
-                        "fee",
-                        obj.get("fee").ok_or_else(|| {
-                            DecodeError::new(origin, "venue/terms", "flat_ticket missing fee")
-                        })?,
-                    )?;
-                    FeeFormulaSpec::FlatTicket { fee }
-                }
-                other => {
-                    return Err(DecodeError::new(
-                        origin,
-                        "venue/terms",
-                        format!("unsupported fee formula {other:?}"),
-                    ))
-                }
-            };
-            Ok(VenueTermRule::FeeFormula(spec))
-        }
+        "fee_formula" => Ok(VenueTermRule::FeeFormula(parse_fee_formula(origin, obj, true)?)),
         "order_fee_fold" => {
             let mode = obj.get("mode").and_then(Value::as_str).ok_or_else(|| {
                 DecodeError::new(origin, "venue/terms", "order_fee_fold missing mode")
@@ -3189,4 +3226,130 @@ pub fn locate_sources_dir() -> Option<PathBuf> {
         return Some(manifest_rel);
     }
     None
+}
+
+#[cfg(test)]
+mod composite_fee_tests {
+    use super::*;
+    use exact::decimal::{read as read_decimal, Exponents};
+    use exact::funding::{spot_fill_fee, spot_reserve, OrderSpec};
+    use exact::num::PosQ;
+    use exact::opt::Opt;
+    use exact::schema::Side;
+    use serde_json::json;
+    use view::terms::{instantiate_fee_schedule, OrderFeeFoldSpec, RateSource};
+
+    fn dec(s: &str) -> Q {
+        read_decimal(s.as_bytes(), Exponents::None).expect("decimal")
+    }
+
+    fn pos(s: &str) -> PosQ {
+        match dec(s) {
+            Q::Of { sign: Sign::Pos, size } => size,
+            Q::Zero | Q::Of { sign: Sign::Neg, .. } => panic!("expected positive decimal {s}"),
+        }
+    }
+
+    #[test]
+    fn sum_fee_formula_decodes_instantiates_and_matches_coinbase_cde_cost_plus_components() {
+        let rule_json = json!({
+            "kind": "fee_formula",
+            "formula": "sum",
+            "parts": [
+                {
+                    "formula": "notional",
+                    "rate": { "source": "account_param", "param": "taker_fee_rate" },
+                    "rounding": "up",
+                    "quantum": "0.0001"
+                },
+                {
+                    "formula": "per_contract",
+                    "rate": { "source": "const", "value": "0.10" },
+                    "rounding": "up",
+                    "quantum": "0.01"
+                },
+                {
+                    "formula": "per_contract",
+                    "rate": { "source": "const", "value": "0.01" },
+                    "rounding": "up",
+                    "quantum": "0.01"
+                }
+            ],
+            "rounding": { "mode": "half_even", "quantum": "0.01" }
+        });
+        let VenueTermRule::FeeFormula(spec) = parse_rule("coinbase", &rule_json).expect("decode")
+        else {
+            panic!("expected FeeFormula");
+        };
+        let cent = pos("0.01");
+        let inst = instantiate_fee_schedule(
+            &spec,
+            &OrderFeeFoldSpec::PerFill,
+            &cent,
+            None,
+            &|src| match src {
+                RateSource::Const(q) => Ok(q.clone()),
+                RateSource::AccountParam(name) if name == "taker_fee_rate" => Ok(dec("0.001")),
+                RateSource::ListingParam(_)
+                | RateSource::ListingParamScaled { .. }
+                | RateSource::AccountParam(_) => Err("unexpected_rate_source"),
+            },
+        )
+        .expect("instantiate composite schedule");
+
+        // SHB-24DEC26-CDE: 1 contract, contract_size=10000, price=$0.00321 ($32.10 notional):
+        // client 0.1% ($0.0321) + venue $0.10 + clearing $0.01 = $0.1421 -> HalfEven $0.01 = $0.14.
+        let Opt::Some { value: fee_1 } = spot_fill_fee(
+            &inst.schedule,
+            &dec("1"),
+            &dec("10000"),
+            &dec("0.00321"),
+        ) else {
+            panic!("spot_fill_fee must succeed");
+        };
+        assert!(fee_1 == dec("0.14"), "expected $0.14 composite CDE fee");
+
+        // Custody reserve conservatively rounds Up ($0.15) on 1-contract buy at $0.00321:
+        // $32.10 principal + $0.15 worst-case fee = $32.25.
+        let order = OrderSpec {
+            side: Side::Buy,
+            quantity: dec("1"),
+            limit: dec("0.00321"),
+            least_fill: pos("1"),
+            price_tick: pos("0.00001"),
+        };
+        let Opt::Some { value: res } = spot_reserve(
+            &order,
+            &dec("10000"),
+            &[inst.schedule],
+            &cent,
+            &Opt::None,
+            false,
+        ) else {
+            panic!("spot_reserve must succeed");
+        };
+        assert!(res.quote == dec("32.25"), "expected $32.25 composite CDE reserve");
+    }
+
+    #[test]
+    fn sum_fee_formula_rejects_empty_parts_and_nested_sums() {
+        let empty = json!({
+            "kind": "fee_formula",
+            "formula": "sum",
+            "parts": []
+        });
+        assert!(parse_rule("coinbase", &empty).is_err());
+
+        let nested = json!({
+            "kind": "fee_formula",
+            "formula": "sum",
+            "parts": [
+                {
+                    "formula": "sum",
+                    "parts": [{ "formula": "zero" }]
+                }
+            ]
+        });
+        assert!(parse_rule("coinbase", &nested).is_err());
+    }
 }

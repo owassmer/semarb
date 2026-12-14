@@ -1460,6 +1460,16 @@ fn schedule_price<'a>(schedule: &exact::fees::FeeSchedule, inputs: &'a OrderFeeI
         | FeeSchedule::MinTicketNotional { .. }
         | FeeSchedule::TieredNotional { .. }
         | FeeSchedule::CarryFinancing { .. } => &inputs.outlay_price,
+        FeeSchedule::Composite { parts, .. } => {
+            if parts
+                .iter()
+                .any(|part| matches!(part, exact::fees::FeeComponent::Quadratic { .. }))
+            {
+                &inputs.yes_price
+            } else {
+                &inputs.outlay_price
+            }
+        }
     }
 }
 

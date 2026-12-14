@@ -248,6 +248,22 @@ def OrderSpecWF (o : funding.OrderSpec) : Prop :=
 def FeeTierWF (t : fees.FeeTier) : Prop :=
   QWF t.rate ∧ match t.upper_notional with | .None => True | .Some u => QWF u
 
+/-- Canonical numeric representation well-formedness for `FeeRounding`. -/
+def FeeRoundingWF (r : fees.FeeRounding) : Prop :=
+  PosQWF r.quantum
+
+/-- Canonical numeric representation well-formedness for `FeeComponent`. -/
+def FeeComponentWF : fees.FeeComponent → Prop
+  | .Zero => True
+  | .PerContract r _ qm => QWF r ∧ PosQWF qm
+  | .Notional r _ qm => QWF r ∧ PosQWF qm
+  | .Quadratic r _ qm => QWF r ∧ PosQWF qm
+  | .FlatTicket fee => QWF fee
+  | .MinTicketPerContract r mf _ qm => QWF r ∧ QWF mf ∧ PosQWF qm
+  | .MinTicketNotional r mf _ qm => QWF r ∧ QWF mf ∧ PosQWF qm
+  | .TieredNotional tiers _ qm => (∀ t ∈ tiers.val, FeeTierWF t) ∧ PosQWF qm
+  | .CarryFinancing rp per _ qm => QWF rp ∧ QWF per ∧ PosQWF qm
+
 /-- Canonical numeric representation well-formedness for `FeeSchedule` (zero financial assumptions). -/
 def FeeScheduleWF : fees.FeeSchedule → Prop
   | .Zero => True
@@ -261,6 +277,11 @@ def FeeScheduleWF : fees.FeeSchedule → Prop
   | .MinTicketNotional r mf _ qm => QWF r ∧ QWF mf ∧ PosQWF qm
   | .TieredNotional tiers _ qm => (∀ t ∈ tiers.val, FeeTierWF t) ∧ PosQWF qm
   | .CarryFinancing rp per _ qm => QWF rp ∧ QWF per ∧ PosQWF qm
+  | .Composite parts outer =>
+      (∀ p ∈ parts.val, FeeComponentWF p) ∧
+      match outer with
+      | .None => True
+      | .Some fr => FeeRoundingWF fr
 
 /-- Canonical numeric representation well-formedness for `FillTerm`. -/
 def FillTermWF (f : fees.FillTerm) : Prop :=
@@ -268,6 +289,18 @@ def FillTermWF (f : fees.FillTerm) : Prop :=
 
 def feeTierLimbs (t : fees.FeeTier) : Nat :=
   max (qLimbs t.rate) (match t.upper_notional with | .None => 0 | .Some u => qLimbs u)
+
+def feeComponentLimbs : fees.FeeComponent → Nat
+  | .Zero => 1
+  | .PerContract r _ qm => max (qLimbs r) (posQLimbs qm)
+  | .Notional r _ qm => max (qLimbs r) (posQLimbs qm)
+  | .Quadratic r _ qm => max (qLimbs r) (posQLimbs qm)
+  | .FlatTicket fee => qLimbs fee
+  | .MinTicketPerContract r mf _ qm => max (max (qLimbs r) (qLimbs mf)) (posQLimbs qm)
+  | .MinTicketNotional r mf _ qm => max (max (qLimbs r) (qLimbs mf)) (posQLimbs qm)
+  | .TieredNotional tiers _ qm =>
+      max (tiers.val.foldl (fun a t => max a (feeTierLimbs t)) 0) (posQLimbs qm)
+  | .CarryFinancing rp per _ qm => max (max (qLimbs rp) (qLimbs per)) (posQLimbs qm)
 
 def feeScheduleLimbs : fees.FeeSchedule → Nat
   | .Zero => 1
@@ -282,6 +315,9 @@ def feeScheduleLimbs : fees.FeeSchedule → Nat
   | .TieredNotional tiers _ qm =>
       max (tiers.val.foldl (fun a t => max a (feeTierLimbs t)) 0) (posQLimbs qm)
   | .CarryFinancing rp per _ qm => max (max (qLimbs rp) (qLimbs per)) (posQLimbs qm)
+  | .Composite parts outer =>
+      max (parts.val.foldl (fun a p => max a (feeComponentLimbs p)) 0)
+        (match outer with | .None => 0 | .Some fr => posQLimbs fr.quantum)
 
 def tierLenOk : fees.FeeSchedule → Prop
   | .TieredNotional tiers _ _ => tiers.val.length < Usize.max
@@ -337,7 +373,8 @@ def IsPerFillSchedule : fees.FeeSchedule → Prop
   | .MinTicketNotional _ _ _ _
   | .TieredNotional _ _ _
   | .CarryFinancing _ _ _ _ => True
-  | .FlatTicket _ | .QuadraticCumulative _ _ _ _ | .QuadraticAccumulator _ _ _ => False
+  | .FlatTicket _ | .QuadraticCumulative _ _ _ _ | .QuadraticAccumulator _ _ _
+  | .Composite _ _ => False
 
 /-- Exact per-fill fee over `ℚ` and `SemArb.World.Rounding`, preserving `none` whenever a
 `TieredNotional` notional falls outside every declared tier (or when invoked on an order-level
@@ -358,7 +395,8 @@ def venuePerFillFee (s : fees.FeeSchedule) (hs : FeeScheduleWF s) (q p F : ℚ) 
         (absRounding m).apply (absQuantum qm hs.2) (r * (q * p))
   | .CarryFinancing rp per m qm =>
       some ((absRounding m).apply (absQuantum qm hs.2.2) ((absQ rp * absQ per) * q * p))
-  | .FlatTicket _ | .QuadraticCumulative _ _ _ _ | .QuadraticAccumulator _ _ _ => none
+  | .FlatTicket _ | .QuadraticCumulative _ _ _ _ | .QuadraticAccumulator _ _ _
+  | .Composite _ _ => none
 
 /-- Admissible partial or complete fill prefix on the venue's lot and tick grids at prices
 at or better than `order.limit`. Zero whole-contract, on-tick-limit, or fee-grid assumptions. -/
@@ -444,7 +482,7 @@ theorem VenueCashOutBounded.mono {s : fees.FeeSchedule} {hs : FeeScheduleWF s}
     intro a b c d; exact le_trans (h a b c d) hle
   | Zero | PerContract _ _ _ | Notional _ _ _ | Quadratic _ _ _
   | MinTicketPerContract _ _ _ _ | MinTicketNotional _ _ _ _
-  | TieredNotional _ _ _ | CarryFinancing _ _ _ _ =>
+  | TieredNotional _ _ _ | CarryFinancing _ _ _ _ | Composite _ _ =>
     intro a b; exact le_trans (h a b) hle
 
 /-- Structural validity of a `TieredNotional` tier list matching `max_tiered_rate`:
@@ -495,6 +533,7 @@ def ScheduleSupported (side : schema.Side) : fees.FeeSchedule → Prop
       ValidTiers tiers.val ∧ m = .Up ∧ (side = .Sell → ∀ t ∈ tiers.val, absQ t.rate ≤ 1)
   | .CarryFinancing rp per m _ =>
       0 ≤ absQ rp ∧ 0 ≤ absQ per ∧ m = .Up ∧ (side = .Sell → absQ rp * absQ per ≤ 1)
+  | .Composite _ _ => False
 
 /-- Explicit financial admission domain for `binary_order_debit` (zero whole-contract,
 on-tick-limit, or fee-grid restriction). -/

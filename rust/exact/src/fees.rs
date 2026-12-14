@@ -25,6 +25,60 @@ pub struct FeeTier {
     pub rate: Q,
 }
 
+/// Optional outer rounding applied after summing components of [`FeeSchedule::Composite`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct FeeRounding {
+    pub rounding: Rounding,
+    pub quantum: PosQ,
+}
+
+/// One non-recursive elementary fee component inside [`FeeSchedule::Composite`].
+#[derive(Clone, PartialEq, Eq)]
+pub enum FeeComponent {
+    Zero,
+    PerContract {
+        rate: Q,
+        rounding: Rounding,
+        quantum: PosQ,
+    },
+    Notional {
+        rate: Q,
+        rounding: Rounding,
+        quantum: PosQ,
+    },
+    Quadratic {
+        rate: Q,
+        rounding: Rounding,
+        quantum: PosQ,
+    },
+    FlatTicket {
+        fee: Q,
+    },
+    MinTicketPerContract {
+        rate: Q,
+        min_fee: Q,
+        rounding: Rounding,
+        quantum: PosQ,
+    },
+    MinTicketNotional {
+        rate: Q,
+        min_fee: Q,
+        rounding: Rounding,
+        quantum: PosQ,
+    },
+    TieredNotional {
+        tiers: Vec<FeeTier>,
+        rounding: Rounding,
+        quantum: PosQ,
+    },
+    CarryFinancing {
+        rate_per_period: Q,
+        periods: Q,
+        rounding: Rounding,
+        quantum: PosQ,
+    },
+}
+
 /// Open-universe declarative fee, ticket, gas, tier, and financing schedule governing fills.
 #[derive(Clone, PartialEq, Eq)]
 pub enum FeeSchedule {
@@ -103,6 +157,13 @@ pub enum FeeSchedule {
         rounding: Rounding,
         quantum: PosQ,
     },
+    /// Additive multi-component fee schedule (e.g. cost-plus broker notional commission +
+    /// per-contract exchange fee + per-contract clearing fee + regulatory fee): evaluates each
+    /// component independently, sums them, and optionally rounds the sum by `rounding`.
+    Composite {
+        parts: Vec<FeeComponent>,
+        rounding: Opt<FeeRounding>,
+    },
 }
 
 fn le_q(a: &Q, b: &Q) -> bool {
@@ -165,6 +226,80 @@ fn floored_rate(raw: &Q, allowance: &Q) -> Q {
         return raw.sub(allowance);
     }
     raw.sub(allowance).max(&Q::zero())
+}
+
+/// Per-unit fee floor for one elementary [`FeeComponent`].
+pub fn component_fee_floor_per_unit(part: &FeeComponent, price: &Q, full_payout: &Q) -> Opt<Q> {
+    match part {
+        FeeComponent::Zero | FeeComponent::FlatTicket { .. } => Opt::Some { value: Q::zero() },
+        FeeComponent::PerContract {
+            rate,
+            rounding,
+            quantum,
+        }
+        | FeeComponent::MinTicketPerContract {
+            rate,
+            rounding,
+            quantum,
+            ..
+        } => Opt::Some {
+            value: floored_rate(rate, &rounding_allowance(rounding, quantum)),
+        },
+        FeeComponent::Notional {
+            rate,
+            rounding,
+            quantum,
+        }
+        | FeeComponent::MinTicketNotional {
+            rate,
+            rounding,
+            quantum,
+            ..
+        } => Opt::Some {
+            value: floored_rate(&rate.mul(price), &rounding_allowance(rounding, quantum)),
+        },
+        FeeComponent::Quadratic {
+            rate,
+            rounding,
+            quantum,
+        } => match raw_quadratic_fee(rate, &Q::one(), price, full_payout) {
+            Opt::Some { value } => Opt::Some {
+                value: floored_rate(&value, &rounding_allowance(rounding, quantum)),
+            },
+            Opt::None => Opt::None,
+        },
+        FeeComponent::TieredNotional {
+            tiers,
+            rounding,
+            quantum,
+        } => {
+            if tiers.is_empty() {
+                return Opt::None;
+            }
+            let mut least = tiers[0].rate.clone();
+            let mut i = 1usize;
+            while i < tiers.len() {
+                if !le_q(&least, &tiers[i].rate) {
+                    least = tiers[i].rate.clone();
+                }
+                i += 1;
+            }
+            Opt::Some {
+                value: floored_rate(&least.mul(price), &rounding_allowance(rounding, quantum)),
+            }
+        }
+        FeeComponent::CarryFinancing {
+            rate_per_period,
+            periods,
+            rounding,
+            quantum,
+        } => Opt::Some {
+            value: floored_rate(
+                &rate_per_period.mul(periods).mul(price),
+                &rounding_allowance(rounding, quantum),
+            ),
+        },
+    }
 }
 
 /// The least fee per unit of quantity that any fill of at least one unit at `price` can be
@@ -265,6 +400,26 @@ pub fn fee_floor_per_unit(schedule: &FeeSchedule, price: &Q, full_payout: &Q) ->
                 &rounding_allowance(rounding, quantum),
             ),
         },
+        FeeSchedule::Composite { parts, rounding } => {
+            if parts.is_empty() {
+                return Opt::None;
+            }
+            let mut total = Q::zero();
+            let mut i: usize = 0;
+            while i < parts.len() {
+                match component_fee_floor_per_unit(&parts[i], price, full_payout) {
+                    Opt::None => return Opt::None,
+                    Opt::Some { value } => total = total.add(&value),
+                }
+                i += 1;
+            }
+            match rounding {
+                Opt::None => Opt::Some { value: total },
+                Opt::Some { value: fr } => Opt::Some {
+                    value: floored_rate(&total, &rounding_allowance(&fr.rounding, &fr.quantum)),
+                },
+            }
+        }
     }
 }
 
@@ -353,6 +508,126 @@ pub fn max_tiered_rate(tiers: &[FeeTier]) -> Opt<Q> {
         i += 1;
     }
     Opt::Some { value: best }
+}
+
+/// Exact charge on a single fill of `qty` at `price` for one elementary [`FeeComponent`].
+pub fn component_fill_fee(part: &FeeComponent, qty: &Q, price: &Q, full_payout: &Q) -> Opt<Q> {
+    if qty.is_negative() || !full_payout.is_positive() {
+        return Opt::None;
+    }
+    match part {
+        FeeComponent::Zero => Opt::Some { value: Q::zero() },
+        FeeComponent::PerContract {
+            rate,
+            rounding,
+            quantum,
+        } => {
+            if rate.is_negative() {
+                return Opt::None;
+            }
+            let raw = rate.mul(qty);
+            Opt::Some {
+                value: rounding.apply(quantum, &raw),
+            }
+        }
+        FeeComponent::Notional {
+            rate,
+            rounding,
+            quantum,
+        } => {
+            if rate.is_negative() || price.is_negative() {
+                return Opt::None;
+            }
+            let raw = rate.mul(qty).mul(price);
+            Opt::Some {
+                value: rounding.apply(quantum, &raw),
+            }
+        }
+        FeeComponent::Quadratic {
+            rate,
+            rounding,
+            quantum,
+        } => match raw_quadratic_fee(rate, qty, price, full_payout) {
+            Opt::None => Opt::None,
+            Opt::Some { value: raw } => Opt::Some {
+                value: rounding.apply(quantum, &raw),
+            },
+        },
+        FeeComponent::FlatTicket { fee } => {
+            if fee.is_negative() {
+                return Opt::None;
+            }
+            if qty.is_zero() {
+                Opt::Some { value: Q::zero() }
+            } else {
+                Opt::Some { value: fee.clone() }
+            }
+        }
+        FeeComponent::MinTicketPerContract {
+            rate,
+            min_fee,
+            rounding,
+            quantum,
+        } => {
+            if rate.is_negative() || min_fee.is_negative() {
+                return Opt::None;
+            }
+            if qty.is_zero() {
+                return Opt::Some { value: Q::zero() };
+            }
+            let rounded = rounding.apply(quantum, &rate.mul(qty));
+            Opt::Some {
+                value: rounded.max(min_fee),
+            }
+        }
+        FeeComponent::MinTicketNotional {
+            rate,
+            min_fee,
+            rounding,
+            quantum,
+        } => {
+            if rate.is_negative() || min_fee.is_negative() || price.is_negative() {
+                return Opt::None;
+            }
+            if qty.is_zero() {
+                return Opt::Some { value: Q::zero() };
+            }
+            let rounded = rounding.apply(quantum, &rate.mul(qty).mul(price));
+            Opt::Some {
+                value: rounded.max(min_fee),
+            }
+        }
+        FeeComponent::TieredNotional {
+            tiers,
+            rounding,
+            quantum,
+        } => {
+            if price.is_negative() {
+                return Opt::None;
+            }
+            let notional = qty.mul(price);
+            match tiered_rate_for_notional(tiers, &notional) {
+                Opt::None => Opt::None,
+                Opt::Some { value: rate } => Opt::Some {
+                    value: rounding.apply(quantum, &rate.mul(&notional)),
+                },
+            }
+        }
+        FeeComponent::CarryFinancing {
+            rate_per_period,
+            periods,
+            rounding,
+            quantum,
+        } => {
+            if rate_per_period.is_negative() || periods.is_negative() || price.is_negative() {
+                return Opt::None;
+            }
+            let raw = rate_per_period.mul(periods).mul(qty).mul(price);
+            Opt::Some {
+                value: rounding.apply(quantum, &raw),
+            }
+        }
+    }
 }
 
 /// Exact charge on a single fill of `qty` contracts at price `price` under `schedule` for a
@@ -504,6 +779,26 @@ pub fn fill_fee(schedule: &FeeSchedule, qty: &Q, price: &Q, full_payout: &Q) -> 
                 value: rounding.apply(quantum, &raw),
             }
         }
+        FeeSchedule::Composite { parts, rounding } => {
+            if parts.is_empty() {
+                return Opt::None;
+            }
+            let mut total = Q::zero();
+            let mut i: usize = 0;
+            while i < parts.len() {
+                match component_fill_fee(&parts[i], qty, price, full_payout) {
+                    Opt::None => return Opt::None,
+                    Opt::Some { value } => total = total.add(&value),
+                }
+                i += 1;
+            }
+            match rounding {
+                Opt::None => Opt::Some { value: total },
+                Opt::Some { value: fr } => Opt::Some {
+                    value: fr.rounding.apply(&fr.quantum, &total),
+                },
+            }
+        }
     }
 }
 
@@ -529,7 +824,8 @@ pub fn net_fill_fee(schedule: &FeeSchedule, qty: &Q, price: &Q, full_payout: &Q)
             | FeeSchedule::MinTicketPerContract { .. }
             | FeeSchedule::MinTicketNotional { .. }
             | FeeSchedule::TieredNotional { .. }
-            | FeeSchedule::CarryFinancing { .. } => Opt::Some { value: gross },
+            | FeeSchedule::CarryFinancing { .. }
+            | FeeSchedule::Composite { .. } => Opt::Some { value: gross },
         },
     }
 }
@@ -812,7 +1108,9 @@ pub fn worst_fill_fee(
 
 #[cfg(test)]
 mod tests {
-    use super::{accumulated_order_fee, fill_fee, worst_fill_fee, FeeSchedule};
+    use super::{
+        accumulated_order_fee, fill_fee, worst_fill_fee, FeeComponent, FeeRounding, FeeSchedule,
+    };
     use crate::amount::Rounding;
     use crate::num::{PosMag, PosQ, Sign, Q};
     use crate::opt::Opt;
@@ -1000,5 +1298,127 @@ mod tests {
             panic!("expected E3HJ6Z3G15P9 fees");
         };
         assert!(f_e3hj6 == alloc::vec![ratio(21, 100), ratio(4, 100), ratio(11, 100)]);
+    }
+
+    #[test]
+    fn composite_fee_sums_components_with_per_contract_and_notional_units_and_enforces_bounds() {
+        use crate::funding::{spot_fill_fee, spot_reserve, OrderSpec};
+        use crate::schema::Side;
+
+        let cent = quantum(100);
+        let bp = quantum(10_000);
+        // Cost-plus futures schedule: 0.1% notional + $0.10/ct venue + $0.01/ct clearing.
+        let parts = alloc::vec![
+            FeeComponent::Notional {
+                rate: ratio(1, 1_000),
+                rounding: Rounding::Up,
+                quantum: bp.clone(),
+            },
+            FeeComponent::PerContract {
+                rate: ratio(10, 100),
+                rounding: Rounding::Up,
+                quantum: cent.clone(),
+            },
+            FeeComponent::PerContract {
+                rate: ratio(1, 100),
+                rounding: Rounding::Up,
+                quantum: cent.clone(),
+            },
+        ];
+        let unrounded = FeeSchedule::Composite {
+            parts: parts.clone(),
+            rounding: Opt::None,
+        };
+        let rounded_half_even = FeeSchedule::Composite {
+            parts: parts.clone(),
+            rounding: Opt::Some {
+                value: FeeRounding {
+                    rounding: Rounding::HalfEven,
+                    quantum: cent.clone(),
+                },
+            },
+        };
+
+        // 1 contract, contract_size=10000, price=$0.00321 ($32.10 notional):
+        // $0.0321 + $0.10 + $0.01 = $0.1421 (exact), $0.14 (HalfEven $0.01).
+        let units = Q::from_u64(10_000);
+        let price = ratio(321, 100_000);
+        let Opt::Some { value: f_exact } =
+            spot_fill_fee(&unrounded, &Q::one(), &units, &price)
+        else {
+            panic!("unrounded composite spot_fill_fee");
+        };
+        assert!(f_exact == ratio(1421, 10_000));
+
+        let Opt::Some { value: f_rounded } =
+            spot_fill_fee(&rounded_half_even, &Q::one(), &units, &price)
+        else {
+            panic!("rounded composite spot_fill_fee");
+        };
+        assert!(f_rounded == ratio(14, 100));
+
+        // 3 contracts: 3*$32.10*0.001 = $0.0963 + $0.30 + $0.03 = $0.4263 -> $0.43 HalfEven.
+        let Opt::Some { value: f3 } =
+            spot_fill_fee(&rounded_half_even, &Q::from_u64(3), &units, &price)
+        else {
+            panic!("3-contract composite spot_fill_fee");
+        };
+        assert!(f3 == ratio(43, 100));
+
+        // Adversarial 1: empty parts refused everywhere.
+        let empty = FeeSchedule::Composite {
+            parts: alloc::vec![],
+            rounding: Opt::None,
+        };
+        assert!(matches!(
+            spot_fill_fee(&empty, &Q::one(), &units, &price),
+            Opt::None
+        ));
+        assert!(matches!(
+            fill_fee(&empty, &Q::one(), &price, &Q::one()),
+            Opt::None
+        ));
+
+        // Adversarial 2: netted sell with combined notional slope > 1 (0.6 + 0.6 = 1.2) and no
+        // max_fill_price MUST be refused by spot_reserve!
+        let bad_sell = FeeSchedule::Composite {
+            parts: alloc::vec![
+                FeeComponent::Notional {
+                    rate: ratio(6, 10),
+                    rounding: Rounding::Up,
+                    quantum: cent.clone(),
+                },
+                FeeComponent::Notional {
+                    rate: ratio(6, 10),
+                    rounding: Rounding::Up,
+                    quantum: cent.clone(),
+                },
+            ],
+            rounding: Opt::None,
+        };
+        let sell_order = OrderSpec {
+            side: Side::Sell,
+            quantity: Q::one(),
+            limit: ratio(10, 1),
+            least_fill: quantum(1),
+            price_tick: cent.clone(),
+        };
+        assert!(matches!(
+            spot_reserve(&sell_order, &Q::one(), &[bad_sell], &cent, &Opt::None, true),
+            Opt::None
+        ));
+
+        // Positive netted sell with combined slope <= 1 (0.001) admits cleanly.
+        assert!(matches!(
+            spot_reserve(
+                &sell_order,
+                &Q::one(),
+                &[rounded_half_even],
+                &cent,
+                &Opt::None,
+                true
+            ),
+            Opt::Some { .. }
+        ));
     }
 }

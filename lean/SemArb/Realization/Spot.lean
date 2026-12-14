@@ -335,4 +335,522 @@ theorem premium_debit_spec (order : funding.OrderSpec) (m : num.Q)
   cases side : order.side <;> cases r <;>
     simp [funding.AwardFunding.debit, funding.paid_award_debit, side, reserve]
 
+/-! ## Composite multi-component linear fill fees (`FeeSchedule::Composite`) -/
+
+/-- Quantity basis for one `FeeComponent` on a linear/futures fill: per-contract components
+charge on listing quantity `qty`, notional/ticket/carry components charge on delivered
+quantity `base = qty * units`, and binary quadratic components are refused (`none`). -/
+def componentChargeQuantity (part : fees.FeeComponent) (qty base : ℚ) : Option ℚ :=
+  match part with
+  | .PerContract _ _ _ | .MinTicketPerContract _ _ _ _ => some qty
+  | .Zero | .Notional _ _ _ | .FlatTicket _ | .MinTicketNotional _ _ _ _
+  | .TieredNotional _ _ _ | .CarryFinancing _ _ _ _ => some base
+  | .Quadratic _ _ _ => none
+
+/-- Exact Aeneas WP refinement for `exact::funding::spot::component_charge_quantity`. -/
+theorem component_charge_quantity_spec (part : fees.FeeComponent) (quantity base : num.Q)
+    (hq : QWF quantity) (hb : QWF base) :
+    funding.spot.component_charge_quantity part quantity base ⦃ r =>
+      match r with
+      | .None => componentChargeQuantity part (absQ quantity) (absQ base) = none
+      | .Some q =>
+          QWF q ∧ qLimbs q ≤ max (qLimbs quantity) (qLimbs base) ∧
+          componentChargeQuantity part (absQ quantity) (absQ base) = some (absQ q) ⦄ := by
+  unfold funding.spot.component_charge_quantity
+  cases part <;> simp only [componentChargeQuantity, q_clone_eq, ok_bind, spec_ok]
+  · exact ⟨hb, le_max_right _ _, trivial⟩
+  · exact ⟨hq, le_max_left _ _, trivial⟩
+  · exact ⟨hb, le_max_right _ _, trivial⟩
+  · exact ⟨hb, le_max_right _ _, trivial⟩
+  · exact ⟨hq, le_max_left _ _, trivial⟩
+  · exact ⟨hb, le_max_right _ _, trivial⟩
+  · exact ⟨hb, le_max_right _ _, trivial⟩
+  · exact ⟨hb, le_max_right _ _, trivial⟩
+
+/-- Non-negative well-formed elementary linear components inside `FeeSchedule::Composite`
+(covering cost-plus broker notional + per-contract venue/clearing + tickets + carry). -/
+def LinearComponentWF : fees.FeeComponent → Prop
+  | .Zero => True
+  | .PerContract r _ qm => QWF r ∧ 0 ≤ absQ r ∧ PosQWF qm
+  | .Notional r _ qm => QWF r ∧ 0 ≤ absQ r ∧ PosQWF qm
+  | .FlatTicket f => QWF f ∧ 0 ≤ absQ f
+  | .MinTicketPerContract r mf _ qm => QWF r ∧ 0 ≤ absQ r ∧ QWF mf ∧ 0 ≤ absQ mf ∧ PosQWF qm
+  | .MinTicketNotional r mf _ qm => QWF r ∧ 0 ≤ absQ r ∧ QWF mf ∧ 0 ≤ absQ mf ∧ PosQWF qm
+  | .CarryFinancing rp per _ qm => QWF rp ∧ 0 ≤ absQ rp ∧ QWF per ∧ 0 ≤ absQ per ∧ PosQWF qm
+  | .Quadratic _ _ _ | .TieredNotional _ _ _ => False
+
+def linearComponentLimbs : fees.FeeComponent → Nat
+  | .Zero => 1
+  | .PerContract r _ qm => max (qLimbs r) (posQLimbs qm)
+  | .Notional r _ qm => max (qLimbs r) (posQLimbs qm)
+  | .FlatTicket f => qLimbs f
+  | .MinTicketPerContract r mf _ qm => max (max (qLimbs r) (qLimbs mf)) (posQLimbs qm)
+  | .MinTicketNotional r mf _ qm => max (max (qLimbs r) (qLimbs mf)) (posQLimbs qm)
+  | .CarryFinancing rp per _ qm => max (max (qLimbs rp) (qLimbs per)) (posQLimbs qm)
+  | .Quadratic _ _ _ | .TieredNotional _ _ _ => 0
+
+/-- Exact rational fee of one linear `FeeComponent` on a positive linear/futures fill with
+listing quantity `qty`, delivered quantity `base = qty * units`, and unit `price`. -/
+def linearComponentFee : (p : fees.FeeComponent) → LinearComponentWF p → ℚ → ℚ → ℚ → ℚ
+  | .Zero, _, _, _, _ => 0
+  | .PerContract r m qm, wf, qty, _, _ =>
+      (absRounding m).apply (absQuantum qm wf.2.2) (absQ r * qty)
+  | .Notional r m qm, wf, _, base, price =>
+      (absRounding m).apply (absQuantum qm wf.2.2) (absQ r * base * price)
+  | .FlatTicket f, _, _, _, _ => absQ f
+  | .MinTicketPerContract r mf m qm, wf, qty, _, _ =>
+      max ((absRounding m).apply (absQuantum qm wf.2.2.2.2) (absQ r * qty)) (absQ mf)
+  | .MinTicketNotional r mf m qm, wf, _, base, price =>
+      max ((absRounding m).apply (absQuantum qm wf.2.2.2.2) (absQ r * base * price)) (absQ mf)
+  | .CarryFinancing rp per m qm, wf, _, base, price =>
+      (absRounding m).apply (absQuantum qm wf.2.2.2.2) (absQ rp * absQ per * base * price)
+  | .Quadratic _ _ _, wf, _, _, _ => False.elim wf
+  | .TieredNotional _ _ _, wf, _, _, _ => False.elim wf
+
+/-- Exact rational sum over a list of well-formed linear fee components. -/
+def linearComponentsSum (parts : List fees.FeeComponent)
+    (hwf : ∀ p ∈ parts, LinearComponentWF p) (qty base price : ℚ) : ℚ :=
+  match parts with
+  | [] => 0
+  | p :: ps =>
+      linearComponentFee p (hwf p (List.mem_cons_self ..)) qty base price +
+        linearComponentsSum ps (fun x hx => hwf x (List.mem_cons_of_mem p hx)) qty base price
+
+private theorem linearComponentsSum_take_succ (parts : List fees.FeeComponent)
+    (hwf : ∀ p ∈ parts, LinearComponentWF p) (qty base price : ℚ)
+    (i : Nat) (hi : i < parts.length) :
+    linearComponentsSum (parts.take (i + 1)) (fun x hx => hwf x (List.mem_of_mem_take hx)) qty base price =
+      linearComponentsSum (parts.take i) (fun x hx => hwf x (List.mem_of_mem_take hx)) qty base price +
+        linearComponentFee parts[i] (hwf parts[i] (List.getElem_mem hi)) qty base price := by
+  induction parts generalizing i with
+  | nil => simp at hi
+  | cons p ps ih =>
+    cases i with
+    | zero =>
+      simp [linearComponentsSum]
+    | succ k =>
+      simp only [List.take_succ_cons, linearComponentsSum, List.getElem_cons_succ]
+      rw [ih (fun x hx => hwf x (List.mem_cons_of_mem p hx)) k (Nat.lt_of_succ_lt_succ hi)]
+      ring
+
+/-- Exact Aeneas WP refinement of `exact::fees::component_fill_fee` on a linear component with
+its matched charge quantity. -/
+theorem component_fill_fee_linear_spec (p : fees.FeeComponent) (wf : LinearComponentWF p)
+    (quantity base q_in price units : num.Q) (B : Nat)
+    (hqwf : QWF q_in) (hpwf : QWF price) (huwf : QWF units)
+    (hqpos : 0 < absQ q_in) (hppos : 0 < absQ price) (hupos : 0 < absQ units)
+    (hmatch : componentChargeQuantity p (absQ quantity) (absQ base) = some (absQ q_in))
+    (hcap : 16 * B + 24 < Usize.max)
+    (hlims : qLimbs q_in ≤ 2 * B ∧ qLimbs price ≤ B ∧ qLimbs units ≤ B ∧
+      linearComponentLimbs p ≤ B) :
+    fees.component_fill_fee p q_in price units ⦃ r =>
+      match r with
+      | .None => False
+      | .Some out =>
+          QWF out ∧ qLimbs out ≤ 8 * B + 8 ∧
+          absQ out = linearComponentFee p wf (absQ quantity) (absQ base) (absQ price) ⦄ := by
+  obtain ⟨hql, hpl, _, hcoml⟩ := hlims
+  unfold fees.component_fill_fee
+  apply WP.spec_bind (q_is_negative_spec q_in hqwf)
+  intro bneg hbneg
+  have hnotneg : bneg = false := by
+    cases h : bneg with
+    | false => rfl
+    | true => exact absurd (hbneg.mp h) (not_lt.mpr (le_of_lt hqpos))
+  simp only [hnotneg, Bool.false_eq_true, ↓reduceIte]
+  apply WP.spec_bind (q_is_positive_spec units huwf)
+  intro bupos hbupos
+  have hupost : bupos = true := hbupos.mpr hupos
+  simp only [hupost, ↓reduceIte]
+  cases p with
+  | Zero =>
+    apply WP.spec_bind q_zero_spec
+    rintro z ⟨hzv, hzwf, hzl⟩
+    rw [spec_ok]
+    exact ⟨hzwf, by omega, hzv⟩
+  | PerContract rate mode qm =>
+    obtain ⟨hrwf, hr0, hqmwf⟩ := wf
+    have hrl : qLimbs rate ≤ B := le_trans (le_max_left _ _) hcoml
+    have hqml : posQLimbs qm ≤ B := le_trans (le_max_right _ _) hcoml
+    have hqeq : absQ q_in = absQ quantity := Option.some.inj hmatch.symm
+    apply WP.spec_bind (q_is_negative_spec rate hrwf)
+    intro brneg hbrneg
+    have hbrf : brneg = false := by
+      cases h : brneg with
+      | false => rfl
+      | true => exact absurd (hbrneg.mp h) (not_lt.mpr hr0)
+    simp only [hbrf, Bool.false_eq_true, ↓reduceIte]
+    apply WP.spec_bind (q_mul_spec rate q_in hrwf hqwf (by omega))
+    rintro raw ⟨hrawv, hrawwf, hrawl⟩
+    apply WP.spec_bind (rounding_apply_spec mode qm raw hqmwf hrawwf (by omega))
+    rintro out ⟨houtv, houtwf, houtl⟩
+    rw [spec_ok]
+    exact ⟨houtwf, by omega, by simp only [linearComponentFee, houtv, hrawv, hqeq]⟩
+  | Notional rate mode qm =>
+    obtain ⟨hrwf, hr0, hqmwf⟩ := wf
+    have hrl : qLimbs rate ≤ B := le_trans (le_max_left _ _) hcoml
+    have hqml : posQLimbs qm ≤ B := le_trans (le_max_right _ _) hcoml
+    have hbeq : absQ q_in = absQ base := Option.some.inj hmatch.symm
+    apply WP.spec_bind (q_is_negative_spec rate hrwf)
+    intro brneg hbrneg
+    have hbrf : brneg = false := by
+      cases h : brneg with
+      | false => rfl
+      | true => exact absurd (hbrneg.mp h) (not_lt.mpr hr0)
+    simp only [hbrf, Bool.false_eq_true, ↓reduceIte]
+    apply WP.spec_bind (q_is_negative_spec price hpwf)
+    intro bpneg hbpneg
+    have hbpf : bpneg = false := by
+      cases h : bpneg with
+      | false => rfl
+      | true => exact absurd (hbpneg.mp h) (not_lt.mpr (le_of_lt hppos))
+    simp only [hbpf, Bool.false_eq_true, ↓reduceIte]
+    apply WP.spec_bind (q_mul_spec rate q_in hrwf hqwf (by omega))
+    rintro q1 ⟨hq1v, hq1wf, hq1l⟩
+    apply WP.spec_bind (q_mul_spec q1 price hq1wf hpwf (by omega))
+    rintro raw ⟨hrawv, hrawwf, hrawl⟩
+    apply WP.spec_bind (rounding_apply_spec mode qm raw hqmwf hrawwf (by omega))
+    rintro out ⟨houtv, houtwf, houtl⟩
+    rw [spec_ok]
+    exact ⟨houtwf, by omega, by simp only [linearComponentFee, houtv, hrawv, hq1v, hbeq]⟩
+  | FlatTicket fee =>
+    obtain ⟨hfwf, hf0⟩ := wf
+    apply WP.spec_bind (q_is_negative_spec fee hfwf)
+    intro bfneg hbfneg
+    have hbff : bfneg = false := by
+      cases h : bfneg with
+      | false => rfl
+      | true => exact absurd (hbfneg.mp h) (not_lt.mpr hf0)
+    simp only [hbff, Bool.false_eq_true, ↓reduceIte]
+    apply WP.spec_bind (q_is_zero_spec q_in hqwf)
+    intro bqz hbqz
+    have hbqzf : bqz = false := by
+      cases h : bqz with
+      | false => rfl
+      | true => exact absurd (hbqz.mp h) (ne_of_gt hqpos)
+    have hfl : qLimbs fee ≤ B := hcoml
+    simp only [hbqzf, Bool.false_eq_true, ↓reduceIte, q_clone_eq, ok_bind, spec_ok]
+    exact ⟨hfwf, by omega, rfl⟩
+  | MinTicketPerContract rate min_fee mode qm =>
+    obtain ⟨hrwf, hr0, hmfwf, hmf0, hqmwf⟩ := wf
+    have hrl : qLimbs rate ≤ B := le_trans (le_max_left _ _) (le_trans (le_max_left _ _) hcoml)
+    have hmfl : qLimbs min_fee ≤ B := le_trans (le_max_right _ _) (le_trans (le_max_left _ _) hcoml)
+    have hqml : posQLimbs qm ≤ B := le_trans (le_max_right _ _) hcoml
+    have hqeq : absQ q_in = absQ quantity := Option.some.inj hmatch.symm
+    apply WP.spec_bind (q_is_negative_spec rate hrwf)
+    intro brneg hbrneg
+    have hbrf : brneg = false := by
+      cases h : brneg with
+      | false => rfl
+      | true => exact absurd (hbrneg.mp h) (not_lt.mpr hr0)
+    simp only [hbrf, Bool.false_eq_true, ↓reduceIte]
+    apply WP.spec_bind (q_is_negative_spec min_fee hmfwf)
+    intro bmfneg hbmfneg
+    have hbmff : bmfneg = false := by
+      cases h : bmfneg with
+      | false => rfl
+      | true => exact absurd (hbmfneg.mp h) (not_lt.mpr hmf0)
+    simp only [hbmff, Bool.false_eq_true, ↓reduceIte]
+    apply WP.spec_bind (q_is_zero_spec q_in hqwf)
+    intro bqz hbqz
+    have hbqzf : bqz = false := by
+      cases h : bqz with
+      | false => rfl
+      | true => exact absurd (hbqz.mp h) (ne_of_gt hqpos)
+    simp only [hbqzf, Bool.false_eq_true, ↓reduceIte]
+    apply WP.spec_bind (q_mul_spec rate q_in hrwf hqwf (by omega))
+    rintro raw ⟨hrawv, hrawwf, hrawl⟩
+    apply WP.spec_bind (rounding_apply_spec mode qm raw hqmwf hrawwf (by omega))
+    rintro rnd ⟨hrndv, hrndwf, hrndl⟩
+    apply WP.spec_bind (q_max_spec rnd min_fee hrndwf hmfwf (by omega))
+    rintro out ⟨houtv, houtwf, houtl⟩
+    rw [spec_ok]
+    exact ⟨houtwf, by omega, by simp only [linearComponentFee, houtv, hrndv, hrawv, hqeq]⟩
+  | MinTicketNotional rate min_fee mode qm =>
+    obtain ⟨hrwf, hr0, hmfwf, hmf0, hqmwf⟩ := wf
+    have hrl : qLimbs rate ≤ B := le_trans (le_max_left _ _) (le_trans (le_max_left _ _) hcoml)
+    have hmfl : qLimbs min_fee ≤ B := le_trans (le_max_right _ _) (le_trans (le_max_left _ _) hcoml)
+    have hqml : posQLimbs qm ≤ B := le_trans (le_max_right _ _) hcoml
+    have hbeq : absQ q_in = absQ base := Option.some.inj hmatch.symm
+    apply WP.spec_bind (q_is_negative_spec rate hrwf)
+    intro brneg hbrneg
+    have hbrf : brneg = false := by
+      cases h : brneg with
+      | false => rfl
+      | true => exact absurd (hbrneg.mp h) (not_lt.mpr hr0)
+    simp only [hbrf, Bool.false_eq_true, ↓reduceIte]
+    apply WP.spec_bind (q_is_negative_spec min_fee hmfwf)
+    intro bmfneg hbmfneg
+    have hbmff : bmfneg = false := by
+      cases h : bmfneg with
+      | false => rfl
+      | true => exact absurd (hbmfneg.mp h) (not_lt.mpr hmf0)
+    simp only [hbmff, Bool.false_eq_true, ↓reduceIte]
+    apply WP.spec_bind (q_is_negative_spec price hpwf)
+    intro bpneg hbpneg
+    have hbpf : bpneg = false := by
+      cases h : bpneg with
+      | false => rfl
+      | true => exact absurd (hbpneg.mp h) (not_lt.mpr (le_of_lt hppos))
+    simp only [hbpf, Bool.false_eq_true, ↓reduceIte]
+    apply WP.spec_bind (q_is_zero_spec q_in hqwf)
+    intro bqz hbqz
+    have hbqzf : bqz = false := by
+      cases h : bqz with
+      | false => rfl
+      | true => exact absurd (hbqz.mp h) (ne_of_gt hqpos)
+    simp only [hbqzf, Bool.false_eq_true, ↓reduceIte]
+    apply WP.spec_bind (q_mul_spec rate q_in hrwf hqwf (by omega))
+    rintro q1 ⟨hq1v, hq1wf, hq1l⟩
+    apply WP.spec_bind (q_mul_spec q1 price hq1wf hpwf (by omega))
+    rintro raw ⟨hrawv, hrawwf, hrawl⟩
+    apply WP.spec_bind (rounding_apply_spec mode qm raw hqmwf hrawwf (by omega))
+    rintro rnd ⟨hrndv, hrndwf, hrndl⟩
+    apply WP.spec_bind (q_max_spec rnd min_fee hrndwf hmfwf (by omega))
+    rintro out ⟨houtv, houtwf, houtl⟩
+    rw [spec_ok]
+    exact ⟨houtwf, by omega, by simp only [linearComponentFee, houtv, hrndv, hrawv, hq1v, hbeq]⟩
+  | CarryFinancing rp per mode qm =>
+    obtain ⟨hrpwf, hrp0, hperwf, hper0, hqmwf⟩ := wf
+    have hrpl : qLimbs rp ≤ B := le_trans (le_max_left _ _) (le_trans (le_max_left _ _) hcoml)
+    have hperl : qLimbs per ≤ B := le_trans (le_max_right _ _) (le_trans (le_max_left _ _) hcoml)
+    have hqml : posQLimbs qm ≤ B := le_trans (le_max_right _ _) hcoml
+    have hbeq : absQ q_in = absQ base := Option.some.inj hmatch.symm
+    apply WP.spec_bind (q_is_negative_spec rp hrpwf)
+    intro b1 hb1
+    have hb1f : b1 = false := by
+      cases h : b1 with
+      | false => rfl
+      | true => exact absurd (hb1.mp h) (not_lt.mpr hrp0)
+    simp only [hb1f, Bool.false_eq_true, ↓reduceIte]
+    apply WP.spec_bind (q_is_negative_spec per hperwf)
+    intro b2 hb2
+    have hb2f : b2 = false := by
+      cases h : b2 with
+      | false => rfl
+      | true => exact absurd (hb2.mp h) (not_lt.mpr hper0)
+    simp only [hb2f, Bool.false_eq_true, ↓reduceIte]
+    apply WP.spec_bind (q_is_negative_spec price hpwf)
+    intro b3 hb3
+    have hb3f : b3 = false := by
+      cases h : b3 with
+      | false => rfl
+      | true => exact absurd (hb3.mp h) (not_lt.mpr (le_of_lt hppos))
+    simp only [hb3f, Bool.false_eq_true, ↓reduceIte]
+    apply WP.spec_bind (q_mul_spec rp per hrpwf hperwf (by omega))
+    rintro q1 ⟨hq1v, hq1wf, hq1l⟩
+    apply WP.spec_bind (q_mul_spec q1 q_in hq1wf hqwf (by omega))
+    rintro q2 ⟨hq2v, hq2wf, hq2l⟩
+    apply WP.spec_bind (q_mul_spec q2 price hq2wf hpwf (by omega))
+    rintro raw ⟨hrawv, hrawwf, hrawl⟩
+    apply WP.spec_bind (rounding_apply_spec mode qm raw hqmwf hrawwf (by omega))
+    rintro out ⟨houtv, houtwf, houtl⟩
+    rw [spec_ok]
+    exact ⟨houtwf, by omega, by simp only [linearComponentFee, houtv, hrawv, hq2v, hq1v, hbeq]⟩
+  | Quadratic _ _ _ => exact False.elim wf
+  | TieredNotional _ _ _ => exact False.elim wf
+
+/-- An empty `FeeSchedule::Composite` is always refused by `spot_fill_fee` (fail closed). -/
+theorem spot_fill_fee_composite_empty_spec
+    (parts : alloc.vec.Vec fees.FeeComponent) (outer : opt.Opt fees.FeeRounding)
+    (quantity units price : num.Q)
+    (hq : QWF quantity) (hu : QWF units) (hp : QWF price)
+    (hcap : 2 * (qLimbs quantity + qLimbs units) + 2 < Usize.max)
+    (hemp : parts.val = []) :
+    funding.spot.spot_fill_fee (.Composite parts outer) quantity units price ⦃ r =>
+      r = .None ⦄ := by
+  unfold funding.spot.spot_fill_fee
+  apply WP.spec_bind (q_is_positive_spec quantity hq)
+  intro b1 _
+  cases b1 with
+  | false => simp only [Bool.false_eq_true, ↓reduceIte, spec_ok]
+  | true =>
+    simp only [↓reduceIte]
+    apply WP.spec_bind (q_is_positive_spec units hu)
+    intro b2 _
+    cases b2 with
+    | false => simp only [Bool.false_eq_true, ↓reduceIte, spec_ok]
+    | true =>
+      simp only [↓reduceIte]
+      apply WP.spec_bind (q_is_positive_spec price hp)
+      intro b3 _
+      cases b3 with
+      | false => simp only [Bool.false_eq_true, ↓reduceIte, spec_ok]
+      | true =>
+        simp only [↓reduceIte]
+        apply WP.spec_bind (q_mul_spec quantity units hq hu hcap)
+        intro _ _
+        apply WP.spec_bind (alloc.vec.Vec.is_empty.spec parts)
+        intro be hbe
+        have hbet : be = true := by simpa [hemp] using hbe
+        simp only [hbet, ↓reduceIte, spec_ok]
+
+/-- Exact Aeneas WP refinement of `exact::funding::spot::spot_fill_fee` for any non-empty
+`FeeSchedule::Composite` of linear components (e.g. Coinbase CDE cost-plus broker notional
+commission + per-contract venue fee + per-contract clearing fee + optional outer rounding):
+proves exact rational equality with the sum of each component evaluated on its own quantity
+basis (`quantity` for per-contract, `quantity * units` for notional), rounded by `outer`. -/
+theorem spot_fill_fee_composite_spec
+    (parts : alloc.vec.Vec fees.FeeComponent) (outer : opt.Opt fees.FeeRounding)
+    (quantity units price : num.Q) (B : Nat)
+    (hne : parts.val ≠ [])
+    (hq : QWF quantity) (hu : QWF units) (hp : QWF price)
+    (hqpos : 0 < absQ quantity) (hupos : 0 < absQ units) (hppos : 0 < absQ price)
+    (hwf : ∀ p ∈ parts.val, LinearComponentWF p)
+    (houter : match outer with | .None => True | .Some fr => PosQWF fr.quantum ∧ posQLimbs fr.quantum ≤ B)
+    (hcap : (parts.val.length + 2) * (16 * B + 24) < Usize.max)
+    (hlims : qLimbs quantity ≤ B ∧ qLimbs units ≤ B ∧ qLimbs price ≤ B ∧
+      ∀ p ∈ parts.val, linearComponentLimbs p ≤ B) :
+    funding.spot.spot_fill_fee (.Composite parts outer) quantity units price ⦃ r =>
+      match r with
+      | .None => False
+      | .Some total =>
+          QWF total ∧
+          let rawSum := linearComponentsSum parts.val hwf (absQ quantity) (absQ quantity * absQ units) (absQ price)
+          absQ total = match outer, houter with
+            | .None, _ => rawSum
+            | .Some fr, ho => (absRounding fr.rounding).apply (absQuantum fr.quantum ho.1) rawSum ⦄ := by
+  obtain ⟨hql, hul, hpl, hpartl⟩ := hlims
+  have h16B : 16 * B + 24 < Usize.max :=
+    lt_of_le_of_lt (Nat.le_mul_of_pos_left _ (by omega)) hcap
+  have hlen_max : parts.val.length < Usize.max := by
+    have h1 : parts.val.length + 2 ≤ (parts.val.length + 2) * (16 * B + 24) :=
+      Nat.le_mul_of_pos_right _ (by omega)
+    omega
+  unfold funding.spot.spot_fill_fee
+  apply WP.spec_bind (q_is_positive_spec quantity hq)
+  intro b1 hb1
+  simp only [hb1.mpr hqpos, ↓reduceIte]
+  apply WP.spec_bind (q_is_positive_spec units hu)
+  intro b2 hb2
+  simp only [hb2.mpr hupos, ↓reduceIte]
+  apply WP.spec_bind (q_is_positive_spec price hp)
+  intro b3 hb3
+  simp only [hb3.mpr hppos, ↓reduceIte]
+  apply WP.spec_bind (q_mul_spec quantity units hq hu (by omega))
+  rintro base ⟨hbasev, hbasewf, hbasel⟩
+  have hbasepos : 0 < absQ base := by rw [hbasev]; exact mul_pos hqpos hupos
+  apply WP.spec_bind (alloc.vec.Vec.is_empty.spec parts)
+  intro be hbe
+  have hbef : be = false := by
+    cases h : be with
+    | false => rfl
+    | true => exact absurd (by simpa [h] using hbe) hne
+  simp only [hbef, Bool.false_eq_true, ↓reduceIte]
+  set s1 := alloc.vec.Vec.deref parts
+  have hs1_val : s1.val = parts.val := by simp [s1, alloc.vec.Vec.deref]
+  have hloop :
+      funding.spot.composite_spot_fill_fee_sum s1 quantity units base price ⦃ res =>
+        match res with
+        | .None => False
+        | .Some acc =>
+            QWF acc ∧ qLimbs acc ≤ parts.val.length * (8 * B + 10) ∧
+            absQ acc = linearComponentsSum parts.val hwf (absQ quantity) (absQ base) (absQ price) ⦄ := by
+    unfold funding.spot.composite_spot_fill_fee_sum funding.spot.composite_spot_fill_fee_sum_loop
+    apply WP.spec_bind q_zero_spec
+    rintro z ⟨hzv, hzwf, hzl⟩
+    apply loop.spec_decr_nat
+      (measure := fun st : num.Q × Std.Usize => parts.val.length - st.2.val)
+      (inv := fun st : num.Q × Std.Usize =>
+        st.2.val ≤ parts.val.length ∧ QWF st.1 ∧ qLimbs st.1 ≤ st.2.val * (8 * B + 10) ∧
+        absQ st.1 = linearComponentsSum (parts.val.take st.2.val)
+          (fun x hx => hwf x (List.mem_of_mem_take hx)) (absQ quantity) (absQ base) (absQ price))
+    · rintro ⟨tot, i⟩ ⟨hi, htotwf, htotl, htotv⟩
+      dsimp only at *
+      unfold funding.spot.composite_spot_fill_fee_sum_loop.body
+      by_cases hlt : i < Slice.len s1
+      · rw [ite_eq_left hlt]
+        have hlt_nat : i.val < parts.val.length := by simpa [Slice.len, hs1_val] using hlt
+        have hmem : parts.val[i.val]'hlt_nat ∈ parts.val := List.getElem_mem hlt_nat
+        have hidx : Slice.index_usize s1 i = ok (parts.val[i.val]'hlt_nat) := by
+          have h0 := eq_ok_of_spec_eq (Slice.index_usize_spec s1 i (by simpa [Slice.length, hs1_val] using hlt_nat))
+          simpa [hs1_val] using h0
+        rw [hidx, ok_bind]
+        set p := parts.val[i.val]'hlt_nat
+        have hpwf_i : LinearComponentWF p := hwf p hmem
+        apply WP.spec_bind (component_charge_quantity_spec p quantity base hq hbasewf)
+        intro oq hoq
+        cases oq with
+        | None =>
+          exfalso
+          cases hp_eq : p with
+          | Quadratic _ _ _ | TieredNotional _ _ _ =>
+            rw [hp_eq] at hpwf_i; exact hpwf_i
+          | Zero | PerContract _ _ _ | Notional _ _ _ | FlatTicket _
+          | MinTicketPerContract _ _ _ _ | MinTicketNotional _ _ _ _
+          | CarryFinancing _ _ _ _ =>
+            rw [hp_eq] at hoq; simp [componentChargeQuantity] at hoq
+        | Some q_in =>
+          obtain ⟨hqinwf, hqinl, hqmatch⟩ := hoq
+          have hqinpos : 0 < absQ q_in := by
+            cases hp_eq : p with
+            | Quadratic _ _ _ | TieredNotional _ _ _ =>
+              rw [hp_eq] at hpwf_i; exact False.elim hpwf_i
+            | PerContract _ _ _ | MinTicketPerContract _ _ _ _ =>
+              rw [hp_eq] at hqmatch
+              have := Option.some.inj hqmatch.symm; linarith
+            | Zero | Notional _ _ _ | FlatTicket _ | MinTicketNotional _ _ _ _
+            | CarryFinancing _ _ _ _ =>
+              rw [hp_eq] at hqmatch
+              have := Option.some.inj hqmatch.symm; linarith
+          apply WP.spec_bind (component_fill_fee_linear_spec p hpwf_i quantity base q_in price units B
+            hqinwf hp hu hqinpos hppos hupos hqmatch h16B ⟨by omega, hpl, hul, hpartl p hmem⟩)
+          intro ofee hofee
+          cases ofee with
+          | None => exact False.elim hofee
+          | Some vfee =>
+            obtain ⟨hvfwf, hvfl, hvfv⟩ := hofee
+            have hadd_cap : 2 * (qLimbs tot + qLimbs vfee) + 4 < Usize.max := by
+              have hstep_le : i.val * (8 * B + 10) ≤ parts.val.length * (8 * B + 10) :=
+                Nat.mul_le_mul_right _ (Nat.le_of_lt hlt_nat)
+              have hbound : 2 * (parts.val.length * (8 * B + 10) + (8 * B + 8)) + 4 ≤
+                  (parts.val.length + 2) * (16 * B + 24) := by
+                have heq : (parts.val.length + 2) * (16 * B + 24) =
+                    parts.val.length * (16 * B + 24) + 2 * (16 * B + 24) := Nat.add_mul ..
+                have h2 : 2 * (parts.val.length * (8 * B + 10)) = parts.val.length * (16 * B + 20) := by ring
+                have h3 : parts.val.length * (16 * B + 20) ≤ parts.val.length * (16 * B + 24) :=
+                  Nat.mul_le_mul_left _ (by omega)
+                omega
+              omega
+            apply WP.spec_bind (q_add_spec tot vfee htotwf hvfwf hadd_cap)
+            rintro tot1 ⟨htot1v, htot1wf, htot1l⟩
+            apply WP.spec_bind (Usize.add_spec (x := i) (y := 1#usize) (by simp; omega))
+            intro i2 hi2
+            have hi2v : i2.val = i.val + 1 := by simpa using hi2
+            rw [spec_ok]
+            refine ⟨⟨by rw [hi2v]; omega, htot1wf, ?_, ?_⟩, by rw [hi2v]; omega⟩
+            · dsimp only; rw [hi2v, Nat.add_mul, Nat.one_mul]; omega
+            · dsimp only
+              rw [hi2v, linearComponentsSum_take_succ parts.val hwf _ _ _ i.val hlt_nat,
+                  htot1v, htotv, hvfv]
+      · rw [ite_eq_right hlt, spec_ok]
+        have heq : i.val = parts.val.length := by
+          have : ¬ (i.val < parts.val.length) := by simpa [Slice.len, hs1_val] using hlt
+          omega
+        exact ⟨htotwf, by rwa [heq] at htotl, by simpa [heq] using htotv⟩
+    · exact ⟨Nat.zero_le _, hzwf, by simp [hzl], by simp [hzv, linearComponentsSum]⟩
+  apply WP.spec_bind hloop
+  intro res hres
+  cases res with
+  | None => exact False.elim hres
+  | Some acc =>
+    obtain ⟨haccwf, haccl, haccv⟩ := hres
+    cases outer with
+    | None =>
+      rw [spec_ok]
+      exact ⟨haccwf, by simpa [hbasev] using haccv⟩
+    | Some fr =>
+      obtain ⟨hfrwf, hfrl⟩ := houter
+      have hrcap : 2 * (qLimbs acc + 2 * posQLimbs fr.quantum) + 10 < Usize.max := by
+        have h1 : 2 * (parts.val.length * (8 * B + 10)) = parts.val.length * (16 * B + 20) := by ring
+        have h2 : parts.val.length * (16 * B + 20) ≤ parts.val.length * (16 * B + 24) :=
+          Nat.mul_le_mul_left _ (by omega)
+        have h3 : (parts.val.length + 2) * (16 * B + 24) =
+            parts.val.length * (16 * B + 24) + 2 * (16 * B + 24) := Nat.add_mul ..
+        omega
+      apply WP.spec_bind (rounding_apply_spec fr.rounding fr.quantum acc hfrwf haccwf hrcap)
+      rintro out ⟨houtv, houtwf, _⟩
+      rw [spec_ok]
+      exact ⟨houtwf, by simpa [hbasev, haccv] using houtv⟩
+
 end SemArb.Realization.Spot

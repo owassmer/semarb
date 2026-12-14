@@ -981,6 +981,8 @@ theorem funding_schedule_atomic_debit_spec
     rw [spec_ok]; intro h; exact h.1
   | QuadraticAccumulator _ _ _ =>
     rw [spec_ok]; intro h; exact h.1
+  | Composite _ _ =>
+    rw [spec_ok]; intro h; exact h.1
   | PerContract rate mode qm =>
     obtain ⟨hr_wf, hqm_wf⟩ := hs
     have hr_lc : qLimbs rate ≤ B := le_trans (le_max_left _ _) hs_lc
@@ -1849,6 +1851,7 @@ theorem funding_schedule_order_debit_spec
           | FlatTicket _ => exact absurd hpf (by simp [IsPerFillSchedule])
           | QuadraticCumulative _ _ _ _ => exact absurd hpf (by simp [IsPerFillSchedule])
           | QuadraticAccumulator _ _ _ => exact absurd hpf (by simp [IsPerFillSchedule])
+          | Composite _ _ => exact absurd hpf (by simp [IsPerFillSchedule])
           | Zero | PerContract _ _ _ | Notional _ _ _ | Quadratic _ _ _
           | MinTicketPerContract _ _ _ _ | MinTicketNotional _ _ _ _
           | TieredNotional _ _ _ | CarryFinancing _ _ _ _ => exact hvc
@@ -1864,6 +1867,8 @@ theorem funding_schedule_order_debit_spec
   | MinTicketNotional _ _ _ _ => exact hperfill_branch trivial
   | TieredNotional _ _ _ => exact hperfill_branch trivial
   | CarryFinancing _ _ _ _ => exact hperfill_branch trivial
+  | Composite _ _ =>
+    rw [spec_ok]; intro h; exact h
   | FlatTicket fee =>
     have hfee_wf : QWF fee := hs
     have hfee_lc : qLimbs fee ≤ B := hs_lc
@@ -2522,7 +2527,8 @@ private theorem ticket_pick (fee : fees.FeeSchedule) (t : num.Q) (B : Nat)
      | .MinTicketPerContract _ _ _ _ => ok t
      | .MinTicketNotional _ _ _ _ => ok t
      | .TieredNotional _ _ _ => ok t
-     | .CarryFinancing _ _ _ _ => ok t) ⦃ r =>
+     | .CarryFinancing _ _ _ _ => ok t
+     | .Composite _ _ => ok t) ⦃ r =>
       QWF r ∧ qLimbs r ≤ B ∧ absQ t ≤ absQ r ∧ ticketRate fee ≤ absQ r ⦄ := by
   cases fee <;> try exact (by rw [spec_ok]; exact ⟨tw, tl, le_rfl, tn⟩)
   case FlatTicket f =>
@@ -2607,7 +2613,8 @@ theorem ticket_test (f : fees.FeeSchedule) :
       | .MinTicketPerContract _ _ _ _ => ok false
       | .MinTicketNotional _ _ _ _ => ok false
       | .TieredNotional _ _ _ => ok false
-      | .CarryFinancing _ _ _ _ => ok false) ⦃ b => b = isTicket f ⦄ := by
+      | .CarryFinancing _ _ _ _ => ok false
+      | .Composite _ _ => ok false) ⦃ b => b = isTicket f ⦄ := by
   cases f <;> rw [spec_ok] <;> rfl
 
 private def ticketPrincipal (o : funding.OrderSpec) (F : ℚ) : ℚ :=

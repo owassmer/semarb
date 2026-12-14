@@ -21,7 +21,7 @@
 use crate::amount::Rounding;
 use crate::certificate::{RejectReason, Verdict};
 use crate::conservation::{funded_binary_claim, long_claim, ClaimPosition};
-use crate::fees::{max_tiered_rate, raw_quadratic_fee, FeeSchedule};
+use crate::fees::{max_tiered_rate, raw_quadratic_fee, FeeComponent, FeeSchedule};
 use crate::num::{Cmp, Part, PosQ, Sign, Q};
 use crate::opt::Opt;
 use crate::schema::Side;
@@ -422,7 +422,8 @@ fn schedule_atomic_debit(
         }
         FeeSchedule::FlatTicket { .. }
         | FeeSchedule::QuadraticCumulative { .. }
-        | FeeSchedule::QuadraticAccumulator { .. } => Opt::None,
+        | FeeSchedule::QuadraticAccumulator { .. }
+        | FeeSchedule::Composite { .. } => Opt::None,
         FeeSchedule::MinTicketPerContract {
             rate,
             min_fee,
@@ -528,6 +529,105 @@ fn schedule_atomic_debit(
             };
             Opt::Some {
                 value: least_fill_debit(&drawn, &charge, grid),
+            }
+        }
+    }
+}
+
+pub(super) fn component_spot_fee(part: &FeeComponent, qty: &Q, fee_price: &Q) -> Opt<Q> {
+    match part {
+        FeeComponent::Zero => Opt::Some { value: Q::zero() },
+        FeeComponent::PerContract {
+            rate,
+            rounding,
+            quantum,
+        } => {
+            let _ = rounding;
+            if rate.is_negative() {
+                return Opt::None;
+            }
+            Opt::Some {
+                value: Rounding::Up.apply(quantum, &rate.mul(qty)),
+            }
+        }
+        FeeComponent::Notional {
+            rate,
+            rounding,
+            quantum,
+        } => {
+            let _ = rounding;
+            if rate.is_negative() {
+                return Opt::None;
+            }
+            Opt::Some {
+                value: Rounding::Up.apply(quantum, &rate.mul(qty).mul(fee_price)),
+            }
+        }
+        FeeComponent::Quadratic { .. } => Opt::None,
+        FeeComponent::FlatTicket { fee } => {
+            if fee.is_negative() {
+                return Opt::None;
+            }
+            Opt::Some { value: fee.clone() }
+        }
+        FeeComponent::MinTicketPerContract {
+            rate,
+            min_fee,
+            rounding,
+            quantum,
+        } => {
+            let _ = rounding;
+            if rate.is_negative() || min_fee.is_negative() {
+                return Opt::None;
+            }
+            Opt::Some {
+                value: Rounding::Up.apply(quantum, &rate.mul(qty)).max(min_fee),
+            }
+        }
+        FeeComponent::MinTicketNotional {
+            rate,
+            min_fee,
+            rounding,
+            quantum,
+        } => {
+            let _ = rounding;
+            if rate.is_negative() || min_fee.is_negative() {
+                return Opt::None;
+            }
+            Opt::Some {
+                value: Rounding::Up
+                    .apply(quantum, &rate.mul(qty).mul(fee_price))
+                    .max(min_fee),
+            }
+        }
+        FeeComponent::TieredNotional {
+            tiers,
+            rounding,
+            quantum,
+        } => {
+            let _ = rounding;
+            match max_tiered_rate(tiers) {
+                Opt::None => Opt::None,
+                Opt::Some { value: rate } => Opt::Some {
+                    value: Rounding::Up.apply(quantum, &rate.mul(qty).mul(fee_price)),
+                },
+            }
+        }
+        FeeComponent::CarryFinancing {
+            rate_per_period,
+            periods,
+            rounding,
+            quantum,
+        } => {
+            let _ = rounding;
+            if rate_per_period.is_negative() || periods.is_negative() {
+                return Opt::None;
+            }
+            Opt::Some {
+                value: Rounding::Up.apply(
+                    quantum,
+                    &rate_per_period.mul(periods).mul(qty).mul(fee_price),
+                ),
             }
         }
     }
@@ -649,6 +749,26 @@ fn spot_schedule_fee(
                     quantum,
                     &rate_per_period.mul(periods).mul(qty).mul(&fee_price),
                 ),
+            }
+        }
+        FeeSchedule::Composite { parts, rounding } => {
+            if parts.is_empty() {
+                return Opt::None;
+            }
+            let mut total = Q::zero();
+            let mut i: usize = 0;
+            while i < parts.len() {
+                match component_spot_fee(&parts[i], qty, &fee_price) {
+                    Opt::None => return Opt::None,
+                    Opt::Some { value } => total = total.add(&value),
+                }
+                i += 1;
+            }
+            match rounding {
+                Opt::None => Opt::Some { value: total },
+                Opt::Some { value: fr } => Opt::Some {
+                    value: Rounding::Up.apply(&fr.quantum, &total),
+                },
             }
         }
     }
@@ -933,6 +1053,7 @@ fn schedule_order_debit(
                 }
             }
         },
+        FeeSchedule::Composite { .. } => Opt::None,
         FeeSchedule::Zero
         | FeeSchedule::PerContract { .. }
         | FeeSchedule::Notional { .. }

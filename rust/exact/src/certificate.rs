@@ -1610,7 +1610,8 @@ fn required_instrument_side_fee_for_schedule(
         | FeeSchedule::MinTicketPerContract { .. }
         | FeeSchedule::MinTicketNotional { .. }
         | FeeSchedule::TieredNotional { .. }
-        | FeeSchedule::CarryFinancing { .. } => {
+        | FeeSchedule::CarryFinancing { .. }
+        | FeeSchedule::Composite { .. } => {
             let mut sum_req = Opt::Some { value: Q::zero() };
             let mut fi: usize = 0;
             while fi < fills.len() {
