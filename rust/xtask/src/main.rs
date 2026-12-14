@@ -64,11 +64,6 @@ const ALLOWED_WORKSPACE_EDGES: &[(&str, &str)] = &[
     ("capture", "wire"),
     ("codec", "exact"),
     ("codec", "view"),
-    ("corpus", "exact"),
-    ("corpus", "intake"),
-    ("corpus", "reading"),
-    ("corpus", "tape"),
-    ("corpus", "view"),
     ("desk", "exact"),
     ("desk", "intake"),
     ("desk", "latent"),
@@ -776,7 +771,6 @@ const FORBIDDEN_NETWORK_CRATES: &[&str] = &[
 /// may touch sockets/TLS/HTTP).
 const NON_NETWORK_CRATES: &[&str] = &[
     "exact", "proposer", "view", "desk", "latent", "reading", "codec", "intake", "tape",
-    "corpus",
 ];
 
 /// Hold a workspace's packages to `ALLOWED_WORKSPACE_EDGES`: every normal or build dependency of

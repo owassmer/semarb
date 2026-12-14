@@ -4,25 +4,13 @@
 GLiNER2.5 checkpoint (`config.json`, `tokenizer.json`, `model.safetensors`). It is
 never frozen during System One training.
 
-## Universal Corpus (Schema 4)
+## The corpus
 
-The universal, self-expanding multi-tape semantic corpus is generated natively in Rust by
-`rust/reading/training/corpus/` (owned by `montuno`) from real public tapes and
-content-addressed governing archives, with:
-
-- lossless content-addressed `bodies.jsonl` and served governing `documents.jsonl`,
-- whole-address `occurrences.jsonl` (`body[start..end] == quote`),
-- observed-equality `rendered_value_equals` kept strictly apart from semantic attachment,
-- versioned canonical partition `choices.jsonl` carrying explicit calibrated abstention (`none`),
-- determination `cases.jsonl` (with `supersedes` latest-causal resolution) and same-source
-  declaration amendment `revisions.jsonl` keyed strictly by `(subject, stated_by)`,
-- strict multi-tape causal cuts (`usable_from.cut_ns < cut_ns` over `manifest.tapes`), and
-- `families.{sources, parents, construction}` metadata for zero-leakage prospective splits.
-
-All legacy Python corpus-mining/panel-scraping scripts and all 11 static seed JSONL/JSON
-tables (`authority.jsonl`, `formula.jsonl`, `indicators.jsonl`, `combination-*.jsonl`,
-`comparables.json`, `contingencies.jsonl`, `extent.jsonl`, `observations.jsonl`,
-`revisions.jsonl`) have been permanently retired and deleted.
+System One's corpus is the tapes themselves: every public declaration, determination,
+finalization and served governing source a tape records, read through the one fold
+(`intake::bus`) as its steps, live from capture's ring and, for archived tapes, from each
+tape's ops store (`intake::ops`). Nothing is copied into a second format. Sibling alignment
+over declared families, as a function of their members alone, is `reading::semantic::family`.
 
 ## Reading, census and evaluation
 

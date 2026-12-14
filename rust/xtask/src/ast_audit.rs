@@ -109,9 +109,7 @@ fn path_starts_with_segments(rel: &str, prefix: &str) -> bool {
 
 /// Deterministic owner attribution matching the current workspace split.
 pub fn owner_of(rel_path: &str) -> &'static str {
-    if path_starts_with_segments(rel_path, "rust/capture/src/governing")
-        || path_starts_with_segments(rel_path, "rust/reading/training/corpus/")
-    {
+    if path_starts_with_segments(rel_path, "rust/capture/src/governing") {
         return "montuno";
     }
     if path_starts_with_segments(rel_path, "rust/capture/src/orders")
@@ -831,7 +829,7 @@ fn extract_quoted_strings(slice: &str, out: &mut Vec<String>, in_array: &mut boo
 }
 
 /// Parse `[workspace]` `members = [...]` from `rust/Cargo.toml` so every workspace member
-/// (including nested crates like `reading/training/corpus` and any crate added tomorrow) is
+/// (including nested crates, and any crate added tomorrow) is
 /// audited automatically on day zero without a closed crate list.
 fn parse_workspace_members(cargo_toml: &str) -> Result<Vec<String>, String> {
     let mut in_workspace = false;
@@ -1254,7 +1252,6 @@ mod tests {
         assert_eq!(owner_of("rust/codec/src/order_wire.rs"), "avior");
         assert_eq!(owner_of("rust/latent/src/world.rs"), "homam");
         assert_eq!(owner_of("rust/reading/src/outcome.rs"), "marohu");
-        assert_eq!(owner_of("rust/reading/training/corpus/src/civil.rs"), "montuno");
         assert_eq!(owner_of("rust/capture/src/governing.rs"), "montuno");
         assert_eq!(owner_of("rust/desk/src/decide.rs"), "xihe");
     }
