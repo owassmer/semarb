@@ -90,3 +90,21 @@ currently does)".
   (24.8 GB at minute 26 of tape-20261214T0244Z before the bounded live set).
 - **The machine.** Sized from the measured state on the real tape, with a GPU for the reader; if no
   machine in the project holds it, one is provisioned.
+
+### What the one path replaces, read from the code (2026-12-14)
+
+`zstar-state replay` folds the tape itself (`desk.take(&env)`) and uses, per record: the envelope's
+seq and stamp, its record kind (`Began`/`Stopped` interrupt pending labels; a frame's origin and
+stream), the outcome's decode error and transition, markout's latency panel
+(`routes_mut().observe(&env, &out)`, brachium's `desk/src/markout/latency.rs`), and a SHA-256 over
+the raw envelopes that binds a checkpoint to its evidence prefix. An `intake::bus::Step` carries the
+same: `receipt` (record kind, frame origin and stream), `transition` (cut, stamp, ops),
+`decode_error`, `routes` and `latency` (capture's latency report rows), and `Published.chain`, a hash
+chain over every step, which binds a checkpoint to its prefix in place of the envelope hash.
+
+So the one path is a follower loop over `(Step, chain)` from a `Follower` on a ring, live (capture's
+ring) or archived (a publisher thread folding the tape onto a private ring with capture's decode
+pool and session stage). Replay's label, panel and training machinery moves onto it, and its own fold
+is deleted. markout's latency panel needs a step-based `observe` (brachium's file: a seam to agree).
+Serving reads (today's `follow`) and training are the same loop: it trains while labels mature before
+`--through`, and issues reads once trained.
