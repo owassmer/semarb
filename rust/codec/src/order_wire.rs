@@ -1525,6 +1525,67 @@ mod tests {
         );
     }
 
+    /// The first resting bid the desk has named, built as the order path builds it: 204
+    /// contracts of a Kalshi market at 2.7 cents, post-only and good till cancelled, on the
+    /// market as Kalshi's catalog states it (prices step by a tenth of a cent below 10 cents).
+    /// The body is Kalshi's CreateOrderV2Request: the YES price in four decimals, the count in
+    /// two, and the maker-only flag. A limit between two steps of that band is refused.
+    #[test]
+    fn a_post_only_bid_below_ten_cents_is_written_on_the_markets_own_price_band() {
+        let mut view = view::Folded::default();
+        let rows = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows");
+        let zero = Stamp { wall_ns: 0, monotonic_ns: 0 };
+        for ev in crate::terms::load_venue_terms_dir(&rows.join("sources")).expect("declarations") {
+            view.apply(0, zero, &ev);
+        }
+        // The market's series, its event and the market itself, each as Kalshi's catalog states it.
+        for (channel, name) in [
+            ("rest/series", "series_KXTRUMPADMINLEAVE"),
+            ("rest/event", "event_KXTRUMPADMINLEAVE-26DEC31"),
+            ("rest/markets", "market_tapered_deci_cent"),
+        ] {
+            let recorded: Value = serde_json::from_slice(
+                &std::fs::read(rows.join(format!("evidence/fixtures/kalshi/catalog/{name}.json"))).expect("fixture"),
+            )
+            .expect("json");
+            let page = serde_json::to_vec(&recorded["payload"]).expect("page");
+            for ev in crate::declared_frame("kalshi", channel, "", 1, &page).expect("the catalog page") {
+                view.apply(0, zero, &ev);
+            }
+        }
+        let at = crate::num::parse_rfc3339("test", "2026-12-14T17:00:00Z").expect("utc");
+        let bid = |limit: &str| OutboundOrderIntent {
+            origin: "kalshi".to_owned(),
+            account: "k-acct".to_owned(),
+            client_order_id: "first-bid".to_owned(),
+            listing_code: "KXTRUMPADMINLEAVE-26DEC31-MRUB".to_owned(),
+            intent: OrderIntent::BuyLong,
+            qty: parse_q("204"),
+            limit_price: parse_q(limit),
+            worst_debit: parse_q("5.89"),
+            worst_loss: parse_q("5.89"),
+            time_in_force: TimeInForce::GoodTillCanceled,
+            post_only: true,
+            deadline_monotonic_ns: 9_999_999,
+        };
+        let raw = encode_order_submission(&view, &bid("0.027"), &at).expect("the bid is written");
+        let envelope: Value = serde_json::from_slice(&raw).expect("json");
+        assert_eq!(
+            envelope["body"],
+            json!({
+                "ticker": "KXTRUMPADMINLEAVE-26DEC31-MRUB",
+                "client_order_id": "first-bid",
+                "side": "bid",
+                "count": "204.00",
+                "price": "0.0270",
+                "time_in_force": "good_till_canceled",
+                "self_trade_prevention_type": "taker_at_cross",
+                "post_only": true,
+            })
+        );
+        assert!(encode_order_submission(&view, &bid("0.0275"), &at).is_err());
+    }
+
     #[test]
     fn encode_order_submission_roundtrips_through_decode_order_wire_across_all_4_venues() {
         let mut view = view::Folded::default();
