@@ -1929,6 +1929,17 @@ def enqueue_job(job_payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def queue_rank(data: dict[str, Any]) -> tuple[int, int]:
+    """Where a job stands: a build first, whatever priority it was sent with, then every other
+    job by its priority (0 integration and lands, 1 builds as sent, 2 branches). A build is about
+    a minute of compile that moves no ref, and a read of a real tape waits on its binary; ranked
+    behind lands, three builds waited 75-85 minutes on 14 Dec while every new land entered ahead
+    of them (room #2622)."""
+    if data.get("mode") == "build-bin":
+        return (-1, 0)
+    return (int(data.get("priority", 1)), 1)
+
+
 def pick_next_job() -> tuple[Path, dict[str, Any]] | None:
     QUEUE_DIR.mkdir(parents=True, exist_ok=True)
     if any(QUEUE_DIR.glob("*.json")):
@@ -1938,8 +1949,7 @@ def pick_next_job() -> tuple[Path, dict[str, Any]] | None:
     for path, data in _read_queue():
         if held_by(data) is not None:
             continue
-        prio = int(data.get("priority", 1))
-        mode_rank = 0 if data.get("mode") == "build-bin" else 1
+        prio, mode_rank = queue_rank(data)
         submitted = str(data.get("submitted_utc", ""))
         candidates.append((prio, mode_rank, submitted, path, data))
     if not candidates:
@@ -2350,7 +2360,7 @@ def main(argv: list[str] | None = None) -> int:
             hold = held_by(data)
             rows.append(
                 {
-                    "order": (int(data.get("priority", 1)), 0 if data.get("mode") == "build-bin" else 1, str(data.get("submitted_utc", "")), path.name),
+                    "order": (*queue_rank(data), str(data.get("submitted_utc", "")), path.name),
                     "sha": str(data.get("sha", "")),
                     "mode": verdict_mode_key(data),
                     "branch": branch_of(data),

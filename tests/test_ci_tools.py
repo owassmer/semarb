@@ -49,7 +49,7 @@ def test_parse_nextest_log_extracts_failures_and_slowest(tmp_path: Path) -> None
     assert parsed["slowest"][0]["test"] == "desk::term_sensitivity mutates"
 
 
-def test_queue_prioritizes_integration_then_build_then_branches(tmp_path: Path, monkeypatch) -> None:
+def test_queue_takes_builds_first_then_integration_then_branches(tmp_path: Path, monkeypatch) -> None:
     runner = _load("ci_runner")
     qdir = tmp_path / "queue"
     qdir.mkdir()
@@ -73,18 +73,19 @@ def test_queue_prioritizes_integration_then_build_then_branches(tmp_path: Path, 
         qdir / "0-2000-int.json",
         {"sha": "b" * 40, "mode": "release", "priority": 0, "submitted_utc": "2026-12-13T21:00:05Z"},
     )
+    # A build, sent at priority 1, goes ahead of the integration job: a minute that moves no ref.
     first = runner.pick_next_job()
     assert first is not None
     p0, d0 = first
-    assert d0["sha"] == "b" * 40
-    assert d0["priority"] == 0
+    assert d0["sha"] == "d" * 40
+    assert d0["mode"] == "build-bin"
     p0.unlink()
 
     second = runner.pick_next_job()
     assert second is not None
     p1, d1 = second
-    assert d1["sha"] == "d" * 40
-    assert d1["priority"] == 1
+    assert d1["sha"] == "b" * 40
+    assert d1["priority"] == 0
     p1.unlink()
 
     third = runner.pick_next_job()
