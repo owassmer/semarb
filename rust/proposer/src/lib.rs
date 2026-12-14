@@ -38,6 +38,7 @@
 pub mod bracket;
 pub mod credal;
 pub mod execution;
+pub mod factored;
 pub mod growth;
 pub mod interval_cover;
 pub mod portfolio;
