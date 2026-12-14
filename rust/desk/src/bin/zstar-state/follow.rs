@@ -1,16 +1,19 @@
 //! Live single-decode bus follower for $Z^*$.
 //!
-//! Follows `capture`'s shared-memory ring through [`intake::bus::Follower`], maintains exact
-//! causal [`History`] parity with offline replay, recovers deterministically from ring gaps by
-//! rebuilding [`Replica`] and [`History`] from the underlying tape before resuming, and emits
-//! sequenced typed reads bound to the publisher's chain digest. Holds zero credentials, zero
-//! order channels, and zero private account predictors.
+//! Follows `capture`'s shared-memory ring through [`intake::bus::Follower`] and emits sequenced
+//! typed reads bound to the publisher's chain digest. Where the ring no longer holds the steps the
+//! follower needs (it attaches late, or the publisher laps it), [`Replica`] and [`History`] are
+//! rebuilt from the tape's ops store as capture restarts from it, and the tape is folded only
+//! from where the store leaves off to the ring's next step ([`rebuild`]). History holds no path
+//! through steps it did not read: it starts again where the rebuild starts folding, as at a run's
+//! start or a pruned hole. Holds zero credentials, zero order channels, and zero private account
+//! predictors.
 
 use super::{score::label, PriorOptions};
 use exact::name::Agreement;
 use intake::{
-    bus::{Applied, Followed, Follower, Receipt, Replica},
-    Fold as Intake,
+    bus::{Applied, Followed, Follower, Publisher, Receipt, Replica},
+    ops, Fold as Intake,
 };
 use latent::world::{
     device, value, History, Learned, Measure, Observation, Processor, Query, Trainer,
@@ -28,7 +31,10 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use tape::{record::Record, store::TapeReader};
+use tape::{
+    record::{Record, Seq},
+    store::TapeReader,
+};
 use view::{scoped_key, Event, Key, Stamp, View};
 
 pub(super) struct FollowOptions {
@@ -109,6 +115,8 @@ pub(super) struct FollowReport {
     pub support_errors: BTreeMap<String, u64>,
     pub learned_timescales_s: Vec<f32>,
     pub learned_tail_df: Vec<f32>,
+    /// Each rebuild: the store it restarted from, and how far the store and the tape took it.
+    pub restarts: Vec<Restart>,
 }
 
 fn create_file(path: &Path) -> Result<File, String> {
@@ -128,53 +136,127 @@ fn record_prints(history: &mut History, transition: &view::Transition) -> Result
     Ok(())
 }
 
-/// Deterministically rebuild a [`Replica`] and causal [`History`] from `tape` strictly before
-/// `target_cut`. Never bridges path-dependent filters across session boundaries or pruned holes.
-pub(super) fn rebuild_through(
+/// Where a rebuild restarted the fold, and how far the store and the tape took it.
+#[derive(Clone, Debug, Serialize)]
+pub(super) struct Restart {
+    /// The ops store it restarted from.
+    pub store: PathBuf,
+    /// The store's checkpoint it restarted from; none where the store holds none yet, and the
+    /// tape is folded from its first record.
+    pub checkpoint: Option<u64>,
+    /// The stored receipts applied after the checkpoint.
+    pub applied: u64,
+    /// The first receipt folded from the tape after them.
+    pub folded_from: u64,
+    /// How many receipts were folded from the tape.
+    pub folded: u64,
+    /// The first step the rebuilt replica does not hold: the ring goes on from there.
+    pub next: u64,
+}
+
+/// The ops store a follower of `tape` restarts from: the one of the tape's stores this build
+/// reads whole ([`ops::forms`]), as capture restarts from its own. A tape is folded live by one
+/// capture build, so it has one; none, or more than one, is refused by name.
+fn readable_store(tape: &Path) -> Result<PathBuf, String> {
+    let own = ops::forms();
+    let readable: Vec<PathBuf> = ops::stores(tape)
+        .map_err(|e| format!("{}: {e}", tape.display()))?
+        .into_iter()
+        .filter(|(_, stated)| stated.as_ref().is_some_and(|stated| own.reads(stated).is_ok()))
+        .map(|(dir, _)| dir)
+        .collect();
+    match readable.as_slice() {
+        [one] => Ok(one.clone()),
+        [] => Err(format!(
+            "{} has no ops store this build reads, so a follower the ring no longer feeds cannot restart",
+            tape.display()
+        )),
+        [_, _, ..] => Err(format!(
+            "{} has more than one ops store this build reads: {readable:?}",
+            tape.display()
+        )),
+    }
+}
+
+/// [`Replica`] and causal [`History`] for a follower the ring no longer feeds, holding at least
+/// every step before `target`, the step the ring delivers next. The fold restarts from the tape's
+/// ops store as capture restarts from it ([`ops::restore_dir`]: its newest checkpoint, and the
+/// steps stored after it as far as the fold's session is known there), or from the empty state
+/// where the store holds no checkpoint yet; the tape is then folded from there up to `target`.
+/// Where the store already holds `target`, every stored step is applied and nothing is folded:
+/// the replica stands past the ring's next step, and the follower passes over the ring's steps it
+/// holds ([`Follower::resume`]). Stored steps are applied faster than capture records, which
+/// folding a long tape again from its first record never is.
+///
+/// History holds no path through steps it did not read: it starts where the tape's fold starts
+/// (where the replica stands, when nothing is folded), as at a run's start or a pruned hole, and
+/// is advanced over every step folded.
+pub(super) fn rebuild(
     tape: &Path,
-    target_cut: u64,
+    target: u64,
     learned: Learned,
     prior: Option<Arc<Prior>>,
-) -> Result<(Replica, History), String> {
-    let mut reader = TapeReader::open(tape).map_err(|e| format!("open tape: {e}"))?;
-    let blobs = reader.blob_store();
+) -> Result<(Replica, History, Restart), String> {
+    let blobs = TapeReader::open(tape)
+        .map_err(|e| format!("open tape: {e}"))?
+        .blob_store();
     let loader_blobs = blobs.clone();
     let mut history = History::with_blobs(
         learned,
         move |digest| loader_blobs.get_verified(digest).map_err(|e| e.to_string()),
         prior,
     )?;
-    if target_cut == 0 {
-        return Ok((Replica::new(Some(blobs)), history));
-    }
-    let mut fold = Intake::with_blob_store(blobs.clone());
-    let mut reached_target = false;
-    while let Some(env) = reader.read_next().map_err(|e| format!("read tape: {e}"))? {
-        let seq = env.seq.0;
-        if seq >= target_cut {
-            reached_target = true;
-            break;
+    let store = readable_store(tape)?;
+    // `target` stands for the tape's end: the tape holds every receipt before it and the ring
+    // every step from it on. So where the store reaches it, every stored step is applied (the
+    // replica needs no session past them); otherwise only as far as the session is known, and
+    // the tape is folded from there.
+    let restored = ops::restore_dir(&store, Some(blobs.clone()), target, |cut| ops::begins_run(tape, cut))
+        .map_err(|e| format!("{}: {e}", store.display()))?;
+    let (mut publisher, checkpoint, applied) = match restored {
+        Some(restored) => (restored.publisher, Some(restored.checkpoint), restored.applied),
+        None => (Publisher::new(Intake::with_blob_store(blobs.clone())), None, 0),
+    };
+    let folded_from = publisher.taken();
+    let mut folded = 0u64;
+    if folded_from < target {
+        let mut reader =
+            TapeReader::open_at(tape, Seq(folded_from)).map_err(|e| format!("open tape: {e}"))?;
+        while publisher.taken() < target {
+            let Some(env) = reader.read_next().map_err(|e| format!("read tape: {e}"))? else {
+                return Err(format!(
+                    "the tape ends at {}, before the ring's next step {target}",
+                    publisher.taken()
+                ));
+            };
+            let seq = env.seq.0;
+            if matches!(env.record, Record::Began { .. } | Record::Stopped { .. })
+                || seq > history.next()
+            {
+                history.reset(seq)?;
+            }
+            let published = publisher
+                .take(&env)
+                .map_err(|e| format!("fold the tape at {seq}: {e}"))?;
+            history.advance(publisher.folded(), &published.step.transition)?;
+            record_prints(&mut history, &published.step.transition)?;
+            folded += 1;
         }
-        if matches!(env.record, Record::Began { .. } | Record::Stopped { .. })
-            || seq > history.next()
-        {
-            history.reset(seq)?;
-        }
-        let outcome = fold.take(&env);
-        history.advance(fold.folded(), &outcome.transition)?;
-        record_prints(&mut history, &outcome.transition)?;
     }
-    if !reached_target && fold.view().cut_u64() < target_cut {
-        return Err(format!(
-            "tape cut {} precedes bus resume cut {target_cut}",
-            fold.view().cut_u64()
-        ));
+    let next = publisher.taken();
+    if history.next() != next {
+        history.reset(next)?;
     }
-    if history.next() != target_cut {
-        history.reset(target_cut)?;
-    }
-    let folded = std::mem::take(fold.folded_mut());
-    Ok((Replica::of(folded, Some(blobs), target_cut), history))
+    let replica = Replica::of(publisher.into_folded(), Some(blobs), next);
+    let restart = Restart {
+        store,
+        checkpoint,
+        applied,
+        folded_from,
+        folded,
+        next,
+    };
+    Ok((replica, history, restart))
 }
 
 /// Stateful bus follower owning [`Follower`] + [`History`] with explicit gap/resync fences.
@@ -186,6 +268,8 @@ pub(super) struct BusTracker {
     prior: Option<Arc<Prior>>,
     pub gaps: u64,
     pub resyncs: u64,
+    /// Each rebuild: the store it restarted from, and how far the store and the tape took it.
+    pub restarts: Vec<Restart>,
 }
 
 impl BusTracker {
@@ -206,11 +290,13 @@ impl BusTracker {
         let mut follower =
             Follower::attach(ring, Replica::new(Some(blobs))).map_err(|e| format!("ring: {e}"))?;
         let mut resyncs = 0u64;
+        let mut restarts = Vec::new();
         let start = follower.resumes_at();
         let history = if start > 0 {
-            let (replica, rebuilt) = rebuild_through(&tape, start, learned.clone(), prior.clone())?;
+            let (replica, rebuilt, restart) = rebuild(&tape, start, learned.clone(), prior.clone())?;
             follower.resume(replica);
             resyncs += 1;
+            restarts.push(restart);
             rebuilt
         } else {
             history
@@ -223,6 +309,7 @@ impl BusTracker {
             prior,
             gaps: 0,
             resyncs,
+            restarts,
         })
     }
 
@@ -240,8 +327,9 @@ impl BusTracker {
     }
 
     /// Take the next verified step from the ring, sleeping until one is published when `wait`.
-    /// On [`Followed::Gap`] the [`Replica`] and [`History`] are rebuilt up to `resumes_at()` and
-    /// `Ok(None)` is returned: no read is issued from a state that missed steps.
+    /// On [`Followed::Gap`] the [`Replica`] and [`History`] are rebuilt through at least
+    /// `resumes_at()` ([`rebuild`]) and `Ok(None)` is returned: no read is issued from a state
+    /// that missed steps.
     pub(super) fn next_step(&mut self, wait: bool) -> Result<Option<Applied>, String> {
         let found = if wait {
             self.follower.wait()
@@ -267,15 +355,12 @@ impl BusTracker {
             Followed::Gap { .. } => {
                 self.gaps += 1;
                 let target = self.follower.resumes_at();
-                let (replica, rebuilt) = rebuild_through(
-                    &self.tape,
-                    target,
-                    self.learned.clone(),
-                    self.prior.clone(),
-                )?;
+                let (replica, rebuilt, restart) =
+                    rebuild(&self.tape, target, self.learned.clone(), self.prior.clone())?;
                 self.follower.resume(replica);
                 self.history = rebuilt;
                 self.resyncs += 1;
+                self.restarts.push(restart);
                 Ok(None)
             }
             Followed::Level => Ok(None),
@@ -643,6 +728,7 @@ pub(super) fn run(options: FollowOptions) -> Result<(), String> {
 
     state.report.gaps = state.tracker.gaps;
     state.report.resyncs = state.tracker.resyncs;
+    state.report.restarts = state.tracker.restarts.clone();
     state.writer.flush().map_err(|e| e.to_string())?;
     let file = create_file(&options.report)?;
     serde_json::to_writer_pretty(file, &state.report).map_err(|e| e.to_string())?;

@@ -861,6 +861,12 @@ impl Publisher {
         self.fold.folded()
     }
 
+    /// The publisher's ledger view and market, taken whole: what a follower restarted from a
+    /// store holds ([`crate::ops::restore_dir`], then [`Replica::of`]), with no second copy made.
+    pub fn into_folded(mut self) -> Folded {
+        std::mem::take(self.fold.folded_mut())
+    }
+
     /// One past the last receipt folded: the state holds every receipt before this one.
     pub fn taken(&self) -> u64 {
         self.taken

@@ -1788,6 +1788,16 @@ pub fn restore(
     restore_dir(&store_dir(tape_dir, build), blobs, tape_next, begins_run)
 }
 
+/// Whether the tape's first record at or after `cut` begins a run (`Began`): what [`restore`]
+/// asks of the first receipt past a store's end, the same for every process that restarts a fold
+/// from a store (capture, a follower of its ring, a plane's service).
+pub fn begins_run(tape_dir: &Path, cut: u64) -> io::Result<bool> {
+    let mut reader = tape::store::TapeReader::open_at(tape_dir, tape::record::Seq(cut))?;
+    Ok(reader
+        .read_next()?
+        .is_some_and(|env| matches!(env.record, tape::record::Record::Began { .. })))
+}
+
 /// [`restore`] from the store in the directory `dir`: a tape's store for a build ([`store_dir`])
 /// or a plane's ([`plane_dir`]).
 pub fn restore_dir(

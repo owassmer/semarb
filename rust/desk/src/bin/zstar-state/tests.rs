@@ -108,6 +108,35 @@ fn stored(tape: &Path) -> Result<(), Box<dyn std::error::Error>> {
     store.flush()?;
     Ok(())
 }
+
+/// The tape's ops store as capture's live store stands mid-tape, in place of the whole store
+/// `recording` writes: every step through receipt `through` stored, and a full checkpoint at
+/// receipt `checkpoint`.
+#[cfg(test)]
+fn stored_through(tape: &Path, checkpoint: u64, through: u64) -> Result<(), Box<dyn std::error::Error>> {
+    fs::remove_dir_all(tape.join(intake::ops::DIR))?;
+    let mut reader = TapeReader::open(tape)?;
+    let mut publisher = Publisher::new(Intake::with_blob_store(reader.blob_store()));
+    let mut store = intake::ops::Store::open(tape, &[0x5a; 32], true)?;
+    while let Some(env) = reader.read_next()? {
+        if env.seq.0 > through {
+            break;
+        }
+        let published = publisher.take(&env)?;
+        store.append(
+            &published,
+            intake::ops::Counted::of(publisher.fold().count(), &published.step.receipt),
+        )?;
+        if env.seq.0 == checkpoint {
+            let snapshot = publisher
+                .snapshot()
+                .map_err(|e| format!("the publisher's snapshot at {checkpoint}: {e:?}"))?;
+            store.checkpoint(&published.chain, &snapshot)?;
+        }
+    }
+    store.flush()?;
+    Ok(())
+}
 #[cfg(test)]
 fn options(root: &Path, reader: &Path, run: &str, offset: u64) -> Options {
     Options {
@@ -642,9 +671,11 @@ fn follow_options_and_bus_gap_resync_parity() -> Result<(), Box<dyn std::error::
     assert_eq!(tracker_full.view().cut_u64(), total_records);
     assert_eq!(tracker_full.history_next(), total_records);
 
-    // Path B (gap / resync control): ring retains only steps starting at `offset` (as on a
-    // restarted capture run or lapped ring). BusTracker must rebuild Replica + History from
-    // tape through `offset` and then match Path A's final cut, chain, and resolved listings.
+    // Path B (gap / restart control): the ring retains only steps from `offset` on (as on a
+    // restarted capture run or a lapped ring), and the tape's ops store holds what capture's live
+    // store holds mid-tape: a checkpoint, and the steps stored up to some receipt. BusTracker
+    // restarts the fold from the store as capture restarts it, folds the tape only from where
+    // the store leaves off to the ring's next step, and ends where Path A ends.
     let ring_late = root.join("late.ring");
     let mut reader_late = TapeReader::open(&tape_dir)?;
     let mut pub_late = Publisher::new(Intake::with_blob_store(reader_late.blob_store()));
@@ -656,8 +687,45 @@ fn follow_options_and_bus_gap_resync_parity() -> Result<(), Box<dyn std::error::
         pub_late.take(&env)?;
         env_idx += 1;
     }
+    let checkpoint = offset / 2;
+
+    // B1: the store reaches past the ring's next step. Every stored step after the checkpoint is
+    // applied, nothing is folded from the tape, and the ring's steps the replica holds are
+    // passed over.
+    stored_through(&tape_dir, checkpoint, total_records - 1)?;
+    let mut tracker_late =
+        follow::BusTracker::attach(tape_dir.clone(), &ring_late, learned.clone(), None)?;
+    assert_eq!(tracker_late.resyncs, 1);
+    let restart = tracker_late.restarts.first().ok_or("the late follower restarted")?;
+    assert_eq!(restart.checkpoint, Some(checkpoint), "the store's checkpoint restarts the fold");
+    assert_eq!(restart.applied, total_records - 1 - checkpoint, "every stored step after it is applied");
+    assert_eq!(restart.folded, 0, "nothing is folded from the tape where the store reaches the ring");
+    assert_eq!(restart.next, total_records);
+    let mut seen_late = Vec::new();
+    while let Some(applied) = tracker_late.next_step(false)? {
+        seen_late.push((applied.outcome.transition.cut, applied.chain));
+    }
+    assert!(seen_late.is_empty(), "the ring's steps the replica holds are passed over");
+    assert_eq!(tracker_late.view().cut_u64(), tracker_full.view().cut_u64());
+    assert_eq!(tracker_late.history_next(), tracker_full.history_next());
+    assert_eq!(
+        tracker_late.view().resolved_listings().len(),
+        tracker_full.view().resolved_listings().len()
+    );
+
+    // B2: the store ends before the ring's next step, with no run start or carried checkpoint
+    // after its checkpoint, so the fold's session is known only there: the tape is folded from
+    // the checkpoint to the ring's next step, and the ring applies the rest.
+    let stored_end = checkpoint + (offset - 1 - checkpoint) / 2;
+    stored_through(&tape_dir, checkpoint, stored_end)?;
     let mut tracker_late = follow::BusTracker::attach(tape_dir.clone(), &ring_late, learned, None)?;
     assert_eq!(tracker_late.resyncs, 1);
+    let restart = tracker_late.restarts.first().ok_or("the late follower restarted")?;
+    assert_eq!(restart.checkpoint, Some(checkpoint));
+    assert_eq!(restart.applied, 0, "no stored step is applied past where the session is known");
+    assert_eq!(restart.folded_from, checkpoint + 1);
+    assert_eq!(restart.folded, offset - checkpoint - 1, "the tape is folded to the ring's next step");
+    assert_eq!(restart.next, offset);
     let mut seen_late = Vec::new();
     while let Some(applied) = tracker_late.next_step(false)? {
         seen_late.push((applied.outcome.transition.cut, applied.chain));
