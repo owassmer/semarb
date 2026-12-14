@@ -4,6 +4,12 @@
 //!
 //! WIDTHS is a comma-separated list of decode-pool widths to replay the recording through.
 //!
+//! `bus_cost split TAPE_DIR [RECEIPTS]` folds the prefix alone, with no publisher and no follower,
+//! and splits every receipt's time on the fold's thread into its decode and its apply, for every
+//! channel, frames whose reader keeps session state included: the fold calls its event filter just
+//! before applying each decoded event, so the time to the first call is the decode, and the rest is
+//! the apply.
+//!
 //! Folds the contiguous prefix of the tape through [`Publisher`] exactly as capture does, with a
 //! [`Follower`] of the ring in a second thread, and reports, in nanoseconds at p50, p99, p99.9
 //! and max:
@@ -359,8 +365,123 @@ fn linux_rss_summary() -> Option<String> {
     }
 }
 
+/// The fold alone over the prefix, each receipt's time split into decode and apply (see the
+/// module's `split` usage). A receipt that applies no event is all decode.
+fn split(args: &[String]) {
+    let Some(dir) = args.first() else {
+        eprintln!("usage: bus_cost split TAPE_DIR [RECEIPTS]");
+        std::process::exit(2);
+    };
+    let limit: Option<u64> = args.get(1).map(|n| n.parse().expect("RECEIPTS is a count"));
+    let mut reader = TapeReader::open(Path::new(dir)).expect("open the tape");
+    let mut fold = Fold::with_blob_store(reader.blob_store());
+    let mut next = reader.next_seq().0;
+    let mut receipts = 0u64;
+    let mut decode: BTreeMap<String, BTreeMap<String, Hist>> = BTreeMap::new();
+    let mut apply: BTreeMap<String, BTreeMap<String, Hist>> = BTreeMap::new();
+    let mut total_decode = Hist::default();
+    let mut total_apply = Hist::default();
+    let mut alone: BTreeMap<String, BTreeMap<String, bool>> = BTreeMap::new();
+    let began_run = clock::now().monotonic_ns;
+    loop {
+        if limit.is_some_and(|cap| receipts >= cap) {
+            break;
+        }
+        let Some(env) = reader.read_next().expect("read the tape") else {
+            break;
+        };
+        if env.seq.0 != next {
+            println!("contiguous prefix ends before seq {next} (next on tape {})", env.seq.0);
+            break;
+        }
+        next += 1;
+        let (origin, channel): (&str, &str) = match &env.record {
+            Record::Frame {
+                origin, channel, ..
+            } => (origin.as_str(), channel.as_str()),
+            Record::Began { .. } => ("tape", "began"),
+            Record::OrderIntent { .. } => ("tape", "order_intent"),
+            Record::OrderOutcome { .. } => ("tape", "order_outcome"),
+            Record::Forecast { .. } => ("tape", "forecast"),
+            Record::EconomicDecision { .. } => ("tape", "economic_decision"),
+            Record::Word { .. } => ("tape", "word"),
+            Record::Stopped { .. } => ("tape", "stopped"),
+        };
+        alone
+            .entry(origin.to_owned())
+            .or_default()
+            .insert(channel.to_owned(), fold.codecs().reads_alone(origin, channel));
+        let mut first_apply: Option<u64> = None;
+        let began = clock::now().monotonic_ns;
+        fold.take_projected(&env, |_| {
+            if first_apply.is_none() {
+                first_apply = Some(clock::now().monotonic_ns);
+            }
+            true
+        });
+        let ended = clock::now().monotonic_ns;
+        let decoded = match first_apply {
+            Some(at) => at,
+            None => ended,
+        };
+        receipts += 1;
+        total_decode.record(decoded - began);
+        total_apply.record(ended - decoded);
+        record_by_class(&mut decode, origin, channel, decoded - began);
+        record_by_class(&mut apply, origin, channel, ended - decoded);
+    }
+    let wall = clock::now().monotonic_ns - began_run;
+    println!("receipts {receipts}  seq ..{next}  wall {} ms", wall / 1_000_000);
+    if let Some(mem) = linux_rss_summary() {
+        println!("memory   {mem}");
+    }
+    line("decode per receipt (ns, wall)", &total_decode);
+    line("apply per receipt (ns, wall)", &total_apply);
+    let whole = total_decode.sum() + total_apply.sum();
+    println!(
+        "{:<44} decode={} ns  apply={} ns  decode share={}",
+        "fold thread total",
+        total_decode.sum(),
+        total_apply.sum(),
+        basis_points(total_decode.sum(), whole),
+    );
+    let mut classes: Vec<(String, String, u128, u128, u64)> = Vec::new();
+    for (origin, channels) in &decode {
+        for (channel, d) in channels {
+            let a = apply
+                .get(origin)
+                .and_then(|c| c.get(channel))
+                .map(Hist::sum)
+                .expect("every class records both");
+            classes.push((origin.clone(), channel.clone(), d.sum(), a, d.count()));
+        }
+    }
+    // Ranked by the fold thread's whole time on the class; every class is listed.
+    classes.sort_by_key(|(_, _, d, a, _)| Reverse(d + a));
+    for (origin, channel, d, a, n) in &classes {
+        let reads_alone = alone
+            .get(origin)
+            .and_then(|c| c.get(channel))
+            .is_some_and(|alone| *alone);
+        println!(
+            "  {:<42} n={:<9} share={:<7} decode={} ns ({})  apply={} ns  {}",
+            format!("{origin} {channel}"),
+            n,
+            basis_points(d + a, whole),
+            d,
+            basis_points(*d, d + a),
+            a,
+            if reads_alone { "reads alone" } else { "keeps session state" },
+        );
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|mode| mode == "split") {
+        split(&args[2..]);
+        return;
+    }
     let (Some(dir), Some(ring), Some(ring_bytes), Some(widths)) =
         (args.get(1), args.get(2), args.get(3), args.get(4))
     else {
