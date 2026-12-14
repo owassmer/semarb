@@ -55,9 +55,7 @@ fn markets() -> Vec<Market> {
 fn days(all: &[Market]) -> BTreeMap<String, Vec<Market>> {
     let mut out: BTreeMap<String, Vec<Market>> = BTreeMap::new();
     for m in all {
-        out.entry(m.event.clone())
-            .or_insert_with(Vec::new)
-            .push(m.clone());
+        out.entry(m.event.clone()).or_default().push(m.clone());
     }
     out
 }

@@ -109,13 +109,13 @@ impl<V: Ord + Clone> Relation<V> {
         *self
             .by_fill
             .entry(fill.to_vec())
-            .or_insert_with(BTreeMap::new)
+            .or_default()
             .entry(value.clone())
             .or_insert(0) += 1;
         *self
             .by_value
             .entry(value.clone())
-            .or_insert_with(BTreeMap::new)
+            .or_default()
             .entry(fill.to_vec())
             .or_insert(0) += 1;
     }
