@@ -2766,6 +2766,105 @@ impl SystemOne {
         c.observed = self.observed.census();
         c
     }
+
+    /// Each listing the fold holds, where the construction census ([`Self::census`]) counts it:
+    /// the construction it is read under, how that construction stands, and whether its
+    /// determination is held there as a trial. The census's totals listing by listing, so two
+    /// folds of one tape compare by identity: which determinations each explains, not only how
+    /// many.
+    pub fn placements(&self) -> Result<Vec<Placement<'_>>, String> {
+        let mut out = Vec::with_capacity(self.listings.len());
+        for (claim, listed) in &self.listings {
+            let Some(construction) = self.constructions.get(&listed.construction) else {
+                return Err(format!(
+                    "{}:{} is read under {}, which the fold does not hold",
+                    claim.registry, claim.code, listed.construction
+                ));
+            };
+            let standing = match (&construction.space, &construction.unexplained) {
+                (Some(_), None) => Standing::Explained,
+                (Some(_) | None, Some(why)) => Standing::Unexplained(why.as_str()),
+                (None, None) => Standing::WithoutProgram,
+            };
+            out.push(Placement {
+                claim,
+                construction: listed.construction.as_str(),
+                standing,
+                determined: listed.determined.is_some(),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Each family's coordinates: how many of the listings it holds declare each, and how many
+    /// of those write the value they declare as a numeral of their governing text. A coordinate
+    /// some of its declaring listings write and others do not is where a family's constructions
+    /// can part.
+    pub fn family_coordinates(&self) -> Vec<FamilyCoordinates<'_>> {
+        let mut out = Vec::with_capacity(self.families.len());
+        for ((pool, terms), family) in &self.families {
+            let held: Vec<&Listed> = family
+                .members
+                .iter()
+                .filter_map(|member| self.listings.get(member))
+                .collect();
+            let mut coordinates = Vec::with_capacity(family.coordinates.len());
+            for name in &family.coordinates {
+                let mut declaring = 0;
+                let mut writing = 0;
+                for listed in &held {
+                    let Some((_, value)) = listed.read.scalars.iter().find(|(n, _)| n == name) else {
+                        continue;
+                    };
+                    declaring += 1;
+                    if listed.read.numerals.iter().any(|(q, _)| q == value) {
+                        writing += 1;
+                    }
+                }
+                coordinates.push((name.as_str(), declaring, writing));
+            }
+            out.push(FamilyCoordinates {
+                pool: pool.as_str(),
+                terms: terms.as_slice(),
+                listings: held.len(),
+                members: family.members.len(),
+                coordinates,
+            });
+        }
+        out
+    }
+}
+
+/// One listing where the construction census counts it ([`SystemOne::placements`]).
+pub struct Placement<'a> {
+    pub claim: &'a ClaimKey,
+    /// The construction it is read under, by name.
+    pub construction: &'a str,
+    pub standing: Standing<'a>,
+    /// Whether its determination is held as a trial of its construction.
+    pub determined: bool,
+}
+
+/// How a construction stands: programs its determinations leave with nothing against them, the
+/// reason its determinations leave none, or no determination yet.
+pub enum Standing<'a> {
+    Explained,
+    Unexplained(&'a str),
+    WithoutProgram,
+}
+
+/// One family's coordinates as its listings declare and write them
+/// ([`SystemOne::family_coordinates`]).
+pub struct FamilyCoordinates<'a> {
+    pub pool: &'a str,
+    pub terms: &'a [(String, String)],
+    /// Its listings the fold holds.
+    pub listings: usize,
+    /// Its members, held or not: a member the fold no longer holds counts here only.
+    pub members: usize,
+    /// Each coordinate: its name, how many of its held listings declare it, and how many of
+    /// those write the value they declare as a numeral of their governing text.
+    pub coordinates: Vec<(&'a str, usize, usize)>,
 }
 
 /// The SHA-256 of these bytes, as lowercase hex.

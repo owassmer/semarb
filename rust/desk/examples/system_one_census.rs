@@ -5,7 +5,7 @@
 use intake::Fold as Intake;
 use exact::unit::{Denominator, Dimension};
 use reading::semantic::egraph::{ClaimKey, JointFactor, Unlowered, WallAuthority};
-use reading::semantic::live::SystemOne;
+use reading::semantic::live::{Standing, SystemOne};
 use reading::semantic::relation::check_factors;
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, path::Path};
@@ -94,6 +94,10 @@ fn main() -> Result<(), String> {
         Some(n) => Some(n.parse().map_err(|_| "a record count")?),
         None => None,
     };
+    // A fourth argument names where each listing's placement and each family's coordinates go,
+    // one JSON object a line: `<it>.placements.jsonl` and `<it>.families.jsonl`. Two folds of one
+    // tape then compare listing by listing: which determinations each explains, not only how many.
+    let placements_to: Option<String> = std::env::args().nth(4);
     let mut fold_seconds = 0.0;
     // The fold's time by what a transition carries: none of what System One reads (book updates,
     // prints, account records), or some of it. Each: transitions, records, seconds.
@@ -404,5 +408,53 @@ fn main() -> Result<(), String> {
             },
         })
     );
+    if let Some(prefix) = placements_to {
+        let placements = one.placements()?;
+        write_lines(
+            &format!("{prefix}.placements.jsonl"),
+            placements.iter().map(|p| {
+                let (standing, why) = match p.standing {
+                    Standing::Explained => ("explained", None),
+                    Standing::Unexplained(why) => ("unexplained", Some(why)),
+                    Standing::WithoutProgram => ("without program", None),
+                };
+                json!({
+                    "registry": p.claim.registry,
+                    "code": p.claim.code,
+                    "construction": p.construction,
+                    "standing": standing,
+                    "why": why,
+                    "determined": p.determined,
+                })
+            }),
+        )?;
+        write_lines(
+            &format!("{prefix}.families.jsonl"),
+            one.family_coordinates().iter().map(|f| {
+                json!({
+                    "pool": f.pool,
+                    "terms": f.terms,
+                    "listings": f.listings,
+                    "members": f.members,
+                    "coordinates": f
+                        .coordinates
+                        .iter()
+                        .map(|(name, declaring, writing)| json!([name, declaring, writing]))
+                        .collect::<Vec<_>>(),
+                })
+            }),
+        )?;
+    }
     Ok(())
+}
+
+/// Write each value as one line of JSON to `path`.
+fn write_lines(path: &str, lines: impl Iterator<Item = Value>) -> Result<(), String> {
+    use std::io::Write;
+    let file = std::fs::File::create(path).map_err(|e| format!("{path}: {e}"))?;
+    let mut out = std::io::BufWriter::new(file);
+    for line in lines {
+        writeln!(out, "{line}").map_err(|e| format!("{path}: {e}"))?;
+    }
+    out.flush().map_err(|e| format!("{path}: {e}"))
 }
