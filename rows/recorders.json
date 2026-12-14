@@ -1,6 +1,163 @@
 {
   "recorders": [
     {
+      "binary_sha256": "08f38f3766f282772997f2456500bbcbb5b3c9b19c577f0f446b6c4febb2e083",
+      "readers": {
+        "capture": {
+          "runtime/streams": "capture.runtime_streams"
+        },
+        "cftc": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "cloudflare_ntp": {
+          "ntp/v4": "ntp.reply"
+        },
+        "cme": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "coinbase": {
+          "rest/accounts": "coinbase.accounts",
+          "rest/balance_summary": "coinbase.fcm_balance",
+          "rest/cfm_margin_window": "coinbase.cfm_margin_window",
+          "rest/cfm_positions": "coinbase.cfm_positions",
+          "rest/cfm_sweeps": "coinbase.cfm_sweeps",
+          "rest/fills": "coinbase.fills",
+          "rest/orders": "coinbase.orders",
+          "rest/products": "coinbase.products",
+          "rest/transaction_summary": "coinbase.transaction_summary",
+          "rest/transactions": "coinbase.transactions",
+          "ws/advanced": "coinbase.market_ws",
+          "ws/user": "coinbase.ws_user"
+        },
+        "governing-document": {
+          "archive-manifest/{digest}": "bundle.document",
+          "{document}": "bundle.document"
+        },
+        "ibkr": {
+          "tws/v228": "ibkr.tws"
+        },
+        "kalshi": {
+          "rest/account_limits": "kalshi.account_limits",
+          "rest/balance": "kalshi.balance",
+          "rest/credit_history": "kalshi.credit_history",
+          "rest/deposits": "kalshi.deposits",
+          "rest/dlp_programs": "kalshi.dlp_programs",
+          "rest/event_fee_changes": "kalshi.event_fee_changes",
+          "rest/events_closed": "kalshi.markets_or_events",
+          "rest/events_open": "kalshi.markets_or_events",
+          "rest/events_settled": "kalshi.markets_or_events",
+          "rest/events_unopened": "kalshi.markets_or_events",
+          "rest/fills": "kalshi.fills",
+          "rest/historical_cutoff": "kalshi.historical_cutoff",
+          "rest/historical_fills": "kalshi.fills",
+          "rest/historical_orders": "kalshi.orders",
+          "rest/historical_positions": "kalshi.archived_positions",
+          "rest/incentive_schedules": "kalshi.incentive_schedules",
+          "rest/incentives": "kalshi.incentives",
+          "rest/milestones": "kalshi.milestones",
+          "rest/multivariate_events": "kalshi.markets_or_events",
+          "rest/mve_collections": "kalshi.mve_collections",
+          "rest/order_groups": "kalshi.order_groups",
+          "rest/orders": "kalshi.orders",
+          "rest/positions": "kalshi.positions",
+          "rest/series": "kalshi.series",
+          "rest/series_fee_changes": "kalshi.series_fee_changes",
+          "rest/settlements": "kalshi.settlements",
+          "rest/structured_targets": "kalshi.structured_targets",
+          "rest/subaccount_balances": "kalshi.subaccount_balances",
+          "rest/subaccount_transfers": "kalshi.subaccount_transfers",
+          "rest/weather/{city}": "kalshi.weather_index",
+          "rest/withdrawals": "kalshi.withdrawals",
+          "ws/v2": "kalshi.ws"
+        },
+        "kalshi-margin": {
+          "rest/margin_corporate_actions": "kalshi-margin.corporate_actions",
+          "rest/margin_exchange_status": "kalshi-margin.exchange_status",
+          "rest/margin_funding_historical": "kalshi-margin.funding_historical",
+          "rest/margin_markets": "kalshi-margin.markets",
+          "rest/margin_risk_parameters": "kalshi-margin.risk_parameters",
+          "ws/margin": "kalshi-margin.ws"
+        },
+        "ludlow": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "polymarket-us": {
+          "rest/activities": "polymarket-us.activities",
+          "rest/balances": "polymarket-us.balances",
+          "rest/events_closed": "polymarket-us.events_or_markets",
+          "rest/events_open": "polymarket-us.events_or_markets",
+          "rest/incentives": "polymarket-us.incentives",
+          "rest/orders": "polymarket-us.orders",
+          "rest/positions": "polymarket-us.positions",
+          "ws/markets": "polymarket-us.ws_markets",
+          "ws/private": "polymarket-us.ws_private"
+        }
+      },
+      "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): tape_20261212T052336Z-mfjmb399 runs began at seq 0. 9759 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too."
+    },
+    {
+      "binary_sha256": "17320f7805cdb13e619531adc3a4d46348e488516e08e61b98b6715d922c74ca",
+      "readers": {
+        "capture": {
+          "runtime/streams": "capture.runtime_streams"
+        },
+        "cloudflare_ntp": {
+          "ntp/v4": "ntp.reply"
+        },
+        "coinbase": {
+          "rest/accounts": "coinbase.accounts",
+          "rest/balance_summary": "coinbase.fcm_balance",
+          "rest/cfm_margin_window": "coinbase.cfm_margin_window",
+          "rest/cfm_positions": "coinbase.cfm_positions",
+          "rest/fills": "coinbase.fills",
+          "rest/orders": "coinbase.orders",
+          "rest/products": "coinbase.products",
+          "rest/transaction_summary": "coinbase.transaction_summary",
+          "rest/transactions": "coinbase.transactions",
+          "ws/advanced": "coinbase.market_ws",
+          "ws/user": "coinbase.ws_user"
+        },
+        "ibkr": {
+          "tws/v228": "ibkr.tws"
+        },
+        "kalshi": {
+          "rest/account_limits": "kalshi.account_limits",
+          "rest/balance": "kalshi.balance",
+          "rest/credit_history": "kalshi.credit_history",
+          "rest/deposits": "kalshi.deposits",
+          "rest/events": "kalshi.markets_or_events",
+          "rest/fills": "kalshi.fills",
+          "rest/historical_cutoff": "kalshi.historical_cutoff",
+          "rest/historical_fills": "kalshi.fills",
+          "rest/historical_orders": "kalshi.orders",
+          "rest/historical_positions": "kalshi.archived_positions",
+          "rest/incentives": "kalshi.incentives",
+          "rest/multivariate_events": "kalshi.markets_or_events",
+          "rest/order_groups": "kalshi.order_groups",
+          "rest/orders": "kalshi.orders",
+          "rest/positions": "kalshi.positions",
+          "rest/rfqs": "kalshi.rfqs",
+          "rest/series": "kalshi.series",
+          "rest/settlements": "kalshi.settlements",
+          "rest/subaccount_balances": "kalshi.subaccount_balances",
+          "rest/subaccount_transfers": "kalshi.subaccount_transfers",
+          "rest/withdrawals": "kalshi.withdrawals",
+          "ws/v2": "kalshi.ws"
+        },
+        "polymarket-us": {
+          "rest/activities": "polymarket-us.activities",
+          "rest/balances": "polymarket-us.balances",
+          "rest/events": "polymarket-us.events_or_markets",
+          "rest/incentives": "polymarket-us.incentives",
+          "rest/orders": "polymarket-us.orders",
+          "rest/positions": "polymarket-us.positions",
+          "ws/markets": "polymarket-us.ws_markets",
+          "ws/private": "polymarket-us.ws_private"
+        }
+      },
+      "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): tape_20261211T065046Z-jn95akvy runs began at seq 0; tape_20261211T071809Z-d12vs9iz runs began at seq 0; tape_20261211T075111Z-xkfvy3mq runs began at seq 0; tape_20261211T080957Z-1u9vfdql runs began at seq 0. 41055 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too."
+    },
+    {
       "binary_sha256": "18177f5e960bdcb33be974b05047b3d4233a586fbd4afcbeb3916faaa87ab1ad",
       "readers": {
         "capture": {
@@ -123,6 +280,76 @@
       "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): ashburn_20261211T203628Z runs began at seq 1841612443. 1838795 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too."
     },
     {
+      "binary_sha256": "2e32837ec3c96ebe2de38e941f07d9a8f4a46665fd7946e88ed80f1dcbe1cd67",
+      "readers": {
+        "capture": {
+          "runtime/streams": "capture.runtime_streams"
+        },
+        "cloudflare_ntp": {
+          "ntp/v4": "ntp.reply"
+        },
+        "cme": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "coinbase": {
+          "rest/accounts": "coinbase.accounts",
+          "rest/balance_summary": "coinbase.fcm_balance",
+          "rest/cfm_margin_window": "coinbase.cfm_margin_window",
+          "rest/cfm_positions": "coinbase.cfm_positions",
+          "rest/fills": "coinbase.fills",
+          "rest/orders": "coinbase.orders",
+          "rest/products": "coinbase.products",
+          "rest/transaction_summary": "coinbase.transaction_summary",
+          "rest/transactions": "coinbase.transactions",
+          "ws/advanced": "coinbase.market_ws",
+          "ws/user": "coinbase.ws_user"
+        },
+        "ibkr": {
+          "tws/v228": "ibkr.tws"
+        },
+        "issuer": {
+          "http/governing": "issuer.envelope"
+        },
+        "kalshi": {
+          "rest/account_limits": "kalshi.account_limits",
+          "rest/balance": "kalshi.balance",
+          "rest/credit_history": "kalshi.credit_history",
+          "rest/deposits": "kalshi.deposits",
+          "rest/events": "kalshi.markets_or_events",
+          "rest/fills": "kalshi.fills",
+          "rest/historical_cutoff": "kalshi.historical_cutoff",
+          "rest/historical_fills": "kalshi.fills",
+          "rest/historical_orders": "kalshi.orders",
+          "rest/historical_positions": "kalshi.archived_positions",
+          "rest/incentives": "kalshi.incentives",
+          "rest/multivariate_events": "kalshi.markets_or_events",
+          "rest/order_groups": "kalshi.order_groups",
+          "rest/orders": "kalshi.orders",
+          "rest/positions": "kalshi.positions",
+          "rest/series": "kalshi.series",
+          "rest/settlements": "kalshi.settlements",
+          "rest/subaccount_balances": "kalshi.subaccount_balances",
+          "rest/subaccount_transfers": "kalshi.subaccount_transfers",
+          "rest/withdrawals": "kalshi.withdrawals",
+          "ws/v2": "kalshi.ws"
+        },
+        "ludlow": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "polymarket-us": {
+          "rest/activities": "polymarket-us.activities",
+          "rest/balances": "polymarket-us.balances",
+          "rest/events": "polymarket-us.events_or_markets",
+          "rest/incentives": "polymarket-us.incentives",
+          "rest/orders": "polymarket-us.orders",
+          "rest/positions": "polymarket-us.positions",
+          "ws/markets": "polymarket-us.ws_markets",
+          "ws/private": "polymarket-us.ws_private"
+        }
+      },
+      "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): ashburn_live runs began at seq 176421127. 16051684 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too."
+    },
+    {
       "binary_sha256": "3177fd681e91fb76364c62da110248cd856c18d4136a9000777519b02719b39d",
       "readers": {
         "capture": {
@@ -214,6 +441,359 @@
         }
       },
       "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): ashburn_20261211T203628Z runs began at seq 62627010. 8664869 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too."
+    },
+    {
+      "binary_sha256": "3bb8264e5110050f39be3784f3eaa6e2cd086c7b28a0a6bd51d70f3b8e74680a",
+      "readers": {
+        "capture": {
+          "runtime/streams": "capture.runtime_streams"
+        },
+        "cftc": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "cloudflare_ntp": {
+          "ntp/v4": "ntp.reply"
+        },
+        "cme": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "coinbase": {
+          "rest/accounts": "coinbase.accounts",
+          "rest/balance_summary": "coinbase.fcm_balance",
+          "rest/cfm_margin_window": "coinbase.cfm_margin_window",
+          "rest/cfm_positions": "coinbase.cfm_positions",
+          "rest/fills": "coinbase.fills",
+          "rest/orders": "coinbase.orders",
+          "rest/products": "coinbase.products",
+          "rest/transaction_summary": "coinbase.transaction_summary",
+          "rest/transactions": "coinbase.transactions",
+          "ws/advanced": "coinbase.market_ws",
+          "ws/user": "coinbase.ws_user"
+        },
+        "ibkr": {
+          "tws/v228": "ibkr.tws"
+        },
+        "kalshi": {
+          "rest/account_limits": "kalshi.account_limits",
+          "rest/balance": "kalshi.balance",
+          "rest/credit_history": "kalshi.credit_history",
+          "rest/deposits": "kalshi.deposits",
+          "rest/events": "kalshi.markets_or_events",
+          "rest/fills": "kalshi.fills",
+          "rest/historical_cutoff": "kalshi.historical_cutoff",
+          "rest/historical_fills": "kalshi.fills",
+          "rest/historical_orders": "kalshi.orders",
+          "rest/historical_positions": "kalshi.archived_positions",
+          "rest/incentives": "kalshi.incentives",
+          "rest/multivariate_events": "kalshi.markets_or_events",
+          "rest/order_groups": "kalshi.order_groups",
+          "rest/orders": "kalshi.orders",
+          "rest/positions": "kalshi.positions",
+          "rest/rfqs": "kalshi.rfqs",
+          "rest/series": "kalshi.series",
+          "rest/settlements": "kalshi.settlements",
+          "rest/subaccount_balances": "kalshi.subaccount_balances",
+          "rest/subaccount_transfers": "kalshi.subaccount_transfers",
+          "rest/withdrawals": "kalshi.withdrawals",
+          "ws/v2": "kalshi.ws"
+        },
+        "ludlow": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "polymarket-us": {
+          "rest/activities": "polymarket-us.activities",
+          "rest/balances": "polymarket-us.balances",
+          "rest/events": "polymarket-us.events_or_markets",
+          "rest/incentives": "polymarket-us.incentives",
+          "rest/orders": "polymarket-us.orders",
+          "rest/positions": "polymarket-us.positions",
+          "ws/markets": "polymarket-us.ws_markets",
+          "ws/private": "polymarket-us.ws_private"
+        }
+      },
+      "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): tape_20261211T174848Z-9sv6nsiw runs began at seq 0. 10267 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too."
+    },
+    {
+      "binary_sha256": "3f8542fa73b5cf7a8411b7fcb01505ec652b031b7f47394642c7dac73a3e3cdc",
+      "readers": {
+        "capture": {
+          "runtime/streams": "capture.runtime_streams"
+        },
+        "cftc": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "cloudflare_ntp": {
+          "ntp/v4": "ntp.reply"
+        },
+        "cme": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "coinbase": {
+          "rest/accounts": "coinbase.accounts",
+          "rest/balance_summary": "coinbase.fcm_balance",
+          "rest/cfm_margin_window": "coinbase.cfm_margin_window",
+          "rest/cfm_positions": "coinbase.cfm_positions",
+          "rest/fills": "coinbase.fills",
+          "rest/orders": "coinbase.orders",
+          "rest/products": "coinbase.products",
+          "rest/transaction_summary": "coinbase.transaction_summary",
+          "rest/transactions": "coinbase.transactions",
+          "ws/advanced": "coinbase.market_ws",
+          "ws/user": "coinbase.ws_user"
+        },
+        "ibkr": {
+          "tws/v228": "ibkr.tws"
+        },
+        "issuer": {
+          "http/governing": "issuer.envelope"
+        },
+        "kalshi": {
+          "rest/account_limits": "kalshi.account_limits",
+          "rest/balance": "kalshi.balance",
+          "rest/credit_history": "kalshi.credit_history",
+          "rest/deposits": "kalshi.deposits",
+          "rest/events_closed": "kalshi.markets_or_events",
+          "rest/events_open": "kalshi.markets_or_events",
+          "rest/events_settled": "kalshi.markets_or_events",
+          "rest/events_unopened": "kalshi.markets_or_events",
+          "rest/fills": "kalshi.fills",
+          "rest/historical_cutoff": "kalshi.historical_cutoff",
+          "rest/historical_fills": "kalshi.fills",
+          "rest/historical_orders": "kalshi.orders",
+          "rest/historical_positions": "kalshi.archived_positions",
+          "rest/incentives": "kalshi.incentives",
+          "rest/multivariate_events": "kalshi.markets_or_events",
+          "rest/order_groups": "kalshi.order_groups",
+          "rest/orders": "kalshi.orders",
+          "rest/positions": "kalshi.positions",
+          "rest/series": "kalshi.series",
+          "rest/settlements": "kalshi.settlements",
+          "rest/subaccount_balances": "kalshi.subaccount_balances",
+          "rest/subaccount_transfers": "kalshi.subaccount_transfers",
+          "rest/withdrawals": "kalshi.withdrawals",
+          "ws/v2": "kalshi.ws"
+        },
+        "ludlow": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "polymarket-us": {
+          "rest/activities": "polymarket-us.activities",
+          "rest/balances": "polymarket-us.balances",
+          "rest/events_closed": "polymarket-us.events_or_markets",
+          "rest/events_open": "polymarket-us.events_or_markets",
+          "rest/incentives": "polymarket-us.incentives",
+          "rest/orders": "polymarket-us.orders",
+          "rest/positions": "polymarket-us.positions",
+          "ws/markets": "polymarket-us.ws_markets",
+          "ws/private": "polymarket-us.ws_private"
+        }
+      },
+      "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): ashburn_20261211T191212Z runs began at seq 0, 60123400. 2036603 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too."
+    },
+    {
+      "binary_sha256": "4025de0037c7c2fcaab83c3af0523d3649572186ec2ab4ac5c215c82096f874c",
+      "readers": {
+        "capture": {
+          "runtime/streams": "capture.runtime_streams"
+        },
+        "cloudflare_ntp": {
+          "ntp/v4": "ntp.reply"
+        },
+        "coinbase": {
+          "rest/accounts": "coinbase.accounts",
+          "rest/balance_summary": "coinbase.fcm_balance",
+          "rest/cfm_margin_window": "coinbase.cfm_margin_window",
+          "rest/cfm_positions": "coinbase.cfm_positions",
+          "rest/fills": "coinbase.fills",
+          "rest/orders": "coinbase.orders",
+          "rest/products": "coinbase.products",
+          "rest/transaction_summary": "coinbase.transaction_summary",
+          "rest/transactions": "coinbase.transactions",
+          "ws/advanced": "coinbase.market_ws",
+          "ws/user": "coinbase.ws_user"
+        },
+        "ibkr": {
+          "tws/v228": "ibkr.tws"
+        },
+        "issuer": {
+          "http/governing": "issuer.envelope"
+        },
+        "kalshi": {
+          "rest/account_limits": "kalshi.account_limits",
+          "rest/balance": "kalshi.balance",
+          "rest/credit_history": "kalshi.credit_history",
+          "rest/deposits": "kalshi.deposits",
+          "rest/events": "kalshi.markets_or_events",
+          "rest/fills": "kalshi.fills",
+          "rest/historical_cutoff": "kalshi.historical_cutoff",
+          "rest/historical_fills": "kalshi.fills",
+          "rest/historical_orders": "kalshi.orders",
+          "rest/historical_positions": "kalshi.archived_positions",
+          "rest/incentives": "kalshi.incentives",
+          "rest/multivariate_events": "kalshi.markets_or_events",
+          "rest/order_groups": "kalshi.order_groups",
+          "rest/orders": "kalshi.orders",
+          "rest/positions": "kalshi.positions",
+          "rest/series": "kalshi.series",
+          "rest/settlements": "kalshi.settlements",
+          "rest/subaccount_balances": "kalshi.subaccount_balances",
+          "rest/subaccount_transfers": "kalshi.subaccount_transfers",
+          "rest/withdrawals": "kalshi.withdrawals",
+          "ws/v2": "kalshi.ws"
+        },
+        "polymarket-us": {
+          "rest/activities": "polymarket-us.activities",
+          "rest/balances": "polymarket-us.balances",
+          "rest/events": "polymarket-us.events_or_markets",
+          "rest/incentives": "polymarket-us.incentives",
+          "rest/orders": "polymarket-us.orders",
+          "rest/positions": "polymarket-us.positions",
+          "ws/markets": "polymarket-us.ws_markets",
+          "ws/private": "polymarket-us.ws_private"
+        }
+      },
+      "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): ashburn_live runs began at seq 0. 13012900 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too."
+    },
+    {
+      "binary_sha256": "4dc1ddf009e2dfb77af2702653e549f92a90032e090e010b7b5e69ecb254d854",
+      "readers": {
+        "capture": {
+          "history/request": "capture.history_request",
+          "keeper/designation": "capture.keeper_designation",
+          "runtime/latency": "capture.runtime_latency",
+          "runtime/streams": "capture.runtime_streams",
+          "session/environment": "capture.session_environment",
+          "stream/closed": "capture.stream_closed"
+        },
+        "cftc": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "cloudflare_ntp": {
+          "ntp/v4": "ntp.reply"
+        },
+        "cme": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "coinbase": {
+          "rest/accounts": "coinbase.accounts",
+          "rest/balance_summary": "coinbase.fcm_balance",
+          "rest/cfm_margin_window": "coinbase.cfm_margin_window",
+          "rest/cfm_positions": "coinbase.cfm_positions",
+          "rest/cfm_sweeps": "coinbase.cfm_sweeps",
+          "rest/fills": "coinbase.fills",
+          "rest/orders": "coinbase.orders",
+          "rest/product": "coinbase.products",
+          "rest/products": "coinbase.products",
+          "rest/transaction_summary": "coinbase.transaction_summary",
+          "rest/transactions": "coinbase.transactions",
+          "ws/advanced": "coinbase.market_ws",
+          "ws/user": "coinbase.ws_user"
+        },
+        "deribit": {
+          "rest/futures_btc": "deribit.quotes",
+          "rest/futures_eth": "deribit.quotes",
+          "rest/futures_usdc": "deribit.quotes",
+          "rest/options_btc": "deribit.quotes",
+          "rest/options_eth": "deribit.quotes",
+          "rest/options_usdc": "deribit.quotes"
+        },
+        "governing-document": {
+          "archive-manifest/{digest}": "bundle.document",
+          "{document}": "bundle.document"
+        },
+        "ibkr": {
+          "flex/statement": "ibkr.flex_statement",
+          "tws/v228": "ibkr.tws"
+        },
+        "ibkr-public": {
+          "rest/prediction/catalog:{url..}": "ibkr-public.catalog_index",
+          "rest/prediction/contract/list:FORECASTX:{product}": "ibkr-public.contract_list"
+        },
+        "issuer": {
+          "http/governing": "issuer.envelope"
+        },
+        "issuer_document": {
+          "https:{url..}": "issuer.document"
+        },
+        "kalshi": {
+          "rest/account_limits": "kalshi.account_limits",
+          "rest/balance": "kalshi.balance",
+          "rest/credit_history": "kalshi.credit_history",
+          "rest/deposits": "kalshi.deposits",
+          "rest/dlp_programs": "kalshi.dlp_programs",
+          "rest/event_fee_changes": "kalshi.event_fee_changes",
+          "rest/events": "kalshi.markets_or_events",
+          "rest/events_closed": "kalshi.markets_or_events",
+          "rest/events_open": "kalshi.markets_or_events",
+          "rest/events_settled": "kalshi.markets_or_events",
+          "rest/events_unopened": "kalshi.markets_or_events",
+          "rest/fills": "kalshi.fills",
+          "rest/historical_cutoff": "kalshi.historical_cutoff",
+          "rest/historical_fills": "kalshi.fills",
+          "rest/historical_markets": "kalshi.markets_or_events",
+          "rest/historical_orders": "kalshi.orders",
+          "rest/historical_positions": "kalshi.archived_positions",
+          "rest/incentive_schedules": "kalshi.incentive_schedules",
+          "rest/incentives": "kalshi.incentives",
+          "rest/lifecycle_multivariate_events": "kalshi.markets_or_events",
+          "rest/markets": "kalshi.markets_or_events",
+          "rest/milestones": "kalshi.milestones",
+          "rest/multivariate_events": "kalshi.markets_or_events",
+          "rest/mve_collections": "kalshi.mve_collections",
+          "rest/order_groups": "kalshi.order_groups",
+          "rest/orders": "kalshi.orders",
+          "rest/positions": "kalshi.positions",
+          "rest/series": "kalshi.series",
+          "rest/series_fee_changes": "kalshi.series_fee_changes",
+          "rest/settlements": "kalshi.settlements",
+          "rest/structured_targets": "kalshi.structured_targets",
+          "rest/subaccount_balances": "kalshi.subaccount_balances",
+          "rest/subaccount_transfers": "kalshi.subaccount_transfers",
+          "rest/weather/{city}": "kalshi.weather_index",
+          "rest/withdrawals": "kalshi.withdrawals",
+          "ws/v2": "kalshi.ws"
+        },
+        "kalshi-margin": {
+          "rest/margin_corporate_actions": "kalshi-margin.corporate_actions",
+          "rest/margin_exchange_status": "kalshi-margin.exchange_status",
+          "rest/margin_funding_historical": "kalshi-margin.funding_historical",
+          "rest/margin_markets": "kalshi-margin.markets",
+          "rest/margin_risk_parameters": "kalshi-margin.risk_parameters",
+          "ws/margin": "kalshi-margin.ws"
+        },
+        "kraken": {
+          "rest/ticker": "kraken.ticker"
+        },
+        "ludlow": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "nws": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "okx": {
+          "rest/mark_price_swap": "okx.mark_price",
+          "rest/tickers_spot": "okx.tickers",
+          "rest/tickers_swap": "okx.tickers"
+        },
+        "polymarket-intl": {
+          "rest/markets_active": "polymarket-intl.markets"
+        },
+        "polymarket-us": {
+          "rest/activities": "polymarket-us.activities",
+          "rest/balances": "polymarket-us.balances",
+          "rest/events_closed": "polymarket-us.events_or_markets",
+          "rest/events_open": "polymarket-us.events_or_markets",
+          "rest/incentives": "polymarket-us.incentives",
+          "rest/orders": "polymarket-us.orders",
+          "rest/positions": "polymarket-us.positions",
+          "ws/markets": "polymarket-us.ws_markets",
+          "ws/private": "polymarket-us.ws_private"
+        },
+        "twc": {
+          "http/governing_root": "governing.root_summary"
+        }
+      },
+      "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): tape-20261213T2305Z runs began at seq 2934698, 9321200. 504435 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too."
     },
     {
       "binary_sha256": "5566ed95c546528dbc7cf8e4634745cd576ca63e5689ee45de2734bffccc39ca",
@@ -341,6 +921,44 @@
         }
       },
       "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): operating_20261213T0105Z runs began at seq 29991. 102365 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too."
+    },
+    {
+      "binary_sha256": "5e66cf5e1db28d074a6a23a1a63e40b469a9e754d9e338052c18f93167194df5",
+      "readers": {
+        "cloudflare_ntp": {
+          "ntp/v4": "ntp.reply"
+        },
+        "coinbase": {
+          "rest/accounts": "coinbase.accounts",
+          "rest/balance_summary": "coinbase.fcm_balance",
+          "rest/fills": "coinbase.fills",
+          "rest/products": "coinbase.products",
+          "rest/transactions": "coinbase.transactions"
+        },
+        "issuer": {
+          "http/governing": "issuer.envelope"
+        },
+        "kalshi": {
+          "rest/balance": "kalshi.balance",
+          "rest/credit_history": "kalshi.credit_history",
+          "rest/deposits": "kalshi.deposits",
+          "rest/events": "kalshi.markets_or_events",
+          "rest/fills": "kalshi.fills",
+          "rest/orders": "kalshi.orders",
+          "rest/series": "kalshi.series",
+          "rest/settlements": "kalshi.settlements",
+          "rest/withdrawals": "kalshi.withdrawals",
+          "ws/v2": "kalshi.ws"
+        },
+        "polymarket-us": {
+          "rest/activities": "polymarket-us.activities",
+          "rest/balances": "polymarket-us.balances",
+          "rest/events": "polymarket-us.events_or_markets",
+          "rest/orders": "polymarket-us.orders",
+          "ws/markets": "polymarket-us.ws_markets"
+        }
+      },
+      "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): tape_20261210T233416Z-144fvmyv runs began at seq 0; tape_20261211T015808Z-kh8990hg runs began at seq 0. 71918 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too."
     },
     {
       "binary_sha256": "5eeeb27e0214b8475fa90c433a2859cc81f77b3c9782ccfcf76fbceb678cf97e",
@@ -699,6 +1317,292 @@
         }
       },
       "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): ashburn_20261211T203628Z runs began at seq 870346485. 1659622 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too."
+    },
+    {
+      "binary_sha256": "724b3e7a3d0d721577f1b96233bfd4a0e3a63b78766bc7ad12fc28c73cbba09e",
+      "readers": {
+        "capture": {
+          "history/request": "capture.history_request",
+          "keeper/designation": "capture.keeper_designation",
+          "runtime/latency": "capture.runtime_latency",
+          "runtime/streams": "capture.runtime_streams",
+          "session/environment": "capture.session_environment",
+          "stream/closed": "capture.stream_closed"
+        },
+        "cftc": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "cloudflare_ntp": {
+          "ntp/v4": "ntp.reply"
+        },
+        "cme": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "coinbase": {
+          "rest/accounts": "coinbase.accounts",
+          "rest/balance_summary": "coinbase.fcm_balance",
+          "rest/cfm_margin_window": "coinbase.cfm_margin_window",
+          "rest/cfm_positions": "coinbase.cfm_positions",
+          "rest/cfm_sweeps": "coinbase.cfm_sweeps",
+          "rest/fills": "coinbase.fills",
+          "rest/orders": "coinbase.orders",
+          "rest/product": "coinbase.products",
+          "rest/products": "coinbase.products",
+          "rest/transaction_summary": "coinbase.transaction_summary",
+          "rest/transactions": "coinbase.transactions",
+          "ws/advanced": "coinbase.market_ws",
+          "ws/user": "coinbase.ws_user"
+        },
+        "deribit": {
+          "rest/futures_btc": "deribit.quotes",
+          "rest/futures_eth": "deribit.quotes",
+          "rest/futures_usdc": "deribit.quotes",
+          "rest/options_btc": "deribit.quotes",
+          "rest/options_eth": "deribit.quotes",
+          "rest/options_usdc": "deribit.quotes"
+        },
+        "governing-document": {
+          "archive-manifest/{digest}": "bundle.document",
+          "{document}": "bundle.document"
+        },
+        "ibkr": {
+          "flex/statement": "ibkr.flex_statement",
+          "tws/v228": "ibkr.tws"
+        },
+        "ibkr-public": {
+          "rest/prediction/catalog:{url..}": "ibkr-public.catalog_index",
+          "rest/prediction/contract/list:FORECASTX:{product}": "ibkr-public.contract_list"
+        },
+        "issuer": {
+          "http/governing": "issuer.envelope"
+        },
+        "issuer_document": {
+          "https:{url..}": "issuer.document"
+        },
+        "kalshi": {
+          "rest/account_limits": "kalshi.account_limits",
+          "rest/balance": "kalshi.balance",
+          "rest/credit_history": "kalshi.credit_history",
+          "rest/deposits": "kalshi.deposits",
+          "rest/dlp_programs": "kalshi.dlp_programs",
+          "rest/event_fee_changes": "kalshi.event_fee_changes",
+          "rest/events": "kalshi.markets_or_events",
+          "rest/events_closed": "kalshi.markets_or_events",
+          "rest/events_open": "kalshi.markets_or_events",
+          "rest/events_settled": "kalshi.markets_or_events",
+          "rest/events_unopened": "kalshi.markets_or_events",
+          "rest/fills": "kalshi.fills",
+          "rest/historical_cutoff": "kalshi.historical_cutoff",
+          "rest/historical_fills": "kalshi.fills",
+          "rest/historical_markets": "kalshi.markets_or_events",
+          "rest/historical_orders": "kalshi.orders",
+          "rest/historical_positions": "kalshi.archived_positions",
+          "rest/incentive_schedules": "kalshi.incentive_schedules",
+          "rest/incentives": "kalshi.incentives",
+          "rest/lifecycle_multivariate_events": "kalshi.markets_or_events",
+          "rest/markets": "kalshi.markets_or_events",
+          "rest/milestones": "kalshi.milestones",
+          "rest/multivariate_events": "kalshi.markets_or_events",
+          "rest/mve_collections": "kalshi.mve_collections",
+          "rest/order_groups": "kalshi.order_groups",
+          "rest/orders": "kalshi.orders",
+          "rest/positions": "kalshi.positions",
+          "rest/series": "kalshi.series",
+          "rest/series_fee_changes": "kalshi.series_fee_changes",
+          "rest/settlements": "kalshi.settlements",
+          "rest/structured_targets": "kalshi.structured_targets",
+          "rest/subaccount_balances": "kalshi.subaccount_balances",
+          "rest/subaccount_transfers": "kalshi.subaccount_transfers",
+          "rest/weather/{city}": "kalshi.weather_index",
+          "rest/withdrawals": "kalshi.withdrawals",
+          "ws/v2": "kalshi.ws"
+        },
+        "kalshi-margin": {
+          "rest/margin_corporate_actions": "kalshi-margin.corporate_actions",
+          "rest/margin_exchange_status": "kalshi-margin.exchange_status",
+          "rest/margin_funding_historical": "kalshi-margin.funding_historical",
+          "rest/margin_markets": "kalshi-margin.markets",
+          "rest/margin_risk_parameters": "kalshi-margin.risk_parameters",
+          "ws/margin": "kalshi-margin.ws"
+        },
+        "kraken": {
+          "rest/ticker": "kraken.ticker"
+        },
+        "ludlow": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "nws": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "okx": {
+          "rest/mark_price_swap": "okx.mark_price",
+          "rest/tickers_spot": "okx.tickers",
+          "rest/tickers_swap": "okx.tickers"
+        },
+        "polymarket-intl": {
+          "rest/markets_active": "polymarket-intl.markets"
+        },
+        "polymarket-us": {
+          "rest/activities": "polymarket-us.activities",
+          "rest/balances": "polymarket-us.balances",
+          "rest/events_closed": "polymarket-us.events_or_markets",
+          "rest/events_open": "polymarket-us.events_or_markets",
+          "rest/incentives": "polymarket-us.incentives",
+          "rest/orders": "polymarket-us.orders",
+          "rest/positions": "polymarket-us.positions",
+          "ws/markets": "polymarket-us.ws_markets",
+          "ws/private": "polymarket-us.ws_private"
+        },
+        "twc": {
+          "http/governing_root": "governing.root_summary"
+        }
+      },
+      "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): tape-20261214T0037Z runs began at seq 0. 1417489 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too."
+    },
+    {
+      "binary_sha256": "73c6cc1f0c12d4e161f9b9d0f3db60eb1b15879ffc4017ca614d6451c6328083",
+      "readers": {
+        "capture": {
+          "runtime/streams": "capture.runtime_streams"
+        },
+        "cftc": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "cloudflare_ntp": {
+          "ntp/v4": "ntp.reply"
+        },
+        "cme": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "coinbase": {
+          "rest/accounts": "coinbase.accounts",
+          "rest/balance_summary": "coinbase.fcm_balance",
+          "rest/cfm_margin_window": "coinbase.cfm_margin_window",
+          "rest/cfm_positions": "coinbase.cfm_positions",
+          "rest/fills": "coinbase.fills",
+          "rest/orders": "coinbase.orders",
+          "rest/products": "coinbase.products",
+          "rest/transaction_summary": "coinbase.transaction_summary",
+          "rest/transactions": "coinbase.transactions",
+          "ws/advanced": "coinbase.market_ws",
+          "ws/user": "coinbase.ws_user"
+        },
+        "ibkr": {
+          "tws/v228": "ibkr.tws"
+        },
+        "kalshi": {
+          "rest/account_limits": "kalshi.account_limits",
+          "rest/balance": "kalshi.balance",
+          "rest/credit_history": "kalshi.credit_history",
+          "rest/deposits": "kalshi.deposits",
+          "rest/events_closed": "kalshi.markets_or_events",
+          "rest/events_open": "kalshi.markets_or_events",
+          "rest/events_settled": "kalshi.markets_or_events",
+          "rest/events_unopened": "kalshi.markets_or_events",
+          "rest/fills": "kalshi.fills",
+          "rest/historical_cutoff": "kalshi.historical_cutoff",
+          "rest/historical_fills": "kalshi.fills",
+          "rest/historical_orders": "kalshi.orders",
+          "rest/historical_positions": "kalshi.archived_positions",
+          "rest/incentives": "kalshi.incentives",
+          "rest/multivariate_events": "kalshi.markets_or_events",
+          "rest/order_groups": "kalshi.order_groups",
+          "rest/orders": "kalshi.orders",
+          "rest/positions": "kalshi.positions",
+          "rest/series": "kalshi.series",
+          "rest/settlements": "kalshi.settlements",
+          "rest/subaccount_balances": "kalshi.subaccount_balances",
+          "rest/subaccount_transfers": "kalshi.subaccount_transfers",
+          "rest/withdrawals": "kalshi.withdrawals",
+          "ws/v2": "kalshi.ws"
+        },
+        "ludlow": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "polymarket-us": {
+          "rest/activities": "polymarket-us.activities",
+          "rest/balances": "polymarket-us.balances",
+          "rest/events_closed": "polymarket-us.events_or_markets",
+          "rest/events_open": "polymarket-us.events_or_markets",
+          "rest/incentives": "polymarket-us.incentives",
+          "rest/orders": "polymarket-us.orders",
+          "rest/positions": "polymarket-us.positions",
+          "ws/markets": "polymarket-us.ws_markets",
+          "ws/private": "polymarket-us.ws_private"
+        }
+      },
+      "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): tape_20261211T201133Z-tt0r45wj runs began at seq 0; tape_20261211T203003Z-7_6x0rlk runs began at seq 0. 2592 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too."
+    },
+    {
+      "binary_sha256": "7694663fda22463b90671d6174bc98ba301ffe8ca97d161e04fb825fc690d74c",
+      "readers": {
+        "capture": {
+          "runtime/streams": "capture.runtime_streams"
+        },
+        "cftc": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "cloudflare_ntp": {
+          "ntp/v4": "ntp.reply"
+        },
+        "cme": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "coinbase": {
+          "rest/accounts": "coinbase.accounts",
+          "rest/balance_summary": "coinbase.fcm_balance",
+          "rest/cfm_margin_window": "coinbase.cfm_margin_window",
+          "rest/cfm_positions": "coinbase.cfm_positions",
+          "rest/fills": "coinbase.fills",
+          "rest/orders": "coinbase.orders",
+          "rest/products": "coinbase.products",
+          "rest/transaction_summary": "coinbase.transaction_summary",
+          "rest/transactions": "coinbase.transactions",
+          "ws/advanced": "coinbase.market_ws",
+          "ws/user": "coinbase.ws_user"
+        },
+        "ibkr": {
+          "tws/v228": "ibkr.tws"
+        },
+        "kalshi": {
+          "rest/account_limits": "kalshi.account_limits",
+          "rest/balance": "kalshi.balance",
+          "rest/credit_history": "kalshi.credit_history",
+          "rest/deposits": "kalshi.deposits",
+          "rest/events": "kalshi.markets_or_events",
+          "rest/fills": "kalshi.fills",
+          "rest/historical_cutoff": "kalshi.historical_cutoff",
+          "rest/historical_fills": "kalshi.fills",
+          "rest/historical_orders": "kalshi.orders",
+          "rest/historical_positions": "kalshi.archived_positions",
+          "rest/incentives": "kalshi.incentives",
+          "rest/multivariate_events": "kalshi.markets_or_events",
+          "rest/order_groups": "kalshi.order_groups",
+          "rest/orders": "kalshi.orders",
+          "rest/positions": "kalshi.positions",
+          "rest/rfqs": "kalshi.rfqs",
+          "rest/series": "kalshi.series",
+          "rest/settlements": "kalshi.settlements",
+          "rest/subaccount_balances": "kalshi.subaccount_balances",
+          "rest/subaccount_transfers": "kalshi.subaccount_transfers",
+          "rest/withdrawals": "kalshi.withdrawals",
+          "ws/v2": "kalshi.ws"
+        },
+        "ludlow": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "polymarket-us": {
+          "rest/activities": "polymarket-us.activities",
+          "rest/balances": "polymarket-us.balances",
+          "rest/events": "polymarket-us.events_or_markets",
+          "rest/incentives": "polymarket-us.incentives",
+          "rest/orders": "polymarket-us.orders",
+          "rest/positions": "polymarket-us.positions",
+          "ws/markets": "polymarket-us.ws_markets",
+          "ws/private": "polymarket-us.ws_private"
+        }
+      },
+      "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): tape_20261211T175744Z-bxt0lv_d runs began at seq 0. 11587 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too."
     },
     {
       "binary_sha256": "780c143cd1d815345c6989af499aaa7afbe797d334db81ff5e2891ce7767e5e9",
@@ -1246,6 +2150,232 @@
       "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): ashburn_20261211T203628Z runs began at seq 557104714. 2544895 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too."
     },
     {
+      "binary_sha256": "8fdae22bb15e2cce87d0a0796df01b57a18896aca81a4cdb989edae9045bfd3f",
+      "readers": {
+        "capture": {
+          "runtime/streams": "capture.runtime_streams"
+        },
+        "cftc": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "cloudflare_ntp": {
+          "ntp/v4": "ntp.reply"
+        },
+        "cme": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "coinbase": {
+          "rest/accounts": "coinbase.accounts",
+          "rest/balance_summary": "coinbase.fcm_balance",
+          "rest/cfm_margin_window": "coinbase.cfm_margin_window",
+          "rest/cfm_positions": "coinbase.cfm_positions",
+          "rest/cfm_sweeps": "coinbase.cfm_sweeps",
+          "rest/fills": "coinbase.fills",
+          "rest/orders": "coinbase.orders",
+          "rest/products": "coinbase.products",
+          "rest/transaction_summary": "coinbase.transaction_summary",
+          "rest/transactions": "coinbase.transactions",
+          "ws/advanced": "coinbase.market_ws",
+          "ws/user": "coinbase.ws_user"
+        },
+        "governing-document": {
+          "archive-manifest/{digest}": "bundle.document",
+          "{document}": "bundle.document"
+        },
+        "ibkr": {
+          "flex/statement": "ibkr.flex_statement",
+          "tws/v228": "ibkr.tws"
+        },
+        "kalshi": {
+          "rest/account_limits": "kalshi.account_limits",
+          "rest/balance": "kalshi.balance",
+          "rest/credit_history": "kalshi.credit_history",
+          "rest/deposits": "kalshi.deposits",
+          "rest/dlp_programs": "kalshi.dlp_programs",
+          "rest/event_fee_changes": "kalshi.event_fee_changes",
+          "rest/events_closed": "kalshi.markets_or_events",
+          "rest/events_open": "kalshi.markets_or_events",
+          "rest/events_settled": "kalshi.markets_or_events",
+          "rest/events_unopened": "kalshi.markets_or_events",
+          "rest/fills": "kalshi.fills",
+          "rest/historical_cutoff": "kalshi.historical_cutoff",
+          "rest/historical_fills": "kalshi.fills",
+          "rest/historical_orders": "kalshi.orders",
+          "rest/historical_positions": "kalshi.archived_positions",
+          "rest/incentive_schedules": "kalshi.incentive_schedules",
+          "rest/incentives": "kalshi.incentives",
+          "rest/milestones": "kalshi.milestones",
+          "rest/multivariate_events": "kalshi.markets_or_events",
+          "rest/mve_collections": "kalshi.mve_collections",
+          "rest/order_groups": "kalshi.order_groups",
+          "rest/orders": "kalshi.orders",
+          "rest/positions": "kalshi.positions",
+          "rest/series": "kalshi.series",
+          "rest/series_fee_changes": "kalshi.series_fee_changes",
+          "rest/settlements": "kalshi.settlements",
+          "rest/structured_targets": "kalshi.structured_targets",
+          "rest/subaccount_balances": "kalshi.subaccount_balances",
+          "rest/subaccount_transfers": "kalshi.subaccount_transfers",
+          "rest/weather/{city}": "kalshi.weather_index",
+          "rest/withdrawals": "kalshi.withdrawals",
+          "ws/v2": "kalshi.ws"
+        },
+        "kalshi-margin": {
+          "rest/margin_corporate_actions": "kalshi-margin.corporate_actions",
+          "rest/margin_exchange_status": "kalshi-margin.exchange_status",
+          "rest/margin_funding_historical": "kalshi-margin.funding_historical",
+          "rest/margin_markets": "kalshi-margin.markets",
+          "rest/margin_risk_parameters": "kalshi-margin.risk_parameters",
+          "ws/margin": "kalshi-margin.ws"
+        },
+        "ludlow": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "polymarket-us": {
+          "rest/activities": "polymarket-us.activities",
+          "rest/balances": "polymarket-us.balances",
+          "rest/events_closed": "polymarket-us.events_or_markets",
+          "rest/events_open": "polymarket-us.events_or_markets",
+          "rest/incentives": "polymarket-us.incentives",
+          "rest/orders": "polymarket-us.orders",
+          "rest/positions": "polymarket-us.positions",
+          "ws/markets": "polymarket-us.ws_markets",
+          "ws/private": "polymarket-us.ws_private"
+        }
+      },
+      "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): tape_20261212T044423Z-lmnnl00q runs began at seq 0. 10351 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too."
+    },
+    {
+      "binary_sha256": "97e1afea8e92ae773640e292dda309ef51460d4a6bb03cc13c39ea5774ddad95",
+      "readers": {
+        "capture": {
+          "runtime/streams": "capture.runtime_streams"
+        },
+        "cloudflare_ntp": {
+          "ntp/v4": "ntp.reply"
+        },
+        "coinbase": {
+          "rest/accounts": "coinbase.accounts",
+          "rest/balance_summary": "coinbase.fcm_balance",
+          "rest/cfm_margin_window": "coinbase.cfm_margin_window",
+          "rest/cfm_positions": "coinbase.cfm_positions",
+          "rest/fills": "coinbase.fills",
+          "rest/orders": "coinbase.orders",
+          "rest/products": "coinbase.products",
+          "rest/transaction_summary": "coinbase.transaction_summary",
+          "rest/transactions": "coinbase.transactions",
+          "ws/advanced": "coinbase.market_ws",
+          "ws/user": "coinbase.ws_user"
+        },
+        "ibkr": {
+          "tws/v228": "ibkr.tws"
+        },
+        "issuer": {
+          "http/governing": "issuer.envelope"
+        },
+        "kalshi": {
+          "rest/account_limits": "kalshi.account_limits",
+          "rest/balance": "kalshi.balance",
+          "rest/credit_history": "kalshi.credit_history",
+          "rest/deposits": "kalshi.deposits",
+          "rest/events": "kalshi.markets_or_events",
+          "rest/fills": "kalshi.fills",
+          "rest/historical_cutoff": "kalshi.historical_cutoff",
+          "rest/historical_fills": "kalshi.fills",
+          "rest/historical_orders": "kalshi.orders",
+          "rest/historical_positions": "kalshi.archived_positions",
+          "rest/incentives": "kalshi.incentives",
+          "rest/multivariate_events": "kalshi.markets_or_events",
+          "rest/order_groups": "kalshi.order_groups",
+          "rest/orders": "kalshi.orders",
+          "rest/positions": "kalshi.positions",
+          "rest/rfqs": "kalshi.rfqs",
+          "rest/series": "kalshi.series",
+          "rest/settlements": "kalshi.settlements",
+          "rest/subaccount_balances": "kalshi.subaccount_balances",
+          "rest/subaccount_transfers": "kalshi.subaccount_transfers",
+          "rest/withdrawals": "kalshi.withdrawals",
+          "ws/v2": "kalshi.ws"
+        },
+        "polymarket-us": {
+          "rest/activities": "polymarket-us.activities",
+          "rest/balances": "polymarket-us.balances",
+          "rest/events": "polymarket-us.events_or_markets",
+          "rest/incentives": "polymarket-us.incentives",
+          "rest/orders": "polymarket-us.orders",
+          "rest/positions": "polymarket-us.positions",
+          "ws/markets": "polymarket-us.ws_markets",
+          "ws/private": "polymarket-us.ws_private"
+        }
+      },
+      "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): tape_20261211T035146Z-zllo2d2v runs began at seq 0; tape_20261211T043849Z-ax216msw runs began at seq 0. 3038040 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too."
+    },
+    {
+      "binary_sha256": "9dd5f2a7e327dd677f779fcb63873e52f85644420ae3420d37a6c34d56be1531",
+      "readers": {
+        "capture": {
+          "runtime/streams": "capture.runtime_streams"
+        },
+        "cloudflare_ntp": {
+          "ntp/v4": "ntp.reply"
+        },
+        "coinbase": {
+          "rest/accounts": "coinbase.accounts",
+          "rest/balance_summary": "coinbase.fcm_balance",
+          "rest/cfm_margin_window": "coinbase.cfm_margin_window",
+          "rest/cfm_positions": "coinbase.cfm_positions",
+          "rest/fills": "coinbase.fills",
+          "rest/orders": "coinbase.orders",
+          "rest/products": "coinbase.products",
+          "rest/transaction_summary": "coinbase.transaction_summary",
+          "rest/transactions": "coinbase.transactions",
+          "ws/advanced": "coinbase.market_ws",
+          "ws/user": "coinbase.ws_user"
+        },
+        "ibkr": {
+          "tws/v228": "ibkr.tws"
+        },
+        "issuer": {
+          "http/governing": "issuer.envelope"
+        },
+        "kalshi": {
+          "rest/account_limits": "kalshi.account_limits",
+          "rest/balance": "kalshi.balance",
+          "rest/credit_history": "kalshi.credit_history",
+          "rest/deposits": "kalshi.deposits",
+          "rest/events": "kalshi.markets_or_events",
+          "rest/fills": "kalshi.fills",
+          "rest/historical_cutoff": "kalshi.historical_cutoff",
+          "rest/historical_fills": "kalshi.fills",
+          "rest/historical_orders": "kalshi.orders",
+          "rest/historical_positions": "kalshi.archived_positions",
+          "rest/incentives": "kalshi.incentives",
+          "rest/multivariate_events": "kalshi.markets_or_events",
+          "rest/order_groups": "kalshi.order_groups",
+          "rest/orders": "kalshi.orders",
+          "rest/positions": "kalshi.positions",
+          "rest/rfqs": "kalshi.rfqs",
+          "rest/series": "kalshi.series",
+          "rest/settlements": "kalshi.settlements",
+          "rest/subaccount_balances": "kalshi.subaccount_balances",
+          "rest/subaccount_transfers": "kalshi.subaccount_transfers",
+          "rest/withdrawals": "kalshi.withdrawals",
+          "ws/v2": "kalshi.ws"
+        },
+        "polymarket-us": {
+          "rest/activities": "polymarket-us.activities",
+          "rest/balances": "polymarket-us.balances",
+          "rest/events": "polymarket-us.events_or_markets",
+          "rest/incentives": "polymarket-us.incentives",
+          "rest/orders": "polymarket-us.orders",
+          "rest/positions": "polymarket-us.positions",
+          "ws/markets": "polymarket-us.ws_markets",
+          "ws/private": "polymarket-us.ws_private"
+        }
+      },
+      "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): tape_20261211T033352Z-_b_c3z7p runs began at seq 0. 1848674 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too."
+    },
+    {
       "binary_sha256": "a261f9434ffacf64e735de23dd7783dc52abbc940c181eab559ae0d7c79c9fdf",
       "readers": {
         "capture": {
@@ -1344,6 +2474,154 @@
         }
       },
       "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): ashburn_20261211T203628Z runs began at seq 243791862. 6695697 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too."
+    },
+    {
+      "binary_sha256": "a77d8f880cc9f961ff12f98e9c6146eb72be0464845cde44caac7283064580c9",
+      "readers": {
+        "capture": {
+          "runtime/streams": "capture.runtime_streams"
+        },
+        "cftc": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "cloudflare_ntp": {
+          "ntp/v4": "ntp.reply"
+        },
+        "cme": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "coinbase": {
+          "rest/accounts": "coinbase.accounts",
+          "rest/balance_summary": "coinbase.fcm_balance",
+          "rest/cfm_margin_window": "coinbase.cfm_margin_window",
+          "rest/cfm_positions": "coinbase.cfm_positions",
+          "rest/fills": "coinbase.fills",
+          "rest/orders": "coinbase.orders",
+          "rest/products": "coinbase.products",
+          "rest/transaction_summary": "coinbase.transaction_summary",
+          "rest/transactions": "coinbase.transactions",
+          "ws/advanced": "coinbase.market_ws",
+          "ws/user": "coinbase.ws_user"
+        },
+        "ibkr": {
+          "tws/v228": "ibkr.tws"
+        },
+        "kalshi": {
+          "rest/account_limits": "kalshi.account_limits",
+          "rest/balance": "kalshi.balance",
+          "rest/credit_history": "kalshi.credit_history",
+          "rest/deposits": "kalshi.deposits",
+          "rest/events_closed": "kalshi.markets_or_events",
+          "rest/events_open": "kalshi.markets_or_events",
+          "rest/events_settled": "kalshi.markets_or_events",
+          "rest/events_unopened": "kalshi.markets_or_events",
+          "rest/fills": "kalshi.fills",
+          "rest/historical_cutoff": "kalshi.historical_cutoff",
+          "rest/historical_fills": "kalshi.fills",
+          "rest/historical_orders": "kalshi.orders",
+          "rest/historical_positions": "kalshi.archived_positions",
+          "rest/incentives": "kalshi.incentives",
+          "rest/multivariate_events": "kalshi.markets_or_events",
+          "rest/order_groups": "kalshi.order_groups",
+          "rest/orders": "kalshi.orders",
+          "rest/positions": "kalshi.positions",
+          "rest/series": "kalshi.series",
+          "rest/settlements": "kalshi.settlements",
+          "rest/subaccount_balances": "kalshi.subaccount_balances",
+          "rest/subaccount_transfers": "kalshi.subaccount_transfers",
+          "rest/withdrawals": "kalshi.withdrawals",
+          "ws/v2": "kalshi.ws"
+        },
+        "ludlow": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "polymarket-us": {
+          "rest/activities": "polymarket-us.activities",
+          "rest/balances": "polymarket-us.balances",
+          "rest/events_closed": "polymarket-us.events_or_markets",
+          "rest/events_open": "polymarket-us.events_or_markets",
+          "rest/incentives": "polymarket-us.incentives",
+          "rest/orders": "polymarket-us.orders",
+          "rest/positions": "polymarket-us.positions",
+          "ws/markets": "polymarket-us.ws_markets",
+          "ws/private": "polymarket-us.ws_private"
+        }
+      },
+      "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): tape_20261211T191652Z-q7ab1kga runs began at seq 0; tape_20261211T201050Z-mixdb9gp runs began at seq 0. 11957 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too."
+    },
+    {
+      "binary_sha256": "ac107e9bae5f0ab807de25f850b3557cb513a503337a22dbf2d7a0b099b2b89b",
+      "readers": {
+        "capture": {
+          "runtime/streams": "capture.runtime_streams"
+        },
+        "cftc": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "cloudflare_ntp": {
+          "ntp/v4": "ntp.reply"
+        },
+        "cme": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "coinbase": {
+          "rest/accounts": "coinbase.accounts",
+          "rest/balance_summary": "coinbase.fcm_balance",
+          "rest/cfm_margin_window": "coinbase.cfm_margin_window",
+          "rest/cfm_positions": "coinbase.cfm_positions",
+          "rest/fills": "coinbase.fills",
+          "rest/orders": "coinbase.orders",
+          "rest/products": "coinbase.products",
+          "rest/transaction_summary": "coinbase.transaction_summary",
+          "rest/transactions": "coinbase.transactions",
+          "ws/advanced": "coinbase.market_ws",
+          "ws/user": "coinbase.ws_user"
+        },
+        "ibkr": {
+          "tws/v228": "ibkr.tws"
+        },
+        "kalshi": {
+          "rest/account_limits": "kalshi.account_limits",
+          "rest/balance": "kalshi.balance",
+          "rest/credit_history": "kalshi.credit_history",
+          "rest/deposits": "kalshi.deposits",
+          "rest/events_closed": "kalshi.markets_or_events",
+          "rest/events_open": "kalshi.markets_or_events",
+          "rest/events_settled": "kalshi.markets_or_events",
+          "rest/events_unopened": "kalshi.markets_or_events",
+          "rest/fills": "kalshi.fills",
+          "rest/historical_cutoff": "kalshi.historical_cutoff",
+          "rest/historical_fills": "kalshi.fills",
+          "rest/historical_orders": "kalshi.orders",
+          "rest/historical_positions": "kalshi.archived_positions",
+          "rest/incentives": "kalshi.incentives",
+          "rest/multivariate_events": "kalshi.markets_or_events",
+          "rest/order_groups": "kalshi.order_groups",
+          "rest/orders": "kalshi.orders",
+          "rest/positions": "kalshi.positions",
+          "rest/series": "kalshi.series",
+          "rest/settlements": "kalshi.settlements",
+          "rest/subaccount_balances": "kalshi.subaccount_balances",
+          "rest/subaccount_transfers": "kalshi.subaccount_transfers",
+          "rest/withdrawals": "kalshi.withdrawals",
+          "ws/v2": "kalshi.ws"
+        },
+        "ludlow": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "polymarket-us": {
+          "rest/activities": "polymarket-us.activities",
+          "rest/balances": "polymarket-us.balances",
+          "rest/events_closed": "polymarket-us.events_or_markets",
+          "rest/events_open": "polymarket-us.events_or_markets",
+          "rest/incentives": "polymarket-us.incentives",
+          "rest/orders": "polymarket-us.orders",
+          "rest/positions": "polymarket-us.positions",
+          "ws/markets": "polymarket-us.ws_markets",
+          "ws/private": "polymarket-us.ws_private"
+        }
+      },
+      "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): tape_20261211T203359Z-0iufy0s_ runs began at seq 0. 11114 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too."
     },
     {
       "binary_sha256": "b3e0ea1882f982b7a13a0be5b7d17a4dc95d6f4011fb5040eb4bb0f1c0b956e7",
@@ -1468,6 +2746,422 @@
       "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): ashburn_20261211T203628Z runs began at seq 1128984307, 1128984309, 1128984311, 1128984313, 1128984315, 1128984317, 1128984319, 1128984321, 1128984323, 1128984325, 1128984327, 1128984329, 1128984331, 1128984333, 1128984335, 1128984337. 11672909 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too."
     },
     {
+      "binary_sha256": "b4442deab9f0f33a258597041970cedc3eb3f7d96f3ce23b10b9473aea587fe7",
+      "readers": {
+        "capture": {
+          "runtime/streams": "capture.runtime_streams"
+        },
+        "cftc": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "cloudflare_ntp": {
+          "ntp/v4": "ntp.reply"
+        },
+        "cme": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "coinbase": {
+          "rest/accounts": "coinbase.accounts",
+          "rest/balance_summary": "coinbase.fcm_balance",
+          "rest/cfm_margin_window": "coinbase.cfm_margin_window",
+          "rest/cfm_positions": "coinbase.cfm_positions",
+          "rest/fills": "coinbase.fills",
+          "rest/orders": "coinbase.orders",
+          "rest/products": "coinbase.products",
+          "rest/transaction_summary": "coinbase.transaction_summary",
+          "rest/transactions": "coinbase.transactions",
+          "ws/advanced": "coinbase.market_ws",
+          "ws/user": "coinbase.ws_user"
+        },
+        "ibkr": {
+          "tws/v228": "ibkr.tws"
+        },
+        "issuer": {
+          "http/governing": "issuer.envelope"
+        },
+        "kalshi": {
+          "rest/account_limits": "kalshi.account_limits",
+          "rest/balance": "kalshi.balance",
+          "rest/credit_history": "kalshi.credit_history",
+          "rest/deposits": "kalshi.deposits",
+          "rest/events": "kalshi.markets_or_events",
+          "rest/fills": "kalshi.fills",
+          "rest/historical_cutoff": "kalshi.historical_cutoff",
+          "rest/historical_fills": "kalshi.fills",
+          "rest/historical_orders": "kalshi.orders",
+          "rest/historical_positions": "kalshi.archived_positions",
+          "rest/incentives": "kalshi.incentives",
+          "rest/multivariate_events": "kalshi.markets_or_events",
+          "rest/order_groups": "kalshi.order_groups",
+          "rest/orders": "kalshi.orders",
+          "rest/positions": "kalshi.positions",
+          "rest/series": "kalshi.series",
+          "rest/settlements": "kalshi.settlements",
+          "rest/subaccount_balances": "kalshi.subaccount_balances",
+          "rest/subaccount_transfers": "kalshi.subaccount_transfers",
+          "rest/withdrawals": "kalshi.withdrawals",
+          "ws/v2": "kalshi.ws"
+        },
+        "ludlow": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "polymarket-us": {
+          "rest/activities": "polymarket-us.activities",
+          "rest/balances": "polymarket-us.balances",
+          "rest/events": "polymarket-us.events_or_markets",
+          "rest/incentives": "polymarket-us.incentives",
+          "rest/orders": "polymarket-us.orders",
+          "rest/positions": "polymarket-us.positions",
+          "ws/markets": "polymarket-us.ws_markets",
+          "ws/private": "polymarket-us.ws_private"
+        }
+      },
+      "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): ashburn_20261211T1724Z_sealed runs began at seq 12043097. 2403334 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too."
+    },
+    {
+      "binary_sha256": "b47cf208f98986745df9b2d8beb5f3a4f6b9104bd95a4e68fb55410e12ce8d36",
+      "readers": {
+        "cloudflare_ntp": {
+          "ntp/v4": "ntp.reply"
+        },
+        "coinbase": {
+          "rest/accounts": "coinbase.accounts",
+          "rest/balance_summary": "coinbase.fcm_balance",
+          "rest/cfm_margin_window": "coinbase.cfm_margin_window",
+          "rest/cfm_positions": "coinbase.cfm_positions",
+          "rest/fills": "coinbase.fills",
+          "rest/orders": "coinbase.orders",
+          "rest/products": "coinbase.products",
+          "rest/transaction_summary": "coinbase.transaction_summary",
+          "rest/transactions": "coinbase.transactions",
+          "ws/advanced": "coinbase.market_ws",
+          "ws/user": "coinbase.ws_user"
+        },
+        "ibkr": {
+          "tws/v228": "ibkr.tws"
+        },
+        "issuer": {
+          "http/governing": "issuer.envelope"
+        },
+        "kalshi": {
+          "rest/account_limits": "kalshi.account_limits",
+          "rest/balance": "kalshi.balance",
+          "rest/credit_history": "kalshi.credit_history",
+          "rest/deposits": "kalshi.deposits",
+          "rest/events": "kalshi.markets_or_events",
+          "rest/fills": "kalshi.fills",
+          "rest/historical_cutoff": "kalshi.historical_cutoff",
+          "rest/historical_fills": "kalshi.fills",
+          "rest/historical_orders": "kalshi.orders",
+          "rest/historical_positions": "kalshi.archived_positions",
+          "rest/incentives": "kalshi.incentives",
+          "rest/multivariate_events": "kalshi.markets_or_events",
+          "rest/order_groups": "kalshi.order_groups",
+          "rest/orders": "kalshi.orders",
+          "rest/positions": "kalshi.positions",
+          "rest/rfqs": "kalshi.rfqs",
+          "rest/series": "kalshi.series",
+          "rest/settlements": "kalshi.settlements",
+          "rest/subaccount_balances": "kalshi.subaccount_balances",
+          "rest/subaccount_transfers": "kalshi.subaccount_transfers",
+          "rest/withdrawals": "kalshi.withdrawals",
+          "ws/v2": "kalshi.ws"
+        },
+        "polymarket-us": {
+          "rest/activities": "polymarket-us.activities",
+          "rest/balances": "polymarket-us.balances",
+          "rest/events": "polymarket-us.events_or_markets",
+          "rest/incentives": "polymarket-us.incentives",
+          "rest/orders": "polymarket-us.orders",
+          "rest/positions": "polymarket-us.positions",
+          "ws/markets": "polymarket-us.ws_markets",
+          "ws/private": "polymarket-us.ws_private"
+        }
+      },
+      "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): tape_20261211T010825Z-odtwobei runs began at seq 0; tape_20261211T014720Z-hhd30b7w runs began at seq 0; tape_20261211T015939Z-nddlq2ir runs began at seq 0; tape_20261211T033006Z-l7bd17jw runs began at seq 0. 17716876 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too."
+    },
+    {
+      "binary_sha256": "bb894c9f2e87eb0d3f3108d2936ffa72509d8ad0d12b4af24ee75fb3b39ec71a",
+      "readers": {
+        "capture": {
+          "history/request": "capture.history_request",
+          "keeper/designation": "capture.keeper_designation",
+          "runtime/latency": "capture.runtime_latency",
+          "runtime/streams": "capture.runtime_streams",
+          "session/environment": "capture.session_environment",
+          "stream/closed": "capture.stream_closed"
+        },
+        "cftc": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "cloudflare_ntp": {
+          "ntp/v4": "ntp.reply"
+        },
+        "cme": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "coinbase": {
+          "rest/accounts": "coinbase.accounts",
+          "rest/balance_summary": "coinbase.fcm_balance",
+          "rest/cfm_margin_window": "coinbase.cfm_margin_window",
+          "rest/cfm_positions": "coinbase.cfm_positions",
+          "rest/cfm_sweeps": "coinbase.cfm_sweeps",
+          "rest/fills": "coinbase.fills",
+          "rest/orders": "coinbase.orders",
+          "rest/product": "coinbase.products",
+          "rest/products": "coinbase.products",
+          "rest/transaction_summary": "coinbase.transaction_summary",
+          "rest/transactions": "coinbase.transactions",
+          "ws/advanced": "coinbase.market_ws",
+          "ws/user": "coinbase.ws_user"
+        },
+        "deribit": {
+          "rest/futures_btc": "deribit.quotes",
+          "rest/futures_eth": "deribit.quotes",
+          "rest/futures_usdc": "deribit.quotes",
+          "rest/options_btc": "deribit.quotes",
+          "rest/options_eth": "deribit.quotes",
+          "rest/options_usdc": "deribit.quotes"
+        },
+        "governing-document": {
+          "archive-manifest/{digest}": "bundle.document",
+          "{document}": "bundle.document"
+        },
+        "ibkr": {
+          "tws/v228": "ibkr.tws"
+        },
+        "ibkr-public": {
+          "rest/prediction/catalog:{url..}": "ibkr-public.catalog_index",
+          "rest/prediction/contract/list:FORECASTX:{product}": "ibkr-public.contract_list"
+        },
+        "issuer": {
+          "http/governing": "issuer.envelope"
+        },
+        "issuer_document": {
+          "https:{url..}": "issuer.document"
+        },
+        "kalshi": {
+          "rest/account_limits": "kalshi.account_limits",
+          "rest/balance": "kalshi.balance",
+          "rest/credit_history": "kalshi.credit_history",
+          "rest/deposits": "kalshi.deposits",
+          "rest/dlp_programs": "kalshi.dlp_programs",
+          "rest/event_fee_changes": "kalshi.event_fee_changes",
+          "rest/events": "kalshi.markets_or_events",
+          "rest/events_closed": "kalshi.markets_or_events",
+          "rest/events_open": "kalshi.markets_or_events",
+          "rest/events_settled": "kalshi.markets_or_events",
+          "rest/events_unopened": "kalshi.markets_or_events",
+          "rest/fills": "kalshi.fills",
+          "rest/historical_cutoff": "kalshi.historical_cutoff",
+          "rest/historical_fills": "kalshi.fills",
+          "rest/historical_markets": "kalshi.markets_or_events",
+          "rest/historical_orders": "kalshi.orders",
+          "rest/historical_positions": "kalshi.archived_positions",
+          "rest/incentive_schedules": "kalshi.incentive_schedules",
+          "rest/incentives": "kalshi.incentives",
+          "rest/lifecycle_multivariate_events": "kalshi.markets_or_events",
+          "rest/markets": "kalshi.markets_or_events",
+          "rest/milestones": "kalshi.milestones",
+          "rest/multivariate_events": "kalshi.markets_or_events",
+          "rest/mve_collections": "kalshi.mve_collections",
+          "rest/order_groups": "kalshi.order_groups",
+          "rest/orders": "kalshi.orders",
+          "rest/positions": "kalshi.positions",
+          "rest/series": "kalshi.series",
+          "rest/series_fee_changes": "kalshi.series_fee_changes",
+          "rest/settlements": "kalshi.settlements",
+          "rest/structured_targets": "kalshi.structured_targets",
+          "rest/subaccount_balances": "kalshi.subaccount_balances",
+          "rest/subaccount_transfers": "kalshi.subaccount_transfers",
+          "rest/weather/{city}": "kalshi.weather_index",
+          "rest/withdrawals": "kalshi.withdrawals",
+          "ws/v2": "kalshi.ws"
+        },
+        "kalshi-margin": {
+          "rest/margin_corporate_actions": "kalshi-margin.corporate_actions",
+          "rest/margin_exchange_status": "kalshi-margin.exchange_status",
+          "rest/margin_funding_historical": "kalshi-margin.funding_historical",
+          "rest/margin_markets": "kalshi-margin.markets",
+          "rest/margin_risk_parameters": "kalshi-margin.risk_parameters",
+          "ws/margin": "kalshi-margin.ws"
+        },
+        "kraken": {
+          "rest/ticker": "kraken.ticker"
+        },
+        "ludlow": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "nws": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "okx": {
+          "rest/mark_price_swap": "okx.mark_price",
+          "rest/tickers_spot": "okx.tickers",
+          "rest/tickers_swap": "okx.tickers"
+        },
+        "polymarket-intl": {
+          "rest/markets_active": "polymarket-intl.markets"
+        },
+        "polymarket-us": {
+          "rest/activities": "polymarket-us.activities",
+          "rest/balances": "polymarket-us.balances",
+          "rest/events_closed": "polymarket-us.events_or_markets",
+          "rest/events_open": "polymarket-us.events_or_markets",
+          "rest/incentives": "polymarket-us.incentives",
+          "rest/orders": "polymarket-us.orders",
+          "rest/positions": "polymarket-us.positions",
+          "ws/markets": "polymarket-us.ws_markets",
+          "ws/private": "polymarket-us.ws_private"
+        },
+        "twc": {
+          "http/governing_root": "governing.root_summary"
+        }
+      },
+      "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): tape-20261213T2305Z runs began at seq 0, 14810, 789245, 1739028. 246897 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too."
+    },
+    {
+      "binary_sha256": "c159e912e9b212d1a2a73c0ea97100e488bcc379d2bcd88d46ff906be16d31d4",
+      "readers": {
+        "capture": {
+          "history/request": "capture.history_request",
+          "keeper/designation": "capture.keeper_designation",
+          "runtime/latency": "capture.runtime_latency",
+          "runtime/streams": "capture.runtime_streams",
+          "session/environment": "capture.session_environment",
+          "stream/closed": "capture.stream_closed"
+        },
+        "cftc": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "cloudflare_ntp": {
+          "ntp/v4": "ntp.reply"
+        },
+        "cme": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "coinbase": {
+          "rest/accounts": "coinbase.accounts",
+          "rest/balance_summary": "coinbase.fcm_balance",
+          "rest/cfm_margin_window": "coinbase.cfm_margin_window",
+          "rest/cfm_positions": "coinbase.cfm_positions",
+          "rest/cfm_sweeps": "coinbase.cfm_sweeps",
+          "rest/fills": "coinbase.fills",
+          "rest/orders": "coinbase.orders",
+          "rest/product": "coinbase.products",
+          "rest/products": "coinbase.products",
+          "rest/transaction_summary": "coinbase.transaction_summary",
+          "rest/transactions": "coinbase.transactions",
+          "ws/advanced": "coinbase.market_ws",
+          "ws/user": "coinbase.ws_user"
+        },
+        "deribit": {
+          "rest/futures_btc": "deribit.quotes",
+          "rest/futures_eth": "deribit.quotes",
+          "rest/futures_usdc": "deribit.quotes",
+          "rest/options_btc": "deribit.quotes",
+          "rest/options_eth": "deribit.quotes",
+          "rest/options_usdc": "deribit.quotes"
+        },
+        "governing-document": {
+          "archive-manifest/{digest}": "bundle.document",
+          "{document}": "bundle.document"
+        },
+        "ibkr": {
+          "flex/statement": "ibkr.flex_statement",
+          "tws/v228": "ibkr.tws"
+        },
+        "ibkr-public": {
+          "rest/prediction/catalog:{url..}": "ibkr-public.catalog_index",
+          "rest/prediction/contract/list:FORECASTX:{product}": "ibkr-public.contract_list"
+        },
+        "issuer": {
+          "http/governing": "issuer.envelope"
+        },
+        "issuer_document": {
+          "https:{url..}": "issuer.document"
+        },
+        "kalshi": {
+          "rest/account_limits": "kalshi.account_limits",
+          "rest/balance": "kalshi.balance",
+          "rest/credit_history": "kalshi.credit_history",
+          "rest/deposits": "kalshi.deposits",
+          "rest/dlp_programs": "kalshi.dlp_programs",
+          "rest/event_fee_changes": "kalshi.event_fee_changes",
+          "rest/events": "kalshi.markets_or_events",
+          "rest/events_closed": "kalshi.markets_or_events",
+          "rest/events_open": "kalshi.markets_or_events",
+          "rest/events_settled": "kalshi.markets_or_events",
+          "rest/events_unopened": "kalshi.markets_or_events",
+          "rest/fills": "kalshi.fills",
+          "rest/historical_cutoff": "kalshi.historical_cutoff",
+          "rest/historical_fills": "kalshi.fills",
+          "rest/historical_markets": "kalshi.markets_or_events",
+          "rest/historical_orders": "kalshi.orders",
+          "rest/historical_positions": "kalshi.archived_positions",
+          "rest/incentive_schedules": "kalshi.incentive_schedules",
+          "rest/incentives": "kalshi.incentives",
+          "rest/lifecycle_multivariate_events": "kalshi.markets_or_events",
+          "rest/markets": "kalshi.markets_or_events",
+          "rest/milestones": "kalshi.milestones",
+          "rest/multivariate_events": "kalshi.markets_or_events",
+          "rest/mve_collections": "kalshi.mve_collections",
+          "rest/order_groups": "kalshi.order_groups",
+          "rest/orders": "kalshi.orders",
+          "rest/positions": "kalshi.positions",
+          "rest/series": "kalshi.series",
+          "rest/series_fee_changes": "kalshi.series_fee_changes",
+          "rest/settlements": "kalshi.settlements",
+          "rest/structured_targets": "kalshi.structured_targets",
+          "rest/subaccount_balances": "kalshi.subaccount_balances",
+          "rest/subaccount_transfers": "kalshi.subaccount_transfers",
+          "rest/weather/{city}": "kalshi.weather_index",
+          "rest/withdrawals": "kalshi.withdrawals",
+          "ws/v2": "kalshi.ws"
+        },
+        "kalshi-margin": {
+          "rest/margin_corporate_actions": "kalshi-margin.corporate_actions",
+          "rest/margin_exchange_status": "kalshi-margin.exchange_status",
+          "rest/margin_funding_historical": "kalshi-margin.funding_historical",
+          "rest/margin_markets": "kalshi-margin.markets",
+          "rest/margin_risk_parameters": "kalshi-margin.risk_parameters",
+          "ws/margin": "kalshi-margin.ws"
+        },
+        "kraken": {
+          "rest/ticker": "kraken.ticker"
+        },
+        "ludlow": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "nws": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "okx": {
+          "rest/mark_price_swap": "okx.mark_price",
+          "rest/tickers_spot": "okx.tickers",
+          "rest/tickers_swap": "okx.tickers"
+        },
+        "polymarket-intl": {
+          "rest/markets_active": "polymarket-intl.markets"
+        },
+        "polymarket-us": {
+          "rest/activities": "polymarket-us.activities",
+          "rest/balances": "polymarket-us.balances",
+          "rest/events_closed": "polymarket-us.events_or_markets",
+          "rest/events_open": "polymarket-us.events_or_markets",
+          "rest/incentives": "polymarket-us.incentives",
+          "rest/orders": "polymarket-us.orders",
+          "rest/positions": "polymarket-us.positions",
+          "ws/markets": "polymarket-us.ws_markets",
+          "ws/private": "polymarket-us.ws_private"
+        },
+        "twc": {
+          "http/governing_root": "governing.root_summary"
+        }
+      },
+      "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): tape-20261214T0244Z runs began at seq 0; tape-20261214T0345Z runs began at seq 0. 4346494 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too."
+    },
+    {
       "binary_sha256": "c6db4a53907b23f86951b4ad14254c9029b87ed64f43b6c7c23438cbd8bcab54",
       "readers": {
         "capture": {
@@ -1568,6 +3262,147 @@
         }
       },
       "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): ashburn_20261211T203628Z runs began at seq 990621116. 1863162 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too."
+    },
+    {
+      "binary_sha256": "c933fc755b0e37bd01b192a2d14aa55f53772ef6b2955258e085546a14743bbf",
+      "readers": {
+        "capture": {
+          "history/request": "capture.history_request",
+          "keeper/designation": "capture.keeper_designation",
+          "runtime/latency": "capture.runtime_latency",
+          "runtime/streams": "capture.runtime_streams",
+          "session/environment": "capture.session_environment",
+          "stream/closed": "capture.stream_closed"
+        },
+        "cftc": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "cloudflare_ntp": {
+          "ntp/v4": "ntp.reply"
+        },
+        "cme": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "coinbase": {
+          "rest/accounts": "coinbase.accounts",
+          "rest/balance_summary": "coinbase.fcm_balance",
+          "rest/cfm_margin_window": "coinbase.cfm_margin_window",
+          "rest/cfm_positions": "coinbase.cfm_positions",
+          "rest/cfm_sweeps": "coinbase.cfm_sweeps",
+          "rest/fills": "coinbase.fills",
+          "rest/orders": "coinbase.orders",
+          "rest/product": "coinbase.products",
+          "rest/products": "coinbase.products",
+          "rest/transaction_summary": "coinbase.transaction_summary",
+          "rest/transactions": "coinbase.transactions",
+          "ws/advanced": "coinbase.market_ws",
+          "ws/user": "coinbase.ws_user"
+        },
+        "deribit": {
+          "rest/futures_btc": "deribit.quotes",
+          "rest/futures_eth": "deribit.quotes",
+          "rest/futures_usdc": "deribit.quotes",
+          "rest/options_btc": "deribit.quotes",
+          "rest/options_eth": "deribit.quotes",
+          "rest/options_usdc": "deribit.quotes"
+        },
+        "governing-document": {
+          "archive-manifest/{digest}": "bundle.document",
+          "{document}": "bundle.document"
+        },
+        "ibkr": {
+          "flex/statement": "ibkr.flex_statement",
+          "tws/v228": "ibkr.tws"
+        },
+        "ibkr-public": {
+          "rest/prediction/catalog:{url..}": "ibkr-public.catalog_index",
+          "rest/prediction/contract/list:FORECASTX:{product}": "ibkr-public.contract_list"
+        },
+        "issuer": {
+          "http/governing": "issuer.envelope"
+        },
+        "issuer_document": {
+          "https:{url..}": "issuer.document"
+        },
+        "kalshi": {
+          "rest/account_limits": "kalshi.account_limits",
+          "rest/balance": "kalshi.balance",
+          "rest/credit_history": "kalshi.credit_history",
+          "rest/deposits": "kalshi.deposits",
+          "rest/dlp_programs": "kalshi.dlp_programs",
+          "rest/event_fee_changes": "kalshi.event_fee_changes",
+          "rest/events": "kalshi.markets_or_events",
+          "rest/events_closed": "kalshi.markets_or_events",
+          "rest/events_open": "kalshi.markets_or_events",
+          "rest/events_settled": "kalshi.markets_or_events",
+          "rest/events_unopened": "kalshi.markets_or_events",
+          "rest/fills": "kalshi.fills",
+          "rest/historical_cutoff": "kalshi.historical_cutoff",
+          "rest/historical_fills": "kalshi.fills",
+          "rest/historical_markets": "kalshi.markets_or_events",
+          "rest/historical_orders": "kalshi.orders",
+          "rest/historical_positions": "kalshi.archived_positions",
+          "rest/incentive_schedules": "kalshi.incentive_schedules",
+          "rest/incentives": "kalshi.incentives",
+          "rest/lifecycle_multivariate_events": "kalshi.markets_or_events",
+          "rest/markets": "kalshi.markets_or_events",
+          "rest/milestones": "kalshi.milestones",
+          "rest/multivariate_events": "kalshi.markets_or_events",
+          "rest/mve_collections": "kalshi.mve_collections",
+          "rest/order_groups": "kalshi.order_groups",
+          "rest/orders": "kalshi.orders",
+          "rest/positions": "kalshi.positions",
+          "rest/series": "kalshi.series",
+          "rest/series_fee_changes": "kalshi.series_fee_changes",
+          "rest/settlements": "kalshi.settlements",
+          "rest/structured_targets": "kalshi.structured_targets",
+          "rest/subaccount_balances": "kalshi.subaccount_balances",
+          "rest/subaccount_transfers": "kalshi.subaccount_transfers",
+          "rest/weather/{city}": "kalshi.weather_index",
+          "rest/withdrawals": "kalshi.withdrawals",
+          "ws/v2": "kalshi.ws"
+        },
+        "kalshi-margin": {
+          "rest/margin_corporate_actions": "kalshi-margin.corporate_actions",
+          "rest/margin_exchange_status": "kalshi-margin.exchange_status",
+          "rest/margin_funding_historical": "kalshi-margin.funding_historical",
+          "rest/margin_markets": "kalshi-margin.markets",
+          "rest/margin_risk_parameters": "kalshi-margin.risk_parameters",
+          "ws/margin": "kalshi-margin.ws"
+        },
+        "kraken": {
+          "rest/ticker": "kraken.ticker"
+        },
+        "ludlow": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "nws": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "okx": {
+          "rest/mark_price_swap": "okx.mark_price",
+          "rest/tickers_spot": "okx.tickers",
+          "rest/tickers_swap": "okx.tickers"
+        },
+        "polymarket-intl": {
+          "rest/markets_active": "polymarket-intl.markets"
+        },
+        "polymarket-us": {
+          "rest/activities": "polymarket-us.activities",
+          "rest/balances": "polymarket-us.balances",
+          "rest/events_closed": "polymarket-us.events_or_markets",
+          "rest/events_open": "polymarket-us.events_or_markets",
+          "rest/incentives": "polymarket-us.incentives",
+          "rest/orders": "polymarket-us.orders",
+          "rest/positions": "polymarket-us.positions",
+          "ws/markets": "polymarket-us.ws_markets",
+          "ws/private": "polymarket-us.ws_private"
+        },
+        "twc": {
+          "http/governing_root": "governing.root_summary"
+        }
+      },
+      "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): tape-20261213T2305Z runs began at seq 9324283. 640249 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too."
     },
     {
       "binary_sha256": "c963c2988233f6e566cf0efa49a3f146082300c32ae97fcde969cbaf1a4af218",
@@ -1690,6 +3525,136 @@
         }
       },
       "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): ashburn_20261211T203628Z runs began at seq 1773718038. 1287319 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too."
+    },
+    {
+      "binary_sha256": "d16f81e6d7d6e5b846fdb8bd46500bbb544f93baf46dc74e611853413ebe67f0",
+      "readers": {
+        "cloudflare_ntp": {
+          "ntp/v4": "ntp.reply"
+        },
+        "coinbase": {
+          "rest/accounts": "coinbase.accounts",
+          "rest/balance_summary": "coinbase.fcm_balance",
+          "rest/fills": "coinbase.fills",
+          "rest/products": "coinbase.products",
+          "rest/transactions": "coinbase.transactions"
+        },
+        "kalshi": {
+          "rest/balance": "kalshi.balance",
+          "rest/credit_history": "kalshi.credit_history",
+          "rest/deposits": "kalshi.deposits",
+          "rest/events": "kalshi.markets_or_events",
+          "rest/fills": "kalshi.fills",
+          "rest/orders": "kalshi.orders",
+          "rest/series": "kalshi.series",
+          "rest/settlements": "kalshi.settlements",
+          "rest/withdrawals": "kalshi.withdrawals",
+          "ws/v2": "kalshi.ws"
+        },
+        "polymarket-us": {
+          "rest/activities": "polymarket-us.activities",
+          "rest/balances": "polymarket-us.balances",
+          "rest/events": "polymarket-us.events_or_markets",
+          "rest/orders": "polymarket-us.orders",
+          "ws/markets": "polymarket-us.ws_markets"
+        }
+      },
+      "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): tape_20261210T231029Z-ys5b68yr runs began at seq 0. 4504 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too."
+    },
+    {
+      "binary_sha256": "d42e8ff3e2dd21a2b643e9bcb11fa2ac728c128fbe2648d534fce896e273891b",
+      "readers": {
+        "capture": {
+          "runtime/streams": "capture.runtime_streams"
+        },
+        "cftc": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "cloudflare_ntp": {
+          "ntp/v4": "ntp.reply"
+        },
+        "cme": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "coinbase": {
+          "rest/accounts": "coinbase.accounts",
+          "rest/balance_summary": "coinbase.fcm_balance",
+          "rest/cfm_margin_window": "coinbase.cfm_margin_window",
+          "rest/cfm_positions": "coinbase.cfm_positions",
+          "rest/cfm_sweeps": "coinbase.cfm_sweeps",
+          "rest/fills": "coinbase.fills",
+          "rest/orders": "coinbase.orders",
+          "rest/products": "coinbase.products",
+          "rest/transaction_summary": "coinbase.transaction_summary",
+          "rest/transactions": "coinbase.transactions",
+          "ws/advanced": "coinbase.market_ws",
+          "ws/user": "coinbase.ws_user"
+        },
+        "governing-document": {
+          "archive-manifest/{digest}": "bundle.document",
+          "{document}": "bundle.document"
+        },
+        "ibkr": {
+          "tws/v228": "ibkr.tws"
+        },
+        "kalshi": {
+          "rest/account_limits": "kalshi.account_limits",
+          "rest/balance": "kalshi.balance",
+          "rest/credit_history": "kalshi.credit_history",
+          "rest/deposits": "kalshi.deposits",
+          "rest/dlp_programs": "kalshi.dlp_programs",
+          "rest/event_fee_changes": "kalshi.event_fee_changes",
+          "rest/events_closed": "kalshi.markets_or_events",
+          "rest/events_open": "kalshi.markets_or_events",
+          "rest/events_settled": "kalshi.markets_or_events",
+          "rest/events_unopened": "kalshi.markets_or_events",
+          "rest/fills": "kalshi.fills",
+          "rest/historical_cutoff": "kalshi.historical_cutoff",
+          "rest/historical_fills": "kalshi.fills",
+          "rest/historical_orders": "kalshi.orders",
+          "rest/historical_positions": "kalshi.archived_positions",
+          "rest/incentive_schedules": "kalshi.incentive_schedules",
+          "rest/incentives": "kalshi.incentives",
+          "rest/milestones": "kalshi.milestones",
+          "rest/multivariate_events": "kalshi.markets_or_events",
+          "rest/mve_collections": "kalshi.mve_collections",
+          "rest/order_groups": "kalshi.order_groups",
+          "rest/orders": "kalshi.orders",
+          "rest/positions": "kalshi.positions",
+          "rest/series": "kalshi.series",
+          "rest/series_fee_changes": "kalshi.series_fee_changes",
+          "rest/settlements": "kalshi.settlements",
+          "rest/structured_targets": "kalshi.structured_targets",
+          "rest/subaccount_balances": "kalshi.subaccount_balances",
+          "rest/subaccount_transfers": "kalshi.subaccount_transfers",
+          "rest/weather/{city}": "kalshi.weather_index",
+          "rest/withdrawals": "kalshi.withdrawals",
+          "ws/v2": "kalshi.ws"
+        },
+        "kalshi-margin": {
+          "rest/margin_corporate_actions": "kalshi-margin.corporate_actions",
+          "rest/margin_exchange_status": "kalshi-margin.exchange_status",
+          "rest/margin_funding_historical": "kalshi-margin.funding_historical",
+          "rest/margin_markets": "kalshi-margin.markets",
+          "rest/margin_risk_parameters": "kalshi-margin.risk_parameters",
+          "ws/margin": "kalshi-margin.ws"
+        },
+        "ludlow": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "polymarket-us": {
+          "rest/activities": "polymarket-us.activities",
+          "rest/balances": "polymarket-us.balances",
+          "rest/events_closed": "polymarket-us.events_or_markets",
+          "rest/events_open": "polymarket-us.events_or_markets",
+          "rest/incentives": "polymarket-us.incentives",
+          "rest/orders": "polymarket-us.orders",
+          "rest/positions": "polymarket-us.positions",
+          "ws/markets": "polymarket-us.ws_markets",
+          "ws/private": "polymarket-us.ws_private"
+        }
+      },
+      "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): tape_20261212T053328Z-bytrnlwh runs began at seq 0. 1015 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too."
     },
     {
       "binary_sha256": "d8547ea5992f9ef4c14bbe294951a3c6e7e4f3d9dbdf088447a1a29c2bd1dc0a",
@@ -1916,6 +3881,175 @@
       "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): ashburn_20261211T203628Z runs began at seq 1978805980. 7747370 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too."
     },
     {
+      "binary_sha256": "dda06a780e00d9abc67569e632122ed9e2f14414386ecde154392b7538b2a479",
+      "readers": {
+        "capture": {
+          "runtime/streams": "capture.runtime_streams"
+        },
+        "cftc": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "cloudflare_ntp": {
+          "ntp/v4": "ntp.reply"
+        },
+        "cme": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "coinbase": {
+          "rest/accounts": "coinbase.accounts",
+          "rest/balance_summary": "coinbase.fcm_balance",
+          "rest/cfm_margin_window": "coinbase.cfm_margin_window",
+          "rest/cfm_positions": "coinbase.cfm_positions",
+          "rest/cfm_sweeps": "coinbase.cfm_sweeps",
+          "rest/fills": "coinbase.fills",
+          "rest/orders": "coinbase.orders",
+          "rest/products": "coinbase.products",
+          "rest/transaction_summary": "coinbase.transaction_summary",
+          "rest/transactions": "coinbase.transactions",
+          "ws/advanced": "coinbase.market_ws",
+          "ws/user": "coinbase.ws_user"
+        },
+        "governing-document": {
+          "archive-manifest/{digest}": "bundle.document",
+          "{document}": "bundle.document"
+        },
+        "ibkr": {
+          "flex/statement": "ibkr.flex_statement",
+          "tws/v228": "ibkr.tws"
+        },
+        "kalshi": {
+          "rest/account_limits": "kalshi.account_limits",
+          "rest/balance": "kalshi.balance",
+          "rest/credit_history": "kalshi.credit_history",
+          "rest/deposits": "kalshi.deposits",
+          "rest/dlp_programs": "kalshi.dlp_programs",
+          "rest/event_fee_changes": "kalshi.event_fee_changes",
+          "rest/events_closed": "kalshi.markets_or_events",
+          "rest/events_open": "kalshi.markets_or_events",
+          "rest/events_settled": "kalshi.markets_or_events",
+          "rest/events_unopened": "kalshi.markets_or_events",
+          "rest/fills": "kalshi.fills",
+          "rest/historical_cutoff": "kalshi.historical_cutoff",
+          "rest/historical_fills": "kalshi.fills",
+          "rest/historical_orders": "kalshi.orders",
+          "rest/historical_positions": "kalshi.archived_positions",
+          "rest/incentive_schedules": "kalshi.incentive_schedules",
+          "rest/incentives": "kalshi.incentives",
+          "rest/milestones": "kalshi.milestones",
+          "rest/multivariate_events": "kalshi.markets_or_events",
+          "rest/mve_collections": "kalshi.mve_collections",
+          "rest/order_groups": "kalshi.order_groups",
+          "rest/orders": "kalshi.orders",
+          "rest/positions": "kalshi.positions",
+          "rest/series": "kalshi.series",
+          "rest/series_fee_changes": "kalshi.series_fee_changes",
+          "rest/settlements": "kalshi.settlements",
+          "rest/structured_targets": "kalshi.structured_targets",
+          "rest/subaccount_balances": "kalshi.subaccount_balances",
+          "rest/subaccount_transfers": "kalshi.subaccount_transfers",
+          "rest/weather/{city}": "kalshi.weather_index",
+          "rest/withdrawals": "kalshi.withdrawals",
+          "ws/v2": "kalshi.ws"
+        },
+        "kalshi-margin": {
+          "rest/margin_corporate_actions": "kalshi-margin.corporate_actions",
+          "rest/margin_exchange_status": "kalshi-margin.exchange_status",
+          "rest/margin_funding_historical": "kalshi-margin.funding_historical",
+          "rest/margin_markets": "kalshi-margin.markets",
+          "rest/margin_risk_parameters": "kalshi-margin.risk_parameters",
+          "ws/margin": "kalshi-margin.ws"
+        },
+        "ludlow": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "polymarket-us": {
+          "rest/activities": "polymarket-us.activities",
+          "rest/balances": "polymarket-us.balances",
+          "rest/events_closed": "polymarket-us.events_or_markets",
+          "rest/events_open": "polymarket-us.events_or_markets",
+          "rest/incentives": "polymarket-us.incentives",
+          "rest/orders": "polymarket-us.orders",
+          "rest/positions": "polymarket-us.positions",
+          "ws/markets": "polymarket-us.ws_markets",
+          "ws/private": "polymarket-us.ws_private"
+        }
+      },
+      "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): tape_20261212T042626Z-ddby7ipv runs began at seq 0. 10906 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too."
+    },
+    {
+      "binary_sha256": "e54143509112c6dc3a9895e0e1b0d070b1a2b513ad6b2491e8ce6fefbed33b67",
+      "readers": {
+        "capture": {
+          "runtime/streams": "capture.runtime_streams"
+        },
+        "cftc": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "cloudflare_ntp": {
+          "ntp/v4": "ntp.reply"
+        },
+        "cme": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "coinbase": {
+          "rest/accounts": "coinbase.accounts",
+          "rest/balance_summary": "coinbase.fcm_balance",
+          "rest/cfm_margin_window": "coinbase.cfm_margin_window",
+          "rest/cfm_positions": "coinbase.cfm_positions",
+          "rest/fills": "coinbase.fills",
+          "rest/orders": "coinbase.orders",
+          "rest/products": "coinbase.products",
+          "rest/transaction_summary": "coinbase.transaction_summary",
+          "rest/transactions": "coinbase.transactions",
+          "ws/advanced": "coinbase.market_ws",
+          "ws/user": "coinbase.ws_user"
+        },
+        "ibkr": {
+          "tws/v228": "ibkr.tws"
+        },
+        "issuer": {
+          "http/governing": "issuer.envelope"
+        },
+        "kalshi": {
+          "rest/account_limits": "kalshi.account_limits",
+          "rest/balance": "kalshi.balance",
+          "rest/credit_history": "kalshi.credit_history",
+          "rest/deposits": "kalshi.deposits",
+          "rest/events": "kalshi.markets_or_events",
+          "rest/fills": "kalshi.fills",
+          "rest/historical_cutoff": "kalshi.historical_cutoff",
+          "rest/historical_fills": "kalshi.fills",
+          "rest/historical_orders": "kalshi.orders",
+          "rest/historical_positions": "kalshi.archived_positions",
+          "rest/incentives": "kalshi.incentives",
+          "rest/multivariate_events": "kalshi.markets_or_events",
+          "rest/order_groups": "kalshi.order_groups",
+          "rest/orders": "kalshi.orders",
+          "rest/positions": "kalshi.positions",
+          "rest/series": "kalshi.series",
+          "rest/settlements": "kalshi.settlements",
+          "rest/subaccount_balances": "kalshi.subaccount_balances",
+          "rest/subaccount_transfers": "kalshi.subaccount_transfers",
+          "rest/withdrawals": "kalshi.withdrawals",
+          "ws/v2": "kalshi.ws"
+        },
+        "ludlow": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "polymarket-us": {
+          "rest/activities": "polymarket-us.activities",
+          "rest/balances": "polymarket-us.balances",
+          "rest/events": "polymarket-us.events_or_markets",
+          "rest/incentives": "polymarket-us.incentives",
+          "rest/orders": "polymarket-us.orders",
+          "rest/positions": "polymarket-us.positions",
+          "ws/markets": "polymarket-us.ws_markets",
+          "ws/private": "polymarket-us.ws_private"
+        }
+      },
+      "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): ashburn_20261211T1724Z_sealed runs began at seq 0. 209976 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too."
+    },
+    {
       "binary_sha256": "efe32c8a369c5b06e5d61a2d94820630c6335c4fb2362b6352d5a837e5429b58",
       "readers": {
         "capture": {
@@ -1991,6 +4125,165 @@
         }
       },
       "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): ashburn_20261211T203628Z runs began at seq 0. 945077 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too."
+    },
+    {
+      "binary_sha256": "fd26aaf14358e4b2e3fa3d12cad3acc83f5e5b188825e1d222e481cc8369295d",
+      "readers": {
+        "capture": {
+          "runtime/streams": "capture.runtime_streams"
+        },
+        "cloudflare_ntp": {
+          "ntp/v4": "ntp.reply"
+        },
+        "cme": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "coinbase": {
+          "rest/accounts": "coinbase.accounts",
+          "rest/balance_summary": "coinbase.fcm_balance",
+          "rest/cfm_margin_window": "coinbase.cfm_margin_window",
+          "rest/cfm_positions": "coinbase.cfm_positions",
+          "rest/fills": "coinbase.fills",
+          "rest/orders": "coinbase.orders",
+          "rest/products": "coinbase.products",
+          "rest/transaction_summary": "coinbase.transaction_summary",
+          "rest/transactions": "coinbase.transactions",
+          "ws/advanced": "coinbase.market_ws",
+          "ws/user": "coinbase.ws_user"
+        },
+        "ibkr": {
+          "tws/v228": "ibkr.tws"
+        },
+        "kalshi": {
+          "rest/account_limits": "kalshi.account_limits",
+          "rest/balance": "kalshi.balance",
+          "rest/credit_history": "kalshi.credit_history",
+          "rest/deposits": "kalshi.deposits",
+          "rest/events": "kalshi.markets_or_events",
+          "rest/fills": "kalshi.fills",
+          "rest/historical_cutoff": "kalshi.historical_cutoff",
+          "rest/historical_fills": "kalshi.fills",
+          "rest/historical_orders": "kalshi.orders",
+          "rest/historical_positions": "kalshi.archived_positions",
+          "rest/incentives": "kalshi.incentives",
+          "rest/multivariate_events": "kalshi.markets_or_events",
+          "rest/order_groups": "kalshi.order_groups",
+          "rest/orders": "kalshi.orders",
+          "rest/positions": "kalshi.positions",
+          "rest/rfqs": "kalshi.rfqs",
+          "rest/series": "kalshi.series",
+          "rest/settlements": "kalshi.settlements",
+          "rest/subaccount_balances": "kalshi.subaccount_balances",
+          "rest/subaccount_transfers": "kalshi.subaccount_transfers",
+          "rest/withdrawals": "kalshi.withdrawals",
+          "ws/v2": "kalshi.ws"
+        },
+        "ludlow": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "polymarket-us": {
+          "rest/activities": "polymarket-us.activities",
+          "rest/balances": "polymarket-us.balances",
+          "rest/events": "polymarket-us.events_or_markets",
+          "rest/incentives": "polymarket-us.incentives",
+          "rest/orders": "polymarket-us.orders",
+          "rest/positions": "polymarket-us.positions",
+          "ws/markets": "polymarket-us.ws_markets",
+          "ws/private": "polymarket-us.ws_private"
+        }
+      },
+      "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): tape_20261211T090357Z-1hy3i2cy runs began at seq 0. 18795 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too."
+    },
+    {
+      "binary_sha256": "fe242f910ee95dcd7cf6ba19a9f67462a7b46ac67428ee46c809813b808a21b0",
+      "readers": {
+        "capture": {
+          "runtime/streams": "capture.runtime_streams"
+        },
+        "cftc": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "cloudflare_ntp": {
+          "ntp/v4": "ntp.reply"
+        },
+        "cme": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "coinbase": {
+          "rest/accounts": "coinbase.accounts",
+          "rest/balance_summary": "coinbase.fcm_balance",
+          "rest/cfm_margin_window": "coinbase.cfm_margin_window",
+          "rest/cfm_positions": "coinbase.cfm_positions",
+          "rest/cfm_sweeps": "coinbase.cfm_sweeps",
+          "rest/fills": "coinbase.fills",
+          "rest/orders": "coinbase.orders",
+          "rest/products": "coinbase.products",
+          "rest/transaction_summary": "coinbase.transaction_summary",
+          "rest/transactions": "coinbase.transactions",
+          "ws/advanced": "coinbase.market_ws",
+          "ws/user": "coinbase.ws_user"
+        },
+        "ibkr": {
+          "tws/v228": "ibkr.tws"
+        },
+        "kalshi": {
+          "rest/account_limits": "kalshi.account_limits",
+          "rest/balance": "kalshi.balance",
+          "rest/credit_history": "kalshi.credit_history",
+          "rest/deposits": "kalshi.deposits",
+          "rest/dlp_programs": "kalshi.dlp_programs",
+          "rest/event_fee_changes": "kalshi.event_fee_changes",
+          "rest/events_closed": "kalshi.markets_or_events",
+          "rest/events_open": "kalshi.markets_or_events",
+          "rest/events_settled": "kalshi.markets_or_events",
+          "rest/events_unopened": "kalshi.markets_or_events",
+          "rest/fills": "kalshi.fills",
+          "rest/historical_cutoff": "kalshi.historical_cutoff",
+          "rest/historical_fills": "kalshi.fills",
+          "rest/historical_orders": "kalshi.orders",
+          "rest/historical_positions": "kalshi.archived_positions",
+          "rest/incentive_schedules": "kalshi.incentive_schedules",
+          "rest/incentives": "kalshi.incentives",
+          "rest/milestones": "kalshi.milestones",
+          "rest/multivariate_events": "kalshi.markets_or_events",
+          "rest/mve_collections": "kalshi.mve_collections",
+          "rest/order_groups": "kalshi.order_groups",
+          "rest/orders": "kalshi.orders",
+          "rest/positions": "kalshi.positions",
+          "rest/series": "kalshi.series",
+          "rest/series_fee_changes": "kalshi.series_fee_changes",
+          "rest/settlements": "kalshi.settlements",
+          "rest/structured_targets": "kalshi.structured_targets",
+          "rest/subaccount_balances": "kalshi.subaccount_balances",
+          "rest/subaccount_transfers": "kalshi.subaccount_transfers",
+          "rest/weather/{city}": "kalshi.weather_index",
+          "rest/withdrawals": "kalshi.withdrawals",
+          "ws/v2": "kalshi.ws"
+        },
+        "kalshi-margin": {
+          "rest/margin_corporate_actions": "kalshi-margin.corporate_actions",
+          "rest/margin_exchange_status": "kalshi-margin.exchange_status",
+          "rest/margin_funding_historical": "kalshi-margin.funding_historical",
+          "rest/margin_markets": "kalshi-margin.markets",
+          "rest/margin_risk_parameters": "kalshi-margin.risk_parameters",
+          "ws/margin": "kalshi-margin.ws"
+        },
+        "ludlow": {
+          "http/governing_root": "governing.root_summary"
+        },
+        "polymarket-us": {
+          "rest/activities": "polymarket-us.activities",
+          "rest/balances": "polymarket-us.balances",
+          "rest/events_closed": "polymarket-us.events_or_markets",
+          "rest/events_open": "polymarket-us.events_or_markets",
+          "rest/incentives": "polymarket-us.incentives",
+          "rest/orders": "polymarket-us.orders",
+          "rest/positions": "polymarket-us.positions",
+          "ws/markets": "polymarket-us.ws_markets",
+          "ws/private": "polymarket-us.ws_private"
+        }
+      },
+      "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): tape_20261211T211751Z-sbjet6nt runs began at seq 0; tape_20261211T230414Z-c5w8u0zn runs began at seq 0; tape_20261211T230656Z-7y9tm5_7 runs began at seq 0; tape_20261212T025032Z-dzz3pw2a runs began at seq 0. 39601 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too."
     }
   ],
   "schema_version": 1

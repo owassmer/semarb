@@ -241,9 +241,9 @@ pub struct Summary {
     pub repeats: BTreeMap<&'static str, u64>,
     /// Frames the fold could not decode, by origin and channel.
     pub decode_errors: BTreeMap<(String, String), u64>,
-    /// Frames we received that the run's declarations do not bind, by origin and channel, with
-    /// what the declarations answered the first of them: neither public nor private is stated, so
-    /// none is read.
+    /// Frames the run's declarations do not bind (a run whose recorder binds no reader binds none),
+    /// by origin and channel, with what the declarations answered the first of them: neither
+    /// public nor private is stated, so none is read.
     pub undeclared: BTreeMap<(String, String), (u64, String)>,
     /// Items whose names are not UTF-8.
     pub unnamed: u64,
@@ -516,13 +516,13 @@ impl Harvester {
         let framed = if let TapeRecord::Frame { origin, channel, direction, kind, payload, .. } = &env.record {
             let codecs = self.fold.codecs();
             let visibility = if *direction == Direction::In {
-                match codecs.broadcast(origin, channel, *kind, payload) {
-                    Ok(true) => match codecs.binding(origin, channel) {
-                        Ok((grammar, _)) => Visibility::Public(grammar.to_owned()),
+                match codecs.binding(origin, channel) {
+                    Err(e) => Visibility::Undeclared(e.to_string()),
+                    Ok((grammar, _)) => match codecs.broadcast(origin, channel, *kind, payload) {
+                        Ok(true) => Visibility::Public(grammar.to_owned()),
+                        Ok(false) => Visibility::Private,
                         Err(e) => Visibility::Undeclared(e.to_string()),
                     },
-                    Ok(false) => Visibility::Private,
-                    Err(e) => Visibility::Undeclared(e.to_string()),
                 }
             } else {
                 Visibility::Private
