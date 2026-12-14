@@ -680,12 +680,12 @@ def test_parse_nextest_log_names_every_test_that_did_not_pass_whatever_its_statu
     assert runner.parse_nextest_log(short)["unaccounted"] == 2
 
 
-def test_the_workspace_bounds_every_test_at_the_checks_bar() -> None:
+def test_the_workspace_ends_a_hung_test_and_leaves_a_working_one_to_finish() -> None:
     import tomllib
 
     config = tomllib.loads((ROOT / "rust" / ".config" / "nextest.toml").read_text(encoding="utf-8"))
     slow = config["profile"]["default"]["slow-timeout"]
-    assert slow["period"] == "30s" and slow["terminate-after"] == 4
+    assert slow["period"] == "30s" and slow["terminate-after"] == 10
 
 
 def test_unlimited_slots_span_follows_metadata_and_full_releases() -> None:

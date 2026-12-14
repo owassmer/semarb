@@ -1,9 +1,11 @@
 # Every nextest run of this workspace: the per-commit CI lane, the release gate and a run by hand.
 
 [profile.default]
-# A test that has not finished in 120 s is ended and reported TIMEOUT, so the run is red and
-# names it. 120 s is the bar the whole check is held to (Owen: CI under two minutes), so a test
-# past it fails the bar whatever its own result. Unbounded, a hung test held gate-1's one runner
-# for 13 minutes on 86e3b279 (01:20-01:34Z) until it was killed by hand. Today's slowest test
-# takes about 22 s under load.
-slow-timeout = { period = "30s", terminate-after = 4 }
+# A test that has not finished in 300 s is ended and reported TIMEOUT, so the run is red and
+# names it. This bound catches a hung test, which never finishes: unbounded, one held gate-1's
+# one runner for 13 minutes on 86e3b279 (01:20-01:34Z) until it was killed by hand. It is not the
+# two-minute bar the check is held to (Owen: CI under two minutes), which each verdict measures
+# and names the slowest tests against. A bound at the bar ended a test that was still working:
+# reading's differential-LR training test, 120 s under load on 11bcd8b8's gate at 06:13Z, after
+# its own landing's gate had passed it, so a correct change was turned away.
+slow-timeout = { period = "30s", terminate-after = 10 }
