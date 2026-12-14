@@ -14,7 +14,7 @@ use serde_json::Value;
 use tape::blob::BlobStore;
 use tape::record::{Direction, DispatchStatus, Envelope, Record};
 use view::terms::utc_from_wall_ns;
-use view::{DispatchOutcome, Event, Op, ReconciliationWindow, Stamp, Transition, View};
+use view::{DispatchOutcome, Event, Op, ReconciliationWindow, RfqAction, Stamp, Transition, View};
 
 /// Per-`(origin, channel)` accounting tally produced by [`Fold`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -719,6 +719,87 @@ fn required_cash_streams(
     Ok(spec.required_streams.clone())
 }
 
+/// The whole set a complete walk of `channel` states the venue's whole set of, where the
+/// endpoint's declaration says so (`states_whole_set`).
+fn whole_set_of(
+    view: &View,
+    origin: &str,
+    channel: &str,
+    stamp: Stamp,
+) -> Result<Option<String>, DecodeError> {
+    let at = utc_from_wall_ns(stamp.wall_ns);
+    let Some(manifest) = view.feed_manifest(origin, &at) else {
+        return Ok(None);
+    };
+    let mut sets = manifest
+        .rest_endpoints
+        .iter()
+        .filter(|endpoint| endpoint.channel == channel)
+        .filter_map(|endpoint| endpoint.states_whole_set.as_deref());
+    let first = sets.next();
+    if sets.any(|other| Some(other) != first) {
+        return Err(DecodeError::new(
+            origin,
+            channel,
+            "endpoints of one channel state different whole sets",
+        ));
+    }
+    Ok(first.map(str::to_owned))
+}
+
+/// What a completed walk of a venue's whole set closes. For "open rfq": every RFQ of `origin` the
+/// state holds open whose record was received before the walk's first request (`start`) and that
+/// the walk's last page does not list. Each earlier page restated the RFQs it listed at its own
+/// cut, after `start`, and an RFQ created during the walk was received after it, so both stay.
+/// A set the state holds no collection for is refused.
+fn close_absent(
+    view: &View,
+    origin: &str,
+    channel: &str,
+    set: &str,
+    start: u64,
+    last_page: &[Event],
+) -> Result<Vec<Event>, DecodeError> {
+    match set {
+        "open rfq" => {
+            let listed: std::collections::BTreeSet<&str> = last_page
+                .iter()
+                .filter_map(|event| {
+                    if let Event::RfqSignal { origin: from, rfq_id, action: RfqAction::Created, .. } =
+                        event
+                    {
+                        (from == origin).then_some(rfq_id.as_str())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            Ok(view
+                .open_rfqs()
+                .values()
+                .filter(|open| {
+                    open.origin == origin && open.cut < start && !listed.contains(open.rfq_id.as_str())
+                })
+                .map(|open| Event::RfqSignal {
+                    origin: open.origin.clone(),
+                    listing: open.listing.clone(),
+                    rfq_id: open.rfq_id.clone(),
+                    action: RfqAction::Deleted,
+                    side: None,
+                    qty: None,
+                    price: None,
+                    details: None,
+                })
+                .collect())
+        }
+        other => Err(DecodeError::new(
+            origin,
+            channel,
+            format!("a complete walk states the whole set of {other:?}, which the state holds no collection for"),
+        )),
+    }
+}
+
 impl Fold {
     pub fn new() -> Self {
         Self {
@@ -1173,6 +1254,28 @@ impl Fold {
                                         retire_stream_books(&mut self.view, &mut self.ops, origin, *stream_id);
                                     }
                                     if *kind == FRAME_KIND_HISTORY_COMPLETE {
+                                    match whole_set_of(&self.view, origin, channel, stamp) {
+                                    Err(err) => {
+                                        stats.errors += 1;
+                                        decode_error = Some(err);
+                                    }
+                                    // The last page of a walk of a list the venue states is its whole
+                                    // set: it closes every member received before the walk began that no
+                                    // page listed. It never goes through cash history.
+                                    Ok(Some(set)) => {
+                                        if let Some(start) = self.history.take_whole_set_start(
+                                            *stream_id, origin, account, channel,
+                                        ) {
+                                            match close_absent(&self.view, origin, channel, &set, start, &decoded) {
+                                                Ok(closed) => decoded.extend(closed),
+                                                Err(err) => {
+                                                    stats.errors += 1;
+                                                    decode_error = Some(err);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Ok(None) => {
                                     // A cursor-to-EOF marker records traversal progress across every
                                     // asset posted in this frame AND every attested asset ledger
                                     // already known for `(origin, account)` (so multi-asset fill
@@ -1249,6 +1352,8 @@ impl Fold {
                                             stats.errors += 1;
                                             decode_error = Some(err);
                                         }
+                                    }
+                                    }
                                     }
                                 }
                                 self.history.retain_new_statement_facts(origin, channel, payload, &mut decoded);

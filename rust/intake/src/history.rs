@@ -107,6 +107,10 @@ pub(crate) struct HistoryCompiler {
     // Never refresh a cursor walk on redelivery, including A -> B -> A.
     revisions: BTreeMap<(StreamKey, String), Vec<SourceVersion>>,
     retired: Vec<(StreamKey, SourceVersion)>,
+    /// For each walk of an endpoint that states a whole set, keyed (stream, origin, account,
+    /// channel): the receipt cut of its first request (page 1, no cursor), where a completed walk's
+    /// set begins.
+    whole_set_starts: BTreeMap<(u64, String, String, String), u64>,
 }
 
 fn document(
@@ -194,6 +198,21 @@ impl HistoryCompiler {
         self.pending.clear();
         self.walks.clear();
         self.complete.clear();
+        self.whole_set_starts.clear();
+    }
+
+    /// The cut of the first request of the walk whose completion `stream`'s marker for `origin`,
+    /// `account` and `channel` states, where this fold saw it: the walk's set is the venue's whole
+    /// set as of that request. Taken once, by the completion.
+    pub fn take_whole_set_start(
+        &mut self,
+        stream: u64,
+        origin: &str,
+        account: &str,
+        channel: &str,
+    ) -> Option<u64> {
+        self.whole_set_starts
+            .remove(&(stream, origin.to_owned(), account.to_owned(), channel.to_owned()))
     }
 
     fn withdraw(&mut self, key: &StreamKey) {
@@ -274,6 +293,20 @@ impl HistoryCompiler {
             _ => return Err(error("invalid history cursor")),
         };
         let at = utc_from_wall_ns(env.stamp.wall_ns);
+        // The first request of a walk whose endpoint states a whole set opens that set.
+        let states_whole_set = view.feed_manifest(native_origin, &at).is_some_and(|manifest| {
+            manifest.rest_endpoints.iter().any(|endpoint| {
+                endpoint.channel == native_channel
+                    && endpoint.path == path
+                    && endpoint.states_whole_set.is_some()
+            })
+        });
+        if states_whole_set && page == 1 && cursor.is_none() {
+            self.whole_set_starts.insert(
+                (*stream_id, native_origin.to_owned(), account.clone(), native_channel.to_owned()),
+                env.seq.0,
+            );
+        }
         let naming: Vec<_> = view
             .venue_terms()
             .values()

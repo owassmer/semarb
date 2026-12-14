@@ -908,7 +908,12 @@ pub(crate) fn run_rest_manifest_poller(
                 } => {
                     for base_path in paths {
                         let full_walk = *stamp_genesis || !*full_walk_once || !genesis_done[ep_idx];
-                        let record_walk = *stamp_genesis || (ep.require_auth && full_walk);
+                        // A walk whose endpoint states a whole set is recorded request by request,
+                        // as a genesis walk is, so the fold knows where it began.
+                        let whole_set = ep.states_whole_set.is_some();
+                        let record_walk = *stamp_genesis
+                            || (whole_set && full_walk)
+                            || (ep.require_auth && full_walk);
                         let history_walk_id =
                             format!("{origin}:{stream_id}:{ep_idx}:{}", clock::now().wall_ns);
                         let mut cursor: Option<String> = None;
@@ -1004,7 +1009,10 @@ pub(crate) fn run_rest_manifest_poller(
                                     .map(str::to_owned)
                             };
                             let page_eof = eof_flag || next_cursor.is_none();
-                            let reached_genesis = *stamp_genesis && full_walk && page_eof;
+                            // The last page of a full walk that reached genesis, or of one whose
+                            // endpoint states a whole set, is stamped complete.
+                            let reached_genesis =
+                                (*stamp_genesis || whole_set) && full_walk && page_eof;
                             let kind = if reached_genesis {
                                 FRAME_KIND_HISTORY_COMPLETE
                             } else {
