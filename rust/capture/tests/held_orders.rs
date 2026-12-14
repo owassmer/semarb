@@ -67,6 +67,13 @@ fn an_order_the_venue_states_open_at_the_tape_start_is_held_and_its_cancel_admit
         .exchange_order_id_for("ibkr", &key.1, HELD)
         .expect("its venue identity");
     assert!(!view.desk_submitted(ledger, &order_id));
+    // It rests, so it takes none of the displayed depth: the uses every decision binds
+    // against the inventory hold without a reservation recorded for it.
+    assert!(view.held_order(&key));
+    let inventory = view.liquidity_inventory(&view::terms::utc_from_wall_ns(wall_ns));
+    if let Err(error) = view::liquidity::reserved_uses(view, &inventory) {
+        panic!("a held order stops the reserved uses binding: {:?}", error.reason);
+    }
     // The gate admits its cancel: it names an open order with a venue identity.
     let request = OrderRequest {
         client_order_id: "cancel-fc-rest-20261214T043803Z".to_owned(),

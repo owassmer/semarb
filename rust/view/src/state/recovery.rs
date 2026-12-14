@@ -345,6 +345,12 @@ impl View {
         })
     }
 
+    /// The reserve under `key` is of an order custody holds because the venue states it open
+    /// ([`Self::hold_order`]), not of one the desk submitted.
+    pub fn held_order(&self, key: &ReserveKey) -> bool {
+        self.recoveries.held.contains(key)
+    }
+
     /// Hold an order the venue states open which no submission on the tape names: its reserve
     /// at the gate's bounds, its venue identity, and its stated quantity and limit for the
     /// closure that releases it. It is recorded as held, never as the desk's own.

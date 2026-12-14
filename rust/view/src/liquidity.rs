@@ -840,7 +840,12 @@ pub fn reserved_uses(
         });
     }
     for (key, reserve) in view.open_reserves() {
-        if reserve.original_debit.is_positive() && !view.liquidity_reservations().contains_key(key)
+        // A reservation records the displayed depth an order the desk sends will take. An order
+        // custody holds because the venue states it open rests: it takes none of that depth,
+        // and no dispatch recorded a use for it.
+        if reserve.original_debit.is_positive()
+            && !view.held_order(key)
+            && !view.liquidity_reservations().contains_key(key)
         {
             return Err(ReservationBindingError {
                 reservation: key.clone(),
