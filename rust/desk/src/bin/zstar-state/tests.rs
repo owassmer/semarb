@@ -258,22 +258,25 @@ fn examples_writes_every_matured_label_as_a_row_a_step_takes(
     assert!(report["checkpoint_sha256"].is_null());
     assert_eq!(report["targets"], audited["targets"]);
     assert_eq!(report["lessons"], audited["lessons"]);
-    assert_eq!(report["rows"], serde_json::json!([2, 2]));
+    let segments = report["rows"][0].as_u64().unwrap();
+    assert_eq!(report["rows"][1], 2);
 
     let set = dataset::Reader::open(&root.join("set"))?;
     assert_eq!(
         set.extent(),
         &dataset::Extent {
-            segments: 2,
+            segments,
             rows: 2,
             complete: Some(end)
         }
     );
+    // Its last segment ends where the recording was read through.
+    assert_eq!(set.boundary(segments - 1)?.through, end);
     assert_eq!(set.origin().checkpoint, None);
     assert_eq!(set.origin().through, None);
     let mut examples = Vec::new();
     let mut kinds = std::collections::BTreeMap::<String, u64>::new();
-    for segment in 0..2 {
+    for segment in 0..segments {
         for row in set.segment(segment)? {
             let kind = match &row.example.target {
                 Target::Scalar { query, .. } | Target::Fill { query, .. } => {
@@ -307,6 +310,57 @@ fn examples_writes_every_matured_label_as_a_row_a_step_takes(
     assert!(stats.reader_updated);
     // And `set` reads it whole.
     super::census(&root.join("set"))?;
+    // `fit` on the whole set takes the step a training replay of the recording takes, and its
+    // checkpoint is bound to the recording as that replay's is: the same cut, the same digest
+    // of the recording through it.
+    let mut learn = options(&root, &reader, "learn", offset);
+    learn.through = Some(learn.end);
+    learn.reads = None;
+    replay::run(learn)?;
+    let learned: Value = serde_json::from_slice(&fs::read(root.join("learn.json"))?)?;
+    super::fit::run(super::fit::FitOptions {
+        rows: root.join("set"),
+        reader: reader.clone(),
+        checkpoint: root.join("fit.pack"),
+        report: root.join("fit.json"),
+        device: "flex".into(),
+        train_segments: segments,
+        epochs: 1,
+        batch: 2,
+        rate: 0.00001,
+        resume: None,
+        architecture,
+    })?;
+    let fitted: Value = serde_json::from_slice(&fs::read(root.join("fit.json"))?)?;
+    for field in [
+        "steps",
+        "training_examples",
+        "reader_gradient_batches",
+        "trained_through",
+        "prefix_sha256",
+        "parameters",
+    ] {
+        assert_eq!(fitted[field], learned[field], "{field}");
+    }
+    assert_eq!(fitted["steps"], 1);
+    assert_eq!(fitted["trained_through"], end);
+    assert_eq!(fitted["predictions"], 0);
+    assert!(root.join("fit.pack").exists());
+    // Training on more segments than the set holds is refused.
+    assert!(super::fit::run(super::fit::FitOptions {
+        rows: root.join("set"),
+        reader: reader.clone(),
+        checkpoint: root.join("past.pack"),
+        report: root.join("past.json"),
+        device: "flex".into(),
+        train_segments: segments + 1,
+        epochs: 1,
+        batch: 2,
+        rate: 0.00001,
+        resume: None,
+        architecture,
+    })
+    .is_err());
     // A set is written once: a second run on its directory is refused before it reads a frame.
     let mut again = options(&root, &reader, "again", offset);
     again.reads = None;

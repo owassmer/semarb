@@ -1,6 +1,8 @@
 //! Train, replay, and live-follow the shared state over the canonical receipt stream. This
 //! binary has no writer, order channel, secret, or account-based predictor.
 use desk::markout as observed;
+#[path = "zstar-state/fit.rs"]
+mod fit;
 #[path = "zstar-state/follow.rs"]
 mod follow;
 #[path = "zstar-state/replay.rs"]
@@ -208,6 +210,9 @@ fn execute() -> Result<(), String> {
     if let Some((cmd, rest)) = words.split_first() {
         if cmd == "follow" {
             return follow::FollowOptions::parse(rest.iter().cloned()).and_then(follow::run);
+        }
+        if cmd == "fit" {
+            return fit::FitOptions::parse(rest.iter().cloned()).and_then(fit::run);
         }
     }
     if let [cmd, tape, through] = words.as_slice() {

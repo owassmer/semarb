@@ -12,6 +12,12 @@
 //! exists under its name only once sealed, so a run that stops leaves a prefix of whole
 //! segments and says so; [`Writer::finish`] states the set complete.
 //!
+//! A segment ends between two records of the recording, never inside one, and states where: the
+//! last cut its writer had read, and the digest of the recording through that cut. Every label
+//! usable by that cut is in it or before it, so the segments up to any one of them are exactly
+//! what weights trained through its cut may have learned from, and a checkpoint of them is bound
+//! to the recording as one trained in the fold's own loop is.
+//!
 //! An observation's neighbours and their codes are those the weights named in the header
 //! recalled and coded at the observation's cut, as they are for a row trained in the fold's own
 //! loop. A set is rewritten under newer weights to refresh them.
@@ -65,6 +71,14 @@ pub struct Origin {
 pub struct Row {
     pub example: Example,
     pub table: Option<f32>,
+}
+
+/// Where a segment ends in its recording: the last cut its writer had read when it sealed it,
+/// and the digest of the recording's envelopes through that cut.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Boundary {
+    pub through: u64,
+    pub prefix: [u8; 32],
 }
 
 /// What a set holds.
@@ -694,10 +708,13 @@ impl Open {
         self.rows += 1;
         Ok(())
     }
-    /// The segment's bytes, sealed: an end mark, its row count, and the digest of all before it.
-    fn seal(mut self) -> ([u8; 32], Vec<u8>) {
+    /// The segment's bytes, sealed: an end mark, its row count, where it ends in the recording,
+    /// and the digest of all before it.
+    fn seal(mut self, end: &Boundary) -> ([u8; 32], Vec<u8>) {
         self.body.push(0);
         put_u64(&mut self.body, self.rows);
+        put_u64(&mut self.body, end.through);
+        self.body.extend_from_slice(&end.prefix);
         let digest: [u8; 32] = Sha256::digest(&self.body).into();
         self.body.extend_from_slice(&digest);
         (digest, self.body)
@@ -845,8 +862,16 @@ fn take_row(c: &mut Cursor<'_>, observations: &[Arc<Observation>]) -> Result<Row
     })
 }
 
-/// A sealed segment's rows, its origin and its place in its set, once its seal is checked.
-fn open_segment(bytes: &[u8]) -> Result<(Origin, u64, [u8; 32], Vec<Row>), String> {
+/// A sealed segment, once its seal is checked: its origin, its place in its set, its digest,
+/// where it ends in the recording, and its rows.
+struct Sealed {
+    origin: Origin,
+    segment: u64,
+    digest: [u8; 32],
+    end: Boundary,
+    rows: Vec<Row>,
+}
+fn open_segment(bytes: &[u8]) -> Result<Sealed, String> {
     let (body, seal) = bytes
         .split_last_chunk::<32>()
         .ok_or("a segment shorter than its seal")?;
@@ -868,25 +893,47 @@ fn open_segment(bytes: &[u8]) -> Result<(Origin, u64, [u8; 32], Vec<Row>), Strin
             other => return Err(format!("{other} where a record's kind stands")),
         }
     }
-    if c.u64()? != len(rows.len())? || !c.bytes.is_empty() {
+    if c.u64()? != len(rows.len())? {
         return Err("a segment whose end does not state its rows".into());
     }
-    Ok((origin, segment, digest, rows))
+    let end = Boundary {
+        through: c.u64()?,
+        prefix: c.array()?,
+    };
+    if !c.bytes.is_empty() {
+        return Err("a segment with bytes past its end".into());
+    }
+    Ok(Sealed {
+        origin,
+        segment,
+        digest,
+        end,
+        rows,
+    })
 }
 
 fn segment_name(segment: u64, extension: &str) -> String {
     format!("{segment:012}.{extension}")
 }
-/// What a finished set states: its segments in order by digest, its rows, the cut it read
-/// through.
-fn complete_bytes(segments: &[[u8; 32]], rows: u64, through: u64) -> Result<Vec<u8>, String> {
+/// One sealed segment as its set knows it: its digest, where it ends, how many rows it holds.
+#[derive(Clone)]
+struct Stated {
+    digest: [u8; 32],
+    end: Boundary,
+    rows: u64,
+}
+/// What a finished set states: its segments in order, its rows, the cut it read through.
+fn complete_bytes(segments: &[Stated], rows: u64, through: u64) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     out.extend_from_slice(MAGIC);
     put_u64(&mut out, rows);
     put_u64(&mut out, through);
     put_len(&mut out, segments.len())?;
-    for digest in segments {
-        out.extend_from_slice(digest);
+    for segment in segments {
+        out.extend_from_slice(&segment.digest);
+        put_u64(&mut out, segment.end.through);
+        out.extend_from_slice(&segment.end.prefix);
+        put_u64(&mut out, segment.rows);
     }
     let seal: [u8; 32] = Sha256::digest(&out).into();
     out.extend_from_slice(&seal);
@@ -909,7 +956,7 @@ pub struct Writer {
     origin: Origin,
     rows_per_segment: u64,
     open: Open,
-    sealed: Vec<[u8; 32]>,
+    sealed: Vec<Stated>,
     rows: u64,
 }
 impl Writer {
@@ -938,24 +985,38 @@ impl Writer {
     pub fn write(&mut self, example: &Example, table: Option<f32>) -> Result<(), String> {
         self.open.row(example, table)?;
         self.rows += 1;
-        if self.open.rows == self.rows_per_segment {
-            self.seal()?;
+        Ok(())
+    }
+    /// The writer has read the recording through `through` and written every label usable by
+    /// it: where the open segment has its rows, it ends here. `prefix` gives the digest of the
+    /// recording through that cut, and is asked only when a segment is sealed.
+    pub fn cut(&mut self, through: u64, prefix: impl FnOnce() -> [u8; 32]) -> Result<(), String> {
+        if self.open.rows >= self.rows_per_segment {
+            self.seal(Boundary {
+                through,
+                prefix: prefix(),
+            })?;
         }
         Ok(())
     }
-    fn seal(&mut self) -> Result<(), String> {
+    fn seal(&mut self, end: Boundary) -> Result<(), String> {
+        if self.sealed.last().is_some_and(|last| last.end.through >= end.through) {
+            return Err("a segment ending at or before the one before it".into());
+        }
         let segment = len(self.sealed.len())?;
         let next = Open::new(&self.origin, segment + 1)?;
-        let (digest, bytes) = std::mem::replace(&mut self.open, next).seal();
+        let open = std::mem::replace(&mut self.open, next);
+        let rows = open.rows;
+        let (digest, bytes) = open.seal(&end);
         publish(&self.dir, &segment_name(segment, SEALED), &bytes)?;
-        self.sealed.push(digest);
+        self.sealed.push(Stated { digest, end, rows });
         Ok(())
     }
     /// Seal what is open and state the set complete through `through`, the last cut its
-    /// writer read.
-    pub fn finish(mut self, through: u64) -> Result<Extent, String> {
+    /// writer read, where the recording's digest is `prefix`.
+    pub fn finish(mut self, through: u64, prefix: [u8; 32]) -> Result<Extent, String> {
         if self.open.rows > 0 {
-            self.seal()?;
+            self.seal(Boundary { through, prefix })?;
         }
         publish(
             &self.dir,
@@ -975,15 +1036,16 @@ pub struct Reader {
     dir: PathBuf,
     origin: Origin,
     extent: Extent,
-    digests: Option<Vec<[u8; 32]>>,
+    segments: Vec<Stated>,
 }
 impl Reader {
     /// The set in `dir`: its sealed segments, numbered from zero with none missing, and whether
-    /// its writer finished. A finished set is held to what its writer stated of it.
+    /// its writer finished. A finished set is held to what its writer stated of it; a prefix is
+    /// read whole here, each segment held to its own seal.
     pub fn open(dir: &Path) -> Result<Self, String> {
-        let mut segments = 0u64;
-        while dir.join(segment_name(segments, SEALED)).is_file() {
-            segments += 1;
+        let mut count = 0u64;
+        while dir.join(segment_name(count, SEALED)).is_file() {
+            count += 1;
         }
         let named = fs::read_dir(dir)
             .map_err(|e| io(dir, e))?
@@ -993,16 +1055,20 @@ impl Reader {
             .iter()
             .filter(|name| Path::new(name).extension().is_some_and(|x| x == SEALED))
             .count();
-        if len(sealed)? != segments {
+        if len(sealed)? != count {
             return Err("a set with a segment missing from its order".into());
         }
-        if segments == 0 {
+        if count == 0 {
             return Err("a set with no sealed segment".into());
         }
-        let first = dir.join(segment_name(0, SEALED));
-        let origin = open_segment(&fs::read(&first).map_err(|e| io(&first, e))?)?.0;
+        let read = |segment: u64| -> Result<Sealed, String> {
+            let path = dir.join(segment_name(segment, SEALED));
+            let bytes = fs::read(&path).map_err(|e| io(&path, e))?;
+            open_segment(&bytes).map_err(|why| format!("{}: {why}", path.display()))
+        };
+        let origin = read(0)?.origin;
         let stated = dir.join(COMPLETE);
-        let (complete, digests, rows) = if stated.is_file() {
+        let (complete, segments) = if stated.is_file() {
             let bytes = fs::read(&stated).map_err(|e| io(&stated, e))?;
             let (body, seal) = bytes
                 .split_last_chunk::<32>()
@@ -1017,37 +1083,51 @@ impl Reader {
             }
             let rows = c.u64()?;
             let through = c.u64()?;
-            let digests = c.list(Cursor::array::<32>)?;
-            if !c.bytes.is_empty() || len(digests.len())? != segments {
+            let segments = c.list(|c| {
+                Ok(Stated {
+                    digest: c.array()?,
+                    end: Boundary {
+                        through: c.u64()?,
+                        prefix: c.array()?,
+                    },
+                    rows: c.u64()?,
+                })
+            })?;
+            if !c.bytes.is_empty()
+                || len(segments.len())? != count
+                || segments.iter().map(|s| s.rows).sum::<u64>() != rows
+            {
                 return Err("a finished set that is not the segments its writer stated".into());
             }
-            (Some(through), Some(digests), Some(rows))
+            (Some(through), segments)
         } else {
-            (None, None, None)
+            let mut segments = Vec::new();
+            for segment in 0..count {
+                let sealed = read(segment)?;
+                if sealed.origin != origin || sealed.segment != segment {
+                    return Err("a set with a segment of another set".into());
+                }
+                segments.push(Stated {
+                    digest: sealed.digest,
+                    end: sealed.end,
+                    rows: len(sealed.rows.len())?,
+                });
+            }
+            (None, segments)
         };
-        let mut reader = Self {
+        if !segments.is_sorted_by(|before, after| before.end.through < after.end.through) {
+            return Err("a set whose segments do not end in order".into());
+        }
+        Ok(Self {
             dir: dir.to_path_buf(),
             origin,
             extent: Extent {
-                segments,
-                rows: 0,
+                segments: count,
+                rows: segments.iter().map(|s| s.rows).sum(),
                 complete,
             },
-            digests,
-        };
-        // The rows of a prefix are counted from its segments; a finished set states them, and
-        // each segment read is held to the digest stated for it.
-        reader.extent.rows = match rows {
-            Some(rows) => rows,
-            None => {
-                let mut rows = 0;
-                for segment in 0..segments {
-                    rows += len(reader.segment(segment)?.len())?;
-                }
-                rows
-            }
-        };
-        Ok(reader)
+            segments,
+        })
     }
     pub fn origin(&self) -> &Origin {
         &self.origin
@@ -1055,25 +1135,29 @@ impl Reader {
     pub fn extent(&self) -> &Extent {
         &self.extent
     }
-    /// The rows of one segment, in the order written.
+    fn stated(&self, segment: u64) -> Result<&Stated, String> {
+        let at = usize::try_from(segment).map_err(|_| "a segment past this machine's")?;
+        self.segments
+            .get(at)
+            .ok_or_else(|| format!("segment {segment} of a set of {}", self.extent.segments))
+    }
+    /// Where one segment ends in the recording.
+    pub fn boundary(&self, segment: u64) -> Result<&Boundary, String> {
+        self.stated(segment).map(|s| &s.end)
+    }
+    /// The rows of one segment, in the order written, held to what the set states of it.
     pub fn segment(&self, segment: u64) -> Result<Vec<Row>, String> {
+        let stated = self.stated(segment)?;
         let path = self.dir.join(segment_name(segment, SEALED));
         let bytes = fs::read(&path).map_err(|e| io(&path, e))?;
-        let (origin, stated, digest, rows) =
-            open_segment(&bytes).map_err(|why| format!("{}: {why}", path.display()))?;
-        if origin != self.origin || stated != segment {
+        let sealed = open_segment(&bytes).map_err(|why| format!("{}: {why}", path.display()))?;
+        if sealed.origin != self.origin || sealed.segment != segment {
             return Err(format!("{}: a segment of another set", path.display()));
         }
-        if let Some(digests) = &self.digests {
-            let at = usize::try_from(segment).map_err(|_| "a segment past this machine's")?;
-            if digests.get(at) != Some(&digest) {
-                return Err(format!(
-                    "{}: not the segment its set's writer stated",
-                    path.display()
-                ));
-            }
+        if sealed.digest != stated.digest {
+            return Err(format!("{}: not the segment its set states", path.display()));
         }
-        Ok(rows)
+        Ok(sealed.rows)
     }
 }
 
@@ -1325,11 +1409,15 @@ mod tests {
     fn written(dir: &Path, rows_per_segment: u64, finish: bool) -> Vec<(Example, Option<f32>)> {
         let all = examples();
         let mut writer = Writer::create(dir, origin(), rows_per_segment).expect("create");
+        // The writer reads a record a row: each cut may end the open segment.
+        let mut through = 10;
         for (example, table) in &all {
             writer.write(example, *table).expect("write");
+            through += 1;
+            writer.cut(through, || [5; 32]).expect("cut");
         }
         if finish {
-            writer.finish(99).expect("finish");
+            writer.finish(99, [6; 32]).expect("finish");
         }
         all
     }
@@ -1339,7 +1427,13 @@ mod tests {
         for (example, table) in rows {
             open.row(example, *table).expect("row");
         }
-        open.seal().1
+        open.seal(&end()).1
+    }
+    fn end() -> Boundary {
+        Boundary {
+            through: 50,
+            prefix: [8; 32],
+        }
     }
 
     /// Every kind of target, read back, writes the bytes it was read from: nothing the row
@@ -1349,11 +1443,11 @@ mod tests {
     fn a_row_read_back_writes_the_bytes_it_was_read_from() {
         let all = examples();
         let bytes = sealed(&all);
-        let (read_origin, segment, _, rows) = open_segment(&bytes).expect("sealed segment opens");
-        assert_eq!((read_origin, segment), (origin(), 0));
-        assert_eq!(rows.len(), all.len());
+        let read = open_segment(&bytes).expect("sealed segment opens");
+        assert_eq!((read.origin, read.segment, read.end), (origin(), 0, end()));
+        assert_eq!(read.rows.len(), all.len());
         let again: Vec<(Example, Option<f32>)> =
-            rows.into_iter().map(|row| (row.example, row.table)).collect();
+            read.rows.into_iter().map(|row| (row.example, row.table)).collect();
         assert_eq!(sealed(&again), bytes);
         let observation_of = |example: &Example| match &example.target {
             Target::Scalar { query, .. } | Target::Fill { query, .. } => {
@@ -1414,6 +1508,19 @@ mod tests {
             }
             assert_eq!(read.len(), all.len());
             assert!(alone(read) == whole, "rows of {rows_per_segment} to a segment");
+            // Each segment states where it ended: the cut after its last row, and the last at
+            // the cut the writer finished at when rows were still open then.
+            let ends: Vec<u64> = (0..segments)
+                .map(|segment| reader.boundary(segment).expect("boundary").through)
+                .collect();
+            let expected: Vec<u64> = match rows_per_segment {
+                1 => vec![11, 12, 13, 14, 15, 16],
+                4 => vec![14, 99],
+                6 => vec![16],
+                _ => vec![99],
+            };
+            assert_eq!(ends, expected);
+            assert!(reader.boundary(segments).is_err());
             fs::remove_dir_all(&dir).expect("clear");
         }
         // A writer that stopped leaves the segments it sealed, as a prefix: four of six rows.
@@ -1463,7 +1570,7 @@ mod tests {
         let mut other = Open::new(&origin(), 1).expect("open");
         let rows = examples();
         other.row(&rows[0].0, None).expect("row");
-        fs::write(path(1), other.seal().1).expect("write");
+        fs::write(path(1), other.seal(&end()).1).expect("write");
         assert!(reader.segment(1).is_err());
 
         fs::write(path(1), &original).expect("restore");

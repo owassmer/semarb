@@ -984,6 +984,9 @@ pub(super) fn run(options: Options) -> Result<(), String> {
         };
         run.panel.routes_mut().observe(&env, &out)?;
         run.transition(desk.folded(), &out.transition, origin, stream)?;
+        if let Some(rows) = &mut run.rows {
+            rows.cut(seq, || prefix.clone().finalize().into())?;
+        }
         if run.queue.len() >= run.options.batch {
             run.flush(seq)?;
         }
@@ -1043,7 +1046,7 @@ pub(super) fn run(options: Options) -> Result<(), String> {
         writer.flush().map_err(|e| e.to_string())?;
     }
     if let Some(rows) = run.rows {
-        let extent = rows.finish(run.options.end)?;
+        let extent = rows.finish(run.options.end, prefix.clone().finalize().into())?;
         run.report.rows = Some((extent.segments, extent.rows));
     }
     let file = create(&run.options.report)?;
