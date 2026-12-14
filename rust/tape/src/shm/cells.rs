@@ -65,6 +65,9 @@ pub const OVERFLOW: u8 = 1;
 // classified(wire_fact): flag bit, the book is retired or halted
 /// There is no book: the subscription retired it, or the venue halted it.
 pub const NO_BOOK: u8 = 2;
+// classified(wire_fact): flag bit, the venue states no sequence for the book
+/// The venue states no sequence for the book; the cell's sequence word is 0 and means nothing.
+pub const NO_SEQUENCE: u8 = 8;
 // classified(wire_fact): flag bit, a figure of the book is no 64-bit decimal
 /// A figure of the book is no decimal 64 bits hold, so the slot carries no levels; the book is
 /// read from the fold's exact ladder instead.

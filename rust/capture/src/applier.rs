@@ -31,6 +31,7 @@ use std::thread::{self, JoinHandle};
 use intake::bus::{Publication, Published, Publisher, Receipt};
 use intake::guards::{GuardBook, GuardBreach};
 use intake::lane::MarketLane;
+use tape::shm::cells::CellsWriter;
 use intake::ops::{self, Counted, Store};
 use intake::predecode::{Pending, Pool};
 use intake::{Fold, Session, Sessioned};
@@ -162,6 +163,13 @@ pub struct Stored {
 struct Progress {
     stored: Arc<AtomicU64>,
 }
+
+// classified(estimated_band): books a tape's cells file holds; 2202Z subscribed about 75,000 books, so this leaves room for the catalog to triple
+/// How many books a tape's cells file holds. The file is sparse: a book takes memory once written.
+const CELL_BOOKS: u32 = 262_144;
+// classified(estimated_band): levels a cell keeps a side; PMUS's reward walks reach a few hundred stub levels, deeper ones are flagged as overflowing
+/// How many levels a side a book's cell keeps; a deeper side is flagged as overflowing.
+const CELL_DEPTH: u16 = 256;
 
 /// The world state the fold holds, for a reader on another thread of this process.
 #[derive(Clone)]
@@ -485,6 +493,18 @@ pub fn spawn(
     let (reads, asked) = mpsc::channel();
     let undecoded = Arc::new(Mutex::new(Undecoded::default()));
     let (guards, breaches) = GuardBook::new();
+    // The books' cells, beside the ring: every book the lane changes, where the guards, the
+    // quoter and decide read it in shared memory.
+    let cells = match bus {
+        Some(bus) => {
+            let path = bus.ring.with_extension("cells");
+            Some(
+                CellsWriter::create(&path, CELL_BOOKS, CELL_DEPTH, run_id)
+                    .map_err(|err| format!("create book cells {}: {err}", path.display()))?,
+            )
+        }
+        None => None,
+    };
     let ledger = Ledger {
         reads,
         nudge: tap.nudger(),
@@ -506,7 +526,7 @@ pub fn spawn(
                 Some((steps, marks, threads)) => (Some(steps), Some(marks), Some(threads)),
                 None => (None, None, None),
             };
-            if let Err(reason) = follow(&mut publisher, &writer, tap, &asked, lag, &undecoded, steps, marks, guards) {
+            if let Err(reason) = follow(&mut publisher, &writer, tap, &asked, lag, &undecoded, steps, marks, guards, cells) {
                 eprintln!("capture: applier: {reason}");
                 stop.trigger("applier_failed");
             }
@@ -594,6 +614,7 @@ fn follow(
     store: Option<mpsc::Sender<ToStore>>,
     marks: Option<Marks>,
     guards: Arc<GuardBook>,
+    cells: Option<CellsWriter>,
 ) -> Result<(), String> {
     let note = |env: &Envelope, refused: Option<&codec::DecodeError>| {
         if refused.is_some() || matches!(env.record, Record::Began { .. }) {
@@ -618,6 +639,9 @@ fn follow(
     let from = Seq(publisher.taken());
     let lane = publisher.hand_market_to_lane();
     lane.guard_with(guards);
+    if let Some(cells) = cells {
+        lane.publish_cells(cells, CELL_DEPTH);
+    }
     let mut publication = publisher.publication();
     let to_lane = publication.local();
     let storing = store.is_some();

@@ -275,6 +275,18 @@ impl Ladder {
     }
 
     /// The best level.
+    /// Every level as whole numbers of the ladder's own decimal units, best first, with those
+    /// units' scales (price, quantity). `None` where a figure is no 64-bit decimal: the ladder then
+    /// keeps the venue's stated figures, which no integer cell carries.
+    pub fn units(&self) -> Option<(u8, u8, impl Iterator<Item = (i64, i64)> + '_)> {
+        match &self.levels {
+            Levels::Scaled { price_scale, qty_scale, levels } => {
+                Some((*price_scale, *qty_scale, levels.iter().map(|units| (units.price, units.qty))))
+            }
+            Levels::Stated(_) => None,
+        }
+    }
+
     pub fn first(&self) -> Option<BookLevel> {
         self.get(0)
     }
