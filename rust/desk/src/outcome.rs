@@ -20,7 +20,7 @@ pub mod world;
 
 use crate::markout::cash::Venue;
 use exact::{
-    funding::{binary_unit_outlay, spot_exchange, spot_reserve, AwardFunding, OrderSpec},
+    funding::{binary_unit_outlay, spot_exchange, AwardFunding, OrderSpec},
     num::{Cmp, Q},
     opt::Opt,
     schema::{BookLevel, Side},
@@ -463,20 +463,12 @@ impl Leg {
                     return Err("a delivery trades under an exchange's terms".into());
                 };
                 let schedules = fee_schedules_for_roles(terms, self.roles())?;
-                let spec = OrderSpec {
-                    side: self.side,
-                    quantity: self.quantity.clone(),
-                    limit: self.limit.clone(),
-                    least_fill: terms.least_fill.clone(),
-                    price_tick: terms.price_tick.clone(),
-                };
-                let Opt::Some { value: res } = spot_reserve(
-                    &spec,
-                    &terms.contract_size,
+                let Opt::Some { value: res } = terms.spot_reserve(
+                    self.side,
+                    &self.quantity,
+                    &self.limit,
                     &schedules,
-                    &terms.balance_grid,
                     &Opt::None,
-                    false,
                 ) else {
                     return Err("exact funding kernel rejected delivery reserve".into());
                 };

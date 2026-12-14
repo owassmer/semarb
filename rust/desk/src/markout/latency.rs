@@ -377,6 +377,135 @@ impl Routes {
         self.outbound.entry(r.origin).or_default().push(d);
         Ok(())
     }
+
+    /// Observe route latency directly from an `intake::bus::Receipt` + `intake::FoldOutcome`
+    /// without reading or decompressing raw tape envelopes from disk. Handles `Began`/`Stopped`
+    /// resets, `ClockReading` updates, `TcpRoundTrip` (`tcp_rtt`), and `OrderRoundTrip` directly
+    /// from the decoded `out.routes` carried on the ring and ops store.
+    pub fn observe_step(
+        &mut self,
+        receipt: &intake::bus::Receipt,
+        out: &intake::FoldOutcome,
+    ) -> Result<(), String> {
+        self.observe_parts(
+            receipt,
+            &out.transition,
+            Stamp {
+                monotonic_ns: out.stamp.monotonic_ns,
+                wall_ns: out.stamp.wall_ns,
+            },
+            &out.routes,
+        )
+    }
+
+    /// Observe route latency directly from an `intake::bus::Step` (e.g., from `ops::LedgerReader`
+    /// during checkpoint gap recovery without needing a full `FoldOutcome`).
+    pub fn observe_bus_step(&mut self, step: &intake::bus::Step) -> Result<(), String> {
+        self.observe_parts(
+            &step.receipt,
+            &step.transition,
+            Stamp {
+                monotonic_ns: step.transition.stamp.monotonic_ns,
+                wall_ns: step.transition.stamp.wall_ns,
+            },
+            &step.routes,
+        )
+    }
+
+    fn observe_parts(
+        &mut self,
+        receipt: &intake::bus::Receipt,
+        t: &Transition,
+        at: Stamp,
+        routes: &[intake::Route],
+    ) -> Result<(), String> {
+        if matches!(
+            receipt,
+            intake::bus::Receipt::Began { .. } | intake::bus::Receipt::Stopped { .. }
+        ) {
+            self.clock = None;
+            self.rtts.clear();
+            self.outbound.clear();
+            self.run_start = t.cut;
+            self.censored += u64::try_from(self.requests.len()).map_err(|_| "request count")?;
+            self.requests.clear();
+            self.seen.clear();
+        }
+        for event in t.events() {
+            if let Event::ClockReading {
+                offset_ns: Some(offset),
+                uncertainty_ns: Some(error),
+                ..
+            } = event
+            {
+                self.clock = Some(Clock {
+                    cut: t.cut,
+                    offset: *offset,
+                    error: *error,
+                });
+            }
+        }
+        for route in routes {
+            match route {
+                intake::Route::TcpRoundTrip {
+                    origin,
+                    endpoint,
+                    smoothed_ns,
+                    ..
+                } => {
+                    if origin.is_empty() || endpoint.is_empty() {
+                        return Err("unnamed timing route".into());
+                    }
+                    self.record(Sample {
+                        origin: origin.clone(),
+                        cut: t.cut,
+                        at,
+                        rtt_ns: *smoothed_ns,
+                    })?;
+                }
+                intake::Route::OrderRoundTrip {
+                    origin,
+                    client_order_id,
+                    write_start_ns,
+                    receive_ns,
+                    ..
+                } => {
+                    if origin.is_empty() {
+                        return Err("unnamed timing route".into());
+                    }
+                    if client_order_id.is_empty() {
+                        return Err("missing timing identity".into());
+                    }
+                    if *write_start_ns > at.monotonic_ns
+                        || !self
+                            .seen
+                            .insert((origin.clone(), client_order_id.clone(), *write_start_ns))
+                    {
+                        return Err("future or duplicate order timing".into());
+                    }
+                    let Some(receive) = receive_ns else {
+                        self.censored += 1;
+                        continue;
+                    };
+                    if *receive > at.monotonic_ns {
+                        return Err("future reply".into());
+                    }
+                    let round = receive
+                        .checked_sub(*write_start_ns)
+                        .ok_or("reply before send")?;
+                    if round > 0 {
+                        self.record(Sample {
+                            origin: origin.clone(),
+                            cut: t.cut,
+                            at,
+                            rtt_ns: round,
+                        })?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
     fn delta(
         cut: u64,
         wall: u64,

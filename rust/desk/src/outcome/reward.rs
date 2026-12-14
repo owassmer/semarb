@@ -706,7 +706,9 @@ pub struct Rewards {
     waiting: BTreeMap<Key, Vec<(Key, exact::name::Agreement, Vec<Param>)>>,
     programs: BTreeMap<Key, Program>,
     of_market: BTreeMap<Key, Vec<Key>>,
-    ticks: BTreeMap<(String, Key), PosQ>,
+    // Cached price tick per `(origin, market)` (including `None` misses, invalidated on
+    // declaration/term updates so unresolved markets never re-scan `Fold::venue` on every tick).
+    ticks: BTreeMap<(String, Key), Option<PosQ>>,
     // Per origin, program and side: the open window of each octave.
     open: BTreeMap<Seat, Vec<Option<Window>>>,
     pub kinds: BTreeMap<Kind, Count>,
@@ -822,6 +824,7 @@ impl Rewards {
     pub fn observe_declarations(&mut self, view: &View, step: &intake::FoldOutcome) {
         for event in &step.events {
             if let Event::VenueTermDeclared(record) = event {
+                self.ticks.retain(|(origin, _), _| origin != &record.origin);
                 if let VenueTermRule::RestingReward(spec) = &record.rule {
                     self.rules
                         .insert(spec.program_registry.as_bytes().to_vec(), (**spec).clone());
@@ -834,7 +837,9 @@ impl Rewards {
                 self.retry(view, &key);
             }
             if let Event::ListingDeclared { listing, .. } = event {
-                self.retry(view, &scoped_key(listing.id()));
+                let key = scoped_key(listing.id());
+                self.ticks.retain(|(_, market), _| market != &key);
+                self.retry(view, &key);
             }
         }
     }
@@ -941,22 +946,22 @@ impl Rewards {
     }
 
     fn tick(&mut self, view: &View, origin: &str, market: &Key, listing: &exact::name::Agreement) -> Option<PosQ> {
-        if let Some(tick) = self.ticks.get(&(origin.to_owned(), market.clone())) {
-            return Some(tick.clone());
+        if let Some(cached) = self.ticks.get(&(origin.to_owned(), market.clone())) {
+            return cached.clone();
         }
-        match crate::markout::Fold::venue(view, origin, listing) {
-            Ok((_, _, tick, _, _)) => {
-                self.ticks.insert((origin.to_owned(), market.clone()), tick.clone());
-                Some(tick)
-            }
+        let resolved = match crate::markout::Fold::venue(view, origin, listing) {
+            Ok((_, _, tick, _, _)) => Some(tick),
             Err(_) => None,
-        }
+        };
+        self.ticks
+            .insert((origin.to_owned(), market.clone()), resolved.clone());
+        resolved
     }
 
     /// The price tick as held, or resolved for this reading alone.
     fn tick_held(&self, view: &View, origin: &str, market: &Key, listing: &exact::name::Agreement) -> Option<PosQ> {
-        if let Some(tick) = self.ticks.get(&(origin.to_owned(), market.clone())) {
-            return Some(tick.clone());
+        if let Some(cached) = self.ticks.get(&(origin.to_owned(), market.clone())) {
+            return cached.clone();
         }
         match crate::markout::Fold::venue(view, origin, listing) {
             Ok((_, _, tick, _, _)) => Some(tick),

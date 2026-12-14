@@ -831,16 +831,86 @@ struct Evidence {
     digest: [u8; 32],
 }
 
-fn is_s1_event(event: &view::Event) -> bool {
-    matches!(
-        event,
-        view::Event::StreamTick { .. }
-            | view::Event::ListingDeclared { .. }
-            | view::Event::AgreementTerms { .. }
-            | view::Event::Determination { .. }
-            | view::Event::SettlementFinalized { .. }
-            | view::Event::SourceServed { .. }
-    )
+/// Compact representation of a `SystemOne`-relevant event so `s1_queue` never clones large
+/// `ListingDeclared.params` / `AgreementTerms.params` payloads during 69k-listing catalog bursts.
+enum S1Item {
+    Listing(Agreement),
+    Agreement(Agreement),
+    Determination(Agreement),
+    Source(exact::name::Source, exact::schema::Digest),
+    StreamTick(Box<view::Event>),
+}
+
+impl S1Item {
+    fn from_event(event: &view::Event) -> Option<Self> {
+        match event {
+            view::Event::ListingDeclared { listing, .. } => Some(Self::Listing(listing.clone())),
+            view::Event::AgreementTerms { agreement, .. } => {
+                Some(Self::Agreement(agreement.clone()))
+            }
+            view::Event::Determination { listing, .. }
+            | view::Event::SettlementFinalized { listing } => {
+                Some(Self::Determination(listing.clone()))
+            }
+            view::Event::SourceServed { source, digest, .. } => {
+                Some(Self::Source(source.clone(), digest.clone()))
+            }
+            view::Event::StreamTick { .. } => Some(Self::StreamTick(Box::new(event.clone()))),
+            view::Event::AccountTerms { .. }
+            | view::Event::AccountLifecycle { .. }
+            | view::Event::VenueTermDeclared(_)
+            | view::Event::BookSnapshot { .. }
+            | view::Event::BookUpdates { .. }
+            | view::Event::TradePrint { .. }
+            | view::Event::RfqSignal { .. }
+            | view::Event::OfficialRelease { .. }
+            | view::Event::LifecycleSignal { .. }
+            | view::Event::ClockReading { .. }
+            | view::Event::BalanceAttested { .. }
+            | view::Event::PositionAttested { .. }
+            | view::Event::CashPosting { .. }
+            | view::Event::Fill { .. }
+            | view::Event::OrderState { .. }
+            | view::Event::AccountSourceServed { .. }
+            | view::Event::SourceUnavailable { .. }
+            | view::Event::Maintenance { .. }
+            | view::Event::WordStated { .. }
+            | view::Event::OrderSubmitted { .. }
+            | view::Event::OrderDispatched { .. }
+            | view::Event::AccountEvidence { .. }
+            | view::Event::PositionEvidence { .. }
+            | view::Event::ForecastIssued { .. } => None,
+        }
+    }
+
+    fn into_event(self) -> view::Event {
+        match self {
+            Self::Listing(listing) => view::Event::ListingDeclared {
+                listing,
+                constituting_source: exact::name::Source::of(Name::of(b"", b"")),
+                params: Vec::new(),
+                legs: Vec::new(),
+            },
+            Self::Agreement(agreement) => view::Event::AgreementTerms {
+                agreement,
+                params: Vec::new(),
+            },
+            Self::Determination(listing) => view::Event::SettlementFinalized { listing },
+            Self::Source(source, digest) => view::Event::SourceServed {
+                source,
+                digest,
+                version_tag: None,
+                published_at: None,
+                effective_at: None,
+                supersedes: None,
+                content_type: None,
+                body: None,
+                body_len: None,
+                body_stored: false,
+            },
+            Self::StreamTick(ev) => *ev,
+        }
+    }
 }
 
 fn cmp_mag(a: &exact::num::Mag, b: &exact::num::Mag) -> std::cmp::Ordering {
@@ -904,7 +974,7 @@ struct Tally {
     gaps: Vec<(u64, u64)>,
     /// Whether `live()`'s time-sliced deferred `SystemOne` queue is active.
     s1_deferred_mode: bool,
-    s1_queue: VecDeque<(u64, Vec<view::Event>)>,
+    s1_queue: VecDeque<(u64, Vec<S1Item>)>,
     s1_resume_queue: VecDeque<view::Event>,
     s1_resume_gap: Option<u64>,
     s1_deferred: Vec<S1Batch>,
@@ -997,38 +1067,33 @@ impl Tally {
     /// Take one step synchronously (used by `shadow` and synchronous `replay`).
     fn step(
         &mut self,
-        env: &tape::record::Envelope,
+        receipt: &intake::bus::Receipt,
         view: &Folded,
         step: &intake::FoldOutcome,
     ) -> Result<(), String> {
         self.one.apply_transition(view, &step.events)?;
-        self.step_fast_only(env, view, step)
+        self.step_fast_only(receipt, view, step)
     }
 
     /// Take one step on the live ring-drain hot loop: runs only µs-scale tallies (`obs`, `routes`,
-    /// `markout`, `fills`, `rewards`) and queues any `SystemOne` events onto `s1_queue` so
-    /// 200k-listing catalog bursts can never wrap the 1 GiB ring.
+    /// `markout`, `fills`, `rewards`) with ZERO disk I/O and queues compact `S1Item` keys onto
+    /// `s1_queue` so 200k-listing catalog bursts can never wrap the 1 GiB ring.
     fn step_live(
         &mut self,
-        env: &tape::record::Envelope,
+        receipt: &intake::bus::Receipt,
         view: &Folded,
         step: &intake::FoldOutcome,
     ) -> Result<(), String> {
-        let s1_events: Vec<view::Event> = step
-            .events
-            .iter()
-            .filter(|e| is_s1_event(e))
-            .cloned()
-            .collect();
-        if !s1_events.is_empty() {
-            self.s1_queue.push_back((step.cut, s1_events));
+        let s1_items: Vec<S1Item> = step.events.iter().filter_map(S1Item::from_event).collect();
+        if !s1_items.is_empty() {
+            self.s1_queue.push_back((step.cut, s1_items));
         }
-        self.step_fast_only(env, view, step)
+        self.step_fast_only(receipt, view, step)
     }
 
     fn step_fast_only(
         &mut self,
-        env: &tape::record::Envelope,
+        receipt: &intake::bus::Receipt,
         view: &Folded,
         step: &intake::FoldOutcome,
     ) -> Result<(), String> {
@@ -1037,9 +1102,7 @@ impl Tally {
                 return Err(format!("observation head: {reason}"));
             }
         }
-        self.panel
-            .routes_mut()
-            .observe(&intake::bus::Receipt::of(&env.record), step)?;
+        self.panel.routes_mut().observe_step(receipt, step)?;
         let items = self.panel.step(view, &step.transition)?;
         for item in &items {
             self.fills.observe(item, self.panel.routes_mut());
@@ -1126,9 +1189,10 @@ impl Tally {
         }
         let mut batch: Option<(u64, u64)> = None;
         while Instant::now() < deadline {
-            let Some((seq, events)) = self.s1_queue.pop_front() else {
+            let Some((seq, items)) = self.s1_queue.pop_front() else {
                 break;
             };
+            let events: Vec<view::Event> = items.into_iter().map(S1Item::into_event).collect();
             self.one.apply_transition(view, &events)?;
             batch = Some(match batch {
                 Some((from, _)) => (from, seq),
@@ -1174,7 +1238,7 @@ impl Tally {
             if seq > batch.to {
                 break;
             }
-            let Some((seq, events)) = self.s1_queue.pop_front() else {
+            let Some((seq, items)) = self.s1_queue.pop_front() else {
                 break;
             };
             if seq < batch.from {
@@ -1183,6 +1247,7 @@ impl Tally {
                     batch.from, batch.to
                 ));
             }
+            let events: Vec<view::Event> = items.into_iter().map(S1Item::into_event).collect();
             self.one.apply_transition(view, &events)?;
         }
         self.s1_deferred.push(batch.clone());
@@ -1272,21 +1337,6 @@ impl Tally {
     }
 }
 
-/// The tape's record at `seq`, read behind the ring: the publisher writes a record before it
-/// publishes its step, so the record is there or about to be.
-fn record_at(reader: &mut TapeReader, seq: u64) -> Result<tape::record::Envelope, String> {
-    loop {
-        match reader.read_next().map_err(|e| format!("read tape: {e}"))? {
-            Some(env) if env.seq.0 == seq => return Ok(env),
-            Some(env) if env.seq.0 > seq => {
-                return Err(format!("the tape is past record {seq} the ring published"))
-            }
-            Some(_) => {}
-            None => std::thread::yield_now(),
-        }
-    }
-}
-
 /// The version System One's statements name in the decider.
 const SYSTEM_ONE: &str = "decide";
 
@@ -1331,25 +1381,161 @@ fn open_behind(tape: &Path, target: u64) -> Result<TapeReader, String> {
     }
 }
 
-/// Rebuild the replica before `target` while also restoring declared resting-reward rules,
-/// programs, and published observation series paths (leaving empirical fill/retention counts intact
-/// across the gap).
+fn merge_ops(
+    places: &[u32],
+    ledger: Vec<view::Op>,
+    market: Option<Vec<(u32, view::Op)>>,
+) -> Result<Vec<view::Op>, String> {
+    let market: Vec<(u32, view::Op)> = market.into_iter().flatten().collect();
+    if places.len() != ledger.len() {
+        return Err(format!("{} ledger ops and {} places", ledger.len(), places.len()));
+    }
+    let total = ledger.len() + market.len();
+    let mut slots: Vec<Option<view::Op>> = (0..total).map(|_| None).collect();
+    for (place, op) in places.iter().copied().zip(ledger).chain(market) {
+        let slot = match usize::try_from(place) {
+            Ok(index) => slots.get_mut(index),
+            Err(_) => None,
+        }
+        .ok_or_else(|| format!("place {place} past the receipt's {total} ops"))?;
+        if slot.replace(op).is_some() {
+            return Err(format!("place {place} taken twice"));
+        }
+    }
+    slots
+        .into_iter()
+        .enumerate()
+        .map(|(place, op)| op.ok_or_else(|| format!("no op at place {place}")))
+        .collect()
+}
+
+/// Advance an existing `Replica` FORWARD from `cur` to `target` across a mid-run ring gap using
+/// `ops::LedgerReader::open_from` + `ops::MarketReader::open_from` (skipping straight to the
+/// segment containing `cur` in `<1 ms` — NEVER discarding `0..cur` or replaying from seq 0).
+fn advance_replica_forward(
+    tape: &Path,
+    mut replica: Replica,
+    target: u64,
+    rewards: &mut Rewards,
+    obs: &mut ObservationHead,
+    routes: &mut Routes,
+) -> Result<Replica, String> {
+    let cur = replica.next();
+    if cur >= target {
+        return Ok(replica);
+    }
+    let blobs = TapeReader::open(tape)
+        .map_err(|e| format!("open tape: {e}"))?
+        .blob_store();
+    if let Ok(found) = intake::ops::Steps::open(tape) {
+        if let Some(steps) = found.steps {
+            let store_dir = steps.dir().to_path_buf();
+            drop(steps);
+            if let (Ok(mut ledger), Ok(mut market)) = (
+                intake::ops::LedgerReader::open_from(&store_dir, cur),
+                intake::ops::MarketReader::open_from(&store_dir, cur),
+            ) {
+                let mut pending_market: Option<intake::ops::MarketEntry> = None;
+                let mut market_done = false;
+                while replica.next() < target {
+                    let Ok(Some((mut entry, _))) = ledger.next_entry() else {
+                        break;
+                    };
+                    let cut = entry.step.transition.cut;
+                    if cut < cur {
+                        continue;
+                    }
+                    if cut >= target {
+                        break;
+                    }
+                    if cut != replica.next() {
+                        break;
+                    }
+                    while pending_market.is_none() && !market_done {
+                        match market.next_entry() {
+                            Ok(Some((m, _))) if m.cut < cut => continue,
+                            Ok(Some((m, _))) => pending_market = Some(m),
+                            Ok(None) | Err(_) => market_done = true,
+                        }
+                    }
+                    let market_ops = match pending_market.take() {
+                        Some(m) if m.cut == cut => Some(m.ops),
+                        Some(m) => {
+                            pending_market = Some(m);
+                            None
+                        }
+                        None => None,
+                    };
+                    let Ok(merged) = merge_ops(
+                        &entry.places,
+                        std::mem::take(&mut entry.step.transition.ops),
+                        market_ops,
+                    ) else {
+                        break;
+                    };
+                    entry.step.transition.ops = merged;
+                    let Ok(outcome) = replica.apply(&entry.step) else {
+                        break;
+                    };
+                    rewards.observe_declarations(replica.view(), &outcome);
+                    for event in &outcome.events {
+                        if let Err(reason) = obs.observe(event) {
+                            return Err(format!("observation head advance: {reason}"));
+                        }
+                    }
+                    routes.observe_step(&entry.step.receipt, &outcome)?;
+                }
+            }
+        }
+    }
+    if replica.next() >= target {
+        return Ok(replica);
+    }
+    let already = replica.next();
+    let mut reader = open_behind(tape, already)?;
+    let mut fold = Intake::with_blob_store(blobs.clone());
+    *fold.folded_mut() = replica.into_folded();
+    while let Some(env) = reader.read_next().map_err(|e| format!("read tape: {e}"))? {
+        if env.seq.0 < already {
+            continue;
+        }
+        if env.seq.0 >= target {
+            break;
+        }
+        let step = fold.take(&env);
+        let receipt = intake::bus::Receipt::of(&env.record);
+        rewards.observe_declarations(fold.view(), &step);
+        for event in &step.events {
+            if let Err(reason) = obs.observe(event) {
+                return Err(format!("observation head advance: {reason}"));
+            }
+        }
+        routes.observe_step(&receipt, &step)?;
+    }
+    let folded = std::mem::take(fold.folded_mut());
+    Ok(Replica::of(folded, Some(blobs), target))
+}
+
+/// Rebuild the replica from seq 0 before `target` (cold startup attach past 0) while restoring
+/// declared resting-reward rules, programs, observation series paths, and route latencies.
 ///
 /// Fast path: jumps directly to the newest out-of-process full checkpoint at or before `target`
 /// (`intake::ops::resume_at`), replays only the binary `ops::Steps` delta `checkpoint_cut..target`,
-/// and recovers declarations + `StreamTick` paths from the compact `ops::LedgerReader` stream
-/// (`0..checkpoint_cut`), avoiding millions of rolling market-data records on restart/gap.
+/// and recovers declarations + `StreamTick` paths + `tcp_rtt` routes from `ops::LedgerReader`
+/// (`0..checkpoint_cut`), avoiding millions of rolling market-data records on startup.
 fn rebuild_for_tally(
     tape: &Path,
     target: u64,
     rewards: &mut Rewards,
     obs: &mut ObservationHead,
+    routes: &mut Routes,
 ) -> Result<Replica, String> {
     let blobs = TapeReader::open(tape)
         .map_err(|e| format!("open tape: {e}"))?
         .blob_store();
     rewards.reset_declarations();
     *obs = ObservationHead::new(&source_risk(1));
+    *routes = Routes::default();
     if target == 0 {
         return Ok(Replica::new(Some(blobs)));
     }
@@ -1374,6 +1560,7 @@ fn rebuild_for_tally(
                                     }
                                 }
                             }
+                            routes.observe_bus_step(&entry.step)?;
                         }
                         if ledger.ended().is_some() {
                             ledger_ok = false;
@@ -1383,6 +1570,7 @@ fn rebuild_for_tally(
                         } else {
                             rewards.reset_declarations();
                             *obs = ObservationHead::new(&source_risk(1));
+                            *routes = Routes::default();
                             agreements.clear();
                             None
                         }
@@ -1405,6 +1593,7 @@ fn rebuild_for_tally(
                                     return Err(format!("observation head rebuild: {reason}"));
                                 }
                             }
+                            routes.observe_step(&applied.receipt, &applied.outcome)?;
                         }
                         Ok(None) | Err(_) => break,
                     }
@@ -1419,6 +1608,7 @@ fn rebuild_for_tally(
                                     return Err(format!("observation head rebuild: {reason}"));
                                 }
                             }
+                            routes.observe_step(&applied.receipt, &applied.outcome)?;
                         }
                         Ok(None) | Err(_) => break,
                     }
@@ -1440,12 +1630,14 @@ fn rebuild_for_tally(
                 break;
             }
             let step = fold.take(&env);
+            let receipt = intake::bus::Receipt::of(&env.record);
             for event in &step.events {
                 rewards.note_declaration_event(event, &mut agreements);
                 if let Err(reason) = obs.observe(event) {
                     return Err(format!("observation head rebuild: {reason}"));
                 }
             }
+            routes.observe_step(&receipt, &step)?;
         }
         let folded = std::mem::take(fold.folded_mut());
         rewards.resolve_declarations(&folded.view, &agreements);
@@ -1461,12 +1653,14 @@ fn rebuild_for_tally(
             break;
         }
         let step = fold.take(&env);
+        let receipt = intake::bus::Receipt::of(&env.record);
         for event in &step.events {
             rewards.note_declaration_event(event, &mut agreements);
             if let Err(reason) = obs.observe(event) {
                 return Err(format!("observation head rebuild: {reason}"));
             }
         }
+        routes.observe_step(&receipt, &step)?;
     }
     let folded = std::mem::take(fold.folded_mut());
     rewards.resolve_declarations(&folded.view, &agreements);
@@ -1557,10 +1751,51 @@ fn submitter_loop(
     }
 }
 
+/// Recover from a ring gap without ever discarding an already-folded prefix when no newer full
+/// checkpoint sits ahead of it:
+/// - Cold attach (`cur == 0`): uses `ops::resume_at` checkpoint + `ops::LedgerReader` (`rebuild_for_tally`).
+/// - Mid-run gap (`cur > 0`): advances the existing `Folded` state FORWARD across only `cur..target`
+///   via `ops::LedgerReader::open_from(cur)` + `ops::MarketReader::open_from(cur)` (taking seconds
+///   instead of minutes of seq-0 replay!).
+fn recover_live_gap(
+    tape: &Path,
+    blobs: &tape::blob::BlobStore,
+    follower: &mut Follower,
+    tally: &mut Tally,
+) -> Result<(), String> {
+    let cur = follower.view().cut_u64();
+    let target = follower.resumes_at();
+    let replica = if cur == 0 {
+        follower.resume(Replica::new(None));
+        rebuild_for_tally(
+            tape,
+            target,
+            &mut tally.rewards,
+            &mut tally.obs,
+            tally.panel.routes_mut(),
+        )?
+    } else {
+        let existing = follower.folded().clone();
+        follower.resume(Replica::new(None));
+        advance_replica_forward(
+            tape,
+            Replica::of(existing, Some(blobs.clone()), cur),
+            target,
+            &mut tally.rewards,
+            &mut tally.obs,
+            tally.panel.routes_mut(),
+        )?
+    };
+    follower.resume(replica);
+    tally.resume_deferred(follower.view(), target)?;
+    Ok(())
+}
+
 /// Live desk decision loop: holds strictly ONE `Folded` replica (1× memory instead of 3×),
-/// steps `Tally` inline at exact cut parity (`evidence.cut == decision.cut`), evaluates
-/// `decide_at` by borrow with zero `Folded::clone()`, and offloads decision/order IPC + JSONL
-/// flushing to a lightweight async submitter thread.
+/// drains capture's ring purely in RAM with ZERO disk I/O (reading `Routes` straight from
+/// `Applied.outcome.routes`), time-slices `SystemOne` in `50 ms` slices off the ring drain,
+/// recovers mid-run gaps incrementally forward (`cur..target`), and offloads decision/order IPC
+/// + JSONL flushing to a lightweight async submitter thread.
 fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     let ring = path(&mut fields, "--ring")?;
     let tape = path(&mut fields, "--tape")?;
@@ -1571,19 +1806,12 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     let blobs = TapeReader::open(&tape)
         .map_err(|e| format!("open tape: {e}"))?
         .blob_store();
-    let mut follower =
-        Follower::attach(&ring, Replica::new(Some(blobs))).map_err(|e| format!("ring: {e}"))?;
+    let mut follower = Follower::attach(&ring, Replica::new(Some(blobs.clone())))
+        .map_err(|e| format!("ring: {e}"))?;
     let mut tally = Tally::new_live()?;
-    let mut behind = if follower.resumes_at() > 0 {
-        let target = follower.resumes_at();
-        follower.resume(Replica::new(None));
-        let replica = rebuild_for_tally(&tape, target, &mut tally.rewards, &mut tally.obs)?;
-        follower.resume(replica);
-        tally.resume_deferred(follower.view(), target)?;
-        open_behind(&tape, target)?
-    } else {
-        open_behind(&tape, 0)?
-    };
+    if follower.resumes_at() > 0 {
+        recover_live_gap(&tape, &blobs, &mut follower, &mut tally)?;
+    }
     let slot = Arc::new((
         Mutex::new(SubmitterSlot {
             pending: None,
@@ -1621,19 +1849,12 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         loop {
             match follower.poll().map_err(|s| format!("ring stopped: {s:?}"))? {
                 Followed::Step(applied) => {
-                    let env = record_at(&mut behind, applied.outcome.cut)?;
-                    tally.step_live(&env, follower.folded(), &applied.outcome)?;
+                    tally.step_live(&applied.receipt, follower.folded(), &applied.outcome)?;
                     chain = Some(applied.chain);
                     moved = true;
                 }
                 Followed::Gap { .. } => {
-                    let target = follower.resumes_at();
-                    follower.resume(Replica::new(None));
-                    let replica =
-                        rebuild_for_tally(&tape, target, &mut tally.rewards, &mut tally.obs)?;
-                    follower.resume(replica);
-                    tally.resume_deferred(follower.view(), target)?;
-                    behind = open_behind(&tape, target)?;
+                    recover_live_gap(&tape, &blobs, &mut follower, &mut tally)?;
                     chain = None;
                     moved = false;
                 }
@@ -1710,19 +1931,12 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         }
         match follower.wait().map_err(|s| format!("ring stopped: {s:?}"))? {
             Followed::Step(applied) => {
-                let env = record_at(&mut behind, applied.outcome.cut)?;
-                tally.step_live(&env, follower.folded(), &applied.outcome)?;
+                tally.step_live(&applied.receipt, follower.folded(), &applied.outcome)?;
                 chain = Some(applied.chain);
                 moved = true;
             }
             Followed::Gap { .. } => {
-                let target = follower.resumes_at();
-                follower.resume(Replica::new(None));
-                let replica =
-                    rebuild_for_tally(&tape, target, &mut tally.rewards, &mut tally.obs)?;
-                follower.resume(replica);
-                tally.resume_deferred(follower.view(), target)?;
-                behind = open_behind(&tape, target)?;
+                recover_live_gap(&tape, &blobs, &mut follower, &mut tally)?;
                 chain = None;
                 moved = false;
             }
@@ -1765,7 +1979,8 @@ fn shadow(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         let t0 = Instant::now();
         let step = fold.take(&env);
         let t1 = Instant::now();
-        tally.step(&env, fold.folded(), &step)?;
+        let receipt = intake::bus::Receipt::of(&env.record);
+        tally.step(&receipt, fold.folded(), &step)?;
         spent[0] += t1 - t0;
         spent[1] += t1.elapsed();
         // Progress at each power-of-two record, as a line of its own on standard error.
@@ -1943,8 +2158,10 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     while let Some(env) = reader.read_next().map_err(|e| format!("read tape: {e}"))? {
         let seq = env.seq.0;
         // The tally as the recorded one ran: resumed from the view where a gap of its ended.
-        if gaps.iter().any(|(_, to)| *to == seq) {
-            tally.rewards.resolve_declarations(fold.view(), &gap_agreements);
+        if let Some(&(from, _)) = gaps.iter().find(|(_, to)| *to == seq) {
+            if from == 0 {
+                tally.rewards.resolve_declarations(fold.view(), &gap_agreements);
+            }
             if s1_deferred_mode {
                 tally.resume_deferred(fold.view(), seq)?;
             } else {
@@ -2000,21 +2217,26 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             pending.next();
         }
         let step = fold.take(&env);
-        if !gaps.is_empty() {
+        let receipt = intake::bus::Receipt::of(&env.record);
+        if gaps.iter().any(|(from, _)| *from == 0) {
             for event in &step.events {
                 tally.rewards.note_declaration_event(event, &mut gap_agreements);
             }
         }
-        if gaps.iter().any(|(from, to)| *from <= seq && seq < *to) {
+        if let Some(&(from, _)) = gaps.iter().find(|(from, to)| *from <= seq && seq < *to) {
+            if from > 0 {
+                tally.rewards.observe_declarations(fold.view(), &step);
+            }
             for event in &step.events {
                 if let Err(reason) = tally.obs.observe(event) {
                     return Err(format!("observation head replay gap: {reason}"));
                 }
             }
+            tally.panel.routes_mut().observe_step(&receipt, &step)?;
         } else if s1_deferred_mode {
-            tally.step_live(&env, fold.folded(), &step)?;
+            tally.step_live(&receipt, fold.folded(), &step)?;
         } else {
-            tally.step(&env, fold.folded(), &step)?;
+            tally.step(&receipt, fold.folded(), &step)?;
         }
     }
     if pending.peek().is_some() {
@@ -2257,36 +2479,38 @@ mod tests {
         }
         let mut tally = Tally::with_s1_mode(deferred_s1)?;
         if let Some(target) = gap_before {
-            let replica = rebuild_for_tally(dir, target, &mut tally.rewards, &mut tally.obs)?;
+            let replica = rebuild_for_tally(
+                dir,
+                target,
+                &mut tally.rewards,
+                &mut tally.obs,
+                tally.panel.routes_mut(),
+            )?;
             let mut f = Follower::attach(&ring, replica).map_err(|e| format!("attach gap: {e}"))?;
             if deferred_s1 {
                 tally.resume_deferred(f.view(), target)?;
             } else {
                 tally.resume(f.view(), target)?;
             }
-            let mut behind = open_behind(dir, target)?;
             while let Followed::Step(applied) = f.poll().map_err(|s| format!("poll gap: {s:?}"))? {
-                let env = record_at(&mut behind, applied.outcome.cut)?;
                 if deferred_s1 {
-                    tally.step_live(&env, f.folded(), &applied.outcome)?;
+                    tally.step_live(&applied.receipt, f.folded(), &applied.outcome)?;
                 } else {
-                    tally.step(&env, f.folded(), &applied.outcome)?;
+                    tally.step(&applied.receipt, f.folded(), &applied.outcome)?;
                 }
             }
             if deferred_s1 {
                 tally.drain_s1_budget(f.view(), Duration::from_secs(5))?;
             }
         } else {
-            let mut behind = open_behind(dir, 0)?;
             let mut f = Follower::attach(&ring, Replica::new(Some(blobs)))
                 .map_err(|e| format!("attach straight: {e}"))?;
             assert_eq!(f.resumes_at(), 0, "straight test ring must not wrap");
             while let Followed::Step(applied) = f.poll().map_err(|s| format!("poll straight: {s:?}"))? {
-                let env = record_at(&mut behind, applied.outcome.cut)?;
                 if deferred_s1 {
-                    tally.step_live(&env, f.folded(), &applied.outcome)?;
+                    tally.step_live(&applied.receipt, f.folded(), &applied.outcome)?;
                 } else {
-                    tally.step(&env, f.folded(), &applied.outcome)?;
+                    tally.step(&applied.receipt, f.folded(), &applied.outcome)?;
                 }
             }
             if deferred_s1 {
@@ -2914,8 +3138,8 @@ mod tests {
             refusals: BTreeMap::new(),
             timing: BTreeMap::new(),
         };
-        // Populate `Fills` with BOTH 1-lot trials (`min_size_octave = 0`) AND 50-lot trials
-        // (`min_size_octave = 5`): the 25-lot PMUS unwind must clear `k = 5` cleanly and win.
+        // Populate `Fills` with BOTH 1-lot trials (`min_size_tier = 1`) AND 100-lot trials
+        // (`min_size_tier = 3`): the 25-lot PMUS unwind must clear tier 3 cleanly and win.
         let mut fills = Fills::default();
         fills.kinds.insert(
             FillKind {
@@ -2925,7 +3149,7 @@ mod tests {
                 post_only: false,
                 through: Some("0".into()),
                 spread: Some("1/50".into()),
-                min_size_octave: 0,
+                min_size_tier: 1,
             },
             FillCount {
                 first: 0,
@@ -2946,7 +3170,7 @@ mod tests {
                 post_only: false,
                 through: Some("0".into()),
                 spread: Some("1/50".into()),
-                min_size_octave: 5,
+                min_size_tier: 3,
             },
             FillCount {
                 first: 1,
@@ -2956,7 +3180,7 @@ mod tests {
                 paid_whole: 0,
                 unpaid_labels: 0,
                 unpaid_whole: 0,
-                least: Q::from_u64(50),
+                least: Q::from_u64(100),
             },
         );
         let mut folded = Folded::default();
