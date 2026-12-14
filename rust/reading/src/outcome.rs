@@ -261,7 +261,15 @@ impl Compiler {
                 return Err("negative settlement delay".into());
             }
             schedule.settlement_timer_seconds = timer.cloned();
-            let measured = spec.award(listing)?;
+            // A binary's program binds only on a complete listing: a governing source it has not
+            // fetched, or a parent it lacks, could amend what it pays on. Until then it is the
+            // plain binary its complement pays, and its obligations say why. A paid award with no
+            // complement has nothing else to be, so its listing must be complete.
+            let measured = if spec.is_binary && !listing.obligations.is_empty() {
+                None
+            } else {
+                spec.award(listing)?
+            };
             if let Some(m) = &measured {
                 view.check_contract_listing(listing)?;
                 schedule.payment_business_days = m.payment_business_days;
@@ -363,16 +371,18 @@ impl Settlement {
         };
         Ok(claim_value(&checked, long_unit))
     }
-    /// The same published report drives every program with this fixing.
+    /// The program's payment where what it pays on takes `value`: one published report drives
+    /// every program whose fixing it is, and a listing's own determination drives that
+    /// listing's program alone.
     pub fn measured(
         &self,
         side: Side,
         quantity: &Q,
-        fixing: &view::terms::Fixing,
+        pays_on: &view::terms::PaysOn,
         value: &Q,
     ) -> Result<Q, String> {
         let m = self.measurement().ok_or("no declared measurement rule")?;
-        if &m.fixing != fixing
+        if &m.pays_on != pays_on
             || (matches!(m.domain, UnderlyingDomain::NonNegative) && value.is_negative())
         {
             return Err("foreign or inadmissible fixing".into());

@@ -182,8 +182,16 @@ pub struct ContractSpecRule {
 #[derive(Clone, PartialEq, Eq)]
 pub struct MeasurementRule {
     /// What the award pays on, as the governing text states it; each listing fills its bindings.
-    pub observation: ObservationTerm,
-    pub unit_registry: String,
+    /// None where the term names no published series: the award pays on the value the listing's
+    /// venue determines for that listing, and which listings share that value is not the term's
+    /// to say.
+    pub observation: Option<ObservationTerm>,
+    /// The listing parameter that states the knot the shape is bound at: a strike, a floor, a cap.
+    pub threshold: crate::Key,
+    /// Where the listing states its strike's unit and scale (an IBKR contract's strike_unit,
+    /// underlying_conid, contract_size and price_magnifier), the registry of the underlier the unit
+    /// names. None where the strike is in the observation's own units at the term's scale.
+    pub unit_registry: Option<String>,
     pub domain: exact::certificate::UnderlyingDomain,
     pub scale: PosQ,
     pub shape: exact::payout::measured::Shape,
@@ -296,9 +304,20 @@ impl ObservationTerm {
     }
 }
 
+/// What a measured award pays on.
+#[derive(Clone, PartialEq, Eq)]
+pub enum PaysOn {
+    /// A published observation: claims, on one venue or on several, whose fixings are equal pay
+    /// on one observation.
+    Observation(Fixing),
+    /// The value the listing's venue determines for this listing alone. No declared term ties it
+    /// to any other listing's; which listings share it is the reader's finding.
+    Determination(exact::name::Agreement),
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct MeasuredAward {
-    pub fixing: Fixing,
+    pub pays_on: PaysOn,
     pub domain: exact::certificate::UnderlyingDomain,
     pub upper: Option<Q>,
     pub normal: exact::payout::measured::Measured,
@@ -382,29 +401,49 @@ impl ContractSpecRule {
             };
             Ok(value)
         };
-        let ParamValue::Quantity { quantity } = field(b"strike_unit")? else {
-            return Err("missing_measurement_unit");
-        };
-        let unit = crate::scoped_key(quantity.id());
-        let id = std::str::from_utf8(&unit.1)
-            .map_err(|_| "invalid_underlier_identity")?
-            .parse::<u64>().map_err(|_| "invalid_underlier_identity")?;
-        if id == 0 || id.to_string().as_bytes() != unit.1 {
-            return Err("invalid_underlier_identity");
-        }
-        if unit.0 != rule.unit_registry.as_bytes() || *scalar(b"underlying_conid")? != Q::from_u64(id) {
-            return Err("inconsistent_measurement_unit");
-        }
         let Some(Q::Of { sign: Sign::Pos, size }) = &self.contract_size else {
             return Err("missing_measurement_multiplier");
         };
-        if scalar(b"contract_size")? != &size.to_q() || scalar(b"price_magnifier")? != &Q::one() {
-            return Err("conflicting_measurement_scale");
+        if let Some(registry) = &rule.unit_registry {
+            let ParamValue::Quantity { quantity } = field(b"strike_unit")? else {
+                return Err("missing_measurement_unit");
+            };
+            let unit = crate::scoped_key(quantity.id());
+            let id = std::str::from_utf8(&unit.1)
+                .map_err(|_| "invalid_underlier_identity")?
+                .parse::<u64>().map_err(|_| "invalid_underlier_identity")?;
+            if id == 0 || id.to_string().as_bytes() != unit.1 {
+                return Err("invalid_underlier_identity");
+            }
+            if unit.0 != registry.as_bytes() || *scalar(b"underlying_conid")? != Q::from_u64(id) {
+                return Err("inconsistent_measurement_unit");
+            }
+            if scalar(b"contract_size")? != &size.to_q() || scalar(b"price_magnifier")? != &Q::one() {
+                return Err("conflicting_measurement_scale");
+            }
         }
         // The listing's instant, period or vintage enters through the observation's bindings,
         // where its governing text states it; a trading close is not the observation.
-        let fixing = rule.observation.fix(listing)?;
-        let normal = rule.shape.bind(scalar(b"strike")?, &rule.scale, size);
+        let pays_on = match &rule.observation {
+            Some(observation) => PaysOn::Observation(observation.fix(listing)?),
+            None => PaysOn::Determination(listing.agreement.clone()),
+        };
+        let knot = {
+            let mut stated = listing
+                .params
+                .iter()
+                .filter(|p| crate::scoped_key(p.quantity.id()) == rule.threshold)
+                .map(|p| &p.value);
+            let first = stated.next().ok_or("missing_measurement_threshold")?;
+            if stated.any(|value| value != first) {
+                return Err("conflicting_measurement_threshold");
+            }
+            let ParamValue::Scalar { value } = first else {
+                return Err("nonnumeric_measurement_threshold");
+            };
+            value
+        };
+        let normal = rule.shape.bind(knot, &rule.scale, size);
         let bound = |leg| check_multi_basis_payoff_infimum(&[joint_basis(rule.domain, std::slice::from_ref(leg))]);
         if !matches!(bound(&normal),
             Verdict::Established { checked } if !checked.is_negative()) {
@@ -427,7 +466,7 @@ impl ContractSpecRule {
             return Err("inconsistent_measurement_range");
         }
         Ok(Some(Box::new(MeasuredAward {
-            fixing,
+            pays_on,
             domain: rule.domain,
             upper: full,
             normal,

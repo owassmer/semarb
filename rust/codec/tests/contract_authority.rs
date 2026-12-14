@@ -560,3 +560,55 @@ fn order_size_bounds_and_modes_follow_product_updates_in_their_native_units() {
         update[field] = Value::Null;
     }
 }
+
+/// Each one-sided strike type a Kalshi binary market states selects its declared measured term
+/// (kalshi.json, kalshi.strike_*): the market pays one dollar on the value Kalshi determines for
+/// it, compared with the strike its type reads, strictly or inclusively as the type's name says.
+/// The term names no published series, so the award pays on this listing's own determination.
+/// A strike type the terms do not declare (between, custom, structured) keeps the binary term and
+/// no program.
+#[test]
+fn a_kalshi_strike_type_declares_the_markets_program() {
+    let q = |text: &str| exact::decimal::read(text.as_bytes(), exact::decimal::Exponents::None).expect("decimal");
+    let recorded = payload("kalshi/rest_market_catalog.json");
+    let market = |strike_type: &str, field: &str| {
+        let mut market = recorded["markets"][0].clone();
+        let object = market.as_object_mut().unwrap();
+        for key in ["mve_selected_legs", "mve_collection_ticker", "floor_strike", "cap_strike", "custom_strike"] {
+            object.remove(key);
+        }
+        object.insert("ticker".into(), "KXTEST-26DEC14-T85".into());
+        object.insert("strike_type".into(), strike_type.into());
+        object.insert(field.into(), 85.into());
+        serde_json::json!({"markets": [market], "cursor": ""})
+    };
+    let cases = [
+        ("greater", "floor_strike", ["0", "0", "1"]),
+        ("greater_or_equal", "floor_strike", ["0", "1", "1"]),
+        ("less", "cap_strike", ["1", "0", "0"]),
+        ("less_or_equal", "cap_strike", ["1", "1", "0"]),
+    ];
+    for (strike_type, field, paid) in cases {
+        let mut view = View::new();
+        publish(&mut view, "kalshi");
+        ingest(&mut view, "kalshi", "rest/markets", &serde_json::to_vec(&market(strike_type, field)).unwrap());
+        let listing = view.resolved_listings().next().unwrap();
+        let (term, spec) = view.public_spec(&listing).unwrap().unwrap();
+        assert!(term.id == format!("kalshi.strike_{strike_type}"), "{strike_type} selected {}", term.id);
+        let award = spec.award(&listing).unwrap().unwrap();
+        assert!(matches!(&award.pays_on, view::terms::PaysOn::Determination(of) if *of == listing.agreement));
+        for (value, paid) in ["84.99", "85", "85.01"].into_iter().zip(paid) {
+            assert!(award.normal.amount(&q(value)) == q(paid), "{strike_type} at {value}");
+        }
+        assert!(award.upper == Some(exact::num::Q::one()));
+    }
+    for strike_type in ["between", "custom", "structured"] {
+        let mut view = View::new();
+        publish(&mut view, "kalshi");
+        ingest(&mut view, "kalshi", "rest/markets", &serde_json::to_vec(&market(strike_type, "floor_strike")).unwrap());
+        let listing = view.resolved_listings().next().unwrap();
+        let (term, spec) = view.public_spec(&listing).unwrap().unwrap();
+        assert!(term.id == "kalshi.binary_settlement", "{strike_type} selected {}", term.id);
+        assert!(spec.award(&listing).unwrap().is_none());
+    }
+}

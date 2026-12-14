@@ -245,6 +245,15 @@ fn citation(origin: &str, id: &str, c: &Value) -> Result<TermCitation, DecodeErr
 /// What a measured award pays on, as a declaration states it: the publisher's series, then each
 /// operator the governing text applies to it, in order, each with its parameters and the passages
 /// that state it (ukdah #2436; view::terms::ObservationTerm).
+/// What a measured award pays on, as a declaration states it: a published observation, or the
+/// name "determination" for the value the listing's venue determines for that listing.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum ObservedDecl {
+    Published(ObservationDecl),
+    Named(String),
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ObservationDecl {
@@ -381,8 +390,9 @@ fn measurement(origin: &str, v: &Value) -> Result<Box<view::terms::MeasurementRu
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Measurement {
-        observation: ObservationDecl,
-        unit_registry: String,
+        observation: ObservedDecl,
+        threshold: Value,
+        unit_registry: Option<String>,
         domain: String,
         scale: Value,
         below_slope: Value,
@@ -397,8 +407,19 @@ fn measurement(origin: &str, v: &Value) -> Result<Box<view::terms::MeasurementRu
 
     let invalid = || DecodeError::new(origin, "venue/terms", "invalid measured award");
     let m: Measurement = serde_json::from_value(v.clone()).map_err(|_| invalid())?;
-    let observation = observation(origin, &m.observation)?;
-    if [&m.unit_registry].iter().any(|s| {
+    // What the award pays on is stated either way, never left out: a published observation, or
+    // "determination", the value the listing's venue determines for that listing.
+    let observation = match &m.observation {
+        ObservedDecl::Published(stated) => Some(observation(origin, stated)?),
+        ObservedDecl::Named(name) if name == "determination" => None,
+        ObservedDecl::Named(_) => return Err(invalid()),
+    };
+    // The knot is the listing's own parameter, named the way an observation binding names one.
+    let threshold = match observation_bound(origin, &m.threshold)? {
+        view::terms::Bound::FromListing(parameter) => parameter,
+        view::terms::Bound::Value(_) => return Err(invalid()),
+    };
+    if m.unit_registry.as_ref().is_some_and(|s| {
         s.is_empty() || s.trim() != s.as_str() || s.chars().any(char::is_control)
     }) {
         return Err(invalid());
@@ -421,6 +442,7 @@ fn measurement(origin: &str, v: &Value) -> Result<Box<view::terms::MeasurementRu
     };
     Ok(Box::new(MeasurementRule {
         observation,
+        threshold,
         unit_registry: m.unit_registry,
         domain: match m.domain.as_str() {
             "rational" => exact::certificate::UnderlyingDomain::FullLine,

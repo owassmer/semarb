@@ -855,6 +855,362 @@
       }
     },
     {
+      "id": "kalshi.strike_greater",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "enum: [greater, greater_or_equal, less, less_or_equal, between, functional, custom, structured]",
+          "through": "Strike type defines how the market strike is defined and evaluated"
+        },
+        {
+          "doc_key": "kalshi_asyncapi",
+          "sha256": "0e23f347fb50a477a6a4efe8eeac8640caa8a02a89bc2a15f677b8c59647ba39",
+          "file": "sources/0e23f347fb50a477a6a4efe8eeac8640caa8a02a89bc2a15f677b8c59647ba39.yaml",
+          "from": "Determines how floor_strike / cap_strike are interpreted",
+          "through": "\"less\" uses cap_strike only)"
+        },
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "Minimum expiration value that leads to a YES settlement",
+          "through": "Minimum expiration value that leads to a YES settlement"
+        },
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "The value that was considered for the settlement",
+          "through": "The value that was considered for the settlement"
+        },
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "The total value of a single contract at settlement in dollars",
+          "through": "The total value of a single contract at settlement in dollars"
+        },
+        {
+          "doc_key": "kalshi_orderbook_responses",
+          "sha256": "3ef4166376ab50cbefc3ae0680fff07a2c53ee69297c7b1bb16c5ab223188342",
+          "file": "sources/3ef4166376ab50cbefc3ae0680fff07a2c53ee69297c7b1bb16c5ab223188342.md",
+          "from": "Since binary markets must sum to",
+          "through": "these relationships always hold:"
+        }
+      ],
+      "why": "A binary market whose strike_type is greater pays one dollar when the value Kalshi considered for its settlement (expiration_value) is strictly above the floor strike, nothing at or below it. The Market schema's strike types name the comparison (greater, listed beside greater_or_equal, compares strictly), the market lifecycle channel states which strike each type reads, and the floor_strike field is the expiration value bound to the YES settlement. The term names no published series: which markets settle on one value is the reader's finding. At a value exactly on the strike, the field's description reads inclusive where the type's name may not; every recorded settlement on the strike is checked against this rule, and a series that paid against it is refused.",
+      "scope": {
+        "role": null,
+        "when": [
+          {
+            "term": "market type",
+            "in": [
+              "binary"
+            ]
+          },
+          {
+            "term": "strike type",
+            "in": [
+              "greater"
+            ]
+          }
+        ]
+      },
+      "rule": {
+        "kind": "contract_spec",
+        "is_binary": true,
+        "full_payout": "1",
+        "contract_size": "1",
+        "short_unbounded": false,
+        "admits_sell": true,
+        "settlement_currency": "USD",
+        "measured": {
+          "observation": "determination",
+          "threshold": {
+            "from_listing": "floor strike"
+          },
+          "domain": "rational",
+          "scale": "1",
+          "below_slope": "0",
+          "below": "0",
+          "at": "0",
+          "above": "1",
+          "above_slope": "0"
+        }
+      }
+    },
+    {
+      "id": "kalshi.strike_greater_or_equal",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "enum: [greater, greater_or_equal, less, less_or_equal, between, functional, custom, structured]",
+          "through": "Strike type defines how the market strike is defined and evaluated"
+        },
+        {
+          "doc_key": "kalshi_asyncapi",
+          "sha256": "0e23f347fb50a477a6a4efe8eeac8640caa8a02a89bc2a15f677b8c59647ba39",
+          "file": "sources/0e23f347fb50a477a6a4efe8eeac8640caa8a02a89bc2a15f677b8c59647ba39.yaml",
+          "from": "Determines how floor_strike / cap_strike are interpreted",
+          "through": "\"less\" uses cap_strike only)"
+        },
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "Minimum expiration value that leads to a YES settlement",
+          "through": "Minimum expiration value that leads to a YES settlement"
+        },
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "The value that was considered for the settlement",
+          "through": "The value that was considered for the settlement"
+        },
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "The total value of a single contract at settlement in dollars",
+          "through": "The total value of a single contract at settlement in dollars"
+        },
+        {
+          "doc_key": "kalshi_orderbook_responses",
+          "sha256": "3ef4166376ab50cbefc3ae0680fff07a2c53ee69297c7b1bb16c5ab223188342",
+          "file": "sources/3ef4166376ab50cbefc3ae0680fff07a2c53ee69297c7b1bb16c5ab223188342.md",
+          "from": "Since binary markets must sum to",
+          "through": "these relationships always hold:"
+        }
+      ],
+      "why": "A binary market whose strike_type is greater_or_equal pays one dollar when the value Kalshi considered for its settlement (expiration_value) is at or above the floor strike, nothing below it. The Market schema's strike types name the comparison (greater_or_equal includes the strike), the market lifecycle channel states which strike each type reads, and the floor_strike field is the expiration value bound to the YES settlement. The term names no published series: which markets settle on one value is the reader's finding. At a value exactly on the strike, the field's description reads inclusive where the type's name may not; every recorded settlement on the strike is checked against this rule, and a series that paid against it is refused.",
+      "scope": {
+        "role": null,
+        "when": [
+          {
+            "term": "market type",
+            "in": [
+              "binary"
+            ]
+          },
+          {
+            "term": "strike type",
+            "in": [
+              "greater_or_equal"
+            ]
+          }
+        ]
+      },
+      "rule": {
+        "kind": "contract_spec",
+        "is_binary": true,
+        "full_payout": "1",
+        "contract_size": "1",
+        "short_unbounded": false,
+        "admits_sell": true,
+        "settlement_currency": "USD",
+        "measured": {
+          "observation": "determination",
+          "threshold": {
+            "from_listing": "floor strike"
+          },
+          "domain": "rational",
+          "scale": "1",
+          "below_slope": "0",
+          "below": "0",
+          "at": "1",
+          "above": "1",
+          "above_slope": "0"
+        }
+      }
+    },
+    {
+      "id": "kalshi.strike_less",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "enum: [greater, greater_or_equal, less, less_or_equal, between, functional, custom, structured]",
+          "through": "Strike type defines how the market strike is defined and evaluated"
+        },
+        {
+          "doc_key": "kalshi_asyncapi",
+          "sha256": "0e23f347fb50a477a6a4efe8eeac8640caa8a02a89bc2a15f677b8c59647ba39",
+          "file": "sources/0e23f347fb50a477a6a4efe8eeac8640caa8a02a89bc2a15f677b8c59647ba39.yaml",
+          "from": "Determines how floor_strike / cap_strike are interpreted",
+          "through": "\"less\" uses cap_strike only)"
+        },
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "Maximum expiration value that leads to a YES settlement",
+          "through": "Maximum expiration value that leads to a YES settlement"
+        },
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "The value that was considered for the settlement",
+          "through": "The value that was considered for the settlement"
+        },
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "The total value of a single contract at settlement in dollars",
+          "through": "The total value of a single contract at settlement in dollars"
+        },
+        {
+          "doc_key": "kalshi_orderbook_responses",
+          "sha256": "3ef4166376ab50cbefc3ae0680fff07a2c53ee69297c7b1bb16c5ab223188342",
+          "file": "sources/3ef4166376ab50cbefc3ae0680fff07a2c53ee69297c7b1bb16c5ab223188342.md",
+          "from": "Since binary markets must sum to",
+          "through": "these relationships always hold:"
+        }
+      ],
+      "why": "A binary market whose strike_type is less pays one dollar when the value Kalshi considered for its settlement (expiration_value) is strictly below the cap strike, nothing at or above it. The Market schema's strike types name the comparison (less, listed beside less_or_equal, compares strictly), the market lifecycle channel states which strike each type reads, and the cap_strike field is the expiration value bound to the YES settlement. The term names no published series: which markets settle on one value is the reader's finding. At a value exactly on the strike, the field's description reads inclusive where the type's name may not; every recorded settlement on the strike is checked against this rule, and a series that paid against it is refused.",
+      "scope": {
+        "role": null,
+        "when": [
+          {
+            "term": "market type",
+            "in": [
+              "binary"
+            ]
+          },
+          {
+            "term": "strike type",
+            "in": [
+              "less"
+            ]
+          }
+        ]
+      },
+      "rule": {
+        "kind": "contract_spec",
+        "is_binary": true,
+        "full_payout": "1",
+        "contract_size": "1",
+        "short_unbounded": false,
+        "admits_sell": true,
+        "settlement_currency": "USD",
+        "measured": {
+          "observation": "determination",
+          "threshold": {
+            "from_listing": "cap strike"
+          },
+          "domain": "rational",
+          "scale": "1",
+          "below_slope": "0",
+          "below": "1",
+          "at": "0",
+          "above": "0",
+          "above_slope": "0"
+        }
+      }
+    },
+    {
+      "id": "kalshi.strike_less_or_equal",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "enum: [greater, greater_or_equal, less, less_or_equal, between, functional, custom, structured]",
+          "through": "Strike type defines how the market strike is defined and evaluated"
+        },
+        {
+          "doc_key": "kalshi_asyncapi",
+          "sha256": "0e23f347fb50a477a6a4efe8eeac8640caa8a02a89bc2a15f677b8c59647ba39",
+          "file": "sources/0e23f347fb50a477a6a4efe8eeac8640caa8a02a89bc2a15f677b8c59647ba39.yaml",
+          "from": "Determines how floor_strike / cap_strike are interpreted",
+          "through": "\"less\" uses cap_strike only)"
+        },
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "Maximum expiration value that leads to a YES settlement",
+          "through": "Maximum expiration value that leads to a YES settlement"
+        },
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "The value that was considered for the settlement",
+          "through": "The value that was considered for the settlement"
+        },
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "The total value of a single contract at settlement in dollars",
+          "through": "The total value of a single contract at settlement in dollars"
+        },
+        {
+          "doc_key": "kalshi_orderbook_responses",
+          "sha256": "3ef4166376ab50cbefc3ae0680fff07a2c53ee69297c7b1bb16c5ab223188342",
+          "file": "sources/3ef4166376ab50cbefc3ae0680fff07a2c53ee69297c7b1bb16c5ab223188342.md",
+          "from": "Since binary markets must sum to",
+          "through": "these relationships always hold:"
+        }
+      ],
+      "why": "A binary market whose strike_type is less_or_equal pays one dollar when the value Kalshi considered for its settlement (expiration_value) is at or below the cap strike, nothing above it. The Market schema's strike types name the comparison (less_or_equal includes the strike), the market lifecycle channel states which strike each type reads, and the cap_strike field is the expiration value bound to the YES settlement. The term names no published series: which markets settle on one value is the reader's finding. At a value exactly on the strike, the field's description reads inclusive where the type's name may not; every recorded settlement on the strike is checked against this rule, and a series that paid against it is refused.",
+      "scope": {
+        "role": null,
+        "when": [
+          {
+            "term": "market type",
+            "in": [
+              "binary"
+            ]
+          },
+          {
+            "term": "strike type",
+            "in": [
+              "less_or_equal"
+            ]
+          }
+        ]
+      },
+      "rule": {
+        "kind": "contract_spec",
+        "is_binary": true,
+        "full_payout": "1",
+        "contract_size": "1",
+        "short_unbounded": false,
+        "admits_sell": true,
+        "settlement_currency": "USD",
+        "measured": {
+          "observation": "determination",
+          "threshold": {
+            "from_listing": "cap strike"
+          },
+          "domain": "rational",
+          "scale": "1",
+          "below_slope": "0",
+          "below": "1",
+          "at": "1",
+          "above": "0",
+          "above_slope": "0"
+        }
+      }
+    },
+    {
       "id": "kalshi.order_endpoints",
       "effective_from": null,
       "effective_until": null,

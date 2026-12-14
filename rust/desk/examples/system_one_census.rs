@@ -100,7 +100,7 @@ fn main() -> Result<(), String> {
             continue;
         };
         let (Ok(program), Ok(venue)) = (
-            law.measured(exact::schema::Side::Buy, &exact::num::Q::one(), &measured.fixing, &stated),
+            law.measured(exact::schema::Side::Buy, &exact::num::Q::one(), &measured.pays_on, &stated),
             law.observed(fix, exact::schema::Side::Buy, &exact::num::Q::one()),
         ) else {
             *declared.entry("not evaluable".into()).or_default() += 1;

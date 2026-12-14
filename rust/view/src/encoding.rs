@@ -1186,7 +1186,7 @@ choice!(RebateTiming {
     1 => AtFill,
 });
 record!(ExchangeRule { base, fee, quote_increment });
-record!(MeasurementRule { observation, unit_registry, domain, scale, shape, payment_business_days, delayed, determination });
+record!(MeasurementRule { observation, threshold, unit_registry, domain, scale, shape, payment_business_days, delayed, determination });
 record!(ObservationTerm { series, provenance, operators });
 record!(PublishedSeries { publisher, id });
 record!(DeclaredOperator { op, params, provenance });

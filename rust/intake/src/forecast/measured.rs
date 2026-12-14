@@ -249,7 +249,7 @@ pub fn project(
     let mut basis = None;
     for (index, listing) in listings.iter().enumerate() {
         let (column, award, unit) = declaration(view, listing, index)?;
-        let key = (award.fixing, award.domain);
+        let key = (award.pays_on, award.domain);
         if basis.get_or_insert_with(|| key.clone()) != &key {
             return Err("claims do not share a settlement variable".into());
         }

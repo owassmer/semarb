@@ -6237,10 +6237,17 @@ impl View {
                 None => return Err("missing_listing_terms"),
             },
         };
-        if c_spec.measured.is_some() || c_spec.exchange.is_some() {
-            self.check_contract_listing(listing)?;
-        }
-        let measured = c_spec.award(listing)?;
+        // A binary is funded and paid by its complement at its full payout, so its orders never
+        // wait on its program: the measured award a term may declare for it is the reader's and
+        // the forecaster's, bound where they compile it. Every other award funds the order here.
+        let measured = if c_spec.is_binary {
+            None
+        } else {
+            if c_spec.measured.is_some() || c_spec.exchange.is_some() {
+                self.check_contract_listing(listing)?;
+            }
+            c_spec.award(listing)?
+        };
         let stated = find_scalar(b"full_payout")
             .or_else(|| find_scalar(b"notional value"))
             .or_else(|| find_scalar(b"payout_scale"));

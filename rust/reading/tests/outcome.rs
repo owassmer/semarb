@@ -222,9 +222,13 @@ fn option_report_and_multiplier_belong_to_the_same_declared_series() -> Result<(
         let law = c.compile(&view, &listing)?;
         let m = law.measurement().ok_or("no measurement")?;
         let x = &m.normal.piece.start_knot;
-        let amount = |z: &Q| law.measured(Side::Buy, &q("2"), &m.fixing, z);
-        let mut foreign = m.fixing.clone();
+        let view::terms::PaysOn::Observation(fixing) = &m.pays_on else {
+            return Err("an IBKR measured term names its published observation".into());
+        };
+        let amount = |z: &Q| law.measured(Side::Buy, &q("2"), &m.pays_on, z);
+        let mut foreign = fixing.clone();
         foreign.series.id.push('!');
+        let foreign = view::terms::PaysOn::Observation(foreign);
         assert!(law.measured(Side::Buy, &Q::one(), &foreign, x).is_err());
         if row["event"] == true {
             assert!(amount(x)? == q("2"));
