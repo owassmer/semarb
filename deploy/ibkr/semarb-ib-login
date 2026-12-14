@@ -1,0 +1,28 @@
+#!/usr/bin/env python3
+"""Write the IBKR login IB Gateway's IBC uses on this host into /etc/semarb/ibc/config.ini.
+
+Prompts for the username and the password with echo off; neither is passed on a command line,
+kept in shell history, or written anywhere but that file (0600, owned by the ibgateway user).
+Run as root: sudo semarb-ib-login"""
+import getpass, os, pwd, re, sys, tempfile
+
+PATH = "/etc/semarb/ibc/config.ini"
+if os.geteuid() != 0:
+    sys.exit("run as root: sudo semarb-ib-login")
+user = input("IBKR username: ").strip()
+password = getpass.getpass("IBKR password (not shown): ")
+if not user or not password or "\n" in user + password:
+    sys.exit("nothing written: an empty or multi-line value")
+text = open(PATH, encoding="utf-8").read()
+for key, value in (("IbLoginId", user), ("IbPassword", password)):
+    text, n = re.subn(rf"(?m)^{key}=.*$", lambda _m: f"{key}={value}", text)
+    if n != 1:
+        sys.exit(f"nothing written: {key}= is not on exactly one line of {PATH}")
+gw = pwd.getpwnam("ibgateway")
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(PATH))
+with os.fdopen(fd, "w", encoding="utf-8") as out:
+    out.write(text)
+os.chown(tmp, gw.pw_uid, gw.pw_gid)
+os.chmod(tmp, 0o600)
+os.replace(tmp, PATH)
+print(f"written to {PATH} (0600, ibgateway). The gateway reads it at its next full login; when IBKR texts the code, sudo semarb-ib-code NNNNNN")

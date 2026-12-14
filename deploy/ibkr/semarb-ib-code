@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+"""Type IBKR's SMS authentication code into IB Gateway's login dialog: sudo semarb-ib-code NNNNNN
+
+IBC logs in by itself but cannot read a text message. When a login asks for the code (after a
+reboot, a gateway crash, a competing login, or the weekly re-authentication after IBKR's Sunday
+01:00 ET reset), Owen texts it and this types it. It finds the "Enter SMS Authentication Code"
+dialog on the gateway's display (:41), raises it, clicks its field, types the code, presses OK,
+and waits for IBC to log the login complete. The display runs no window manager, so a keystroke
+reaches the field only after a click on it (the 18:22Z code on 14 Dec went in mangled without
+one). A code times out about 3 minutes after IBKR sends it; the gateway then exits and is
+started again by hand (sudo systemctl start semarb-ibgateway), which sends a new code."""
+import re
+import subprocess
+import sys
+import time
+
+DISPLAY = ":41"
+UNIT = "semarb-ibgateway"
+TITLE = "Enter SMS Authentication Code"
+# The dialog as IB Gateway 10.53 draws it, and its field and OK button inside it, measured on the
+# logins of 14 Dec 18:25, 18:37 and 19:04Z.
+SIZE = (482, 226)
+FIELD = (241, 42)
+OK = (199, 167)
+
+
+def xdotool(*args: str) -> str:
+    return subprocess.run(
+        ["runuser", "-u", "ibgateway", "--", "env", f"DISPLAY={DISPLAY}", "xdotool", *args],
+        check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    ).stdout
+
+
+def gateway_log(since: str) -> str:
+    return subprocess.run(
+        ["journalctl", "-u", UNIT, "--since", since, "--no-pager", "-o", "cat"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+    ).stdout
+
+
+def main() -> int:
+    if len(sys.argv) != 2 or not re.fullmatch(r"[0-9]{4,8}", sys.argv[1]):
+        print("usage: sudo semarb-ib-code NNNNNN  (the code IBKR texted, digits only)", file=sys.stderr)
+        return 2
+    code = sys.argv[1]
+    found = subprocess.run(
+        ["runuser", "-u", "ibgateway", "--", "env", f"DISPLAY={DISPLAY}", "xdotool", "search", "--onlyvisible", "--name", f"^{TITLE}$"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+    ).stdout.split()
+    if not found:
+        recent = [l for l in gateway_log("-15 min").splitlines() if "Focused" not in l and "Activated" not in l and "Lost focus" not in l and "Deactivated" not in l]
+        print("no SMS code dialog is open, so nothing was typed. The gateway's last lines:", file=sys.stderr)
+        print("\n".join(recent[-8:]) or "(none in the last 15 minutes)", file=sys.stderr)
+        return 1
+    window = found[0]
+    geometry = dict(line.split("=", 1) for line in xdotool("getwindowgeometry", "--shell", window).split())
+    x, y, w, h = (int(geometry[k]) for k in ("X", "Y", "WIDTH", "HEIGHT"))
+    if (w, h) != SIZE:
+        print(f"the dialog is {w}x{h}, not the {SIZE[0]}x{SIZE[1]} this was measured on, so nothing was typed;"
+              " a gateway upgrade changed it, and FIELD and OK need measuring again", file=sys.stderr)
+        return 1
+    started = time.strftime("%Y-%m-%d %H:%M:%S")
+    xdotool("windowraise", window)
+    time.sleep(0.4)
+    xdotool("mousemove", str(x + FIELD[0]), str(y + FIELD[1]), "click", "1")
+    time.sleep(0.4)
+    xdotool("key", "ctrl+a", "BackSpace")
+    xdotool("type", "--delay", "120", code)
+    time.sleep(0.4)
+    xdotool("mousemove", str(x + OK[0]), str(y + OK[1]), "click", "1")
+    for _ in range(40):
+        time.sleep(1)
+        log = gateway_log(started)
+        if "Login has completed" in log:
+            print("logged in: IBC reports the login complete. capture's brokerage worker reconnects by itself.")
+            return 0
+        if "Second Factor Authentication" in log and "fail" in log.lower():
+            break
+    print("no completed login within 40 s; the gateway's lines since the code went in:", file=sys.stderr)
+    print("\n".join(l for l in gateway_log(started).splitlines() if "Focused" not in l)[-2000:], file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

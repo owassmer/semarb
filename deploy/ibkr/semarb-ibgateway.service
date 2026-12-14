@@ -1,0 +1,23 @@
+[Unit]
+Description=IB Gateway 10.53 under IBC 3.24.2, API on 127.0.0.1:4001 (semarb)
+Requires=semarb-ibgateway-display.service
+After=semarb-ibgateway-display.service network-online.target
+Wants=network-online.target
+
+[Service]
+User=ibgateway
+WorkingDirectory=/opt/ibgateway
+# AutoRestartTime in /etc/semarb/ibc/config.ini is read in this zone: 11:45 PM New York.
+Environment=DISPLAY=:41 TZ=America/New_York
+ExecStart=/opt/ibc/scripts/ibcstart.sh 1053 --gateway --mode=live --tws-path=/opt/ibgateway/Jts --tws-settings-path=/opt/ibgateway/Jts --ibc-path=/opt/ibc --ibc-ini=/etc/semarb/ibc/config.ini --on2fatimeout=exit
+# Every start outside the gateway's own daily auto-restart is a full login with a second
+# factor, so systemd does not restart it by itself: a failed login must not send codes to the
+# phone in a loop.
+Restart=no
+TimeoutStopSec=60
+# Losing it ends the IBKR session, and a new session needs Owen's SMS code: the kernel takes
+# every process the desk can restart before it.
+OOMScoreAdjust=-900
+
+[Install]
+WantedBy=multi-user.target

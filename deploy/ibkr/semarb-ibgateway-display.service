@@ -1,0 +1,11 @@
+[Unit]
+Description=Virtual display :41 for IB Gateway (semarb)
+
+[Service]
+User=ibgateway
+ExecStart=/usr/bin/Xvfb :41 -screen 0 1280x1024x24 -nolisten tcp
+Restart=always
+RestartSec=5
+# Losing it ends the IBKR session, and a new session needs Owen's SMS code: the kernel takes
+# every process the desk can restart before it.
+OOMScoreAdjust=-900
