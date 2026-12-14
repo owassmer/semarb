@@ -1562,7 +1562,7 @@ fn recall_census(history: &History) -> Result<serde_json::Value, String> {
 /// A declaration this build cannot read stops the run, with its reason. Every label of its origin
 /// is priced on the venue's terms the declaration states, so a run past it would write nothing
 /// for that origin while appearing to run (`codec::superseded`: a recorded declaration reads
-/// through its recorder's row, or is refused here, by name).
+/// from the grammar it states, or is refused here, by name).
 pub(super) fn unreadable_declaration(
     cut: u64,
     channel: &str,

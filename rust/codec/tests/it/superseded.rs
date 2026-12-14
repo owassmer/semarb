@@ -1,21 +1,76 @@
-//! Declarations recorded by earlier releases, read in this build's grammar (`codec::superseded`):
-//! IBKR's source declaration as release 64fc5d55 compiled it in and recorded it (tape 0436Z; its
-//! measured awards name their series in words), and as release b8c89f05 did (tape 0536Z; its
-//! awards state observations and no threshold). Each fixture is that release's
-//! `rows/sources/ibkr.json`, the bytes it recorded.
+//! Declarations recorded by earlier releases, read in this build's grammar (`codec::superseded`).
+//! Each fixture is a release's `rows/sources` file, the bytes its recorder wrote, and none states
+//! its grammar, as no declaration did before declarations stated theirs: IBKR's as release
+//! 64fc5d55 recorded it (tape 0436Z; its measured awards name their series in words), IBKR's as
+//! b8c89f05 did (tape 0536Z; its awards state observations and no threshold), every
+//! socket-bearing source as 23b3c437 did (tape 1557Z; each subscription an envelope grammar), and
+//! every source with a history declaration as 29cd6034 did (the custody write-ahead release; its
+//! history names `required_streams` and `stamp_genesis`). One fixture for each grammar a recorder
+//! wrote before this build's.
 
-use codec::superseded::{change, read_now};
+use std::path::{Path, PathBuf};
+
+use codec::superseded::{change, read_recorded, stated, CHANGES, STATEMENT};
 use codec::terms::decode_venue_terms;
-use codec::Codecs;
+use codec::{declared, Codecs, SessionDecoder, DECLARATIONS};
 use serde_json::{json, Value};
 
 fn fixture(name: &str) -> Vec<u8> {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
         .join("fixtures")
         .join("declarations")
         .join(name);
     std::fs::read(&path).expect("the recorded declaration is read")
+}
+
+/// This build's checked-in declarations (`rows/sources`), each path with its bytes.
+fn todays() -> Vec<(PathBuf, Vec<u8>)> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/sources");
+    let mut out: Vec<(PathBuf, Vec<u8>)> = std::fs::read_dir(&dir)
+        .expect("rows/sources")
+        .map(|entry| entry.expect("an entry").path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "json"))
+        .map(|path| {
+            let bytes = std::fs::read(&path).expect("a checked-in declaration");
+            (path, bytes)
+        })
+        .collect();
+    out.sort();
+    assert!(!out.is_empty());
+    out
+}
+
+/// Every declaration a recorder wrote before this build's grammar, with how many of the changes
+/// of [`CHANGES`] its grammar carried.
+fn recorded() -> Vec<(String, usize)> {
+    let mut out = vec![("ibkr_64fc5d55.json".to_owned(), 0), ("ibkr_b8c89f05.json".to_owned(), 1)];
+    for origin in ["kalshi", "kalshi-margin", "polymarket-us", "coinbase", "deribit", "okx", "polymarket-intl"] {
+        out.push((format!("23b3c437/{origin}.json"), 2));
+    }
+    for origin in ["coinbase", "ibkr", "kalshi", "polymarket-intl", "polymarket-us"] {
+        out.push((format!("29cd6034/{origin}.json"), 3));
+    }
+    out
+}
+
+/// `declaration`, stating the grammar of a build that carried the first `carried` changes.
+fn stating(declaration: &[u8], carried: usize) -> Vec<u8> {
+    let mut doc: Value = serde_json::from_slice(declaration).expect("a declaration is JSON");
+    let names: Vec<Value> = CHANGES
+        .iter()
+        .take(carried)
+        .map(|change| Value::String(change.commit.to_owned()))
+        .collect();
+    doc.as_object_mut()
+        .expect("a declaration is an object")
+        .insert(STATEMENT.to_owned(), Value::Array(names));
+    serde_json::to_vec(&doc).expect("JSON")
+}
+
+/// A declaration as JSON, whatever order its members were written in.
+fn json_of(bytes: &[u8]) -> Value {
+    serde_json::from_slice(bytes).expect("JSON")
 }
 
 /// The measured awards a declaration's terms state.
@@ -45,12 +100,9 @@ fn this_build_refuses_both_recorded_declarations_as_they_are() {
 fn a_declaration_from_before_the_observation_form_reads_without_its_measured_rules() {
     let recorded = fixture("ibkr_64fc5d55.json");
     assert_eq!(measured(&recorded).len(), 4);
-    let now = read_now(&recorded, change("46ce4c2b").expect("a stated change"))
-        .expect("the declaration reads now");
+    let now = read_recorded(&recorded).expect("the declaration reads now");
     assert!(measured(&now).is_empty());
-    assert!(!decode_venue_terms(&now)
-        .expect("every term reads")
-        .is_empty());
+    assert!(!decode_venue_terms(&now).expect("every term reads").is_empty());
     binds_tws(&now);
 }
 
@@ -58,93 +110,118 @@ fn a_declaration_from_before_the_observation_form_reads_without_its_measured_rul
 fn a_declaration_from_before_the_named_threshold_binds_its_knot_at_the_strike() {
     let recorded = fixture("ibkr_b8c89f05.json");
     assert_eq!(measured(&recorded).len(), 4);
-    let now = read_now(&recorded, change("b569f5ff").expect("a stated change"))
-        .expect("the declaration reads now");
+    let now = read_recorded(&recorded).expect("the declaration reads now");
     let awards = measured(&now);
     assert_eq!(awards.len(), 4);
     for award in &awards {
         assert_eq!(award["threshold"], json!({ "from_listing": "strike" }));
     }
-    assert!(!decode_venue_terms(&now)
-        .expect("every term reads")
-        .is_empty());
+    assert!(!decode_venue_terms(&now).expect("every term reads").is_empty());
     binds_tws(&now);
 }
 
+/// A declaration that states no grammar is read through every change. Each change made before
+/// declarations stated their grammar reads one already in its later form as it is, so on the
+/// declaration every earlier grammar recorded, reading through every change is reading through
+/// the changes from its own grammar on, member for member, and it reads in this build's grammar.
+/// Today's declarations, in this build's grammar, every change reads as they are.
 #[test]
-fn a_later_change_alone_does_not_read_an_earlier_form() {
-    let recorded = fixture("ibkr_64fc5d55.json");
-    let now = read_now(&recorded, change("b569f5ff").expect("a stated change"))
-        .expect("the declaration reads now");
-    assert!(decode_venue_terms(&now).is_err());
-}
-
-fn digest(hex: &str) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    for (byte, pair) in out.iter_mut().zip(hex.as_bytes().chunks(2)) {
-        *byte = u8::from_str_radix(std::str::from_utf8(pair).expect("hex"), 16).expect("hex");
+fn every_change_reads_a_declaration_of_a_later_grammar_as_it_is() {
+    for (name, carried) in recorded() {
+        let bytes = fixture(&name);
+        let through_every = read_recorded(&bytes).expect("it reads through every change");
+        let from_its_own = read_recorded(&stating(&bytes, carried)).expect("it reads from its grammar");
+        assert_eq!(json_of(&through_every), json_of(&from_its_own), "{name}");
+        if let Err(why) = decode_venue_terms(&through_every) {
+            panic!("{name}: its terms do not read now: {}", why.detail);
+        }
+        if let Err(why) = Codecs::default().declare(&through_every) {
+            panic!("{name}: its readers do not bind now: {}", why.detail);
+        }
     }
-    out
-}
-
-#[test]
-fn the_recorders_rows_name_the_grammar_each_binary_wrote_its_declarations_in() {
-    // tape-20261214T0436Z's recorder, capture built at 64fc5d55.
-    let before_observations =
-        digest("ad331282c609b7f884c50aa45a88312356dfde9ed61b0b7d5e9a134e77f1b0f0");
-    // tape-20261214T0536Z's and 0615Z's recorder, capture built at b8c89f05.
-    let before_thresholds =
-        digest("169e1f77a753e55e024b78b59bc4b74f90aba81d0a18ad0de48a9222be3bfa9d");
-    assert_eq!(
-        Codecs::declarations_as_of(&before_observations).expect("the rows parse"),
-        change("46ce4c2b")
-    );
-    assert_eq!(
-        Codecs::declarations_as_of(&before_thresholds).expect("the rows parse"),
-        change("b569f5ff")
-    );
-    // The operating tape's recorder from seq 140,597, which no CI build matches.
-    let operating =
-        digest("81448dff48561d3ede676858e5c67de173c408d435d9249e393cac4ee277e129");
-    assert_eq!(
-        Codecs::declarations_as_of(&operating).expect("the rows parse"),
-        change("46ce4c2b")
-    );
-    // tape-20261214T1557Z's recorder, capture built at 23b3c437.
-    let before_declared_subscriptions =
-        digest("0e0e9ec9d63fb4c7d06b0af176b6b72901d99bcc5ba3683d4ca9a746151ee763");
-    assert_eq!(
-        Codecs::declarations_as_of(&before_declared_subscriptions).expect("the rows parse"),
-        change("ws-subscribe-declared")
-    );
-    // Release 9a0a3dcb's recorder, the last capture built before the declared subscribe messages.
-    let last_before_declared_subscriptions = digest("b57f9a1549c5c3f0dbd05ac9dda9a9050cbfdb148354fb05aced4e771e04bfcd");
-    assert_eq!(
-        Codecs::declarations_as_of(&last_before_declared_subscriptions).expect("the rows parse"),
-        change("ws-subscribe-declared")
-    );
-    // Release daf22f25's recorder (tape-20261214T1737Z) and release 29cd6034's recorder:
-    // declared subscribe messages, before history-streams.
-    for hex in [
-        "fc5cd99d60c52421e8c0e3b9454385237efc1622b053141b4130df14aa942f80",
-        "8387fd2011b1d5e5938627cd35f2c1a514e7303273823af298fa42abfd68c5a3",
-    ] {
-        let before_history_streams = digest(hex);
-        assert_eq!(
-            Codecs::declarations_as_of(&before_history_streams).expect("the rows parse"),
-            change("history-streams")
-        );
+    for (path, bytes) in todays() {
+        let now = read_recorded(&bytes).expect("today's declaration reads");
+        assert_eq!(json_of(&now), json_of(&bytes), "{}", path.display());
     }
-    assert_eq!(
-        Codecs::declarations_as_of(&[7u8; 32]).expect("the rows parse"),
-        None
-    );
 }
 
+/// A declaration that states its grammar is read through the changes that grammar does not
+/// carry, and no other. Today's, stated, reads as it is; b8c89f05's IBKR declaration stated as
+/// b8c89f05 wrote it binds its knots at the strike; stated as if it carried the named threshold, it
+/// is read without that change, and its awards with no threshold do not read.
 #[test]
-fn a_change_no_history_states_is_none() {
+fn a_declaration_is_read_through_the_changes_its_grammar_does_not_carry() {
+    for (path, bytes) in todays() {
+        let now = read_recorded(&stated(&bytes).expect("stated")).expect("it reads");
+        assert_eq!(json_of(&now), json_of(&bytes), "{}", path.display());
+    }
+    let recorded = fixture("ibkr_b8c89f05.json");
+    let as_written = read_recorded(&stating(&recorded, 1)).expect("it reads");
+    for award in measured(&as_written) {
+        assert_eq!(award["threshold"], json!({ "from_listing": "strike" }));
+    }
+    let misstated = read_recorded(&stating(&recorded, 2)).expect("it parses");
+    assert!(measured(&misstated).iter().all(|award| award.get("threshold").is_none()));
+    assert!(decode_venue_terms(&misstated).is_err());
+}
+
+/// A declaration whose statement names a change this build does not state was written in a later
+/// grammar than this build's, and is refused by that change; a statement that is no list of
+/// changes is refused. Neither is read, so neither is public.
+#[test]
+fn a_declaration_in_a_later_grammar_is_refused_by_the_change_it_names() {
+    let (_, today) = todays().into_iter().next().expect("a declaration");
+    let mut later = json_of(&stated(&today).expect("stated"));
+    later[STATEMENT]
+        .as_array_mut()
+        .expect("a list of changes")
+        .push(Value::String("a-later-change".to_owned()));
+    let later = serde_json::to_vec(&later).expect("JSON");
+    let refusal = read_recorded(&later).expect_err("a later grammar");
+    assert_eq!(
+        refusal.detail,
+        "written in a later declaration grammar than this build's: change a-later-change"
+    );
+    let (_, public) = SessionDecoder::new()
+        .statement("kalshi", DECLARATIONS, 200, &later)
+        .expect("stated");
+    assert!(!public);
+    let mut garbled = json_of(&today);
+    garbled[STATEMENT] = json!("history-streams");
+    assert!(read_recorded(&serde_json::to_vec(&garbled).expect("JSON")).is_err());
     assert_eq!(change("00000000"), None);
-    assert!(read_now(b"{}", codec::superseded::CHANGES.len() + 1).is_err());
+}
+
+/// Every writer of this build states its grammar: the source bundle a recorder records, and the
+/// declaration a tool records for an origin's readers. Each, read back, binds what it declares.
+#[test]
+fn every_writer_of_this_build_states_its_grammar() {
+    let names: Vec<Value> = CHANGES
+        .iter()
+        .map(|change| Value::String(change.commit.to_owned()))
+        .collect();
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/sources");
+    let bundle = codec::provenance::load_scoped_bundle(&dir, |_| false).expect("the public bundle");
+    let mut declarations = 0;
+    for frame in bundle.frames.iter().filter(|frame| frame.channel == DECLARATIONS) {
+        declarations += 1;
+        assert_eq!(json_of(&frame.payload)[STATEMENT], Value::Array(names.clone()), "{}", frame.origin);
+        let mut session = SessionDecoder::new();
+        if let Err(why) = session.decode_inbound(&frame.origin, DECLARATIONS, "", 0, &frame.payload) {
+            panic!("{}: its declaration does not read back: {}", frame.origin, why.detail);
+        }
+    }
+    assert!(declarations > 1);
+    let kalshi = declared()
+        .expect("this build's declarations")
+        .declaration("kalshi")
+        .expect("kalshi is bound");
+    assert_eq!(json_of(&kalshi)[STATEMENT], Value::Array(names));
+    let mut session = SessionDecoder::new();
+    session
+        .decode_inbound("kalshi", DECLARATIONS, "", 0, &kalshi)
+        .expect("its readers bind");
+    assert!(session.codecs().reader("kalshi", "rest/markets").is_ok());
 }
 
 /// The feed manifest a declaration states, as this build's grammar reads it.
@@ -171,12 +248,11 @@ fn ws_streams(declaration: &[u8]) -> Vec<view::WsStreamSpec> {
 /// grammars read as the messages capture wrote from them.
 #[test]
 fn a_subscription_declared_as_an_envelope_grammar_reads_as_its_messages() {
-    let first = change("ws-subscribe-declared").expect("a stated change");
     for origin in ["kalshi", "kalshi-margin", "polymarket-us", "coinbase", "deribit", "okx", "polymarket-intl"] {
         let recorded = fixture(&format!("23b3c437/{origin}.json"));
         assert!(decode_venue_terms(&recorded).is_err(), "{origin}: this build's grammar has no envelope grammars");
-        let now = ws_streams(&read_now(&recorded, first).expect("the declaration reads now"));
-        let today = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../rows/sources/{origin}.json"));
+        let now = ws_streams(&read_recorded(&recorded).expect("the declaration reads now"));
+        let today = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../rows/sources/{origin}.json"));
         let today = ws_streams(&std::fs::read(today).expect("today's declaration"));
         assert!(!now.is_empty(), "{origin} declares sockets");
         assert_eq!(now.len(), today.len(), "{origin}");

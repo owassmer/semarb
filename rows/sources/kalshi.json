@@ -1718,7 +1718,7 @@
             "require_auth": false,
             "auth_only": false,
             "priority": "live_discovery",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "next_cursor", "limit": 1000, "full_walk_once": false, "stamp_genesis": false },
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "next_cursor", "limit": 1000, "full_walk_once": false, "stamp_complete": false },
             "every_n_cycles": 1,
             "phase_offset": 0,
             "dedup_unchanged": true,
@@ -1736,7 +1736,7 @@
               "batch_size": 50,
               "inputs": [ { "channel": "rest/incentives_active", "array": "incentive_programs", "fields": ["market_ticker"] } ]
             },
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": false, "stamp_genesis": false },
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": false, "stamp_complete": false },
             "every_n_cycles": 1,
             "phase_offset": 0,
             "extract_governing_urls": true,

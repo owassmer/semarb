@@ -120,16 +120,20 @@ fn options(root: &Path, reader: &Path, run: &str, offset: u64) -> Options {
 }
 /// A declaration this build cannot read stops the run at its cut, with its reason, and does not
 /// run on with no venue terms for its origin. The declaration is IBKR's as release 64fc5d55
-/// recorded it (codec's fixture, which this build refuses as it stands), the first record of a
-/// tape whose recorder no row of `rows/recorders.json` names, so it is read in this build's
-/// grammar.
+/// recorded it (codec's fixture), stated as written in a declaration grammar later than this
+/// build's: this build reads a declaration through the changes its grammar does not carry, and
+/// refuses one naming a change it does not state (`codec::superseded`).
 #[test]
 fn a_declaration_this_build_cannot_read_stops_the_run() -> Result<(), Box<dyn std::error::Error>> {
     let reader = PathBuf::from(std::env::var("SEMARB_TEST_READER")?);
     let root = std::env::temp_dir().join(format!("unreadable-{}", tape::clock::now().monotonic_ns));
     fs::create_dir(&root)?;
     let w = TapeWriter::open(&root.join("tape"), TapeConfig::unbounded())?;
-    let recorded = include_bytes!("../../../../codec/tests/fixtures/declarations/ibkr_64fc5d55.json");
+    let mut recorded: Value = serde_json::from_slice(include_bytes!(
+        "../../../../codec/tests/fixtures/declarations/ibkr_64fc5d55.json"
+    ))?;
+    recorded[intake::superseded::STATEMENT] = serde_json::json!(["a-later-change"]);
+    let recorded = serde_json::to_vec(&recorded)?;
     w.append_batch_stamped(vec![(
         Stamp {
             wall_ns: 1,
@@ -142,7 +146,7 @@ fn a_declaration_this_build_cannot_read_stops_the_run() -> Result<(), Box<dyn st
             account: String::new(),
             direction: Direction::In,
             kind: 200,
-            payload: recorded.to_vec(),
+            payload: recorded,
         },
         StorageClass::Permanent,
     )])?;

@@ -1,22 +1,32 @@
 //! The declaration grammars this build has superseded, and how a declaration written in one reads
 //! in this build's grammar.
 //!
-//! A tape's venue/terms frames are written in the declaration grammar of the release that recorded
-//! them, and a later release can change that grammar: a field reshaped, a field made required.
-//! Each change a recorded declaration can predate is stated here once, oldest first, by the commit
-//! that made it, with how a declaration written before it reads after it. A recorder binary's row
-//! in `rows/recorders.json` names the first change its declarations predate
-//! ([`crate::Codecs::declarations_as_of`]); a run under that binary reads each of its declarations
-//! through that change and every later one, then by this build's grammar. A run under a binary no
-//! row names reads its declarations as they are, in this build's grammar.
+//! A tape's venue/terms frames are written in the declaration grammar of the build that wrote
+//! them, and a later build can change that grammar: a field reshaped, a field made required. Each
+//! change is stated here once, oldest first, by the commit that made it, with how a declaration
+//! written before it reads after it.
+//!
+//! A declaration states its own grammar: every writer of this build writes, beside what it
+//! declares, the name of every change its grammar carries ([`STATEMENT`], [`stated`]), whether a
+//! recorder writes it from its source bundle, a tool from the checked-in declarations, or a test.
+//! A later build reads it through each change it states that the declaration does not carry
+//! ([`read_recorded`]), so a grammar change never leaves a recorded declaration unread, and nothing
+//! about the binary that wrote it has to be looked up. A declaration naming a change this build
+//! does not state was written in a later grammar than this one, and is refused by that name.
+//!
+//! A declaration that states no grammar was written before declarations stated theirs, so it
+//! predates every change made since, and is read through every change. Of the changes made before
+//! (the first four), each reads a declaration already in its later form as it is: it rewrites only
+//! the form it supersedes, which no later grammar writes. So every change applied in order reads
+//! each declaration a recorder wrote in any of those grammars exactly as a reading from its own
+//! grammar would, and `tests/it/superseded.rs` holds that on a declaration each grammar recorded.
 //!
 //! Where a change leaves this build's types no form for what an earlier declaration stated, the
 //! term reads without that rule, and the change says so here. A declaration is never refused whole
 //! for a rule a later grammar reshaped.
 //!
 //! Whoever changes the declaration grammar so that a declaration already on a tape no longer
-//! reads states the change here, and gives every recorder binary that wrote such declarations its
-//! row (`recorder_census declarations` lists them).
+//! reads states the change here, last, with how a declaration written before it reads after it.
 
 use serde_json::{json, Map, Value};
 
@@ -56,17 +66,77 @@ pub fn change(commit: &str) -> Option<usize> {
     CHANGES.iter().position(|stated| stated.commit == commit)
 }
 
-/// A declaration written before change `first` of [`CHANGES`], and so before every later one, as
-/// this build's grammar reads it.
-pub fn read_now(payload: &[u8], first: usize) -> Result<Vec<u8>, DecodeError> {
+/// The member of a declaration that states its grammar: the name of every change in [`CHANGES`]
+/// the grammar of the build that wrote it carries, in order.
+pub const STATEMENT: &str = "grammar_changes";
+
+/// This build's grammar as a declaration states it: the name of every change it carries.
+pub fn grammar() -> Value {
+    Value::Array(
+        CHANGES
+            .iter()
+            .map(|change| Value::String(change.commit.to_owned()))
+            .collect(),
+    )
+}
+
+/// A declaration document this build writes, its grammar stated ([`STATEMENT`]).
+pub fn state(doc: &mut Map<String, Value>) {
+    doc.insert(STATEMENT.to_owned(), grammar());
+}
+
+/// A declaration's bytes as this build writes them onto a tape: the document, its grammar stated.
+pub fn stated(payload: &[u8]) -> Result<Vec<u8>, DecodeError> {
     let refused = |detail: String| DecodeError::new("terms", DECLARATIONS, detail);
     let mut doc: Value =
         serde_json::from_slice(payload).map_err(|e| refused(format!("json: {e}")))?;
-    let changes = CHANGES
-        .get(first..)
-        .ok_or_else(|| refused(format!("no change {first} to the declaration grammar")))?;
-    for change in changes {
-        (change.read)(&mut doc)?;
+    let object = doc
+        .as_object_mut()
+        .ok_or_else(|| refused("a declaration is a JSON object".into()))?;
+    state(object);
+    serde_json::to_vec(&doc).map_err(|e| refused(format!("json: {e}")))
+}
+
+/// A recorded declaration as this build's grammar reads it: read through every change of
+/// [`CHANGES`] the grammar it states does not carry, in order, or through every change where it
+/// states none, and without its statement. A declaration whose statement names a change this build
+/// does not state was written in a later grammar, and is refused by that change's name.
+pub fn read_recorded(payload: &[u8]) -> Result<Vec<u8>, DecodeError> {
+    let mut doc: Value = serde_json::from_slice(payload)
+        .map_err(|e| DecodeError::new("terms", DECLARATIONS, format!("json: {e}")))?;
+    // A refusal names the origin the declaration states, as a refusal of its terms does.
+    let origin = match doc.get("origin").and_then(Value::as_str) {
+        Some(origin) => origin.to_owned(),
+        None => "terms".to_owned(),
+    };
+    let refused = |detail: String| DecodeError::new(&origin, DECLARATIONS, detail);
+    let object = doc
+        .as_object_mut()
+        .ok_or_else(|| refused("a declaration is a JSON object".into()))?;
+    let mut carried = vec![false; CHANGES.len()];
+    match object.remove(STATEMENT) {
+        None => {}
+        Some(Value::Array(names)) => {
+            for name in &names {
+                let Some(name) = name.as_str() else {
+                    return Err(refused(format!("{STATEMENT} states a change as {name}, not by its name")));
+                };
+                let Some(at) = change(name) else {
+                    return Err(refused(format!(
+                        "written in a later declaration grammar than this build's: change {name}"
+                    )));
+                };
+                carried[at] = true;
+            }
+        }
+        Some(other @ (Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Object(_))) => {
+            return Err(refused(format!("{STATEMENT} is no list of changes: {other}")));
+        }
+    }
+    for (change, carried) in CHANGES.iter().zip(&carried) {
+        if !carried {
+            (change.read)(&mut doc)?;
+        }
     }
     serde_json::to_vec(&doc).map_err(|e| refused(format!("json: {e}")))
 }

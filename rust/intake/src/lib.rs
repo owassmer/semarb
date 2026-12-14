@@ -25,5 +25,6 @@ pub use codec::delivery::{ReportablePrint, TradeDelivery};
 pub use codec::{declared as declared_codecs, Codecs, DECLARATIONS};
 pub use codec::order_wire;
 pub use codec::provenance;
+pub use codec::superseded;
 pub use codec::terms;
 pub use fold::{ChannelStats, Count, Fold, FoldOutcome, LatencyRow, Route, Session, Sessioned, SessionElsewhere};

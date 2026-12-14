@@ -227,10 +227,12 @@ fn scoped_bundle(
                 events = crate::terms::decode_venue_terms(&payload)?;
             }
         }
+        // Recorded, it states the grammar it is written in, so a later build reads it through the
+        // changes this one does not carry (`crate::superseded`).
         bundle.frames.push(SourceFrame {
             origin,
             channel: crate::DECLARATIONS.to_owned(),
-            payload,
+            payload: crate::superseded::stated(&payload)?,
         });
         bundle.declarations.extend(events);
     }

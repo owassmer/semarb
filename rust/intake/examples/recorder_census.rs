@@ -17,9 +17,9 @@
 //! `began` for each run with its recorder binary, then for each declaration its sequence number and
 //! origin, and twice how it reads: in this build's grammar as recorded (`today`), which says which
 //! change to the grammar a declaration predates, and as the fold reads it (`as_of`), from the
-//! grammar the row of its recorder binary states (`codec::Codecs::declarations_as_of`). Each says
-//! whether its terms are `read` (with how many) or `refused` (with why), and whether its readers are
-//! `bound` or `refused`.
+//! grammar it states, or through every change where it states none
+//! (`codec::superseded::read_recorded`). Each says whether its terms are `read` (with how many) or
+//! `refused` (with why), and whether its readers are `bound` or `refused`.
 //!
 //! `recorder_census table OUT [--spellings FILE] TAPE_ID=DIR...` reads those listings, one per ledger
 //! file and named so that they sort in tape order, attributes every line to the recorder binary
@@ -194,11 +194,9 @@ fn reads(declaration: &[u8]) -> String {
 
 fn declarations(path: &Path) -> Result<()> {
     let mut reader = SegmentReader::open(path)?;
-    let mut before: Option<usize> = None;
     while let Some(env) = reader.next_envelope()? {
         match &env.record {
             Record::Began { binary_sha256, .. } => {
-                before = Codecs::declarations_as_of(binary_sha256)?;
                 println!("began\t{}\t{}", env.seq.0, hex(binary_sha256));
             }
             Record::Frame {
@@ -211,13 +209,9 @@ fn declarations(path: &Path) -> Result<()> {
                     continue;
                 }
                 let today = reads(payload);
-                let as_of = if let Some(first) = before {
-                    match codec::superseded::read_now(payload, first) {
-                        Ok(declaration) => reads(&declaration),
-                        Err(refusal) => format!("refused {}\t-", refusal.detail),
-                    }
-                } else {
-                    today.clone()
+                let as_of = match codec::superseded::read_recorded(payload) {
+                    Ok(declaration) => reads(&declaration),
+                    Err(refusal) => format!("refused {}\t-", refusal.detail),
                 };
                 println!("declared\t{}\t{origin}\ttoday\t{today}\tas_of\t{as_of}", env.seq.0);
             }

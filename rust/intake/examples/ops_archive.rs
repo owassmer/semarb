@@ -5,10 +5,9 @@
 //! restart) then replays the steps at disk speed and never decodes the tape again.
 //!
 //! The store is `TAPE_DIR/ops/<build>/`, `<build>` this binary's SHA-256: the build whose byte form
-//! the steps are written in. The tape is read only through what it carries and what the rows of
-//! its recorder binaries state (`rows/recorders.json`): the readers of runs recorded before
-//! declarations bound them, and the grammar each recorder wrote its declarations in
-//! (`codec::Codecs::declarations_as_of`).
+//! the steps are written in. The tape is read only through what it carries, its declarations each
+//! in the grammar it states (`codec::superseded`), and what the rows of its recorder binaries state
+//! (`rows/recorders.json`): the readers of runs recorded before declarations bound them.
 //!
 //! `ops_archive TAPE_DIR BLOB_DIR whole|retained|ledger` writes the store of TAPE_DIR from its first
 //! record, with the governing bodies its receipts name read from BLOB_DIR:

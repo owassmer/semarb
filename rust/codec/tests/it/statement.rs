@@ -20,40 +20,31 @@ fn recorded(name: &str) -> Vec<u8> {
     checkout(&format!("rust/codec/tests/fixtures/declarations/{name}"))
 }
 
-/// A recorder binary's digest, from its lowercase hex.
-fn recorder(hex: &str) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    for (k, byte) in out.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&hex[2 * k..2 * k + 2], 16).expect("hex");
-    }
-    out
-}
-
 /// IBKR's declaration as release 64fc5d55 recorded it on tape 0436Z, and as b8c89f05 recorded it
-/// on 0536Z, each with the digest of the binary that recorded it (`rows/recorders.json`).
-const RECORDED: [(&str, &str); 2] = [
-    ("ibkr_64fc5d55.json", "ad331282c609b7f884c50aa45a88312356dfde9ed61b0b7d5e9a134e77f1b0f0"),
-    ("ibkr_b8c89f05.json", "169e1f77a753e55e024b78b59bc4b74f90aba81d0a18ad0de48a9222be3bfa9d"),
-];
+/// on 0536Z. Neither states its grammar: both were written before declarations stated theirs.
+const RECORDED: [&str; 2] = ["ibkr_64fc5d55.json", "ibkr_b8c89f05.json"];
 
 /// A declaration an earlier release recorded is judged as that release wrote it. Read in this
-/// build's grammar through its recorder's row, each of IBKR's states 24 terms whose 55 citations
-/// are all documents of the issuers' archives: public. Its bytes are not this build's, which a
-/// judgement by this build's bundle took for private. Without its recorder's row it does not read
-/// in this build's grammar, and a declaration that does not read is not public.
+/// build's grammar from the grammar it was written in (`codec::superseded`), each of IBKR's states
+/// 24 terms whose 55 citations are all documents of the issuers' archives: public, whichever binary
+/// recorded it. Its bytes are not this build's, which a judgement by this build's bundle took for
+/// private. Stated as written in a grammar later than this build's, it does not read, and a
+/// declaration that does not read is not public.
 #[test]
 fn a_declaration_an_earlier_release_recorded_is_public_by_what_its_terms_cite() {
-    for (name, binary) in RECORDED {
+    for name in RECORDED {
         let declaration = recorded(name);
-        let mut session = SessionDecoder::new();
-        session.began(&recorder(binary)).expect("its recorder's row");
-        let (by, public) = session
+        let (by, public) = SessionDecoder::new()
             .statement("ibkr", DECLARATIONS, 200, &declaration)
             .expect("stated");
         assert_eq!(by, None);
         assert!(public, "{name}");
+        let mut later: serde_json::Value =
+            serde_json::from_slice(&declaration).expect("a declaration");
+        later[codec::superseded::STATEMENT] = serde_json::json!(["a-later-change"]);
+        let later = serde_json::to_vec(&later).expect("JSON");
         let (_, unread) = SessionDecoder::new()
-            .statement("ibkr", DECLARATIONS, 200, &declaration)
+            .statement("ibkr", DECLARATIONS, 200, &later)
             .expect("stated");
         assert!(!unread, "{name}");
     }
@@ -75,9 +66,8 @@ fn a_bundled_document_is_public_where_a_term_the_run_took_cites_it() {
     let mut took = SessionDecoder::new();
     took.decode_inbound("governing-document", DECLARATIONS, "", 0, &binds)
         .expect("the document channels bind");
-    took.began(&recorder(RECORDED[0].1)).expect("its recorder's row");
     took.decode_inbound("ibkr", DECLARATIONS, "", 0, &declaration)
-        .expect("IBKR's terms read through its recorder's grammar");
+        .expect("IBKR's terms read from the grammar they were written in");
     let (_, public) = took
         .statement("governing-document", key, 200, &document)
         .expect("stated");

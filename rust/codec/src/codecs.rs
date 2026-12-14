@@ -685,6 +685,9 @@ impl Codecs {
             };
             map.insert("public".to_owned(), stated);
         }
+        // A declaration states the grammar it is written in, so a later build reads it through
+        // the changes it does not carry (`crate::superseded`).
+        crate::superseded::state(doc.as_object_mut()?);
         Some(doc.to_string().into_bytes())
     }
 
@@ -724,16 +727,7 @@ impl Codecs {
     pub fn recorded(binary_sha256: &[u8; 32]) -> Result<Option<Self>, DecodeError> {
         Ok(recorders()?
             .get(binary_sha256)
-            .and_then(|row| row.readers.clone()))
-    }
-
-    /// The first change to the declaration grammar that the declarations this recorder binary
-    /// wrote predate, by its place in [`crate::superseded::CHANGES`]. `None` when they are written
-    /// in this build's grammar, as those of every binary no row names are.
-    pub fn declarations_as_of(binary_sha256: &[u8; 32]) -> Result<Option<usize>, DecodeError> {
-        Ok(recorders()?
-            .get(binary_sha256)
-            .and_then(|row| row.predates))
+            .map(|row| row.readers.clone()))
     }
 
     /// Decode one frame under these bindings, without session state.
@@ -930,12 +924,15 @@ pub fn declared_frame(
 const RECORDERS: &str = include_str!("../../../rows/recorders.json");
 
 /// What a recorder binary is recorded to have written: the readers its runs bound, for runs from
-/// before declarations bound readers, and the first change to the declaration grammar that its
-/// declarations predate.
+/// before declarations bound readers. The grammar a declaration is written in is the
+/// declaration's to state (`crate::superseded`), never a row's.
 struct Recorded {
-    readers: Option<Codecs>,
-    predates: Option<usize>,
+    readers: Codecs,
 }
+
+/// The members a recorder row states: its binary, the readers its runs bound, the channel families
+/// no declaration reads, and the witness to each.
+const ROW_MEMBERS: &[&str] = &["binary_sha256", "readers", "unread", "witness"];
 
 fn recorders() -> Result<&'static BTreeMap<[u8; 32], Recorded>, DecodeError> {
     static TABLE: OnceLock<Result<BTreeMap<[u8; 32], Recorded>, DecodeError>> = OnceLock::new();
@@ -974,6 +971,12 @@ fn parse_recorders(bytes: &[u8]) -> Result<BTreeMap<[u8; 32], Recorded>, DecodeE
         .ok_or_else(|| err("missing recorders".into()))?;
     let mut table = BTreeMap::new();
     for row in rows {
+        let members = row
+            .as_object()
+            .ok_or_else(|| err("a recorder row is not an object".into()))?;
+        if let Some(member) = members.keys().find(|member| !ROW_MEMBERS.contains(&member.as_str())) {
+            return Err(err(format!("a recorder row states {member}, which no row states")));
+        }
         let binary = row
             .get("binary_sha256")
             .and_then(Value::as_str)
@@ -986,44 +989,20 @@ fn parse_recorders(bytes: &[u8]) -> Result<BTreeMap<[u8; 32], Recorded>, DecodeE
         {
             return Err(err("a recorder row states no witness".into()));
         }
-        let readers = row
+        let origins = row
             .get("readers")
-            .map(|stated| -> Result<Codecs, DecodeError> {
-                let origins = stated
-                    .as_object()
-                    .filter(|m| !m.is_empty())
-                    .ok_or_else(|| err("a recorder row's readers bind nothing".into()))?;
-                let mut codecs = Codecs::default();
-                for (origin, map) in origins {
-                    let map = map
-                        .as_object()
-                        .ok_or_else(|| err(format!("readers of {origin:?} are not a map")))?;
-                    let readers =
-                        parse_readers(map).map_err(|why| err(format!("{origin}: {why}")))?;
-                    codecs.origins.insert(origin.clone(), readers);
-                }
-                Ok(codecs)
-            })
-            .transpose()?;
-        let predates = row
-            .get("declarations_before")
-            .map(|stated| {
-                stated
-                    .as_str()
-                    .and_then(crate::superseded::change)
-                    .ok_or_else(|| {
-                        err(format!(
-                            "declarations_before names no change to the declaration grammar this build states: {stated}"
-                        ))
-                    })
-            })
-            .transpose()?;
-        if readers.is_none() && predates.is_none() {
-            return Err(err(
-                "a recorder row states neither readers nor the grammar of its declarations".into(),
-            ));
+            .and_then(Value::as_object)
+            .filter(|m| !m.is_empty())
+            .ok_or_else(|| err("a recorder row's readers bind nothing".into()))?;
+        let mut readers = Codecs::default();
+        for (origin, map) in origins {
+            let map = map
+                .as_object()
+                .ok_or_else(|| err(format!("readers of {origin:?} are not a map")))?;
+            let parsed = parse_readers(map).map_err(|why| err(format!("{origin}: {why}")))?;
+            readers.origins.insert(origin.clone(), parsed);
         }
-        if table.insert(binary, Recorded { readers, predates }).is_some() {
+        if table.insert(binary, Recorded { readers }).is_some() {
             return Err(err("a recorder binary is stated twice".into()));
         }
     }
@@ -1270,7 +1249,7 @@ mod tests {
         let old = recorders()
             .expect("table")
             .values()
-            .filter_map(|row| row.readers.as_ref())
+            .map(|row| &row.readers)
             .find(|codecs| codecs.reader("kalshi", "rest/markets").is_ok())
             .expect("a recorder that wrote Kalshi's market pages");
         assert!(old.broadcast("kalshi", "rest/markets", 200, b"{}").expect("stated"));
