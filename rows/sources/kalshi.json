@@ -253,8 +253,23 @@
         {"at": "$.additional_metadata.cap_strike", "states": "cap strike", "as": "decimal"},
         {"at": "$.additional_metadata.custom_strike", "states": "custom_strike", "as": "tree"}
       ],
+      "events": {
+        "lifecycle": {
+          "kind": {"at": "$.event_type", "map": {"activated": "activated", "deactivated": "halted", "settled": "finalized"}},
+          "detail": {"at": "$.event_type", "as": "name"},
+          "effective_at": {"at": "$.settled_ts", "as": "unix_seconds"}
+        },
+        "determination": {
+          "value": {"at": "$.settlement_value", "as": "decimal"},
+          "preliminary": {"at": "$.event_type", "map": {"determined": "true", "settled": "false"}},
+          "label": {"at": "$.result", "as": "name"},
+          "stated_underlying": "none",
+          "unit": {"value": "usd_per_contract"}
+        }
+      },
       "withheld": [
-        "$.event_type"
+        "$.is_deactivated",
+        "$.determination_ts"
       ]
     },
     "archived_position": {

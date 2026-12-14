@@ -465,13 +465,14 @@ impl<'f> Statement<'f> {
         Ok(())
     }
 
-    /// The determination a listing's record states beside it, where it states both the value
-    /// and whether it is preliminary.
+    /// The determination a listing's record states beside it, where it states whether it is
+    /// preliminary: with its value, the determination; final without its value, the settling
+    /// of the determination already stated. A preliminary one without its value states nothing.
     fn determination(&mut self, listing: &Agreement, out: &mut Stated) -> Result<(), DecodeError> {
         let cited = self.attached_cited("determination");
         let value = match self.take_attached("determination", "value") {
-            None => return Ok(()),
-            Some(AttachedValue::Decimal(q)) => q,
+            None => None,
+            Some(AttachedValue::Decimal(q)) => Some(q),
             Some(
                 AttachedValue::Instant(_)
                 | AttachedValue::Name(_)
@@ -490,6 +491,13 @@ impl<'f> Statement<'f> {
                 | AttachedValue::Name(_)
                 | AttachedValue::Stated(_),
             ) => return Err(self.refused("states whether a determination is preliminary otherwise".into())),
+        };
+        let Some(value) = value else {
+            if !preliminary {
+                out.cited.push(cited);
+                out.events.push(Event::SettlementFinalized { listing: listing.clone() });
+            }
+            return Ok(());
         };
         let unit = match self.take_attached("determination", "unit") {
             Some(AttachedValue::Named("usd_per_contract")) => num::usd_per_contract(),
@@ -889,17 +897,20 @@ impl<'f> Statement<'f> {
     }
 
     /// End the statement as the declaration of a listing constituted by the source `code` of
-    /// `registry`.
+    /// `registry`. A record that states no parameter of the listing declares nothing of it; what
+    /// it states beside the listing (a lifecycle signal, a determination) stands.
     pub fn listing(mut self, registry: &str, code: &str, out: &mut Stated) -> Result<(), DecodeError> {
         self.reduce()?;
         let listing = self.subject()?;
-        out.cited.push(self.cited());
-        out.events.push(Event::ListingDeclared {
-            listing: listing.clone(),
-            constituting_source: Source::of(Scoped::of(registry.as_bytes(), code.as_bytes())),
-            params: std::mem::take(&mut self.params),
-            legs: Vec::new(),
-        });
+        if !self.params.is_empty() {
+            out.cited.push(self.cited());
+            out.events.push(Event::ListingDeclared {
+                listing: listing.clone(),
+                constituting_source: Source::of(Scoped::of(registry.as_bytes(), code.as_bytes())),
+                params: std::mem::take(&mut self.params),
+                legs: Vec::new(),
+            });
+        }
         self.lifecycle(&listing, out)?;
         self.determination(&listing, out)
     }

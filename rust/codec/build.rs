@@ -229,7 +229,8 @@ const ATTACHED: &[(&str, &[AttachedSlot])] = &[
     (
         "determination",
         &[
-            ("value", AttachedType::Decimal, true),
+            // A final determination stated without its value settles the one already stated.
+            ("value", AttachedType::Decimal, false),
             ("preliminary", AttachedType::Map(&["true", "false"]), true),
             ("label", AttachedType::Name, false),
             ("stated_underlying", AttachedType::Stated, false),

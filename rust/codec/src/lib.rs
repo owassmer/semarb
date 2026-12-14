@@ -644,12 +644,31 @@ mod tests {
             [Event::Determination { preliminary: true, value, .. }] if *value == q("1.0000")
         ));
 
-        // market_lifecycle_v2 settled -> SettlementFinalized
+        // market_lifecycle_v2 settled -> the market finalized at settled_ts, and the determination
+        // already stated settled (no settlement_value on a settled message, per the AsyncAPI).
         let set_frame = br#"{"type":"market_lifecycle_v2","msg":{"event_type":"settled","market_ticker":"KXBTC-1","settled_ts":1796155200}}"#;
         let set = declared_frame("kalshi", "ws/v2", "", 1, set_frame).expect("settled");
         assert!(matches!(
             set.as_slice(),
-            [Event::SettlementFinalized { .. }]
+            [
+                Event::LifecycleSignal { kind: view::LifecycleKind::Finalized, effective_at: Some(_), .. },
+                Event::SettlementFinalized { .. }
+            ]
+        ));
+
+        // market_lifecycle_v2 deactivated / activated -> the venue's pause and resumption, and no
+        // declaration of the listing, which such a message states nothing of.
+        let off_frame = br#"{"type":"market_lifecycle_v2","msg":{"event_type":"deactivated","market_ticker":"KXBTC-1","is_deactivated":true}}"#;
+        let off = declared_frame("kalshi", "ws/v2", "", 1, off_frame).expect("deactivated");
+        assert!(matches!(
+            off.as_slice(),
+            [Event::LifecycleSignal { kind: view::LifecycleKind::Halted, detail, .. }] if detail == "deactivated"
+        ));
+        let on_frame = br#"{"type":"market_lifecycle_v2","msg":{"event_type":"activated","market_ticker":"KXBTC-1","is_deactivated":false}}"#;
+        let on = declared_frame("kalshi", "ws/v2", "", 1, on_frame).expect("activated");
+        assert!(matches!(
+            on.as_slice(),
+            [Event::LifecycleSignal { kind: view::LifecycleKind::Activated, .. }]
         ));
 
         // cfbenchmarks_value uses value_usd and source_ts_ms -> orthogonal StreamTick

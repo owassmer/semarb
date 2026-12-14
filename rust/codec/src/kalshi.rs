@@ -20,7 +20,7 @@ use exact::text::Text;
 use serde_json::Value;
 use view::{
     AccountFact, Event, LevelOp, LevelUpdate, LifecycleKind, OrderFeeInputs, OrderIntent,
-    RfqAction, RfqDetails, RfqLegSelection, StatedValue, TermRole,
+    RfqAction, RfqDetails, RfqLegSelection, TermRole,
 };
 
 use crate::num::{
@@ -1295,32 +1295,6 @@ fn term_param(field: &[u8], value: ParamValue) -> Param {
     }
 }
 
-fn parse_stated_underlying(m: &Value) -> Option<StatedValue> {
-    let exponents = exact::decimal::Exponents::UpTo { greatest: 64 };
-    match m.get("expiration_value") {
-        Some(Value::String(s)) => {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                let value = exact::decimal::read(trimmed.as_bytes(), exponents);
-                Some(StatedValue {
-                    text: s.clone(),
-                    value,
-                })
-            }
-        }
-        Some(Value::Number(n)) => {
-            let text = n.to_string();
-            let value = exact::decimal::read(text.as_bytes(), exponents);
-            Some(StatedValue { text, value })
-        }
-        None
-        | Some(Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_)) => None,
-    }
-}
-
-
 fn push_series(channel: &str, events: &mut Vec<Event>, s: &Value) -> Result<(), DecodeError> {
     let ticker = s
         .get("ticker")
@@ -2249,99 +2223,11 @@ fn decode_ws(
                 sending_ts,
             }])
         }
+        // Every market lifecycle message is read by its declaration (rows/sources/kalshi.json,
+        // "kalshi.market_lifecycle"): the terms it states, and the lifecycle signal and
+        // determination its event_type and fields state beside them.
         "market_lifecycle_v2" | "multivariate_market_lifecycle" | "cover_market_lifecycle" => {
-            let m = msg.ok_or_else(|| DecodeError::new(ORIGIN, channel, "missing msg"))?;
-            let ticker = m
-                .get("market_ticker")
-                .and_then(Value::as_str)
-                .ok_or_else(|| DecodeError::new(ORIGIN, channel, "lifecycle missing ticker"))?;
-            let event_type = m
-                .get("event_type")
-                .and_then(Value::as_str)
-                .ok_or_else(|| DecodeError::new(ORIGIN, channel, "lifecycle missing event_type"))?;
-            match event_type {
-                "determined" => {
-                    let sv = m
-                        .get("settlement_value")
-                        .or_else(|| m.get("settlement_value_dollars"))
-                        .ok_or_else(|| {
-                            DecodeError::new(
-                                ORIGIN,
-                                channel,
-                                "determined lifecycle missing settlement_value",
-                            )
-                        })?;
-                    let payout = parse_q_value(ORIGIN, channel, "settlement_value", sv)?;
-                    let label = match m.get("result").and_then(Value::as_str) {
-                        Some(r) => r.to_owned(),
-                        None => String::new(),
-                    };
-                    Ok(vec![Event::Determination {
-                        listing: listing(ticker),
-                        value: payout,
-                        unit: usd_per_contract(),
-                        basis: None,
-                        label,
-                        preliminary: true,
-                        stated_underlying: parse_stated_underlying(m),
-                    }])
-                }
-                "settled" => {
-                    if let Some(sv) = m
-                        .get("settlement_value")
-                        .or_else(|| m.get("settlement_value_dollars"))
-                    {
-                        if !sv.is_null() {
-                            let payout = parse_q_value(ORIGIN, channel, "settlement_value", sv)?;
-                            let label = match m.get("result").and_then(Value::as_str) {
-                                Some(r) => r.to_owned(),
-                                None => String::new(),
-                            };
-                            return Ok(vec![Event::Determination {
-                                listing: listing(ticker),
-                                value: payout,
-                                unit: usd_per_contract(),
-                                basis: None,
-                                label,
-                                preliminary: false,
-                                stated_underlying: parse_stated_underlying(m),
-                            }]);
-                        }
-                    }
-                    Ok(vec![Event::SettlementFinalized {
-                        listing: listing(ticker),
-                    }])
-                }
-                // A lifecycle message that states the market's terms is read by its declaration
-                // (rows/sources/kalshi.json, "kalshi.market_lifecycle").
-                "created"
-                | "metadata_updated"
-                | "price_level_structure_updated"
-                | "close_date_updated" => declared("kalshi.market_lifecycle", channel, account, payload),
-                "activated" | "deactivated" => {
-                    let kind = if event_type == "activated" {
-                        LifecycleKind::Activated
-                    } else {
-                        LifecycleKind::Halted
-                    };
-                    let effective_at = val
-                        .get("sending_ts_ms")
-                        .and_then(Value::as_i64)
-                        .map(|ms| unix_millis_instant("kalshi", ms));
-                    Ok(vec![Event::LifecycleSignal {
-                        origin: ORIGIN.to_owned(),
-                        target: listing(ticker),
-                        kind,
-                        detail: event_type.to_owned(),
-                        effective_at,
-                    }])
-                }
-                other => Err(DecodeError::new(
-                    ORIGIN,
-                    channel,
-                    format!("unhandled market_lifecycle_v2 event_type {other:?}"),
-                )),
-            }
+            declared("kalshi.market_lifecycle", channel, account, payload)
         }
         "event_lifecycle" => declared("kalshi.event_lifecycle", channel, account, payload),
         "event_fee_update" => {
