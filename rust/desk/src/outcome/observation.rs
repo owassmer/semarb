@@ -98,6 +98,7 @@ fn param<'a>(op: &'a view::terms::Operator, name: &[u8]) -> Result<&'a ParamValu
 
 fn named(value: &ParamValue) -> Result<&[u8], Refusal> {
     match value {
+        // classified(wire_fact): codec::terms states an operator's named value in the "observation value" registry
         ParamValue::Quantity { quantity } if quantity.id().registry() == b"observation value" => {
             Ok(quantity.id().code())
         }
@@ -312,8 +313,8 @@ fn phi(x: f64) -> f64 {
     0.5 * libm::erfc(-x / std::f64::consts::SQRT_2)
 }
 
-/// The grid probabilities are stated on, `2^-60`: the head rounds outward to it.
 // classified(wire_fact): IEEE 754 binary64 carries 53 significant bits, so a grid of 2^-60 holds every probability at or above 2^-7 the arithmetic states, exactly
+/// The grid probabilities are stated on, `2^-60`: the head rounds outward to it.
 const GRID: u64 = 1 << 60;
 
 /// `p` as an exact rational at or below it, on the grid, within `[0, 1]`.

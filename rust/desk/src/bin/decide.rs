@@ -24,8 +24,10 @@
 //! log growth per second since the first recorded decision, at its lower enclosure, and never below
 //! zero. Every pool's flows are discounted at it.
 
+use desk::markout::{latency::Routes, Fold as Markout};
 use desk::outcome::{
     credal::{source_risk, CredalSet},
+    fills::Fills,
     joint::{assemble, decide, orders, Decision, Joint, Source, Tier},
     menu::Scoped,
     world::BankrollState,
@@ -166,6 +168,7 @@ fn decide_at(
     compiler: &mut Compiler,
     one: &SystemOne,
     kinds: &mut BTreeMap<String, u64>,
+    fills: &Fills,
     chain: [u8; 32],
     ledger: &Ledger,
     deadline_monotonic_ns: u64,
@@ -193,20 +196,30 @@ fn decide_at(
     for (reason, n) in refused {
         *scoped.refusals.entry(reason).or_default() += n;
     }
+    // The counted fill laws of the menus' immediate orders, the fourth source.
+    let (fill_laws, refused) = fills.laws(view, &scoped, &source_risk(3))?;
+    for (reason, n) in refused {
+        *scoped.refusals.entry(reason).or_default() += n;
+    }
+    let fill_law_count = fill_laws.laws.len();
+    let credal = credal.with(fill_laws);
+    let t1b = Instant::now();
     let joint = assemble(&scoped, &bankroll, &credal, &rates)?;
     let t2 = Instant::now();
     let decision = decide(&joint)?;
     let t3 = Instant::now();
     let timing = json!({
         "menus": (t1 - t0).as_secs_f64(),
-        "assemble": (t2 - t1).as_secs_f64(),
+        "credal": (t1b - t1).as_secs_f64(),
+        "assemble": (t2 - t1b).as_secs_f64(),
         "decide": (t3 - t2).as_secs_f64(),
         "columns": joint.columns.len(),
         "scopes_kept": joint.problem.domain.scopes.len(),
     });
     let requests = requests(&joint, &decision, &bankroll, menu, chain, cut, deadline_monotonic_ns)?;
     let mut record = record(&joint, &decision, &scoped, menu, chain, cut, &cash, &at_ns, &rate, &requests);
-    record["system_one"] = lowered_summary(&lowered, &credal);
+    record["system_one"] = lowered_summary(one, &lowered, &credal);
+    record["fill_laws"] = json!({"kinds_counted": fills.kinds.len(), "laws": fill_law_count});
     Ok(Some(Made {
         record,
         requests,
@@ -349,7 +362,17 @@ fn record(
 /// What System One stated at the cut, as the decision used it: its claims and readings, its
 /// factors in `Γ` and `K`, the laws `K` took from them, its walls, and every observation it
 /// lowered to no factor, by why.
-fn lowered_summary(lowered: &LoweredJointRelation, credal: &CredalSet) -> Value {
+fn lowered_summary(one: &SystemOne, lowered: &LoweredJointRelation, credal: &CredalSet) -> Value {
+    let census = one.census();
+    let rows = |factors: &[reading::semantic::egraph::JointFactor]| -> usize {
+        factors
+            .iter()
+            .map(|f| match &f.allowed {
+                reading::semantic::egraph::Allowed::Rows(rows) => rows.len(),
+                reading::semantic::egraph::Allowed::Function { .. } => 0,
+            })
+            .sum()
+    };
     let competing = lowered
         .claims
         .iter()
@@ -368,6 +391,22 @@ fn lowered_summary(lowered: &LoweredJointRelation, credal: &CredalSet) -> Value 
         "walls": lowered.walls.len(),
         "credal_walls": lowered.credal_walls.len(),
         "unlowered": unlowered,
+        "factor_rows": rows(&lowered.factors),
+        "credal_factor_rows": rows(&lowered.credal_factors),
+        "census": {
+            "listings": census.listings,
+            "unread": census.unread,
+            "determinations": census.determinations,
+            "trials": census.trials,
+            "untried": census.untried,
+            "constructions": census.constructions,
+            "explained_constructions": census.explained_constructions,
+            "unexplained_constructions": census.unexplained_constructions,
+            "readings": census.readings,
+            "without_program": census.without_program,
+            "unexplained": census.unexplained,
+            "refuted_kinds": census.refuted_kinds,
+        },
     })
 }
 
@@ -385,6 +424,53 @@ fn read_one(view: &View) -> Result<SystemOne, String> {
     let mut one = SystemOne::new(SYSTEM_ONE)?;
     one.read_view(view)?;
     Ok(one)
+}
+
+/// The counted fills: the markout fold that issues and labels orders on every book, and the
+/// counts of whole fills at arrival per kind of order.
+struct Counted {
+    panel: Markout,
+    fills: Fills,
+}
+
+impl Counted {
+    fn new() -> Result<Self, String> {
+        Ok(Self {
+            // The least delay is registered, so every order has a label at once; the delay the
+            // counts are read at is each order's measured arrival.
+            panel: Markout::new(vec![1], Routes::default())?,
+            fills: Fills::default(),
+        })
+    }
+
+    /// Take one step, after the view has taken it.
+    fn step(
+        &mut self,
+        env: &tape::record::Envelope,
+        view: &View,
+        step: &intake::FoldOutcome,
+    ) -> Result<(), String> {
+        self.panel.routes_mut().observe(env, step)?;
+        for item in self.panel.step(view, &step.transition)? {
+            self.fills.observe(&item);
+        }
+        Ok(())
+    }
+}
+
+/// The tape's record at `seq`, read behind the ring: the publisher writes a record before it
+/// publishes its step, so the record is there or about to be.
+fn record_at(reader: &mut TapeReader, seq: u64) -> Result<tape::record::Envelope, String> {
+    loop {
+        match reader.read_next().map_err(|e| format!("read tape: {e}"))? {
+            Some(env) if env.seq.0 == seq => return Ok(env),
+            Some(env) if env.seq.0 > seq => {
+                return Err(format!("the tape is past record {seq} the ring published"))
+            }
+            Some(_) => {}
+            None => std::thread::yield_now(),
+        }
+    }
 }
 
 /// The version System One's statements name in the decider.
@@ -455,6 +541,8 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     }
     let mut one = read_one(follower.view())?;
     let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
+    let mut counted = Counted::new()?;
+    let mut behind = TapeReader::open(&tape).map_err(|e| format!("open tape: {e}"))?;
     let decisions = Submitter::decisions(&tape);
     let orders = Submitter::new(&tape);
     let mut out = BufWriter::new(
@@ -476,6 +564,8 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             match follower.poll().map_err(|s| format!("ring stopped: {s:?}"))? {
                 Followed::Step(applied) => {
                     fold_one(&mut one, follower.view(), &applied.outcome.events)?;
+                    let env = record_at(&mut behind, applied.outcome.cut)?;
+                    counted.step(&env, follower.view(), &applied.outcome)?;
                     chain = Some(applied.chain);
                     moved = true;
                 }
@@ -483,6 +573,9 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                     let replica = rebuild(&tape, follower.resumes_at())?;
                     follower.resume(replica);
                     one = read_one(follower.view())?;
+                    // The counts stand; the orders awaiting a label across the gap get none.
+                    counted.panel.interrupt(follower.resumes_at());
+                    counted.fills.interrupt();
                     chain = None;
                 }
                 Followed::Level => break,
@@ -492,6 +585,8 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             // Nothing applied since the last rebuild: wait for the next step.
             if let Followed::Step(applied) = follower.wait().map_err(|s| format!("ring stopped: {s:?}"))? {
                 fold_one(&mut one, follower.view(), &applied.outcome.events)?;
+                let env = record_at(&mut behind, applied.outcome.cut)?;
+                counted.step(&env, follower.view(), &applied.outcome)?;
                 chain = Some(applied.chain);
             }
             continue;
@@ -499,6 +594,8 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         if !moved {
             if let Followed::Step(applied) = follower.wait().map_err(|s| format!("ring stopped: {s:?}"))? {
                 fold_one(&mut one, follower.view(), &applied.outcome.events)?;
+                let env = record_at(&mut behind, applied.outcome.cut)?;
+                counted.step(&env, follower.view(), &applied.outcome)?;
                 chain = Some(applied.chain);
             }
             continue;
@@ -508,7 +605,16 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             .monotonic_ns
             .checked_add(u64::try_from(took.as_nanos()).map_err(|_| "decision time overflow")?)
             .ok_or("the deadline does not fit the clock")?;
-        match decide_at(follower.view(), &mut compiler, &one, &mut kinds, at_chain, &ledger, deadline) {
+        match decide_at(
+            follower.view(),
+            &mut compiler,
+            &one,
+            &mut kinds,
+            &counted.fills,
+            at_chain,
+            &ledger,
+            deadline,
+        ) {
             Ok(None) => {}
             Ok(Some(made)) => {
                 let request = lane_request(follower.view().cut_u64(), &made.record);
@@ -558,6 +664,7 @@ fn shadow(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     let mut ledger = Ledger::default();
     let mut one = SystemOne::new(SYSTEM_ONE)?;
     let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
+    let mut counted = Counted::new()?;
     // The next decision is due once the tape's clock has passed the last one's time plus what it
     // took to make: as often as deciding allows, as it would have run live.
     let mut due_ns = Q::zero();
@@ -566,6 +673,7 @@ fn shadow(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     while let Some(env) = reader.read_next().map_err(|e| format!("read tape: {e}"))? {
         let step = fold.take(&env);
         fold_one(&mut one, fold.view(), &step.events)?;
+        counted.step(&env, fold.view(), &step)?;
         let view = fold.view();
         let Some(now) = view.current_utc() else {
             continue;
@@ -576,7 +684,7 @@ fn shadow(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         }
         let started = Instant::now();
         let chain: [u8; 32] = Sha256::digest(env.seq.0.to_le_bytes()).into();
-        let line = match decide_at(view, &mut compiler, &one, &mut kinds, chain, &ledger, 0) {
+        let line = match decide_at(view, &mut compiler, &one, &mut kinds, &counted.fills, chain, &ledger, 0) {
             Ok(None) => {
                 unfunded += 1;
                 None
@@ -626,6 +734,7 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     let mut ledger = Ledger::default();
     let mut one = SystemOne::new(SYSTEM_ONE)?;
     let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
+    let mut counted = Counted::new()?;
     let mut checked = 0u64;
     let mut pending = recorded.iter().peekable();
     // The chain a decision cites is the bus's through its cut; replay holds the rest of the
@@ -638,7 +747,7 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             let recorded: Value =
                 serde_json::from_slice(bytes).map_err(|e| format!("decision at {cut}: {e}"))?;
             let chain = chain_of(&recorded)?;
-            let made = decide_at(fold.view(), &mut compiler, &one, &mut kinds, chain, &ledger, 0)?
+            let made = decide_at(fold.view(), &mut compiler, &one, &mut kinds, &counted.fills, chain, &ledger, 0)?
                 .ok_or_else(|| format!("a decision was recorded at cut {cut} with no funded pool"))?;
             if made.record != recorded {
                 return Err(format!("the decision recorded at cut {cut} differs from its replay"));
@@ -649,6 +758,7 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         }
         let step = fold.take(&env);
         fold_one(&mut one, fold.view(), &step.events)?;
+        counted.step(&env, fold.view(), &step)?;
     }
     if pending.peek().is_some() {
         return Err("a recorded decision's cut lies past the tape".into());

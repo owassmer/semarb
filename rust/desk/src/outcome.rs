@@ -11,6 +11,7 @@
 //! consideration, multi-asset spot/physical delivery, and cross-pool treasury
 //! transfer) enters explicitly without binary collapse.
 pub mod credal;
+pub mod fills;
 pub mod joint;
 pub mod menu;
 pub mod observation;

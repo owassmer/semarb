@@ -607,7 +607,9 @@ pub(crate) fn declared_release(view: &View, agreement: &Agreement) -> Option<exa
     let listing = view.listing(agreement)?;
     let mut latest: Vec<exact::instant::UtcInstant> = Vec::new();
     for p in &listing.params {
+        // classified(venue_cited): Kalshi's market declaration states latest_expiration_time, a term of the listing
         if p.quantity.id().registry() == b"term"
+            // classified(venue_cited): Kalshi's market declaration states latest_expiration_time, a term of the listing
             && p.quantity.id().code() == b"latest_expiration_time"
         {
             if let ParamValue::Instant { value } = &p.value {

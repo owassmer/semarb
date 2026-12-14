@@ -9,7 +9,11 @@ JSON as the decimal strings Kalshi sent. Template 32 also carries Kalshi's trail
 average: both are read from the block with their windows.
 usage: extract.py TAPE_DIR OUT.jsonl
 """
-import json, struct, subprocess, sys, os, re
+import json
+import os
+import struct
+import subprocess
+import sys
 
 H32 = bytes.fromhex('4e00200001000100')
 H33 = bytes.fromhex('3900210001000100')
@@ -62,7 +66,7 @@ def frames(blob, out, ledger):
                     raw, o = utf8(blob, o)
                     rec = {'t': 33, 'ledger': ledger, 'index': index, 'raw': json.loads(raw),
                            'source': source, 'received': received}
-                if not re.fullmatch(r'[A-Z0-9_]{2,40}', index):
+                if not (2 <= len(index) <= 40 and all(c.isupper() or c.isdigit() or c == '_' for c in index)):
                     continue
                 out.write(json.dumps(rec) + '\n')
             except Exception:

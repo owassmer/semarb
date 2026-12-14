@@ -756,10 +756,21 @@ pub fn assemble(
                     .push((c, u.quantity.over(Sign::Pos, &positive(&column.units)?)));
             }
         }
+        // The cut's routes by id and by resource, read once and only where a column takes depth.
+        let mut by_id: BTreeMap<u64, &exact::liquidity::RouteCapacity> = BTreeMap::new();
+        let mut by_resource: BTreeMap<u64, Vec<&exact::liquidity::RouteCapacity>> = BTreeMap::new();
+        if !uses.is_empty() {
+            for route in &inventory.routes {
+                by_id.insert(route.id, route);
+                by_resource.entry(route.resource_id).or_default().push(route);
+            }
+        }
+        let mut used_resources: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
         for (route_id, users) in &uses {
-            let Some(route) = inventory.routes.iter().find(|r| r.id == *route_id) else {
+            let Some(route) = by_id.get(route_id) else {
                 return Err("a column takes depth from a route the cut's inventory lacks".into());
             };
+            used_resources.insert(route.resource_id);
             let held = match standing.get(route_id) {
                 Some(q) => q.clone(),
                 None => Q::zero(),
@@ -770,24 +781,24 @@ pub fn assemble(
             }
         }
         for resource in &inventory.resources {
-            let members: Vec<&exact::liquidity::RouteCapacity> = inventory
-                .routes
-                .iter()
-                .filter(|r| r.resource_id == resource.id && uses.contains_key(&r.id))
-                .collect();
-            if members.is_empty() {
+            if !used_resources.contains(&resource.id) {
                 continue;
             }
+            let Some(routes) = by_resource.get(&resource.id) else {
+                continue;
+            };
             let mut held = Q::zero();
-            for route in inventory.routes.iter().filter(|r| r.resource_id == resource.id) {
+            for route in routes {
                 if let Some(q) = standing.get(&route.id) {
                     held = held.add(&q.mul(&route.units));
                 }
             }
             let r = rows.row(resource.capacity.sub(&held));
-            for route in members {
-                for (c, q) in &uses[&route.id] {
-                    rows.add(r, *c, q.mul(&route.units));
+            for route in routes {
+                if let Some(users) = uses.get(&route.id) {
+                    for (c, q) in users {
+                        rows.add(r, *c, q.mul(&route.units));
+                    }
                 }
             }
         }

@@ -116,6 +116,7 @@ fn eth_market() -> (intake::Fold, Agreement, Arc<Venue>, Arc<reading::outcome::S
         .unwrap()
         .frames
     {
+        // classified(wire_fact): the declaration bundle's frames are stated under their origin
         if frame.origin == "kalshi" || frame.origin == intake::provenance::DOCUMENT_ORIGIN {
             feed(&mut f, frame.origin, frame.channel, frame.payload, 200);
         }
