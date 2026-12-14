@@ -828,12 +828,64 @@ impl Folded {
     }
 }
 
+/// Rebind one recorded liquidity reservation onto `inventory`, appending its `RouteUse`s to
+/// `uses`. Used both for folded reservations in [`reserved_uses`] and for pending boundary
+/// commitments not yet folded into the view.
+pub fn bind_reservation_uses(
+    key: &ReserveKey,
+    reservation: &RecordedLiquidityReservation,
+    inventory: &LiquidityInventory,
+    uses: &mut Vec<RouteUse>,
+) -> Result<(), ReservationBindingError> {
+    for (index, usage) in reservation.uses.iter().enumerate() {
+        let fail = |reason| ReservationBindingError {
+            reservation: key.clone(),
+            use_index: Some(index),
+            reason,
+        };
+        if usage.quantity.is_negative() {
+            return Err(fail(ReservationBindingReason::InvalidQuantity));
+        }
+        let Some(route) = inventory.route(&usage.native) else {
+            return Err(fail(ReservationBindingReason::MissingNativeRoute));
+        };
+        if route.resource_key != usage.resource
+            || usage.native.origin != key.0
+            || usage.observation.origin != usage.resource.origin
+            || usage.observation.listing != usage.resource.canonical_listing
+        {
+            return Err(fail(ReservationBindingReason::ResourceChanged));
+        }
+        if route.mirror.as_ref().map(|mirror| &mirror.term) != usage.mirror_term.as_ref() {
+            return Err(fail(ReservationBindingReason::MirrorRuleChanged));
+        }
+        if route.authoritative.cut < usage.observation.cut {
+            return Err(fail(ReservationBindingReason::ObservationRegressed));
+        }
+        uses.push(RouteUse {
+            route_id: route.id,
+            quantity: usage.quantity.clone(),
+        });
+    }
+    Ok(())
+}
+
 /// Rebind every outstanding use to the current complete inventory. Integer IDs never persist
 /// across this boundary. A source-generation change preserves the full held quantity; it does
 /// not release it. A closed cash reserve is not by itself a liquidity-release certificate.
 pub fn reserved_uses(
     view: &View,
     inventory: &LiquidityInventory,
+) -> Result<Vec<RouteUse>, ReservationBindingError> {
+    reserved_uses_with_extra(view, inventory, &[])
+}
+
+/// Like [`reserved_uses`], additionally binding `extra` pending boundary reservations whose
+/// intents were sequenced after `view.cut_u64()` and are not yet in `view.liquidity_reservations()`.
+pub fn reserved_uses_with_extra(
+    view: &View,
+    inventory: &LiquidityInventory,
+    extra: &[(ReserveKey, &RecordedLiquidityReservation)],
 ) -> Result<Vec<RouteUse>, ReservationBindingError> {
     if let Some(key) = view.liquidity_reservation_conflicts().iter().next() {
         return Err(ReservationBindingError {
@@ -899,35 +951,11 @@ pub fn reserved_uses(
                 reason: ReservationBindingReason::ClosureEvidenceMissing,
             });
         }
-        for (index, usage) in reservation.uses.iter().enumerate() {
-            let fail = |reason| ReservationBindingError {
-                reservation: key.clone(),
-                use_index: Some(index),
-                reason,
-            };
-            if usage.quantity.is_negative() {
-                return Err(fail(ReservationBindingReason::InvalidQuantity));
-            }
-            let Some(route) = inventory.route(&usage.native) else {
-                return Err(fail(ReservationBindingReason::MissingNativeRoute));
-            };
-            if route.resource_key != usage.resource
-                || usage.native.origin != key.0
-                || usage.observation.origin != usage.resource.origin
-                || usage.observation.listing != usage.resource.canonical_listing
-            {
-                return Err(fail(ReservationBindingReason::ResourceChanged));
-            }
-            if route.mirror.as_ref().map(|mirror| &mirror.term) != usage.mirror_term.as_ref() {
-                return Err(fail(ReservationBindingReason::MirrorRuleChanged));
-            }
-            if route.authoritative.cut < usage.observation.cut {
-                return Err(fail(ReservationBindingReason::ObservationRegressed));
-            }
-            uses.push(RouteUse {
-                route_id: route.id,
-                quantity: usage.quantity.clone(),
-            });
+        bind_reservation_uses(key, reservation, inventory, &mut uses)?;
+    }
+    for (key, reservation) in extra {
+        if !view.liquidity_reservations().contains_key(key) {
+            bind_reservation_uses(key, reservation, inventory, &mut uses)?;
         }
     }
     // The desk's own resting size is in the depth its book displays. An open order of the

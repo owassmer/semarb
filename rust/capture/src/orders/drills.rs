@@ -2332,3 +2332,265 @@ fn an_order_on_a_listing_its_venue_halted_is_refused_and_nothing_is_sent() {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Consecutive orders admitted on `as_folded` before the fold takes earlier intents overlay those
+/// intents (duplicate IDs, pool cash, displayed liquidity, and `VenueRejected` release), and the
+/// offline auditor independently reproduces the exact same overlay from the tape.
+#[test]
+fn pending_intent_overlay_prevents_double_spend_and_matches_auditor_without_waiting_on_fold() {
+    let dir = scratch("pending-overlay");
+    let (_cfg, _listener, _) = seed_with(&dir, |writer| {
+        // Override KXKA's displayed ask at 0.50 (NO bid 0.50) to 120.00 contracts so depth
+        // exhaustion across burst orders is exercised directly alongside $100.00 pool cash.
+        writer
+            .append(Record::Frame {
+                stream_id: 11,
+                origin: "kalshi".to_owned(),
+                channel: "ws/v2".to_owned(),
+                account: String::new(),
+                direction: tape::record::Direction::In,
+                kind: 1,
+                payload: serde_json::to_vec(&json!({
+                    "type": "orderbook_snapshot",
+                    "sid": 1,
+                    "seq": 2,
+                    "msg": {
+                        "market_ticker": "KXKA",
+                        "yes_dollars_fp": [["0.49", "1000.00"]],
+                        "no_dollars_fp": [["0.50", "120.00"]]
+                    }
+                }))
+                .expect("book JSON"),
+            })
+            .expect("seed 120-contract ask");
+    });
+    let mut fold = intake::Fold::with_blob_store(tape::blob::BlobStore::for_tape_dir(&dir));
+    let mut reader = TapeReader::open(&dir).expect("read seed");
+    while let Some(env) = reader.read_next().expect("next") {
+        let out = fold.take(&env);
+        assert!(out.decode_error.is_none(), "{:?}", out.decode_error);
+    }
+    let folded = fold.folded();
+    let cut = folded.view.cut_u64();
+    let now = tape::clock::now();
+    let local = super::Local {
+        wall_ns: now.wall_ns,
+        monotonic_ns: now.monotonic_ns,
+        host: Some("api.elections.kalshi.com:443".to_owned()),
+        credential_account: "drill-key".to_owned(),
+        credentialed: true,
+        sessions: BTreeMap::new(),
+    };
+    let deadline = now.monotonic_ns + 60_000_000_000;
+    let make_req = |id: &str, count: &str, price: &str, debit: &str| {
+        json!({
+            "client_order_id": id,
+            "origin": "kalshi",
+            "asset": "USD",
+            "method": "POST",
+            "target": "/trade-api/v2/portfolio/events/orders",
+            "worst_debit": debit,
+            "worst_loss": debit,
+            "deadline_monotonic_ns": deadline,
+            "body": {
+                "client_order_id": id,
+                "ticker": "KXKA",
+                "side": "bid",
+                "count": count,
+                "price": price,
+                "time_in_force": "good_till_canceled",
+                "self_trade_prevention_type": "taker_at_cross"
+            }
+        })
+    };
+
+    let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("open for burst");
+    let mut overlay: Vec<super::PendingIntent> = Vec::new();
+    let commit_admitted = |writer: &TapeWriter,
+                           overlay: &mut Vec<super::PendingIntent>,
+                           req: &serde_json::Value,
+                           admitted: super::Admitted| {
+        let mut meta = json!({
+            "method": admitted.method,
+            "target": admitted.target,
+            "body": req.get("body"),
+            "admitted": super::audit::Reading {
+                cut: admitted.cut,
+                wall_ns: local.wall_ns,
+                monotonic_ns: local.monotonic_ns,
+                host: admitted.host.clone(),
+                broker_client: None,
+            },
+        });
+        if let Some(ref liq) = admitted.liquidity {
+            meta["liquidity"] = liq.encoded().expect("encode liquidity");
+        }
+        let env = writer
+            .append_durable(Record::OrderIntent {
+                client_order_id: req["client_order_id"].as_str().expect("id").to_owned(),
+                origin: "kalshi".to_owned(),
+                account: admitted.account.clone(),
+                asset: admitted.asset.clone(),
+                worst_debit: admitted.worst_debit.clone(),
+                worst_loss: admitted.worst_loss.clone(),
+                deadline_monotonic_ns: admitted.deadline_monotonic_ns,
+                payload: meta.to_string().into_bytes(),
+            })
+            .expect("append intent");
+        overlay.push(super::PendingIntent {
+            seq: env.seq.0,
+            origin: "kalshi".to_owned(),
+            account: admitted.account,
+            client_order_id: req["client_order_id"].as_str().expect("id").to_owned(),
+            asset: exact::name::Asset::of(exact::name::Scoped::of(b"asset", b"USD")),
+            worst_debit: admitted.effective_debit,
+            listing_code: admitted.listing_code,
+            liquidity: admitted.liquidity.map(|c| c.reservation),
+            released: admitted.cancel,
+            acted: false,
+        });
+    };
+
+    // 1. Order 1 crosses 100 of 120 displayed ask depth at 0.50 ($52.00 worst debit).
+    let req1 = make_req("ord-1", "100.00", "0.5000", "52.00");
+    let adm1 = super::admit_with_overlay(folded, &overlay, &req1, &local).expect("ord-1 admitted");
+    assert_eq!(adm1.cut, cut);
+    commit_admitted(&writer, &mut overlay, &req1, adm1);
+
+    // Duplicate ID against pending overlay is refused without waiting on the fold.
+    let Err(dup) = super::admit_with_overlay(folded, &overlay, &req1, &local) else {
+        panic!("duplicate must be refused");
+    };
+    assert_eq!(dup.reason, "duplicate_client_order_id");
+
+    // 2. Trying to cross 30 contracts at 0.50 (only 20 remain) fails liquidity even though $16
+    //    fits inside the $48 remaining cash.
+    let req_depth = make_req("ord-depth", "30.00", "0.5000", "16.00");
+    let Err(depth_err) = super::admit_with_overlay(folded, &overlay, &req_depth, &local) else {
+        panic!("depth exceeded");
+    };
+    assert_eq!(depth_err.reason, "liquidity_capacity_exceeded");
+
+    // 3. Order 2 crosses the remaining 20 contracts at 0.50 ($11.00 debit; total $63 <= $100).
+    let req2 = make_req("ord-2", "20.00", "0.5000", "11.00");
+    let adm2 = super::admit_with_overlay(folded, &overlay, &req2, &local).expect("ord-2 admitted");
+    assert_eq!(adm2.cut, cut);
+    commit_admitted(&writer, &mut overlay, &req2, adm2);
+
+    // 4. Passive bid at 0.48 ($40.00 debit; total $103 > $100) fails pool buying power.
+    let req_over = make_req("ord-over", "80.00", "0.4800", "40.00");
+    let Err(cash_err) = super::admit_with_overlay(folded, &overlay, &req_over, &local) else {
+        panic!("cash exceeded");
+    };
+    assert_eq!(cash_err.reason, "insufficient_buying_power");
+
+    // 5. Order 3 passive bid at 0.48 ($30.00 debit; total $93 <= $100) admits, blocking a $10 bid
+    //    until Order 3 receives VenueRejected.
+    let req_rej = make_req("ord-rej", "60.00", "0.4800", "30.00");
+    let adm_rej =
+        super::admit_with_overlay(folded, &overlay, &req_rej, &local).expect("ord-rej admitted");
+    commit_admitted(&writer, &mut overlay, &req_rej, adm_rej);
+
+    let req4 = make_req("ord-after-rej", "20.00", "0.4800", "10.00");
+    let Err(blocked) = super::admit_with_overlay(folded, &overlay, &req4, &local) else {
+        panic!("blocked while ord-rej is pending");
+    };
+    assert_eq!(blocked.reason, "insufficient_buying_power");
+
+    writer
+        .append_durable(Record::OrderOutcome {
+            client_order_id: "ord-rej".to_owned(),
+            origin: "kalshi".to_owned(),
+            account: "drill-key".to_owned(),
+            status: DispatchStatus::VenueRejected,
+            detail: "http 400 rejected".to_owned(),
+        })
+        .expect("append VenueRejected");
+    super::note_pending_outcome(
+        &mut overlay,
+        "kalshi",
+        "drill-key",
+        "ord-rej",
+        DispatchStatus::VenueRejected,
+    );
+
+    // Rejected ID still cannot be reused, while its cash headroom is freed for ord-after-rej.
+    let Err(dup_rej) = super::admit_with_overlay(folded, &overlay, &req_rej, &local) else {
+        panic!("rejected id cannot be reused");
+    };
+    assert_eq!(dup_rej.reason, "duplicate_client_order_id");
+
+    let adm4 =
+        super::admit_with_overlay(folded, &overlay, &req4, &local).expect("ord-after-rej admitted");
+    commit_admitted(&writer, &mut overlay, &req4, adm4);
+    writer.close("overlay-drill").expect("close");
+
+    // Auditor independently derives the exact same overlay from the tape: all 4 intents Supported.
+    let verdicts: Vec<_> = audited(&dir)
+        .into_iter()
+        .map(|f| (f.client_order_id, f.verdict))
+        .collect();
+    assert_eq!(
+        verdicts,
+        [
+            ("ord-1".to_owned(), Verdict::Supported),
+            ("ord-2".to_owned(), Verdict::Supported),
+            ("ord-rej".to_owned(), Verdict::Supported),
+            ("ord-after-rej".to_owned(), Verdict::Supported),
+        ]
+    );
+
+    // Adversarial 1: raising ord-1's recorded debit to $95 leaves $5, so Auditor contradicts ord-2.
+    let overdrawn = rewritten(&dir, "overlay-overdrawn", |record| {
+        if let Record::OrderIntent {
+            client_order_id,
+            worst_debit,
+            ..
+        } = record
+        {
+            if client_order_id == "ord-1" {
+                *worst_debit = "95.00".to_owned();
+            }
+        }
+    });
+    let over_verdicts: Vec<_> = audited(&overdrawn)
+        .into_iter()
+        .map(|f| (f.client_order_id, f.verdict))
+        .collect();
+    assert_eq!(
+        over_verdicts[1],
+        (
+            "ord-2".to_owned(),
+            Verdict::Contradicted("insufficient_buying_power".to_owned())
+        )
+    );
+
+    // Adversarial 2: changing ord-rej's outcome from VenueRejected to Accepted keeps its $30
+    // reserve live in Auditor's overlay, contradicting ord-after-rej ($52+$11+$30+$10 = $103).
+    let unrejected = rewritten(&dir, "overlay-unrejected", |record| {
+        if let Record::OrderOutcome {
+            client_order_id,
+            status,
+            ..
+        } = record
+        {
+            if client_order_id == "ord-rej" {
+                *status = DispatchStatus::Accepted;
+            }
+        }
+    });
+    let unrej_verdicts: Vec<_> = audited(&unrejected)
+        .into_iter()
+        .map(|f| (f.client_order_id, f.verdict))
+        .collect();
+    assert_eq!(
+        unrej_verdicts[3],
+        (
+            "ord-after-rej".to_owned(),
+            Verdict::Contradicted("insufficient_buying_power".to_owned())
+        )
+    );
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&overdrawn);
+    let _ = fs::remove_dir_all(&unrejected);
+}

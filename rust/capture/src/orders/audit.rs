@@ -17,6 +17,9 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use exact::decimal::{read as read_decimal, Exponents};
+use exact::name::{Asset, Scoped};
+use exact::num::Q;
 use intake::bus::Publisher;
 use intake::execution::Cited;
 use intake::Fold;
@@ -26,7 +29,7 @@ use tape::blob::BlobStore;
 use tape::record::{Envelope, Record, Seq};
 use tape::store::TapeReader;
 
-use super::{admit, Local};
+use super::{admit_with_overlay, note_pending_outcome, Local, PendingIntent};
 use crate::applier::Undecoded;
 
 /// The reading an order was admitted on, as its intent records it.
@@ -73,6 +76,7 @@ pub struct Auditor {
     replay: TapeReader,
     fold: Publisher,
     undecoded: Undecoded,
+    pending_tape: Vec<PendingIntent>,
     dir: PathBuf,
     archive: Option<PathBuf>,
     blobs: BlobStore,
@@ -90,6 +94,7 @@ impl Auditor {
             replay: open()?,
             fold: Publisher::new(Fold::with_blob_store(blobs.clone())),
             undecoded: Undecoded::default(),
+            pending_tape: Vec::new(),
             dir: dir.to_owned(),
             archive: archive.map(Path::to_owned),
             blobs,
@@ -157,10 +162,87 @@ impl Auditor {
             else {
                 return Ok(None);
             };
-            if matches!(env.record, Record::OrderIntent { .. }) {
-                return self.judge(&env).map(Some);
+            match &env.record {
+                Record::OrderOutcome {
+                    origin,
+                    account,
+                    client_order_id,
+                    status,
+                    ..
+                } => {
+                    note_pending_outcome(
+                        &mut self.pending_tape,
+                        origin,
+                        account,
+                        client_order_id,
+                        *status,
+                    );
+                }
+                Record::OrderIntent { .. } => {
+                    let finding = self.judge(&env)?;
+                    self.record_pending_intent(&env);
+                    let replay_cut = self.replay.next_seq().0;
+                    self.pending_tape.retain(|intent| intent.seq >= replay_cut);
+                    return Ok(Some(finding));
+                }
+                Record::Began { .. }
+                | Record::Frame { .. }
+                | Record::Forecast { .. }
+                | Record::EconomicDecision { .. }
+                | Record::Word { .. }
+                | Record::Stopped { .. } => {}
             }
         }
+    }
+
+    fn record_pending_intent(&mut self, env: &Envelope) {
+        let Record::OrderIntent {
+            client_order_id,
+            origin,
+            account,
+            asset,
+            worst_debit,
+            payload,
+            ..
+        } = &env.record
+        else {
+            return;
+        };
+        let debit = read_decimal(worst_debit.as_bytes(), Exponents::None);
+        let (mut listing_code, mut liquidity) = (None, None);
+        if let Ok(meta) = serde_json::from_slice::<Value>(payload) {
+            if let Some(body) = meta.get("body") {
+                if let Ok(wire) =
+                    codec::order_wire::decode_order_wire(origin, body, self.fold.folded())
+                {
+                    listing_code = Some(wire.listing_code);
+                }
+            }
+            if let Some(v) = meta.get("liquidity").filter(|v| !v.is_null()) {
+                if let Ok(r) =
+                    codec::liquidity::decode_reservation(v, &self.fold.folded().view, env.seq.0)
+                {
+                    liquidity = Some(r);
+                }
+            }
+        }
+        let (released, worst_debit) = match debit {
+            Some(q) if q.is_positive() => (false, q),
+            Some(q) => (true, q),
+            None => (true, Q::zero()),
+        };
+        self.pending_tape.push(PendingIntent {
+            seq: env.seq.0,
+            origin: origin.clone(),
+            account: account.clone(),
+            client_order_id: client_order_id.clone(),
+            asset: Asset::of(Scoped::of(b"asset", asset.as_bytes())),
+            worst_debit,
+            listing_code,
+            liquidity,
+            released,
+            acted: false,
+        });
     }
 
     fn judge(&mut self, env: &Envelope) -> Result<Finding, String> {
@@ -277,7 +359,16 @@ impl Auditor {
                 .into_iter()
                 .collect(),
         };
-        let verdict = match (admit(folded, &request, &local), self.undecoded.of(origin)) {
+        let overlay: Vec<PendingIntent> = self
+            .pending_tape
+            .iter()
+            .filter(|intent| intent.seq >= reading.cut && intent.seq < env.seq.0)
+            .cloned()
+            .collect();
+        let verdict = match (
+            admit_with_overlay(folded, &overlay, &request, &local),
+            self.undecoded.of(origin),
+        ) {
             (Err(refusal), _) => Verdict::Contradicted(refusal.reason),
             // A new order is not admitted on a state that lacks one of its origin's receipts.
             (Ok(admitted), Some(refused)) if !admitted.cancel => Verdict::Contradicted(format!(

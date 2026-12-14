@@ -493,6 +493,55 @@ fn verify_cancel(
 
 /// Never let an incomplete local message occupy the order thread. Connections that are
 /// readable together advance in acceptance order; only a complete frame becomes a request.
+/// One `OrderIntent` sequenced by this process that the fold has not yet taken (`seq >= cut`),
+/// overlaid onto `ledger.as_folded` so consecutive orders never wait behind market frames while
+/// preserving duplicate-ID, pool-funding, shard-funding, and displayed-liquidity bounds.
+#[derive(Clone)]
+pub struct PendingIntent {
+    pub seq: u64,
+    pub origin: String,
+    pub account: String,
+    pub client_order_id: String,
+    pub asset: Asset,
+    pub worst_debit: Q,
+    pub listing_code: Option<String>,
+    pub liquidity: Option<view::liquidity::RecordedLiquidityReservation>,
+    /// True once a pre-send refusal or venue rejection proves this intent holds no live exposure
+    /// (or for a zero-debit cancel). Its `client_order_id` still blocks duplicates until folded.
+    pub released: bool,
+    /// True once `Accepted` or `WireUncertain` was recorded, preventing any later release.
+    pub acted: bool,
+}
+
+/// Apply one `Record::OrderOutcome` status to `pending` so both the live boundary and the
+/// offline auditor ([`audit::Auditor`]) track pending exposure identically from the same events.
+pub(crate) fn note_pending_outcome(
+    pending: &mut [PendingIntent],
+    origin: &str,
+    account: &str,
+    client_order_id: &str,
+    status: DispatchStatus,
+) {
+    for intent in pending {
+        if intent.origin == origin
+            && intent.account == account
+            && intent.client_order_id == client_order_id
+        {
+            match status {
+                DispatchStatus::Accepted | DispatchStatus::WireUncertain => {
+                    intent.acted = true;
+                    intent.released = false;
+                }
+                DispatchStatus::PreSendRefused | DispatchStatus::VenueRejected => {
+                    if !intent.acted {
+                        intent.released = true;
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct OrderInbox {
     broker: broker::Pool,
@@ -501,6 +550,7 @@ struct OrderInbox {
     deferred: Vec<(Instant, Priority, PendingSubmission)>,
     limit: usize,
     connecting: Vec<(Instant, String, Purpose, PendingSubmission)>,
+    pending_intents: Vec<PendingIntent>,
 }
 
 /// One incremental listener implementation for both independent lanes.
@@ -753,18 +803,21 @@ pub fn serve_order_boundary(
                 clock,
                 &writer,
                 &stop,
+                &mut inbox.pending_intents,
             );
         }
         if stop.is_stopped() {
             break;
         }
         inbox.broker.collect(&mut inbox.complete);
-        for (dispatch, result, time) in inbox.broker.service(&writer, &stop) {
+        let broker_done = inbox.broker.service(&writer, &stop);
+        for (dispatch, result, time) in broker_done {
             dispatch.finish(
                 result,
                 time,
                 &writer,
                 &stop,
+                &mut inbox.pending_intents,
             );
         }
         if stop.is_stopped() {
@@ -815,6 +868,7 @@ pub fn serve_order_boundary(
             None,
             &writer,
             &stop,
+            &mut inbox.pending_intents,
         );
     }
     lane.join(&stop);
@@ -831,6 +885,7 @@ pub fn serve_order_boundary(
             clock,
             &writer,
             &stop,
+            &mut inbox.pending_intents,
         );
     }
     for (_, dispatch) in lane.outstanding {
@@ -839,10 +894,12 @@ pub fn serve_order_boundary(
             None,
             &writer,
             &stop,
+            &mut inbox.pending_intents,
         );
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn record_outcome(
     writer: &TapeWriter,
     stop: &StopSignal,
@@ -851,6 +908,7 @@ fn record_outcome(
     account: &str,
     status: DispatchStatus,
     detail: &str,
+    pending_intents: &mut [PendingIntent],
 ) {
     if let Err(err) = writer.append_durable(Record::OrderOutcome {
         client_order_id: client_order_id.to_owned(),
@@ -862,8 +920,10 @@ fn record_outcome(
         eprintln!("capture: durable Record::OrderOutcome failed: {err}");
         stop.trigger("wal_fsync_failed");
     }
+    note_pending_outcome(pending_intents, origin, account, client_order_id, status);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn refuse_pre_send(
     pending: PendingSubmission,
     writer: &TapeWriter,
@@ -872,6 +932,7 @@ fn refuse_pre_send(
     origin: &str,
     account: &str,
     reason: &str,
+    pending_intents: &mut [PendingIntent],
 ) {
     record_outcome(
         writer,
@@ -881,6 +942,7 @@ fn refuse_pre_send(
         account,
         DispatchStatus::PreSendRefused,
         reason,
+        pending_intents,
     );
     let _ = pending.reply(false, reason);
 }
@@ -918,6 +980,8 @@ pub struct Admitted {
     pub endpoint: OrderEndpointConfig,
     pub host: String,
     pub cancel: bool,
+    pub effective_debit: Q,
+    pub listing_code: Option<String>,
     pub liquidity: Option<intake::liquidity::CheckedLiquidity>,
     /// For a broker cancel on an open session: the broker's own id for the order, when the
     /// world state holds one. `None` while no session to the host is open.
@@ -1204,7 +1268,22 @@ impl Asked {
 /// venue declares as production. It reads `view` and `local` and nothing else, so the same
 /// request at the same cut is admitted or refused the same way wherever it is run.
 pub fn admit(folded: &view::Folded, req: &Value, local: &Local) -> Result<Admitted, Refusal> {
+    admit_with_overlay(folded, &[], req, local)
+}
+
+/// Like [`admit`], additionally overlaying `overlay` — this process's own `OrderIntent`s
+/// sequenced at or after `folded.view.cut_u64()` that have not yet reached the fold.
+pub fn admit_with_overlay(
+    folded: &view::Folded,
+    overlay: &[PendingIntent],
+    req: &Value,
+    local: &Local,
+) -> Result<Admitted, Refusal> {
     let view = &folded.view;
+    let active_overlay: Vec<&PendingIntent> = overlay
+        .iter()
+        .filter(|intent| intent.seq >= view.cut_u64())
+        .collect();
     let Some(client_order_id) = req["client_order_id"].as_str().filter(|s| !s.is_empty()) else {
         return Err(Refusal::reply("missing_client_order_id"));
     };
@@ -1231,6 +1310,11 @@ pub fn admit(folded: &view::Folded, req: &Value, local: &Local) -> Result<Admitt
         .has_client_order_id(origin, account, client_order_id)
         || view.submission_cut(&identity).is_some()
         || view.liquidity_dispatches().contains_key(&identity)
+        || active_overlay.iter().any(|pending| {
+            pending.origin == origin
+                && pending.account == account
+                && pending.client_order_id == client_order_id
+        })
     {
         return Err(Refusal::reply("duplicate_client_order_id"));
     }
@@ -1374,9 +1458,17 @@ pub fn admit(folded: &view::Folded, req: &Value, local: &Local) -> Result<Admitt
             return Err(Refusal::recorded(account, "account_conservation_refused"));
         }
 
-        match view
-            .check_funded(origin, account, &asset, &effective_debit)
-        {
+        let pending_debit = active_overlay
+            .iter()
+            .filter(|pending| {
+                !pending.released
+                    && pending.origin == origin
+                    && pending.account == account
+                    && pending.asset == asset
+            })
+            .fold(Q::zero(), |sum, pending| sum.add(&pending.worst_debit));
+        let total_debit = effective_debit.add(&pending_debit);
+        match view.check_funded(origin, account, &asset, &total_debit) {
             Funded::Admits { .. } => {}
             Funded::Short { .. } => {
                 return Err(Refusal::recorded(account, "insufficient_buying_power"));
@@ -1387,17 +1479,39 @@ pub fn admit(folded: &view::Folded, req: &Value, local: &Local) -> Result<Admitt
         }
     }
 
+    let mut listing_code = None;
     if let Some(raw_body) = req.get("body") {
         if !is_cancel {
             if let Ok(wire) = decode_order_wire(origin, raw_body, folded) {
+                let our_shard =
+                    view.listing_param_scalar(origin, &wire.listing_code, b"exchange_index");
+                let pending_shard_debit = match our_shard.as_ref() {
+                    Some(shard) => active_overlay
+                        .iter()
+                        .filter(|pending| {
+                            !pending.released
+                                && pending.origin == origin
+                                && pending.account == account
+                                && pending.asset == asset
+                                && pending.listing_code.as_deref().is_some_and(|code| {
+                                    view.listing_param_scalar(origin, code, b"exchange_index")
+                                        .as_ref()
+                                        == Some(shard)
+                                })
+                        })
+                        .fold(Q::zero(), |sum, pending| sum.add(&pending.worst_debit)),
+                    None => Q::zero(),
+                };
+                let total_shard_debit = effective_debit.add(&pending_shard_debit);
                 if !view.check_shard_funded(
                     origin,
                     account,
                     &wire.listing_code,
-                    &effective_debit,
+                    &total_shard_debit,
                 ) {
                     return Err(Refusal::recorded(account, "insufficient_shard_balance"));
                 }
+                listing_code = Some(wire.listing_code);
             }
         }
     }
@@ -1425,7 +1539,29 @@ pub fn admit(folded: &view::Folded, req: &Value, local: &Local) -> Result<Admitt
         let Some(body) = req.get("body") else {
             return Err(Refusal::recorded(account, "missing_order_body"));
         };
-        match crate::liquidity::admit_wire_liquidity(folded, origin, body, &now_utc) {
+        let extra_liq: Vec<(view::ReserveKey, &view::liquidity::RecordedLiquidityReservation)> =
+            active_overlay
+                .iter()
+                .filter(|pending| !pending.released)
+                .filter_map(|pending| {
+                    let reservation = pending.liquidity.as_ref()?;
+                    Some((
+                        (
+                            pending.origin.clone(),
+                            pending.account.clone(),
+                            pending.client_order_id.clone(),
+                        ),
+                        reservation,
+                    ))
+                })
+                .collect();
+        match intake::liquidity::admit_wire_liquidity_with_overlay(
+            folded,
+            origin,
+            body,
+            &now_utc,
+            &extra_liq,
+        ) {
             Ok(admission) => Some(admission),
             Err(reason) => {
                 return Err(Refusal::recorded(account, &reason));
@@ -1481,6 +1617,8 @@ pub fn admit(folded: &view::Folded, req: &Value, local: &Local) -> Result<Admitt
         endpoint: ep_cfg,
         host: resolved_host,
         cancel: is_cancel,
+        effective_debit,
+        listing_code,
         liquidity,
         broker_cancel,
     })
@@ -1527,51 +1665,58 @@ fn handle_order(
             .map(|(host, sess)| (host.clone(), (sess.account.clone(), sess.client_id)))
             .collect(),
     };
-    // A cancel reads only the order it names and where to send it, and it only reduces what is
-    // held, so it is admitted on the state the fold holds when the read reaches it, never
-    // waiting for receipts still to be folded. An order not yet folded there has no venue
-    // identity yet, and the cancel is refused for that.
-    let cancel = matches!(&asked, Asked::Request(request) if matches!(request.act, Act::Cancel { .. }));
+    // Every order — enter and cancel — is admitted on the state the fold holds right now
+    // (`ledger.as_folded`) overlaid with this thread's own intents not yet taken by the fold
+    // (`inbox.pending_intents`). Startup already waited for the pre-boundary tape (`ledger.now`
+    // in `serve_order_boundary`), so no burst of orders or refusals ever stalls behind market
+    // frames in the fold's queue.
     let admission = {
         let local = local.clone();
+        let overlay = inbox.pending_intents.clone();
         let read = move |folded: &view::Folded| {
-            let wire = match asked {
-                Asked::Request(request) => wire_request(folded, &request, &local)?,
-                #[cfg(test)]
-                Asked::Wire(wire) => wire,
-            };
-            let admitted = admit(folded, &wire, &local)?;
-            Ok((wire, admitted))
+            let cut = folded.view.cut_u64();
+            let result = (|| {
+                let wire = match asked {
+                    Asked::Request(request) => wire_request(folded, &request, &local)?,
+                    #[cfg(test)]
+                    Asked::Wire(wire) => wire,
+                };
+                let admitted = admit_with_overlay(folded, &overlay, &wire, &local)?;
+                Ok((wire, admitted))
+            })();
+            (cut, result)
         };
-        if cancel {
-            ledger.as_folded(read)
-        } else {
-            ledger.committed(read)
-        }
+        ledger.as_folded(read)
     };
     let (request, admitted) = match admission {
-        Ok(Ok(admitted)) => admitted,
-        Ok(Err(Refusal {
-            account: Some(account),
-            reason,
-        })) => {
-            refuse_pre_send(
-                pending,
-                writer,
-                stop,
-                client_order_id,
-                origin,
-                &account,
-                &reason,
-            );
-            return;
-        }
-        Ok(Err(Refusal {
-            account: None,
-            reason,
-        })) => {
-            let _ = pending.reply(false, &reason);
-            return;
+        Ok((cut, result)) => {
+            inbox.pending_intents.retain(|intent| intent.seq >= cut);
+            match result {
+                Ok(admitted) => admitted,
+                Err(Refusal {
+                    account: Some(account),
+                    reason,
+                }) => {
+                    refuse_pre_send(
+                        pending,
+                        writer,
+                        stop,
+                        client_order_id,
+                        origin,
+                        &account,
+                        &reason,
+                        &mut inbox.pending_intents,
+                    );
+                    return;
+                }
+                Err(Refusal {
+                    account: None,
+                    reason,
+                }) => {
+                    let _ = pending.reply(false, &reason);
+                    return;
+                }
+            }
         }
         Err(Ended) => {
             stop.trigger("order_boundary_ledger_ended");
@@ -1600,6 +1745,8 @@ fn handle_order(
         endpoint: ep_cfg,
         host: resolved_host,
         cancel: is_cancel,
+        effective_debit,
+        listing_code,
         liquidity,
         broker_cancel,
     } = admitted;
@@ -1621,6 +1768,7 @@ fn handle_order(
                     "undecoded_receipt {} on {}: {}",
                     refused.seq.0, refused.channel, refused.reason
                 ),
+                &mut inbox.pending_intents,
             );
             return;
         }
@@ -1644,6 +1792,7 @@ fn handle_order(
                     origin,
                     account,
                     "deadline_expired_in_rate_governor",
+                    &mut inbox.pending_intents,
                 );
             } else {
                 inbox.deferred.push((ready, priority, pending));
@@ -1683,6 +1832,7 @@ fn handle_order(
                     origin,
                     account,
                     &format!("connect_failed: {e}"),
+                    &mut inbox.pending_intents,
                 );
                 return;
             }
@@ -1749,6 +1899,7 @@ fn handle_order(
                     origin,
                     account,
                     "invalid_tws_cancel_order_id",
+                    &mut inbox.pending_intents,
                 );
                 return;
             };
@@ -1780,6 +1931,7 @@ fn handle_order(
                 origin,
                 account,
                 "invalid_evidence_seqs",
+                &mut inbox.pending_intents,
             );
             return;
         };
@@ -1793,6 +1945,7 @@ fn handle_order(
                     origin,
                     account,
                     "invalid_evidence_seqs",
+                    &mut inbox.pending_intents,
                 );
                 return;
             };
@@ -1821,6 +1974,7 @@ fn handle_order(
                     origin,
                     account,
                     &reason,
+                    &mut inbox.pending_intents,
                 );
                 return;
             }
@@ -1892,6 +2046,18 @@ fn handle_order(
             return;
         }
     };
+    inbox.pending_intents.push(PendingIntent {
+        seq: intent_seq,
+        origin: origin.to_owned(),
+        account: account.to_owned(),
+        client_order_id: client_order_id.to_owned(),
+        asset: Asset::of(Scoped::of(b"asset", asset_code.as_bytes())),
+        worst_debit: effective_debit,
+        listing_code,
+        liquidity: liquidity.map(|checked| checked.reservation),
+        released: is_cancel,
+        acted: false,
+    });
 
     // The socket was obtained before the WAL. Never sign an expired intent.
     if Instant::now() >= deadline_instant {
@@ -1903,6 +2069,7 @@ fn handle_order(
             origin,
             account,
             "deadline_expired_after_wal",
+            &mut inbox.pending_intents,
         );
         return;
     }
@@ -1935,6 +2102,7 @@ fn handle_order(
                     origin,
                     account,
                     "signing_failed",
+                    &mut inbox.pending_intents,
                 );
                 return;
             };
@@ -2001,6 +2169,7 @@ fn handle_order(
                     origin,
                     account,
                     "tws_session_missing",
+                    &mut inbox.pending_intents,
                 );
                 return;
             };
@@ -2020,6 +2189,7 @@ fn handle_order(
                         origin,
                         account,
                         "missing_order_body",
+                        &mut inbox.pending_intents,
                     );
                     return;
                 };
@@ -2035,6 +2205,7 @@ fn handle_order(
                             origin,
                             account,
                             reason,
+                            &mut inbox.pending_intents,
                         );
                         return;
                     }
@@ -2051,6 +2222,7 @@ fn handle_order(
                         origin,
                         account,
                         &format!("tws_encode_failed: {err}"),
+                        &mut inbox.pending_intents,
                     );
                     return;
                 }
@@ -2065,6 +2237,7 @@ fn handle_order(
                     origin,
                     account,
                     "deadline_expired_before_write",
+                    &mut inbox.pending_intents,
                 );
                 return;
             }
@@ -2077,6 +2250,7 @@ fn handle_order(
                     origin,
                     account,
                     "repeated_broker_id",
+                    &mut inbox.pending_intents,
                 );
                 return;
             }
@@ -2135,6 +2309,7 @@ fn handle_order(
         None,
         writer,
         stop,
+        &mut inbox.pending_intents,
     );
 }
 
@@ -2214,6 +2389,7 @@ impl Dispatch {
         response_ns: Option<u64>,
         writer: &TapeWriter,
         stop: &StopSignal,
+        pending_intents: &mut [PendingIntent],
     ) {
         let (status, accepted, detail, ack_frames) = result;
         let Self {
@@ -2237,6 +2413,7 @@ impl Dispatch {
             account,
             status,
             &detail,
+            pending_intents,
         );
         if let Some(ack_ch) = ack_channel.as_deref() {
             for (frame_kind, ack_body) in ack_frames {

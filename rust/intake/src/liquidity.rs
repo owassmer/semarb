@@ -13,7 +13,7 @@ use exact::schema::Side;
 use serde_json::Value;
 use tape::record::Seq;
 use view::liquidity::{
-    check_inventory_uses, reserved_uses, RecordedLiquidityReservation, RecordedRouteUse,
+    check_inventory_uses, reserved_uses_with_extra, RecordedLiquidityReservation, RecordedRouteUse,
 };
 
 pub struct CheckedLiquidity {
@@ -30,6 +30,18 @@ pub fn admit_wire_liquidity(
     body: &Value,
     at: &UtcInstant,
 ) -> Result<CheckedLiquidity, String> {
+    admit_wire_liquidity_with_overlay(folded, origin, body, at, &[])
+}
+
+/// Like [`admit_wire_liquidity`], additionally accounting for pending boundary reservations whose
+/// intents were sequenced at or after `folded.view.cut_u64()` and have not yet reached the fold.
+pub fn admit_wire_liquidity_with_overlay(
+    folded: &view::Folded,
+    origin: &str,
+    body: &Value,
+    at: &UtcInstant,
+    extra: &[(view::ReserveKey, &RecordedLiquidityReservation)],
+) -> Result<CheckedLiquidity, String> {
     let view = &folded.view;
     let wire = decode_order_wire(origin, body, folded).map_err(str::to_owned)?;
     let listing = view
@@ -38,9 +50,15 @@ pub fn admit_wire_liquidity(
     let inventory = view::liquidity::LiquidityInventory::for_orders(
         folded,
         at,
-        [(origin.to_owned(), listing.agreement)],
+        std::iter::once((origin.to_owned(), listing.agreement)).chain(extra.iter().flat_map(
+            |(_, r)| {
+                r.uses
+                    .iter()
+                    .map(|u| (u.native.origin.clone(), u.native.listing.clone()))
+            },
+        )),
     );
-    let held = reserved_uses(view, &inventory)
+    let held = reserved_uses_with_extra(view, &inventory, extra)
         .map_err(|e| format!("liquidity_reservation_binding:{e:?}"))?;
     let (proposed, result) = project(folded, &inventory, origin, body)?;
     match check_inventory_uses(&inventory.resources, &inventory.routes, &held, &proposed) {
