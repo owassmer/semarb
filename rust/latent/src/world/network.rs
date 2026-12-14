@@ -275,11 +275,13 @@ fn pool_texts(reader: &Reader, pool: &Linear, groups: &[&[Text]], device: &Devic
 pub struct Coder {
     reader: Reader,
     pool: Linear,
-    text_code: Linear,
     device: Device,
     held: Arc<std::sync::Mutex<Held>>,
     /// Readings kept on disk under the digest of this coder's reader and pooling weights.
     kept: Option<Arc<Store>>,
+    /// The code map's weights on the host, `[HIDDEN, CODE]` row-major: a code is computed here,
+    /// not on the device, from a reading held, found or read.
+    code_map: Arc<Vec<f32>>,
 }
 /// A text this coder holds no reading of: its key, the text, and the digest of its tokens where
 /// readings are kept.
@@ -381,13 +383,28 @@ impl Coder {
             }
         }
         drop(held);
-        let means = Tensor::<2>::from_data(TensorData::new(means, [groups.len(), HIDDEN]), &self.device);
-        let codes = floats(self.text_code.forward(means))?;
-        let (whole, rest) = codes.as_chunks::<CODE>();
-        if !rest.is_empty() || whole.len() != groups.len() {
-            return Err("codes of the wrong width".into());
+        // The code map on the host, row by row in one order: a code is the same on every device and
+        // in every run, and a coder whose readings are all found never touches the device.
+        let (rows, rest) = means.as_chunks::<HIDDEN>();
+        if !rest.is_empty() || rows.len() != groups.len() {
+            return Err("means of the wrong width".into());
         }
-        Ok(whole.to_vec())
+        let (map, rest) = self.code_map.as_chunks::<CODE>();
+        if !rest.is_empty() || map.len() != HIDDEN {
+            return Err("a code map of the wrong shape".into());
+        }
+        Ok(rows
+            .iter()
+            .map(|mean| {
+                let mut code = [0f32; CODE];
+                for (x, column) in mean.iter().zip(map) {
+                    for (slot, w) in code.iter_mut().zip(column) {
+                        *slot += x * w;
+                    }
+                }
+                code
+            })
+            .collect())
     }
 }
 /// Cross-attention from a row's own tokens to the tokens of the subjects bearing on it
@@ -807,13 +824,17 @@ impl World {
             }
             None => None,
         };
+        let code_map = floats(self.text_code.weight.val())?;
+        if code_map.len() != HIDDEN * CODE {
+            return Err("a code map of the wrong shape".into());
+        }
         Ok(Coder {
             reader: self.reader.clone(),
             pool: self.pool.clone(),
-            text_code: self.text_code.clone(),
             device: self.device(),
             held: Arc::default(),
             kept,
+            code_map: Arc::new(code_map),
         })
     }
     pub fn state(&self, rows: &[&Observation]) -> Result<Tensor<2>, String> {
@@ -1193,6 +1214,38 @@ mod tests {
         let found = two.codes(&groups)?;
         assert_eq!(two.counts(), (0, 3), "the second coder reads nothing");
         assert_eq!(found, made, "and codes every group exactly as the first");
+        // The host's code map is the network's: each group's code is its mean reading under the
+        // code map's forward, to rounding.
+        let network = first.valid();
+        let flex = Device::flex();
+        let means: Vec<f32> = groups
+            .iter()
+            .flat_map(|group| {
+                let held = match one.held.lock() {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                let mut mean = vec![0f32; HIDDEN];
+                for text in group.iter() {
+                    let reading = held.readings.get(&text.key).expect("a reading held");
+                    for (slot, x) in mean.iter_mut().zip(reading.iter()) {
+                        *slot += x / float_of_usize(group.len());
+                    }
+                }
+                mean
+            })
+            .collect();
+        let forward = floats(
+            network
+                .text_code
+                .forward(Tensor::<2>::from_data(TensorData::new(means, [groups.len(), HIDDEN]), &flex)),
+        )?;
+        let furthest = forward
+            .iter()
+            .zip(made.iter().flatten())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0f32, f32::max);
+        assert!(furthest < 1e-5, "the host's codes are the code map's forward, to {furthest}");
 
         let mut other = second.valid();
         other.pool = linear(HIDDEN, 1, &Device::flex());
