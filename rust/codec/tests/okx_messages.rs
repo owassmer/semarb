@@ -2,7 +2,7 @@
 //! (rows/sources/okx.json) from frames recorded byte for byte off wss://ws.okx.com. One socket
 //! carries every channel, and a push is told apart by the channel its `arg` names: a book's first
 //! push is the whole book and each later one the changed levels, every trade is a print, and the
-//! mark price, index price and funding rate are ticks of their series. A frame of the session's
+//! index price and funding rate are ticks of their series. A frame of the session's
 //! own (a reply to the subscription, the keepalive's "pong") states nothing, and a push of a
 //! channel the declaration does not read is refused.
 use exact::num::Q;
@@ -112,9 +112,8 @@ fn every_trade_of_a_push_is_a_print_with_the_takers_side() {
 }
 
 #[test]
-fn the_mark_index_and_funding_are_ticks_of_their_series() {
+fn the_index_and_funding_are_ticks_of_their_series() {
     for (name, measure, member, count) in [
-        ("ws_mark_price", "okx mark price", "markPx", 1),
         ("ws_index_ticker", "okx index", "idxPx", 1),
         ("ws_funding_rate", "okx funding rate", "fundingRate", 2),
     ] {
@@ -143,6 +142,9 @@ fn the_sessions_own_frames_state_nothing_and_an_undeclared_channel_is_refused() 
     assert!(read("ws_subscribe_reply").expect("a reply").is_empty());
     assert!(codec::declared_frame("okx", "ws/v5/public", "", 1, b"pong").expect("the keepalive's reply").is_empty());
     assert!(read("ws_tickers_undeclared").is_err());
+    // The mark price is read from OKX's REST poll and is not subscribed: it pushed 56% of the
+    // socket's frames when measured, for a value the poll states every five seconds.
+    assert!(read("ws_mark_price").is_err());
 }
 
 #[test]

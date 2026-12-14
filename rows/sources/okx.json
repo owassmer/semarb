@@ -132,7 +132,6 @@
               "symbol_topics": [
                 { "channel": "books", "instId": "$symbol" },
                 { "channel": "trades", "instId": "$symbol" },
-                { "channel": "mark-price", "instId": "$symbol" },
                 { "channel": "funding-rate", "instId": "$symbol" }
               ],
               "keepalive": { "text": "ping", "every_secs": 25 }
@@ -358,53 +357,6 @@
         "$.seqId"
       ]
     },
-    "mark_price": {
-      "declares": "tick",
-      "when": [
-        {
-          "at": "$.markPx",
-          "not_in": [
-            ""
-          ]
-        }
-      ],
-      "slots": {
-        "publisher": {
-          "value": "okx",
-          "as": "name"
-        },
-        "measure": {
-          "value": "okx mark price",
-          "as": "name"
-        },
-        "series": {
-          "at": "$.instId",
-          "as": "name"
-        },
-        "value": {
-          "at": "$.markPx",
-          "as": "decimal"
-        },
-        "asset": "none",
-        "at": {
-          "at": "$.ts",
-          "as": "unix_millis"
-        }
-      },
-      "provenance": [
-        {
-          "doc_key": "okx_docs",
-          "sha256": "a4cbe15f2c38581321ca4782893f5a93d9cd0151822ba0476ec33d4638cd0efc",
-          "file": "sources/a4cbe15f2c38581321ca4782893f5a93d9cd0151822ba0476ec33d4638cd0efc.html",
-          "from": "<h3 id='public-data-websocket-mark-price-channel'>",
-          "through": "Instrument ID"
-        }
-      ],
-      "fields": [],
-      "withheld": [
-        "$.instType"
-      ]
-    },
     "index_price": {
       "declares": "tick",
       "when": [
@@ -615,13 +567,6 @@
           "doc_key": "okx_docs",
           "sha256": "a4cbe15f2c38581321ca4782893f5a93d9cd0151822ba0476ec33d4638cd0efc",
           "file": "sources/a4cbe15f2c38581321ca4782893f5a93d9cd0151822ba0476ec33d4638cd0efc.html",
-          "from": "<h3 id='public-data-websocket-mark-price-channel'>",
-          "through": "Instrument ID"
-        },
-        {
-          "doc_key": "okx_docs",
-          "sha256": "a4cbe15f2c38581321ca4782893f5a93d9cd0151822ba0476ec33d4638cd0efc",
-          "file": "sources/a4cbe15f2c38581321ca4782893f5a93d9cd0151822ba0476ec33d4638cd0efc.html",
           "from": "<h3 id='public-data-websocket-index-tickers-channel'>",
           "through": "Open price in the UTC 8"
         },
@@ -666,13 +611,6 @@
           "record": "trade",
           "on": [
             "trades"
-          ]
-        },
-        {
-          "each": "$.data[*]",
-          "record": "mark_price",
-          "on": [
-            "mark-price"
           ]
         },
         {
