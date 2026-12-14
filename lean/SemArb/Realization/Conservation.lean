@@ -293,6 +293,28 @@ theorem sum_postings_spec (postings : Slice num.Q) (B : Nat)
       exact ⟨htwf, by simpa [hieq] using ht, by simpa [hieq] using htl⟩
   · exact ⟨by simp, hzwf, by simp [hz], by simp [hzlimbs]⟩
 
+/-- The conservation law's comparison (ACCEPTANCE B2): a later statement is explained by the
+established figure plus every posting since exactly when the extracted check establishes it, and
+a residual in either direction is refuted with its magnitude. -/
+theorem check_explained_spec (coordinate : conservation.Coordinate) (established : num.Q)
+    (since : Slice num.Q) (stated : num.Q) (B : Nat)
+    (he : QWF established) (hs : QWF stated) (hp : ∀ q ∈ since.val, QWF q)
+    (resources : SumResources since B)
+    (hcap : 2 * (qLimbs established + since.val.length * (B + 1) + 1 + qLimbs stated) + 4
+      < Usize.max) :
+    conservation.check_explained coordinate established since stated ⦃ verdict =>
+      AmountComparisonSpec coordinate (absQ established + (since.val.map absQ).sum)
+        (absQ stated) verdict ⦄ := by
+  unfold conservation.check_explained
+  apply WP.spec_bind (sum_postings_spec since B hp resources)
+  intro total ⟨htwf, htv, htl⟩
+  apply WP.spec_bind (q_add_spec established total he htwf (by omega))
+  intro sum ⟨hsv, hswf, hsl⟩
+  refine spec_mono (compare_amounts_spec coordinate sum stated hswf hs (by omega)) ?_
+  intro verdict hverdict
+  rw [hsv, htv] at hverdict
+  exact hverdict
+
 /-- Once all obligations on one economic position are extinguished, charge its
 net cash shortfall once, never a negative loss. Completeness and exclusive
 membership of the signed postings are separate keeper obligations. -/

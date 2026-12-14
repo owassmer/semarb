@@ -17,7 +17,7 @@ remain in [ACCEPTANCE.md](ACCEPTANCE.md).
 
 | Boundary | Rust entry points | Lean entry points |
 |---|---|---|
-| Account statements and term applications | `conservation::{check_explained, compare_amounts, sum_postings, check_posting_uniqueness}` | `Realization.Conservation.{compare_amounts_spec, sum_postings_spec}`, `Realization.ConservationAdmission.check_posting_uniqueness_spec`; `check_explained`, their composition, has no refinement theorem yet |
+| Account statements and term applications | `conservation::{check_explained, compare_amounts, sum_postings, check_posting_uniqueness}` | `Realization.Conservation.{check_explained_spec, compare_amounts_spec, sum_postings_spec}`, `Realization.ConservationAdmission.check_posting_uniqueness_spec` |
 | Causal posting amounts and continuation funding | `conservation::{check_posting_term, check_cash_path, check_continuation_transition, releasable_after_reconciliation}` | `Realization.Conservation.{check_posting_term_spec, check_cash_path_spec, check_continuation_transition_spec, releasable_after_reconciliation_spec}` |
 | Source-applied cumulative order fees | `conservation::check_cumulative_fee_posting` | `OrderFeeConservation.{check_cumulative_fee_posting_spec, check_cumulative_fee_posting_established}` |
 | Exact logarithm | `logarithm::log_interval` | `Realization.Logarithm.{log_interval_spec, log_interval_sound, log_interval_positive}` |
