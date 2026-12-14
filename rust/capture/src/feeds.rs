@@ -2051,7 +2051,6 @@ fn publish_ws_lifecycle_symbols(
             | view::Event::BalanceAttested { .. }
             | view::Event::PositionAttested { .. }
             | view::Event::CashPosting { .. }
-            | view::Event::HistoryWindow { .. }
             | view::Event::AccountEvidence { .. }
             | view::Event::PositionEvidence { .. }
             | view::Event::Fill { .. }

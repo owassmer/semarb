@@ -1,6 +1,6 @@
 //! Canonical domain events emitted by typed venue/source decoders and folded into [`crate::View`].
 
-use exact::conservation::{CoverageRequirement, HistoryCoverage, Occurrence, PostingTerm};
+use exact::conservation::{Occurrence, PostingTerm};
 use exact::instant::UtcInstant;
 use exact::name::{Agreement, Asset, Party, Quantity, Scoped, Source};
 use exact::num::{Mag, Q};
@@ -156,25 +156,6 @@ pub enum DispatchOutcome {
     WireUncertain,
 }
 
-/// Positive reconciliation-window state establishing the opening balance of an account ledger.
-#[derive(Clone, PartialEq, Eq)]
-pub enum ReconciliationWindow {
-    /// Neither a complete genesis traversal nor a witnessed opening has been established yet.
-    Unestablished,
-    /// A recorded cursor traversal ended. This is acquisition progress and supplies no opening
-    /// balance or inception assertion by itself.
-    CompleteTraversal,
-    /// Legacy explicitly asserted zero opening. New acquisition uses source-bound
-    /// `AccountFact::InceptionCoverage`; receipt of an EOF frame never supplies this variant.
-    CompleteFromGenesis,
-    /// Witnessed opening balance at `effective_from`; postings strictly after `effective_from`
-    /// reconcile against `opening`.
-    FromWitnessedOpening {
-        opening: Q,
-        effective_from: Option<UtcInstant>,
-    },
-}
-
 /// Venue-stated underlying measurement a determination rests on (e.g. Kalshi `expiration_value`),
 /// retaining exact verbatim bytes alongside exact rational `Q` when the bytes parse as a decimal.
 ///
@@ -267,18 +248,6 @@ pub enum AccountFact {
         source: SourceVersion,
         record_id: String,
     },
-    InceptionCoverage {
-        /// Stable identity of this completed acquisition, scoped to `(origin, account, asset)`.
-        /// The acquisition retains this identity across retries and restart; redelivery must
-        /// never allocate a new identity from its receipt cut.
-        completion_id: u64,
-        required: Vec<CoverageRequirement>,
-        observed: Vec<HistoryCoverage>,
-        /// Tape cut of the keeper attestation whose history this coverage establishes.
-        attestation_cut: u64,
-        /// Retained governing scope, request/response lineage and bound keeper attestation.
-        sources: Vec<SourceVersion>,
-    },
     /// An occurrence is recorded independently of the keeper amount it is later compared with.
     Occurrence {
         occurrence: Occurrence,
@@ -351,12 +320,6 @@ pub enum PositionFact {
     },
     Inventory {
         attestations: Vec<(Agreement, u64)>,
-    },
-    InceptionCoverage {
-        required: Vec<CoverageRequirement>,
-        observed: Vec<HistoryCoverage>,
-        inventory_cut: u64,
-        sources: Vec<SourceVersion>,
     },
     Occurrence {
         occurrence: Occurrence,
@@ -594,18 +557,6 @@ pub enum Event {
         fact: PositionFact,
     },
 
-    /// Establishes one balance-affecting stream's coverage of a reconciliation window (e.g.
-    /// cursor-to-EOF genesis traversal or witnessed opening) for `(origin, account, asset)`.
-    /// Reconciliation activates only once EVERY stream in `required_streams` has completed for the
-    /// same window basis.
-    HistoryWindow {
-        origin: String,
-        account: String,
-        asset: Asset,
-        stream: String,
-        required_streams: Vec<String>,
-        window: ReconciliationWindow,
-    },
     /// One confirmed execution fill on an order in an explicit quote/settlement `asset`.
     Fill {
         origin: String,
@@ -741,7 +692,6 @@ impl Event {
             | Event::BalanceAttested { .. }
             | Event::PositionAttested { .. }
             | Event::CashPosting { .. }
-            | Event::HistoryWindow { .. }
             | Event::OrderState { .. }
             | Event::Fill { .. }
             | Event::SourceServed { .. }
@@ -801,7 +751,6 @@ impl Event {
             | Event::CashPosting { .. }
             | Event::AccountEvidence { .. }
             | Event::PositionEvidence { .. }
-            | Event::HistoryWindow { .. }
             | Event::Fill { .. }
             | Event::OrderState { .. }
             | Event::SourceServed { .. }

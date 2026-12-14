@@ -4498,10 +4498,7 @@ fn parse_flex_yyyymmdd(raw: &str) -> Option<(u32, u8, u8)> {
 
 /// Zero-dependency structural XML decoder for IBKR Flex Web Service Activity Statements
 /// (`channel == "flex/statement"`). Emits exact `CashPosting`s, `Fill`s, `PositionAttested` /
-/// `PositionFact::Inventory`, and a truthful `HistoryWindow` (`CompleteFromGenesis` strictly when
-/// `period == "Inception"` OR keeper-signed `<AccountInformation dateOpened="..."/>` proves
-/// `fromDate <= dateOpened`; else `CompleteTraversal` so bounded YTD/365d statements never
-/// fabricate inception coverage).
+/// `PositionFact::Inventory`, each a fact the statement itself states.
 fn decode_flex_statement(
     channel: &str,
     default_account: &str,
@@ -4521,9 +4518,6 @@ fn decode_flex_statement(
     let mut events: Vec<Event> = Vec::new();
     let mut saw_statement = false;
     let mut cur_account = default_account.to_owned();
-    let mut cur_period = String::new();
-    let mut cur_from_date: Option<(u32, u8, u8)> = None;
-    let mut cur_date_opened: Option<(u32, u8, u8)> = None;
     let mut account_information = false;
     let mut through = None;
     let mut cur_base_currency: Option<String> = None;
@@ -4537,9 +4531,6 @@ fn decode_flex_statement(
     #[allow(clippy::too_many_arguments)]
     let flush_statement = |events: &mut Vec<Event>,
                            account: &str,
-                           period: &str,
-                           from_date: Option<(u32, u8, u8)>,
-                           date_opened: Option<(u32, u8, u8)>,
                            base_currency: Option<&str>,
                            saw_currency_cash_report: bool,
                            base_summary_cash: Option<(String, Q)>,
@@ -4570,26 +4561,6 @@ fn decode_flex_statement(
                     });
                 }
             }
-        }
-        if currencies.is_empty() {
-            currencies.insert("USD".to_owned());
-        }
-        let covers_inception = period.eq_ignore_ascii_case("Inception")
-            || matches!((from_date, date_opened), (Some(from_d), Some(opened_d)) if from_d <= opened_d);
-        let window = if covers_inception {
-            view::ReconciliationWindow::CompleteFromGenesis
-        } else {
-            view::ReconciliationWindow::CompleteTraversal
-        };
-        for ccy in currencies.iter() {
-            events.push(Event::HistoryWindow {
-                origin: ORIGIN.to_owned(),
-                account: account.to_owned(),
-                asset: asset(ccy),
-                stream: "flex/statement".to_owned(),
-                required_streams: vec!["flex/statement".to_owned()],
-                window: window.clone(),
-            });
         }
         if saw_open_positions && open_position_count == 0 {
             events.push(Event::PositionEvidence {
@@ -4670,9 +4641,6 @@ fn decode_flex_statement(
                     flush_statement(
                         &mut events,
                         &cur_account,
-                        &cur_period,
-                        cur_from_date,
-                        cur_date_opened,
                         cur_base_currency.as_deref(),
                         cur_saw_currency_cash_report,
                         cur_base_summary_cash.take(),
@@ -4688,12 +4656,6 @@ fn decode_flex_statement(
                 } else {
                     cur_account = default_account.to_owned();
                 }
-                cur_period = match attrs.get("period") {
-                    Some(p) => p.clone(),
-                    None => String::new(),
-                };
-                cur_from_date = attrs.get("fromDate").and_then(|s| parse_flex_yyyymmdd(s));
-                cur_date_opened = None;
                 account_information = false;
                 through=attrs.get("toDate").and_then(|s|parse_flex_yyyymmdd(s));
                 cur_base_currency = None;
@@ -4714,7 +4676,6 @@ fn decode_flex_statement(
                 }
                 account_information=true;
                 if let Some(opened) = attrs.get("dateOpened").and_then(|s| parse_flex_yyyymmdd(s)) {
-                    cur_date_opened = Some(opened);
                     if let (Some(entity),Some(end))=(attrs.get("ibEntity").filter(|e|!e.is_empty()),through) {
                         if cur_account.is_empty() || opened>end {return Err(DecodeError::new(ORIGIN,channel,"invalid statement identity interval"));}
                         let day=|(y,m,d):(u32,u8,u8)|format!("{y:04}{m:02}{d:02}");
@@ -5211,9 +5172,6 @@ fn decode_flex_statement(
     flush_statement(
         &mut events,
         &cur_account,
-        &cur_period,
-        cur_from_date,
-        cur_date_opened,
         cur_base_currency.as_deref(),
         cur_saw_currency_cash_report,
         cur_base_summary_cash.take(),
@@ -5921,7 +5879,6 @@ mod tests {
 </FlexQueryResponse>"#;
         let evs = read(Reader::FlexStatement, "flex/statement", "", live_shaped).expect("decode flex xml");
         let mut sum = Q::zero();
-        let mut saw_traversal_window = false;
         for ev in &evs {
             match ev {
                 Event::CashPosting {
@@ -5936,17 +5893,6 @@ mod tests {
                             || posting_id == "flex:cash:44700162376"
                     );
                     sum = sum.add(amount);
-                }
-                Event::HistoryWindow {
-                    account, window, ..
-                } => {
-                    assert_eq!(account, "U30490765");
-                    // YearToDate MUST NOT fabricate CompleteFromGenesis!
-                    assert!(matches!(
-                        window,
-                        view::ReconciliationWindow::CompleteTraversal
-                    ));
-                    saw_traversal_window = true;
                 }
                 Event::ListingDeclared { .. }
                 | Event::AgreementTerms { .. }
@@ -5980,7 +5926,6 @@ mod tests {
             }
         }
         assert!(sum == Q::from_u64(59));
-        assert!(saw_traversal_window);
 
         // Adversarial controls: Fail status and non-Flex XML MUST fail closed!
         assert!(read(
@@ -5991,9 +5936,7 @@ mod tests {
         .is_err());
         assert!(read(Reader::FlexStatement, "flex/statement", "", b"<OtherXml />").is_err());
 
-        // Positive inception proof: keeper-signed `AccountInformation dateOpened="20261204"` with
-        // `fromDate="20260101" <= dateOpened` proves full history from account inception AND empty
-        // `<OpenPositions>` proves complete empty position inventory.
+        // An empty `<OpenPositions>` states a complete, empty position inventory.
         let with_date_opened = br#"<FlexQueryResponse queryName="Ledger" type="AF">
 <FlexStatements count="1">
 <FlexStatement accountId="U30490765" fromDate="20260101" toDate="20261210" period="YearToDate" whenGenerated="20261211;233704">
@@ -6010,18 +5953,7 @@ mod tests {
 </FlexStatement>
 </FlexStatements>
 </FlexQueryResponse>"#;
-        let evs_inc = read(Reader::FlexStatement, "flex/statement", "", with_date_opened).expect("decode inception xml");
-        assert!(
-            evs_inc.iter().any(|ev| matches!(
-                ev,
-                Event::HistoryWindow {
-                    account,
-                    window: view::ReconciliationWindow::CompleteFromGenesis,
-                    ..
-                } if account == "U30490765"
-            )),
-            "fromDate <= dateOpened MUST prove CompleteFromGenesis"
-        );
+        let evs_inc = read(Reader::FlexStatement, "flex/statement", "", with_date_opened).expect("decode statement xml");
         assert!(
             evs_inc.iter().any(|ev| matches!(
                 ev,
@@ -6032,28 +5964,6 @@ mod tests {
                 } if account == "U30490765" && attestations.is_empty()
             )),
             "empty <OpenPositions> MUST emit complete empty PositionFact::Inventory"
-        );
-
-        // Adversarial control: account opened BEFORE `fromDate` MUST NOT claim CompleteFromGenesis!
-        let older_account = br#"<FlexQueryResponse queryName="Ledger" type="AF">
-<FlexStatements count="1">
-<FlexStatement accountId="U30490765" fromDate="20260101" toDate="20261210" period="YearToDate">
-<AccountInformation dateOpened="20251231" />
-<OpenPositions />
-</FlexStatement>
-</FlexStatements>
-</FlexQueryResponse>"#;
-        let evs_old = read(Reader::FlexStatement, "flex/statement", "", older_account).expect("decode older acct xml");
-        assert!(
-            evs_old.iter().any(|ev| matches!(
-                ev,
-                Event::HistoryWindow {
-                    account,
-                    window: view::ReconciliationWindow::CompleteTraversal,
-                    ..
-                } if account == "U30490765"
-            )),
-            "fromDate > dateOpened MUST stay CompleteTraversal"
         );
 
         // Positive real-shape single-currency IBKR Flex: `<CashReportCurrency currency="BASE_SUMMARY"

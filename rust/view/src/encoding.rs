@@ -39,7 +39,6 @@ use crate::event::LifecycleKind;
 use crate::event::OrderIntent;
 use crate::event::PositionFact;
 use crate::event::PostingOrder;
-use crate::event::ReconciliationWindow;
 use crate::event::RfqAction;
 use crate::event::RfqDetails;
 use crate::event::RfqLegSelection;
@@ -114,8 +113,6 @@ use crate::transition::OrderRequest;
 use crate::transition::Transition;
 use exact::amount::Rounding;
 use exact::certificate::UnderlyingDomain;
-use exact::conservation::CoverageRequirement;
-use exact::conservation::HistoryCoverage;
 use exact::conservation::Occurrence;
 use exact::conservation::PostingTerm;
 use exact::instant::Offset;
@@ -848,7 +845,6 @@ choice!(Op {
     10 => BindEntry { key, id, request, reply },
     11 => RetireKeeperStream { origin, stream },
     12 => KeeperDelivery(f0),
-    13 => RetireKeeperHistory { origin, account, version },
 });
 choice!(Event {
     0 => ListingDeclared { listing, constituting_source, params, legs },
@@ -871,7 +867,6 @@ choice!(Event {
     17 => CashPosting { origin, account, asset, posting_id, amount, kind, effective_at, order },
     18 => AccountEvidence { origin, account, asset, fact },
     19 => PositionEvidence { origin, account, fact },
-    20 => HistoryWindow { origin, account, asset, stream, required_streams, window },
     21 => Fill { origin, account, asset, listing, order_id, trade_id, side, intent, price, qty, fee },
     22 => OrderState { origin, account, asset, listing, order_id, client_order_id, side, intent, limit, qty, filled, terminal, status },
     23 => SourceServed { source, digest, version_tag, published_at, effective_at, supersedes, content_type, body, body_len, body_stored },
@@ -943,7 +938,6 @@ choice!(AccountFact {
     7 => SeparateCommission { trade_id, posting_id },
     8 => OrderAddress { order_id, api_client, address },
     9 => OccurrenceSource { occurrence_id, source, record_id },
-    10 => InceptionCoverage { completion_id, required, observed, attestation_cut, sources },
     11 => Occurrence { occurrence },
     12 => PostingTerm { term, source },
     13 => PostingCause { posting_id, occurrence_id, term_id, order_id },
@@ -958,16 +952,9 @@ choice!(PositionFact {
     3 => Posting { listing, posting_id, quantity },
     4 => Attestation { listing, quantity },
     5 => Inventory { attestations },
-    6 => InceptionCoverage { required, observed, inventory_cut, sources },
     7 => Occurrence { occurrence },
     8 => PostingTerm { term, source },
     9 => PostingCause { listing, posting_id, occurrence_id, term_id },
-});
-choice!(ReconciliationWindow {
-    0 => Unestablished,
-    1 => CompleteTraversal,
-    2 => CompleteFromGenesis,
-    3 => FromWitnessedOpening { opening, effective_from },
 });
 choice!(OrderIntent {
     0 => BuyLong,
@@ -1051,8 +1038,6 @@ record!(WalletLeg { order_id, listing, side, price, commission });
 record!(PostingInputs { occurrence_id, record_id, posting_id, kind, listing, inputs, effective_at, order_id });
 record!(OrderFeeInputs { occurrence_id, record_id, posting_id, order_id, listing, role, context, quantity, yes_price, outlay_price, cumulative_quantity, cumulative_fee, effective_at });
 record!(OccurrenceSource { source, record_id, first_received_cut });
-record!(CoverageRequirement { stream, through });
-record!(HistoryCoverage { stream, from_inception, through });
 record!(Occurrence { id, inputs });
 record!(PostingTerm { id, input_count, expression });
 record!(SettlementClaimInput { occurrence_id, record_id, posting_id, listing, before_quantity, after_quantity, yes_payout, no_payout, resolution_side, effective_at, stated_cash_amount });

@@ -17,9 +17,7 @@ use std::thread;
 use std::time::Duration;
 
 use desk::Desk;
-use exact::fees::CashCheck;
 use exact::num::{Mag, PosMag, Sign, Q};
-use exact::opt::Opt;
 
 const USAGE: &str = "usage: desk <count|follow|books|reconcile|streams|compact|compact-retention|bench-compact|export-public> TAPE [--out PATH] [--max-records N] [--max-rolling N] [--min-wall-ns NS] [--from-last-began] [--keeper-only] [--segments N] [--level N] [--archive PATH] [--blob-dir PATH]";
 
@@ -268,7 +266,7 @@ fn run() -> Result<(), String> {
             let c = desk.counts();
             let gaps = desk.view().acquisition_gap_summary();
             println!(
-                "records={} events={} decode_errors={} streams_answered={}/{} listings={} books={} top_quotes={} stream_ticks={} accounts={} positions={} open_rfqs={} sources={} gaps_total={} (parent={} source={} body={} history={} conflicts={})",
+                "records={} events={} decode_errors={} streams_answered={}/{} listings={} books={} top_quotes={} stream_ticks={} accounts={} positions={} open_rfqs={} sources={} gaps_total={} (parent={} source={} body={} conflicts={})",
                 c.records,
                 c.events,
                 c.decode_errors,
@@ -286,7 +284,6 @@ fn run() -> Result<(), String> {
                 gaps.parent_agreements_missing,
                 gaps.governing_sources_unfetched,
                 gaps.governing_bodies_missing,
-                gaps.history_streams_incomplete,
                 gaps.normative_conflicts,
             );
             for (origin, count) in &c.by_origin {
@@ -379,38 +376,34 @@ fn run() -> Result<(), String> {
             let mut unresolved = 0;
             for ledger in desk.view().accounts().values() {
                 let asset = String::from_utf8_lossy(ledger.asset.id().code());
-                let status = match ledger.reconcile() {
-                    CashCheck::Unestablished { attested, postings } => {
-                        unresolved += 1;
-                        let att = match attested {
-                            Opt::Some { value } => format_q(&value),
-                            Opt::None => "none".to_owned(),
-                        };
-                        format!("UNESTABLISHED attested={att} postings={postings}")
+                let established = matches!(
+                    desk.view().check_opening_cash(ledger),
+                    exact::certificate::Verdict::Established { .. }
+                );
+                let status = match desk.view().check_opening_cash(ledger) {
+                    exact::certificate::Verdict::Established { checked } => {
+                        format!("ESTABLISHED cash={}", format_q(&checked))
                     }
-                    CashCheck::Reconciled { balance, postings } => {
+                    exact::certificate::Verdict::Rejected { reason } => {
+                        unresolved += 1;
                         format!(
-                            "RECONCILED balance={} postings={postings}",
-                            format_q(&balance)
+                            "PENDING {}",
+                            desk::proposer::qmath::reject_reason_name(reason)
                         )
                     }
-                    CashCheck::Residual {
-                        computed,
-                        attested,
-                        residual,
-                        postings,
+                    exact::certificate::Verdict::Refuted {
+                        kind, violation, ..
                     } => {
                         unresolved += 1;
                         format!(
-                            "RESIDUAL computed={} attested={} residual={} postings={postings}",
-                            format_q(&computed),
-                            format_q(&attested),
-                            format_q(&residual)
+                            "REFUTED {} violation={}",
+                            desk::proposer::qmath::witness_kind_name(kind),
+                            format_q(&violation)
                         )
                     }
                 };
                 println!(
-                    "origin={} account={} asset={} total_cash={} available={} hold={} net_liq={} streams={}/{} fills={} orders={} conflicts={} {status} keeper={}",
+                    "origin={} account={} asset={} total_cash={} available={} hold={} net_liq={} opening={:?} fills={} orders={} conflicts={} {status} keeper={}",
                     ledger.origin,
                     ledger.account,
                     asset,
@@ -418,16 +411,13 @@ fn run() -> Result<(), String> {
                     format_opt_q(ledger.attested_available.as_ref()),
                     format_opt_q(ledger.attested_hold.as_ref()),
                     format_opt_q(ledger.attested_net_liquidation.as_ref()),
-                    ledger.completed_streams.intersection(&ledger.required_streams).count(),
-                    ledger.required_streams.len(),
+                    desk.view().opening(ledger),
                     ledger.fills.len(),
                     ledger.orders.len(),
                     ledger.conflicts.len(),
                     intake::admission::keeper_receipt(desk.view(), ledger),
                 );
-                if !ledger.conflicts.is_empty()
-                    && matches!(ledger.reconcile(), CashCheck::Reconciled { .. })
-                {
+                if !ledger.conflicts.is_empty() && established {
                     unresolved += 1;
                 }
             }

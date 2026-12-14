@@ -739,8 +739,7 @@ impl Replica {
                 | Op::LiquidityReservation { .. }
                 | Op::BindEntry { .. }
                 | Op::RetireKeeperStream { .. }
-                | Op::KeeperDelivery(_)
-                | Op::RetireKeeperHistory { .. } => {}
+                | Op::KeeperDelivery(_) => {}
             }
         }
         self.next = *cut + 1;

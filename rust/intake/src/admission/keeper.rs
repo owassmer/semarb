@@ -24,16 +24,10 @@ impl<'a> Evidence<'a> {
         let ledger = self.ledger;
         let c = &self.coverage;
         let miss = |s: Option<u64>| s.is_none_or(|seq| seq >= self.cut);
-        let last = ledger
-            .active_inception_completion
-            .and_then(|id| ledger.inception_completions.get(&id));
-        let total = match (ledger.attested_cut, last) {
-            (None, _) => "total cash attestation",
-            (_, None) => "cash postings from inception through total cash",
-            (Some(seq), Some(old)) if seq > old.attestation_cut => {
-                "cash postings and revisions through newer total cash"
-            }
-            _ => "current retained and conserved total cash",
+        let total = if ledger.attested_cut.is_none() {
+            "total cash attestation"
+        } else {
+            "total cash established from the account's opening"
         };
         [
             (miss(c.total), total),
@@ -179,14 +173,6 @@ pub(super) fn fingerprint(
         let mut members = Vec::new();
         for member in &component.members {
             let coverage = view.keeper_coverage(&member.origin, &member.account, &member.asset);
-            let confirmation = view.statement_confirmation(member).map(|s| {
-                (
-                    s.window.roster.seq,
-                    s.window.end.seq,
-                    view.execution_span(&member.origin, &member.account)
-                        .map(|e| (e.first_cut, e.last_cut, e.from_ns, e.through_ns)),
-                )
-            });
             members.push((
                 &member.origin,
                 &member.account,
@@ -196,14 +182,13 @@ pub(super) fn fingerprint(
                 coverage.hold,
                 coverage.net_liquidation,
                 coverage.inventory,
-                member.active_inception_completion,
-                confirmation,
+                view.opening(member),
                 &member.recourse,
             ));
         }
         rows.push((&component.root.origin, &component.root.account, members));
     }
-    let bytes = serde_json::to_vec(&("funding-basis-v2", view::scoped_key(asset.id()), rows))
+    let bytes = serde_json::to_vec(&("funding-basis-v3", view::scoped_key(asset.id()), rows))
         .map_err(|e| e.to_string())?;
     Ok(tape::blob::sha256_bytes(&bytes))
 }
@@ -253,9 +238,6 @@ pub fn keeper_receipt(view: &View, ledger: &AccountLedger) -> Value {
     let evidence = Evidence::at(view, ledger, view.cut_u64());
     let c = &evidence.coverage;
     let positions = view.account_positions(&ledger.origin, &ledger.account);
-    let history = ledger
-        .active_inception_completion
-        .and_then(|id| ledger.inception_completions.get(&id));
     let production = match crate::clearing::domain(view, ledger) {
         Ok(d) => {
             json!({"verified":d.environment=="production", "domain":d.domain, "correspondence":d.correspondence})
@@ -291,13 +273,6 @@ pub fn keeper_receipt(view: &View, ledger: &AccountLedger) -> Value {
             |e| json!({"delivery":delivery(&e.window),"requested_days":e.days,"rows":e.rows.len()}),
         );
     let previews=view.preview_deliveries(&ledger.origin,&ledger.account).filter(|p|p.asset==view::scoped_key(ledger.asset.id())).map(|p|json!({"delivery":delivery(&p.window),"contract":p.contract,"initial_reported":p.initial.is_some(),"maintenance_reported":p.maintenance.is_some(),"equity_change_reported":p.equity_with_loan.is_some(),"commission_matches_current_one_taker_fill":preview_fee(view,ledger,p)})).collect::<Vec<_>>();
-    let declared = view
-        .current_utc()
-        .and_then(|at| view.cash_history_spec(&ledger.origin, &at))
-        .map(|s| &s.required_streams);
-    let confirmation = view
-        .statement_confirmation(ledger)
-        .map(|s| s.window.end.seq);
     let activity = view
         .execution_span(&ledger.origin, &ledger.account)
         .map(|span| {
@@ -308,7 +283,7 @@ pub fn keeper_receipt(view: &View, ledger: &AccountLedger) -> Value {
         "funding_check":check(view, ledger, evidence.cut).map(|c| c.members.len()),
         "reported_not_coverage":{"summary":summary,"positions":position,"executions":executions,"hypotheticals":previews,"conditional_fill_fees":conditional,
             "physical_quote_and_base_receipts":view.physical_delivery(ledger)},
-        "history":{"declared":declared,"required":ledger.required_streams,"completed":ledger.completed_streams,"bound_total":history.map(|h|h.attestation_cut),"completed_at":history.map(|h|h.first_received_cut),"confirmed_summary":confirmation,"empty_execution_inquiries":activity},
+        "history":{"custody":view.custody_start(&ledger.origin).map(|(cut, _)| cut),"opening":view.opening(ledger),"empty_execution_inquiries":activity},
         "observed":{"total":ledger.attested_cut,"available":ledger.available_cut,"hold":ledger.hold_cut,"net_liquidation":ledger.net_liquidation_cut,"inventory":positions.and_then(|p|p.inventory_cut)},
         "covered":{"total":c.total,"available":c.available,"hold":c.hold,"net_liquidation":c.net_liquidation,"inventory":c.inventory},
         "required_for_funding":evidence.required().collect::<Vec<_>>()})

@@ -228,25 +228,6 @@ pub struct OccurrenceSource {
     pub first_received_cut: u64,
 }
 
-/// Exact receipt coordinates and immutable source identities used by the account admission
-/// boundary. Consumers can pin this alongside a decision and invalidate it on new evidence.
-pub struct ConservationEvidence {
-    pub origin: String,
-    pub account: String,
-    pub cash: Vec<CashEvidence>,
-    pub position_inventory_cut: Option<u64>,
-    pub position_evidence_cut: Option<u64>,
-    pub sources: Vec<(SourceVersion, u64)>,
-    pub verdict: exact::certificate::Verdict<Q>,
-}
-
-pub struct CashEvidence {
-    pub asset: exact::name::Asset,
-    pub attestation_cut: Option<u64>,
-    pub completion: Option<(u64, u64, u64)>,
-    pub evidence_cut: u64,
-}
-
 #[derive(Clone, PartialEq, Eq)]
 pub enum ConservationSubject {
     Account,

@@ -1,7 +1,7 @@
 //! Exact account conservation, occurrence-bound posting terms, and continuation funding.
 //!
-//! A keeper attestation is compared with the sum of the *recorded signed postings*, from zero
-//! only when every declared history stream supplies inception coverage. A term check evaluates
+//! A later keeper statement is explained by the established figure plus the *recorded signed
+//! postings* received since (`check_explained`). A term check evaluates
 //! the published expression on the causing occurrence; a caller cannot supply an expected amount
 //! in place of that evaluation. Cash and instrument positions use the same additive law, in
 //! separate coordinates. No account, currency, or instrument is netted with another.
@@ -11,8 +11,6 @@
 //! Bellman inequality. The shell records facts and enforces these verdicts; it does not reproduce
 //! these calculations.
 
-pub mod attested;
-pub mod partition;
 
 use alloc::vec::Vec;
 
@@ -28,24 +26,6 @@ use crate::schema::Side;
 pub enum Coordinate {
     Cash,
     Position,
-}
-
-/// One required source stream and the comparable source cut through which it must be complete.
-/// Identifiers are local names supplied by the canonical interner, never fungible cash pools.
-#[derive(Clone, PartialEq, Eq)]
-pub struct CoverageRequirement {
-    pub stream: u64,
-    pub through: u64,
-}
-
-/// Evidence that a declared stream covers inception through a source cut. Reaching the end of a
-/// recent-history endpoint does not establish `from_inception`; the source's archive boundary
-/// must be discharged by the acquisition layer before it may supply this fact.
-#[derive(Clone, PartialEq, Eq)]
-pub struct HistoryCoverage {
-    pub stream: u64,
-    pub from_inception: bool,
-    pub through: u64,
 }
 
 /// Values read from one causing occurrence, independent of the keeper's posted amount.
@@ -310,30 +290,6 @@ pub fn remaining_commitment(cumulative_debit_cap: &Q, posted_signed_debit: &Q) -
     }
 }
 
-/// Bind the coverage witness to the actual keeper attestation being used for admission. A
-/// previously reconciled cut cannot authorize a later attestation without renewed coverage.
-pub fn check_attestation_binding(covered_cut: &Opt<u64>, attested_cut: &Opt<u64>) -> Verdict<u64> {
-    match covered_cut {
-        Opt::None => Verdict::Rejected {
-            reason: RejectReason::IncompleteHistory,
-        },
-        Opt::Some { value: covered } => match attested_cut {
-            Opt::None => Verdict::Rejected {
-                reason: RejectReason::AttestationMissing,
-            },
-            Opt::Some { value: attested } => {
-                if covered == attested {
-                    Verdict::Established { checked: *attested }
-                } else {
-                    Verdict::Rejected {
-                        reason: RejectReason::IncompleteHistory,
-                    }
-                }
-            }
-        },
-    }
-}
-
 fn residual_kind(coordinate: Coordinate) -> WitnessKind {
     match coordinate {
         Coordinate::Cash => WitnessKind::CashResidual,
@@ -358,62 +314,6 @@ pub fn compare_amounts(coordinate: Coordinate, computed: &Q, attested: &Q) -> Ve
     }
 }
 
-fn stream_unique_before(required: &[CoverageRequirement], index: usize) -> bool {
-    let mut earlier = 0;
-    while earlier < index {
-        if required[earlier].stream == required[index].stream {
-            return false;
-        }
-        earlier += 1;
-    }
-    true
-}
-
-fn observed_covers(required: &CoverageRequirement, observed: &[HistoryCoverage]) -> bool {
-    let mut covered = false;
-    let mut j = 0;
-    while j < observed.len() {
-        if observed[j].stream == required.stream {
-            if !observed[j].from_inception || observed[j].through < required.through {
-                return false;
-            }
-            covered = true;
-        }
-        j += 1;
-    }
-    covered
-}
-
-/// Validate the entire declared coverage inventory, not a count whose zero can hide an empty
-/// universe. Repeated source facts are harmless only when they agree; conflicting facts reject.
-pub fn check_inception_coverage(
-    required: &[CoverageRequirement],
-    observed: &[HistoryCoverage],
-) -> Verdict<usize> {
-    if required.is_empty() {
-        return Verdict::Rejected {
-            reason: RejectReason::IncompleteHistory,
-        };
-    }
-    let mut i = 0;
-    while i < required.len() {
-        if !stream_unique_before(required, i) {
-            return Verdict::Rejected {
-                reason: RejectReason::DimensionMismatch,
-            };
-        }
-        if !observed_covers(&required[i], observed) {
-            return Verdict::Rejected {
-                reason: RejectReason::IncompleteHistory,
-            };
-        }
-        i += 1;
-    }
-    Verdict::Established {
-        checked: required.len(),
-    }
-}
-
 /// The single zero-opening additive fold used for both cash and position conservation.
 pub fn sum_postings(postings: &[Q]) -> Q {
     let mut total = Q::zero();
@@ -423,45 +323,6 @@ pub fn sum_postings(postings: &[Q]) -> Q {
         i += 1;
     }
     total
-}
-
-/// Reconstruct one coordinate from inception and compare it with its keeper attestation.
-/// Incomplete coverage, conflicts, and missing attestations are structural rejection, never an
-/// admitted zero opening or an equality obtained by omitting the missing coordinate.
-pub fn check_conservation(
-    coordinate: Coordinate,
-    required: &[CoverageRequirement],
-    coverage: &[HistoryCoverage],
-    postings: &[Q],
-    attested: &Opt<Q>,
-    has_conflict: bool,
-) -> Verdict<Q> {
-    if has_conflict {
-        return Verdict::Rejected {
-            reason: RejectReason::AccountConflict,
-        };
-    }
-    match check_inception_coverage(required, coverage) {
-        Verdict::Established { checked: _ } => {}
-        Verdict::Rejected { reason } => return Verdict::Rejected { reason },
-        Verdict::Refuted {
-            kind,
-            loc,
-            violation,
-        } => {
-            return Verdict::Refuted {
-                kind,
-                loc,
-                violation,
-            };
-        }
-    }
-    match attested {
-        Opt::None => Verdict::Rejected {
-            reason: RejectReason::AttestationMissing,
-        },
-        Opt::Some { value } => compare_amounts(coordinate, &sum_postings(postings), value),
-    }
 }
 
 /// A later statement of a coordinate is explained by an established one when the established

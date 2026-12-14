@@ -132,12 +132,6 @@ pub enum Op {
     RetireKeeperStream { origin: String, stream: u64 },
     /// `View::record_keeper_delivery`.
     KeeperDelivery(Delivery),
-    /// `View::retire_keeper_history` at this receipt's cut.
-    RetireKeeperHistory {
-        origin: String,
-        account: String,
-        version: SourceVersion,
-    },
 }
 
 impl Op {
@@ -156,8 +150,7 @@ impl Op {
             | Op::LiquidityReservation { .. }
             | Op::BindEntry { .. }
             | Op::RetireKeeperStream { .. }
-            | Op::KeeperDelivery(_)
-            | Op::RetireKeeperHistory { .. } => None,
+            | Op::KeeperDelivery(_) => None,
         }
     }
 
@@ -182,8 +175,7 @@ impl Op {
             | Op::LiquidityReservation { .. }
             | Op::BindEntry { .. }
             | Op::RetireKeeperStream { .. }
-            | Op::KeeperDelivery(_)
-            | Op::RetireKeeperHistory { .. } => false,
+            | Op::KeeperDelivery(_) => false,
         }
     }
 }
@@ -257,11 +249,6 @@ impl View {
             }
             Op::RetireKeeperStream { origin, stream } => self.retire_keeper_stream(origin, *stream),
             Op::KeeperDelivery(delivery) => self.record_keeper_delivery(delivery.clone()),
-            Op::RetireKeeperHistory {
-                origin,
-                account,
-                version,
-            } => self.retire_keeper_history(origin, account, version, cut),
         }
     }
 

@@ -154,9 +154,6 @@ fn main() -> Result<(), String> {
                 String::from_utf8_lossy(&source.digest.lower_hex())
             )
         };
-        let completion = ledger
-            .active_inception_completion
-            .and_then(|id| ledger.inception_completions.get(&id));
         let missing = if let Err(reason) = view.physical_delivery(ledger) {
             json!({ "physical_delivery": reason })
         } else if !matches!(view.check_opening_cash(ledger), Verdict::Established { .. }) {
@@ -170,39 +167,8 @@ fn main() -> Result<(), String> {
                 "opening": view.opening(ledger),
                 "total_cash_attested_at": ledger.attested_cut,
             })
-        } else if let Some(completion) = completion {
-            let unretained: Vec<_> = completion
-                .sources
-                .iter()
-                .filter(|source| !view.has_retained_source(source))
-                .map(named)
-                .collect();
-            let balance = ledger.attestation_sources.get(&completion.attestation_cut);
-            if !unretained.is_empty() {
-                json!({ "completion_sources_not_retained": unretained })
-            } else {
-                match balance {
-                    None => json!({ "no_source_for_balance_attested_at": completion.attestation_cut }),
-                    Some(source) if !completion.sources.contains(source) => {
-                        json!({ "completion_does_not_cite_balance_source": named(source) })
-                    }
-                    Some(_) => json!("the history is complete; a later step of the check refuses"),
-                }
-            }
         } else {
-            json!({
-                "no_inception_completion": {
-                    "required_streams": ledger.required_streams,
-                    "completed_streams": ledger.completed_streams,
-                    "streams_without_completion": ledger
-                        .required_streams
-                        .difference(&ledger.completed_streams)
-                        .collect::<Vec<_>>(),
-                    "completions_received": ledger.inception_completions.len(),
-                    "postings": ledger.postings.len(),
-                    "fills": ledger.fills.len(),
-                }
-            })
+            json!("the account is established from its opening; a later step of the check refuses")
         };
         // And what the clearing domain wants: the venue's capital-environment term, and the
         // governing document that term cites, retained.

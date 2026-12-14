@@ -7,15 +7,13 @@ use std::path::Path;
 use exact::amount::ScalarExpr;
 use exact::certificate::{RejectReason, Verdict, WitnessKind};
 use exact::conservation::{
-    binary_execution_claim, check_cash_path, check_conservation, check_continuation_transition,
-    check_inception_coverage, check_posting_term, check_principal_claim, claim_after, claim_value,
-    compare_amounts, releasable_after_reconciliation, remaining_commitment, sum_postings,
-    unsettled_cash, ClaimPosition, Coordinate, CoverageRequirement, HistoryCoverage, Occurrence,
-    PostingTerm, TermPosting,
+    binary_execution_claim, check_cash_path, check_continuation_transition, check_explained,
+    check_posting_term, check_principal_claim, claim_after, claim_value, compare_amounts,
+    releasable_after_reconciliation, remaining_commitment, sum_postings, unsettled_cash,
+    ClaimPosition, Coordinate, Occurrence, PostingTerm, TermPosting,
 };
 use exact::decimal::{read, Exponents};
 use exact::num::Q;
-use exact::opt::Opt;
 use flate2::read::GzDecoder;
 use serde_json::Value;
 
@@ -784,67 +782,20 @@ fn real_pmus_fills_and_resolutions_reconstruct_the_empty_position_inventory() {
 }
 
 #[test]
-fn coverage_is_required_and_nonzero_cash_residuals_fail_in_both_directions() {
-    // These are explicit checker controls, not a claim that a recent endpoint proves genesis.
-    let required = vec![
-        CoverageRequirement {
-            stream: 1,
-            through: 9,
-        },
-        CoverageRequirement {
-            stream: 2,
-            through: 9,
-        },
-    ];
-    let covered = vec![
-        HistoryCoverage {
-            stream: 1,
-            from_inception: true,
-            through: 9,
-        },
-        HistoryCoverage {
-            stream: 2,
-            from_inception: true,
-            through: 9,
-        },
-    ];
-    assert!(matches!(
-        check_inception_coverage(&[], &[]),
-        Verdict::Rejected { .. }
-    ));
-    assert!(matches!(
-        check_inception_coverage(&required, &covered[..1]),
-        Verdict::Rejected { .. }
-    ));
-    let mut recent = covered.clone();
-    recent[1].from_inception = false;
-    assert!(matches!(
-        check_inception_coverage(&required, &recent),
-        Verdict::Rejected { .. }
-    ));
+fn a_later_statement_is_explained_only_by_an_exact_sum_and_a_residual_fails_in_both_directions() {
+    // An established 0.00 plus every posting received since must equal the later statement.
     let postings = [q("100"), q("-2.61")];
-    let check = |attested: Q, conflict: bool| {
-        check_conservation(
-            Coordinate::Cash,
-            &required,
-            &covered,
-            &postings,
-            &Opt::Some { value: attested },
-            conflict,
-        )
-    };
+    let check = |stated: Q| check_explained(Coordinate::Cash, &Q::zero(), &postings, &stated);
     assert!(
-        matches!(check(q("97.39"), false), Verdict::Established { checked } if checked == q("97.39"))
+        matches!(check(q("97.39")), Verdict::Established { checked } if checked == q("97.39"))
     );
-    for attested in [q("97.3899"), q("97.3901")] {
-        assert!(matches!(check(attested, false), Verdict::Refuted {
+    for stated in [q("97.3899"), q("97.3901")] {
+        assert!(matches!(check(stated), Verdict::Refuted {
             kind: WitnessKind::CashResidual, violation, .. } if violation == q("0.0001")));
     }
     assert!(matches!(
-        check(q("97.39"), true),
-        Verdict::Rejected {
-            reason: RejectReason::AccountConflict
-        }
+        check_explained(Coordinate::Position, &q("3"), &[q("-1")], &q("1")),
+        Verdict::Refuted { kind: WitnessKind::PositionResidual, violation, .. } if violation == q("1")
     ));
 }
 

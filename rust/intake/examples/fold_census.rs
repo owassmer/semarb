@@ -58,7 +58,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     | Event::CashPosting { .. }
                     | Event::AccountEvidence { .. }
                     | Event::PositionEvidence { .. }
-                    | Event::HistoryWindow { .. }
                     | Event::Fill { .. }
                     | Event::OrderState { .. }
                     | Event::AccountTerms { .. }

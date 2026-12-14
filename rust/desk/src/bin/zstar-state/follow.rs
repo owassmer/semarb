@@ -423,7 +423,6 @@ impl FollowState {
                 | Event::AccountEvidence { .. }
                 | Event::PositionEvidence { .. }
                 | Event::PositionAttested { .. }
-                | Event::HistoryWindow { .. }
                 | Event::WordStated { .. }
                 | Event::OrderSubmitted { .. }
                 | Event::OrderDispatched { .. }

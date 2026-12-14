@@ -5,8 +5,8 @@ import SemArb.World.Amount
 # Account conservation and posting closure
 
 Cash and instrument positions are distinct coordinates with the same signed additive law.
-An inception claim requires the declared inventory of source streams, not a witnessed opening
-balance or the end of a recent-history endpoint. Posting terms read their causing occurrence;
+A later statement is explained by an established one plus the signed postings since. Posting
+terms read their causing occurrence;
 the keeper amount is compared with that independently evaluated value.
 
 The executable refinement is in `SemArb.Realization.Conservation`. The statements here identify
@@ -82,25 +82,6 @@ theorem claim_settlement_conserves (cash pending applied unitPayoff : ℚ)
           claimValue nextQuantity nextEntitlement unitPayoff - applied) +
         claimValue nextQuantity nextEntitlement unitPayoff =
       cash + pending + claimValue quantity entitlement unitPayoff := by ring
-
-/-- A complete source stream must begin at account inception and cover the requested cut. -/
-structure Coverage where
-  stream : Nat
-  fromInception : Bool
-  through : Nat
-
-def Covers (required observed : Coverage) : Prop :=
-  required.stream = observed.stream ∧ observed.fromInception = true ∧
-    required.through ≤ observed.through
-
-def InceptionComplete (required observed : List Coverage) : Prop :=
-  required ≠ [] ∧ ∀ r ∈ required, ∃ o ∈ observed, Covers r o
-
-theorem empty_inventory_not_complete (observed : List Coverage) :
-    ¬ InceptionComplete [] observed := by simp [InceptionComplete]
-
-theorem no_recent_window_as_genesis (r o : Coverage) (h : o.fromInception = false) :
-    ¬ Covers r o := by simp [Covers, h]
 
 /-- A posted amount is reproduced by the published term applied to its actual cause. -/
 def PostingMatches {ι : Type} (term : SemArb.World.ScalarExpr ι)

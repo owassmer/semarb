@@ -120,23 +120,26 @@ fn fold_with_sources() -> Fold {
     fold
 }
 
-/// The balance the compiler's active completion binds, by the cut of its receipt.
-fn anchor(fold: &Fold) -> Option<u64> {
+/// The control account's cash verdict under the conservation law from trading inception
+/// (ACCEPTANCE B2).
+fn established(fold: &Fold) -> bool {
     let ledger = fold
         .view()
         .account("polymarket-us", "coverage-control", &codec::num::usd_asset())
         .expect("ledger");
-    ledger
-        .active_inception_completion
-        .and_then(|id| ledger.inception_completions.get(&id))
-        .map(|completion| completion.attestation_cut)
+    matches!(
+        fold.view().check_opening_cash(ledger),
+        Verdict::Established { .. }
+    )
 }
 
-/// The history compiler completed the account's walks and bound a balance. These controls are of
-/// the compiler; the conservation law reads no completion since trading inception
-/// (ACCEPTANCE B2), and is controlled in view/tests/conservation.rs.
-fn established(fold: &Fold) -> bool {
-    anchor(fold).is_some()
+/// The statement the control account opens at.
+fn opening(fold: &Fold) -> Option<u64> {
+    let ledger = fold
+        .view()
+        .account("polymarket-us", "coverage-control", &codec::num::usd_asset())
+        .expect("ledger");
+    fold.view().opening(ledger)
 }
 
 #[test]
@@ -166,17 +169,16 @@ fn complete_native_empty_portfolio_and_history_establish_a_whole_account() {
         .view()
         .account_positions("polymarket-us", "coverage-control")
         .expect("source-declared empty inventory");
-    // The compiler completed the cash walk and the empty native inventory, and the account,
-    // whose custody began before both, is conserved from its opening (ACCEPTANCE B2).
+    // The account, whose custody began before both walks, is conserved from its opening
+    // (ACCEPTANCE B2), and its empty native inventory is complete.
     assert!(cash);
     assert!(matches!(position_check, Verdict::Established { .. }));
     assert!(matches!(
         fold.view().check_account_conservation("polymarket-us", "coverage-control"),
         Verdict::Established { .. }
     ));
-    assert_eq!(positions.inventory_cut, Some(5));
-    assert_eq!(positions.covered_inventory_cut, Some(5));
-    assert!(!positions.coverage_sources.is_empty());
+    // The inventory is the walk's own: received with its last page.
+    assert_eq!(positions.inventory_cut, Some(3));
     assert!(fold
         .view()
         .account_conservation_obligations("polymarket-us", "coverage-control")
@@ -271,11 +273,11 @@ fn complete_native_empty_portfolio_and_history_establish_a_whole_account() {
         restarted.keeper_coverage(&ledger.origin, &ledger.account, &asset)
             == fold.view().keeper_coverage(&ledger.origin, &ledger.account, &asset)
     );
-    // A later balance equal to the bound one with no posting since leaves the bound one in
-    // force: the pool still funds, and the history still binds the first balance, not this one.
+    // A later balance equal to the opening with no posting since is explained by it: the pool
+    // still funds, and the account still opens at the first statement after custody.
     assert!(fold.take(&balance(10)).decode_error.is_none());
     assert!(intake::admission::funding_basis(fold.view(), &asset).is_ok());
-    assert_eq!(anchor(&fold), Some(1));
+    assert_eq!(opening(&fold), Some(1));
 }
 
 #[test]
@@ -315,21 +317,18 @@ fn complete_inventory_covers_zero_closed_positions() {
         .values()
         .next()
         .expect("closed native instrument");
-    assert_eq!(
-        position
-            .attestation
-            .as_ref()
-            .expect("issuer zero inventory assertion")
-            .cut,
-        3
-    );
-    assert!(position
-        .attestation
-        .as_ref()
-        .expect("attestation")
-        .qty
-        .is_zero());
-    assert_eq!(positions.inventory_cut, Some(5));
+    // The instrument was bought and sold before the complete empty inventory, and no inventory
+    // ever listed it: no keeper attestation names it, and the positions law reads it as zero in
+    // every statement. Its trades arrive after that inventory, so placing them before it takes
+    // their booking time against a measured clock, which this fixture does not record: the law
+    // is pending here, and the closed instrument refutes nothing.
+    assert!(position.attestation.is_none());
+    assert_eq!(positions.inventory_cut, Some(3));
+    assert!(!matches!(
+        fold.view()
+            .check_account_positions("polymarket-us", "coverage-control"),
+        Verdict::Refuted { .. }
+    ));
     // A zero fee charged on an order the desk did not send stands as the venue states it (Owen's
     // rule, room #2399): it asks for no applicable fee term, and each such posting is established
     // at its stated amount.
@@ -356,67 +355,45 @@ fn complete_inventory_covers_zero_closed_positions() {
 }
 
 #[test]
-fn source_scope_and_unbroken_request_cursor_chain_establish_cash_coverage() {
+fn a_complete_inventory_zeroes_a_held_position_it_omits() {
     let mut fold = fold_with_sources();
-    for record in [
-        request(2, 1, None),
-        page(3, "next", false),
-        request(4, 2, Some("next")),
-        page(5, "", true),
-    ] {
-        let result = fold.take(&record);
-        assert!(result.decode_error.is_none(), "{:?}", result.decode_error);
-    }
-    assert!(established(&fold));
-    let ledger = fold
-        .view()
-        .account(
+    let inventory = |cut, positions: serde_json::Value| {
+        frame(
+            cut,
             "polymarket-us",
-            "coverage-control",
-            &codec::num::usd_asset(),
+            "rest/positions",
+            Direction::In,
+            json!({"positions":positions,"nextCursor":"","eof":true}),
         )
-        .expect("ledger");
-    let completion = ledger
-        .inception_completions
-        .values()
-        .next()
-        .expect("source-backed completion");
-    assert_eq!(completion.attestation_cut, 1);
-    assert_eq!(completion.first_received_cut, 5);
-    assert_eq!(
-        completion.sources.len(),
-        6,
-        "keeper attestation, governing scope and two request/response pairs"
-    );
-    assert!(completion
-        .sources
-        .iter()
-        .all(|source| fold.view().has_retained_source(source)));
-    // This establishes one coordinate's complete recorded history, not a position inventory or
-    // an unrelated cash/posting law. The whole-account gate remains stricter.
-    assert!(!matches!(
+    };
+    let held = |fold: &Fold| {
         fold.view()
-            .check_account_conservation("polymarket-us", "coverage-control"),
-        Verdict::Established { .. }
-    ));
-    assert!(fold.take(&balance(6)).decode_error.is_none());
-    assert!(
-        established(&fold),
-        "the same balance at a new cut, with no posting since, leaves the bound one established"
-    );
-    assert_eq!(anchor(&fold), Some(1), "and it is still the first balance that is bound");
-    for record in [
-        request(7, 1, None),
-        page(8, "next", false),
-        request(9, 2, Some("next")),
-        page(10, "", true),
-    ] {
-        fold.take(&record);
+            .account_positions("polymarket-us", "coverage-control")
+            .and_then(|positions| positions.positions.values().next())
+            .and_then(|position| position.attestation.clone())
+    };
+    // The first complete inventory states two held.
+    assert!(fold.take(&inventory_request(2)).decode_error.is_none());
+    let first = inventory(3, json!({"constructed-position-control":{"netPositionDecimal":"2"}}));
+    assert!(fold.take(&first).decode_error.is_none());
+    let two = exact::num::Q::from_u64(2);
+    assert!(held(&fold).is_some_and(|attested| attested.qty == two && attested.cut == 3));
+    // A later complete inventory omits it: it is zero as of that walk's last page.
+    let mut second = inventory_request(4);
+    if let Record::Frame { payload, .. } = &mut second.record {
+        let mut value: serde_json::Value = serde_json::from_slice(payload).expect("JSON");
+        value["walk_id"] = json!("constructed-complete-position-inventory-2");
+        *payload = serde_json::to_vec(&value).expect("JSON");
     }
+    assert!(fold.take(&second).decode_error.is_none());
+    let result = fold.take(&inventory(5, json!({})));
+    assert!(result.decode_error.is_none(), "{:?}", result.decode_error);
+    assert!(held(&fold).is_some_and(|attested| attested.qty.is_zero() && attested.cut == 5));
     assert_eq!(
-        anchor(&fold),
-        Some(1),
-        "replaying the same acquisition identity cannot move its attestation binding"
+        fold.view()
+            .account_positions("polymarket-us", "coverage-control")
+            .and_then(|positions| positions.inventory_cut),
+        Some(5)
     );
 }
 
@@ -444,7 +421,7 @@ fn walk(cut: u64, id: &str, page_no: u64, cursor: Option<&str>) -> Envelope {
 }
 
 #[test]
-fn replacement_cannot_erase_offsetting_postings_or_restore_a_superseded_walk() {
+fn a_completed_walk_identity_replayed_with_other_pages_is_refused() {
     let mut fold = fold_with_sources();
     let transfer = |direction: &str| {
         json!({"type":format!("ACTIVITY_TYPE_ACCOUNT_{direction}"),"accountBalanceChange":{
@@ -459,12 +436,7 @@ fn replacement_cannot_erase_offsetting_postings_or_restore_a_superseded_walk() {
             json!({"activities":[transfer("DEPOSIT"),transfer("WITHDRAWAL")],"eof":true,"nextCursor":""}),
         )
     };
-    for (cut, id, omitted, expected) in [
-        (2, "A", false, true),
-        (4, "B", true, false),
-        (6, "A", false, false),
-        (8, "C", false, true),
-    ] {
+    for (cut, id, omitted) in [(2, "A", false), (4, "B", true), (6, "A", false), (8, "C", false)] {
         assert!(fold.take(&walk(cut, id, 1, None)).decode_error.is_none());
         let response = if omitted {
             page(cut + 1, "", true)
@@ -472,12 +444,10 @@ fn replacement_cannot_erase_offsetting_postings_or_restore_a_superseded_walk() {
             full(cut + 1)
         };
         let result = fold.take(&response);
-        assert!(result.decode_error.is_none(), "{:?}", result.decode_error);
-        assert_eq!(established(&fold), expected, "{id} at {cut}");
+        assert!(result.decode_error.is_none(), "{id} at {cut}: {:?}", result.decode_error);
     }
     fold.take(&walk(10, "C", 1, None));
     assert!(fold.take(&page(11, "", true)).decode_error.is_some());
-    assert!(!established(&fold));
 }
 
 #[test]
@@ -595,8 +565,6 @@ fn live_and_archive_walks_reconcile_overlapping_kalshi_fills_once() {
                 .view()
                 .account("kalshi", "coverage-control", &asset)
                 .unwrap();
-            assert_eq!(ledger.completed_streams.contains(channel), page_no == 2);
-            assert!(ledger.active_inception_completion.is_none());
             if page_no == 2 {
                 assert_eq!(ledger.fills.len(), 208);
                 observed.push(
@@ -704,10 +672,6 @@ fn original_pages_and_manifest_bind_history_but_not_all_fee_causes() {
         )
         .unwrap();
     assert_eq!(ledger.postings.len(), 2676);
-    assert!(
-        ledger.active_inception_completion.is_some(),
-        "missing independent walk witness"
-    );
     assert_eq!(ledger.postings.len() - ledger.posting_terms.len(), 244);
     assert!(!matches!(
         fold.view()
@@ -717,14 +681,13 @@ fn original_pages_and_manifest_bind_history_but_not_all_fee_causes() {
 }
 
 #[test]
-fn eof_filtered_requests_missing_pages_and_missing_source_cannot_establish_inception() {
+fn filtered_requests_broken_cursors_and_a_missing_source_are_refused() {
     let mut eof_only = fold_with_sources();
     let mut eof = page(2, "", true);
     if let Record::Frame { kind, .. } = &mut eof.record {
         *kind = codec::FRAME_KIND_HISTORY_COMPLETE;
     }
     assert!(eof_only.take(&eof).decode_error.is_none());
-    assert!(!established(&eof_only));
 
     let mut broken = fold_with_sources();
     broken.take(&request(2, 1, None));
@@ -733,8 +696,6 @@ fn eof_filtered_requests_missing_pages_and_missing_source_cannot_establish_incep
         .take(&request(4, 2, Some("different")))
         .decode_error
         .is_some());
-    broken.take(&page(5, "", true));
-    assert!(!established(&broken));
 
     let mut filtered = fold_with_sources();
     let mut filtered_request = request(2, 1, None);
@@ -744,8 +705,6 @@ fn eof_filtered_requests_missing_pages_and_missing_source_cannot_establish_incep
         *payload = serde_json::to_vec(&value).expect("JSON");
     }
     assert!(filtered.take(&filtered_request).decode_error.is_some());
-    filtered.take(&page(3, "", true));
-    assert!(!established(&filtered));
 
     let mut missing_source = Fold::declared().expect("checked-in declarations");
     missing_source
@@ -772,6 +731,4 @@ fn eof_filtered_requests_missing_pages_and_missing_source_cannot_establish_incep
              57d60cb36c51139f35f25f49c96719003debfe10998617a3b653452ec002d138"
         )
     );
-    missing_source.take(&page(3, "", true));
-    assert!(!established(&missing_source));
 }

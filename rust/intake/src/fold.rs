@@ -14,7 +14,7 @@ use serde_json::Value;
 use tape::blob::BlobStore;
 use tape::record::{Direction, DispatchStatus, Envelope, Record};
 use view::terms::utc_from_wall_ns;
-use view::{DispatchOutcome, Event, Op, ReconciliationWindow, RfqAction, Stamp, Transition, View};
+use view::{DispatchOutcome, Event, Op, RfqAction, Stamp, Transition, View};
 
 /// Per-`(origin, channel)` accounting tally produced by [`Fold`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -691,34 +691,6 @@ pub(crate) fn hydrate_source(event: &mut Event, store: Option<&BlobStore>) -> Re
     Ok(())
 }
 
-/// Resolve required balance-affecting genesis streams strictly from declarative
-/// `VenueTermRule::CashHistoryStreams` data folded into `view` (zero hardcoded venue names).
-fn required_cash_streams(
-    view: &View,
-    origin: &str,
-    channel: &str,
-    stamp: Stamp,
-) -> Result<Vec<String>, DecodeError> {
-    let at = utc_from_wall_ns(stamp.wall_ns);
-    let Some(spec) = view.cash_history_spec(origin, &at) else {
-        return Err(DecodeError::new(
-            origin,
-            channel,
-            "missing declarative cash_history_streams term for origin",
-        ));
-    };
-    if !spec.required_streams.iter().any(|s| s == channel)
-        && spec.position_inventory_stream.as_deref() != Some(channel)
-    {
-        return Err(DecodeError::new(
-            origin,
-            channel,
-            "FRAME_KIND_HISTORY_COMPLETE set on an undeclared history stream",
-        ));
-    }
-    Ok(spec.required_streams.clone())
-}
-
 /// The whole set a complete walk of `channel` states the venue's whole set of, where the
 /// endpoint's declaration says so (`states_whole_set`).
 fn whole_set_of(
@@ -1275,85 +1247,9 @@ impl Fold {
                                             }
                                         }
                                     }
-                                    Ok(None) => {
-                                    // A cursor-to-EOF marker records traversal progress across every
-                                    // asset posted in this frame AND every attested asset ledger
-                                    // already known for `(origin, account)` (so multi-asset fill
-                                    // streams and all-wallet transaction traversals cleanly cover
-                                    // every currency/token wallet including zero-activity wallets).
-                                    // Inception coverage additionally requires retained request
-                                    // lineage and a source declaration covering the whole account.
-                                    match required_cash_streams(&self.view, origin, channel, stamp)
-                                    {
-                                        Ok(required_streams) => {
-                                            let mut seen_assets: Vec<Asset> = Vec::new();
-                                            for ev in &decoded {
-                                                match ev {
-                                                    Event::CashPosting { asset, .. }
-                                                    | Event::AccountEvidence { asset, .. }
-                                                    | Event::Fill { asset, .. } => {
-                                                        if !seen_assets.contains(asset) {
-                                                            seen_assets.push(asset.clone());
-                                                        }
-                                                    }
-                                                    Event::ListingDeclared { .. }
-                                                    | Event::AgreementTerms { .. }
-                                                    | Event::AccountTerms { .. }
-                                                    | Event::AccountLifecycle { .. }
-                                                    | Event::AccountSourceServed { .. }
-                                                    | Event::VenueTermDeclared(_)
-                                                    | Event::BookSnapshot { .. }
-                                                    | Event::BookUpdates { .. }
-                                                    | Event::TradePrint { .. }
-                                                    | Event::RfqSignal { .. }
-                                                    | Event::Determination { .. }
-                                                    | Event::SettlementFinalized { .. }
-                                                    | Event::StreamTick { .. }
-                                                    | Event::OfficialRelease { .. }
-                                                    | Event::LifecycleSignal { .. }
-                                                    | Event::ClockReading { .. }
-                                                    | Event::BalanceAttested { .. }
-                                                    | Event::PositionAttested { .. }
-                                                    | Event::HistoryWindow { .. }
-                                                    | Event::OrderState { .. }
-                                                    | Event::SourceServed { .. }
-                                                    | Event::PositionEvidence { .. }
-                                                    | Event::SourceUnavailable { .. }
-                                                    | Event::Maintenance { .. }
-                                                    | Event::WordStated { .. }
-                                                    | Event::OrderSubmitted { .. }
-                                                    | Event::OrderDispatched { .. }
-                                                    | Event::ForecastIssued { .. } => {}
-                                                }
-                                            }
-                                            for ledger in self.view.accounts().values() {
-                                                if ledger.origin == *origin
-                                                    && ledger.account == *account
-                                                    && !seen_assets.contains(&ledger.asset)
-                                                {
-                                                    seen_assets.push(ledger.asset.clone());
-                                                }
-                                            }
-                                            if seen_assets.is_empty() {
-                                                seen_assets.push(codec::num::usd_asset());
-                                            }
-                                            for asset in seen_assets {
-                                                decoded.push(Event::HistoryWindow {
-                                                    origin: origin.clone(),
-                                                    account: account.clone(),
-                                                    asset,
-                                                    stream: channel.clone(),
-                                                    required_streams: required_streams.clone(),
-                                                    window: ReconciliationWindow::CompleteTraversal,
-                                                });
-                                            }
-                                        }
-                                        Err(err) => {
-                                            stats.errors += 1;
-                                            decode_error = Some(err);
-                                        }
-                                    }
-                                    }
+                                    // Any other walk's end: the cash law reads every page a walk
+                                    // returns and never the marker that it ended.
+                                    Ok(None) => {}
                                     }
                                 }
                                 self.history.retain_new_statement_facts(origin, channel, payload, &mut decoded);
@@ -1710,18 +1606,11 @@ impl Fold {
                 self.view.record_keeper_delivery(report);
             }
         }
-        let mut coverage_changed = events.iter().any(|event| {
-            matches!(
-                event,
-                Event::BalanceAttested { .. } | Event::HistoryWindow { .. }
-            )
-        });
         match self
             .history
             .response(env, decode_error.is_none(), &events, &self.view)
         {
             Ok(recorded) => {
-                coverage_changed |= !recorded.is_empty();
                 for event in recorded {
                     if keep(&event) {
                         apply(&mut self.view, &mut self.ops, cut, stamp, &event);
@@ -1730,18 +1619,6 @@ impl Fold {
                 }
             }
             Err(error) => decode_error = Some(error),
-        }
-        for (origin, account, version) in self.history.take_superseded() {
-            self.view.retire_keeper_history(&origin, &account, &version, cut);
-            self.ops.push(Op::RetireKeeperHistory { origin, account, version });
-        }
-        if coverage_changed {
-            for event in self.history.coverage(&self.view, cut) {
-                if keep(&event) {
-                    apply(&mut self.view, &mut self.ops, cut, stamp, &event);
-                }
-                events.push(event);
-            }
         }
 
         FoldOutcome {
@@ -1875,7 +1752,6 @@ mod tests {
             | Event::ClockReading { .. }
             | Event::BalanceAttested { .. }
             | Event::PositionAttested { .. }
-            | Event::HistoryWindow { .. }
             | Event::OrderState { .. }
             | Event::SourceServed { .. }
             | Event::SourceUnavailable { .. }
@@ -1938,7 +1814,7 @@ mod tests {
             .view()
             .account("ibkr", "U-PROJ", &codec::num::usd_asset())
             .expect("proj U-PROJ");
-        assert!(full_acct.reconcile() == proj_acct.reconcile());
+        assert!(full_h.view().opening(full_acct) == proj_h.view().opening(proj_acct));
         assert!(
             !full_h.view().account_evidence_lineages().is_empty(),
             "full fold must retain AccountSourceServed"

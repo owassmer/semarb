@@ -18,11 +18,10 @@ use exact::certificate::{check_cancel_relief, RejectReason, Verdict};
 use exact::conservation::{
     check_explained, check_posting_term,
     check_posting_uniqueness, conservation_admits, releasable_after_reconciliation, sum_postings,
-    Coordinate, CoverageRequirement, HistoryCoverage, Occurrence, PostingKey, PostingTerm,
+    Coordinate, Occurrence, PostingKey, PostingTerm,
     TermPosting,
 };
 use exact::cumulative::{cumulative, Cumulative};
-use exact::fees::{reconcile_cash, CashCheck};
 use exact::funding::{established_or_lower, funded, less_debits, Funded, FundingInvalid};
 use exact::instant::UtcInstant;
 use exact::name::{Agreement, Asset, Party, Quantity, Scoped, Source};
@@ -35,7 +34,7 @@ use exact::unit::UnitSpec;
 
 use crate::event::{
     scoped_key, AccountFact, DispatchOutcome, Event, LevelOp, LevelUpdate, LifecycleKind,
-    OrderIntent, PositionFact, ReconciliationWindow, RfqAction, RfqDetails, SettlementClaimInput,
+    OrderIntent, PositionFact, RfqAction, RfqDetails, SettlementClaimInput,
     Stamp, StatedValue,
 };
 use crate::source::{OccurrenceSource, OrderFeeInputs, PostingInputs};
@@ -111,10 +110,9 @@ pub enum ObligationKey {
     ParentAgreement(Key),
     GoverningSource(Key),
     GoverningBody(Key, Vec<u8>),
-    HistoryStream(String, String, Key, String),
 }
 
-/// Identified acquisition obligation naming the exact missing artifact or history stream.
+/// Identified acquisition obligation naming the exact missing artifact.
 #[derive(Clone, PartialEq, Eq)]
 pub enum ObligationKind {
     /// Parent agreement (event/series) referenced by a listing has not been acquired yet.
@@ -126,13 +124,6 @@ pub enum ObligationKind {
         source: Source,
         digest: Digest,
         url: Option<String>,
-    },
-    /// Balance-affecting history stream has not completed its required inception traversal.
-    HistoryStreamIncomplete {
-        origin: String,
-        account: String,
-        asset: Asset,
-        stream: String,
     },
 }
 
@@ -151,7 +142,6 @@ pub struct AcquisitionGapSummary {
     pub parent_agreements_missing: usize,
     pub governing_sources_unfetched: usize,
     pub governing_bodies_missing: usize,
-    pub history_streams_incomplete: usize,
     pub normative_conflicts: usize,
 }
 
@@ -160,7 +150,6 @@ impl AcquisitionGapSummary {
         self.parent_agreements_missing
             + self.governing_sources_unfetched
             + self.governing_bodies_missing
-            + self.history_streams_incomplete
     }
 
     pub fn is_closed(&self) -> bool {
@@ -546,27 +535,18 @@ pub struct AccountPositions {
     pub positions: BTreeMap<Key, PositionLedger>,
     pub inventory: Option<BTreeMap<Key, u64>>,
     pub inventory_cut: Option<u64>,
-    pub covered_inventory_cut: Option<u64>,
-    /// The quantities of the inventory the history bound, by listing, and the cut at which that
-    /// binding was received: a later inventory with the same quantities and no position posting
-    /// received since is explained by it.
-    pub covered_inventory: Option<BTreeMap<Key, Q>>,
-    pub covered_at: Option<u64>,
     /// Every complete inventory received since custody began whose quantities differ from the
     /// one kept before it, by its cut: its receipt on the wall clock and its quantities.
     pub snapshots: BTreeMap<u64, (u64, BTreeMap<Key, Q>)>,
     pub latest_posting_cut: Option<u64>,
     last_quantity_change: u64,
     execution_span: Option<keeper::ExecutionSpan>,
-    pub required: Vec<CoverageRequirement>,
-    pub coverage: Vec<HistoryCoverage>,
     pub conflicts: Vec<String>,
     pub posting_terms: BTreeMap<(Key, String), PostingEvidence>,
     pub occurrences: BTreeMap<u64, Occurrence>,
     pub occurrence_sources: BTreeMap<u64, Vec<OccurrenceSource>>,
     pub posting_inputs: BTreeMap<String, PostingInputs>,
     pub evidence_cut: u64,
-    pub coverage_sources: Vec<SourceVersion>,
     pub published_posting_terms: BTreeMap<u64, (PostingTerm, SourceVersion)>,
 }
 
@@ -587,24 +567,6 @@ impl AccountPositions {
             quantities.insert(key.clone(), record.qty.clone());
         }
         Some(quantities)
-    }
-
-    /// The current inventory states, listing for listing, the quantities of the inventory the
-    /// history bound, and no position posting has been received since that binding: nothing
-    /// moved, so the bound inventory still describes the account.
-    pub fn unchanged_since_covered(&self) -> bool {
-        let (Some(covered), Some(at), Some(cut)) =
-            (self.covered_inventory.as_ref(), self.covered_at, self.inventory_cut)
-        else {
-            return false;
-        };
-        if self.latest_posting_cut.is_some_and(|posted| posted > at) {
-            return false;
-        }
-        match self.inventory_quantities(cut) {
-            Some(current) => current == *covered,
-            None => false,
-        }
     }
 
     fn attest(&mut self, record: PositionRecord) {
@@ -635,17 +597,6 @@ pub struct PostingEvidence {
     pub order_id: Option<String>,
 }
 
-/// Immutable completed-acquisition evidence for one account and asset. Its map key is the
-/// acquisition's stable completion identity; the receipt cut is never refreshed by redelivery.
-#[derive(Clone, PartialEq, Eq)]
-pub struct InceptionCompletion {
-    pub required: Vec<CoverageRequirement>,
-    pub observed: Vec<HistoryCoverage>,
-    pub attestation_cut: u64,
-    pub first_received_cut: u64,
-    pub sources: Vec<SourceVersion>,
-}
-
 /// Physical receipts of current, covered keeper coordinates. Each entry is a
 /// receipt sequence, not a keeper timestamp, amount, or permission to trade.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -663,9 +614,6 @@ pub struct AccountLedger {
     pub origin: String,
     pub account: String,
     pub asset: Asset,
-    pub window: ReconciliationWindow,
-    pub required_streams: BTreeSet<String>,
-    pub completed_streams: BTreeSet<String>,
     pub postings: BTreeMap<String, PostingRecord>,
     pub fills: BTreeMap<String, FillRecord>,
     pub orders: BTreeMap<String, OrderRecord>,
@@ -687,14 +635,10 @@ pub struct AccountLedger {
     pub net_liquidation_cut: Option<u64>,
     pub net_liquidation_stamp: Option<Stamp>,
     pub attestation_sources: BTreeMap<u64, SourceVersion>,
-    /// Every statement of total cash, by the cut of its receipt. The conservation law checks the
-    /// one a completion is anchored at, which need not be the latest.
+    /// Every statement of total cash, by the cut of its receipt. The conservation law opens the
+    /// account at one of them and explains every later one.
     pub cash_attestations: BTreeMap<u64, CashAttested>,
     pub conflicts: Vec<String>,
-    pub inception_completions: BTreeMap<u64, InceptionCompletion>,
-    /// Most recently received distinct completion. Replaying any retained identity leaves this
-    /// reference unchanged, including when a newer completion has already superseded it.
-    pub active_inception_completion: Option<u64>,
     pub posting_terms: BTreeMap<String, PostingEvidence>,
     pub occurrences: BTreeMap<u64, Occurrence>,
     pub occurrence_sources: BTreeMap<u64, Vec<OccurrenceSource>>,
@@ -718,9 +662,6 @@ impl AccountLedger {
             origin,
             account,
             asset,
-            window: ReconciliationWindow::Unestablished,
-            required_streams: BTreeSet::new(),
-            completed_streams: BTreeSet::new(),
             postings: BTreeMap::new(),
             fills: BTreeMap::new(),
             orders: BTreeMap::new(),
@@ -741,8 +682,6 @@ impl AccountLedger {
             attestation_sources: BTreeMap::new(),
             cash_attestations: BTreeMap::new(),
             conflicts: Vec::new(),
-            inception_completions: BTreeMap::new(),
-            active_inception_completion: None,
             posting_terms: BTreeMap::new(),
             occurrences: BTreeMap::new(),
             occurrence_sources: BTreeMap::new(),
@@ -895,53 +834,6 @@ impl AccountLedger {
             }
         }
         updates
-    }
-
-    /// Whether every required balance-affecting stream has completed for the active window basis.
-    pub fn window_complete(&self) -> bool {
-        !matches!(self.window, ReconciliationWindow::Unestablished)
-            && !self.required_streams.is_empty()
-            && self.required_streams.is_subset(&self.completed_streams)
-    }
-
-    /// Exact cash conservation check via `exact::fees::reconcile_cash`.
-    /// Returns `CashCheck::Unestablished` unless EVERY required balance-affecting stream has
-    /// completed for the reconciliation window AND `attested_total_cash` is present.
-    pub fn reconcile(&self) -> CashCheck {
-        let attested = match &self.attested_total_cash {
-            Some(v) => Opt::Some { value: v.clone() },
-            None => Opt::None,
-        };
-        let (opening, effective_from) = if !self.window_complete() {
-            (Opt::None, None)
-        } else {
-            match &self.window {
-                ReconciliationWindow::Unestablished | ReconciliationWindow::CompleteTraversal => {
-                    (Opt::None, None)
-                }
-                ReconciliationWindow::CompleteFromGenesis => (Opt::Some { value: Q::zero() }, None),
-                ReconciliationWindow::FromWitnessedOpening {
-                    opening,
-                    effective_from,
-                } => (
-                    Opt::Some {
-                        value: opening.clone(),
-                    },
-                    effective_from.as_ref(),
-                ),
-            }
-        };
-        let amounts: Vec<Q> = self
-            .postings
-            .values()
-            .filter(|p| match (effective_from, &p.effective_at) {
-                (Some(cutoff), Some(ts)) => cutoff.strictly_before(ts),
-                (Some(_), None) => false,
-                (None, _) => true,
-            })
-            .map(|p| p.amount.clone())
-            .collect();
-        reconcile_cash(&opening, &amounts, &attested)
     }
 
     /// Exact cumulative fill-quantity consistency check for one order via `exact::cumulative`.
@@ -2600,52 +2492,6 @@ impl View {
             } => {
                 self.apply_position_fact(origin, account, fact, cut, stamp);
             }
-            Event::HistoryWindow {
-                origin,
-                account,
-                asset,
-                stream,
-                required_streams,
-                window,
-            } => {
-                let key = (origin.clone(), account.clone(), scoped_key(asset.id()));
-                let ledger = self.accounts.entry(key).or_insert_with(|| {
-                    AccountLedger::new(origin.clone(), account.clone(), asset.clone())
-                });
-                if matches!(window, ReconciliationWindow::Unestablished) {
-                    return;
-                }
-                for req in required_streams {
-                    if !req.is_empty() {
-                        ledger.required_streams.insert(req.clone());
-                    }
-                }
-                match &ledger.window {
-                    ReconciliationWindow::Unestablished => {
-                        ledger.window = window.clone();
-                        if !stream.is_empty() {
-                            ledger.completed_streams.insert(stream.clone());
-                        }
-                    }
-                    existing if existing == window => {
-                        if !stream.is_empty() {
-                            ledger.completed_streams.insert(stream.clone());
-                        }
-                    }
-                    ReconciliationWindow::CompleteFromGenesis
-                    | ReconciliationWindow::CompleteTraversal
-                    | ReconciliationWindow::FromWitnessedOpening { .. } => {
-                        // A new explicit basis (e.g. witnessed opening replacing genesis) resets
-                        // stream completion tracking so all required streams must confirm the new
-                        // basis.
-                        ledger.window = window.clone();
-                        ledger.completed_streams.clear();
-                        if !stream.is_empty() {
-                            ledger.completed_streams.insert(stream.clone());
-                        }
-                    }
-                }
-            }
             Event::Fill {
                 origin,
                 account,
@@ -3591,17 +3437,6 @@ impl View {
                             digest.bytes().to_vec(),
                         )
                     }
-                    ObligationKind::HistoryStreamIncomplete {
-                        origin,
-                        account,
-                        asset,
-                        stream,
-                    } => ObligationKey::HistoryStream(
-                        origin.clone(),
-                        account.clone(),
-                        scoped_key(asset.id()),
-                        stream.clone(),
-                    ),
                 };
                 let entry = by_key
                     .entry(key.clone())
@@ -3611,61 +3446,6 @@ impl View {
                         dependents: BTreeSet::new(),
                     });
                 entry.dependents.insert(dep.clone());
-            }
-        }
-        for ((origin, account, asset_key), ledger) in &self.accounts {
-            let dep = format!(
-                "{origin}:{account}:{}",
-                String::from_utf8_lossy(&asset_key.1)
-            );
-            if ledger.required_streams.is_empty() {
-                if !ledger.window_complete() {
-                    let key = ObligationKey::HistoryStream(
-                        origin.clone(),
-                        account.clone(),
-                        asset_key.clone(),
-                        "*".to_owned(),
-                    );
-                    let entry =
-                        by_key
-                            .entry(key.clone())
-                            .or_insert_with(|| AcquisitionObligation {
-                                key,
-                                kind: ObligationKind::HistoryStreamIncomplete {
-                                    origin: origin.clone(),
-                                    account: account.clone(),
-                                    asset: ledger.asset.clone(),
-                                    stream: "*".to_owned(),
-                                },
-                                dependents: BTreeSet::new(),
-                            });
-                    entry.dependents.insert(dep);
-                }
-            } else {
-                for stream in &ledger.required_streams {
-                    if !ledger.completed_streams.contains(stream) {
-                        let key = ObligationKey::HistoryStream(
-                            origin.clone(),
-                            account.clone(),
-                            asset_key.clone(),
-                            stream.clone(),
-                        );
-                        let entry =
-                            by_key
-                                .entry(key.clone())
-                                .or_insert_with(|| AcquisitionObligation {
-                                    key,
-                                    kind: ObligationKind::HistoryStreamIncomplete {
-                                        origin: origin.clone(),
-                                        account: account.clone(),
-                                        asset: ledger.asset.clone(),
-                                        stream: stream.clone(),
-                                    },
-                                    dependents: BTreeSet::new(),
-                                });
-                        entry.dependents.insert(dep.clone());
-                    }
-                }
             }
         }
         by_key.into_values().collect()
@@ -3685,9 +3465,6 @@ impl View {
                 }
                 ObligationKind::GoverningBodyMissing { .. } => {
                     summary.governing_bodies_missing += 1;
-                }
-                ObligationKind::HistoryStreamIncomplete { .. } => {
-                    summary.history_streams_incomplete += 1;
                 }
             }
         }
@@ -4108,38 +3885,6 @@ impl View {
                     });
                 }
             }
-            AccountFact::InceptionCoverage {
-                completion_id,
-                required,
-                observed,
-                attestation_cut,
-                sources,
-            } => match ledger.inception_completions.get(completion_id) {
-                Some(existing)
-                    if existing.required != *required
-                        || existing.observed != *observed
-                        || existing.attestation_cut != *attestation_cut
-                        || existing.sources != *sources =>
-                {
-                    ledger
-                        .conflicts
-                        .push(format!("conflicting inception completion {completion_id}"));
-                }
-                Some(_) => {}
-                None => {
-                    ledger.inception_completions.insert(
-                        *completion_id,
-                        InceptionCompletion {
-                            required: required.clone(),
-                            observed: observed.clone(),
-                            attestation_cut: *attestation_cut,
-                            first_received_cut: cut,
-                            sources: sources.clone(),
-                        },
-                    );
-                    ledger.active_inception_completion = Some(*completion_id);
-                }
-            },
             AccountFact::Occurrence { occurrence } => {
                 match ledger.occurrences.get(&occurrence.id) {
                     Some(existing) if existing != occurrence => {
@@ -4359,7 +4104,6 @@ impl View {
             | PositionFact::Posting { .. }
             | PositionFact::Attestation { .. }
             | PositionFact::Inventory { .. }
-            | PositionFact::InceptionCoverage { .. }
             | PositionFact::Occurrence { .. }
             | PositionFact::PostingTerm { .. }
             | PositionFact::PostingCause { .. } => true,
@@ -4506,19 +4250,6 @@ impl View {
                         }
                     }
                 }
-            }
-            PositionFact::InceptionCoverage {
-                required,
-                observed,
-                inventory_cut,
-                sources,
-            } => {
-                ledger.required = required.clone();
-                ledger.coverage = observed.clone();
-                ledger.covered_inventory_cut = Some(*inventory_cut);
-                ledger.coverage_sources = sources.clone();
-                ledger.covered_at = Some(cut);
-                ledger.covered_inventory = ledger.inventory_quantities(*inventory_cut);
             }
             PositionFact::Occurrence { occurrence } => {
                 match ledger.occurrences.get(&occurrence.id) {
@@ -5271,102 +5002,6 @@ impl View {
         needed
     }
 
-    pub fn conservation_evidence(
-        &self,
-        origin: &str,
-        account: &str,
-    ) -> crate::source::ConservationEvidence {
-        let mut cash = Vec::new();
-        let mut versions = Vec::new();
-        for ledger in self
-            .accounts
-            .values()
-            .filter(|ledger| ledger.origin == origin && ledger.account == account)
-        {
-            let completion = ledger.active_inception_completion.and_then(|id| {
-                ledger.inception_completions.get(&id).map(|completion| {
-                    versions.extend(completion.sources.iter().cloned());
-                    (
-                        id,
-                        completion.attestation_cut,
-                        completion.first_received_cut,
-                    )
-                })
-            });
-            versions.extend(ledger.attestation_sources.values().cloned());
-            versions.extend(
-                ledger
-                    .occurrence_sources
-                    .values()
-                    .flatten()
-                    .map(|source| source.source.clone()),
-            );
-            versions.extend(
-                ledger
-                    .published_posting_terms
-                    .values()
-                    .map(|(_, source)| source.clone()),
-            );
-            for id in ledger.order_fee_inputs.keys() {
-                if let Ok(application) =
-                    self.order_fee_application(origin, account, &ledger.asset, id)
-                {
-                    versions.extend(application.sources);
-                }
-            }
-            cash.push(crate::source::CashEvidence {
-                asset: ledger.asset.clone(),
-                attestation_cut: ledger.attested_cut,
-                completion,
-                evidence_cut: ledger.evidence_cut,
-            });
-        }
-        let positions = self.account_positions(origin, account);
-        if let Some(ledger) = positions {
-            versions.extend(ledger.coverage_sources.iter().cloned());
-            versions.extend(
-                ledger
-                    .occurrence_sources
-                    .values()
-                    .flatten()
-                    .map(|source| source.source.clone()),
-            );
-            versions.extend(
-                ledger
-                    .published_posting_terms
-                    .values()
-                    .map(|(_, source)| source.clone()),
-            );
-        }
-        let mut sources = Vec::new();
-        for version in versions {
-            if sources.iter().any(|(existing, _)| existing == &version) {
-                continue;
-            }
-            if let Some(revision) = self
-                .source_lineage(&version.source)
-                .or_else(|| self.account_evidence_lineage(&version.source))
-                .and_then(|lineage| {
-                    lineage
-                        .revisions
-                        .iter()
-                        .find(|revision| revision.version == version)
-                })
-            {
-                sources.push((version, revision.observed_cut));
-            }
-        }
-        crate::source::ConservationEvidence {
-            origin: origin.to_owned(),
-            account: account.to_owned(),
-            cash,
-            position_inventory_cut: positions.and_then(|ledger| ledger.inventory_cut),
-            position_evidence_cut: positions.map(|ledger| ledger.evidence_cut),
-            sources,
-            verdict: self.check_account_conservation(origin, account),
-        }
-    }
-
     pub fn source_lineage(&self, source: &Source) -> Option<&SourceLineage> {
         self.source_lineages.get(&scoped_key(source.id()))
     }
@@ -5806,26 +5441,6 @@ impl View {
         });
         let spec = active.next()?;
         active.next().is_none().then_some(spec)
-    }
-
-    /// A superseded traversal is still evidence, but cannot authorize new
-    /// exposure. In particular an empty replacement can contradict two
-    /// offsetting postings without causing any new accounting event.
-    pub fn retire_keeper_history(&mut self, origin: &str, account: &str, source: &SourceVersion, cut: u64) {
-        for ledger in self.accounts.values_mut().filter(|l| l.origin==origin && l.account==account) {
-            if ledger.active_inception_completion.and_then(|id| ledger.inception_completions.get(&id))
-                .is_some_and(|c| c.sources.contains(source)) {
-                ledger.active_inception_completion=None;
-                ledger.evidence_cut=cut;
-            }
-        }
-        if let Some(p) = self.account_positions.get_mut(&(origin.to_owned(),account.to_owned())) {
-            if p.coverage_sources.contains(source) {
-                p.covered_inventory_cut=None;
-                p.covered_inventory=None;
-                p.evidence_cut=cut;
-            }
-        }
     }
 
     /// Cancelling a request on a multiplexed socket retires only that subscription.
@@ -6847,7 +6462,7 @@ mod tests {
         Asset::of(Scoped::of(b"asset", b"USD"))
     }
 
-    // These existing reserve controls do not supply inception/term evidence. Keep their exact
+    // These existing reserve controls do not supply term evidence. Keep their exact
     // buying-power arithmetic assertion while also verifying they cannot enter live admission.
     fn funding_capacity(
         view: &View,
@@ -6900,99 +6515,6 @@ mod tests {
             Denominator::One,
             PosQ::one(),
         )
-    }
-
-    #[test]
-    fn windowed_reconciliation_refuses_unestablished_opening() {
-        let mut view = View::new();
-        view.apply(
-            0,
-            stamp(1),
-            &Event::BalanceAttested {
-                origin: "kalshi".to_owned(),
-                account: "a".to_owned(),
-                asset: usd(),
-                total_cash: Some(Q::from_u64(20)),
-                available: Some(Q::from_u64(20)),
-                hold: Some(Q::zero()),
-                net_liquidation: None,
-                as_of: None,
-                includes: None,
-                params: Vec::new(),
-            },
-        );
-        view.apply(
-            1,
-            stamp(2),
-            &Event::CashPosting {
-                origin: "kalshi".to_owned(),
-                account: "a".to_owned(),
-                asset: usd(),
-                posting_id: "p1".to_owned(),
-                amount: Q::from_u64(5).neg(),
-                kind: "fill".to_owned(),
-                effective_at: None,
-                order: None,
-            },
-        );
-        let ledger = view.account("kalshi", "a", &usd()).expect("ledger");
-        assert!(matches!(
-            ledger.reconcile(),
-            CashCheck::Unestablished { .. }
-        ));
-
-        let req = vec![
-            "rest/fills".to_owned(),
-            "rest/settlements".to_owned(),
-            "rest/deposits".to_owned(),
-        ];
-        // Completing only ONE of three required balance-affecting streams MUST stay Unestablished!
-        view.apply(
-            2,
-            stamp(3),
-            &Event::HistoryWindow {
-                origin: "kalshi".to_owned(),
-                account: "a".to_owned(),
-                asset: usd(),
-                stream: "rest/fills".to_owned(),
-                required_streams: req.clone(),
-                window: ReconciliationWindow::FromWitnessedOpening {
-                    opening: Q::from_u64(25),
-                    effective_from: None,
-                },
-            },
-        );
-        assert!(matches!(
-            view.account("kalshi", "a", &usd())
-                .expect("ledger")
-                .reconcile(),
-            CashCheck::Unestablished { .. }
-        ));
-        for stream in ["rest/settlements", "rest/deposits"] {
-            view.apply(
-                3,
-                stamp(4),
-                &Event::HistoryWindow {
-                    origin: "kalshi".to_owned(),
-                    account: "a".to_owned(),
-                    asset: usd(),
-                    stream: stream.to_owned(),
-                    required_streams: req.clone(),
-                    window: ReconciliationWindow::FromWitnessedOpening {
-                        opening: Q::from_u64(25),
-                        effective_from: None,
-                    },
-                },
-            );
-        }
-        let ledger = view.account("kalshi", "a", &usd()).expect("ledger");
-        assert!(
-            ledger.reconcile()
-                == CashCheck::Reconciled {
-                    balance: Q::from_u64(20),
-                    postings: 1,
-                }
-        );
     }
 
     #[test]

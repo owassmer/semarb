@@ -3,7 +3,7 @@
 
 use exact::amount::ScalarExpr;
 use exact::certificate::{RejectReason, Verdict};
-use exact::conservation::{CoverageRequirement, HistoryCoverage, Occurrence, PostingTerm};
+use exact::conservation::{Occurrence, PostingTerm};
 use exact::decimal::{read, Exponents};
 use exact::funding::{Funded, FundingInvalid};
 use exact::name::{Agreement, Asset, Party, Scoped, Source};
@@ -38,13 +38,8 @@ fn fact(view: &mut View, value: AccountFact) {
     fact_at(view, 1, value);
 }
 fn fact_at(view: &mut View, cut: u64, value: AccountFact) {
-    if matches!(
-        &value,
-        AccountFact::InceptionCoverage { .. } | AccountFact::Occurrence { .. }
-    ) {
-        view.apply(cut, stamp(), &coverage_source().into_event());
-    }
     if let AccountFact::Occurrence { occurrence } = &value {
+        view.apply(cut, stamp(), &coverage_source().into_event());
         view.apply(
             cut,
             stamp(),
@@ -72,13 +67,8 @@ fn fact_at(view: &mut View, cut: u64, value: AccountFact) {
     );
 }
 fn position_fact(view: &mut View, cut: u64, value: PositionFact) {
-    if matches!(
-        &value,
-        PositionFact::InceptionCoverage { .. } | PositionFact::Occurrence { .. }
-    ) {
-        view.apply(cut, stamp(), &coverage_source().into_event());
-    }
     if let PositionFact::Occurrence { occurrence } = &value {
+        view.apply(cut, stamp(), &coverage_source().into_event());
         view.apply(
             cut,
             stamp(),
@@ -258,45 +248,11 @@ fn account_with_source(retain_body: bool) -> View {
             source,
         },
     );
-    fact(
-        &mut view,
-        AccountFact::InceptionCoverage {
-            sources: vec![coverage_source().version().clone()],
-            completion_id: 1,
-            attestation_cut: 1,
-            required: vec![CoverageRequirement {
-                stream: 1,
-                through: 10,
-            }],
-            observed: vec![HistoryCoverage {
-                stream: 1,
-                from_inception: true,
-                through: 10,
-            }],
-        },
-    );
     position_fact(
         &mut view,
         1,
         PositionFact::Inventory {
             attestations: vec![],
-        },
-    );
-    position_fact(
-        &mut view,
-        1,
-        PositionFact::InceptionCoverage {
-            sources: vec![coverage_source().version().clone()],
-            inventory_cut: 1,
-            required: vec![CoverageRequirement {
-                stream: 2,
-                through: 10,
-            }],
-            observed: vec![HistoryCoverage {
-                stream: 2,
-                from_inception: true,
-                through: 10,
-            }],
         },
     );
     posting(&mut view, "deposit", 1, q("10"), None);
@@ -458,177 +414,6 @@ fn a_refuted_continuation_transition_halts_affected_admission_without_releasing_
         Funded::Invalid {
             reason: FundingInvalid::ConservationRefused
         }
-    ));
-}
-
-#[test]
-fn completion_identity_conflicts_preserve_the_original_evidence_and_refuse_funding() {
-    let original = admitted_account();
-    let recorded = original
-        .account("control", "account", &usd())
-        .expect("cash account")
-        .inception_completions
-        .get(&1)
-        .expect("original completion")
-        .clone();
-    let conflicts = [
-        AccountFact::InceptionCoverage {
-            sources: vec![coverage_source().version().clone()],
-            completion_id: 1,
-            attestation_cut: 1,
-            required: vec![CoverageRequirement {
-                stream: 1,
-                through: 11,
-            }],
-            observed: vec![HistoryCoverage {
-                stream: 1,
-                from_inception: true,
-                through: 10,
-            }],
-        },
-        AccountFact::InceptionCoverage {
-            sources: vec![coverage_source().version().clone()],
-            completion_id: 1,
-            attestation_cut: 1,
-            required: vec![CoverageRequirement {
-                stream: 1,
-                through: 10,
-            }],
-            observed: vec![HistoryCoverage {
-                stream: 1,
-                from_inception: true,
-                through: 11,
-            }],
-        },
-        AccountFact::InceptionCoverage {
-            sources: vec![coverage_source().version().clone()],
-            completion_id: 1,
-            attestation_cut: 2,
-            required: vec![CoverageRequirement {
-                stream: 1,
-                through: 10,
-            }],
-            observed: vec![HistoryCoverage {
-                stream: 1,
-                from_inception: true,
-                through: 10,
-            }],
-        },
-    ];
-    for conflicting in conflicts {
-        let mut view = original.clone();
-        fact_at(
-            &mut view,
-            2,
-            AccountFact::InceptionCoverage {
-                sources: vec![coverage_source().version().clone()],
-                completion_id: 2,
-                attestation_cut: 1,
-                required: vec![CoverageRequirement {
-                    stream: 1,
-                    through: 20,
-                }],
-                observed: vec![HistoryCoverage {
-                    stream: 1,
-                    from_inception: true,
-                    through: 20,
-                }],
-            },
-        );
-        assert!(matches!(
-            view.check_account_conservation("control", "account"),
-            Verdict::Established { .. }
-        ));
-        fact_at(&mut view, 3, conflicting);
-        let ledger = view
-            .account("control", "account", &usd())
-            .expect("cash account");
-        assert_eq!(ledger.active_inception_completion, Some(2));
-        assert_eq!(ledger.inception_completions.len(), 2);
-        assert!(
-            ledger
-                .inception_completions
-                .get(&1)
-                .expect("original completion")
-                == &recorded
-        );
-        assert_eq!(ledger.conflicts.len(), 1);
-        assert!(matches!(
-            view.check_account_conservation("control", "account"),
-            Verdict::Rejected {
-                reason: RejectReason::AccountConflict
-            }
-        ));
-        assert!(matches!(
-            view.check_funded("control", "account", &usd(), &q("1")),
-            Funded::Invalid {
-                reason: FundingInvalid::ConservationRefused
-            }
-        ));
-    }
-}
-
-#[test]
-fn completion_identities_are_scoped_to_origin_account_and_asset() {
-    let mut view = admitted_account();
-    let scopes = [
-        ("other-origin", "account", usd()),
-        ("control", "other-account", usd()),
-        (
-            "control",
-            "account",
-            Asset::of(Scoped::of(b"asset", b"EUR")),
-        ),
-    ];
-    for (origin, account, asset) in scopes {
-        view.apply(
-            2,
-            stamp(),
-            &Event::AccountEvidence {
-                origin: origin.to_owned(),
-                account: account.to_owned(),
-                asset: asset.clone(),
-                fact: AccountFact::InceptionCoverage {
-                    sources: vec![coverage_source().version().clone()],
-                    completion_id: 1,
-                    attestation_cut: 2,
-                    required: vec![CoverageRequirement {
-                        stream: 1,
-                        through: 20,
-                    }],
-                    observed: vec![HistoryCoverage {
-                        stream: 1,
-                        from_inception: true,
-                        through: 20,
-                    }],
-                },
-            },
-        );
-        let ledger = view
-            .account(origin, account, &asset)
-            .expect("distinct cash scope");
-        assert!(ledger.conflicts.is_empty());
-        assert_eq!(ledger.active_inception_completion, Some(1));
-        let completion = ledger
-            .inception_completions
-            .get(&1)
-            .expect("scoped completion");
-        assert_eq!(completion.attestation_cut, 2);
-        assert_eq!(completion.first_received_cut, 2);
-    }
-    let original = view
-        .account("control", "account", &usd())
-        .expect("original cash account");
-    assert!(original.conflicts.is_empty());
-    let completion = original
-        .inception_completions
-        .get(&1)
-        .expect("original completion");
-    assert_eq!(completion.attestation_cut, 1);
-    assert_eq!(completion.first_received_cut, 1);
-    assert!(matches!(
-        view.check_opening_cash(original),
-        Verdict::Established { .. }
     ));
 }
 

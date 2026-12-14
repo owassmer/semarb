@@ -8,8 +8,8 @@ Proposal code constructs witnesses; `exact` decides whether those witnesses esta
 the submitted claim.
 
 These are certificates for declared economic models. A successful check does not establish
-that a scope compiler included every governing world, that a collector reached account
-inception, or that a predictive law is calibrated. The interfaces preserve those obligations
+that a scope compiler included every governing world, that a collector delivered every
+posting, or that a predictive law is calibrated. The interfaces preserve those obligations
 instead of treating numerical equality as evidence for them. The full acceptance outcomes
 remain in [ACCEPTANCE.md](ACCEPTANCE.md).
 
@@ -17,7 +17,7 @@ remain in [ACCEPTANCE.md](ACCEPTANCE.md).
 
 | Boundary | Rust entry points | Lean entry points |
 |---|---|---|
-| Account history and attestation | `conservation::{check_inception_coverage, check_attestation_binding, check_posting_uniqueness, check_conservation}` | `Realization.ConservationAdmission.{check_inception_coverage_spec, check_attestation_binding_spec, check_posting_uniqueness_spec, check_conservation_spec, check_conservation_zero_residual}` |
+| Account statements and term applications | `conservation::{check_explained, compare_amounts, sum_postings, check_posting_uniqueness}` | `Realization.Conservation.{compare_amounts_spec, sum_postings_spec}`, `Realization.ConservationAdmission.check_posting_uniqueness_spec`; `check_explained`, their composition, has no refinement theorem yet |
 | Causal posting amounts and continuation funding | `conservation::{check_posting_term, check_cash_path, check_continuation_transition, releasable_after_reconciliation}` | `Realization.Conservation.{check_posting_term_spec, check_cash_path_spec, check_continuation_transition_spec, releasable_after_reconciliation_spec}` |
 | Source-applied cumulative order fees | `conservation::check_cumulative_fee_posting` | `OrderFeeConservation.{check_cumulative_fee_posting_spec, check_cumulative_fee_posting_established}` |
 | Exact logarithm | `logarithm::log_interval` | `Realization.Logarithm.{log_interval_spec, log_interval_sound, log_interval_positive}` |
@@ -122,10 +122,11 @@ or justify removing an executable alternative.
 
 ## Conservation, sources, and custody
 
-An account coordinate reconciles from zero only after a nonempty inventory of required
-history streams has source-supported inception coverage. Coverage must name the keeper
-attestation cut that it covers. An endpoint reaching the end of its recent-history window
-does not prove that the account began there.
+An account reconciles from its trading inception (ACCEPTANCE B2). Custody of an origin begins
+at the first word naming it; the account opens at the venue's first total-cash statement after
+custody that places every posting; every later statement must equal the opening plus every
+posting since (`check_explained`). A statement the postings do not explain leaves the account
+pending, never refuted, and nothing before the opening is a condition.
 
 Each posting names its causing occurrence and governing term. The kernel evaluates the
 term's `ScalarExpr` on the occurrence inputs and compares the result with the keeper's
@@ -196,8 +197,8 @@ evidence is incomplete, while the existing cancellation path remains available.
 The permanent/rolling tape split and torn-tail recovery are upstream mechanisms inherited
 from `c558d59`; issuer revision acquisition is inherited from `5ffedcd`. This contribution
 connects their retained evidence to the stricter accounting admission boundary. Production
-collectors still have to emit the complete causal, inception, and position-inventory facts.
-The retained fixtures here do not establish full live inception tie-out on all four venues.
+collectors still have to emit the complete causal and position-inventory facts. The retained
+fixtures here do not establish a live reconciliation on all four venues.
 
 ## Static joint-portfolio growth
 

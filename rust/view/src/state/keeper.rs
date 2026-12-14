@@ -4,7 +4,7 @@ use super::{AccountLedger, Key, Stamp, View};
 use exact::{
     instant::{civil, Date, Offset, Time},
     name::{Agreement, Scoped},
-    num::{Cmp, Int, Mag, Sign, Q},
+    num::{Int, Mag, Q},
     schema::{Digest, ParamValue, Side},
 };
 use std::collections::BTreeMap;
@@ -326,17 +326,19 @@ impl View {
                 _ => None,
             }
         };
-        let history = ledger
-            .inception_completions
-            .get(&ledger.active_inception_completion?)?;
-        let source = ledger.attestation_sources.get(&history.attestation_cut)?;
+        // The statement the account's identity names is the latest balance statement of this
+        // account received in those exact bytes, and retained.
+        let named = field(b"statement")?;
+        let (cut, source) = ledger
+            .attestation_sources
+            .iter()
+            .rev()
+            .find(|(_, source)| named.as_bytes() == source.digest.lower_hex())?;
         let opened = field(b"opened")?;
         let through = field(b"through")?;
         if opened > through
             || day(opened).is_none()
             || day(through).is_none()
-            || field(b"statement")?.as_bytes() != source.digest.lower_hex()
-            || !history.sources.contains(source)
             || self.retained_account_evidence(source).is_none()
         {
             return None;
@@ -345,91 +347,8 @@ impl View {
             entity: field(b"entity")?,
             opened,
             through,
-            cut: history.attestation_cut,
+            cut: *cut,
         })
-    }
-
-    /// A matching amount alone is insufficient. Join the actual account
-    /// summary, complete inventory and unfiltered activity inquiry to the
-    /// same statement, account, roster and live session. No posting or
-    /// position change may be explained away by a later equal balance.
-    pub fn statement_confirmation(&self, ledger: &AccountLedger) -> Option<&Summary> {
-        let summary = self.summary_delivery(ledger)?;
-        let origin = &ledger.origin;
-        let account = &ledger.account;
-        let positions = self.position_delivery(origin, account)?;
-        let executions = self.execution_delivery(origin, account)?;
-        let managed = self.managed_account(origin, account)?;
-        let key = (
-            origin.clone(),
-            account.clone(),
-            super::scoped_key(ledger.asset.id()),
-        );
-        let windows = [&summary.window, &positions.window, &executions.window];
-        if self.keeper_reports.batches.get(&key) != Some(&windows.map(|w| w.end.seq))
-            || managed.source != summary.window.roster
-            || managed.stream != summary.window.stream
-        {
-            return None;
-        }
-        let anchor = self.statement(ledger)?;
-        if self
-            .capital_environment_term(origin, &self.current_utc()?)
-            .and_then(|(_, spec)| spec.statement_entity.as_deref())
-            .is_some_and(|entity| entity != anchor.entity)
-        {
-            return None;
-        }
-        let inventory = self.account_positions(origin, account)?;
-        let history = ledger
-            .inception_completions
-            .get(&ledger.active_inception_completion?)?;
-        if inventory.covered_inventory_cut != Some(anchor.cut)
-            || inventory.last_quantity_change > anchor.cut
-            || inventory.latest_posting_cut.is_some_and(|s| s > anchor.cut)
-            || ledger.last_total_change > anchor.cut
-            || !ledger.conflicts.is_empty()
-            || ledger
-                .postings
-                .values()
-                .any(|p| p.cut > history.first_received_cut)
-            || self.accounts.values().any(|member| {
-                member.origin == *origin
-                    && member.account == *account
-                    && member
-                        .fills
-                        .values()
-                        .any(|f| f.cut > history.first_received_cut)
-            })
-            || windows
-                .iter()
-                .any(|w| w.request.seq <= history.first_received_cut || w.end.seq >= self.cut_u64())
-            || history.sources.iter().any(|s| !self.has_retained_source(s))
-        {
-            return None;
-        }
-        let start = day(anchor.through)?;
-        let span = inventory.execution_span?;
-        let from = Int::of(Sign::Pos, Mag::from_u64(span.from_ns));
-        if span.last_cut != executions.window.end.seq
-            || matches!(from.compare(&start), Cmp::Greater)
-            || windows.iter().any(|w| {
-                let requested = Int::of(Sign::Pos, Mag::from_u64(w.request.stamp.wall_ns));
-                matches!(requested.compare(&start), Cmp::Less)
-            })
-        {
-            return None;
-        }
-        for row in [&summary.total, &summary.available]
-            .into_iter()
-            .chain(&summary.net_liquidation)
-        {
-            let source = ledger.attestation_sources.get(&row.seq)?;
-            if source.digest != row.digest || self.retained_account_evidence(source).is_none() {
-                return None;
-            }
-        }
-        Some(summary)
     }
 
     /// The current inventory, once the account's positions are established from their opening

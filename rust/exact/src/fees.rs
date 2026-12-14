@@ -648,59 +648,6 @@ pub fn accumulated_order_fee(raw_charges: &[Q], quantum: &PosQ) -> Q {
     Rounding::Up.apply(quantum, &running_raw)
 }
 
-/// Result of comparing an account's witnessed opening balance plus all cash postings in the
-/// reconciliation window against the keeper's attested balance.
-#[derive(Clone, PartialEq, Eq)]
-pub enum CashCheck {
-    /// Reconciliation window is not yet established (missing witnessed opening/complete history
-    /// or missing keeper attestation). Never defaults opening to zero.
-    Unestablished { attested: Opt<Q>, postings: usize },
-    /// Opening balance plus every posting in the window equals the keeper's attested balance.
-    Reconciled { balance: Q, postings: usize },
-    /// Opening balance plus postings in the established window differs from the keeper's attested
-    /// balance by `residual` (`computed - attested`).
-    Residual {
-        computed: Q,
-        attested: Q,
-        residual: Q,
-        postings: usize,
-    },
-}
-
-/// Exact cash conservation check over an account's witnessed opening balance and signed cash
-/// postings. Returns `CashCheck::Unestablished` whenever `opening` or `attested` is absent.
-pub fn reconcile_cash(opening: &Opt<Q>, postings: &[Q], attested: &Opt<Q>) -> CashCheck {
-    match opening {
-        Opt::None => CashCheck::Unestablished {
-            attested: attested.clone(),
-            postings: postings.len(),
-        },
-        Opt::Some { value: open } => match attested {
-            Opt::None => CashCheck::Unestablished {
-                attested: Opt::None,
-                postings: postings.len(),
-            },
-            Opt::Some { value: att } => {
-                let computed = open.add(&crate::conservation::sum_postings(postings));
-                let residual = computed.sub(att);
-                if residual.is_zero() {
-                    CashCheck::Reconciled {
-                        balance: computed,
-                        postings: postings.len(),
-                    }
-                } else {
-                    CashCheck::Residual {
-                        computed,
-                        attested: att.clone(),
-                        residual,
-                        postings: postings.len(),
-                    }
-                }
-            }
-        },
-    }
-}
-
 fn merge_worst(acc: Opt<Q>, next: Opt<Q>, first: bool) -> Opt<Q> {
     match next {
         Opt::None => Opt::None,
@@ -743,9 +690,7 @@ pub fn worst_fill_fee(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        accumulated_order_fee, fill_fee, reconcile_cash, worst_fill_fee, CashCheck, FeeSchedule,
-    };
+    use super::{accumulated_order_fee, fill_fee, worst_fill_fee, FeeSchedule};
     use crate::amount::Rounding;
     use crate::num::{PosMag, PosQ, Sign, Q};
     use crate::opt::Opt;
@@ -933,43 +878,5 @@ mod tests {
             panic!("expected E3HJ6Z3G15P9 fees");
         };
         assert!(f_e3hj6 == alloc::vec![ratio(21, 100), ratio(4, 100), ratio(11, 100)]);
-    }
-
-    #[test]
-    fn cash_reconciliation_requires_established_window() {
-        let open = ratio(10031, 100);
-        let posts = [ratio(500, 100).neg(), ratio(125, 100)];
-        let expected = ratio(9656, 100);
-        assert!(
-            reconcile_cash(&Opt::None, &posts, &some(expected.clone()))
-                == CashCheck::Unestablished {
-                    attested: some(expected.clone()),
-                    postings: 2
-                }
-        );
-        assert!(
-            reconcile_cash(&some(open.clone()), &posts, &Opt::None)
-                == CashCheck::Unestablished {
-                    attested: Opt::None,
-                    postings: 2
-                }
-        );
-        assert!(
-            reconcile_cash(&some(open.clone()), &posts, &some(expected.clone()))
-                == CashCheck::Reconciled {
-                    balance: expected.clone(),
-                    postings: 2
-                }
-        );
-        let off = ratio(9655, 100);
-        assert!(
-            reconcile_cash(&some(open), &posts, &some(off.clone()))
-                == CashCheck::Residual {
-                    computed: expected,
-                    attested: off,
-                    residual: ratio(1, 100),
-                    postings: 2
-                }
-        );
     }
 }

@@ -54,7 +54,6 @@ impl Subject {
             | Event::PositionAttested { .. }
             | Event::BalanceAttested { .. }
             | Event::CashPosting { .. }
-            | Event::HistoryWindow { .. }
             | Event::WordStated { .. }
             | Event::OrderSubmitted { .. }
             | Event::OrderDispatched { .. }

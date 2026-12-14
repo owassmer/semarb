@@ -7,8 +7,7 @@
 //! - Coinbase: complete 3-page USD transactions + 2 quote-sized fill commissions -> $0.16029
 //!   ($0.000000 residual)
 //! - IBKR: TWS v228 protobuf window frames attest orthogonal `TotalCashValue`, `AvailableFunds`,
-//!   and `NetLiquidation` (`$59.00` each) and report `CashCheck::Unestablished` (zero fabricated
-//!   opening balance)
+//!   and `NetLiquidation` (`$59.00` each) and fabricate no opening balance
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -16,14 +15,13 @@ use std::path::{Path, PathBuf};
 
 use codec::{frame_is_rolling_market_data, FRAME_KIND_HISTORY_COMPLETE};
 use exact::cumulative::Cumulative;
-use exact::fees::CashCheck;
-use exact::num::{Mag, PosMag, Sign, Q};
+use exact::num::{PosMag, Sign, Q};
 use intake::Fold;
 use serde_json::Value;
 use tape::record::{Direction, DispatchStatus, Record, Seq};
 use tape::retention::StorageClass;
 use tape::store::{list_ledger_segments, list_segments, TapeConfig, TapeReader, TapeWriter};
-use view::{Event, ReconciliationWindow};
+use view::Event;
 
 fn evidence() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/evidence")
@@ -31,68 +29,6 @@ fn evidence() -> PathBuf {
 
 fn q(numer: u64, denom: u64) -> Q {
     Q::from_u64_ratio(Sign::Pos, numer, PosMag::from_u64(denom).expect("nonzero"))
-}
-
-fn format_mag(m: &Mag) -> String {
-    if m.is_zero() {
-        return "0".to_owned();
-    }
-    let ten = PosMag::from_u64(10).expect("10 != 0");
-    let mut digits = Vec::new();
-    let mut cur = m.clone();
-    while !cur.is_zero() {
-        let dr = cur.div_rem(&ten);
-        let d = match dr.rem {
-            Mag::Small { value } => u8::try_from(value).expect("digit < 10"),
-            Mag::Wide { .. } => unreachable!("remainder mod 10 fits u64"),
-        };
-        digits.push(b'0' + d);
-        cur = dr.quot;
-    }
-    digits.reverse();
-    String::from_utf8(digits).expect("ascii digits")
-}
-
-fn format_q(val: &Q) -> String {
-    match val {
-        Q::Zero => "0".to_owned(),
-        Q::Of { sign, size } => {
-            let prefix = match sign {
-                Sign::Pos => "",
-                Sign::Neg => "-",
-            };
-            format!(
-                "{prefix}{}/{}",
-                format_mag(size.numer().as_mag()),
-                format_mag(size.denom().as_mag())
-            )
-        }
-    }
-}
-
-fn describe_check(check: &CashCheck) -> String {
-    match check {
-        CashCheck::Unestablished { postings, .. } => {
-            format!("Unestablished(postings={postings})")
-        }
-        CashCheck::Reconciled { balance, postings } => {
-            format!(
-                "Reconciled(balance={}, postings={postings})",
-                format_q(balance)
-            )
-        }
-        CashCheck::Residual {
-            computed,
-            attested,
-            residual,
-            postings,
-        } => format!(
-            "Residual(computed={}, attested={}, residual={}, postings={postings})",
-            format_q(computed),
-            format_q(attested),
-            format_q(residual)
-        ),
-    }
 }
 
 fn scratch(label: &str) -> PathBuf {
@@ -162,13 +98,6 @@ fn pmus_71_page_capture_reconciles_end_to_end_to_zero_residual() {
         .expect("pmus ledger");
     assert_eq!(ledger.fills.len(), 1_258);
     assert!(ledger.conflicts.is_empty());
-    assert!(
-        matches!(
-            ledger.reconcile(),
-            CashCheck::Unestablished { postings: 2676, .. }
-        ),
-        "EOF is traversal progress, not an inception source"
-    );
     let total = exact::conservation::sum_postings(
         &ledger
             .postings
@@ -676,82 +605,30 @@ fn kalshi_capture_reconciles_end_to_end_with_witnessed_opening_and_canceled_orde
     let _ = fs::remove_dir_all(&dir);
 
     let usd = codec::num::usd_asset();
-    // Before witnessed opening is supplied, reconciliation MUST report Unestablished (never 0).
-    let ledger_before = fold
-        .view()
-        .account("kalshi", "kalshi-member", &usd)
-        .expect("kalshi ledger");
-    assert!(matches!(
-        ledger_before.reconcile(),
-        CashCheck::Unestablished { .. }
-    ));
-
-    // Apply witnessed opening ($100.31 at 2026-12-03T09:56:26Z) across all three balance-affecting
-    // Kalshi streams (fills, settlements, deposits); completing only fills must stay Unestablished!
+    // The witnessed $100.31 opening at 2026-12-03T09:56:26Z plus every posting the venue booked
+    // after it is the venue's $22.6911: 595 postings across fills, settlements and deposits.
     let cutoff = codec::num::parse_rfc3339("kalshi", "2026-12-03T09:56:26Z").expect("cutoff");
-    let required = vec![
-        "rest/fills".to_owned(),
-        "rest/settlements".to_owned(),
-        "rest/deposits".to_owned(),
-    ];
-    let window = ReconciliationWindow::FromWitnessedOpening {
-        opening: q(10_031, 100),
-        effective_from: Some(cutoff),
-    };
-    let cut = fold.view().cut_u64();
-    let stamp = fold.view().last_stamp().expect("stamp");
-    fold.view_mut().apply(
-        cut,
-        stamp,
-        &Event::HistoryWindow {
-            origin: "kalshi".to_owned(),
-            account: "kalshi-member".to_owned(),
-            asset: usd.clone(),
-            stream: "rest/fills".to_owned(),
-            required_streams: required.clone(),
-            window: window.clone(),
-        },
-    );
-    assert!(matches!(
-        fold.view()
-            .account("kalshi", "kalshi-member", &usd)
-            .expect("kalshi ledger")
-            .reconcile(),
-        CashCheck::Unestablished { .. }
-    ));
-    for stream in ["rest/settlements", "rest/deposits"] {
-        let c = fold.view().cut_u64();
-        fold.view_mut().apply(
-            c,
-            stamp,
-            &Event::HistoryWindow {
-                origin: "kalshi".to_owned(),
-                account: "kalshi-member".to_owned(),
-                asset: usd.clone(),
-                stream: stream.to_owned(),
-                required_streams: required.clone(),
-                window: window.clone(),
-            },
-        );
-    }
-
     let ledger = fold
         .view()
         .account("kalshi", "kalshi-member", &usd)
         .expect("kalshi ledger");
     assert!(ledger.conflicts.is_empty());
-    match ledger.reconcile() {
-        CashCheck::Reconciled { balance, postings } => {
-            assert_eq!(postings, 595);
-            assert!(balance == q(226_911, 10_000), "expected $22.6911");
-        }
-        other @ (CashCheck::Unestablished { .. } | CashCheck::Residual { .. }) => {
-            panic!(
-                "Kalshi did not reconcile cleanly: {}",
-                describe_check(&other)
-            )
-        }
-    }
+    let since: Vec<Q> = ledger
+        .postings
+        .values()
+        .filter(|posting| {
+            posting
+                .effective_at
+                .as_ref()
+                .is_some_and(|at| cutoff.strictly_before(at))
+        })
+        .map(|posting| posting.amount.clone())
+        .collect();
+    assert_eq!(since.len(), 595);
+    assert!(
+        q(10_031, 100).add(&exact::conservation::sum_postings(&since)) == q(226_911, 10_000),
+        "expected $22.6911"
+    );
     assert!(
         ledger.check_order_cumulative("01a23d7e-e0d8-7025-a35a-7ed277960096")
             == Some(Cumulative::Agrees {
@@ -870,10 +747,6 @@ fn coinbase_usd_account_reconciles_end_to_end_to_zero_residual() {
         .account("coinbase", "cb-retail", &usd)
         .expect("coinbase ledger");
     assert!(ledger.conflicts.is_empty());
-    assert!(matches!(
-        ledger.reconcile(),
-        CashCheck::Unestablished { postings: 23, .. }
-    ));
     let total = exact::conservation::sum_postings(
         &ledger
             .postings
@@ -983,11 +856,9 @@ fn ibkr_tws_v228_fixture_attests_orthogonal_balances_end_to_end() {
     assert!(ledger.attested_total_cash == Some(Q::from_u64(59)));
     assert!(ledger.attested_available == Some(Q::from_u64(59)));
     assert!(ledger.attested_net_liquidation == Some(Q::from_u64(59)));
-    // Without a cash-flow window, IBKR MUST report Unestablished (zero fabricated -$59 residual).
-    assert!(matches!(
-        ledger.reconcile(),
-        CashCheck::Unestablished { postings: 0, .. }
-    ));
+    // No word began custody of IBKR here, so no statement opens the account: nothing fabricates
+    // an opening.
+    assert!(fold.view().opening(ledger).is_none());
 }
 
 #[test]
@@ -1374,7 +1245,7 @@ fn live_vs_replay_equivalence_on_real_four_venue_tapes() {
         assert_eq!(la.postings.len(), ra.postings.len());
         assert_eq!(la.fills.len(), ra.fills.len());
         assert_eq!(la.orders.len(), ra.orders.len());
-        assert!(la.reconcile() == ra.reconcile());
+        assert!(lv.check_opening_cash(la) == rv.check_opening_cash(ra));
     }
     assert_eq!(lv.open_reserves().len(), rv.open_reserves().len());
     assert_eq!(lv.open_reserves().len(), 1);
@@ -1393,7 +1264,7 @@ fn live_vs_replay_equivalence_on_real_four_venue_tapes() {
         assert_eq!(la.postings.len(), fa.postings.len());
         assert_eq!(la.fills.len(), fa.fills.len());
         assert_eq!(la.orders.len(), fa.orders.len());
-        assert!(la.reconcile() == fa.reconcile());
+        assert!(lv.check_opening_cash(la) == fv.check_opening_cash(fa));
     }
     assert_eq!(fv.open_reserves().len(), lv.open_reserves().len());
     assert_eq!(fv.listings().len(), lv.listings().len());
@@ -1925,7 +1796,7 @@ fn permanent_history_survives_rolling_pruning_restart_and_torn_tails_on_real_fou
         assert_eq!(la.postings.len(), ra.postings.len());
         assert_eq!(la.fills.len(), ra.fills.len());
         assert_eq!(la.orders.len(), ra.orders.len());
-        assert!(la.reconcile() == ra.reconcile());
+        assert!(lv.check_opening_cash(la) == rv.check_opening_cash(ra));
     }
     // Verify PMUS $155.4499 and Coinbase $0.16029 still reconcile to exact $0.000000 residual!
     let usd = exact::name::Asset::of(exact::name::Scoped::of(b"asset", b"USD"));
@@ -1933,33 +1804,27 @@ fn permanent_history_survives_rolling_pruning_restart_and_torn_tails_on_real_fou
         .account("polymarket-us", "pmus-acct", &usd)
         .expect("pmus account");
     assert!(
-        matches!(
-            pmus_ledger.reconcile(),
-            CashCheck::Unestablished { postings: 2676, .. }
-        ) && exact::conservation::sum_postings(
+        pmus_ledger.postings.len() == 2676
+            && exact::conservation::sum_postings(
             &pmus_ledger
                 .postings
                 .values()
                 .map(|p| p.amount.clone())
                 .collect::<Vec<_>>()
         ) == q(1_554_499, 10_000),
-        "PMUS retained posting arithmetic changed after pruning+restart: {}",
-        describe_check(&pmus_ledger.reconcile())
+        "PMUS retained posting arithmetic changed after pruning+restart"
     );
     let cb_ledger = rv.account("coinbase", "cb-acct", &usd).expect("cb account");
     assert!(
-        matches!(
-            cb_ledger.reconcile(),
-            CashCheck::Unestablished { postings: 23, .. }
-        ) && exact::conservation::sum_postings(
+        cb_ledger.postings.len() == 23
+            && exact::conservation::sum_postings(
             &cb_ledger
                 .postings
                 .values()
                 .map(|p| p.amount.clone())
                 .collect::<Vec<_>>()
         ) == q(16_029, 100_000),
-        "Coinbase retained posting arithmetic changed after pruning+restart: {}",
-        describe_check(&cb_ledger.reconcile())
+        "Coinbase retained posting arithmetic changed after pruning+restart"
     );
     // Verify custody exposure, Word authorization, forecasts, listings, determinations & pinned book!
     assert_eq!(lv.open_reserves().len(), rv.open_reserves().len());
@@ -2927,10 +2792,9 @@ fn private_documentary_evidence_isolated_from_governing_lineages_and_pmus_price_
         view::ScheduledTradingClose::Declared(close) if close.ticks_ns() == expected_win_end.ticks_ns()
     ));
 
-    // 3. Real live IBKR Flex XML (`fromDate="20260101" <= dateOpened="20261204"`,
-    //    empty `<OpenPositions>`, `$10 + $49 = $59.00` deposits) proves `CompleteFromGenesis`,
-    //    compiles `ibkr.flex_cash_posting` through `exact::conservation::check_posting_term`,
-    //    and refutes +$0.01 tampering.
+    // 3. Real live IBKR Flex XML (empty `<OpenPositions>`, `$10 + $49 = $59.00` deposits) states
+    //    its two deposits and a complete empty inventory, compiles `ibkr.flex_cash_posting`
+    //    through `exact::conservation::check_posting_term`, and refutes +$0.01 tampering.
     let flex_xml = br#"<FlexQueryResponse queryName="Ledger" type="AF"><FlexStatements count="1"><FlexStatement accountId="U30490765" fromDate="20260101" toDate="20261210" period="YearToDate" whenGenerated="20261211;233704"><AccountInformation dateOpened="20261204" /><OpenPositions></OpenPositions><Trades></Trades><CashTransactions><CashTransaction dateTime="20261204;230919" type="Deposits/Withdrawals" description="ADJUSTMENT: PROMOTION" symbol="" amount="10" currency="USD" accountId="U30490765" transactionID="44698300649" /><CashTransaction dateTime="20261204;232056" type="Deposits/Withdrawals" description="CASH RECEIPTS / ELECTRONIC FUND TRANSFERS" symbol="" amount="49" currency="USD" accountId="U30490765" transactionID="44700162376" /></CashTransactions><InterestAccruals></InterestAccruals><Transfers></Transfers></FlexStatement></FlexStatements></FlexQueryResponse>"#;
     let flex_env = tape::record::Envelope {
         seq: Seq(3),
@@ -2958,11 +2822,15 @@ fn private_documentary_evidence_isolated_from_governing_lineages_and_pmus_price_
         .view()
         .account("ibkr", "U30490765", &codec::num::usd_asset())
         .expect("ibkr ledger");
-    assert!(ibkr_ledger.window_complete());
-    assert!(matches!(
-        ibkr_ledger.window,
-        view::ReconciliationWindow::CompleteFromGenesis
-    ));
+    assert!(
+        exact::conservation::sum_postings(
+            &ibkr_ledger
+                .postings
+                .values()
+                .map(|posting| posting.amount.clone())
+                .collect::<Vec<_>>()
+        ) == Q::from_u64(59)
+    );
     let ibkr_pos = fold
         .view()
         .account_positions("ibkr", "U30490765")
@@ -3216,17 +3084,17 @@ fn session_environment_stream_book_retirement_and_flex_cash_report_controls() {
         .account("ibkr", "U-FULL", &codec::num::usd_asset())
         .expect("U-FULL ledger");
     assert!(
-        !full_ledger.inception_completions.is_empty(),
-        "witnessed CashReportCurrency + dateOpened Flex statement MUST establish cash inception coverage"
+        full_ledger.attested_total_cash.is_some(),
+        "a Flex statement's CashReportCurrency states the account's total cash"
     );
     let full_pos = fold
         .view()
         .account_positions("ibkr", "U-FULL")
         .expect("U-FULL empty position inventory");
-    assert!(full_pos.covered_inventory_cut.is_some());
+    assert!(full_pos.inventory.as_ref().is_some_and(|m| m.is_empty()));
 
     // 5. Real live-shaped IBKR single-currency `BaseCurrency`/`BASE_SUMMARY` Flex statement MUST
-    //    establish USD BalanceAttested + full cash & position inception coverage; multi-currency
+    //    state USD BalanceAttested and a complete empty inventory; multi-currency
     //    `BASE_SUMMARY` (EUR + USD) MUST fail closed without fabricating USD attestation.
     let base_summary_xml = br#"<FlexQueryResponse queryName="Ledger" type="AF"><FlexStatements count="1"><FlexStatement accountId="U-BASE" fromDate="20260101" toDate="20261211" period="YearToDate"><AccountInformation dateOpened="20261204" accountId="U-BASE" currency="USD" accountType="Individual" accountCapabilities="Margin" ibEntity="IBLLC-US" /><OpenPositions /><CashReport><CashReportCurrency accountId="U-BASE" currency="BASE_SUMMARY" levelOfDetail="BaseCurrency" startingCash="0" endingCash="59" /></CashReport><CashTransactions><CashTransaction dateTime="20261204;230919" type="Deposits/Withdrawals" amount="10" currency="USD" accountId="U-BASE" transactionID="txBaseA" /><CashTransaction dateTime="20261204;232056" type="Deposits/Withdrawals" amount="49" currency="USD" accountId="U-BASE" transactionID="txBaseB" /></CashTransactions></FlexStatement></FlexStatements></FlexQueryResponse>"#;
     let env_base = Envelope {
@@ -3248,18 +3116,18 @@ fn session_environment_stream_book_retirement_and_flex_cash_report_controls() {
         .account("ibkr", "U-BASE", &codec::num::usd_asset())
         .expect("U-BASE ledger");
     assert!(
-        !base_ledger.inception_completions.is_empty(),
-        "single-currency BaseCurrency CashReportCurrency MUST establish cash inception coverage"
+        base_ledger.attested_total_cash == Some(Q::from_u64(59)),
+        "single-currency BaseCurrency CashReportCurrency states the USD total"
     );
     assert!(
         fold.view()
             .account_positions("ibkr", "U-BASE")
-            .and_then(|p| p.covered_inventory_cut)
-            .is_some(),
-        "single-currency BaseCurrency Flex statement MUST establish empty position inventory coverage"
+            .and_then(|p| p.inventory.as_ref())
+            .is_some_and(|m| m.is_empty()),
+        "single-currency BaseCurrency Flex statement states a complete empty inventory"
     );
     let coverage = intake::admission::keeper_receipt(fold.view(), base_ledger);
-    assert_eq!(coverage["history"]["bound_total"], 14);
+    assert_eq!(coverage["observed"]["total"], 14);
 
     // 6. Session-stop book retirement control (`delta` #423): live session books active before
     //    `Record::Stopped` MUST retire immediately on `Record::Stopped` while accounts persist.
@@ -3321,7 +3189,10 @@ fn session_environment_stream_book_retirement_and_flex_cash_report_controls() {
         assert!(fold.take(&Envelope { seq: Seq(seq), stamp: st(seq), record }).decode_error.is_none());
         let ledger = fold.view().account("ibkr", "U-BASE", &codec::num::usd_asset()).unwrap();
         let receipt = intake::admission::keeper_receipt(fold.view(), ledger);
-        assert_eq!(receipt["history"]["bound_total"], 14);
+        assert!(
+            receipt["history"]["opening"].is_null(),
+            "no word began custody, so no statement opens the account"
+        );
         assert_eq!(receipt["observed"]["available"], 17);
         assert!(receipt["covered"]["available"].is_null());
         if seq == 18 {
@@ -3340,7 +3211,9 @@ fn session_environment_stream_book_retirement_and_flex_cash_report_controls() {
         .account("ibkr", "U-BASE", &codec::num::usd_asset())
         .unwrap();
     let repeated = intake::admission::keeper_receipt(fold.view(), ledger);
-    assert_eq!(repeated["history"]["bound_total"], 14);
+    // The statement redelivered in the same bytes states nothing new: the total stays the one
+    // received at 18.
+    assert_eq!(repeated["observed"]["total"], 18);
     assert!(repeated["covered"]["inventory"].is_null());
     assert!(repeated["covered"]["total"].is_null());
     assert!(repeated["covered"]["available"].is_null());

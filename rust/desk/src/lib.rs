@@ -397,7 +397,6 @@ impl Desk {
                         | view::Event::CashPosting { .. }
                         | view::Event::AccountEvidence { .. }
                         | view::Event::PositionEvidence { .. }
-                        | view::Event::HistoryWindow { .. }
                         | view::Event::Fill { .. }
                         | view::Event::OrderState { .. }
                         | view::Event::AccountTerms { .. }
@@ -1018,7 +1017,7 @@ mod keeper_projection_tests {
             assert!(keep_l.attested_total_cash == full_l.attested_total_cash);
             assert!(keep_l.attested_available == full_l.attested_available);
             assert!(keep_l.postings.len() == full_l.postings.len());
-            assert!(keep_l.reconcile() == full_l.reconcile());
+            assert!(keeper.view().opening(keep_l) == full.view().opening(full_l));
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1112,10 +1111,9 @@ mod keeper_projection_tests {
                             && p.effective_at == q.effective_at
                     );
                 }
-                assert!(matches!(
-                    projected.reconcile(),
-                    exact::fees::CashCheck::Unestablished { .. }
-                ));
+                // No word began custody, so neither fold opens the account.
+                assert!(compact.view().opening(projected).is_none());
+                assert!(full.view().opening(actual).is_none());
             }
             std::fs::remove_dir_all(dir).unwrap();
         }

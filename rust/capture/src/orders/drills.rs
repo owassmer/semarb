@@ -138,8 +138,8 @@ fn loopback_sources() -> PathBuf {
 }
 
 /// Constructed issuer evidence for the loopback custodian. Production codec builds do not
-/// include this channel. The bank instruction, posted amount, keeper snapshot and complete
-/// inception/position assertion are separately represented so each can fail independently.
+/// include this channel. The bank instruction, posted amount and complete position inventory are
+/// separately represented so each can fail independently.
 /// The word that begins custody of the drill's origin, written before anything the venue states
 /// for the drill account, as a trading tape's first start writes it: its trading inception
 /// (ACCEPTANCE B2).
@@ -155,14 +155,7 @@ fn seed_custody(writer: &TapeWriter) {
         .expect("seed the word");
 }
 
-fn seed_conserved_drill_account(
-    writer: &TapeWriter,
-    balance_cut: tape::record::Seq,
-    balance_payload: &[u8],
-    amount: &str,
-) {
-    let balance_sha256 =
-        String::from_utf8(view::source::sha256_digest(balance_payload).lower_hex()).expect("hex");
+fn seed_conserved_drill_account(writer: &TapeWriter, balance_payload: &[u8], amount: &str) {
     writer
         .append(Record::Frame {
             stream_id: 1,
@@ -172,10 +165,7 @@ fn seed_conserved_drill_account(
             direction: tape::record::Direction::In,
             kind: 200,
             payload: serde_json::to_vec(&json!({
-                "origin": "kalshi", "account": "drill-key", "from_account_opening": true,
-                "all_cash_streams": true, "complete_position_inventory": [],
-                "attestation_cut": balance_cut.0, "inventory_cut": balance_cut.0 + 1,
-                "balance_sha256": balance_sha256,
+                "origin": "kalshi", "account": "drill-key", "complete_position_inventory": [],
                 "payment_instruction": { "id": "loopback-initial-transfer", "amount": amount },
                 "cash_posting": amount,
                 "payment_term": "A completed transfer credits its signed instructed amount."
@@ -676,8 +666,7 @@ fn loopback_order_boundary_fault_injection_drill() {
         intake::fixture::declare(&w, &["kalshi", "loopback-test-issuer"]);
         let balance_payload = br#"{"balance":5000,"balance_dollars":"50.0000"}"#.to_vec();
         seed_custody(&w);
-        let balance_cut = w
-            .append(Record::Frame {
+        w.append(Record::Frame {
                 stream_id: 1,
                 origin: "kalshi".to_owned(),
                 channel: "rest/balance".to_owned(),
@@ -687,7 +676,7 @@ fn loopback_order_boundary_fault_injection_drill() {
                 payload: balance_payload.clone(),
             })
             .expect("seed balance");
-        seed_conserved_drill_account(&w, balance_cut.seq, &balance_payload, "50.0000");
+        seed_conserved_drill_account(&w, &balance_payload, "50.0000");
         w.append(Record::Frame {
             stream_id: 1,
             origin: "kalshi".to_owned(),
@@ -1418,7 +1407,7 @@ fn seed_with(
                 payload: kalshi_terms,
             })
             .expect("seed terms");
-        let balance_cut = writer
+        writer
             .append(Record::Frame {
                 stream_id: 1,
                 origin: "kalshi".to_owned(),
@@ -1429,7 +1418,7 @@ fn seed_with(
                 payload: balance_payload.clone(),
             })
             .expect("seed balance");
-        seed_conserved_drill_account(&writer, balance_cut.seq, &balance_payload, "100");
+        seed_conserved_drill_account(&writer, &balance_payload, "100");
         writer
             .append(Record::Frame {
                 stream_id: 1,

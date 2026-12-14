@@ -156,7 +156,6 @@ fn all_wallet_pages_and_fills_bind_the_account_snapshot() {
         let n = u64::try_from(i).unwrap() * 2 + 3;
         send(&mut f, page(n, wallet, i + 1, tx));
         send(&mut f, body(n + 1, "rest/transactions", &tx["body"]));
-        assert!(ledger(&f).active_inception_completion.is_none());
     }
     send(&mut f, req(9, "rest/fills", FILLS, "fills", 100));
     send(&mut f, body(10, "rest/fills", &x[3]["body"]));
@@ -274,25 +273,11 @@ fn all_wallet_pages_and_fills_bind_the_account_snapshot() {
             fmt(&posting.amount), fmt(&inputs.quantity), fmt(&inputs.outlay_price), inputs.role
         );
     }
-    assert_eq!(
-        l.inception_completions[&l.active_inception_completion.unwrap()].attestation_cut,
-        2
-    );
     assert!(!matches!(
         f.view()
             .check_account_conservation("coinbase", "coverage-control"),
         Verdict::Established { .. }
     ));
-    // A later accounts page stating the same balances, with no posting since, leaves the bound
-    // snapshot established, and the history still binds that snapshot, not the later page.
-    send(&mut f, body(11, "rest/accounts", accounts));
-    let l = ledger(&f);
-    assert_eq!(
-        l.active_inception_completion
-            .and_then(|id| l.inception_completions.get(&id))
-            .map(|completion| completion.attestation_cut),
-        Some(2)
-    );
 }
 #[test]
 fn no_partial_foreign_or_repeated_wallet_closes_the_roster() {
@@ -312,7 +297,6 @@ fn no_partial_foreign_or_repeated_wallet_closes_the_roster() {
     }
     send(&mut f, req(9, "rest/fills", FILLS, "fills", 100));
     send(&mut f, body(10, "rest/fills", &x[3]["body"]));
-    assert!(ledger(&f).active_inception_completion.is_none());
     assert!(f.take(&page(11, &wallet, 4, &x[4])).decode_error.is_some());
     let mut f = feed();
     start(&mut f, &accounts);

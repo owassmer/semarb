@@ -383,7 +383,6 @@ impl GoverningQueue {
                 | view::Event::BalanceAttested { .. }
                 | view::Event::PositionAttested { .. }
                 | view::Event::CashPosting { .. }
-                | view::Event::HistoryWindow { .. }
                 | view::Event::OrderState { .. }
                 | view::Event::Fill { .. }
                 | view::Event::SourceServed { .. }
