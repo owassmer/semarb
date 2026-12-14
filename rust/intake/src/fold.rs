@@ -682,7 +682,18 @@ impl Fold {
     where
         F: FnMut(&Event) -> bool,
     {
-        self.transition(env, keep, None)
+        self.transition(env, keep, None, None)
+    }
+
+    /// [`Self::take`], with the frame's decode already made off this thread
+    /// ([`codec::Predecoded`]). The transition is the one [`Self::take`] makes: the decode is
+    /// taken only if it was made through the bindings in force at this receipt.
+    pub fn take_predecoded(
+        &mut self,
+        env: &Envelope,
+        predecoded: Option<codec::Predecoded>,
+    ) -> FoldOutcome {
+        self.transition(env, |_| true, None, predecoded)
     }
 
     /// Consume the worker's immutable receipt, never an independently supplied
@@ -692,10 +703,16 @@ impl Fold {
         if env.seq.0 != self.view.cut_u64() {
             return Err(format!("prepared cut {}, expected {}", env.seq.0, self.view.cut_u64()));
         }
-        Ok(self.transition(&env, |_| true, decoded))
+        Ok(self.transition(&env, |_| true, decoded, None))
     }
 
-    fn transition<F>(&mut self, env: &Envelope, mut keep: F, prepared: Option<Result<view::PreparedBooks, DecodeError>>) -> FoldOutcome
+    fn transition<F>(
+        &mut self,
+        env: &Envelope,
+        mut keep: F,
+        prepared: Option<Result<view::PreparedBooks, DecodeError>>,
+        mut predecoded: Option<codec::Predecoded>,
+    ) -> FoldOutcome
     where
         F: FnMut(&Event) -> bool,
     {
@@ -947,7 +964,7 @@ impl Fold {
                                 }
                             }
                         } else {
-                            let delivery = self.decoder.decode_receipt(origin, channel, account, *stream_id, payload)
+                            let delivery = self.decoder.decode_receipt_with(origin, channel, account, *stream_id, payload, predecoded.take())
                                 .and_then(|(decoded,print)| self.decoder.delivery(origin, channel, *stream_id, payload, &decoded)
                                     .map(|state| (decoded, state, print)));
                             match delivery {

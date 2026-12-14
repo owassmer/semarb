@@ -680,6 +680,24 @@ impl Codecs {
     }
 
     /// Decode one frame under these bindings, without session state.
+    /// Whether a frame of this channel decodes through these bindings and its own bytes alone.
+    /// Declarations change the bindings, and two readers keep state across a session's frames
+    /// (IBKR's TWS session and Kalshi's websocket, by its subscriptions); every other reader is
+    /// a function of the bindings and the frame, so it can decode on any thread.
+    pub fn reads_alone(&self, origin: &str, channel: &str) -> bool {
+        if channel == DECLARATIONS {
+            return false;
+        }
+        match self.reader(origin, channel) {
+            Ok((reader, _)) => {
+                reader != Reader::Ibkr(ibkr::Reader::Tws)
+                    && reader != Reader::Kalshi(kalshi::Reader::Ws)
+            }
+            // A channel with no binding is the folding thread's to refuse, with its reason.
+            Err(_) => false,
+        }
+    }
+
     pub fn decode(
         &self,
         origin: &str,

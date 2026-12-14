@@ -10,13 +10,14 @@
 //! is behind the wire by the time it takes to fold and by nothing else. What was already on the
 //! tape when this run began is read from the tape once, before the first live receipt.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use intake::bus::Publisher;
+use intake::predecode::{Pending, Pool};
 use intake::Fold;
 use tape::clock;
 use tape::live::{Nudge, Taken, Tap};
@@ -283,38 +284,70 @@ fn follow(
             noted.note(env, refused);
         }
     };
+    // Frames are decoded ahead of the fold, as many at once as the machine runs; the fold
+    // applies them in sequence (`intake::predecode`).
+    let pool = Pool::new().map_err(|err| format!("start the decoders: {err}"))?;
+    let mut window: VecDeque<(Arc<Envelope>, Pending)> = VecDeque::new();
     let first = tap.first();
     let mut reader =
         TapeReader::open(&writer.dir()).map_err(|err| format!("open the tape: {err}"))?;
-    while reader.next_seq() < first {
-        let Some(env) = reader
-            .read_next()
-            .map_err(|err| format!("read the tape at {:?}: {err}", reader.next_seq()))?
-        else {
-            return Err(format!(
-                "the tape ends at {:?}, before this run's first record {first:?}",
-                reader.next_seq()
-            ));
+    loop {
+        while window.len() < pool.width() && reader.next_seq() < first {
+            let Some(env) = reader
+                .read_next()
+                .map_err(|err| format!("read the tape at {:?}: {err}", reader.next_seq()))?
+            else {
+                return Err(format!(
+                    "the tape ends at {:?}, before this run's first record {first:?}",
+                    reader.next_seq()
+                ));
+            };
+            let env = Arc::new(env);
+            let pending = pool.submit(Arc::clone(&env), publisher.codecs());
+            window.push_back((env, pending));
+        }
+        let Some((env, pending)) = window.pop_front() else {
+            break;
         };
         let step = publisher
-            .take(&env)
+            .take_predecoded(&env, pending.wait())
             .map_err(|err| format!("fold {:?}: {err}", env.seq))?;
         note(&env, &step.step);
     }
     drop(reader);
     let mut waiting = Vec::new();
+    let mut ended = false;
     loop {
-        match tap.take() {
-            Taken::Receipt(env) => {
-                let step = publisher
-                    .take(&env)
-                    .map_err(|err| format!("publish {:?}: {err}", env.seq))?;
-                lag.record(&env);
-                note(&env, &step.step);
+        // Hand out what the sequencer has already published, without waiting for more.
+        while window.len() < pool.width() && !ended {
+            match tap.try_take() {
+                Some(Taken::Receipt(env)) => {
+                    let pending = pool.submit(Arc::clone(&env), publisher.codecs());
+                    window.push_back((env, pending));
+                }
+                Some(Taken::Nudged) => waiting.extend(asked.try_iter()),
+                Some(Taken::Ended) => ended = true,
+                None => break,
             }
-            Taken::Nudged => waiting.extend(asked.try_iter()),
+        }
+        if let Some((env, pending)) = window.pop_front() {
+            let step = publisher
+                .take_predecoded(&env, pending.wait())
+                .map_err(|err| format!("publish {:?}: {err}", env.seq))?;
+            lag.record(&env);
+            note(&env, &step.step);
+        } else if ended {
             // The sequencer ends the tap when the tape closes.
-            Taken::Ended => return Ok(()),
+            return Ok(());
+        } else {
+            match tap.take() {
+                Taken::Receipt(env) => {
+                    let pending = pool.submit(Arc::clone(&env), publisher.codecs());
+                    window.push_back((env, pending));
+                }
+                Taken::Nudged => waiting.extend(asked.try_iter()),
+                Taken::Ended => ended = true,
+            }
         }
         answer(&mut waiting, publisher);
     }

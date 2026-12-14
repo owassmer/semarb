@@ -1160,6 +1160,47 @@ fn live_vs_replay_equivalence_on_real_four_venue_tapes() {
             );
         }
     }
+    // Decoding ahead of the fold changes nothing it publishes: the same tape through a fold that
+    // decodes every frame itself and through one that takes the decoders' work publishes the
+    // same transition and the same chain at every step.
+    {
+        let declared = || {
+            let mut fold = Fold::declared().expect("checked-in declarations");
+            fold.load_default_venue_terms().expect("venue terms");
+            fold
+        };
+        let mut plain = intake::bus::Publisher::new(declared());
+        let mut ahead = intake::bus::Publisher::new(declared());
+        let pool = intake::predecode::Pool::new().expect("decoders");
+        let mut reader = TapeReader::open(&dir).expect("open reader");
+        let mut window = std::collections::VecDeque::new();
+        let mut decoded_ahead = 0usize;
+        loop {
+            while window.len() < pool.width() {
+                let Some(env) = reader.read_next().expect("read_next") else {
+                    break;
+                };
+                let env = std::sync::Arc::new(env);
+                let pending = pool.submit(std::sync::Arc::clone(&env), ahead.codecs());
+                window.push_back((env, pending));
+            }
+            let Some((env, pending)) = window.pop_front() else {
+                break;
+            };
+            let made = pending.wait();
+            decoded_ahead += usize::from(made.is_some());
+            let taken_ahead = ahead.take_predecoded(&env, made).expect("publish ahead");
+            let taken_plain = plain.take(&env).expect("publish plain");
+            assert!(
+                taken_ahead.step.transition == taken_plain.step.transition,
+                "the transition at seq {} differs when its frame was decoded ahead",
+                env.seq.0
+            );
+            assert_eq!(taken_ahead.chain, taken_plain.chain);
+        }
+        assert!(decoded_ahead > 0, "no frame was decoded ahead of the fold");
+        assert_eq!(ahead.chain(), plain.chain());
+    }
     let _ = fs::remove_dir_all(&dir);
     assert!(saw_stopped, "tape must seal with Record::Stopped");
 

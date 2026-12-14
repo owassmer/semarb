@@ -567,6 +567,24 @@ impl Publisher {
         self.publish(receipt, outcome)
     }
 
+    /// Fold one receipt whose frame was decoded off this thread, and publish its step: the
+    /// step [`Self::take`] would publish ([`Fold::take_predecoded`]).
+    pub fn take_predecoded(
+        &mut self,
+        env: &Envelope,
+        predecoded: Option<codec::Predecoded>,
+    ) -> io::Result<Arc<Published>> {
+        let receipt = Receipt::of(&env.record);
+        let outcome = self.fold.take_predecoded(env, predecoded);
+        self.publish(receipt, outcome)
+    }
+
+    /// The reader bindings the fold is reading the current run with: what a frame handed out
+    /// now would be decoded through.
+    pub fn codecs(&self) -> &Arc<codec::Codecs> {
+        self.fold.codecs()
+    }
+
     /// Fold one receipt whose books a lane already decoded, and publish its step.
     pub fn take_prepared(&mut self, prepared: Prepared) -> io::Result<Arc<Published>> {
         let receipt = Receipt::of(&prepared.envelope().record);

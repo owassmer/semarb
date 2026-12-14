@@ -260,6 +260,22 @@ impl SessionDecoder {
         stream_id: u64,
         payload: &[u8],
     ) -> Result<(Vec<Event>, Option<delivery::TradeDelivery>), DecodeError> {
+        self.decode_receipt_with(origin, channel, account, stream_id, payload, None)
+    }
+
+    /// [`Self::decode_receipt`], taking a decode already made off this thread
+    /// ([`Predecoded`]) where it was made through the bindings in force now. It is the same
+    /// value this thread would compute: a frame that reads alone decodes through its bindings
+    /// and its bytes and nothing else.
+    pub fn decode_receipt_with(
+        &mut self,
+        origin: &str,
+        channel: &str,
+        account: &str,
+        stream_id: u64,
+        payload: &[u8],
+        predecoded: Option<Predecoded>,
+    ) -> Result<(Vec<Event>, Option<delivery::TradeDelivery>), DecodeError> {
         self.tws_v228.reportable = None;
         self.tws_v228.retired_subscription = None;
         if channel == DECLARATIONS {
@@ -295,9 +311,41 @@ impl SessionDecoder {
                 trade,
             ));
         }
+        if let Some(made) = predecoded {
+            if Arc::ptr_eq(&made.codecs, &self.codecs) && self.codecs.reads_alone(origin, channel)
+            {
+                return made.decoded.map(|events| (events, None));
+            }
+        }
         self.codecs
             .decode(origin, channel, account, stream_id, payload)
             .map(|events| (events, None))
+    }
+}
+
+/// A frame decoded off the thread that folds it, through the bindings it was handed with.
+/// The fold takes it only while those are still the bindings in force (the same [`Codecs`],
+/// by identity); otherwise it decodes the frame itself.
+pub struct Predecoded {
+    codecs: Arc<Codecs>,
+    decoded: Result<Vec<Event>, DecodeError>,
+}
+
+impl Predecoded {
+    /// The frame's events through `codecs`, if the frame reads alone
+    /// ([`Codecs::reads_alone`]); `None` for a frame only the folding thread can decode.
+    pub fn of(
+        codecs: &Arc<Codecs>,
+        origin: &str,
+        channel: &str,
+        account: &str,
+        stream_id: u64,
+        payload: &[u8],
+    ) -> Option<Predecoded> {
+        codecs.reads_alone(origin, channel).then(|| Predecoded {
+            codecs: Arc::clone(codecs),
+            decoded: codecs.decode(origin, channel, account, stream_id, payload),
+        })
     }
 }
 

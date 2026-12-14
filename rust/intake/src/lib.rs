@@ -14,6 +14,7 @@ pub mod execution;
 pub mod fold;
 pub mod forecast;
 pub mod liquidity;
+pub mod predecode;
 mod history;
 pub mod wallets;
 pub mod transport;
