@@ -1343,8 +1343,12 @@ impl TapeWriter {
         // the disk's thread appends it durably in its place, with its pins.
         if durable {
             if let (Some(live),Some(custody))=(&self.live,&self.custody) {
+                // The custody file is taken before the record is given its place, so its records
+                // lie in the file in the tape's order whoever appends at once.
+                let mut file=custody.lock().expect("custody file poisoned");
                 let env=live.sequence_durable(record,class,evidence_seqs.to_vec(),prefix_start)?;
-                custody.lock().expect("custody file poisoned").append(&env)?;
+                file.append(&env)?;
+                drop(file);
                 live.note_committed(env.seq.next());
                 return Ok(Arc::unwrap_or_clone(env));
             }
