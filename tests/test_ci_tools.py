@@ -978,3 +978,34 @@ def test_a_per_commit_check_runs_on_the_change_as_it_would_land(tmp_path: Path, 
     red = runner.run_per_commit_job({"sha": mine, "mode": "release"})
     assert red["status"] == "FAIL" and checked == []
     assert "o.txt" in red["reason"] and "a different o.txt" in red["reason"]
+
+
+def test_a_change_already_carried_by_one_ahead_of_it_lands_with_it_or_waits_for_it(tmp_path: Path, monkeypatch) -> None:
+    # 05:31Z: alkaid's two branches were built on ukdah's, which was red; they were reported
+    # "already in integration" and had not landed. Their fate is the carrying change's.
+    w = _land_world(tmp_path, monkeypatch)
+    runner, src, mirror = w["runner"], w["src"], w["mirror"]
+    carrier = _branch(w, "work/carrier", {"carried.txt": "x\n"})
+    # A branch built on the carrier: the carrier's commit, then one of its own that changes nothing.
+    _git(src, "switch", "-q", "-c", "work/rider", carrier)
+    _git(src, "commit", "-q", "--allow-empty", "-m", "rider's own commit, empty")
+    rider = _git(src, "rev-parse", "HEAD")
+    _git(src, "push", "-q", str(mirror), f"{rider}:refs/ci/commit-rider")
+    _git(src, "switch", "-q", "integration/one-state")
+    gates: list[str] = []
+
+    monkeypatch.setattr(runner, "run_ci_job", _fake_gate(runner, mirror, gates, red_if_tree_has="carried.txt"))
+    out = runner.run_land_batch(_land_jobs(carrier, rider))
+    assert out[carrier]["status"] == "FAIL" and out[rider] is None
+    assert runner.integration_tip() == w["tip"]
+    assert [json.loads(p.read_text(encoding="utf-8"))["sha"] for p in (tmp_path / "queue").glob("*.json")] == [rider]
+    for p in (tmp_path / "queue").glob("*.json"):
+        p.unlink()
+
+    gates.clear()
+    monkeypatch.setattr(runner, "run_ci_job", _fake_gate(runner, mirror, gates))
+    out = runner.run_land_batch(_land_jobs(carrier, rider))
+    top = runner.integration_tip()
+    assert out[carrier]["status"] == out[rider]["status"] == "PASS"
+    assert out[carrier]["landed_as"] == out[rider]["landed_as"] == top and len(gates) == 1
+    assert out[rider]["integration"]["advanced"] is True

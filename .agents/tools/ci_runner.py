@@ -1462,6 +1462,19 @@ def run_land_batch(jobs: list[dict[str, Any]]) -> dict[str, dict[str, Any] | Non
     cur = tip
     for job in jobs:
         sha = str(job["sha"])
+        if adds_nothing_to(tip, sha) or sha == tip:
+            finish(
+                job,
+                {
+                    "status": "PASS",
+                    "exit_code": 0,
+                    "base_tip": tip,
+                    "candidate": tip,
+                    "replayed": 0,
+                    "integration": {"advanced": False, "reason": "every change is already in integration", "tip": tip},
+                },
+            )
+            continue
         replay = replay_onto_tip(sha, cur)
         ahead = f" with the {len(chain)} change(s) queued ahead of it" if chain else ""
         if not replay.get("ok"):
@@ -1473,17 +1486,9 @@ def run_land_batch(jobs: list[dict[str, Any]]) -> dict[str, dict[str, Any] | Non
             )
             finish(job, {"status": "FAIL", "exit_code": 1, "reason": reason, "replay": replay, "base_tip": tip})
         elif replay.get("empty"):
-            finish(
-                job,
-                {
-                    "status": "PASS",
-                    "exit_code": 0,
-                    "base_tip": tip,
-                    "candidate": cur,
-                    "replayed": 0,
-                    "integration": {"advanced": False, "reason": "every change is already in integration", "tip": cur},
-                },
-            )
+            # Its changes are in the chain ahead of it (a branch built on another queued branch),
+            # not in integration: it lands exactly when the commit that carries them does.
+            chain.append((job, cur, 0))
         else:
             cur = str(replay["candidate"])
             chain.append((job, cur, int(replay.get("replayed", 0))))
@@ -1492,10 +1497,14 @@ def run_land_batch(jobs: list[dict[str, Any]]) -> dict[str, dict[str, Any] | Non
 
     all_lanes = any(bool(job.get("all_lanes")) for job, _, _ in chain)
     gates: dict[int, dict[str, Any]] = {}
+    gated: dict[str, dict[str, Any]] = {}
 
     def gate(k: int) -> bool:
+        # Positions whose changes rode in with the one before share its commit and its gate.
         commit = chain[k - 1][1]
-        gates[k] = run_ci_job({"sha": commit, "mode": "release-gate", "merge": False, "all_lanes": all_lanes})
+        if commit not in gated:
+            gated[commit] = run_ci_job({"sha": commit, "mode": "release-gate", "merge": False, "all_lanes": all_lanes})
+        gates[k] = gated[commit]
         return gates[k].get("exit_code") == 0
 
     n = len(chain)
