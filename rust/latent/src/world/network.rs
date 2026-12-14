@@ -60,7 +60,7 @@ impl Default for Architecture {
             width: 256,
             heads: 8,
             blocks: 4,
-            scales: 3,
+            scales: 6,
             neighbors: 64,
             probes: 8,
             recall: 32,
@@ -163,11 +163,13 @@ impl Block {
 /// One pooled reader vector per group of texts `[groups, HIDDEN]`: each distinct text pooled by
 /// learned attention over its tokens, a group's texts averaged, an empty group zero.
 ///
-/// The work is a fixed number of operations of fixed shapes, whatever the texts: each distinct
-/// text is read once; single-window texts are read and pooled a padded batch at a time, the
-/// padding given no attention; a multi-window document is pooled exactly across its windows by
-/// streaming log-sum-exp, so no token is truncated and activation memory stays bounded; and the
-/// groups' averages are one product with the matrix that states which texts each group holds.
+/// Every text is cut into windows of at most `MAX_LEN` tokens, and every window, of a short text or
+/// of a long document alike, is read in the reader's padded batches of fixed shapes, its padding
+/// given no attention. Each window gives its largest pooling logit, the sum of its tokens' weights
+/// under it, and the weighted sum of its states; a text's windows combine exactly by their largest
+/// logit, so a document of many windows is pooled as attention over all its tokens without ever
+/// holding them at once. The groups' averages are one product with the matrix of which texts each
+/// group holds.
 fn pool_texts(reader: &Reader, pool: &Linear, groups: &[&[Text]], device: &Device) -> Result<Tensor<2>, String> {
     let mut index = BTreeMap::<[u8; 32], usize>::new();
     let mut unique_tokens = Vec::<&[u32]>::new();
@@ -185,85 +187,78 @@ fn pool_texts(reader: &Reader, pool: &Linear, groups: &[&[Text]], device: &Devic
     if unique_tokens.is_empty() {
         return Ok(Tensor::zeros([groups.len(), HIDDEN], device));
     }
-    // Each distinct text's row among the pooled vectors, in the order they are made.
-    let mut row_of: Vec<Option<usize>> = vec![None; unique_tokens.len()];
-    let mut pooled = Vec::<Tensor<2>>::new();
-    let mut made = 0;
-    let mut short_slots = Vec::new();
-    let mut short_slices = Vec::new();
-    for (slot, &slice) in unique_tokens.iter().enumerate() {
-        if slice.len() <= MAX_LEN {
-            short_slots.push(slot);
-            short_slices.push(slice);
-        } else {
-            // Exact streaming log-sum-exp attention pooling across MAX_LEN windows:
-            // numerically identical to softmax(pool(H)) @ H without concatenating
-            // [N_total, HIDDEN].
-            let mut win_max = Vec::new();
-            let mut win_z = Vec::new();
-            let mut win_v = Vec::new();
-            for chunk in slice.chunks(MAX_LEN) {
-                let states = reader.states(chunk)?;
-                let logits = pool.forward(states.clone());
-                let m = logits.clone().max();
-                let w = (logits - m.clone().unsqueeze::<2>()).exp();
-                let z = w.clone().sum();
-                let v = w.transpose().matmul(states);
-                win_max.push(m);
-                win_z.push(z);
-                win_v.push(v);
-            }
-            let global_max = Tensor::cat(win_max.clone(), 0).max();
-            let mut total_z: Option<Tensor<1>> = None;
-            let mut total_v: Option<Tensor<2>> = None;
-            for ((m, z), v) in win_max.into_iter().zip(win_z).zip(win_v) {
-                let scale = (m - global_max.clone()).exp();
-                let sz = z * scale.clone();
-                let sv = v * scale.unsqueeze::<2>();
-                total_z = Some(match total_z {
-                    Some(acc) => acc + sz,
-                    None => sz,
-                });
-                total_v = Some(match total_v {
-                    Some(acc) => acc + sv,
-                    None => sv,
-                });
-            }
-            let doc = total_v.ok_or("empty multi-window document")?
-                / total_z
-                    .ok_or("empty multi-window normalizer")?
-                    .unsqueeze::<2>();
-            row_of[slot] = Some(made);
-            made += 1;
-            pooled.push(doc);
-        }
+    let mut windows = Vec::<&[u32]>::new();
+    let mut of_text = Vec::with_capacity(unique_tokens.len());
+    for tokens in &unique_tokens {
+        let first = windows.len();
+        windows.extend(tokens.chunks(MAX_LEN));
+        of_text.push(first..windows.len());
     }
-    for batch in reader.states_padded(&short_slices)? {
+    // Per window, in the order the batches give them: its largest logit `[w, 1]`, its weights'
+    // sum `[w, 1]` and its weighted states `[w, HIDDEN]`.
+    let mut place = vec![None; windows.len()];
+    let (mut maxima, mut sums, mut weighted) = (Vec::new(), Vec::new(), Vec::new());
+    let mut made = 0;
+    for batch in reader.states_padded(&windows)? {
         let [rows, padded, _] = batch.states.dims();
-        // No attention on padding: its logit is minus infinity, so its weight is exactly zero
-        // and a text's pooled vector is the one its own tokens give.
         let mut unread = vec![0f32; rows * padded];
         for (row, (window, len)) in batch.rows.iter().enumerate() {
             unread[row * padded + len..(row + 1) * padded].fill(f32::NEG_INFINITY);
-            row_of[short_slots[*window]] = Some(made + row);
+            place[*window] = Some(made + row);
         }
         let unread = Tensor::<3>::from_data(TensorData::new(unread, [rows, padded, 1]), device);
-        let attention = softmax(pool.forward(batch.states.clone()) + unread, 1);
-        pooled.push((attention * batch.states).sum_dim(1).reshape([rows, HIDDEN]));
+        let logits = pool.forward(batch.states.clone()) + unread;
+        let largest = logits.clone().max_dim(1);
+        let weights = (logits - largest.clone()).exp();
+        sums.push(weights.clone().sum_dim(1).reshape([rows, 1]));
+        weighted.push((weights * batch.states).sum_dim(1).reshape([rows, HIDDEN]));
+        maxima.push(largest.reshape([rows, 1]));
         made += rows;
     }
+    let (maxima, sums, weighted) = (
+        Tensor::cat(maxima, 0),
+        Tensor::cat(sums, 0),
+        Tensor::cat(weighted, 0),
+    );
+    let rows_of = |range: &std::ops::Range<usize>| -> Result<Vec<i64>, String> {
+        range
+            .clone()
+            .map(|w| place[w].map(index_of).ok_or_else(|| "a window that was not read".to_owned()))
+            .collect()
+    };
+    let select = |t: &Tensor<2>, at: Vec<i64>| {
+        let len = at.len();
+        t.clone().select(0, Tensor::<1, Int>::from_data(TensorData::new(at, [len]), device))
+    };
+    // Texts of one window are that window's weighted states over its sum; a text of several
+    // combines them under its largest logit.
+    let mut pooled = Vec::with_capacity(of_text.len());
+    for range in &of_text {
+        let at = rows_of(range)?;
+        if at.len() == 1 {
+            pooled.push(select(&weighted, at.clone()) / select(&sums, at));
+            continue;
+        }
+        let m = select(&maxima, at.clone());
+        let top = m.clone().max_dim(0);
+        let scale = (m - top).exp();
+        let z = (select(&sums, at.clone()) * scale.clone()).sum_dim(0);
+        let v = (select(&weighted, at) * scale).sum_dim(0);
+        pooled.push(v / z);
+    }
+    let pooled = Tensor::cat(pooled, 0);
     // Which texts each group holds, each at one over the group's count: a group's row times the
     // pooled vectors is the average of its texts, and an empty group's row is zero.
-    let mut holds = vec![0f32; groups.len() * made];
+    let texts = of_text.len();
+    let mut holds = vec![0f32; groups.len() * texts];
     for (g, group) in groups.iter().enumerate() {
         let stated = group.iter().filter(|text| !text.tokens.is_empty()).count();
         for text in group.iter().filter(|text| !text.tokens.is_empty()) {
-            let row = row_of[index[&text.key]].ok_or("a text that was not pooled")?;
-            holds[g * made + row] += 1. / float_of_usize(stated);
+            holds[g * texts + index[&text.key]] += 1. / float_of_usize(stated);
         }
     }
-    let holds = Tensor::<2>::from_data(TensorData::new(holds, [groups.len(), made]), device);
-    Ok(holds.matmul(Tensor::cat(pooled, 0)))
+    let holds = Tensor::<2>::from_data(TensorData::new(holds, [groups.len(), texts]), device);
+    Ok(holds.matmul(pooled))
 }
 
 /// What codes a subject's statements: the reader, its pooling and the code map, copied from one
@@ -449,16 +444,16 @@ impl World {
     fn device(&self) -> Device {
         self.text.weight.val().device()
     }
-    fn language(&self, rows: &[&Observation]) -> Result<Tensor<2>, String> {
-        let groups: Vec<&[Text]> = rows.iter().map(|r| r.sources.as_slice()).collect();
-        Ok(self.text.forward(pool_texts(&self.reader, &self.pool, &groups, &self.device())?))
-    }
     /// Keyed structural, learned-filter, book and text tokens. All public heads
     /// share this representation; intervention inputs enter later.
     /// Each row's neighbour tokens `[n, slots, width]` and their recall scores `[n, slots]`. Slot 0
     /// of every row is the null neighbour (score 0), the row's neighbours follow, and a row with
     /// fewer than the most has empty slots scored minus infinity.
-    fn neighborhood(&self, rows: &[&Observation]) -> Result<(Tensor<3>, Tensor<2>), String> {
+    fn neighborhood(
+        &self,
+        rows: &[&Observation],
+        statements: Option<Tensor<2>>,
+    ) -> Result<(Tensor<3>, Tensor<2>), String> {
         let device = self.device();
         let width = self.text.weight.val().dims()[1];
         let dims = self.recall_query.weight.val().dims()[1];
@@ -468,7 +463,9 @@ impl World {
             .enumerate()
             .flat_map(|(i, o)| o.neighbors.iter().map(move |m| (i, m)))
             .collect();
-        let slots = 1 + rows.iter().map(|o| o.neighbors.len()).fold(0, usize::max);
+        // Slots come in powers of two, so a step's shapes come from a few sizes whatever its rows'
+        // neighbours number; the slots past a row's neighbours are empty and score minus infinity.
+        let slots = (1 + rows.iter().map(|o| o.neighbors.len()).fold(0, usize::max)).next_power_of_two();
         // Positions in the stacked rows [null, empty, neighbour 0, neighbour 1, ...].
         let mut place = Vec::with_capacity(n * slots);
         let mut empty = Vec::with_capacity(n * slots);
@@ -569,12 +566,11 @@ impl World {
             + self.code_token.forward(codes)
             + self.neighbor_kind.val().select(0, kinds)
             + self.neighbor_context.forward(context);
-        // The row's own code, read from its own statements through this forward, so the reader and
-        // the code map learn from the attention they key.
-        let statements: Vec<&[Text]> = rows.iter().map(|o| o.statements.as_slice()).collect();
+        // The row's own code, read from its own statements in this step's one reading of the texts,
+        // so the reader and the code map learn from the attention they key.
         let own = self
             .text_code
-            .forward(pool_texts(&self.reader, &self.pool, &statements, &device)?);
+            .forward(statements.ok_or("neighbours, and no reading of the rows' statements")?);
         let queries = self
             .recall_query
             .forward(matrix(rows.iter().map(|o| *o.latest), &device))
@@ -658,11 +654,20 @@ impl World {
             self.touch
                 .forward(matrix(rows.iter().map(|o| o.touch), &device)),
         );
-        tokens.push(self.language(rows)?);
+        // The rows' sources and, where any row has neighbours to key, their statements: read in one
+        // pass, so a text both name is read once.
+        let keyed = rows.iter().any(|o| !o.neighbors.is_empty());
+        let mut groups: Vec<&[Text]> = rows.iter().map(|o| o.sources.as_slice()).collect();
+        if keyed {
+            groups.extend(rows.iter().map(|o| o.statements.as_slice()));
+        }
+        let read = pool_texts(&self.reader, &self.pool, &groups, &device)?;
+        let statements = keyed.then(|| read.clone().narrow(0, n, n));
+        tokens.push(self.text.forward(read.narrow(0, 0, n)));
         let width = self.text.weight.val().dims()[1];
         let n_tokens = tokens.len();
         let mut z = Tensor::cat(tokens, 1).reshape([n, n_tokens, width]);
-        let (neighbors, bias) = self.neighborhood(rows)?;
+        let (neighbors, bias) = self.neighborhood(rows, statements)?;
         z = self.cross.forward(z, neighbors, bias);
         for block in &self.blocks {
             z = block.forward(z);
@@ -932,8 +937,8 @@ mod tests {
 
     /// Texts pooled a padded batch at a time are the texts pooled one at a time: each group's
     /// vector is the average, over its texts, of the text's own tokens' states under the text's
-    /// own attention, whatever lengths share a batch, however a text recurs, and with groups
-    /// that hold nothing or a text of no tokens.
+    /// own attention, whatever lengths share a batch, however a text recurs, for a document longer
+    /// than one window, and with groups that hold nothing or a text of no tokens.
     #[test]
     fn texts_pooled_in_padded_batches_are_the_texts_pooled_one_at_a_time(
     ) -> Result<(), Box<dyn std::error::Error>> {
@@ -943,6 +948,8 @@ mod tests {
         let reader = Reader::load(&path, device.clone())?;
         let pool = linear(HIDDEN, 1, &device);
         let (a, b, c, d, none) = (text(1, 3), text(2, 70), text(3, 64), text(4, 200), text(5, 0));
+        // A document of two windows: pooled as attention over all its tokens.
+        let long = text(6, MAX_LEN + 37);
         let groups: Vec<Vec<Text>> = vec![
             vec![a.clone(), b.clone()],
             Vec::new(),
@@ -951,6 +958,7 @@ mod tests {
             vec![b.clone(), c.clone(), d.clone()],
             vec![none.clone(), a.clone()],
             vec![none],
+            vec![long.clone(), a.clone()],
         ];
         let alone = |text: &Text| -> Result<Vec<f32>, String> {
             let states = reader.states(&text.tokens)?;

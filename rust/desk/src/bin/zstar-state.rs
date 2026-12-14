@@ -7,6 +7,8 @@ mod fit;
 mod follow;
 #[path = "zstar-state/replay.rs"]
 mod replay;
+#[path = "zstar-state/sample.rs"]
+mod sample;
 #[path = "zstar-state/score.rs"]
 mod score;
 #[cfg(test)]
@@ -60,11 +62,21 @@ struct Options {
     through: Option<u64>,
     end: u64,
     batch: usize,
-    rate: f64,
+    rates: latent::world::Rates,
     resume: Option<PathBuf>,
     /// `examples`: write every label the recording matures as a row of a set of examples in
     /// this directory, in segments of this many rows, and train and issue nothing.
     rows: Option<(PathBuf, u64)>,
+    /// Observations drawn at each horizon's ticks (`latent/HORIZONS.md`) rather than at every
+    /// book change: books an hour of tape per stratum and horizon, ticks per horizon length, and a
+    /// declaration read at tick zero with chance one in this many.
+    sample: Option<SampleOptions>,
+}
+#[derive(Clone, Copy)]
+struct SampleOptions {
+    budget: u64,
+    windows: u64,
+    declared_one_in: u64,
 }
 impl Options {
     fn parse(mut args: impl Iterator<Item = String>) -> Result<Self, String> {
@@ -84,10 +96,8 @@ impl Options {
         let batch = optional(&mut fields, "--batch", "256")
             .parse()
             .map_err(|_| "invalid batch")?;
-        let rate: f64 = optional(&mut fields, "--rate", "0.00001")
-            .parse()
-            .map_err(|_| "invalid rate")?;
-        if batch == 0 || rate <= 0. || !rate.is_finite() {
+        let rates = parse_rates(&mut fields)?;
+        if batch == 0 {
             return Err("invalid optimizer settings".into());
         }
         let through = match command.as_str() {
@@ -100,6 +110,18 @@ impl Options {
             ),
             "serve" | "examples" => None,
             _ => return Err("expected preflight, train, serve or examples".into()),
+        };
+        let sample = match fields.remove("--budget") {
+            Some(budget) => Some(SampleOptions {
+                budget: budget.parse().map_err(|_| "invalid --budget")?,
+                windows: optional(&mut fields, "--windows", "8")
+                    .parse()
+                    .map_err(|_| "invalid --windows")?,
+                declared_one_in: optional(&mut fields, "--declared-one-in", "64")
+                    .parse()
+                    .map_err(|_| "invalid --declared-one-in")?,
+            }),
+            None => None,
         };
         let rows = if command == "examples" {
             let dir = fields.remove("--rows").map(PathBuf::from).ok_or("missing --rows")?;
@@ -169,9 +191,10 @@ impl Options {
             through,
             end,
             batch,
-            rate,
+            rates,
             resume,
             rows,
+            sample,
         };
         for (flag, d) in [
             ("--width", &mut options.architecture.width),
@@ -204,6 +227,41 @@ impl Options {
         }
         Ok(options)
     }
+}
+/// The step sizes a run takes (`latent::world::Rates`): `--rate` the reader's, `--head-rate` the
+/// rest of the network's, `--warmup` the steps both rise over, `--clip` the largest global gradient
+/// norm a step takes, where stated.
+fn parse_rates(fields: &mut BTreeMap<String, String>) -> Result<latent::world::Rates, String> {
+    let mut number = |flag: &str, default: &str| -> String {
+        match fields.remove(flag) {
+            Some(stated) => stated,
+            None => default.to_owned(),
+        }
+    };
+    let reader: f64 = number("--rate", "0.00001")
+        .parse()
+        .map_err(|_| "invalid --rate")?;
+    let heads: f64 = number("--head-rate", "0.0003")
+        .parse()
+        .map_err(|_| "invalid --head-rate")?;
+    let warmup: u64 = number("--warmup", "256")
+        .parse()
+        .map_err(|_| "invalid --warmup")?;
+    let clip = match fields.remove("--clip") {
+        Some(clip) => Some(clip.parse::<f32>().map_err(|_| "invalid --clip")?),
+        None => None,
+    };
+    if [reader, heads].iter().any(|r| *r <= 0. || !r.is_finite())
+        || clip.is_some_and(|c| c <= 0. || !c.is_finite())
+    {
+        return Err("invalid optimizer settings".into());
+    }
+    Ok(latent::world::Rates {
+        reader,
+        heads,
+        warmup,
+        clip,
+    })
 }
 fn execute() -> Result<(), String> {
     let words = std::env::args().skip(1).collect::<Vec<_>>();

@@ -42,6 +42,10 @@ impl Filled {
 pub(super) struct Experiment {
     action: Arc<Action>,
     observation: Arc<Observation>,
+    /// Whether this order carries its observation's unconditional reads of the quote at each
+    /// delay: one counterfactual order of each observation does, since a counterfactual order moves
+    /// no market and a read "given" it is the unconditional read.
+    carries: bool,
     filled: Option<Filled>,
     reference: BTreeMap<u64, f32>,
     // Only evaluation retains predictions; no autodiff graphs across cuts.
@@ -50,6 +54,16 @@ pub(super) struct Experiment {
 impl Experiment {
     fn query(&self, horizon_ns: u64, measure: Measure) -> Query {
         let a = &self.action;
+        if matches!(measure, Measure::Bid | Measure::Ask)
+            && matches!(a.source, super::super::observed::Source::Counterfactual)
+        {
+            return Query {
+                observation: self.observation.clone(),
+                horizon_ns,
+                measure,
+                action: None,
+            };
+        }
         let basis = match a.source {
             super::super::observed::Source::Own { .. } => Basis::Venue,
             super::super::observed::Source::Counterfactual if a.mode.immediate() => {
@@ -87,10 +101,20 @@ impl Experiment {
 }
 impl Run {
     pub(super) fn actions(&mut self, folded: &view::Folded, t: &Transition) -> Result<(), String> {
-        let mut observations = BTreeMap::new();
         let started = std::time::Instant::now();
         let rows = self.panel.step(folded, t)?;
         self.report.panel_ns += started.elapsed().as_nanos();
+        self.absorb(folded, t, rows)
+    }
+    /// The panel's orders and labels of this cut: each order registered with the observation it
+    /// reads, each label taken to what it labels.
+    pub(super) fn absorb(
+        &mut self,
+        folded: &view::Folded,
+        t: &Transition,
+        rows: Vec<Emitted>,
+    ) -> Result<(), String> {
+        let mut observations = BTreeMap::new();
         for row in rows {
             self.table.observe(&row);
             if let Emitted::Action(action, baseline) = row {
@@ -99,6 +123,9 @@ impl Run {
                     action.listing.clone(),
                     action.book_seq,
                 );
+                // The first order of its observation in this batch carries the observation's
+                // unconditional reads: a panel issues all of an observation's orders at once.
+                let carries = !observations.contains_key(&key);
                 if let std::collections::btree_map::Entry::Vacant(entry) =
                     observations.entry(key.clone())
                 {
@@ -115,6 +142,7 @@ impl Run {
                 let mut case = Experiment {
                     action,
                     observation: observations[&key].clone(),
+                    carries,
                     filled: None,
                     reference: BTreeMap::new(),
                     predictions: BTreeMap::new(),
@@ -261,6 +289,8 @@ impl Run {
                     [given_bid, given_ask]
                 });
                 let closure = case.pending(h, Measure::Exit, 8);
+                let unconditional = case.carries
+                    || matches!(case.action.source, super::super::observed::Source::Own { .. });
                 if case.action.horizons.last() == Some(&h) {
                     self.active.remove(&row.action);
                 }
@@ -271,8 +301,10 @@ impl Run {
                 self.reveal(closure, seq, exit.as_ref().map(value).transpose()?)?;
                 let bid = bid.as_ref().map(value).transpose()?;
                 let ask = ask.as_ref().map(value).transpose()?;
-                self.reveal(b, seq, bid)?;
-                self.reveal(a, seq, ask)?;
+                if unconditional {
+                    self.reveal(b, seq, bid)?;
+                    self.reveal(a, seq, ask)?;
+                }
                 // Each side of the quote after the fill is its own label, as observed.
                 if let Some([given_bid, given_ask]) = conditional {
                     if given_bid.estimate.is_none()

@@ -111,9 +111,10 @@ fn options(root: &Path, reader: &Path, run: &str, offset: u64) -> Options {
         through: (run == "train").then_some(offset + 1),
         end: offset + 3,
         batch: 2,
-        rate: 0.00001,
+        rates: latent::world::Rates::flat(0.00001),
         resume: None,
         rows: None,
+        sample: None,
     }
 }
 #[test]
@@ -327,7 +328,7 @@ fn examples_writes_every_matured_label_as_a_row_a_step_takes(
         train_segments: segments,
         epochs: 1,
         batch: 2,
-        rate: 0.00001,
+        rates: latent::world::Rates::flat(0.00001),
         resume: None,
         architecture,
     })?;
@@ -356,7 +357,7 @@ fn examples_writes_every_matured_label_as_a_row_a_step_takes(
         train_segments: segments + 1,
         epochs: 1,
         batch: 2,
-        rate: 0.00001,
+        rates: latent::world::Rates::flat(0.00001),
         resume: None,
         architecture,
     })
@@ -679,12 +680,12 @@ fn settlement_lessons_train_the_reader_in_the_one_step() -> Result<(), Box<dyn s
         Ok(total)
     };
     let before = held(&trainer)?;
-    let first = trainer.fit_joint(through, &examples, 1e-4, None)?;
+    let first = trainer.fit_joint(through, &examples, &latent::world::Rates::flat(1e-4), None)?;
     assert_eq!(first.lessons, examples.len());
     assert!(first.reader_updated, "the reader's backbone takes the lessons' gradient");
     assert!(first.loss.is_finite() && first.loss > 0., "{}", first.loss);
     for _ in 0..4 {
-        trainer.fit_joint(through, &examples, 1e-4, None)?;
+        trainer.fit_joint(through, &examples, &latent::world::Rates::flat(1e-4), None)?;
     }
     let after = held(&trainer)?;
     eprintln!("lessons' loss {before} -> {after} over {} lessons, five steps", examples.len());
@@ -694,7 +695,7 @@ fn settlement_lessons_train_the_reader_in_the_one_step() -> Result<(), Box<dyn s
         usable: record_seq(&chosen[0].evidence)?,
         target: Target::Reading(Arc::clone(&chosen[0])),
     };
-    assert!(trainer.fit_joint(through, &[early], 1e-4, None).is_err());
+    assert!(trainer.fit_joint(through, &[early], &latent::world::Rates::flat(1e-4), None).is_err());
     // Z*'s own reader weighs readings: one probability per alternative, summing to one.
     let choice = &chosen[0].choice;
     let probabilities = trainer.weigh(&chosen[0].bodies, &choice.alternatives)?;

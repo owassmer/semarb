@@ -72,6 +72,42 @@ pub struct Example {
     pub usable: u64,
     pub target: Target,
 }
+/// The step sizes of one step: the reader's (its weights come pretrained), the rest of the
+/// network's (fresh heads, maps and filters), the steps over which both rise in proportion from
+/// none to theirs, and, where stated, the largest global gradient norm a step takes before its
+/// gradient is scaled down to it.
+#[derive(Clone, Copy, Debug)]
+pub struct Rates {
+    pub reader: f64,
+    pub heads: f64,
+    pub warmup: u64,
+    pub clip: Option<f32>,
+}
+impl Rates {
+    /// One rate for every weight, from the first step, unclipped.
+    pub fn flat(rate: f64) -> Self {
+        Self {
+            reader: rate,
+            heads: rate,
+            warmup: 0,
+            clip: None,
+        }
+    }
+}
+/// Moves every gradient of the parameters a module visits from one set of gradients into
+/// another, scaling each by `scale`.
+struct Moved<'a> {
+    from: &'a mut GradientsParams,
+    into: GradientsParams,
+    scale: f32,
+}
+impl burn::module::ModuleVisitor for Moved<'_> {
+    fn visit_float<const D: usize>(&mut self, p: &burn::module::Param<Tensor<D>>) {
+        if let Some(g) = self.from.remove::<D>(p.id) {
+            self.into.register::<D>(p.id, g.mul_scalar(self.scale));
+        }
+    }
+}
 #[derive(Debug)]
 pub struct TrainingStats {
     pub loss: f32,
@@ -210,9 +246,9 @@ impl Trainer {
         &mut self,
         through: u64,
         examples: &[Example],
-        rate: f64,
+        rates: &Rates,
     ) -> Result<TrainingStats, String> {
-        self.fit_joint(through, examples, rate, None)
+        self.fit_joint(through, examples, rates, None)
     }
 
     /// Learn from the same public prefix in a single backward pass and
@@ -224,13 +260,45 @@ impl Trainer {
         &mut self,
         through: u64,
         examples: &[Example],
-        rate: f64,
+        rates: &Rates,
         semantics: Option<(&str, &supervision::Batch)>,
     ) -> Result<TrainingStats, String> {
-        if rate <= 0. || !rate.is_finite() {
+        if [rates.reader, rates.heads]
+            .iter()
+            .any(|rate| *rate <= 0. || !rate.is_finite())
+            || rates.clip.is_some_and(|c| c <= 0. || !c.is_finite())
+        {
             return Err("invalid training step".into());
         }
-        let (stats, gradients) = self.differentiate(through, examples, semantics)?;
+        let (stats, mut gradients) = self.differentiate(through, examples, semantics)?;
+        // The reader's gradients and the rest's, each scaled down together where the step's
+        // global norm passes the clip.
+        let scale = match rates.clip {
+            Some(clip) if stats.grad_norm > clip => clip / stats.grad_norm,
+            Some(_) | None => 1.,
+        };
+        let mut reader = Moved {
+            from: &mut gradients,
+            into: GradientsParams::new(),
+            scale,
+        };
+        self.net.reader.visit(&mut reader);
+        let reader = reader.into;
+        let mut rest = Moved {
+            from: &mut gradients,
+            into: GradientsParams::new(),
+            scale,
+        };
+        self.net.visit(&mut rest);
+        let rest = rest.into;
+        if !gradients.is_empty() {
+            return Err("a gradient of no parameter of the network".into());
+        }
+        let ramp = if rates.warmup == 0 {
+            1.
+        } else {
+            f64::from((float_of(self.lineage.steps + 1) / float_of(rates.warmup)).min(1.))
+        };
         match self.cached.get_mut() {
             Ok(slot) => {
                 slot.take();
@@ -239,7 +307,8 @@ impl Trainer {
                 poisoned.into_inner().take();
             }
         }
-        self.net = self.opt.step(rate, self.net.clone(), gradients);
+        self.net = self.opt.step(rates.reader * ramp, self.net.clone(), reader);
+        self.net = self.opt.step(rates.heads * ramp, self.net.clone(), rest);
         self.lineage.steps += 1;
         self.lineage.through = Some(through);
         Ok(TrainingStats {
@@ -557,12 +626,17 @@ impl Trainer {
         struct Tracked<'a> {
             grads: &'a GradientsParams,
             seen: bool,
+            /// Whether to sum the squared gradients, or only to see whether there are any.
+            sum: bool,
             sq_sum: Option<Tensor<1>>,
         }
         impl burn::module::ModuleVisitor for Tracked<'_> {
             fn visit_float<const D: usize>(&mut self, p: &burn::module::Param<Tensor<D>>) {
                 if let Some(g) = self.grads.get::<D>(p.id) {
                     self.seen = true;
+                    if !self.sum {
+                        return;
+                    }
                     let s = g.square().sum();
                     self.sq_sum = Some(match self.sq_sum.take() {
                         Some(acc) => acc + s,
@@ -574,6 +648,7 @@ impl Trainer {
         let mut reader_check = Tracked {
             grads: &gradients,
             seen: false,
+            sum: false,
             sq_sum: None,
         };
         self.net.reader.visit(&mut reader_check);
@@ -581,6 +656,7 @@ impl Trainer {
         let mut norm_check = Tracked {
             grads: &gradients,
             seen: false,
+            sum: true,
             sq_sum: None,
         };
         self.net.visit(&mut norm_check);

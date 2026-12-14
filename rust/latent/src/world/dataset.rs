@@ -44,7 +44,7 @@ use std::{
 };
 use view::Stamp;
 
-const MAGIC: &[u8] = b"semarb examples 1\n";
+const MAGIC: &[u8] = b"semarb examples 2\n";
 const COMPLETE: &str = "complete";
 const SEALED: &str = "examples";
 const OPEN: &str = "partial";
@@ -608,6 +608,7 @@ impl Open {
         out.extend(sources);
         out.extend(statements);
         put_len(out, o.missing_sources)?;
+        put_u64(out, o.one_in);
         for quote in [
             o.bid,
             o.ask,
@@ -765,6 +766,10 @@ fn take_observation(c: &mut Cursor<'_>, texts: &[Tokens]) -> Result<Observation,
     let sources = take_texts(c, texts)?;
     let statements = take_texts(c, texts)?;
     let missing_sources = c.usize()?;
+    let one_in = c.u64()?;
+    if one_in == 0 {
+        return Err("an observation drawn with no chance".into());
+    }
     let bid = c.opt(Cursor::f32)?;
     let ask = c.opt(Cursor::f32)?;
     let last_print = c.opt(Cursor::f32)?;
@@ -796,6 +801,7 @@ fn take_observation(c: &mut Cursor<'_>, texts: &[Tokens]) -> Result<Observation,
         book_seq,
         sources,
         missing_sources,
+        one_in,
         bid,
         ask,
         last_print,
@@ -1220,6 +1226,7 @@ mod tests {
             book_seq: Some(cut),
             sources,
             missing_sources: 2,
+            one_in: 3,
             bid: Some(0.40),
             ask: None,
             last_print: Some(-0.0),

@@ -19,6 +19,7 @@ fn domain() -> Native {
         book_seq: Some(7),
         sources: Vec::new(),
         missing_sources: 0,
+        one_in: 1,
         bid: None,
         ask: None,
         last_print: None,

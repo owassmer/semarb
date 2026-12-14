@@ -150,6 +150,9 @@ pub struct Observation {
     pub book_seq: Option<u64>,
     pub sources: Vec<Text>,
     pub missing_sources: usize,
+    /// The chance this observation was drawn with, one in this many: 1 where every change is
+    /// observed, the sample's stated chance where observations are drawn (`HORIZONS.md`).
+    pub one_in: u64,
     pub bid: Option<f32>,
     pub ask: Option<f32>,
     pub last_print: Option<f32>,
@@ -958,6 +961,7 @@ impl History {
             book_seq,
             sources,
             missing_sources,
+            one_in: 1,
             bid,
             ask,
             last_print: None,

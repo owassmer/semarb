@@ -31,7 +31,7 @@ pub(super) struct FitOptions {
     /// How many times the training evidence is passed over.
     pub epochs: u64,
     pub batch: usize,
-    pub rate: f64,
+    pub rates: latent::world::Rates,
     pub resume: Option<PathBuf>,
     pub architecture: Architecture,
 }
@@ -71,11 +71,9 @@ impl FitOptions {
         let batch: usize = number("--batch", Some("256"))?
             .parse()
             .map_err(|_| "invalid --batch")?;
-        let rate: f64 = number("--rate", Some("0.00001"))?
-            .parse()
-            .map_err(|_| "invalid --rate")?;
         let device = number("--device", Some("flex"))?;
-        if train_segments == 0 || epochs == 0 || batch == 0 || rate <= 0. || !rate.is_finite() {
+        let rates = super::parse_rates(&mut fields)?;
+        if train_segments == 0 || epochs == 0 || batch == 0 {
             return Err("invalid fit settings".into());
         }
         let resume = fields.remove("--resume").map(PathBuf::from);
@@ -109,30 +107,58 @@ impl FitOptions {
             train_segments,
             epochs,
             batch,
-            rate,
+            rates,
             resume,
             architecture,
         })
     }
 }
 
-/// The order a segment's rows are stepped in on one pass: by the digest of the pass, the segment
-/// and the row's place, so a batch draws from the whole segment (a segment's rows stand in the
-/// order their labels matured, a run of them reading one observation) and a rerun steps the same
-/// batches.
-fn order(epoch: u64, segment: u64, rows: usize) -> Result<Vec<usize>, String> {
-    let mut keyed = Vec::with_capacity(rows);
-    for place in 0..rows {
+/// The observation a row reads, by its address in the segment read: the rows reading one
+/// observation step together, so a step reads that observation once for all of them.
+fn reads(row: &Row) -> Option<usize> {
+    match &row.example.target {
+        Target::Scalar { query, .. } | Target::Fill { query, .. } => {
+            Some(Arc::as_ptr(&query.observation).addr())
+        }
+        Target::Native { domain, .. } => domain.scope.first().map(|o| Arc::as_ptr(o).addr()),
+        Target::Decision(comparison) => comparison
+            .domain()
+            .scope
+            .first()
+            .map(|o| Arc::as_ptr(o).addr()),
+        Target::Reading(_) => None,
+    }
+}
+
+/// The order a segment's rows are stepped in on one pass: the rows reading one observation
+/// together, and the observations in the order of a digest of the pass, the segment and the
+/// observation's first row. A batch draws its observations from the whole segment (a segment's rows
+/// stand in the order their labels matured), reads each once for all its rows, and a rerun steps
+/// the same batches.
+fn order(epoch: u64, segment: u64, rows: &[Option<Row>]) -> Result<Vec<usize>, String> {
+    let mut first_of = BTreeMap::<usize, usize>::new();
+    let mut groups = BTreeMap::<usize, Vec<usize>>::new();
+    for (place, row) in rows.iter().enumerate() {
+        let row = row.as_ref().ok_or("a row stepped twice")?;
+        let first = match reads(row) {
+            Some(address) => *first_of.entry(address).or_insert(place),
+            None => place,
+        };
+        groups.entry(first).or_default().push(place);
+    }
+    let mut keyed = Vec::with_capacity(groups.len());
+    for (first, places) in groups {
         let mut h = Sha256::new();
         h.update(b"fit order\0");
         h.update(epoch.to_le_bytes());
         h.update(segment.to_le_bytes());
-        h.update(u64::try_from(place).map_err(|_| "a row's place")?.to_le_bytes());
+        h.update(u64::try_from(first).map_err(|_| "a row's place")?.to_le_bytes());
         let digest: [u8; 32] = h.finalize().into();
-        keyed.push((digest, place));
+        keyed.push((digest, places));
     }
-    keyed.sort_unstable();
-    Ok(keyed.into_iter().map(|(_, place)| place).collect())
+    keyed.sort_unstable_by_key(|entry| entry.0);
+    Ok(keyed.into_iter().flat_map(|(_, places)| places).collect())
 }
 
 /// How much of the order filled, as the score reads it: none and all decided exactly on the
@@ -205,13 +231,30 @@ pub(super) fn run(options: FitOptions) -> Result<(), String> {
     score_held_out(&trainer, &set, &options, through, &mut before)?;
     progress(&before)?;
     let started = Instant::now();
+    // The next training segment is read and checked while this one steps.
+    let set = Arc::new(set);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Vec<Row>, String>>(1);
+    let loader = {
+        let set = Arc::clone(&set);
+        let (epochs, segments) = (options.epochs, options.train_segments);
+        std::thread::spawn(move || {
+            for _ in 0..epochs {
+                for segment in 0..segments {
+                    if tx.send(set.segment(segment)).is_err() {
+                        return;
+                    }
+                }
+            }
+        })
+    };
     for epoch in 0..options.epochs {
         // Rows waiting for a whole batch: a segment's last few step with the next segment's
         // first, and a pass's last few as the batch they are.
         let mut waiting: Vec<Example> = Vec::new();
         for segment in 0..options.train_segments {
-            let mut rows: Vec<Option<Row>> = set.segment(segment)?.into_iter().map(Some).collect();
-            for place in order(epoch, segment, rows.len())? {
+            let read = rx.recv().map_err(|_| "the segment reader stopped")??;
+            let mut rows: Vec<Option<Row>> = read.into_iter().map(Some).collect();
+            for place in order(epoch, segment, &rows)? {
                 let row = rows[place].take().ok_or("a row stepped twice")?;
                 if row.example.usable > through {
                     return Err("a training segment with a label from after its end".into());
@@ -226,7 +269,7 @@ pub(super) fn run(options: FitOptions) -> Result<(), String> {
             }
             for batch in &batches {
                 let step = Instant::now();
-                let stats = trainer.fit(through, batch, options.rate)?;
+                let stats = trainer.fit(through, batch, &options.rates)?;
                 report.backward_and_forward_ns += step.elapsed().as_nanos();
                 report.steps = stats.steps;
                 report.parameters = stats.parameters;
@@ -249,6 +292,9 @@ pub(super) fn run(options: FitOptions) -> Result<(), String> {
             }
         }
     }
+    loader
+        .join()
+        .map_err(|_| "the segment reader panicked".to_owned())?;
     if report.training_examples == 0 {
         return Err("no row to train on".into());
     }

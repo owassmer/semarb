@@ -47,6 +47,8 @@ pub struct Report {
     pub inspect_only: bool,
     /// `examples`: the sealed segments and the rows of the set this run has written.
     pub rows: Option<(u64, u64)>,
+    /// What sampling drew, where observations are drawn (`super::sample::Census`).
+    pub sample: serde_json::Value,
     /// Lessons System One's fold taught, by task: queued for training, or scored prospectively.
     pub lessons: BTreeMap<String, u64>,
     /// Each task's prospective lesson score: lessons scored and their summed negative log mass

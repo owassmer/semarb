@@ -1,5 +1,6 @@
 use super::observed::{latency::Routes, Action, ActionId, Emitted, Fold, Kind, Table};
 use super::{
+    sample::{Draw, Sampler},
     score::{label, Report},
     Options,
 };
@@ -80,7 +81,7 @@ enum Engine {
 fn run_batch(
     model: &mut Trainer,
     inspect: bool,
-    rate: f64,
+    rates: latent::world::Rates,
     through: u64,
     queue: &[Example],
     totals: &mut WorkerTotals,
@@ -125,7 +126,7 @@ fn run_batch(
         totals.backward_passes += 1;
         stats
     } else {
-        model.fit(through, queue, rate)?
+        model.fit(through, queue, &rates)?
     };
     totals.backward_and_forward_ns += started.elapsed().as_nanos();
     totals.parameters = stats.parameters;
@@ -155,6 +156,10 @@ struct Run {
     /// The set of examples this run writes every matured label to, in place of training on it
     /// or scoring it (`examples`).
     rows: Option<dataset::Writer>,
+    /// Where observations are drawn at each horizon's ticks rather than at every book change.
+    sampler: Option<Sampler>,
+    /// Next-print reads of drawn observations, by listing: any print of it reveals one.
+    next_print_drawn: BTreeMap<(String, Key), Pending>,
     previous: Option<u64>,
     next_book: BTreeMap<(String, Key, u64), [Pending; 2]>,
     next_print: BTreeMap<(String, Key, u64), Pending>,
@@ -334,7 +339,7 @@ impl Run {
                 run_batch(
                     model,
                     self.options.inspect,
-                    self.options.rate,
+                    self.options.rates,
                     through,
                     &batch,
                     &mut totals,
@@ -727,6 +732,12 @@ impl Run {
             return Err("unclosed action paths after gap".into());
         }
         self.next_print.clear();
+        self.report.censored +=
+            u64::try_from(self.next_print_drawn.len()).map_err(|_| "pending count")?;
+        self.next_print_drawn.clear();
+        if let Some(sampler) = &mut self.sampler {
+            sampler.interrupt();
+        }
         self.snapshots.clear();
         self.history.reset(seq)?;
         // The official fixing can still be independently established by a later
@@ -774,6 +785,18 @@ impl Run {
         a: &Agreement,
         seq: Option<u64>,
     ) -> Result<Arc<Observation>, String> {
+        self.observation_with(folded, t, origin, a, seq, 1)
+    }
+    /// The observation of `a` at this cut, drawn with chance one in `one_in`.
+    fn observation_with(
+        &mut self,
+        folded: &view::Folded,
+        t: &Transition,
+        origin: &str,
+        a: &Agreement,
+        seq: Option<u64>,
+        one_in: u64,
+    ) -> Result<Arc<Observation>, String> {
         let view = &folded.view;
         let key = (origin.to_owned(), scoped_key(a.id()), seq);
         if let Some(o) = self.snapshots.get(&key) {
@@ -786,6 +809,7 @@ impl Run {
         let mut o = self
             .history
             .observe(folded, &self.processor, t.stamp, origin, a, seq)?;
+        o.one_in = one_in;
         if let Some(listing) = view.listing(a) {
             match self.compiler.compile(view, &listing) {
                 Ok(settlement) => match settlement.law {
@@ -810,6 +834,92 @@ impl Run {
         let o = Arc::new(o);
         self.snapshots.insert(key, o.clone());
         Ok(o)
+    }
+    /// Draw this transition's observations at each horizon's due tick: each drawn book's
+    /// counterfactual orders, issued by the panel at the drawn horizon and chance, and Z*'s own reads
+    /// of the drawn observation.
+    fn sample(&mut self, folded: &view::Folded, t: &Transition) -> Result<(), String> {
+        let draws = match &mut self.sampler {
+            Some(sampler) => sampler.step(t)?,
+            None => return Ok(()),
+        };
+        for draw in draws {
+            let started = std::time::Instant::now();
+            let issued = self.panel.request(
+                folded,
+                t,
+                &draw.origin,
+                &draw.listing,
+                &[draw.horizon],
+                draw.one_in,
+            );
+            self.report.panel_ns += started.elapsed().as_nanos();
+            let rows = match issued {
+                Ok(rows) => rows,
+                Err(reason) => {
+                    if let Some(sampler) = &mut self.sampler {
+                        *sampler.census.refused.entry(reason).or_default() += 1;
+                    }
+                    continue;
+                }
+            };
+            // The drawn observation first, so the orders read the same one.
+            self.read_at(folded, t, &draw)?;
+            self.absorb(folded, t, rows)?;
+        }
+        Ok(())
+    }
+    /// Z*'s own reads of a drawn book: its next change, its next print, and, the first time a
+    /// listing is drawn, its settlement.
+    fn read_at(&mut self, folded: &view::Folded, t: &Transition, draw: &Draw) -> Result<(), String> {
+        let view = &folded.view;
+        let (seq, stream) = match folded.market.book(&draw.origin, &draw.listing) {
+            Some(b) => (b.cut, b.stream_id),
+            None => match folded.market.top(&draw.origin, &draw.listing) {
+                Some(top) => (top.cut, top.stream_id),
+                None => return Err("a drawn book that does not stand".into()),
+            },
+        };
+        let o = self.observation_with(
+            folded,
+            t,
+            &draw.origin,
+            &draw.listing,
+            Some(seq),
+            draw.one_in,
+        )?;
+        let id = scoped_key(draw.listing.id());
+        let q = |measure| Query {
+            observation: o.clone(),
+            measure,
+            horizon_ns: 0,
+            action: None,
+        };
+        if !self.fixing.contains_key(&id)
+            && !self.native_of.contains_key(&id)
+            && view.payout_fix(&draw.listing).is_none()
+            && (o.payout_limit.is_some() || o.settlement_scale.is_some())
+        {
+            let p = self.issue(q(Measure::Settlement), None)?;
+            self.fixing.insert(id.clone(), p);
+        }
+        if o.scale().is_none() {
+            return Ok(());
+        }
+        let book = (draw.origin.clone(), id.clone(), stream);
+        if !self.next_book.contains_key(&book) {
+            let pending = [
+                self.issue(q(Measure::Bid), None)?,
+                self.issue(q(Measure::Ask), None)?,
+            ];
+            self.next_book.insert(book, pending);
+        }
+        let listing = (draw.origin.clone(), id);
+        if !self.next_print_drawn.contains_key(&listing) && o.last_print.is_some() {
+            let p = self.issue(q(Measure::Print), None)?;
+            self.next_print_drawn.insert(listing, p);
+        }
+        Ok(())
     }
     fn transition(
         &mut self,
@@ -841,12 +951,19 @@ impl Run {
             if let Event::ListingDeclared { listing, .. } = e {
                 let key = scoped_key(listing.id());
                 // A claim in a factor of rows is labelled by the factor's row, not alone.
-                if !self.listing_read.contains_key(&key)
-                    && !self.native_of.contains_key(&key)
-                    && view.payout_fix(listing).is_none()
-                {
+                // Where observations are drawn, a declaration is read with the stated chance.
+                let drawn = match &mut self.sampler {
+                    Some(sampler) => sampler.declared(&key),
+                    None => Some(1),
+                };
+                if let Some(one_in) = drawn.filter(|_| {
+                    !self.listing_read.contains_key(&key)
+                        && !self.native_of.contains_key(&key)
+                        && view.payout_fix(listing).is_none()
+                }) {
                     let origin = origin.ok_or("declaration without publisher")?;
-                    let observation = self.observation(folded, t, origin, listing, None)?;
+                    let observation =
+                        self.observation_with(folded, t, origin, listing, None, one_in)?;
                     if observation.payout_limit.is_some() || observation.settlement_scale.is_some()
                     {
                         let pending = self.issue(
@@ -895,6 +1012,12 @@ impl Run {
                 if let Some(p) = self.next_print.remove(&key) {
                     self.reveal(p, t.cut, Some(value(price)?))?;
                 }
+                if let Some(p) = self
+                    .next_print_drawn
+                    .remove(&(origin.clone(), scoped_key(listing.id())))
+                {
+                    self.reveal(p, t.cut, Some(value(price)?))?;
+                }
                 prints.insert(key, (listing, value(price)?));
             }
             if let Event::Determination { listing, .. } | Event::SettlementFinalized { listing } = e
@@ -941,6 +1064,22 @@ impl Run {
                 }
                 continue;
             }
+            if self.sampler.is_some() {
+                // Drawn observations' next-change reads take the quote this change left; no
+                // observation is made at a change.
+                if let Some([bid, ask]) = self.next_book.remove(&key) {
+                    let (best_bid, best_ask) = match folded.market.book(origin, listing) {
+                        Some(b) => (b.bids.first(), b.asks.first()),
+                        None => match folded.market.top(origin, listing) {
+                            Some(top) => (top.bids.first(), top.asks.first()),
+                            None => (None, None),
+                        },
+                    };
+                    self.reveal(bid, t.cut, best_bid.map(|l| value(&l.price)).transpose()?)?;
+                    self.reveal(ask, t.cut, best_ask.map(|l| value(&l.price)).transpose()?)?;
+                }
+                continue;
+            }
             let o = self.observation(folded, t, origin, listing, Some(t.cut))?;
             if let Some([bid, ask]) = self.next_book.remove(&key) {
                 self.reveal(bid, t.cut, o.bid)?;
@@ -977,6 +1116,9 @@ impl Run {
         }
         for (key, (listing, price)) in prints {
             self.history.record_print_scale(listing, price);
+            if self.sampler.is_some() {
+                continue;
+            }
             let seq = folded.market.book(&key.0, listing).map(|b| b.cut);
             let mut observation = self.observation(folded, t, &key.0, listing, seq)?;
             // One stamp can carry several trades. Predict the next frame's
@@ -1067,7 +1209,7 @@ pub(super) fn run(options: Options) -> Result<(), String> {
     let processor = Processor::load(&options.reader).map_err(|e| e.to_string())?;
     let engine = if options.through.is_some() {
         let inspect = options.inspect;
-        let rate = options.rate;
+        let rates = options.rates;
         let (tx, rx) = mpsc::sync_channel::<(u64, Vec<Example>)>(1);
         let (tx_learned, rx_learned) = mpsc::channel::<(Learned, WorkerTotals)>();
         let mut worker_model = Box::new(model);
@@ -1077,7 +1219,7 @@ pub(super) fn run(options: Options) -> Result<(), String> {
                 run_batch(
                     &mut worker_model,
                     inspect,
-                    rate,
+                    rates,
                     through,
                     &batch,
                     &mut totals,
@@ -1109,7 +1251,29 @@ pub(super) fn run(options: Options) -> Result<(), String> {
         .map(create)
         .transpose()?
         .map(BufWriter::new);
-    let mut panel = Fold::new(options.horizons.clone(), Routes::default())?;
+    let mut panel = if options.sample.is_some() {
+        Fold::on_request(options.horizons.clone(), Routes::default())?
+    } else {
+        Fold::new(options.horizons.clone(), Routes::default())?
+    };
+    // The tape's name seeds every draw, so a run draws again what it drew.
+    let sampler = match options.sample {
+        Some(sample) => {
+            let name = options
+                .tape
+                .file_name()
+                .ok_or("a tape path with no name")?
+                .as_encoded_bytes();
+            Some(Sampler::new(
+                Sha256::digest(name).into(),
+                &options.horizons,
+                sample.budget,
+                sample.windows,
+                sample.declared_one_in,
+            )?)
+        }
+        None => None,
+    };
     if let Some(p) = &prior {
         panel.use_prior(Arc::clone(p));
     }
@@ -1142,6 +1306,8 @@ pub(super) fn run(options: Options) -> Result<(), String> {
         // A set holds every label of its recording, those its weights have trained on included.
         previous: if rows.is_some() { None } else { previous },
         rows,
+        sampler,
+        next_print_drawn: BTreeMap::new(),
         next_book: BTreeMap::new(),
         next_print: BTreeMap::new(),
         snapshots: BTreeMap::new(),
@@ -1212,6 +1378,7 @@ pub(super) fn run(options: Options) -> Result<(), String> {
         };
         run.panel.routes_mut().observe(&env, &out)?;
         run.transition(desk.folded(), &out.transition, origin, stream)?;
+        run.sample(desk.folded(), &out.transition)?;
         if let Some(rows) = &mut run.rows {
             rows.cut(seq, || prefix.clone().finalize().into())?;
         }
@@ -1229,6 +1396,10 @@ pub(super) fn run(options: Options) -> Result<(), String> {
                 run.report.rows = Some((rows.segments()?, rows.rows()));
                 run.report.rows_ns = rows.spent_ns();
             }
+            if let Some(sampler) = &run.sampler {
+                run.report.sample =
+                    serde_json::to_value(&sampler.census).map_err(|e| e.to_string())?;
+            }
             run.report.recall = recall_census(&run.history)?;
             eprintln!(
                 "{}",
@@ -1240,6 +1411,9 @@ pub(super) fn run(options: Options) -> Result<(), String> {
         }
     }
     run.interrupt(run.options.end)?;
+    if let Some(sampler) = &run.sampler {
+        run.report.sample = serde_json::to_value(&sampler.census).map_err(|e| e.to_string())?;
+    }
     run.report.timing = run.panel.routes_mut().report();
     run.report.recall = recall_census(&run.history)?;
     run.report.unpriced = run.panel.unpriced;

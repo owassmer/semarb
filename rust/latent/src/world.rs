@@ -19,7 +19,7 @@ pub use memory::{Recall, RecallCensus};
 pub use network::{Architecture, Coder};
 pub use reading::processor::Processor;
 use std::sync::Arc;
-pub use train::{Example, Trainer, TrainingStats};
+pub use train::{Example, Rates, Trainer, TrainingStats};
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum Basis {
@@ -365,6 +365,7 @@ mod tests {
             book_seq: Some(1),
             sources: Vec::new(),
             missing_sources: 0,
+            one_in: 1,
             bid,
             ask,
             last_print: None,
