@@ -517,16 +517,33 @@ fn settlement_lessons_train_the_reader_in_the_one_step() -> Result<(), Box<dyn s
     }
     let through = examples.iter().map(|e| e.usable).max().ok_or("a lesson")?;
     let mut trainer = Trainer::new(&reader, device("flex")?, Architecture::default())?;
+    // What the reader makes of the lessons, read without dropout: the negative log of the mass
+    // its own weights put on the readings each settlement found compatible.
+    let held = |trainer: &Trainer| -> Result<f32, String> {
+        let mut total = 0.;
+        for lesson in &chosen {
+            let p = trainer.weigh(&lesson.bodies, &lesson.choice.alternatives)?;
+            let mass: f32 = p
+                .iter()
+                .zip(&lesson.choice.compatible)
+                .filter(|(_, ok)| **ok)
+                .map(|(p, _)| *p)
+                .sum();
+            total -= mass.ln();
+        }
+        Ok(total)
+    };
+    let before = held(&trainer)?;
     let first = trainer.fit_joint(through, &examples, 1e-4, None)?;
     assert_eq!(first.lessons, examples.len());
     assert!(first.reader_updated, "the reader's backbone takes the lessons' gradient");
     assert!(first.loss.is_finite() && first.loss > 0., "{}", first.loss);
-    let mut last = first.loss;
-    for _ in 0..2 {
-        last = trainer.fit_joint(through, &examples, 1e-4, None)?.loss;
+    for _ in 0..4 {
+        trainer.fit_joint(through, &examples, 1e-4, None)?;
     }
-    eprintln!("lesson loss {} -> {last} over {} lessons", first.loss, examples.len());
-    assert!(last < first.loss, "{} -> {last}", first.loss);
+    let after = held(&trainer)?;
+    eprintln!("lessons' loss {before} -> {after} over {} lessons, five steps", examples.len());
+    assert!(after < before, "{before} -> {after}");
     // A lesson is never a target at the cut its own texts were stated at.
     let early = Example {
         usable: record_seq(&chosen[0].evidence)?,

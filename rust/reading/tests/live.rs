@@ -382,7 +382,8 @@ fn every_settlement_teaches_the_reader_a_choice_among_readings_of_its_market() {
 }
 
 /// The lessons the fold drew from real settlements train the reader: through GLiNER2.5 and the
-/// compositional heads, their loss is finite, and one optimizer step on its gradient lowers it.
+/// compositional heads, their loss is finite, and three optimizer steps on its gradient lower what the reader, read without
+/// dropout, makes of them.
 #[cfg(feature = "encoder")]
 #[test]
 fn the_folds_lessons_train_the_reader_and_its_heads() -> Result<(), String> {
@@ -430,15 +431,37 @@ fn the_folds_lessons_train_the_reader_and_its_heads() -> Result<(), String> {
             .copied()
             .ok_or_else(|| "an empty loss".to_owned())
     };
-    let first = loss_of(&model)?;
-    let before = value(&first)?;
+    // Scored without dropout before and after, so the comparison is the weights' and not the
+    // noise of two training-mode passes.
+    let scored = |m: &SemanticGraph| -> Result<f32, String> {
+        let valid = m.valid();
+        let mut total = 0.;
+        for l in valid
+            .heads
+            .choice_losses(&valid.reader, &processor, &bodies, &batch)?
+            .into_values()
+        {
+            total += l
+                .sum
+                .try_into_vec_as::<f32>()
+                .map_err(|e| format!("{e:?}"))?
+                .iter()
+                .sum::<f32>();
+        }
+        Ok(total)
+    };
+    let before = scored(&model)?;
     assert!(before.is_finite() && before > 0.0, "{before}");
-    let grads = GradientsParams::from_grads(first.backward(), &model);
-    assert!(!grads.is_empty());
     let mut optimizer = AdamConfig::new().init();
-    // classified(measured_machine): a learning rate that moves fresh heads in one step
-    model = optimizer.step(1e-3, model, grads);
-    let after = value(&loss_of(&model)?)?;
+    for _ in 0..3 {
+        let loss = loss_of(&model)?;
+        assert!(value(&loss)?.is_finite());
+        let grads = GradientsParams::from_grads(loss.backward(), &model);
+        assert!(!grads.is_empty());
+        // classified(measured_machine): a learning rate that moves fresh heads in three steps
+        model = optimizer.step(3e-4, model, grads);
+    }
+    let after = scored(&model)?;
     eprintln!("lesson loss {before} -> {after} over {} tasks", tasks.len());
     assert!(after.is_finite() && after < before, "{before} -> {after}");
     Ok(())
