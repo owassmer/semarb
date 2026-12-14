@@ -10,14 +10,18 @@
 //! declarations bound them, and the grammar each recorder wrote its declarations in
 //! (`codec::Codecs::declarations_as_of`).
 //!
-//! `ops_archive TAPE_DIR BLOB_DIR whole|ledger` writes the store of TAPE_DIR from its first record,
-//! with the governing bodies its receipts name read from BLOB_DIR:
+//! `ops_archive TAPE_DIR BLOB_DIR whole|retained|ledger` writes the store of TAPE_DIR from its first
+//! record, with the governing bodies its receipts name read from BLOB_DIR:
 //! - `whole` reads every record of the tape, the permanent ledger and the rolling market segments,
-//!   and refuses a tape with a gap, so the store holds the tape entire.
+//!   each segment the tape pruned rehydrated from TAPE_DIR/archive, and refuses any gap: the store
+//!   holds the tape entire.
+//! - `retained` reads every record the tape still holds, passing over only the segments its own
+//!   retention record states it pruned (a tape pruned before its segments were archived), and
+//!   refuses any other gap.
 //! - `ledger` reads every record of the permanent ledger and none of the rolling segments, for a
-//!   tape whose market segments were pruned before they were archived: those records no longer
-//!   exist, the store's market stream holds none, and the sequence numbers the read passed over are
-//!   counted.
+//!   copy of a tape that holds its ledger alone: the store's market stream holds none.
+//!
+//! In every mode the report counts the sequence numbers the read passed over.
 //!
 //! It prints what it stored: the build, the mode, the receipts, how many of them are public, the
 //! sequence numbers passed over, the publisher's chain through the last, and every origin with
@@ -41,14 +45,15 @@ fn hex(bytes: &[u8]) -> String {
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let usage = "usage: ops_archive TAPE_DIR BLOB_DIR whole|ledger";
+    let usage = "usage: ops_archive TAPE_DIR BLOB_DIR whole|retained|ledger";
     let [tape, blobs, mode] = args.as_slice() else {
         return Err(usage.into());
     };
     let tape = Path::new(tape);
     let (build, _) = tape::sha256::hash_file(&std::env::current_exe()?)?;
     let reader = match mode.as_str() {
-        "whole" => TapeReader::open(tape)?,
+        "whole" => TapeReader::open_with_archive(tape, &tape.join("archive"))?,
+        "retained" => TapeReader::open(tape)?,
         "ledger" => TapeReader::open_with_rolling_limit(tape, 0)?,
         _ => return Err(usage.into()),
     };
