@@ -20,7 +20,7 @@ fn addressed_choices_are_scored_once_and_refuse_foreign_evidence() -> Result<(),
     let checkpoint = PathBuf::from(std::env::var_os("SEMARB_TEST_READER").ok_or("reader path")?);
     let processor = Processor::load(&checkpoint).map_err(|e| e.to_string())?;
     let receipt: Value = serde_json::from_slice(include_bytes!(
-        "../../../rows/evidence/fixtures/polymarket-us/catalog/rest_events_price_range.json"
+        "../../../../rows/evidence/fixtures/polymarket-us/catalog/rest_events_price_range.json"
     ))
     .unwrap();
     let mut batch = Batch::new("public receipt".into(), 7)?;

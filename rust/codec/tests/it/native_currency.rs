@@ -7,7 +7,7 @@ use view::Event;
 #[test]
 fn kalshi_fixed_point_dollar_notional_retains_the_published_us_dollar_unit() {
     let fixture: Value = serde_json::from_slice(include_bytes!(
-        "../../../rows/evidence/fixtures/kalshi/catalog/rest_market_binary_strike.json"
+        "../../../../rows/evidence/fixtures/kalshi/catalog/rest_market_binary_strike.json"
     ))
     .expect("actual recorded response");
     let mut payload = fixture["payload"].clone();

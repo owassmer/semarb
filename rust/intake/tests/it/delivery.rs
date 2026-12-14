@@ -33,7 +33,7 @@ fn fixture(raw: &str) -> Value {
 fn receipt_qualified_trade_prints_exclude_blocks_and_preserve_both_clocks() {
     let mut f = Fold::declared().expect("checked-in declarations");
     let mut msg = fixture(include_str!(
-        "../../../rows/evidence/fixtures/kalshi/trade_print.json"
+        "../../../../rows/evidence/fixtures/kalshi/trade_print.json"
     ));
     let out = f.take(&frame(1, 55, &msg));
     assert_eq!(
@@ -64,7 +64,7 @@ fn receipt_qualified_trade_prints_exclude_blocks_and_preserve_both_clocks() {
     let mut packet = frame(4, 9, &msg);
     // Decoded binary payload of the recorded public trade. Verify against its issuer-wire digest.
     let original = serde_json::from_str::<Value>(include_str!(
-        "../../../rows/evidence/fixtures/kalshi/sbe_trade.json"
+        "../../../../rows/evidence/fixtures/kalshi/sbe_trade.json"
     ))
     .unwrap();
     let bytes = vec![
@@ -108,7 +108,7 @@ fn receipt_qualified_trade_prints_exclude_blocks_and_preserve_both_clocks() {
 #[test]
 fn withdrawn_symbols_need_a_new_subscription_and_snapshot() {
     let mut snapshot = fixture(include_str!(
-        "../../../rows/evidence/fixtures/kalshi/orderbook_snapshot_populated.json"
+        "../../../../rows/evidence/fixtures/kalshi/orderbook_snapshot_populated.json"
     ));
     let ticker = snapshot["msg"]["market_ticker"].clone();
     let command = |cut, action| {
@@ -149,10 +149,10 @@ fn withdrawn_symbols_need_a_new_subscription_and_snapshot() {
 #[test]
 fn subscription_sequence_is_not_a_listing_sequence() {
     let base = fixture(include_str!(
-        "../../../rows/evidence/fixtures/kalshi/orderbook_snapshot_populated.json"
+        "../../../../rows/evidence/fixtures/kalshi/orderbook_snapshot_populated.json"
     ));
     let delta = fixture(include_str!(
-        "../../../rows/evidence/fixtures/kalshi/orderbook_delta_no.json"
+        "../../../../rows/evidence/fixtures/kalshi/orderbook_delta_no.json"
     ));
     assert_eq!(base["seq"], 1);
     assert_eq!(delta["seq"], 3);

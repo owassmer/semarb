@@ -12,7 +12,7 @@
 //! after a checkpoint within it, and a crash at the second run's last receipt with the fold level
 //! with the tape, its checkpoints written by a [`Checkpointer`] from its own replica as capture
 //! writes them. Each test folds the tape for the stores it reads, so the three run side by side.
-mod common;
+use crate::common;
 
 use std::fs;
 use std::path::{Path, PathBuf};

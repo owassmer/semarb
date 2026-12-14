@@ -54,7 +54,7 @@ fn assert_resolution(listing: &Listing, expected: Option<&str>) {
 #[test]
 fn issued_clock_and_shared_fixing_require_the_current_product_schedule() {
     // alphard_ibkr_union 90169, unmodified ContractData including session hours.
-    let raw = include_bytes!("../../../rows/evidence/fixtures/ibkr/cfbtc-contract.pb");
+    let raw = include_bytes!("../../../../rows/evidence/fixtures/ibkr/cfbtc-contract.pb");
     let mut view = view::Folded::default();
     ingest(&mut view, "ibkr", "tws/v228", raw);
     let original = view.resolved_listings().next().unwrap();
@@ -168,7 +168,7 @@ fn issued_clock_and_shared_fixing_require_the_current_product_schedule() {
 fn independent_close_disagreement_prevents_execution_and_fixing_join() {
     use exact::name::{Quantity, Scoped};
     use exact::schema::Param;
-    let raw = include_bytes!("../../../rows/evidence/fixtures/ibkr/cfbtc-contract.pb");
+    let raw = include_bytes!("../../../../rows/evidence/fixtures/ibkr/cfbtc-contract.pb");
     let mut view = view::Folded::default();
     ingest(&mut view, "ibkr", "tws/v228", raw);
     publish(&mut view, "ibkr");
@@ -404,7 +404,7 @@ fn futures_order_bounds_count_contracts_and_price_their_underlying_units() {
     use exact::num::{Sign, Q};
 
     let products = include_bytes!(
-        "../../../rows/evidence/sources/0d01c7258d9488bb038e88ec2e5fa33787e2275f024509fd6212117b578a0ae2.json"
+        "../../../../rows/evidence/sources/0d01c7258d9488bb038e88ec2e5fa33787e2275f024509fd6212117b578a0ae2.json"
     );
     let mut view = view::Folded::default();
     publish(&mut view, "coinbase");

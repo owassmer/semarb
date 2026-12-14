@@ -100,7 +100,7 @@ fn the_boundary_serves_across_mixed_batches_and_an_undecoded_frame() {
 
     boundary(|client, writer, stop| {
         let doc: serde_json::Value = serde_json::from_slice(include_bytes!(
-            "../../../rows/evidence/fixtures/kalshi/orderbook_snapshot_populated.json"
+            "../../../../rows/evidence/fixtures/kalshi/orderbook_snapshot_populated.json"
         ))
         .expect("archived book");
         let book = Record::Frame {

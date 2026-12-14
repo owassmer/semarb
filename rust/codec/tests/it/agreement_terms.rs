@@ -26,7 +26,7 @@ fn stamp() -> Stamp {
 fn terms_view() -> view::Folded {
     let mut view = view::Folded::default();
     for event in
-        codec::terms::decode_venue_terms(include_bytes!("../../../rows/sources/polymarket-us.json"))
+        codec::terms::decode_venue_terms(include_bytes!("../../../../rows/sources/polymarket-us.json"))
             .expect("source declarations")
     {
         view.apply(0, stamp(), &event);

@@ -172,7 +172,7 @@ fn gap_and_projected_probability_are_checked() {
 #[cfg(not(debug_assertions))]
 fn retained_book_scope() -> (GrowthProblem, GrowthCertificate) {
     let source: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../rows/evidence/fixtures/polymarket-us/catalog/rest_market_book.json"
+        "../../../../rows/evidence/fixtures/polymarket-us/catalog/rest_market_book.json"
     ))
     .expect("retained book JSON");
     let offers = source["payload"]["marketData"]["offers"]

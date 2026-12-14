@@ -107,7 +107,7 @@ fn absent_currency_does_not_inherit_the_only_cash_precision_currency() {
         monotonic_ns: 1,
     };
     for event in
-        codec::terms::decode_venue_terms(include_bytes!("../../../rows/sources/polymarket-us.json"))
+        codec::terms::decode_venue_terms(include_bytes!("../../../../rows/sources/polymarket-us.json"))
             .expect("actual cash precision declarations")
     {
         view.apply(0, stamp, &event);

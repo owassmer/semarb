@@ -7,7 +7,7 @@
 use exact::amount::Rounding;
 use exact::num::{Cmp, Int, Mag, Part, PosMag, PosQ, Sign, Q};
 
-const CASES: &str = include_str!("vectors/arithmetic.txt");
+const CASES: &str = include_str!("../vectors/arithmetic.txt");
 
 /// A natural number from its hexadecimal digits: sixteen digits to a limb, from the right.
 fn natural(hex: &str) -> Mag {

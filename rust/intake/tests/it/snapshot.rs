@@ -14,7 +14,7 @@
 //! ForecastEx's contract lists, then the second run's beginning. Its governing bodies are not in
 //! the prefix, so every governing header folds as unread, the same way on both sides. The same
 //! control over the whole tape, with its blob store, is `intake/examples/snapshot_control`.
-mod common;
+use crate::common;
 
 use intake::bus::Publisher;
 use intake::Fold;

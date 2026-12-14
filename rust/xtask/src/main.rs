@@ -337,16 +337,77 @@ impl CiAccel {
     }
 }
 
+/// Whether `output` shows the test named `test_name` passing, under cargo test (`test PATH ... ok`)
+/// or nextest (`PASS [ t] (i/n) BINARY PATH`). A test's path is its name, or its name under the
+/// module it sits in (`accounts::NAME` in a crate's one integration test binary): the path is cut
+/// at `::` and its last segment compared whole.
 fn test_output_passed_test(output: &str, test_name: &str) -> bool {
-    let cargo_marker = format!("test {test_name} ... ok");
+    let named = |path: &str| path.rsplit("::").next() == Some(test_name);
     output.lines().any(|line| {
-        let t = line.trim();
-        if t == cargo_marker {
-            return true;
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        match toks.as_slice() {
+            ["test", path, "...", "ok"] => named(path),
+            ["PASS", .., path] => named(path),
+            [] | [_, ..] => false,
         }
-        let mut toks = t.split_whitespace();
-        toks.next() == Some("PASS") && toks.last() == Some(test_name)
     })
+}
+
+/// Every test source file a crate keeps in `tests/it/` is a module its `tests/it/main.rs`
+/// declares, so none is left uncompiled and so unrun: cargo builds `tests/*.rs` and
+/// `tests/*/main.rs` as test binaries and compiles any other file only through a `mod` that
+/// names it.
+fn verify_test_modules_declared(paths: &Paths) -> Result<Value, String> {
+    let mut checked = BTreeMap::new();
+    let entries = fs::read_dir(&paths.rust_dir)
+        .map_err(|err| format!("failed to read {}: {err}", paths.rust_dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("dir entry error: {err}"))?;
+        let it = entry.path().join("tests").join("it");
+        let main = it.join("main.rs");
+        if !main.is_file() {
+            continue;
+        }
+        let text = fs::read_to_string(&main)
+            .map_err(|err| format!("failed to read {}: {err}", main.display()))?;
+        let file = syn::parse_file(&text)
+            .map_err(|err| format!("failed to parse {}: {err}", main.display()))?;
+        let mut declared: BTreeSet<String> = BTreeSet::new();
+        for item in &file.items {
+            if let syn::Item::Mod(m) = item {
+                if m.content.is_none() {
+                    declared.insert(m.ident.to_string());
+                }
+            }
+        }
+        let mut undeclared = Vec::new();
+        let files = fs::read_dir(&it).map_err(|err| format!("failed to read {}: {err}", it.display()))?;
+        for f in files {
+            let f = f.map_err(|err| format!("dir entry error: {err}"))?.path();
+            if f.extension().is_some_and(|e| e == "rs") && f != main {
+                let declared_here = match f.file_stem() {
+                    Some(stem) => declared.contains(stem.to_string_lossy().as_ref()),
+                    None => false,
+                };
+                if !declared_here {
+                    undeclared.push(f.display().to_string());
+                }
+            } else if f.is_dir() {
+                undeclared.push(format!("{} (a directory: keep helpers beside tests/it, as tests/common is)", f.display()));
+            }
+        }
+        if !undeclared.is_empty() {
+            undeclared.sort();
+            return Err(format!(
+                "test files no test binary compiles (declare each as a `mod` in {}):\n  - {}",
+                main.display(),
+                undeclared.join("\n  - ")
+            ));
+        }
+        let crate_name = entry.file_name().to_string_lossy().into_owned();
+        checked.insert(crate_name, declared.len());
+    }
+    Ok(json!({ "modules_declared": checked }))
 }
 /// Persistent per-stage Cargo cache root inside the active target directory so Charon, no-OS,
 /// and in-tree controls keep warm dependency artifacts without colliding with the main workspace
@@ -1847,6 +1908,7 @@ struct ChecksLaneOut {
     roadmap_lock: Value,
     crate_graph: Value,
     ast_audit: Value,
+    test_modules: Value,
     no_os: Value,
     controls: Value,
     elapsed_ms: u128,
@@ -1879,6 +1941,7 @@ fn cmd_ci_checks_inner(paths: &Paths, scratch: &Path) -> Result<(), String> {
             let roadmap_lock = verify_roadmap_lock(paths, false)?;
             let crate_graph = verify_workspace_crate_graph(paths)?;
             let ast_audit = ast_audit::run_audit(&paths.repo_root, ast_audit::AuditMode::Check)?;
+            let test_modules = verify_test_modules_declared(paths)?;
             let no_os = verify_exact_no_os_or_cached(paths, scratch, &rustc_v, &exact_unit_fp)?;
             let controls = run_in_tree_controls_or_cached(paths, scratch, &rustc_v)?;
             Ok(ChecksLaneOut {
@@ -1886,6 +1949,7 @@ fn cmd_ci_checks_inner(paths: &Paths, scratch: &Path) -> Result<(), String> {
                 roadmap_lock,
                 crate_graph,
                 ast_audit,
+                test_modules,
                 no_os,
                 controls,
                 elapsed_ms: t0.elapsed().as_millis(),
@@ -2238,6 +2302,7 @@ fn cmd_gate_inner(
             let roadmap_lock = verify_roadmap_lock(paths, false)?;
             let crate_graph = verify_workspace_crate_graph(paths)?;
             let ast_audit = ast_audit::run_audit(&paths.repo_root, ast_audit::AuditMode::Check)?;
+            let test_modules = verify_test_modules_declared(paths)?;
             let (release_profile, exact_unit_fp) = profile_rx.recv().map_err(|_| {
                 "the formal lane ended before it read the release profile".to_owned()
             })??;
@@ -2280,6 +2345,7 @@ fn cmd_gate_inner(
                 roadmap_lock,
                 crate_graph,
                 ast_audit,
+                test_modules,
                 no_os,
                 controls,
                 elapsed_ms: t0.elapsed().as_millis(),
@@ -2403,6 +2469,7 @@ fn cmd_gate_inner(
         "ci_acceleration": accel.summary_json(),
         "roadmap_lock": checks.roadmap_lock,
         "ast_audit": checks.ast_audit,
+        "test_modules": checks.test_modules,
         "pins": {
             "cargo_lock_sha256": lock_sha,
             "charon_sha256": charon_sha,
@@ -2781,6 +2848,41 @@ mod tests {
             "        FAIL [   0.421s] intake::accounts live_vs_replay_equivalence_on_real_four_venue_tapes\n",
             "live_vs_replay_equivalence_on_real_four_venue_tapes"
         ));
+        // In a crate's one integration test binary the test sits under its file's module.
+        assert!(super::test_output_passed_test(
+            "        PASS [   0.421s] (12/859) intake::it accounts::live_vs_replay_equivalence_on_real_four_venue_tapes\n",
+            "live_vs_replay_equivalence_on_real_four_venue_tapes"
+        ));
+        assert!(super::test_output_passed_test(
+            "test accounts::live_vs_replay_equivalence_on_real_four_venue_tapes ... ok\n",
+            "live_vs_replay_equivalence_on_real_four_venue_tapes"
+        ));
+        // A different test whose name merely ends the same way is not it.
+        assert!(!super::test_output_passed_test(
+            "        PASS [   0.421s] intake::it accounts::not_live_vs_replay_equivalence_on_real_four_venue_tapes\n",
+            "live_vs_replay_equivalence_on_real_four_venue_tapes"
+        ));
+    }
+
+    #[test]
+    fn every_file_in_a_crates_one_test_binary_is_declared() {
+        // The repository as it stands: every crate's tests/it holds only declared modules.
+        let held = super::verify_test_modules_declared(&paths()).expect("declared");
+        assert!(held["modules_declared"]["intake"].as_u64().is_some_and(|n| n >= 15));
+        // A file dropped into tests/it with no `mod` for it is named.
+        let root = env::temp_dir().join(format!("semarb-xtask-it-{}", std::process::id()));
+        let it = root.join("rust").join("demo").join("tests").join("it");
+        fs::create_dir_all(&it).expect("dirs");
+        fs::write(it.join("main.rs"), "mod kept;\n").expect("main");
+        fs::write(it.join("kept.rs"), "").expect("kept");
+        fs::write(it.join("forgotten.rs"), "").expect("forgotten");
+        let mut demo = paths();
+        demo.rust_dir = root.join("rust");
+        let err = super::verify_test_modules_declared(&demo).expect_err("forgotten is refused");
+        assert!(super::bytes_contain(err.as_bytes(), b"forgotten.rs"), "{err}");
+        fs::write(it.join("main.rs"), "mod kept;\nmod forgotten;\n").expect("main");
+        assert!(super::verify_test_modules_declared(&demo).is_ok());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

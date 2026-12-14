@@ -128,7 +128,7 @@ fn posting_law_requires_its_named_document_and_can_retain_a_historical_revision(
     use view::RetainedSourceDocument;
 
     let terms = codec::terms::decode_venue_terms(include_bytes!(
-        "../../../rows/sources/polymarket-us.json"
+        "../../../../rows/sources/polymarket-us.json"
     ))
     .expect("actual posting declarations");
     let mut declaration = terms
@@ -142,7 +142,7 @@ fn posting_law_requires_its_named_document_and_can_retain_a_historical_revision(
             None
         })
         .expect("native principal law");
-    let bytes = include_bytes!("../../../rows/evidence/sources/199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9.md");
+    let bytes = include_bytes!("../../../../rows/evidence/sources/199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9.md");
     let stamp = Stamp {
         wall_ns: 1,
         monotonic_ns: 1,
@@ -200,11 +200,11 @@ fn a_term_citing_a_pdf_is_retained_by_its_cited_version() {
     };
     for (rows, id) in [
         (
-            include_bytes!("../../../rows/sources/ibkr.json").as_slice(),
+            include_bytes!("../../../../rows/sources/ibkr.json").as_slice(),
             "ibkr.forecastex_price_tick",
         ),
         (
-            include_bytes!("../../../rows/sources/kalshi.json").as_slice(),
+            include_bytes!("../../../../rows/sources/kalshi.json").as_slice(),
             "kalshi.taker_fee_quadratic",
         ),
     ] {

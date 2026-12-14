@@ -13,7 +13,7 @@ use reading::{
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-const TERMS: &str = include_str!("fixtures/formula/monthly.txt");
+const TERMS: &str = include_str!("../fixtures/formula/monthly.txt");
 fn q(s: &str) -> Q {
     quantity(s).expect("rational")
 }

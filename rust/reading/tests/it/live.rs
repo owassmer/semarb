@@ -19,7 +19,7 @@ use reading::semantic::relation::check_factors;
 use serde_json::{json, Value};
 use view::{Stamp, View};
 
-const REPLY: &str = include_str!("fixtures/kalshi_kxhighny_markets_reply.json");
+const REPLY: &str = include_str!("../fixtures/kalshi_kxhighny_markets_reply.json");
 
 /// Apply every event of one declared frame to the view, and fold each into System One.
 fn frame(view: &mut view::Folded, one: &mut SystemOne, origin: &str, channel: &str, bytes: &[u8]) {
@@ -287,18 +287,18 @@ fn a_slot_that_moves_with_a_declared_instant_names_the_observation() {
     assert_eq!(sizes, vec![4; 20]);
 }
 
-const LADDER: &str = include_str!("fixtures/kalshi_kxbtcd_event_reply.json");
+const LADDER: &str = include_str!("../fixtures/kalshi_kxbtcd_event_reply.json");
 
 /// The two governing documents every KXBTCD market names, as Kalshi served them on 14 December
 /// 2026: the contract terms and the product certification.
 const GOVERNING: [(&str, &[u8]); 2] = [
     (
         "https://assets.kalshi.com/contract_terms/BTC.pdf",
-        include_bytes!("fixtures/kalshi_contract_terms_BTC.pdf"),
+        include_bytes!("../fixtures/kalshi_contract_terms_BTC.pdf"),
     ),
     (
         "https://assets.kalshi.com/regulatory/product-certifications/BTC.pdf",
-        include_bytes!("fixtures/kalshi_product_certification_BTC.pdf"),
+        include_bytes!("../fixtures/kalshi_product_certification_BTC.pdf"),
     ),
 ];
 
@@ -552,7 +552,7 @@ fn the_folds_lessons_train_the_reader_and_its_heads() -> Result<(), String> {
     Ok(())
 }
 
-const COMBINATIONS: &str = include_str!("fixtures/kalshi_combinations_reply.json");
+const COMBINATIONS: &str = include_str!("../fixtures/kalshi_combinations_reply.json");
 
 /// Two settled Kalshi combinations with their settled legs, every field as the venue served them
 /// on 14 December 2026: one of two legs that pays when every leg does, and one of the one-miss
@@ -606,7 +606,7 @@ fn a_combination_is_a_certified_function_of_the_legs_it_declares() {
 /// 06:00:01Z on 14 December 2026, as Kalshi relayed them on its `cfbenchmarks_value` channel and
 /// tape 0536Z recorded them: `[index, milliseconds, value]`, the values as the decimal strings
 /// Kalshi sent.
-const RELAYED: &str = include_str!("fixtures/kalshi_relayed_cf_benchmarks_values.json");
+const RELAYED: &str = include_str!("../fixtures/kalshi_relayed_cf_benchmarks_values.json");
 
 /// A relayed value as the fold meets it once Kalshi's declaration names the channel's publisher:
 /// the publisher's own statement of its series (`codec::relay`).
@@ -883,7 +883,7 @@ fn the_changes_taken_after_each_frame_keep_a_relation_equal_to_the_whole_lowerin
 }
 
 /// The real KXXRPD hour closing at 06:00Z on 14 December 2026: 72 markets, each stating 0.7857.
-const XRP: &str = include_str!("fixtures/kalshi_kxxrpd_event_reply.json");
+const XRP: &str = include_str!("../fixtures/kalshi_kxxrpd_event_reply.json");
 
 /// XRP's index moves less in a minute than its last written place, so at 0.7857 the mean over
 /// [close − 60 s, close) and over (close − 60 s, close] both round to what the markets state: its

@@ -56,13 +56,13 @@ fn offline_pinned_possession_is_neither_a_delivery_nor_an_override() -> Result<(
         &mut view,
         "kalshi",
         "venue/terms",
-        include_bytes!("../../../rows/sources/kalshi.json"),
+        include_bytes!("../../../../rows/sources/kalshi.json"),
     );
     append(
         &mut view,
         "kalshi",
         "rest/markets",
-        include_bytes!("fixtures/kalshi_settled_markets.json"),
+        include_bytes!("../fixtures/kalshi_settled_markets.json"),
     );
     let mut compiler = Compiler::historical(prior.clone());
     let listing = view.resolved_listings().next().ok_or("no listing")?;
@@ -118,7 +118,7 @@ fn grade_asset_dispute_and_withdrawal_are_not_interchangeable() -> Result<(), St
         &mut view,
         "kalshi",
         "rest/markets",
-        include_bytes!("fixtures/kalshi_settled_markets.json"),
+        include_bytes!("../fixtures/kalshi_settled_markets.json"),
     );
     let mut c = Compiler::default();
     let listings = view.resolved_listings().collect::<Vec<_>>();
@@ -180,7 +180,7 @@ fn grade_asset_dispute_and_withdrawal_are_not_interchangeable() -> Result<(), St
 fn physical_principal_is_not_a_terminal_payment() -> Result<(), String> {
     let mut view = public();
     let receipt: Value = serde_json::from_slice(include_bytes!(
-        "../../../rows/evidence/fixtures/coinbase/rest_product_spot.json"
+        "../../../../rows/evidence/fixtures/coinbase/rest_product_spot.json"
     ))
     .unwrap();
     append(
@@ -207,7 +207,7 @@ fn physical_principal_is_not_a_terminal_payment() -> Result<(), String> {
 fn option_report_and_multiplier_belong_to_the_same_declared_series() -> Result<(), String> {
     let mut view = public();
     let mut rows = vec![];
-    for line in include_str!("fixtures/option-series.jsonl").lines() {
+    for line in include_str!("../fixtures/option-series.jsonl").lines() {
         let row: Value = serde_json::from_str(line).unwrap();
         let bytes: Vec<u8> = serde_json::from_value(row["data"].clone()).unwrap();
         append(&mut view, "ibkr", "tws/v228", &bytes);

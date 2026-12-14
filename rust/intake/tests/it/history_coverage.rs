@@ -1,7 +1,7 @@
 //! Controls for the production request-lineage compiler, using the real published PMUS grammar.
 //! The records are constructed controls, not claimed observations from a private live account.
 
-#[path = "history_coverage/wallets.rs"]
+#[path = "../history_coverage/wallets.rs"]
 mod wallets;
 
 use exact::certificate::Verdict;
@@ -466,7 +466,7 @@ fn a_completed_walk_identity_replayed_with_other_pages_is_refused() {
 #[test]
 fn a_history_declaration_names_its_streams_and_each_walks_an_absolute_path() {
     let mut profile: serde_json::Value =
-        serde_json::from_slice(include_bytes!("../../../rows/sources/kalshi.json")).unwrap();
+        serde_json::from_slice(include_bytes!("../../../../rows/sources/kalshi.json")).unwrap();
     let index = profile["terms"]
         .as_array()
         .unwrap()
@@ -706,7 +706,7 @@ fn filtered_requests_broken_cursors_and_a_missing_source_are_refused() {
 
     let mut missing_source = Fold::declared().expect("checked-in declarations");
     missing_source
-        .load_venue_terms_bytes(include_bytes!("../../../rows/sources/polymarket-us.json"))
+        .load_venue_terms_bytes(include_bytes!("../../../../rows/sources/polymarket-us.json"))
         .expect("declarations only");
     missing_source.take(&balance(1));
     // The run lacks the document the cash-history declaration cites, so the walk is refused,

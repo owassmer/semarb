@@ -24,7 +24,7 @@ use reading::semantic::shard::{
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-const FIXTURE: &str = include_str!("fixtures/kalshi_kxhighny_settled.json");
+const FIXTURE: &str = include_str!("../fixtures/kalshi_kxhighny_settled.json");
 
 fn hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes)

@@ -26,12 +26,12 @@ fn observed(raw: &[u8]) -> Q {
 }
 fn graded() -> Q {
     observed(include_bytes!(
-        "../../../rows/evidence/fixtures/kalshi/lifecycle_determined_scalar_fractional.json"
+        "../../../../rows/evidence/fixtures/kalshi/lifecycle_determined_scalar_fractional.json"
     ))
 }
 fn settled_zero() -> Q {
     observed(include_bytes!(
-        "../../../rows/evidence/fixtures/kalshi/mve_lifecycle_determined.json"
+        "../../../../rows/evidence/fixtures/kalshi/mve_lifecycle_determined.json"
     ))
 }
 fn ratio() -> UnitSpec {

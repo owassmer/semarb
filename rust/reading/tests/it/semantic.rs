@@ -57,7 +57,7 @@ fn write_jsonl_receipt(dir: &Path, name: &str, lines: &[Value]) -> Value {
 /// Build a genuine Schema-4 shard on disk from real Polymarket US price-range declarations.
 fn build_real_pmus_shard(dir: &Path) -> Result<(String, usize, usize, usize, usize), String> {
     let receipt: Value = serde_json::from_slice(include_bytes!(
-        "../../../rows/evidence/fixtures/polymarket-us/catalog/rest_events_price_range.json"
+        "../../../../rows/evidence/fixtures/polymarket-us/catalog/rest_events_price_range.json"
     ))
     .map_err(|e| e.to_string())?;
     let schema_doc = b"# System One corpus shard, schema 4\n";

@@ -8,7 +8,7 @@ use view::liquidity::MirrorResolutionError;
 use view::{Event, RetainedSourceDocument, Stamp, VenueTermRule, View};
 
 const DOCUMENT: &[u8] = include_bytes!(
-    "../../../rows/evidence/sources/0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a.pdf"
+    "../../../../rows/evidence/sources/0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a.pdf"
 );
 
 fn source() -> Source {
@@ -30,7 +30,7 @@ fn stamp() -> Stamp {
 }
 
 fn declaration_events() -> Vec<Event> {
-    codec::terms::decode_venue_terms(include_bytes!("../../../rows/sources/ibkr.json"))
+    codec::terms::decode_venue_terms(include_bytes!("../../../../rows/sources/ibkr.json"))
         .expect("archived declarations")
 }
 

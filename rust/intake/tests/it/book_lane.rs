@@ -37,12 +37,12 @@ fn fixture(text: &str) -> Vec<u8> {
 }
 fn snapshot() -> Vec<u8> {
     fixture(include_str!(
-        "../../../rows/evidence/fixtures/coinbase/ws_l2_snapshot_cde.json"
+        "../../../../rows/evidence/fixtures/coinbase/ws_l2_snapshot_cde.json"
     ))
 }
 fn update() -> Vec<u8> {
     fixture(include_str!(
-        "../../../rows/evidence/fixtures/coinbase/ws_l2_update_cde.json"
+        "../../../../rows/evidence/fixtures/coinbase/ws_l2_update_cde.json"
     ))
 }
 
@@ -183,8 +183,8 @@ fn public_market_metadata_and_halt_cannot_narrow_to_book_only() {
     let mut hot = Fold::declared().expect("checked-in declarations");
     let mut lane = BookLane::new(303);
     for (i, src) in [
-        include_str!("../../../rows/evidence/fixtures/polymarket-us/book_open_no_settlement.json"),
-        include_str!("../../../rows/evidence/fixtures/polymarket-us/book_halted_tier1.json"),
+        include_str!("../../../../rows/evidence/fixtures/polymarket-us/book_open_no_settlement.json"),
+        include_str!("../../../../rows/evidence/fixtures/polymarket-us/book_halted_tier1.json"),
     ]
     .into_iter()
     .enumerate()

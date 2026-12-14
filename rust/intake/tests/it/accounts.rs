@@ -805,7 +805,7 @@ fn coinbase_usd_account_reconciles_end_to_end_to_zero_residual() {
     ));
 }
 
-#[path="accounts/keeper.rs"]
+#[path="../accounts/keeper.rs"]
 mod keeper;
 
 #[test]
@@ -2326,7 +2326,7 @@ fn shared_book_mirror_deduplicates_only_when_licensed_by_source_rule_and_preserv
             origin: codec::provenance::DOCUMENT_ORIGIN.to_owned(),
             channel: "forecastex_rulebook_pdf".to_owned(),
             account: String::new(), direction: Direction::In, kind: 200,
-            payload: include_bytes!("../../../rows/evidence/sources/0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a.pdf").to_vec(),
+            payload: include_bytes!("../../../../rows/evidence/sources/0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a.pdf").to_vec(),
         }).expect("record the original matching-rule source for independent cold replay");
         let contract_yes = codec::ibkr::ContractSpec {
             con_id: Some(700_001),
