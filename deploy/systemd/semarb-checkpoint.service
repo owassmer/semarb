@@ -1,0 +1,25 @@
+# The ops store's full checkpoints, built from the store alone in a process of their own
+# (`capture checkpoint`), so capture holds one copy of the state. semarb-checkpoint.timer runs it:
+# once the newest carried checkpoint is SEMARB_OPS receipts past the newest full one it builds the
+# next one there and exits, and otherwise it exits at once. It is the release's own capture binary,
+# since an ops store is the build's that wrote it, and it reads the tape's blob store as capture
+# does. Placed by the release as /etc/systemd/system/semarb-checkpoint.service.
+[Unit]
+Description=SemArb ops store checkpoint of the operating tape
+After=semarb-capture.service
+
+[Service]
+Type=oneshot
+# It holds a second copy of the state while it builds a checkpoint, so it is bounded and is the
+# kernel's first pick when memory runs out (decide states 900, capture -900). A run killed partway
+# leaves a temporary file the next one clears and lengthens the next restart's replay; custody
+# loses nothing.
+MemoryMax=25%
+OOMScoreAdjust=1000
+CPUWeight=20
+Nice=10
+UMask=0077
+EnvironmentFile=/data/operating/config/capture.env
+ExecStart=/opt/semarb/current/capture checkpoint ${SEMARB_TAPE} --ops ${SEMARB_OPS}
+StandardOutput=append:/data/operating/checkpoint.log
+StandardError=append:/data/operating/checkpoint.err

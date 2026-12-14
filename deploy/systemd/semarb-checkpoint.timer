@@ -1,0 +1,13 @@
+# Runs semarb-checkpoint.service a minute after it last ended, and first a minute after the
+# release starts the timer. A run with no checkpoint due exits at once, so the spacing between
+# checkpoints is the store's (SEMARB_OPS receipts), and no run overlaps the one before.
+[Unit]
+Description=SemArb ops store checkpoint, a minute after the last one ended
+
+[Timer]
+OnActiveSec=1min
+OnUnitInactiveSec=1min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

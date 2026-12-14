@@ -233,7 +233,7 @@ launch = ['/usr/bin/python3', '-IS', str(current / 'start_capture.py'), str(curr
           '--sources-sha256', sha256(config / 'sources.json'), '--bindings', '/run/semarb/secrets.json',
           '--bindings', str(config / 'broker.json'), '--stop-file', str(tape / 'stop'),
           '--floor', str(host['disk_floor']['bytes']), '--bus', bus,
-          '--ops', str(host['ops']['receipts']), '--ops-carry', str(host['ops']['carry']), '--check']
+          '--ops-carry', str(host['ops']['carry']), '--check']
 checked = subprocess.run(launch, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 if checked.returncode != 0:
     raise SystemExit(f'the launcher refuses this configuration: {checked.stderr.decode().strip()[-600:]}')
@@ -248,7 +248,7 @@ if ceiling <= 0:
 dropin = units / 'semarb-capture.service.d'
 dropin.mkdir(exist_ok=True)
 (dropin / 'beside.conf').write_text(f'[Service]\nMemoryMax={ceiling}\nCPUWeight=20\n' if others else '')
-for unit in sorted((release / 'systemd').glob('*.service')):
+for unit in sorted([*(release / 'systemd').glob('*.service'), *(release / 'systemd').glob('*.timer')]):
     target = units / unit.name
     if target.is_symlink():
         target.unlink()
@@ -307,8 +307,13 @@ else:
 # with it, so nothing a release carries is left off.
 # A unit shipped as `name@.service` runs once per tape, its instance the tape's directory name, so a
 # new tape's instance never stops an older tape's. The one unit it was before is retired.
-followers = sorted(unit.stem + (tape.name if unit.stem.endswith('@') else '')
-                   for unit in (release / 'systemd').glob('*.service') if unit.stem != 'semarb-capture')
+# A service with a timer of its name runs when its timer says (the ops store's checkpoints), so the
+# timer follows the tape and the service is not started with the others.
+timed = {timer.stem for timer in (release / 'systemd').glob('*.timer')}
+followers = sorted([unit.stem + (tape.name if unit.stem.endswith('@') else '')
+                    for unit in (release / 'systemd').glob('*.service')
+                    if unit.stem != 'semarb-capture' and unit.stem not in timed]
+                   + [timer.name for timer in (release / 'systemd').glob('*.timer')])
 for unit in (release / 'systemd').glob('*@.service'):
     former = units / unit.name.replace('@.service', '.service')
     if former.exists():
@@ -355,7 +360,7 @@ if staged.is_symlink():
     staged.unlink()
 staged.symlink_to(release)
 os.replace(staged, current)
-for unit in sorted((release / 'systemd').glob('*.service')):
+for unit in sorted([*(release / 'systemd').glob('*.service'), *(release / 'systemd').glob('*.timer')]):
     target = units / unit.name
     if target.is_symlink():
         target.unlink()
@@ -375,8 +380,11 @@ if not stated:
     raise SystemExit('capture did not state its tape after the upgrade: ' + sh('tail', '-n', '15', str(root / 'capture.err'), check=False)[-1200:])
 if stated[0] != before[-1]:
     raise SystemExit(f'the tape states another first envelope: {stated[0]} after {before[-1]}')
-followers = sorted(unit.stem + (Path(tape).name if unit.stem.endswith('@') else '')
-                   for unit in (release / 'systemd').glob('*.service') if unit.stem != 'semarb-capture')
+timed = {timer.stem for timer in (release / 'systemd').glob('*.timer')}
+followers = sorted([unit.stem + (Path(tape).name if unit.stem.endswith('@') else '')
+                    for unit in (release / 'systemd').glob('*.service')
+                    if unit.stem != 'semarb-capture' and unit.stem not in timed]
+                   + [timer.name for timer in (release / 'systemd').glob('*.timer')])
 for unit in (release / 'systemd').glob('*@.service'):
     former = units / unit.name.replace('@.service', '.service')
     if former.exists():

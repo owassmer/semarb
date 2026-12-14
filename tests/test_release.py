@@ -94,20 +94,26 @@ def test_the_desk_follows_the_ring_by_its_path_not_by_captures_bus_argument():
     assert "'SEMARB_RING': ring," in release.START and "'SEMARB_BUS': bus," in release.START
 
 
-def test_capture_keeps_its_ops_store_at_the_checkpoint_spacing_the_host_states():
-    """The host file states how many receipts apart a checkpoint is written; the start script
-    states it in capture's environment, a later upgrade keeps it there, and the unit hands it
-    to the launcher, which hands it to capture."""
+def test_capture_keeps_its_ops_store_and_a_oneshot_checkpoints_it_at_the_spacing_the_host_states():
+    """The host file states how many receipts apart a full checkpoint is and how many apart a
+    carried one. Capture keeps the store with carried checkpoints alone (`--ops-carry`), and the
+    checkpoint oneshot, run by its timer, builds the full ones at the host's spacing from the
+    store. Both are stated in capture's environment by the start script, and an upgrade keeps them."""
     import json
 
     repo = Path(__file__).resolve().parent.parent
     host = json.loads((repo / "deploy/hosts/ashburn.json").read_text())
     assert host["ops"]["receipts"] > 0 and host["ops"]["states"]
     unit = (repo / "deploy/systemd/semarb-capture.service").read_text()
-    assert "--ops ${SEMARB_OPS}" in unit
+    oneshot = (repo / "deploy/systemd/semarb-checkpoint.service").read_text().splitlines()
+    timer = (repo / "deploy/systemd/semarb-checkpoint.timer").read_text().splitlines()
+    assert "--ops ${SEMARB_OPS}" not in unit
+    assert "ExecStart=/opt/semarb/current/capture checkpoint ${SEMARB_TAPE} --ops ${SEMARB_OPS}" in oneshot
+    assert "Type=oneshot" in oneshot and "OOMScoreAdjust=1000" in oneshot and "MemoryMax=25%" in oneshot
+    assert "OnUnitInactiveSec=1min" in timer and "WantedBy=timers.target" in timer
     assert "'SEMARB_OPS': host['ops']['receipts']," in release.START
     assert "env['SEMARB_OPS'] = str(host['ops']['receipts'])" in release.UPGRADE
-    assert "'--ops', str(host['ops']['receipts'])" in release.START
+    assert "'--ops', str(host['ops']['receipts'])" not in release.START
     assert host["ops"]["carry"] > 0 and "--ops-carry ${SEMARB_OPS_CARRY}" in unit
     assert "'SEMARB_OPS_CARRY': host['ops']['carry']," in release.START
     assert "env['SEMARB_OPS_CARRY'] = str(host['ops']['carry'])" in release.UPGRADE
