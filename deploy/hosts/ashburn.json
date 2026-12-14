@@ -21,14 +21,32 @@
     "blobs": "gs://semarb-desk-1211-tapes/ashburn/blobs"
   },
   "binaries": [
-    {"name": "capture", "package": "capture"},
-    {"name": "order_send", "package": "capture"},
-    {"name": "order_audit", "package": "capture"},
-    {"name": "desk", "package": "desk"}
+    {
+      "name": "capture",
+      "package": "capture"
+    },
+    {
+      "name": "order_send",
+      "package": "capture"
+    },
+    {
+      "name": "order_audit",
+      "package": "capture"
+    },
+    {
+      "name": "desk",
+      "package": "desk"
+    },
+    {
+      "name": "quotes",
+      "package": "desk",
+      "example": true
+    }
   ],
   "files": {
     "start_capture.py": "deploy/start_capture.py",
-    "recorder.py": ".agents/tools/recorder.py"
+    "recorder.py": ".agents/tools/recorder.py",
+    "first_contact.sh": "deploy/first_contact.sh"
   },
   "trees": {
     "rows/sources": "rows/sources",

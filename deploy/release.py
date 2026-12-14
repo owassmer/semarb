@@ -298,12 +298,14 @@ else:
     # Every later start names this tape by its first envelope.
     mandate_path.write_text(json.dumps(dict(mandate, tape=str(tape), tape_sha256=first), sort_keys=True))
     (config / 'capture.env').write_text(environment(f'--mandate {mandate_path} --mandate-sha256 {sha256(mandate_path)}'))
-sh('systemctl', 'enable', 'semarb-capture', 'semarb-recorder', 'semarb-order-audit')
-sh('systemctl', 'restart', 'semarb-recorder', 'semarb-order-audit')
+# Every other unit the release ships follows the tape capture records: it is enabled and (re)started
+# with it, so nothing a release carries is left off.
+followers = sorted(unit.stem for unit in (release / 'systemd').glob('*.service') if unit.stem != 'semarb-capture')
+sh('systemctl', 'enable', 'semarb-capture', *followers)
+sh('systemctl', 'restart', *followers)
 print(json.dumps({'tape': str(tape), 'first_envelope': first, 'bus': bus, 'word': word, 'refusal': refusal,
                   'memory_ceiling': ceiling if others else None,
-                  'capture': active('semarb-capture'), 'recorder': active('semarb-recorder'),
-                  'order_audit': active('semarb-order-audit')}))
+                  'units': {unit: active(unit) for unit in ['semarb-capture', *followers]}}))
 """
 
 # Runs on the desk as root: the tape capture records moves to another staged release.
@@ -357,11 +359,12 @@ if not stated:
     raise SystemExit('capture did not state its tape after the upgrade: ' + sh('tail', '-n', '15', str(root / 'capture.err'), check=False)[-1200:])
 if stated[0] != before[-1]:
     raise SystemExit(f'the tape states another first envelope: {stated[0]} after {before[-1]}')
-sh('systemctl', 'restart', 'semarb-recorder', 'semarb-order-audit')
+followers = sorted(unit.stem for unit in (release / 'systemd').glob('*.service') if unit.stem != 'semarb-capture')
+sh('systemctl', 'enable', 'semarb-capture', *followers)
+sh('systemctl', 'restart', *followers)
 print(json.dumps({'tape': tape, 'release': sha, 'first_envelope': stated[0],
-                  'capture': sh('systemctl', 'is-active', 'semarb-capture', check=False).strip(),
-                  'recorder': sh('systemctl', 'is-active', 'semarb-recorder', check=False).strip(),
-                  'order_audit': sh('systemctl', 'is-active', 'semarb-order-audit', check=False).strip()}))
+                  'units': {unit: sh('systemctl', 'is-active', unit, check=False).strip()
+                            for unit in ['semarb-capture', *followers]}}))
 """
 
 # Runs on the desk as root: what each capture is doing and what the new tape holds.
@@ -381,7 +384,6 @@ if env.exists():
     tape = dict(line.split('=', 1) for line in env.read_text().splitlines())['SEMARB_TAPE']
     out['tape'] = tape
     out['tape_bytes'] = int(sh('du', '-sb', tape).split()[0])
-    out['count'] = sh(str(Path(host['desk']['current']) / 'desk'), 'count', tape)[-1500:]
 out['cpu_pressure'] = Path('/proc/pressure/cpu').read_text().splitlines()[0]
 out['disk'] = sh('df', '-h', host['desk']['root']).splitlines()[-1]
 print(json.dumps(out, indent=1))
@@ -404,6 +406,10 @@ state = sh('systemctl', 'is-active', unit)
 if state == 'active':
     raise SystemExit(f'{unit} did not stop on its stop file')
 sh('systemctl', 'disable', unit)
+# A unit with no [Install] section is started at boot only by a wants link made by hand.
+wanted = Path(host['desk']['units']) / 'multi-user.target.wants' / (unit if unit.endswith('.service') else f'{unit}.service')
+if wanted.is_symlink():
+    wanted.unlink()
 ceiling = Path(host['desk']['units']) / 'semarb-capture.service.d' / 'beside.conf'
 ceiling.write_text('')
 sh('systemctl', 'daemon-reload')
@@ -418,10 +424,13 @@ def stage(host, sha: str) -> dict:
         raise SystemExit(f'no passing release-gate verdict for {sha}')
     # Every binary is queued before any is waited for, so the runner builds them one after
     # another instead of taking other work between them.
+    def build(binary):
+        return ['build', binary['name'], sha, '-p', binary['package'], '--priority', '0',
+                *(['--example'] if binary.get('example') else [])]
     for binary in host['binaries']:
-        ci('build', binary['name'], sha, '-p', binary['package'], '--priority', '0', '--detach')
+        ci(*build(binary), '--detach')
     for binary in host['binaries']:
-        ci('build', binary['name'], sha, '-p', binary['package'], '--priority', '0')
+        ci(*build(binary))
     # The gate writes the manifest with this file's own definition of it.
     assemble = inspect.getsource(manifest) + ASSEMBLE
     assembled = json.loads(on_gate(host, assemble, json.dumps(host), sha))
