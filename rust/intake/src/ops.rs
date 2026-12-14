@@ -16,10 +16,10 @@
 //! A checkpoint is the publisher's snapshot at a receipt ([`Publisher::snapshot`], or as a
 //! follower writes it, [`crate::bus::snapshot_of`]) with both streams' chains at that receipt.
 //! Taking one closes both streams' segments, synced, so a checkpoint names only records on disk
-//! and the next record begins a segment; only the newest checkpoint is kept. [`Writer`] is the
-//! follower that keeps a store for a publisher on another thread: it holds a replica of the
-//! publisher's state, stores each step it is handed, and writes checkpoints from its replica, so
-//! the publisher's thread never encodes the state.
+//! and the next record begins a segment; only the newest checkpoint is kept. A checkpoint is
+//! sealed by the store's writer ([`Store::seal`]) and written by [`Checkpointer`], the follower
+//! that holds a replica of the publisher's state on a thread of its own, so neither the publisher
+//! nor the store's writer encodes the state or waits while it is encoded.
 //!
 //! A store states the forms of everything it holds ([`forms`]) in its `forms` file, written
 //! when the store is made. A reader of another build reads a store whose forms its own read
@@ -787,12 +787,11 @@ impl Store {
         Ok(())
     }
 
-    /// Write a checkpoint at the last stored receipt: `snapshot` is the publisher's snapshot
-    /// there, `chain` its chain through it. Both streams' segments end first, synced, so a
-    /// checkpoint never names a record that is not on disk and the next record begins a segment.
-    /// The checkpoint is written whole or not at all (written aside, synced, renamed); once it is
-    /// in place the older ones are removed, since a restart reads only the newest.
-    pub fn checkpoint(&mut self, chain: &[u8; 32], snapshot: &[u8]) -> io::Result<()> {
+    /// Seal a checkpoint at the last stored receipt, `chain` the publisher's chain through it:
+    /// both streams' segments end, synced, so the checkpoint names no record that is not on disk
+    /// and the next record begins a segment. The checkpoint is written by [`Sealed::write`], with
+    /// the snapshot, on whatever thread holds the state; the store goes on storing meanwhile.
+    pub fn seal(&mut self, chain: &[u8; 32]) -> io::Result<Sealed> {
         let Some(cut) = self.next.checked_sub(1) else {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "a checkpoint before any stored receipt"));
         };
@@ -800,33 +799,21 @@ impl Store {
         if let Some(market) = &mut self.market {
             market.close()?;
         }
-        let mark = Mark {
-            cut,
-            chain: *chain,
-            ledger: self.ledger.chain,
-            market: self.market.as_ref().map(|m| m.chain),
-        };
-        let mut bytes = Vec::new();
-        mark.encode(&mut bytes);
-        let name = format!("checkpoint_{cut:020}.snap");
-        let writing = self.dir.join(WRITING);
-        fs::create_dir_all(&writing)?;
-        let tmp = writing.join(&name);
-        {
-            let mut file = fs::File::create(&tmp)?;
-            io::Write::write_all(&mut file, &bytes)?;
-            io::Write::write_all(&mut file, snapshot)?;
-            file.sync_all()?;
-        }
-        let path = self.dir.join(name);
-        fs::rename(&tmp, &path)?;
-        sync_parent_dir(&path)?;
-        for (older, older_path) in checkpoints(&self.dir)? {
-            if older < cut {
-                fs::remove_file(&older_path)?;
-            }
-        }
-        sync_parent_dir(&path)
+        Ok(Sealed {
+            dir: self.dir.clone(),
+            mark: Mark {
+                cut,
+                chain: *chain,
+                ledger: self.ledger.chain,
+                market: self.market.as_ref().map(|m| m.chain),
+            },
+        })
+    }
+
+    /// [`Self::seal`] and [`Sealed::write`] at once: a checkpoint at the last stored receipt with
+    /// `snapshot`, the publisher's snapshot there.
+    pub fn checkpoint(&mut self, chain: &[u8; 32], snapshot: &[u8]) -> io::Result<()> {
+        self.seal(chain)?.write(snapshot)
     }
 
     /// Flush both streams' open segments to the operating system.
@@ -839,64 +826,96 @@ impl Store {
     }
 }
 
-/// The follower that keeps a publisher's store: it holds a replica of the publisher's state,
-/// applies each step it is handed and stores it, and writes each checkpoint from its replica with
-/// the fold's carried state at the same receipt ([`crate::Fold::carried_with`]). The publisher's
-/// thread hands over the step and its count and, at a checkpoint, about a megabyte of carried
-/// state; the view, nearly all of a checkpoint, is encoded here.
-pub struct Writer {
-    store: Store,
+/// A checkpoint sealed in its store ([`Store::seal`]) and not yet written: the receipt it is at
+/// and the chains there, waiting for the snapshot.
+pub struct Sealed {
+    dir: PathBuf,
+    mark: Mark,
+}
+
+impl Sealed {
+    /// The receipt the checkpoint is at.
+    pub fn cut(&self) -> u64 {
+        self.mark.cut
+    }
+
+    /// Write the checkpoint with `snapshot`, the publisher's snapshot at its receipt: whole or not
+    /// at all (written aside, synced, renamed). Once it is in place the older ones are removed,
+    /// since a restart reads only the newest.
+    pub fn write(self, snapshot: &[u8]) -> io::Result<()> {
+        let Sealed { dir, mark } = self;
+        let mut bytes = Vec::new();
+        mark.encode(&mut bytes);
+        let name = format!("checkpoint_{:020}.snap", mark.cut);
+        let writing = dir.join(WRITING);
+        fs::create_dir_all(&writing)?;
+        let tmp = writing.join(&name);
+        {
+            let mut file = fs::File::create(&tmp)?;
+            io::Write::write_all(&mut file, &bytes)?;
+            io::Write::write_all(&mut file, snapshot)?;
+            file.sync_all()?;
+        }
+        let path = dir.join(name);
+        fs::rename(&tmp, &path)?;
+        sync_parent_dir(&path)?;
+        for (older, older_path) in checkpoints(&dir)? {
+            if older < mark.cut {
+                fs::remove_file(&older_path)?;
+            }
+        }
+        sync_parent_dir(&path)
+    }
+}
+
+/// The follower that writes a publisher's checkpoints: it holds a replica of the publisher's
+/// state, applies each published step, and writes each sealed checkpoint from its replica with
+/// the fold's carried state at the same receipt ([`crate::Fold::carried_with`]). The store's
+/// writer seals; this encodes the view, nearly all of a checkpoint, so neither the publisher nor
+/// the store waits for it.
+pub struct Checkpointer {
     replica: Replica,
-    /// The publisher's chain through the last step stored.
+    /// The publisher's chain through the last step applied.
     chain: [u8; 32],
 }
 
-impl Writer {
-    /// Keep `store` for a publisher whose state is `replica`'s and whose chain through the last
-    /// receipt `replica` holds is `chain`. The store must end where the replica does.
-    pub fn new(store: Store, replica: Replica, chain: [u8; 32]) -> Result<Writer, String> {
-        if store.next() != replica.next() {
-            return Err(format!(
-                "the store ends at {} and the publisher's state at {}",
-                store.next(),
-                replica.next()
-            ));
-        }
-        Ok(Writer { store, replica, chain })
+impl Checkpointer {
+    /// Follow a publisher whose state is `replica`'s and whose chain through the last receipt
+    /// `replica` holds is `chain`.
+    pub fn new(replica: Replica, chain: [u8; 32]) -> Checkpointer {
+        Checkpointer { replica, chain }
     }
 
-    /// Apply and store the next published step, with the publishing fold's count after it.
-    pub fn step(&mut self, published: &Published, count: Counted) -> Result<(), String> {
+    /// One past the last step applied.
+    pub fn next(&self) -> u64 {
+        self.replica.next()
+    }
+
+    /// Apply the next published step.
+    pub fn step(&mut self, published: &Published) -> Result<(), String> {
         let cut = published.step.transition.cut;
         self.replica
             .apply(&published.step)
-            .map_err(|diverged| format!("the store's replica at {cut}: {diverged:?}"))?;
-        self.store.append(published, count).map_err(|err| format!("store step {cut}: {err}"))?;
+            .map_err(|diverged| format!("the checkpoints' replica at {cut}: {diverged:?}"))?;
         self.chain = published.chain;
         Ok(())
     }
 
-    /// Write a checkpoint at receipt `cut`, the last step handed over, with the publishing fold's
-    /// carried state there.
-    pub fn checkpoint(&mut self, cut: u64, carried: &[u8]) -> Result<(), String> {
+    /// Write `sealed`, which must be at the last step applied, with the publishing fold's carried
+    /// state there.
+    pub fn checkpoint(&mut self, sealed: Sealed, carried: &[u8]) -> Result<(), String> {
+        let cut = sealed.cut();
         if self.replica.next() != cut + 1 {
             return Err(format!(
-                "a checkpoint at {cut} asked of a store whose last step is {}",
+                "a checkpoint at {cut} sealed where the replica's last step is {}",
                 self.replica.next().wrapping_sub(1)
             ));
         }
+        if sealed.mark.chain != self.chain {
+            return Err(format!("a checkpoint at {cut} sealed on another chain than the replica's"));
+        }
         let snapshot = snapshot_of(cut + 1, &self.chain, self.replica.view(), carried);
-        self.store
-            .checkpoint(&self.chain, &snapshot)
-            .map_err(|err| format!("checkpoint at {cut}: {err}"))
-    }
-
-    pub fn flush(&mut self) -> io::Result<()> {
-        self.store.flush()
-    }
-
-    pub fn store(&self) -> &Store {
-        &self.store
+        sealed.write(&snapshot).map_err(|err| format!("checkpoint at {cut}: {err}"))
     }
 }
 

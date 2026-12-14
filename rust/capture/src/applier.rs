@@ -12,11 +12,12 @@
 //!
 //! With an ops store ([`Ops`], [`intake::ops`]) the fold starts from the store's newest checkpoint
 //! instead, and reads the tape only from where the store leaves off. Every step the fold
-//! publishes is handed, with the fold's count after it, to the store's own thread, which stores
-//! it and keeps a replica of the state; every [`Ops::checkpoint_every`] receipts, and at the
-//! run's end, the session stage hands over its session with a receipt and the store's thread
-//! writes a checkpoint there from its replica. The fold's thread encodes only the fold's carried
-//! state, about a megabyte, never the view.
+//! publishes is handed, with the fold's count after it, to the store's thread, which stores it
+//! and passes it to the checkpoints' thread, which keeps a replica of the state. Every
+//! [`Ops::checkpoint_every`] receipts, and at the run's end, the session stage hands over its
+//! session with a receipt; the store's thread seals a checkpoint there, and the checkpoints'
+//! thread encodes it from its replica. The fold's thread encodes only the fold's carried state,
+//! about a megabyte, and the store's thread never waits while the view is encoded.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::num::NonZeroU64;
@@ -27,7 +28,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use intake::bus::{Published, Publisher, Replica};
-use intake::ops::{self, Counted, Store};
+use intake::ops::{self, Checkpointer, Counted, Sealed, Store};
 use intake::predecode::{Pending, Pool};
 use intake::{Fold, Session, Sessioned};
 use tape::blob::BlobStore;
@@ -114,6 +115,13 @@ enum ToStore {
     /// A checkpoint at the receipt of the step handed over last, with the fold's carried state
     /// there.
     Checkpoint { cut: u64, carried: Vec<u8> },
+}
+
+/// What the store's thread hands the checkpoints' thread, in the fold's order.
+enum ToCheckpoints {
+    Step(Arc<Published>),
+    /// A checkpoint sealed at the step handed over last, with the fold's carried state there.
+    Checkpoint(Sealed, Vec<u8>),
 }
 
 /// The fold has ended: its state will not advance and cannot be read.
@@ -310,7 +318,7 @@ fn restored(
     ops: &Ops,
     blobs: &BlobStore,
     first: u64,
-) -> Result<(Publisher, ops::Writer, Option<Restart>), String> {
+) -> Result<(Publisher, Store, Checkpointer, Option<Restart>), String> {
     let fresh = || Publisher::new(Fold::with_blob_store(blobs.clone()));
     println!(
         "capture: ops store {} in forms {}",
@@ -350,47 +358,91 @@ fn restored(
     };
     let store = Store::open_at(dir, &ops.build, true, publisher.taken())
         .map_err(|err| format!("open the ops store: {err}"))?;
+    if store.next() != publisher.taken() {
+        return Err(format!(
+            "the ops store ends at {} and the fold at {}",
+            store.next(),
+            publisher.taken()
+        ));
+    }
     let replica = Replica::of(publisher.view().clone(), Some(blobs.clone()), publisher.taken());
-    let keeper = ops::Writer::new(store, replica, publisher.chain())?;
-    Ok((publisher, keeper, restart))
+    let checkpointer = Checkpointer::new(replica, publisher.chain());
+    Ok((publisher, store, checkpointer, restart))
 }
 
-/// The store's thread: store every step in order and write each checkpoint asked for. A store
-/// that cannot go on says why and stops; the fold goes on without it.
-fn keep(mut keeper: ops::Writer, steps: mpsc::Receiver<ToStore>, progress: Progress) {
+/// The store's thread: store every step in order, pass it to the checkpoints' thread, and seal
+/// each checkpoint asked for. A store that cannot go on says why and stops; the fold goes on
+/// without it.
+fn keep(
+    mut store: Store,
+    steps: mpsc::Receiver<ToStore>,
+    checkpoints: mpsc::Sender<ToCheckpoints>,
+    progress: Progress,
+) {
+    let mut chain = None;
     for message in steps {
         let kept = match message {
             ToStore::Step(published, count) => {
-                let stored = keeper.step(&published, count);
-                progress.stored.store(keeper.store().next(), Ordering::Release);
+                let stored = store
+                    .append(&published, count)
+                    .map_err(|err| format!("store step {}: {err}", published.step.cut()));
+                progress.stored.store(store.next(), Ordering::Release);
+                chain = Some(published.chain);
+                // A checkpoints' thread that has stopped has said why.
+                let _ = checkpoints.send(ToCheckpoints::Step(published));
                 stored
             }
-            ToStore::Checkpoint { cut, carried } => {
+            ToStore::Checkpoint { cut, carried } => match chain {
+                Some(chain) => match store.seal(&chain) {
+                    Ok(sealed) if sealed.cut() == cut => {
+                        let _ = checkpoints.send(ToCheckpoints::Checkpoint(sealed, carried));
+                        Ok(())
+                    }
+                    Ok(sealed) => Err(format!("a checkpoint asked at {cut} sealed at {}", sealed.cut())),
+                    Err(err) => Err(format!("seal a checkpoint at {cut}: {err}")),
+                },
+                None => Err(format!("a checkpoint asked at {cut} before any step was stored")),
+            },
+        };
+        if let Err(why) = kept {
+            eprintln!("capture: the ops store {} stops here: {why}", store.dir().display());
+            progress.checkpointing.store(false, Ordering::Release);
+            return;
+        }
+    }
+    if let Err(err) = store.flush() {
+        eprintln!("capture: the ops store {} did not flush: {err}", store.dir().display());
+    }
+}
+
+/// The checkpoints' thread: apply every step to the replica and write each sealed checkpoint
+/// from it. One that cannot go on says why and stops; the store goes on without checkpoints.
+fn checkpoint(
+    mut checkpointer: Checkpointer,
+    steps: mpsc::Receiver<ToCheckpoints>,
+    checkpointing: Arc<AtomicBool>,
+) {
+    for message in steps {
+        let done = match message {
+            ToCheckpoints::Step(published) => checkpointer.step(&published),
+            ToCheckpoints::Checkpoint(sealed, carried) => {
+                let cut = sealed.cut();
                 let started = std::time::Instant::now();
-                let written = keeper.checkpoint(cut, &carried);
+                let written = checkpointer.checkpoint(sealed, &carried);
                 if written.is_ok() {
                     println!(
                         "capture: ops store checkpoint at {cut} written in {} ms",
                         started.elapsed().as_millis()
                     );
                 }
-                progress.checkpointing.store(false, Ordering::Release);
+                checkpointing.store(false, Ordering::Release);
                 written
             }
         };
-        if let Err(why) = kept {
-            eprintln!(
-                "capture: the ops store {} stops here: {why}",
-                keeper.store().dir().display()
-            );
+        if let Err(why) = done {
+            eprintln!("capture: the ops store's checkpoints stop here: {why}");
             return;
         }
-    }
-    if let Err(err) = keeper.flush() {
-        eprintln!(
-            "capture: the ops store {} did not flush: {err}",
-            keeper.store().dir().display()
-        );
     }
 }
 
@@ -408,23 +460,30 @@ pub fn spawn(
     let blobs = writer.blob_store();
     let (mut publisher, store, restart, progress) = match ops {
         Some(ops) => {
-            let (publisher, keeper, restart) = restored(&writer.dir(), ops, &blobs, tap.first().0)?;
+            let (publisher, store, checkpointer, restart) =
+                restored(&writer.dir(), ops, &blobs, tap.first().0)?;
             let (steps, taken) = mpsc::channel();
+            let (to_checkpoints, checkpoint_steps) = mpsc::channel();
             let progress = Progress {
                 stored: Arc::new(AtomicU64::new(publisher.taken())),
                 checkpointing: Arc::new(AtomicBool::new(false)),
             };
             let shared = progress.clone();
-            let thread = thread::Builder::new()
+            let keeping = thread::Builder::new()
                 .name("ops".to_owned())
-                .spawn(move || keep(keeper, taken, shared))
+                .spawn(move || keep(store, taken, to_checkpoints, shared))
                 .map_err(|err| format!("spawn the ops store: {err}"))?;
+            let flag = Arc::clone(&progress.checkpointing);
+            let checkpointing = thread::Builder::new()
+                .name("ops-checkpoints".to_owned())
+                .spawn(move || checkpoint(checkpointer, checkpoint_steps, flag))
+                .map_err(|err| format!("spawn the ops store's checkpoints: {err}"))?;
             let marks = Marks {
                 every: ops.checkpoint_every.get(),
                 since: 0,
                 writing: Arc::clone(&progress.checkpointing),
             };
-            (publisher, Some((steps, marks, thread)), restart, Some(progress))
+            (publisher, Some((steps, marks, [keeping, checkpointing])), restart, Some(progress))
         }
         None => (Publisher::new(Fold::with_blob_store(blobs)), None, None, None),
     };
@@ -450,19 +509,19 @@ pub fn spawn(
                 registry: latency,
                 series: BTreeMap::new(),
             };
-            let (steps, marks, store) = match store {
-                Some((steps, marks, thread)) => (Some(steps), Some(marks), Some(thread)),
+            let (steps, marks, threads) = match store {
+                Some((steps, marks, threads)) => (Some(steps), Some(marks), Some(threads)),
                 None => (None, None, None),
             };
             if let Err(reason) = follow(&mut publisher, &writer, tap, &asked, lag, &undecoded, steps, marks) {
                 eprintln!("capture: applier: {reason}");
                 stop.trigger("applier_failed");
             }
-            // The store has every step the fold published once its thread ends; its last
+            // The store has every step the fold published once its threads end; its last
             // checkpoint, at the run's end, is written before the fold is.
-            if let Some(store) = store {
-                if store.join().is_err() {
-                    eprintln!("capture: the ops store's thread panicked");
+            for thread in threads.into_iter().flatten() {
+                if thread.join().is_err() {
+                    eprintln!("capture: an ops store thread panicked");
                 }
             }
             // Reads still waiting are dropped with `asked`: their callers see `Ended`.

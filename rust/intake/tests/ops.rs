@@ -10,13 +10,13 @@
 //! fold writes four stores, each a different stop: a stop at the end of the first run (the store
 //! holds the tape through it, as after every stop), a crash inside the second run with
 //! checkpoints only in the first, a crash inside the second run after a checkpoint within it, and
-//! a crash at the second run's last receipt with the fold level with the tape, kept by
-//! [`Writer`] as capture keeps it.
+//! a crash at the second run's last receipt with the fold level with the tape, its checkpoints
+//! written by a [`Checkpointer`] from its own replica as capture writes them.
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use intake::bus::{Publisher, Replica, Step};
-use intake::ops::{restore, store_dir, Counted, LedgerReader, MarketReader, Store, Writer};
+use intake::ops::{restore, store_dir, Checkpointer, Counted, LedgerReader, MarketReader, Store};
 use intake::Fold;
 use tape::record::{Envelope, Record};
 use tape::store::TapeReader;
@@ -189,14 +189,10 @@ fn a_publisher_restarted_from_the_store_publishes_what_one_that_never_stopped_do
         (Store::open(&crashed, &BUILD, true).expect("store"), crash, vec![800, 1_800]),
         (Store::open(&crashed_after, &BUILD, true).expect("store"), crash, vec![800, in_run_checkpoint]),
     ];
-    // The whole tape's store is kept as capture keeps it: by a follower with its own replica,
-    // handed each step and, at a checkpoint, the fold's carried state.
-    let mut writer = Writer::new(
-        Store::open(&full, &BUILD, true).expect("store"),
-        Replica::new(None),
-        [0; 32],
-    )
-    .expect("a writer at the tape's start");
+    // The whole tape's store is kept as capture keeps it: the store seals each checkpoint, and a
+    // follower with its own replica, handed each step and the fold's carried state, writes it.
+    let mut follower_store = Store::open(&full, &BUILD, true).expect("store");
+    let mut checkpointer = Checkpointer::new(Replica::new(None), [0; 32]);
     let follower_checkpoints = [800, FIRST_RUN + 50];
 
     let mut publisher = Publisher::new(Fold::new());
@@ -218,12 +214,14 @@ fn a_publisher_restarted_from_the_store_publishes_what_one_that_never_stopped_do
             }
         }
         if position + 1 < total {
-            writer.step(&published, count()).expect("the writer stores the step");
+            follower_store.append(&published, count()).expect("store the step");
+            checkpointer.step(&published).expect("the follower applies the step");
         }
         if follower_checkpoints.contains(&position) {
             let mut carried = Vec::new();
             publisher.fold().carried(&mut carried).expect("the fold holds its session");
-            writer.checkpoint(env.seq.0, &carried).expect("the writer's checkpoint");
+            let sealed = follower_store.seal(&published.chain).expect("seal the checkpoint");
+            checkpointer.checkpoint(sealed, &carried).expect("the follower's checkpoint");
             // Written from the follower's replica, it is the publisher's own snapshot.
             let file = fs::read(store_dir(&full, &BUILD).join(format!("checkpoint_{:020}.snap", env.seq.0)))
                 .expect("the checkpoint is in the store");
@@ -240,9 +238,9 @@ fn a_publisher_restarted_from_the_store_publishes_what_one_that_never_stopped_do
     for (store, _, _) in &mut stores {
         store.flush().expect("flush");
     }
-    writer.flush().expect("flush");
+    follower_store.flush().expect("flush");
     drop(stores);
-    drop(writer);
+    drop(follower_store);
     // Only the newest checkpoint is kept.
     let kept: Vec<String> = fs::read_dir(store_dir(&full, &BUILD))
         .expect("store dir")
