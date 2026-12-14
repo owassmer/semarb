@@ -98,8 +98,9 @@ impl Trainer {
     ) -> Result<Self, String> {
         architecture.check()?;
         let processor = Processor::load(reader).map_err(|e| e.to_string())?;
-        let lineage = Lineage::new(reader, &processor, architecture)?;
-        let net = World::new(Reader::load(reader, device.clone())?, &device, architecture).train();
+        let (weights, initial) = Reader::open(reader, device.clone())?;
+        let lineage = Lineage::new(reader, &processor, architecture, initial)?;
+        let net = World::new(weights, &device, architecture).train();
         Ok(Self {
             net,
             opt: AdamConfig::new().init(),

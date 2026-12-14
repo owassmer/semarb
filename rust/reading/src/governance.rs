@@ -16,10 +16,20 @@ pub struct Reader {
 
 impl Reader {
     pub fn load(checkpoint: &Path, device: Device) -> Result<Self, String> {
+        Self::open(checkpoint, device).map(|(reader, _)| reader)
+    }
+
+    /// The reader, and the SHA-256 of the weights file it was loaded from, which the encoder
+    /// computes once on load: the identity a run's lineage records for its initial weights.
+    pub fn open(checkpoint: &Path, device: Device) -> Result<(Self, [u8; 32]), String> {
         let initialized = Encoder::load(checkpoint, device).map_err(|e| e.to_string())?;
-        Ok(Self {
-            encoder: initialized.model,
-        })
+        let digest = *initialized.digest();
+        Ok((
+            Self {
+                encoder: initialized.model,
+            },
+            digest,
+        ))
     }
 
     /// One output per input token, in the original order, on the module's

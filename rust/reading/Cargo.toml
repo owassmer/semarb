@@ -45,6 +45,10 @@ required-features = ["encoder"]
 name = "system_one"
 required-features = ["encoder"]
 
+[[bin]]
+name = "cut_reader"
+required-features = ["encoder"]
+
 [[example]]
 name = "attachment_check"
 required-features = ["encoder"]

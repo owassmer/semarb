@@ -12,7 +12,7 @@
 //! What it computes, for a sequence of n token ids (n at most [`MAX_LEN`]):
 //! - each id's embedding, layer-normalized, times the attention mask (the configuration has no
 //!   absolute positions and no token types);
-//! - twelve layers, each disentangled self-attention (content to content, content to position,
+//! - the layers the configuration states (twelve in GLiNER2.5), each disentangled self-attention (content to content, content to position,
 //!   position to content, with relative positions in 256 log buckets and the position keys and
 //!   queries projected by the content's own key and query maps), a residual and layer norm, then a
 //!   feed-forward of width 3072 with GELU, and a residual and layer norm;
@@ -38,8 +38,6 @@ pub const HIDDEN: usize = 768;
 const HEADS: usize = 12;
 /// The width of one head.
 const HEAD: usize = 64;
-/// Layers.
-const LAYERS: usize = 12;
 /// The feed-forward's width.
 const INTERMEDIATE: usize = 3072;
 /// Relative positions are put in this many log buckets (`position_buckets`).
@@ -470,8 +468,11 @@ fn absent_or(config: &Value, name: &'static str, computed: &Value) -> Result<(),
     }
 }
 
-/// The checkpoint's configuration, held to the architecture computed here; the vocabulary's size.
-fn checked_config(path: &Path) -> Result<usize, EncoderError> {
+/// The checkpoint's configuration, held to the architecture computed here; the vocabulary's size
+/// and the depth it states. The depth is the checkpoint's to state (GLiNER2.5 has twelve layers; a
+/// cut of it for tests has its first few), and `Encoder::load` holds it to the layers the weights
+/// file holds. What names a reader is the digest of its weights, which every run's lineage records.
+fn checked_config(path: &Path) -> Result<(usize, usize), EncoderError> {
     let text = std::fs::read(path).map_err(|e| config_error(path, &e.to_string()))?;
     let config: Value =
         serde_json::from_slice(&text).map_err(|e| config_error(path, &e.to_string()))?;
@@ -481,7 +482,13 @@ fn checked_config(path: &Path) -> Result<usize, EncoderError> {
     held(encoder, "model_type", &Value::from("deberta-v2"), path)?;
     held(encoder, "hidden_size", &Value::from(HIDDEN), path)?;
     held(encoder, "num_attention_heads", &Value::from(HEADS), path)?;
-    held(encoder, "num_hidden_layers", &Value::from(LAYERS), path)?;
+    let depth = field(encoder, "num_hidden_layers", path)?;
+    let depth = match depth.as_u64().map(usize::try_from) {
+        Some(Ok(depth)) if depth > 0 => depth,
+        Some(Ok(_)) | Some(Err(_)) | None => {
+            return Err(config_error(path, "a depth that is not a positive whole number"))
+        }
+    };
     held(
         encoder,
         "intermediate_size",
@@ -534,7 +541,9 @@ fn checked_config(path: &Path) -> Result<usize, EncoderError> {
             "a vocabulary size that is not a whole number",
         ));
     };
-    usize::try_from(vocabulary).map_err(|_| config_error(path, "a vocabulary past this machine"))
+    let vocabulary = usize::try_from(vocabulary)
+        .map_err(|_| config_error(path, "a vocabulary past this machine"))?;
+    Ok((vocabulary, depth))
 }
 
 /// `[out, in]` as the checkpoint holds a linear map's weight, turned to `[in, out]`.
@@ -630,7 +639,7 @@ impl Encoder {
     /// on `device`: the configuration held to this architecture, every tensor of the encoder
     /// read at its stated shape, and the weights named by the SHA-256 of their file.
     pub fn load(directory: &Path, device: Device) -> Result<Encoder, EncoderError> {
-        let vocabulary = checked_config(&directory.join("config.json"))?;
+        let (vocabulary, depth) = checked_config(&directory.join("config.json"))?;
         let weights = directory.join("model.safetensors");
         let digest = file_digest(&weights)?;
         let file = Tensors::open(&weights)?;
@@ -638,8 +647,25 @@ impl Encoder {
             file: &file,
             device: &device,
         };
-        let mut layers = Vec::with_capacity(LAYERS);
-        for index in 0..LAYERS {
+        // The layers the weights hold, counted from the first: the configuration must state
+        // exactly that depth, so neither a config edited over deeper weights nor one stating
+        // layers the file lacks is run.
+        let holds = (0usize..)
+            .take_while(|index| {
+                file.entries().contains_key(&format!(
+                    "encoder.encoder.layer.{index}.attention.self.query_proj.weight"
+                ))
+            })
+            .count();
+        if holds != depth {
+            return Err(EncoderError::Architecture {
+                field: "num_hidden_layers",
+                stated: depth.to_string(),
+                computed: holds.to_string(),
+            });
+        }
+        let mut layers = Vec::with_capacity(depth);
+        for index in 0..depth {
             layers.push(loader.layer(index)?);
         }
         let model = Deberta {

@@ -27,10 +27,12 @@ fn hash_file(p: &Path) -> Result<[u8; 32], String> {
     Ok(hash.finalize().into())
 }
 impl Lineage {
+    /// `initial` is the digest of the reader's weights file, as its loader computed it.
     pub(super) fn new(
         reader: &Path,
         p: &Processor,
         architecture: super::Architecture,
+        initial: [u8; 32],
     ) -> Result<Self, String> {
         Ok(Self {
             architecture,
@@ -38,7 +40,7 @@ impl Lineage {
             steps: 0,
             tokenizer: *p.digest(),
             config: hash_file(&reader.join("config.json"))?,
-            initial: hash_file(&reader.join("model.safetensors"))?,
+            initial,
             prefix: [0; 32],
             prior: None,
         })
