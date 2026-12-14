@@ -280,6 +280,25 @@
       "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): ashburn_20261211T203628Z runs began at seq 1841612443. 1838795 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too."
     },
     {
+      "binary_sha256": "18ef6b2cdc0f7971a7c480a5c7d9f17e6c847e4c8249742b1b5263076356cb0a",
+      "readers": {
+        "coinbase": {
+          "api.coinbase.com/api/v3/brokerage/accounts": "coinbase.accounts",
+          "api.coinbase.com/api/v3/brokerage/cfm/balance_summary": "coinbase.fcm_balance",
+          "api.coinbase.com/api/v3/brokerage/cfm/intraday/current_margin_window": "coinbase.cfm_margin_window",
+          "api.coinbase.com/api/v3/brokerage/cfm/positions": "coinbase.cfm_positions",
+          "api.coinbase.com/api/v3/brokerage/orders/historical/fills": "coinbase.fills",
+          "api.coinbase.com/api/v3/brokerage/transaction_summary": "coinbase.transaction_summary"
+        }
+      },
+      "unread": {
+        "coinbase": {
+          "api.coinbase.com/api/v3/brokerage/products": 28
+        }
+      },
+      "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): tape_20261209T195542Z-handover-check-xm3edcpb runs began at seq 0. 49 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too. 49 of them name their channel by its URL, each bound to the reader today's declarations give that endpoint. 28 frames in 1 channel families no declaration reads are listed under unread."
+    },
+    {
       "binary_sha256": "2e32837ec3c96ebe2de38e941f07d9a8f4a46665fd7946e88ed80f1dcbe1cd67",
       "readers": {
         "capture": {
@@ -794,6 +813,76 @@
         }
       },
       "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): tape-20261213T2305Z runs began at seq 2934698, 9321200. 504435 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too."
+    },
+    {
+      "binary_sha256": "52b4a8be0d4f229fbaf112b27d5f015cc8ec3d39b51d0d9e68fe0d0361d35b29",
+      "readers": {
+        "kalshi": {
+          "external-api.kalshi.com/trade-api/v2/account/limits": "kalshi.account_limits",
+          "external-api.kalshi.com/trade-api/v2/dlp_programs": "kalshi.dlp_programs",
+          "external-api.kalshi.com/trade-api/v2/events": "kalshi.markets_or_events",
+          "external-api.kalshi.com/trade-api/v2/events/fee_changes": "kalshi.event_fee_changes",
+          "external-api.kalshi.com/trade-api/v2/events/multivariate": "kalshi.markets_or_events",
+          "external-api.kalshi.com/trade-api/v2/historical/cutoff": "kalshi.historical_cutoff",
+          "external-api.kalshi.com/trade-api/v2/historical/fills": "kalshi.fills",
+          "external-api.kalshi.com/trade-api/v2/historical/markets": "kalshi.markets_or_events",
+          "external-api.kalshi.com/trade-api/v2/historical/orders": "kalshi.orders",
+          "external-api.kalshi.com/trade-api/v2/historical/positions": "kalshi.archived_positions",
+          "external-api.kalshi.com/trade-api/v2/incentive_programs": "kalshi.incentives",
+          "external-api.kalshi.com/trade-api/v2/incentive_schedules": "kalshi.incentive_schedules",
+          "external-api.kalshi.com/trade-api/v2/markets": "kalshi.markets_or_events",
+          "external-api.kalshi.com/trade-api/v2/multivariate_event_collections": "kalshi.mve_collections",
+          "external-api.kalshi.com/trade-api/v2/portfolio/balance": "kalshi.balance",
+          "external-api.kalshi.com/trade-api/v2/portfolio/credit_history": "kalshi.credit_history",
+          "external-api.kalshi.com/trade-api/v2/portfolio/deposits": "kalshi.deposits",
+          "external-api.kalshi.com/trade-api/v2/portfolio/fills": "kalshi.fills",
+          "external-api.kalshi.com/trade-api/v2/portfolio/order_groups": "kalshi.order_groups",
+          "external-api.kalshi.com/trade-api/v2/portfolio/orders": "kalshi.orders",
+          "external-api.kalshi.com/trade-api/v2/portfolio/positions": "kalshi.positions",
+          "external-api.kalshi.com/trade-api/v2/portfolio/settlements": "kalshi.settlements",
+          "external-api.kalshi.com/trade-api/v2/portfolio/subaccounts/balances": "kalshi.subaccount_balances",
+          "external-api.kalshi.com/trade-api/v2/portfolio/subaccounts/transfers": "kalshi.subaccount_transfers",
+          "external-api.kalshi.com/trade-api/v2/portfolio/withdrawals": "kalshi.withdrawals",
+          "external-api.kalshi.com/trade-api/v2/series": "kalshi.series",
+          "external-api.kalshi.com/trade-api/v2/series/fee_changes": "kalshi.series_fee_changes",
+          "external-api.kalshi.com/trade-api/v2/structured_targets": "kalshi.structured_targets",
+          "kalshi/trade-api/ws/v2": "kalshi.ws"
+        }
+      },
+      "unread": {
+        "kalshi": {
+          "external-api.kalshi.com/trade-api/v2/account/api_usage_level/volume_progress": 8,
+          "external-api.kalshi.com/trade-api/v2/account/endpoint_costs": 8,
+          "external-api.kalshi.com/trade-api/v2/api_keys": 8,
+          "external-api.kalshi.com/trade-api/v2/communications/block-trade-proposals": 8,
+          "external-api.kalshi.com/trade-api/v2/communications/id": 8,
+          "external-api.kalshi.com/trade-api/v2/communications/quotes": 8,
+          "external-api.kalshi.com/trade-api/v2/communications/quotes/stats": 8,
+          "external-api.kalshi.com/trade-api/v2/communications/rfq_batches": 17,
+          "external-api.kalshi.com/trade-api/v2/communications/rfqs": 20,
+          "external-api.kalshi.com/trade-api/v2/concert_cancellation_markets/availability": 8,
+          "external-api.kalshi.com/trade-api/v2/exchange/schedule": 8,
+          "external-api.kalshi.com/trade-api/v2/exchange/status": 8,
+          "external-api.kalshi.com/trade-api/v2/exchange/user_data_timestamp": 8,
+          "external-api.kalshi.com/trade-api/v2/fcm/fills": 8,
+          "external-api.kalshi.com/trade-api/v2/fcm/orders": 8,
+          "external-api.kalshi.com/trade-api/v2/fcm/positions": 8,
+          "external-api.kalshi.com/trade-api/v2/fcm/subtraders": 8,
+          "external-api.kalshi.com/trade-api/v2/fcm/subtraders/event_contract_daily_cap": 8,
+          "external-api.kalshi.com/trade-api/v2/flight_disruption_markets/availability": 8,
+          "external-api.kalshi.com/trade-api/v2/historical/trades": 11,
+          "external-api.kalshi.com/trade-api/v2/markets/trades": 11,
+          "external-api.kalshi.com/trade-api/v2/portfolio/intra_exchange_instance_transfers": 8,
+          "external-api.kalshi.com/trade-api/v2/portfolio/orders/queue_positions": 8,
+          "external-api.kalshi.com/trade-api/v2/portfolio/subaccounts/netting": 8,
+          "external-api.kalshi.com/trade-api/v2/portfolio/summary/total_resting_order_value": 8,
+          "external-api.kalshi.com/trade-api/v2/portfolio/target_balance_allocation": 8,
+          "external-api.kalshi.com/trade-api/v2/search/filters_by_sport": 11,
+          "external-api.kalshi.com/trade-api/v2/search/tags_by_categories": 8,
+          "external-api.kalshi.com/trade-api/v2/weather_point_markets/availability": 8
+        }
+      },
+      "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): tape_20261209T194530Z-handover-check-402_zwsj runs began at seq 0. 628187 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too. 628187 of them name their channel by its URL, each bound to the reader today's declarations give that endpoint. 262 frames in 29 channel families no declaration reads are listed under unread."
     },
     {
       "binary_sha256": "5566ed95c546528dbc7cf8e4634745cd576ca63e5689ee45de2734bffccc39ca",
@@ -3757,6 +3846,111 @@
         }
       },
       "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): ashburn_20261211T203628Z runs began at seq 923123233. 1614886 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too."
+    },
+    {
+      "binary_sha256": "d8c0294e5a764c83034346181583892444038afe73f2b9ad1ff12f3ea77852c4",
+      "readers": {
+        "cloudflare_ntp": {
+          "ntp/v4": "ntp.reply"
+        },
+        "ibkr": {
+          "ibkr/tws-api": "ibkr.tws_message"
+        },
+        "kalshi": {
+          "external-api.kalshi.com/trade-api/v2/account/limits": "kalshi.account_limits",
+          "external-api.kalshi.com/trade-api/v2/dlp_programs": "kalshi.dlp_programs",
+          "external-api.kalshi.com/trade-api/v2/events": "kalshi.markets_or_events",
+          "external-api.kalshi.com/trade-api/v2/events/fee_changes": "kalshi.event_fee_changes",
+          "external-api.kalshi.com/trade-api/v2/events/multivariate": "kalshi.markets_or_events",
+          "external-api.kalshi.com/trade-api/v2/historical/cutoff": "kalshi.historical_cutoff",
+          "external-api.kalshi.com/trade-api/v2/historical/fills": "kalshi.fills",
+          "external-api.kalshi.com/trade-api/v2/historical/markets": "kalshi.markets_or_events",
+          "external-api.kalshi.com/trade-api/v2/historical/orders": "kalshi.orders",
+          "external-api.kalshi.com/trade-api/v2/historical/positions": "kalshi.archived_positions",
+          "external-api.kalshi.com/trade-api/v2/incentive_programs": "kalshi.incentives",
+          "external-api.kalshi.com/trade-api/v2/incentive_schedules": "kalshi.incentive_schedules",
+          "external-api.kalshi.com/trade-api/v2/markets": "kalshi.markets_or_events",
+          "external-api.kalshi.com/trade-api/v2/multivariate_event_collections": "kalshi.mve_collections",
+          "external-api.kalshi.com/trade-api/v2/portfolio/balance": "kalshi.balance",
+          "external-api.kalshi.com/trade-api/v2/portfolio/credit_history": "kalshi.credit_history",
+          "external-api.kalshi.com/trade-api/v2/portfolio/deposits": "kalshi.deposits",
+          "external-api.kalshi.com/trade-api/v2/portfolio/fills": "kalshi.fills",
+          "external-api.kalshi.com/trade-api/v2/portfolio/order_groups": "kalshi.order_groups",
+          "external-api.kalshi.com/trade-api/v2/portfolio/orders": "kalshi.orders",
+          "external-api.kalshi.com/trade-api/v2/portfolio/positions": "kalshi.positions",
+          "external-api.kalshi.com/trade-api/v2/portfolio/settlements": "kalshi.settlements",
+          "external-api.kalshi.com/trade-api/v2/portfolio/subaccounts/balances": "kalshi.subaccount_balances",
+          "external-api.kalshi.com/trade-api/v2/portfolio/subaccounts/transfers": "kalshi.subaccount_transfers",
+          "external-api.kalshi.com/trade-api/v2/portfolio/withdrawals": "kalshi.withdrawals",
+          "external-api.kalshi.com/trade-api/v2/series": "kalshi.series",
+          "external-api.kalshi.com/trade-api/v2/series/fee_changes": "kalshi.series_fee_changes",
+          "external-api.kalshi.com/trade-api/v2/structured_targets": "kalshi.structured_targets",
+          "kalshi/trade-api/ws/v2": "kalshi.ws"
+        },
+        "polymarket-us": {
+          "api.polymarket.us/v1/account/balances": "polymarket-us.balances",
+          "api.polymarket.us/v1/portfolio/activities": "polymarket-us.activities",
+          "api.polymarket.us/v1/portfolio/positions": "polymarket-us.positions",
+          "api.polymarket.us/v2/orders/open": "polymarket-us.orders",
+          "gateway.polymarket.us/v1/events": "polymarket-us.events_or_markets"
+        }
+      },
+      "unread": {
+        "kalshi": {
+          "external-api.kalshi.com/trade-api/v2/account/api_usage_level/volume_progress": 8,
+          "external-api.kalshi.com/trade-api/v2/account/endpoint_costs": 8,
+          "external-api.kalshi.com/trade-api/v2/api_keys": 8,
+          "external-api.kalshi.com/trade-api/v2/communications/block-trade-proposals": 8,
+          "external-api.kalshi.com/trade-api/v2/communications/id": 8,
+          "external-api.kalshi.com/trade-api/v2/communications/quotes": 8,
+          "external-api.kalshi.com/trade-api/v2/communications/quotes/stats": 8,
+          "external-api.kalshi.com/trade-api/v2/communications/rfq_batches": 18,
+          "external-api.kalshi.com/trade-api/v2/communications/rfqs": 22,
+          "external-api.kalshi.com/trade-api/v2/concert_cancellation_markets/availability": 8,
+          "external-api.kalshi.com/trade-api/v2/exchange/schedule": 8,
+          "external-api.kalshi.com/trade-api/v2/exchange/status": 8,
+          "external-api.kalshi.com/trade-api/v2/exchange/user_data_timestamp": 8,
+          "external-api.kalshi.com/trade-api/v2/fcm/fills": 8,
+          "external-api.kalshi.com/trade-api/v2/fcm/orders": 8,
+          "external-api.kalshi.com/trade-api/v2/fcm/positions": 8,
+          "external-api.kalshi.com/trade-api/v2/fcm/subtraders": 8,
+          "external-api.kalshi.com/trade-api/v2/fcm/subtraders/event_contract_daily_cap": 8,
+          "external-api.kalshi.com/trade-api/v2/flight_disruption_markets/availability": 8,
+          "external-api.kalshi.com/trade-api/v2/historical/trades": 11,
+          "external-api.kalshi.com/trade-api/v2/markets/trades": 10,
+          "external-api.kalshi.com/trade-api/v2/portfolio/intra_exchange_instance_transfers": 8,
+          "external-api.kalshi.com/trade-api/v2/portfolio/orders/queue_positions": 8,
+          "external-api.kalshi.com/trade-api/v2/portfolio/orders/{order_id}": 785,
+          "external-api.kalshi.com/trade-api/v2/portfolio/orders/{order_id}/queue_position": 785,
+          "external-api.kalshi.com/trade-api/v2/portfolio/subaccounts/netting": 8,
+          "external-api.kalshi.com/trade-api/v2/portfolio/summary/total_resting_order_value": 8,
+          "external-api.kalshi.com/trade-api/v2/portfolio/target_balance_allocation": 8,
+          "external-api.kalshi.com/trade-api/v2/search/filters_by_sport": 12,
+          "external-api.kalshi.com/trade-api/v2/search/tags_by_categories": 8,
+          "external-api.kalshi.com/trade-api/v2/weather_point_markets/availability": 8
+        },
+        "nws": {
+          "api.weather.gov/alerts": 266,
+          "api.weather.gov/alerts/active": 266,
+          "api.weather.gov/alerts/active/region/{region}": 266,
+          "api.weather.gov/aviation/cwsus/{cwsuId}/cwas": 266,
+          "api.weather.gov/aviation/sigmets": 266,
+          "api.weather.gov/radar/stations": 266,
+          "api.weather.gov/stations": 266,
+          "api.weather.gov/zones": 266,
+          "api.weather.gov/zones/{type}": 266
+        },
+        "polymarket-us": {
+          "api.polymarket.us/v1/markets": 52,
+          "api.polymarket.us/v1/orders/open": 8,
+          "api.polymarket.us/v1/rfqs": 11,
+          "api.polymarket.us/v1/rfqs/quotes": 8,
+          "api.polymarket.us/v1/rfqs/trades": 9,
+          "api.polymarket.us/v1/rfqs/user-id": 8,
+          "gateway.polymarket.us/v1/markets": 11
+        }
+      },
+      "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): tape_20261209T204749Z-yke_r8ac runs began at seq 0. 103127192 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too. 103125188 of them name their channel by its URL, each bound to the reader today's declarations give that endpoint. 4336 frames in 47 channel families no declaration reads are listed under unread."
     },
     {
       "binary_sha256": "db875255429728741429a9f8fb554d0d568852878d7af2cf37e316ebdd4a01ff",
