@@ -6008,6 +6008,15 @@ impl View {
     }
 
     /// What the fold knows of `origin` when it applies one of its market events.
+    /// [`Self::origin_state`] of every origin whose state is not an unnamed origin's.
+    pub fn origin_states(&self) -> BTreeMap<String, crate::market::OriginState> {
+        self.origin_epoch
+            .keys()
+            .chain(self.maintenance_active.keys())
+            .map(|origin| (origin.clone(), self.origin_state(origin)))
+            .collect()
+    }
+
     pub fn origin_state(&self, origin: &str) -> crate::market::OriginState {
         crate::market::OriginState {
             epoch: self.epoch_of(origin),

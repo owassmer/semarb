@@ -25,7 +25,7 @@ pub use source::{
     ConservationObligation, ConservationRequirement, ConservationSubject, OccurrenceSource,
     OrderFeeApplication, OrderFeeInputs, PostingInputs, RetainedSourceDocument,
 };
-pub use market::{Cell, Folded, Ladder, Market, OriginState, PreparedBooks, SocketBook, Top};
+pub use market::{Cell, Folded, Ladder, Lane, Market, OriginState, PreparedBooks, SocketBook, Top};
 pub use transition::{Act, DecisionRef, Op, OrderRequest, Transition};
 pub use state::{
     AccountKey, AccountLedger, AccountTermKey, AcquisitionGapSummary, AcquisitionObligation,

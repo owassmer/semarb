@@ -29,7 +29,8 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-use intake::bus::{Published, Publisher, Replica};
+use intake::bus::{Publication, Published, Publisher, Receipt, Replica};
+use intake::lane::MarketLane;
 use intake::ops::{self, Checkpointer, Counted, Sealed, Store};
 use intake::predecode::{Pending, Pool};
 use intake::{Fold, Session, Sessioned};
@@ -130,6 +131,15 @@ enum ToStore {
     Checkpoint { cut: u64, carried: Vec<u8> },
     /// A carried checkpoint at the receipt of the step handed over last.
     Carried { cut: u64, carried: Vec<u8> },
+}
+
+/// One step the fold made, for the publication thread to publish in the fold's order, with what
+/// the store takes beside it: the fold's count after it, and a checkpoint asked for there.
+struct ToPublish {
+    receipt: Receipt,
+    outcome: intake::FoldOutcome,
+    counted: Option<Counted>,
+    handed: Option<ToStore>,
 }
 
 /// What the store's thread hands the checkpoints' thread, in the fold's order.
@@ -585,18 +595,22 @@ pub fn spawn(
     Ok((handle, ledger))
 }
 
-/// Run every waiting read whose cut the fold has reached, in the order they were asked.
-fn answer(waiting: &mut Vec<Read>, publisher: &Publisher) {
-    if waiting.iter().all(|read| read.through > publisher.taken()) {
+/// Run every waiting read whose cut the fold has reached, in the order they were asked, on the
+/// fold's state with the lane's market lent to it once the lane holds every step the fold took.
+fn answer(waiting: &mut Vec<Read>, publisher: &mut Publisher, lane: &MarketLane) {
+    let taken = publisher.taken();
+    if waiting.iter().all(|read| read.through > taken) {
         return;
     }
-    for read in std::mem::take(waiting) {
-        if read.through <= publisher.taken() {
-            (read.run)(publisher.fold().folded());
-        } else {
-            waiting.push(read);
+    publisher.read_with_market(lane, |folded| {
+        for read in std::mem::take(waiting) {
+            if read.through <= taken {
+                (read.run)(folded);
+            } else {
+                waiting.push(read);
+            }
         }
-    }
+    });
 }
 
 /// When the session stage hands over its session for a checkpoint: a full one at the first
@@ -674,24 +688,32 @@ fn follow(
     store: Option<mpsc::Sender<ToStore>>,
     marks: Option<Marks>,
 ) -> Result<(), String> {
-    let note = |env: &Envelope, step: &intake::bus::Step| {
-        let refused = step.decode_error.as_ref();
+    let note = |env: &Envelope, refused: Option<&codec::DecodeError>| {
         if refused.is_some() || matches!(env.record, Record::Began { .. }) {
             let mut noted = undecoded.lock().expect("undecoded poisoned");
             noted.note(env, refused);
         }
     };
-    // Three stages, each in the sequencer's order where order matters: a pool decodes the
-    // frames that read alone, as many at once as the machine runs (`intake::predecode`); one
-    // thread reads every receipt through the session decoder in sequence (`intake::Session`);
-    // and this thread applies each reading to the one state and publishes its step. Readings
-    // of the state run here, between two receipts, as they did when this thread decoded too.
+    // Five stages, each in the sequencer's order where order matters: a pool decodes the frames
+    // that read alone, as many at once as the machine runs (`intake::predecode`); one thread
+    // reads every receipt through the session decoder in sequence (`intake::Session`); this
+    // thread applies each reading's ledger halves to the one state and hands its step on; one
+    // thread links each step into the chain, writes it to the ring and gives it to the store
+    // (`intake::bus::Publication`); and one applies each published step's market halves to the
+    // one market (`intake::lane`). No book frame is applied on this thread, and no step is
+    // encoded or hashed here. Readings of the state run here, between two receipts, with the
+    // lane's market lent to the state once the lane holds every step this thread took.
     let session = publisher.take_session();
     let pool = Pool::new().map_err(|err| format!("start the decoders: {err}"))?;
     let (staged, readings) = mpsc::sync_channel::<Staged>(pool.width());
     let dir = writer.dir();
     // The fold reads the tape from where it stands: its first record, or where the store left it.
     let from = Seq(publisher.taken());
+    let lane = publisher.hand_market_to_lane();
+    let mut publication = publisher.publication();
+    let to_lane = publication.local();
+    let storing = store.is_some();
+    let (to_publish, publishing) = mpsc::channel::<ToPublish>();
     thread::scope(|scope| {
         let stage = thread::Builder::new()
             .name("session".to_owned())
@@ -702,6 +724,38 @@ fn follow(
                 }
             })
             .map_err(|err| format!("start the session stage: {err}"))?;
+        let applying = &lane;
+        let laning = thread::Builder::new()
+            .name("market-lane".to_owned())
+            .spawn_scoped(scope, move || {
+                while let Ok(published) = to_lane.recv() {
+                    applying.apply(&published.step.transition);
+                }
+                applying.end();
+            })
+            .map_err(|err| format!("start the market lane: {err}"))?;
+        let publish = thread::Builder::new()
+            .name("publish".to_owned())
+            .spawn_scoped(scope, move || -> Result<Publication, String> {
+                for ToPublish { receipt, outcome, counted, handed } in publishing {
+                    let cut = outcome.transition.cut;
+                    let published = publication
+                        .publish(receipt, outcome)
+                        .map_err(|err| format!("publish {cut}: {err}"))?;
+                    // A store whose thread has stopped has said why; publication goes on.
+                    if let Some(store) = &store {
+                        if let Some(count) = counted {
+                            let _ = store.send(ToStore::Step(Arc::clone(&published), count));
+                        }
+                        if let Some(handed) = handed {
+                            let _ = store.send(handed);
+                        }
+                    }
+                }
+                publication.end_locals();
+                Ok(publication)
+            })
+            .map_err(|err| format!("start the publication: {err}"))?;
         let mut waiting = Vec::new();
         let mut pools = crate::pools::PoolWatch::default();
         let ended = loop {
@@ -712,37 +766,47 @@ fn follow(
                     live,
                     session,
                 }) => {
-                    let step = match publisher.take_sessioned(&env, *sessioned) {
-                        Ok(step) => step,
-                        Err(err) => break Err(format!("publish {:?}: {err}", env.seq)),
+                    let (receipt, outcome) = match publisher.take_sessioned_unpublished(&env, *sessioned) {
+                        Ok(taken) => taken,
+                        Err(err) => break Err(format!("fold {:?}: {err}", env.seq)),
                     };
-                    // A store whose thread has stopped has said why; the fold goes on.
-                    if let Some(store) = &store {
-                        let count = Counted::of(publisher.fold().count(), &step.step.receipt);
-                        let _ = store.send(ToStore::Step(Arc::clone(&step), count));
-                        if let Some((session, handed)) = session {
+                    let counted = storing.then(|| Counted::of(publisher.fold().count(), &receipt));
+                    let handed = match session {
+                        Some((session, handed)) if storing => {
                             let mut carried = Vec::new();
                             match publisher.fold().carried_with(&session, &mut carried) {
                                 Ok(()) => {
-                                    let cut = step.step.cut();
-                                    let _ = store.send(match handed {
+                                    let cut = outcome.transition.cut;
+                                    Some(match handed {
                                         Handed::Checkpoint => ToStore::Checkpoint { cut, carried },
                                         Handed::Carried => ToStore::Carried { cut, carried },
-                                    });
+                                    })
                                 }
-                                Err(elsewhere) => eprintln!(
-                                    "capture: no checkpoint at {:?}: {elsewhere}",
-                                    env.seq
-                                ),
+                                Err(elsewhere) => {
+                                    eprintln!("capture: no checkpoint at {:?}: {elsewhere}", env.seq);
+                                    None
+                                }
                             }
                         }
-                    }
+                        Some(_) | None => None,
+                    };
                     if live {
                         lag.record(&env);
                     }
-                    note(&env, &step.step);
-                    for line in pools.after(publisher.view(), &step.step.transition, live) {
+                    note(&env, outcome.decode_error.as_ref());
+                    for line in pools.after(publisher.view(), &outcome.transition, live) {
                         eprintln!("capture: pool {line}");
+                    }
+                    if to_publish
+                        .send(ToPublish {
+                            receipt,
+                            outcome,
+                            counted,
+                            handed,
+                        })
+                        .is_err()
+                    {
+                        break Err("the publication thread stopped".to_owned());
                     }
                     // Every read whose cut the fold has reached is answered before anything
                     // waits: a read collected earlier may need no receipt not yet folded. Reads
@@ -750,23 +814,32 @@ fn follow(
                     // within a receipt of being asked however long the fold has been without
                     // a nudge (a restart's catch-up, a stream that never pauses).
                     waiting.extend(asked.try_iter());
-                    answer(&mut waiting, publisher);
+                    answer(&mut waiting, publisher, &lane);
                 }
                 Ok(Staged::Nudged) => {
                     waiting.extend(asked.try_iter());
-                    answer(&mut waiting, publisher);
+                    answer(&mut waiting, publisher, &lane);
                 }
                 Ok(Staged::Ended) => break Ok(()),
                 Ok(Staged::Failed(reason)) => break Err(reason),
                 Err(mpsc::RecvError) => break Err("the session stage ended unannounced".to_owned()),
             }
         };
-        // The stage ends once it has nothing to hand on or no one to hand it to.
+        // The stage ends once it has nothing to hand on or no one to hand it to; publication
+        // once it has published every step it was handed, and the lane once it has applied them.
         drop(readings);
-        match stage.join() {
-            Ok(()) => ended,
-            Err(_) => Err("the session stage panicked".to_owned()),
-        }
+        drop(to_publish);
+        let staged_end = stage.join().map_err(|_| "the session stage panicked".to_owned());
+        let published = match publish.join() {
+            Ok(published) => published,
+            Err(_) => Err("the publication thread panicked".to_owned()),
+        };
+        let laned = laning.join().map_err(|_| "the market lane panicked".to_owned());
+        publisher.take_market_back();
+        publisher.rejoin(published?);
+        laned?;
+        staged_end?;
+        ended
     })
 }
 

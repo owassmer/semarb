@@ -911,28 +911,124 @@ impl Publisher {
     }
 
     fn publish(&mut self, receipt: Receipt, outcome: FoldOutcome) -> io::Result<Arc<Published>> {
-        let step = Step::of(receipt, outcome);
-        self.taken = step.cut() + 1;
-        // The chain runs over every step from the tape's first, on the ring or not.
-        self.bytes.clear();
-        step.encode(&mut self.bytes);
-        self.chain = link(&self.chain, &self.bytes);
-        if let Some(ring) = &mut self.ring {
-            // From the ring's first step on, `publish` refuses any step but the next one.
-            if step.cut() >= ring.next_seq() {
-                self.bytes.extend_from_slice(&self.chain);
-                ring.publish(step.cut(), &self.bytes)?;
-            }
-        }
-        let published = Arc::new(Published {
-            step,
-            chain: self.chain,
-        });
-        // A local follower that is gone is forgotten; one that is behind keeps everything.
-        self.locals
-            .retain(|tx| tx.send(Arc::clone(&published)).is_ok());
-        Ok(published)
+        self.taken = outcome.transition.cut + 1;
+        publish_step(&mut self.chain, &mut self.bytes, &mut self.ring, &mut self.locals, receipt, outcome)
     }
+
+    /// Fold one receipt the session stage has already read, without publishing its step: the
+    /// receipt and the fold's outcome, for a [`Publication`] on another thread to publish in this
+    /// order. The fold counts the receipt as taken.
+    pub fn take_sessioned_unpublished(
+        &mut self,
+        env: &Envelope,
+        sessioned: crate::Sessioned,
+    ) -> io::Result<(Receipt, FoldOutcome)> {
+        let receipt = Receipt::of(&env.record);
+        let outcome = self
+            .fold
+            .take_sessioned(env, sessioned)
+            .map_err(io::Error::other)?;
+        self.taken = outcome.transition.cut + 1;
+        Ok((receipt, outcome))
+    }
+
+    /// Hand the fold's market to a lane that applies the market halves of every step published
+    /// from the next one on ([`Fold::hand_market_to_lane`]).
+    pub fn hand_market_to_lane(&mut self) -> Arc<crate::lane::MarketLane> {
+        self.fold.hand_market_to_lane(self.taken)
+    }
+
+    /// Take the market back from its lane ([`Fold::take_market_back`]).
+    pub fn take_market_back(&mut self) {
+        self.fold.take_market_back();
+    }
+
+    /// Run `read` on the fold's state with `lane`'s market lent to it, once the lane holds every
+    /// step the fold has taken.
+    pub fn read_with_market<R>(&mut self, lane: &crate::lane::MarketLane, read: impl FnOnce(&Folded) -> R) -> R {
+        lane.lend(self.taken, self.fold.folded_mut(), read)
+    }
+
+    /// Hand publication to another thread: the chain, the ring and the followers in this process
+    /// go to the returned [`Publication`], which publishes, in order, the steps this publisher
+    /// folds unpublished ([`Self::take_sessioned_unpublished`]).
+    pub fn publication(&mut self) -> Publication {
+        Publication {
+            chain: self.chain,
+            ring: self.ring.take(),
+            locals: std::mem::take(&mut self.locals),
+            bytes: Vec::new(),
+        }
+    }
+
+    /// Take publication back from a [`Publication`] that has published every step folded.
+    pub fn rejoin(&mut self, publication: Publication) {
+        let Publication { chain, ring, locals, bytes: _ } = publication;
+        self.chain = chain;
+        self.ring = ring;
+        self.locals = locals;
+    }
+}
+
+/// The half of a [`Publisher`] that publishes ([`Publisher::publication`]): the chain, the ring
+/// and the followers in this process. It links each step into the chain, writes it to the ring
+/// and hands it to the followers, in the order it is given them.
+pub struct Publication {
+    chain: [u8; 32],
+    ring: Option<RingWriter>,
+    locals: Vec<mpsc::Sender<Arc<Published>>>,
+    bytes: Vec<u8>,
+}
+
+impl Publication {
+    /// Publish the step a fold made of `receipt`.
+    pub fn publish(&mut self, receipt: Receipt, outcome: FoldOutcome) -> io::Result<Arc<Published>> {
+        publish_step(&mut self.chain, &mut self.bytes, &mut self.ring, &mut self.locals, receipt, outcome)
+    }
+
+    /// A follower in this process, from the next step published on. It is never skipped past a
+    /// step: one it has not taken yet stays in memory.
+    pub fn local(&mut self) -> Local {
+        let (tx, rx) = mpsc::channel();
+        self.locals.push(tx);
+        Local { rx }
+    }
+
+    /// Stop handing steps to the followers in this process: each sees the end once it has
+    /// taken what it was handed.
+    pub fn end_locals(&mut self) {
+        self.locals.clear();
+    }
+}
+
+/// Link one step into the chain, write it to the ring, and hand it to the local followers.
+fn publish_step(
+    chain: &mut [u8; 32],
+    bytes: &mut Vec<u8>,
+    ring: &mut Option<RingWriter>,
+    locals: &mut Vec<mpsc::Sender<Arc<Published>>>,
+    receipt: Receipt,
+    outcome: FoldOutcome,
+) -> io::Result<Arc<Published>> {
+    let step = Step::of(receipt, outcome);
+    // The chain runs over every step from the tape's first, on the ring or not.
+    bytes.clear();
+    step.encode(bytes);
+    *chain = link(chain, bytes);
+    if let Some(ring) = ring {
+        // From the ring's first step on, `publish` refuses any step but the next one.
+        if step.cut() >= ring.next_seq() {
+            bytes.extend_from_slice(&*chain);
+            ring.publish(step.cut(), bytes)?;
+        }
+    }
+    let published = Arc::new(Published {
+        step,
+        chain: *chain,
+    });
+    // A local follower that is gone is forgotten; one that is behind keeps everything.
+    locals.retain(|tx| tx.send(Arc::clone(&published)).is_ok());
+    Ok(published)
 }
 
 /// A publisher's snapshot ([`Publisher::snapshot`]) as a follower writes it: one past the last

@@ -425,9 +425,135 @@ pub struct Market {
     rfqs: BTreeMap<(String, String), RfqRecord>,
     ticks: BTreeMap<StreamTickKey, StreamTickState>,
     trade_prints: u64,
+    /// The market is held elsewhere ([`Market::apart`]): this one takes no op. It is a mode of
+    /// the holder, never written and never read back, so a market decoded from bytes is not one.
+    apart: bool,
 }
 
 impl Market {
+    /// The market of a fold whose market a lane holds ([`Lane`]): it takes no op, so the fold
+    /// applies every op's ledger half alone, and every read of the market is the lane's.
+    pub fn apart() -> Market {
+        Market { apart: true, ..Market::default() }
+    }
+
+    /// Whether this market takes no op, its holder's market being held elsewhere.
+    pub fn is_apart(&self) -> bool {
+        self.apart
+    }
+
+    /// The market half of one event, after its transport sequence was resolved at session
+    /// scope: a market event on its cell, an origin entering maintenance retiring its books, and
+    /// nothing for any other event. `at` is each origin's state as the ledger holds it once the
+    /// ledger half of this event is applied.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_delivery(
+        &mut self,
+        cut: u64,
+        stamp: Stamp,
+        event: &Event,
+        sequenced: bool,
+        sending_wall_ns: Option<u64>,
+        at: impl Fn(&str) -> OriginState,
+    ) {
+        if self.apart {
+            return;
+        }
+        match event {
+            Event::BookSnapshot { origin, stream_id, listing, extent, bids, asks, sequence } => self.snapshot(
+                origin, *stream_id, listing, *extent, bids, asks, *sequence, at(origin), sequenced, sending_wall_ns, cut, stamp,
+                None,
+            ),
+            Event::BookUpdates { origin, stream_id, listing, updates, sequence } => {
+                self.updates(origin, *stream_id, listing, updates, *sequence, at(origin), sequenced, sending_wall_ns, cut, stamp)
+            }
+            Event::TradePrint { .. } => self.print(),
+            Event::RfqSignal { origin, listing, rfq_id, action, side, qty, price, details } => self.rfq(
+                origin,
+                listing,
+                rfq_id,
+                *action,
+                *side,
+                qty.as_ref(),
+                price.as_ref(),
+                details.as_deref(),
+                cut,
+                stamp,
+            ),
+            Event::StreamTick { party, quantity, stream_label, value, unit, valid_at } => self.tick(
+                (scoped_key(party.id()), scoped_key(quantity.id()), stream_label.clone()),
+                StreamTickState {
+                    party: party.clone(),
+                    quantity: quantity.clone(),
+                    stream_label: stream_label.clone(),
+                    value: value.clone(),
+                    unit: unit.clone(),
+                    valid_at: valid_at.clone(),
+                    stamp,
+                    cut,
+                },
+            ),
+            Event::Maintenance { origin, active: true } => self.retire_origin(origin),
+            Event::Maintenance { active: false, .. }
+            | Event::ListingDeclared { .. }
+            | Event::AgreementTerms { .. }
+            | Event::AccountTerms { .. }
+            | Event::AccountLifecycle { .. }
+            | Event::VenueTermDeclared(_)
+            | Event::Determination { .. }
+            | Event::SettlementFinalized { .. }
+            | Event::OfficialRelease { .. }
+            | Event::LifecycleSignal { .. }
+            | Event::ClockReading { .. }
+            | Event::BalanceAttested { .. }
+            | Event::PositionAttested { .. }
+            | Event::CashPosting { .. }
+            | Event::AccountEvidence { .. }
+            | Event::PositionEvidence { .. }
+            | Event::Fill { .. }
+            | Event::OrderState { .. }
+            | Event::SourceServed { .. }
+            | Event::AccountSourceServed { .. }
+            | Event::SourceUnavailable { .. }
+            | Event::WordStated { .. }
+            | Event::OrderSubmitted { .. }
+            | Event::OrderDispatched { .. }
+            | Event::ForecastIssued { .. } => {}
+        }
+    }
+
+    /// The market half of the call `op` records, with `at` each origin's state as the ledger holds
+    /// it once the op's ledger half is applied.
+    pub fn apply_op(&mut self, cut: u64, stamp: Stamp, op: &Op, at: impl Fn(&str) -> OriginState) {
+        if self.apart {
+            return;
+        }
+        match op {
+            Op::Apply { event, sequenced, sending_wall_ns } => {
+                self.apply_delivery(cut, stamp, event, *sequenced, *sending_wall_ns, at)
+            }
+            Op::RetireSubscription { origin, stream_id, listing, extent } => {
+                self.retire_subscription(origin, *stream_id, listing, *extent, at(origin).epoch)
+            }
+            Op::RetireStreamBooks { origin, stream_id } => {
+                let _ = self.retire_stream_books(origin, *stream_id, at(origin).epoch);
+            }
+            Op::RetireSessionBooks => {
+                let _ = self.retire_all();
+            }
+            Op::Advance
+            | Op::DesignateAccount { .. }
+            | Op::Observation(_)
+            | Op::DecisionReceipt { .. }
+            | Op::OrderEntered { .. }
+            | Op::LiquidityReservation { .. }
+            | Op::BindEntry { .. }
+            | Op::RetireKeeperStream { .. }
+            | Op::KeeperDelivery(_)
+            | Op::HistoryRevision { .. } => {}
+        }
+    }
+
     /// The slot of `(origin, listing)`, if any market event has named it.
     pub fn slot(&self, origin: &str, listing: &Agreement) -> Option<usize> {
         let id = listing.id();
@@ -919,101 +1045,27 @@ impl Folded {
     /// moves the ledger's clock and goes to the market; any other goes to the ledger, and an
     /// origin's maintenance also retires its books.
     pub fn apply_delivery(&mut self, cut: u64, stamp: Stamp, event: &Event, sequenced: bool, sending_wall_ns: Option<u64>) {
-        if !event.is_market() {
+        if event.is_market() {
+            self.view.advance(cut, stamp);
+        } else {
             self.view.apply_ledger(cut, stamp, event);
-            if let Event::Maintenance { origin, active: true } = event {
-                self.market.retire_origin(origin);
-            }
-            return;
         }
-        self.view.advance(cut, stamp);
-        match event {
-            Event::BookSnapshot { origin, stream_id, listing, extent, bids, asks, sequence } => {
-                let at = self.view.origin_state(origin);
-                self.market.snapshot(
-                    origin, *stream_id, listing, *extent, bids, asks, *sequence, at, sequenced, sending_wall_ns, cut, stamp,
-                    None,
-                );
-            }
-            Event::BookUpdates { origin, stream_id, listing, updates, sequence } => {
-                let at = self.view.origin_state(origin);
-                self.market
-                    .updates(origin, *stream_id, listing, updates, *sequence, at, sequenced, sending_wall_ns, cut, stamp);
-            }
-            Event::TradePrint { .. } => self.market.print(),
-            Event::RfqSignal { origin, listing, rfq_id, action, side, qty, price, details } => self.market.rfq(
-                origin,
-                listing,
-                rfq_id,
-                *action,
-                *side,
-                qty.as_ref(),
-                price.as_ref(),
-                details.as_deref(),
-                cut,
-                stamp,
-            ),
-            Event::StreamTick { party, quantity, stream_label, value, unit, valid_at } => self.market.tick(
-                (scoped_key(party.id()), scoped_key(quantity.id()), stream_label.clone()),
-                StreamTickState {
-                    party: party.clone(),
-                    quantity: quantity.clone(),
-                    stream_label: stream_label.clone(),
-                    value: value.clone(),
-                    unit: unit.clone(),
-                    valid_at: valid_at.clone(),
-                    stamp,
-                    cut,
-                },
-            ),
-            Event::ListingDeclared { .. }
-            | Event::AgreementTerms { .. }
-            | Event::AccountTerms { .. }
-            | Event::AccountLifecycle { .. }
-            | Event::VenueTermDeclared(_)
-            | Event::Determination { .. }
-            | Event::SettlementFinalized { .. }
-            | Event::OfficialRelease { .. }
-            | Event::LifecycleSignal { .. }
-            | Event::ClockReading { .. }
-            | Event::BalanceAttested { .. }
-            | Event::PositionAttested { .. }
-            | Event::CashPosting { .. }
-            | Event::AccountEvidence { .. }
-            | Event::PositionEvidence { .. }
-            | Event::Fill { .. }
-            | Event::OrderState { .. }
-            | Event::SourceServed { .. }
-            | Event::AccountSourceServed { .. }
-            | Event::SourceUnavailable { .. }
-            | Event::Maintenance { .. }
-            | Event::WordStated { .. }
-            | Event::OrderSubmitted { .. }
-            | Event::OrderDispatched { .. }
-            | Event::ForecastIssued { .. } => unreachable!("is_market says this event is the ledger's"),
-        }
+        let view = &self.view;
+        self.market
+            .apply_delivery(cut, stamp, event, sequenced, sending_wall_ns, |origin| view.origin_state(origin));
     }
 
-    /// Make the call `op` records: a market op on the market (a retirement's ledger half on the
-    /// ledger), every other op on the ledger.
+    /// Make the call `op` records: its ledger half on the ledger, then its market half on the
+    /// market (a market op's ledger half moves the clock; a retirement's retires the ledger's
+    /// streams).
     pub fn apply_op(&mut self, cut: u64, stamp: Stamp, op: &Op) {
         match op {
             Op::Apply { event, sequenced, sending_wall_ns } => {
-                self.apply_delivery(cut, stamp, event, *sequenced, *sending_wall_ns)
+                return self.apply_delivery(cut, stamp, event, *sequenced, *sending_wall_ns);
             }
-            Op::RetireSubscription { origin, stream_id, listing, extent } => {
-                let epoch = self.view.origin_state(origin).epoch;
-                self.market.retire_subscription(origin, *stream_id, listing, *extent, epoch);
-            }
-            Op::RetireStreamBooks { origin, stream_id } => {
-                self.view.retire_stream_keeper(origin, *stream_id);
-                let epoch = self.view.origin_state(origin).epoch;
-                let _ = self.market.retire_stream_books(origin, *stream_id, epoch);
-            }
-            Op::RetireSessionBooks => {
-                self.view.retire_session();
-                let _ = self.market.retire_all();
-            }
+            Op::RetireSubscription { .. } => {}
+            Op::RetireStreamBooks { origin, stream_id } => self.view.retire_stream_keeper(origin, *stream_id),
+            Op::RetireSessionBooks => self.view.retire_session(),
             Op::Advance
             | Op::DesignateAccount { .. }
             | Op::Observation(_)
@@ -1023,8 +1075,10 @@ impl Folded {
             | Op::BindEntry { .. }
             | Op::RetireKeeperStream { .. }
             | Op::KeeperDelivery(_)
-            | Op::HistoryRevision { .. } => self.view.apply_op(cut, stamp, op),
+            | Op::HistoryRevision { .. } => return self.view.apply_op(cut, stamp, op),
         }
+        let view = &self.view;
+        self.market.apply_op(cut, stamp, op, |origin| view.origin_state(origin));
     }
 
     /// Apply every op of `transition` in order.
@@ -1032,6 +1086,51 @@ impl Folded {
         for op in &transition.ops {
             self.apply_op(transition.cut, transition.stamp, op);
         }
+    }
+}
+
+/// The one market of a fold that is applied apart from it: every op's market half, in the order
+/// the fold made the ops, with each origin's state as the ledger stated it at that op. An
+/// origin's state is its epoch and whether it is in maintenance, which the ledger changes only
+/// at that origin's maintenance ([`View::apply_ledger`]), so the lane keeps them itself from the
+/// same ops and needs nothing else of the ledger.
+pub struct Lane {
+    pub market: Market,
+    origins: BTreeMap<String, OriginState>,
+}
+
+impl Lane {
+    /// The lane holding `market`, the market of a fold whose ledger is `view`.
+    pub fn of(market: Market, view: &View) -> Lane {
+        Lane { market, origins: view.origin_states() }
+    }
+
+    /// Every op of `transition`, in order.
+    pub fn apply_transition(&mut self, transition: &Transition) {
+        for op in &transition.ops {
+            self.apply_op(transition.cut, transition.stamp, op);
+        }
+    }
+
+    /// One op's market half, after its ledger half's effect on the origin's state.
+    pub fn apply_op(&mut self, cut: u64, stamp: Stamp, op: &Op) {
+        if let Op::Apply { event: Event::Maintenance { origin, active }, .. } = op {
+            let state = self
+                .origins
+                .entry(origin.clone())
+                .or_insert(OriginState { epoch: 0, in_maintenance: false });
+            state.in_maintenance = *active;
+            if *active {
+                if let Some(next) = state.epoch.checked_add(1) {
+                    state.epoch = next;
+                }
+            }
+        }
+        let origins = &self.origins;
+        self.market.apply_op(cut, stamp, op, |origin| match origins.get(origin) {
+            Some(state) => *state,
+            None => OriginState { epoch: 0, in_maintenance: false },
+        });
     }
 }
 
@@ -1065,6 +1164,9 @@ impl PreparedBooks {
             if let Event::BookSnapshot { origin, stream_id, listing, extent: BookExtent::Full, bids, asks, sequence } = event {
                 let prepared = self.ladders.pop_front().expect("one pair of ladders per full snapshot");
                 folded.view.advance(cut, stamp);
+                if folded.market.is_apart() {
+                    continue;
+                }
                 let at = folded.view.origin_state(origin);
                 folded.market.snapshot(
                     origin, *stream_id, listing, BookExtent::Full, bids, asks, *sequence, at, false, None, cut, stamp,
@@ -1330,6 +1432,74 @@ mod tests {
         assert!(f.market.book("coinbase", &m).is_none());
     }
 
+    /// Every cell of `market` as it reads: origin, listing, its book, its alternates, its top.
+    fn reading(market: &Market) -> Vec<String> {
+        market
+            .cells_by_listing()
+            .into_iter()
+            .map(|cell| {
+                format!(
+                    "{} {:?} book={:?} alternates={:?} top={:?}",
+                    cell.origin,
+                    String::from_utf8_lossy(cell.listing.id().code()),
+                    cell.book,
+                    cell.alternates(),
+                    cell.top
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_lane_applies_the_market_halves_of_each_step_as_the_fold_would_have() {
+        let m = mkt("KX");
+        let n = mkt("KY");
+        let level = |p: u64, q: u64| BookLevel { price: ratio(p, 100), qty: Q::from_u64(q) };
+        let snap = |listing: &Agreement, stream_id, sequence, bid| Event::BookSnapshot {
+            origin: "kalshi".to_owned(),
+            stream_id,
+            listing: listing.clone(),
+            extent: BookExtent::Full,
+            bids: vec![level(bid, 3)],
+            asks: vec![level(bid + 2, 4)],
+            sequence: Some(sequence),
+        };
+        let update = |listing: &Agreement, stream_id, sequence, price| Event::BookUpdates {
+            origin: "kalshi".to_owned(),
+            stream_id,
+            listing: listing.clone(),
+            updates: vec![LevelUpdate { side: Side::Buy, price: ratio(price, 100), qty: Q::from_u64(5), op: LevelOp::SetLevel }],
+            sequence: Some(sequence),
+        };
+        let maintenance = |active| Event::Maintenance { origin: "kalshi".to_owned(), active };
+        let apply = |event: Event| Op::Apply { event, sequenced: true, sending_wall_ns: None };
+        // Books on two sockets, an alternate, maintenance on and off (the epoch moves), a socket's
+        // retirement, a subscription's, a run's, and books stated again after each.
+        let steps: Vec<Vec<Op>> = vec![
+            vec![apply(snap(&m, 1, 1, 40)), apply(snap(&n, 1, 1, 60))],
+            vec![apply(update(&m, 1, 2, 41)), apply(snap(&m, 2, 7, 42))],
+            vec![apply(maintenance(true))],
+            vec![apply(snap(&m, 1, 3, 43))],
+            vec![apply(maintenance(false)), apply(snap(&m, 1, 4, 44)), apply(update(&m, 1, 5, 45))],
+            vec![Op::RetireStreamBooks { origin: "kalshi".to_owned(), stream_id: 1 }],
+            vec![apply(snap(&n, 3, 9, 61)), Op::RetireSubscription { origin: "kalshi".to_owned(), stream_id: 3, listing: n.clone(), extent: BookExtent::Full }],
+            vec![apply(snap(&m, 4, 1, 46)), Op::RetireSessionBooks, apply(snap(&n, 5, 1, 62))],
+        ];
+        let mut inline = Folded::default();
+        let mut apart = Folded { view: View::default(), market: Market::apart() };
+        let mut lane = Lane::of(Market::default(), &apart.view);
+        for (cut, ops) in (1u64..).zip(&steps) {
+            let transition = Transition { cut, stamp: stamp(cut), ops: ops.clone() };
+            inline.apply_transition(&transition);
+            apart.apply_transition(&transition);
+            lane.apply_transition(&transition);
+            assert!(reading(&lane.market) == reading(&inline.market), "after step {cut}");
+            assert!(apart.market.cells().is_empty(), "an apart market takes no op");
+            assert!(apart.view.cut_u64() == inline.view.cut_u64() && apart.view.origin_states().len() == inline.view.origin_states().len());
+        }
+        assert!(!reading(&inline.market).is_empty());
+    }
+
     #[test]
     fn maintenance_blocks_books_while_active_and_resumes_when_cleared() {
         let mut f = Folded::default();
@@ -1436,7 +1606,7 @@ crate::encoding::record!(Folded { view, market });
 /// appended (a cell's slot is its place), so they are rebuilt and never written.
 impl crate::encoding::Encoded for Market {
     fn encode(&self, out: &mut Vec<u8>) {
-        let Market { slots: _, by_origin: _, cells, sockets, top_sockets, rfqs, ticks, trade_prints } = self;
+        let Market { slots: _, by_origin: _, cells, sockets, top_sockets, rfqs, ticks, trade_prints, apart: _ } = self;
         cells.encode(out);
         sockets.encode(out);
         top_sockets.encode(out);
@@ -1465,13 +1635,14 @@ impl crate::encoding::Encoded for Market {
             rfqs: crate::encoding::Encoded::decode(input)?,
             ticks: crate::encoding::Encoded::decode(input)?,
             trade_prints: crate::encoding::Encoded::decode(input)?,
+            apart: false,
         })
     }
     fn form(form: &mut crate::encoding::Form) {
         use crate::encoding::field;
         // Every field is written or rebuilt: one added stops the build here.
         let _ = |market: Market| {
-            let Market { slots: _, by_origin: _, cells: _, sockets: _, top_sockets: _, rfqs: _, ticks: _, trade_prints: _ } = market;
+            let Market { slots: _, by_origin: _, cells: _, sockets: _, top_sockets: _, rfqs: _, ticks: _, trade_prints: _, apart: _ } = market;
         };
         form.record(
             std::any::type_name::<Self>(),

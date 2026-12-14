@@ -567,6 +567,9 @@ pub struct Fold {
     // Whether `session` was handed to a stage ([`Fold::take_session`]): this fold's own is then
     // empty, and its carried state must take the stage's ([`Fold::carried_with`]).
     session_elsewhere: bool,
+    // The lane that holds this fold's market, when one does ([`Fold::hand_market_to_lane`]): the
+    // fold then applies ledger halves alone and borrows the lane's market to read it.
+    lane: Option<std::sync::Arc<crate::lane::MarketLane>>,
 }
 
 impl Default for Fold {
@@ -696,6 +699,20 @@ fn held_orders(folded: &Folded, decoded: &[Event], stamp: Stamp) -> Result<Vec<E
         });
     }
     Ok(held)
+}
+
+/// Run `read` on the fold's state with its market as it stood before `through`: the lane's,
+/// borrowed once it holds every step before `through`, where a lane holds it.
+fn with_market<R>(
+    folded: &mut Folded,
+    lane: Option<&crate::lane::MarketLane>,
+    through: u64,
+    read: impl FnOnce(&Folded) -> R,
+) -> R {
+    match lane {
+        Some(lane) => lane.lend(through, folded, read),
+        None => read(folded),
+    }
 }
 
 fn apply(folded: &mut Folded, ops: &mut Vec<Op>, cut: u64, stamp: Stamp, event: &Event) {
@@ -976,6 +993,7 @@ impl Fold {
             publications:false,
             ops: Vec::new(),
             session_elsewhere: false,
+            lane: None,
         }
     }
 
@@ -1028,6 +1046,24 @@ impl Fold {
     /// Attach or replace the content-addressed [`BlobStore`] checked on governing headers.
     pub fn set_blob_store(&mut self, blob_store: BlobStore) {
         self.blob_store = Some(blob_store);
+    }
+
+    /// Hand this fold's market to a lane that applies the market halves of the steps published
+    /// from the receipt `next` on ([`crate::lane::MarketLane`]). The fold then applies each op's
+    /// ledger half alone, and every read of its state that needs the market borrows the lane's,
+    /// once the lane holds every step before the read's cut.
+    pub fn hand_market_to_lane(&mut self, next: u64) -> std::sync::Arc<crate::lane::MarketLane> {
+        let market = std::mem::replace(&mut self.folded.market, view::Market::apart());
+        let lane = std::sync::Arc::new(crate::lane::MarketLane::new(market, &self.folded.view, next));
+        self.lane = Some(std::sync::Arc::clone(&lane));
+        lane
+    }
+
+    /// Take the market back from its lane: the fold applies both halves of each op again.
+    pub fn take_market_back(&mut self) {
+        if let Some(lane) = self.lane.take() {
+            self.folded.market = lane.take_market();
+        }
     }
 
     /// The ledger view and the market this fold holds.
@@ -1099,6 +1135,7 @@ impl Fold {
             publications,
             ops: _,
             session_elsewhere: _,
+            lane: _,
         } = self;
         Encoded::encode(count, out);
         out.extend_from_slice(session);
@@ -1152,6 +1189,7 @@ impl Fold {
             publications: Encoded::decode(input)?,
             ops: Vec::new(),
             session_elsewhere: false,
+            lane: None,
         })
     }
 
@@ -1589,7 +1627,9 @@ impl Fold {
                                         if let Some(start) = self.history.take_whole_set_start(
                                             *stream_id, origin, account, channel,
                                         ) {
-                                            match close_absent(&self.folded, origin, channel, &set, start, &decoded) {
+                                            match with_market(&mut self.folded, self.lane.as_deref(), cut, |folded| {
+                                                close_absent(folded, origin, channel, &set, start, &decoded)
+                                            }) {
                                                 Ok(closed) => decoded.extend(closed),
                                                 Err(err) => {
                                                     stats.errors += 1;
@@ -1936,7 +1976,10 @@ impl Fold {
             }
             Record::Forecast { manifest_blob, .. } => {
                 self.count.forecasts += 1;
-                match crate::forecast::event(env, &self.folded, self.blob_store.as_ref()) {
+                let blobs = self.blob_store.as_ref();
+                match with_market(&mut self.folded, self.lane.as_deref(), cut, |folded| {
+                    crate::forecast::event(env, folded, blobs)
+                }) {
                     Ok(None) => {
                         forecast_receipt = *manifest_blob;
                         advance(&mut self.folded.view, &mut self.ops, cut, stamp);

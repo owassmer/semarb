@@ -11,6 +11,7 @@ pub mod clearing;
 pub mod entry;
 pub mod execution;
 pub mod fold;
+pub mod lane;
 pub mod ops;
 pub mod forecast;
 pub mod liquidity;
