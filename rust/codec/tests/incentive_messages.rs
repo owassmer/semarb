@@ -319,3 +319,73 @@ fn each_venues_liquidity_program_is_declared_with_its_stated_rule() {
         assert!(value(period, name).is_some(), "a Polymarket US period states {name}");
     }
 }
+
+/// A market a Kalshi program is running on is declared by a lookup of its own, before the walk of
+/// every open event: the running programs are read first, the books of the markets the liquidity
+/// rule scores are subscribed from them, and those markets are asked for by ticker, fifty at a
+/// time. A bid on such a market then waits for a few short pages and not for the open walk's
+/// eighty.
+#[test]
+fn kalshis_running_programs_markets_are_looked_up_before_the_open_walk() {
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/sources/kalshi.json");
+    let events = codec::terms::decode_venue_terms(&std::fs::read(source).expect("declaration")).expect("terms");
+    let manifest = events
+        .iter()
+        .find_map(|event| {
+            if let Event::VenueTermDeclared(term) = event {
+                if let view::VenueTermRule::FeedManifest(manifest) = &term.rule {
+                    return Some(manifest.clone());
+                }
+            }
+            None
+        })
+        .expect("Kalshi declares its feeds");
+    let at = |channel: &str| manifest.rest_endpoints.iter().position(|ep| ep.channel == channel).expect("declared");
+    let (programs, markets, open) = (at("rest/incentives_active"), at("rest/program_markets"), at("rest/events_open"));
+    assert!(programs < markets && markets < open);
+    let lane = |index: usize| manifest.rest_endpoints[index].priority;
+    assert!(lane(programs) == view::FeedPriority::LiveDiscovery && lane(markets) == lane(open) && lane(programs) == lane(open));
+    assert!(manifest.rest_endpoints[programs].path == "/trade-api/v2/incentive_programs?status=active");
+    let lookup = &manifest.rest_endpoints[markets];
+    assert!(lookup.path == "/trade-api/v2/markets" && !lookup.require_auth);
+    let query = lookup.key_query.as_ref().expect("keyed");
+    assert!(query.parameter == "tickers" && query.batch_size.get() == 50 && query.lifecycle.is_none());
+    assert!(
+        query.inputs
+            == [view::terms::KeyRows {
+                channel: "rest/incentives_active".to_owned(),
+                array: "incentive_programs".to_owned(),
+                fields: vec!["market_ticker".to_owned()],
+            }]
+    );
+    // The books subscribed from the running programs are those of the markets the declared
+    // liquidity rule applies to, by the rule's own parameter and value.
+    let rule = events
+        .iter()
+        .find_map(|event| {
+            if let Event::VenueTermDeclared(term) = event {
+                if let view::VenueTermRule::RestingReward(rule) = &term.rule {
+                    return Some((**rule).clone());
+                }
+            }
+            None
+        })
+        .expect("Kalshi declares its liquidity program");
+    assert!(
+        manifest.rest_endpoints[programs].extract_symbols
+            == Some(view::terms::SymbolExtractSpec::OnlineProducts {
+                array_field: "incentive_programs".to_owned(),
+                symbol_field: "market_ticker".to_owned(),
+                status_field: rule.applies.0.clone(),
+                online_value: rule.applies.1.clone(),
+                disabled_field: None,
+                allowed_quotes: Vec::new(),
+            })
+    );
+    assert!(lookup.extract_symbols.is_none());
+    // Both are read by the readers the same records already have.
+    let codecs = codec::declared().expect("declarations");
+    for (channel, like) in [("rest/incentives_active", "rest/incentives"), ("rest/program_markets", "rest/markets")] {
+        assert!(codecs.reader("kalshi", channel).expect("bound").0 == codecs.reader("kalshi", like).expect("bound").0);
+    }
+}
