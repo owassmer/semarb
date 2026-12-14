@@ -15,6 +15,17 @@ pub struct Resting {
     pub quantity: Q,
 }
 
+/// Canonical reserve client key for a held venue order: its stated `client_order_id` when
+/// non-empty, or `held:<order_id>` for manual/external orders whose venue record carries no
+/// client tag.
+pub fn held_order_client_key(order_id: &str, client_order_id: &str) -> String {
+    if !client_order_id.is_empty() {
+        client_order_id.to_owned()
+    } else {
+        format!("held:{order_id}")
+    }
+}
+
 /// The venue's statement of one open order that custody holds (`AccountFact::HeldOrder`).
 pub(super) struct Held<'a> {
     pub order_id: &'a str,
@@ -22,6 +33,7 @@ pub(super) struct Held<'a> {
     pub order_intent: OrderIntent,
     pub listing: &'a Agreement,
     pub qty: &'a Q,
+    pub adopted_filled: &'a Q,
     pub limit: &'a Q,
     pub worst_debit: &'a Q,
     pub worst_loss: &'a Q,
@@ -259,6 +271,9 @@ pub(super) struct Recoveries {
     // Orders custody holds as the venue states them, which no submission on the tape names. They
     // are released by the same closure as a submission, and none is the desk's own.
     held: BTreeSet<ReserveKey>,
+    // Quantity already filled on a held order at the moment custody adopted its remaining open
+    // commitment (`worst_debit` covers only `qty - held_filled`).
+    held_filled: BTreeMap<ReserveKey, Q>,
     // Identity of each loss already accrued from a negative fee/carry posting.
 }
 
@@ -418,6 +433,8 @@ impl View {
         if key.2.is_empty()
             || held.worst_debit.is_negative()
             || held.worst_loss.is_negative()
+            || held.adopted_filled.is_negative()
+            || held.adopted_filled.sub(held.qty).is_positive()
             || self.recoveries.submitted.contains_key(&key)
             || self.open_reserves.contains_key(&key)
             || self.recoveries.active.contains_key(&key)
@@ -426,13 +443,15 @@ impl View {
         {
             return;
         }
+        let expected_empty_key = held_order_client_key(held.order_id, "");
         let live = self.accounts.values().any(|ledger| {
             ledger.origin == key.0
                 && ledger.account == key.1
-                && ledger
-                    .orders
-                    .get(held.order_id)
-                    .is_some_and(|order| !order.terminal && order.client_order_id == key.2)
+                && ledger.orders.get(held.order_id).is_some_and(|order| {
+                    !order.terminal
+                        && (order.client_order_id == key.2
+                            || (order.client_order_id.is_empty() && key.2 == expected_empty_key))
+                })
         });
         if !live {
             return;
@@ -459,6 +478,9 @@ impl View {
         self.recoveries
             .limits
             .insert(key.clone(), (held.qty.clone(), held.limit.clone()));
+        self.recoveries
+            .held_filled
+            .insert(key.clone(), held.adopted_filled.clone());
         self.recoveries.submitted.insert(key.clone(), (cut, reserve.clone()));
         self.recoveries.held.insert(key.clone());
         self.open_reserves.insert(key, reserve);
@@ -520,8 +542,8 @@ impl View {
                     .get(&key)
                     .ok_or("fill lacks submitted quantity")?;
                 let order = ledger.orders.get(&f.order_id).ok_or("fill lacks order")?;
-                if f.cut <= *sent
-                    || order.cut <= *sent
+                let is_held = self.recoveries.held.contains(&key);
+                if (!is_held && (f.cut <= *sent || order.cut <= *sent))
                     || r.listing.as_ref() != Some(&f.listing)
                     || r.asset != ledger.asset
                     || r.order_intent != Some(f.intent)
@@ -851,12 +873,18 @@ impl View {
         let mut reserves = Vec::new();
         for order_id in order_ids {
             let order = ledger.orders.get(order_id)?;
-            let key = (
+            let client_id = match self.order_id_to_client.get(&(
                 origin.clone(),
                 account.clone(),
-                order.client_order_id.clone(),
-            );
+                order_id.clone(),
+            )) {
+                Some(client) => client.clone(),
+                None => order.client_order_id.clone(),
+            };
+            let key = (origin.clone(), account.clone(), client_id);
             let (sent, reserve) = self.recoveries.submitted.get(&key)?;
+            let is_held = self.recoveries.held.contains(&key);
+            let held_baseline = self.recoveries.held_filled.get(&key);
             if self.recoveries.active.contains_key(&key)
                 || self.recoveries.contradicted.contains(&key)
                 || !clients.insert(key.clone())
@@ -877,7 +905,9 @@ impl View {
             }
             if ledger.fills.values().any(|f| {
                 &f.order_id == order_id
-                    && (f.cut <= *sent || f.intent != order.intent || f.listing != order.listing)
+                    && ((!is_held && f.cut <= *sent)
+                        || f.intent != order.intent
+                        || f.listing != order.listing)
             }) {
                 return None;
             }
@@ -886,21 +916,38 @@ impl View {
                 for id in ids {
                     signed.push(cash.postings.get(id)?.clone());
                 }
-            } else if !order.filled.as_ref()?.is_zero()
-                || ledger
-                    .posting_terms
-                    .values()
-                    .any(|p| p.order_id.as_ref() == Some(order_id))
-                || ledger
-                    .order_fee_inputs
-                    .values()
-                    .any(|p| &p.order_id == order_id)
-                || ledger
-                    .execution_postings
-                    .values()
-                    .any(|(o, _)| o == order_id)
-            {
-                return None;
+            } else {
+                let filled_matches_baseline = match held_baseline {
+                    Some(baseline) => order.filled.as_ref() == Some(baseline),
+                    None => order.filled.as_ref().is_some_and(Q::is_zero),
+                };
+                let has_pre_adoption_fills =
+                    is_held && held_baseline.is_some_and(Q::is_positive);
+                let post_adoption = |pid: &str| {
+                    !has_pre_adoption_fills
+                        || ledger.postings.get(pid).is_none_or(|p| p.cut > *sent)
+                };
+                if !filled_matches_baseline
+                    || ledger
+                        .posting_terms
+                        .iter()
+                        .any(|(pid, p)| p.order_id.as_ref() == Some(order_id) && post_adoption(pid))
+                    || ledger
+                        .order_fee_inputs
+                        .iter()
+                        .any(|(pid, p)| &p.order_id == order_id && post_adoption(pid))
+                    || ledger
+                        .execution_postings
+                        .iter()
+                        .any(|(pid, (o, _))| o == order_id && post_adoption(pid))
+                    || (is_held
+                        && ledger
+                            .fills
+                            .values()
+                            .any(|f| &f.order_id == order_id && f.cut > *sent))
+                {
+                    return None;
+                }
             }
             if !conservation_admits(&releasable_after_reconciliation(
                 &reserve.original_debit,
@@ -1050,8 +1097,14 @@ impl View {
                 .keys()
                 .chain(self.committed_filled_loss.keys())
                 .filter(|key| key.0 == origin && key.1 == account)
-                .filter_map(|key| ledger.orders.get(self.posting_order(key)?))
-                .filter(|o| o.terminal && o.filled.as_ref().is_some_and(Q::is_zero))
+                .filter_map(|key| {
+                    let order = ledger.orders.get(self.posting_order(key)?)?;
+                    let at_baseline = match self.recoveries.held_filled.get(key) {
+                        Some(baseline) => order.filled.as_ref() == Some(baseline),
+                        None => order.filled.as_ref().is_some_and(Q::is_zero),
+                    };
+                    (order.terminal && at_baseline).then_some(order)
+                })
                 .collect();
             unfilled.sort_by(|a, b| a.order_id.cmp(&b.order_id));
             unfilled.dedup_by(|a, b| a.order_id == b.order_id);
@@ -1127,4 +1180,4 @@ impl View {
 // stated here stops the build at the statement that lacks it.
 crate::encoding::record!(ClaimCash { orders, trades, without_principal, without_matching_commission, discharges, postings });
 crate::encoding::record!(CapitalRelease { at, inventory, available, clients, cash, retracted_at, pool, listing, reserves });
-crate::encoding::record!(Recoveries { active, last_change, history, submitted, entries, limits, contradicted, held });
+crate::encoding::record!(Recoveries { active, last_change, history, submitted, entries, limits, contradicted, held, held_filled });

@@ -1695,6 +1695,7 @@ mod tests {
                     order_intent: OrderIntent::SellLong,
                     listing: agreement("X_YES"),
                     qty: q("3"),
+                    adopted_filled: Q::zero(),
                     limit: q("0.7"),
                     worst_debit: q("0.9"),
                     worst_loss: q("0.9"),

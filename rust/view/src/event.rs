@@ -284,6 +284,7 @@ pub enum AccountFact {
         order_intent: OrderIntent,
         listing: Agreement,
         qty: Q,
+        adopted_filled: Q,
         limit: Q,
         worst_debit: Q,
         worst_loss: Q,

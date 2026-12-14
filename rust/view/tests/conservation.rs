@@ -856,3 +856,242 @@ fn post_opening_terms_and_uniqueness_step_incrementally_without_re_deriving() {
         }
     ));
 }
+
+/// Held-order edge cases (ACCEPTANCE B2/C3):
+/// 1. A manual/external open order with empty `client_order_id` is adopted under `held:<order_id>`,
+///    reduces spendable funds, excludes self-depth, and releases cleanly on terminal cancel.
+/// 2. A held order partially filled before adoption (`qty=10, adopted_filled=4`, with its
+///    pre-adoption fill at `cut <= sent`) passes `check_account_fills`, releases cleanly when its
+///    remaining 6 contracts are canceled (`terminal=true, filled=4`), and stays held if an
+///    unreconciled 5th contract fills (`filled=5 > adopted_filled=4`).
+#[test]
+fn held_orders_with_empty_client_id_and_pre_adoption_partial_fills_hold_and_release_cleanly() {
+    let listing = Agreement::of(Scoped::of(b"control", b"held-market"));
+
+    // Case 1: manual order with empty client_order_id.
+    let mut manual = admitted_account();
+    let manual_key = (
+        "control".to_owned(),
+        "account".to_owned(),
+        view::held_order_client_key("manual-oid", ""),
+    );
+    manual.apply(
+        2,
+        stamp(),
+        &Event::OrderState {
+            origin: "control".to_owned(),
+            account: "account".to_owned(),
+            asset: usd(),
+            listing: listing.clone(),
+            order_id: "manual-oid".to_owned(),
+            client_order_id: String::new(),
+            side: exact::schema::Side::Buy,
+            intent: view::OrderIntent::BuyLong,
+            limit: q("0.50"),
+            qty: q("4"),
+            filled: Some(q("0")),
+            terminal: false,
+            status: "open".to_owned(),
+        },
+    );
+    fact_at(
+        &mut manual,
+        2,
+        AccountFact::HeldOrder {
+            client_order_id: manual_key.2.clone(),
+            order_id: "manual-oid".to_owned(),
+            order_intent: view::OrderIntent::BuyLong,
+            listing: listing.clone(),
+            qty: q("4"),
+            adopted_filled: q("0"),
+            limit: q("0.50"),
+            worst_debit: q("2"),
+            worst_loss: q("2"),
+        },
+    );
+    assert!(manual.open_reserves().contains_key(&manual_key));
+    assert!(manual.held_order(&manual_key));
+    assert_eq!(
+        manual.exchange_order_id_for("control", "account", &manual_key.2),
+        Some("manual-oid".to_owned())
+    );
+    assert!(matches!(
+        manual.check_funded("control", "account", &usd(), &q("0")),
+        Funded::Admits { left } if left == q("8")
+    ));
+    assert_eq!(manual.resting_orders().len(), 1);
+    assert!(manual.resting_orders()[0].quantity == q("4"));
+
+    // Terminal cancel with zero fills + covering balance/inventory releases the manual held reserve.
+    manual.apply(
+        3,
+        stamp(),
+        &Event::OrderState {
+            origin: "control".to_owned(),
+            account: "account".to_owned(),
+            asset: usd(),
+            listing: listing.clone(),
+            order_id: "manual-oid".to_owned(),
+            client_order_id: String::new(),
+            side: exact::schema::Side::Buy,
+            intent: view::OrderIntent::BuyLong,
+            limit: q("0.50"),
+            qty: q("4"),
+            filled: Some(q("0")),
+            terminal: true,
+            status: "canceled".to_owned(),
+        },
+    );
+    position_fact(
+        &mut manual,
+        4,
+        PositionFact::Inventory {
+            attestations: vec![],
+        },
+    );
+    balance_at(&mut manual, 4, q("10"));
+    assert!(
+        !manual.open_reserves().contains_key(&manual_key),
+        "manual empty-client-id held reserve must release on terminal cancel"
+    );
+    assert!(matches!(
+        manual.check_funded("control", "account", &usd(), &q("0")),
+        Funded::Admits { left } if left == q("10")
+    ));
+
+    // Case 2: partially filled before adoption (qty=10, filled=4, remaining=6, pre-adoption fill
+    // recorded at cut 1 <= sent cut 2).
+    let setup_partial = || {
+        let mut v = admitted_account();
+        v.apply(
+            1,
+            stamp(),
+            &Event::Fill {
+                origin: "control".to_owned(),
+                account: "account".to_owned(),
+                asset: usd(),
+                listing: listing.clone(),
+                order_id: "part-oid".to_owned(),
+                trade_id: "pre-fill-1".to_owned(),
+                side: exact::schema::Side::Buy,
+                intent: view::OrderIntent::BuyLong,
+                price: q("0.50"),
+                qty: q("4"),
+                fee: q("0"),
+            },
+        );
+        v.apply(
+            2,
+            stamp(),
+            &Event::OrderState {
+                origin: "control".to_owned(),
+                account: "account".to_owned(),
+                asset: usd(),
+                listing: listing.clone(),
+                order_id: "part-oid".to_owned(),
+                client_order_id: "part-cid".to_owned(),
+                side: exact::schema::Side::Buy,
+                intent: view::OrderIntent::BuyLong,
+                limit: q("0.50"),
+                qty: q("10"),
+                filled: Some(q("4")),
+                terminal: false,
+                status: "open".to_owned(),
+            },
+        );
+        fact_at(
+            &mut v,
+            2,
+            AccountFact::HeldOrder {
+                client_order_id: "part-cid".to_owned(),
+                order_id: "part-oid".to_owned(),
+                order_intent: view::OrderIntent::BuyLong,
+                listing: listing.clone(),
+                qty: q("10"),
+                adopted_filled: q("4"),
+                limit: q("0.50"),
+                worst_debit: q("3"),
+                worst_loss: q("3"),
+            },
+        );
+        v
+    };
+    let part_key = ("control".to_owned(), "account".to_owned(), "part-cid".to_owned());
+
+    // Positive: pre-adoption fill does not fail `check_account_fills`, and canceling the remaining
+    // 6 (`terminal=true, filled=4 == adopted_filled`) releases the $3 reserve cleanly.
+    let mut canceled = setup_partial();
+    assert!(canceled.check_account_fills("control", "account").is_ok());
+    assert!(canceled.open_reserves().contains_key(&part_key));
+    assert!(canceled.resting_orders()[0].quantity == q("6"));
+    canceled.apply(
+        3,
+        stamp(),
+        &Event::OrderState {
+            origin: "control".to_owned(),
+            account: "account".to_owned(),
+            asset: usd(),
+            listing: listing.clone(),
+            order_id: "part-oid".to_owned(),
+            client_order_id: "part-cid".to_owned(),
+            side: exact::schema::Side::Buy,
+            intent: view::OrderIntent::BuyLong,
+            limit: q("0.50"),
+            qty: q("10"),
+            filled: Some(q("4")),
+            terminal: true,
+            status: "canceled".to_owned(),
+        },
+    );
+    position_fact(
+        &mut canceled,
+        4,
+        PositionFact::Inventory {
+            attestations: vec![],
+        },
+    );
+    balance_at(&mut canceled, 4, q("10"));
+    assert!(
+        !canceled.open_reserves().contains_key(&part_key),
+        "partially-filled held order canceled with no new fills must release"
+    );
+    assert!(matches!(
+        canceled.check_funded("control", "account", &usd(), &q("0")),
+        Funded::Admits { left } if left == q("10")
+    ));
+
+    // Adversarial: if 1 additional contract filled before cancel (`filled=5 > adopted_filled=4`)
+    // without reconciled cash/position closure, the reserve MUST stay open.
+    let mut filled_more = setup_partial();
+    filled_more.apply(
+        3,
+        stamp(),
+        &Event::OrderState {
+            origin: "control".to_owned(),
+            account: "account".to_owned(),
+            asset: usd(),
+            listing,
+            order_id: "part-oid".to_owned(),
+            client_order_id: "part-cid".to_owned(),
+            side: exact::schema::Side::Buy,
+            intent: view::OrderIntent::BuyLong,
+            limit: q("0.50"),
+            qty: q("10"),
+            filled: Some(q("5")),
+            terminal: true,
+            status: "canceled".to_owned(),
+        },
+    );
+    position_fact(
+        &mut filled_more,
+        4,
+        PositionFact::Inventory {
+            attestations: vec![],
+        },
+    );
+    balance_at(&mut filled_more, 4, q("10"));
+    assert!(
+        filled_more.open_reserves().contains_key(&part_key),
+        "held order with an unreconciled fill after adoption MUST NOT release"
+    );
+}

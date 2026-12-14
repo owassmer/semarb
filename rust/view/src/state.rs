@@ -18,7 +18,7 @@ pub use position_law::{PositionFigure, PositionLaw};
 pub use pool::{PoolCause, Unexplained};
 mod recovery;
 mod stored;
-pub use recovery::{CapitalRelease, ClaimCash, Resting};
+pub use recovery::{held_order_client_key, CapitalRelease, ClaimCash, Resting};
 use recovery::Held;
 
 use exact::certificate::{check_cancel_relief, RejectReason, Verdict};
@@ -3381,6 +3381,7 @@ impl View {
             order_intent,
             listing,
             qty,
+            adopted_filled,
             limit,
             worst_debit,
             worst_loss,
@@ -3394,6 +3395,7 @@ impl View {
                     order_intent: *order_intent,
                     listing,
                     qty,
+                    adopted_filled,
                     limit,
                     worst_debit,
                     worst_loss,

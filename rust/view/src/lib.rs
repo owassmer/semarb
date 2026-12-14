@@ -32,7 +32,7 @@ pub use state::{
     ClockTruth, FillRecord, ForecastRecord, Key, LifecycleRecord, Listing,
     NormativeConflict, ObligationKey, ObligationKind, OfficialReleaseState, OrderRecord, PayoutFix,
     PoolCause, PositionKey, PositionRecord, PostingRecord, ReleaseKey, ReleaseRevision, Reserve,
-    ReserveKey, Unexplained,
+    ReserveKey, Unexplained, held_order_client_key,
     RfqRecord, ScheduledTradingClose, SettlementClaimRecord, SharedResourceKey,
     SourceArchiveUnavailable, SourceLineage, SourceResolution, SourceRevision, StreamTickKey,
     StreamTickState, View, WordState,

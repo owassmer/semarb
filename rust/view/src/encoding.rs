@@ -1528,7 +1528,7 @@ choice!(AccountFact {
     14 => OrderCancellation { order_id, client_order_id, canceled_quantity, effective_at, source },
     15 => OrderPostingClosure { client_order_id, posting_ids, remaining_debit },
     16 => SettlementClaim(f0),
-    17 => HeldOrder { client_order_id, order_id, order_intent, listing, qty, limit, worst_debit, worst_loss },
+    17 => HeldOrder { client_order_id, order_id, order_intent, listing, qty, adopted_filled, limit, worst_debit, worst_loss },
 });
 choice!(PositionFact {
     0 => AbsentFromInventory { listing, inventory_source, source_cut, source_stamp },

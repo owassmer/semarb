@@ -621,10 +621,11 @@ fn held_orders(folded: &Folded, decoded: &[Event], stamp: Stamp) -> Result<Vec<E
         else {
             continue;
         };
-        if order.terminal || order.client_order_id.is_empty() {
+        if order.terminal || (order.client_order_id.is_empty() && order_id.is_empty()) {
             continue;
         }
-        let key = (origin.clone(), account.clone(), order.client_order_id.clone());
+        let client_key = view::held_order_client_key(order_id, &order.client_order_id);
+        let key = (origin.clone(), account.clone(), client_key.clone());
         if view.open_reserves().contains_key(&key)
             || view.submission_cut(&key).is_some()
             || view.capital_release(&key).is_some()
@@ -652,7 +653,7 @@ fn held_orders(folded: &Folded, decoded: &[Event], stamp: Stamp) -> Result<Vec<E
         let intent = codec::order_wire::OutboundOrderIntent {
             origin: origin.clone(),
             account: account.clone(),
-            client_order_id: order.client_order_id.clone(),
+            client_order_id: client_key.clone(),
             listing_code: listing_code.to_owned(),
             intent: order.intent,
             qty: remaining,
@@ -687,11 +688,12 @@ fn held_orders(folded: &Folded, decoded: &[Event], stamp: Stamp) -> Result<Vec<E
             account: account.clone(),
             asset: asset.clone(),
             fact: view::AccountFact::HeldOrder {
-                client_order_id: order.client_order_id.clone(),
+                client_order_id: client_key,
                 order_id: order_id.clone(),
                 order_intent: order.intent,
                 listing: order.listing.clone(),
                 qty: order.qty.clone(),
+                adopted_filled: filled,
                 limit: order.limit.clone(),
                 worst_debit,
                 worst_loss,
