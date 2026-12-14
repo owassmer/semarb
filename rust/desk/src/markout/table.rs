@@ -6,7 +6,10 @@
 //! These counts are what a learned read has to beat, and what stands in for
 //! one until it has been scored.
 use super::{Action, ActionId, Baseline, Emitted, Key, Kind, Label, LabelId, Source};
-use exact::{num::Q, schema::Side};
+use exact::{
+    num::{PosMag, PosQ, Sign, Q},
+    schema::Side,
+};
 use intake::order_wire::format_ratio;
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -26,6 +29,9 @@ pub struct Coordinate {
 
 #[derive(Clone)]
 pub struct Cell {
+    /// The order in which this cell was first counted in its table: its share of the risk
+    /// any bound on it is held to is fixed when it appears and never moves.
+    pub first: u64,
     /// Fill labels observed through their whole delay.
     pub labels: u64,
     /// Fill labels cut short by a gap, a close or an unobserved print stream.
@@ -47,11 +53,23 @@ pub struct Cell {
     pub settled: u64,
     pub settled_quantity: Q,
     pub realized: Q,
+    /// Listings finally determined while this cell had labels on them, each once however many
+    /// labels it had, and of those the ones that paid the cell's side an award. One
+    /// determination is one trial: a thousand quotes on one contract share its outcome.
+    pub determinations: u64,
+    pub paid: u64,
+    /// The joint table of fill and outcome, summed over determinations: each determination adds
+    /// the share of its labels that filled whole and the share that did not, under whether it
+    /// paid the cell's side. In order: filled and paid, filled and unpaid, unfilled and paid,
+    /// unfilled and unpaid. The four sum to `determinations`. Adverse selection is the gap
+    /// between the filled rows' paid share and the unfilled rows'.
+    pub joint: [Q; 4],
 }
 
 impl Default for Cell {
     fn default() -> Self {
         Self {
+            first: 0,
             labels: 0,
             censored: 0,
             filled: 0,
@@ -65,6 +83,9 @@ impl Default for Cell {
             settled: 0,
             settled_quantity: Q::zero(),
             realized: Q::zero(),
+            determinations: 0,
+            paid: 0,
+            joint: [Q::zero(), Q::zero(), Q::zero(), Q::zero()],
         }
     }
 }
@@ -75,11 +96,24 @@ impl Cell {
     pub fn whole_lower(&self, alpha: &Q) -> Result<Q, String> {
         super::bound::bound(self.labels, self.whole, alpha)
     }
+
+    /// A lower bound on the chance of each joint cell of fill and outcome for an order of this
+    /// kind, at the caller's risk for each, valid at every count.
+    pub fn joint_lower(&self, alpha: &Q) -> Result<[Q; 4], String> {
+        let mut out = [Q::zero(), Q::zero(), Q::zero(), Q::zero()];
+        for (slot, hits) in out.iter_mut().zip(&self.joint) {
+            *slot = super::bound::bound_q(self.determinations, hits, alpha)?;
+        }
+        Ok(out)
+    }
 }
 
-/// What one filled label leaves open until its listing settles.
+/// What one cell's labels on a listing leave open until it settles: every label observed and
+/// how many filled whole, and for the filled priced ones their quantities and cash.
 #[derive(Clone)]
 struct Held {
+    observed: u64,
+    whole: u64,
     labels: u64,
     long: Q,
     short: Q,
@@ -88,6 +122,8 @@ struct Held {
 impl Default for Held {
     fn default() -> Self {
         Self {
+            observed: 0,
+            whole: 0,
             labels: 0,
             long: Q::zero(),
             short: Q::zero(),
@@ -115,6 +151,8 @@ struct Open {
 #[derive(Default)]
 pub struct Table {
     cut: u64,
+    // Cells counted so far; the next new cell's `first`.
+    created: u64,
     open: BTreeMap<ActionId, Open>,
     cells: BTreeMap<Coordinate, Cell>,
     held: BTreeMap<Key, BTreeMap<Coordinate, Held>>,
@@ -124,6 +162,21 @@ pub struct Table {
 }
 
 impl Table {
+    fn cell_at<'a>(
+        cells: &'a mut BTreeMap<Coordinate, Cell>,
+        created: &mut u64,
+        at: &Coordinate,
+    ) -> &'a mut Cell {
+        cells.entry(at.clone()).or_insert_with(|| {
+            let cell = Cell {
+                first: *created,
+                ..Cell::default()
+            };
+            *created += 1;
+            cell
+        })
+    }
+
     /// The last cut an observed item was issued or became usable at.
     pub fn cut(&self) -> u64 {
         self.cut
@@ -208,7 +261,7 @@ impl Table {
                 if open.left == 0 {
                     self.open.remove(&label.action);
                 }
-                let cell = self.cells.entry(at.clone()).or_default();
+                let cell = Self::cell_at(&mut self.cells, &mut self.created, &at);
                 if censored {
                     cell.censored += 1;
                     return;
@@ -219,9 +272,22 @@ impl Table {
                 if filled.is_positive() {
                     cell.filled += 1;
                 }
-                if filled == action.quantity {
+                let whole = filled == action.quantity;
+                if whole {
                     cell.whole += 1;
                 }
+                // Every observed label waits on its listing's determination, filled or not.
+                {
+                    let held = self
+                        .held
+                        .entry(action.listing.clone())
+                        .or_default()
+                        .entry(at.clone())
+                        .or_default();
+                    held.observed += 1;
+                    held.whole += u64::from(whole);
+                }
+                let cell = Self::cell_at(&mut self.cells, &mut self.created, &at);
                 let Some(cash) = cash else {
                     return;
                 };
@@ -289,6 +355,8 @@ impl Table {
                 let open = self.held.entry(outcome).or_default();
                 for (at, back) in held {
                     let slot = open.entry(at).or_default();
+                    slot.observed += back.observed;
+                    slot.whole += back.whole;
                     slot.labels += back.labels;
                     slot.long = slot.long.add(&back.long);
                     slot.short = slot.short.add(&back.short);
@@ -313,20 +381,45 @@ impl Table {
                 (false, Some(unit)) => Some(quantity.mul(unit)),
                 (false, None) => None,
             };
-            let (Some(long), Some(short)) = (side(&h.long, pay), side(&h.short, short_pay)) else {
+            let cell = Self::cell_at(&mut self.cells, &mut self.created, at);
+            if let (Some(long), Some(short)) = (side(&h.long, pay), side(&h.short, short_pay)) {
+                let realized = h.cash.add(&long).add(&short);
+                let quantity = h.long.add(&h.short);
+                if undo {
+                    cell.settled -= h.labels;
+                    cell.settled_quantity = cell.settled_quantity.sub(&quantity);
+                    cell.realized = cell.realized.sub(&realized);
+                } else {
+                    cell.settled += h.labels;
+                    cell.settled_quantity = cell.settled_quantity.add(&quantity);
+                    cell.realized = cell.realized.add(&realized);
+                }
+            }
+            // The joint cell: this determination's share of labels filled whole, under whether
+            // the cell's own side was paid. A side whose award is not stated is not counted.
+            let Some(unit) = (if at.buy { pay } else { short_pay }) else {
                 continue;
             };
-            let realized = h.cash.add(&long).add(&short);
-            let quantity = h.long.add(&h.short);
-            let cell = self.cells.entry(at.clone()).or_default();
-            if undo {
-                cell.settled -= h.labels;
-                cell.settled_quantity = cell.settled_quantity.sub(&quantity);
-                cell.realized = cell.realized.sub(&realized);
+            let Some(observed) = PosMag::from_u64(h.observed) else {
+                continue;
+            };
+            let filled = Q::from_u64(h.whole).over(Sign::Pos, &PosQ::whole(observed));
+            let unfilled = Q::one().sub(&filled);
+            let paid = unit.is_positive();
+            let shares = if paid {
+                [filled, Q::zero(), unfilled, Q::zero()]
             } else {
-                cell.settled += h.labels;
-                cell.settled_quantity = cell.settled_quantity.add(&quantity);
-                cell.realized = cell.realized.add(&realized);
+                [Q::zero(), filled, Q::zero(), unfilled]
+            };
+            for (slot, share) in cell.joint.iter_mut().zip(&shares) {
+                *slot = if undo { slot.sub(share) } else { slot.add(share) };
+            }
+            if undo {
+                cell.determinations -= 1;
+                cell.paid -= u64::from(paid);
+            } else {
+                cell.determinations += 1;
+                cell.paid += u64::from(paid);
             }
         }
     }

@@ -23,10 +23,30 @@ fn log_lower(x: &Q) -> Result<Q, String> {
 }
 
 pub fn bound(n: u64, hits: u64, alpha: &Q) -> Result<Q, String> {
-    if hits>n || !alpha.is_positive() || !Q::one().sub(alpha).is_positive(){return Err("invalid trial count or risk".into());}
-    if hits == 0 {
+    if hits > n {
+        return Err("invalid trial count or risk".into());
+    }
+    bound_q(n, &Q::from_u64(hits), alpha)
+}
+
+/// [`bound`] where each trial's event is a share `Y_i` in `[0, 1]` rather than a hit, and
+/// `hits` is their sum. `log(1 + t Y) >= Y log(1 + t)` on `[0, 1]` (the chord of a concave
+/// function), so `hits · log(1 + t)` still bounds `Σ log(1 + t Y_i)` from below and both
+/// tangent inversions hold as stated. A determination shared by many orders is one trial whose
+/// event is the share of them in the cell.
+pub fn bound_q(n: u64, hits: &Q, alpha: &Q) -> Result<Q, String> {
+    let trials = Q::from_u64(n);
+    if hits.is_negative()
+        || hits.compare(&trials) == exact::num::Cmp::Greater
+        || !alpha.is_positive()
+        || !Q::one().sub(alpha).is_positive()
+    {
+        return Err("invalid trial count or risk".into());
+    }
+    if hits.is_zero() {
         return Ok(Q::zero());
     }
+    let misses = trials.sub(hits);
     let count = PosQ::whole(PosMag::from_u64(n).ok_or("empty release population")?);
     let mut best = Q::zero();
     // Stakes 2^(-j), weights 1/((j+1)(j+2)) telescope to one. Truncation
@@ -41,10 +61,10 @@ pub fn bound(n: u64, hits: u64, alpha: &Q) -> Result<Q, String> {
             return Err("stake log".into());
         };
         let from_zero = penalty
-            .add(&log.lower.mul(&Q::from_u64(hits)))
+            .add(&log.lower.mul(hits))
             .mul(&Q::from_u64(scale));
         let from_one = penalty
-            .sub(&log.upper.mul(&Q::from_u64(n - hits)))
+            .sub(&log.upper.mul(&misses))
             .mul(&Q::from_u64(scale + 1))
             .add(&Q::from_u64(n));
         best = best.max(&from_zero).max(&from_one);
@@ -225,6 +245,20 @@ mod tests {
         let charge = divide(&alpha, &Q::from_u64(4 * 128 * 129))?;
         assert!(ordinary.sub(&partial(256, 128, &root(&charge, 128)?)?).is_positive());
         assert!(sparse(256, 128, &alpha)? == ordinary);
+        Ok(())
+    }
+
+    #[test]
+    fn shares_of_a_trial_bound_like_hits_and_never_above_them() -> Result<(), String> {
+        let risk = intake::forecast::number("1/20")?;
+        // Whole shares are hits.
+        assert!(bound_q(100, &Q::from_u64(80), &risk)? == bound(100, 80, &risk)?);
+        // A share between two hit counts bounds between their bounds.
+        let between = bound_q(100, &intake::forecast::number("161/2")?, &risk)?;
+        assert!(!bound(100, 80, &risk)?.sub(&between).is_positive());
+        assert!(!between.sub(&bound(100, 81, &risk)?).is_positive());
+        assert!(bound_q(10, &intake::forecast::number("21/2")?, &risk).is_err());
+        assert!(bound_q(10, &intake::forecast::number("-1/2")?, &risk).is_err());
         Ok(())
     }
 
