@@ -580,6 +580,11 @@ fn a_combination_is_a_certified_function_of_the_legs_it_declares() {
         // The legs, then the combination itself.
         assert!(f.claims.len() == 3 || f.claims.len() == 4, "{}", f.claims.len());
     }
+    // Each combination is read by its legs' function alone: no reading over its texts, and its
+    // determination counted, by why, as no trial of one.
+    let combos: Vec<&ClaimKey> = functions.iter().filter_map(|f| f.claims.last()).collect();
+    assert!(lowered.claims.iter().all(|c| !combos.contains(&&c.claim)));
+    assert_eq!(census.untried.get("Combination"), Some(&2), "{:?}", census.untried);
     let reply: Value = serde_json::from_str(COMBINATIONS).expect("the reply");
     let realized = paid(&reply);
     let held = check_factors(&lowered.factors, &realized);

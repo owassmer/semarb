@@ -304,6 +304,9 @@ pub enum Unread {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Untried {
     Disputed,
+    /// A combination whose payout its venue declares as a function of its legs: read exactly by
+    /// that function, so its determination is no trial of a program over its text.
+    Combination,
     /// The payout is not stated in an asset per contract.
     Unit,
     /// The venue states no value the determination rests on.
@@ -1708,6 +1711,16 @@ impl SystemOne {
             return self.restate(&touched);
         };
         let listed = self.listings.get(&claim).ok_or("a determined listing not read")?;
+        if listed.combination.is_some() {
+            // Read exactly by its legs' function: its determination tries no program over its
+            // text and teaches no reading of it. Counted, by why.
+            self.untried.insert(claim.clone(), Untried::Combination);
+            if let Some(l) = self.listings.get(&claim) {
+                touched.insert(l.read.clause()?);
+            }
+            self.rebuild_all(rebuild, &mut touched)?;
+            return self.restate(&touched);
+        }
         let made = trial(&listed.written, fix)?;
         let construction = listed.construction.clone();
         let read = listed.read.clone();
@@ -2277,7 +2290,8 @@ impl SystemOne {
             return Ok(());
         };
         // A combination: what it pays is a function of the legs it declares, by the venue's own
-        // declaration, whatever its texts are read as.
+        // declaration. That function is its whole reading: it is read as no program over its
+        // texts, at tick zero or after.
         if let Some(program) = &listed.combination {
             let mut claims: Vec<ClaimKey> = listed.read.legs.iter().map(|(leg, _)| leg.clone()).collect();
             claims.push(claim.clone());
@@ -2296,6 +2310,7 @@ impl SystemOne {
                         },
                     },
                 });
+                return Ok(());
             }
         }
         let construction = self.constructions.get(&listed.construction);
