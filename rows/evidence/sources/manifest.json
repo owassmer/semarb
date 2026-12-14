@@ -2,8 +2,8 @@
   "schema_version": 2,
   "generated_utc": "2026-12-07T22:15:55+00:00",
   "note": "Every file in sources/ is the exact whole issuer document as fetched, named by its SHA-256 digest. Cited passages in rows.json are [byte_start, byte_end) spans of these exact bytes.",
-  "document_count": 400,
-  "total_bytes": 30069220,
+  "document_count": 404,
+  "total_bytes": 34119606,
   "documents": [
     {
       "doc_key": "forecastex_cfbtc",
@@ -7547,6 +7547,54 @@
       "http_or_ftp_status": 200,
       "content_type": "text/html",
       "bytes": 5388109
+    },
+    {
+      "doc_key": "polymarket_asyncapi",
+      "sha256": "104277f63eebb1ced2028bfecb7cc109126b126bfd322991f58ca98b1506c7de",
+      "file": "104277f63eebb1ced2028bfecb7cc109126b126bfd322991f58ca98b1506c7de.json",
+      "origin": "polymarket-intl",
+      "issuer": "Polymarket",
+      "url": "https://docs.polymarket.com/asyncapi.json",
+      "fetched_utc": "2026-12-14T07:38:50+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "application/json",
+      "bytes": 30189
+    },
+    {
+      "doc_key": "polymarket_clob_openapi",
+      "sha256": "3ca17d5a7cbc2516a99fd99b84703010446a29e3705649a5cb065f605de63bd9",
+      "file": "3ca17d5a7cbc2516a99fd99b84703010446a29e3705649a5cb065f605de63bd9.yaml",
+      "origin": "polymarket-intl",
+      "issuer": "Polymarket",
+      "url": "https://docs.polymarket.com/api-spec/clob-openapi.yaml",
+      "fetched_utc": "2026-12-14T07:42:30+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/yaml",
+      "bytes": 234941
+    },
+    {
+      "doc_key": "polymarket_market_feed_sequencing",
+      "sha256": "828b4721ad1dfcc0cc36d6a05181b1fed3e3babc0a1163a39b1898c0b76dafd1",
+      "file": "828b4721ad1dfcc0cc36d6a05181b1fed3e3babc0a1163a39b1898c0b76dafd1.md",
+      "origin": "polymarket-intl",
+      "issuer": "Polymarket",
+      "url": "https://docs.polymarket.com/nex/market-feed-sequencing.md",
+      "fetched_utc": "2026-12-14T07:38:52+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/markdown; charset=utf-8",
+      "bytes": 4501
+    },
+    {
+      "doc_key": "polymarket_clob_sampling_markets_last_page",
+      "sha256": "e07cf967aae33b7a5a796530ea83f19e3ad3447852d0903f61429ff1aeefa5f4",
+      "file": "e07cf967aae33b7a5a796530ea83f19e3ad3447852d0903f61429ff1aeefa5f4.json",
+      "origin": "polymarket-intl",
+      "issuer": "Polymarket",
+      "url": "https://clob.polymarket.com/sampling-markets?limit=1000&next_cursor=aWQ6Nzc4Nzg3Mw==",
+      "fetched_utc": "2026-12-14T07:44:49+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "application/json",
+      "bytes": 3780755
     }
   ]
 }

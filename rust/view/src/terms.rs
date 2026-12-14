@@ -720,6 +720,9 @@ pub enum PaginationSpec {
         eof_field: Option<String>,
         /// Optional boolean has-next guard (e.g. Coinbase `"has_next"`).
         has_next_field: Option<String>,
+        /// The cursor the venue writes on the last page, where it writes one there instead of
+        /// leaving the cursor out (Polymarket's CLOB writes `"LTE="`): no page follows it.
+        end_cursor: Option<String>,
         /// If `true`, walk all pages once at startup (then page 1 incrementally); otherwise walk
         /// all pages every scheduled cycle.
         full_walk_once: bool,

@@ -653,6 +653,7 @@ impl HistoryCompiler {
                 cursor_field,
                 eof_field,
                 has_next_field,
+                end_cursor,
                 ..
             } => {
                 let flag = |field: &Option<String>| {
@@ -669,7 +670,7 @@ impl HistoryCompiler {
                 let more = flag(has_next_field)?;
                 let next = match value.get(cursor_field) {
                     None | Some(Value::Null) => None,
-                    Some(Value::String(s)) if s.is_empty() => None,
+                    Some(Value::String(s)) if s.is_empty() || end_cursor.as_ref() == Some(s) => None,
                     Some(Value::String(s)) => Some(s.clone()),
                     _ => return Err(error("history response cursor has wrong type")),
                 };

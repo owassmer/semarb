@@ -1673,7 +1673,7 @@ choice!(FeedPriority {
 });
 choice!(PaginationSpec {
     0 => Single,
-    1 => Cursor { cursor_param, cursor_field, limit, eof_field, has_next_field, full_walk_once, stamp_genesis },
+    1 => Cursor { cursor_param, cursor_field, limit, eof_field, has_next_field, end_cursor, full_walk_once, stamp_genesis },
     2 => Offset { limit, array_field, full_walk_once },
     3 => PageToken { token_param, token_field },
     4 => PerAccountWallet { path_template, cursor_param, cursor_path, limit, stamp_genesis },

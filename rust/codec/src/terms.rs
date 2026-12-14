@@ -1659,6 +1659,18 @@ fn parse_feed_manifest(
                         .get("has_next_field")
                         .and_then(Value::as_str)
                         .map(str::to_owned);
+                    let end_cursor = match pg.get("end_cursor") {
+                        None => None,
+                        Some(stated) => Some(
+                            stated
+                                .as_str()
+                                .filter(|text| !text.is_empty())
+                                .ok_or_else(|| {
+                                    DecodeError::new(origin, "venue/terms", "cursor pagination end_cursor is not a non-empty text")
+                                })?
+                                .to_owned(),
+                        ),
+                    };
                     let full_walk_once =
                         pg.get("full_walk_once").and_then(Value::as_bool) == Some(true);
                     let stamp_genesis =
@@ -1669,6 +1681,7 @@ fn parse_feed_manifest(
                         limit,
                         eof_field,
                         has_next_field,
+                        end_cursor,
                         full_walk_once,
                         stamp_genesis,
                     }

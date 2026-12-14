@@ -1563,7 +1563,7 @@ fn generate(sources: &[(String, Value)]) -> Result<String, String> {
             let mut counter = 0;
             let map = stated.as_object().ok_or(within("not an object".into()))?;
             for key in map.keys() {
-                if !matches!(key.as_str(), "provenance" | "places" | "dispatch" | "session" | "literals") {
+                if !matches!(key.as_str(), "provenance" | "places" | "dispatch" | "session" | "literals" | "batched") {
                     return Err(within(format!("unknown member {key:?}")));
                 }
             }
@@ -1632,10 +1632,34 @@ fn generate(sources: &[(String, Value)]) -> Result<String, String> {
                     pending.extend(next.holds.iter());
                 }
             }
+            // A venue that sends several frames as one JSON array (Polymarket's books on
+            // subscription) declares its message batched: a payload that is an array is each of
+            // its elements read as a frame, and any other payload is one frame.
+            let batched = match map.get("batched") {
+                None => false,
+                Some(Value::Bool(batched)) => *batched,
+                Some(_) => return Err(within("batched is true or false".into())),
+            };
+            let one = if batched { format!("{function}_frame") } else { function.clone() };
+            if batched {
+                let _ = writeln!(out, "\n/// The `{name}` message: one frame, or a list of frames.");
+                let _ = writeln!(
+                    out,
+                    "fn {function}(frame: Frame<'_>, root: Value<'_>, out: &mut Stated) -> Result<(), DecodeError> {{"
+                );
+                let _ = writeln!(out, "    if root.kind() == Kind::Array {{");
+                let _ = writeln!(out, "        for element in root.elements() {{");
+                let _ = writeln!(out, "            {one}(frame, element, out)?;");
+                let _ = writeln!(out, "        }}");
+                let _ = writeln!(out, "        return Ok(());");
+                let _ = writeln!(out, "    }}");
+                let _ = writeln!(out, "    {one}(frame, root, out)");
+                let _ = writeln!(out, "}}");
+            }
             let _ = writeln!(out, "\n/// The `{name}` message: each record it holds, where it holds it.");
             let _ = writeln!(
                 out,
-                "fn {function}(frame: Frame<'_>, root: Value<'_>, out: &mut Stated) -> Result<(), DecodeError> {{"
+                "fn {one}(frame: Frame<'_>, root: Value<'_>, out: &mut Stated) -> Result<(), DecodeError> {{"
             );
             let _ = writeln!(out, "    let mut found = false;");
             // Frames that are the session's own (a subscription's acknowledgement), by a token

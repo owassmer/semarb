@@ -980,6 +980,7 @@ pub(crate) fn run_rest_manifest_poller(
                     limit,
                     eof_field,
                     has_next_field,
+                    end_cursor,
                     full_walk_once,
                     stamp_genesis,
                 } => {
@@ -1082,7 +1083,7 @@ pub(crate) fn run_rest_manifest_poller(
                                 val.get(cursor_field.as_str())
                                     .or_else(|| val.get("cursor"))
                                     .and_then(Value::as_str)
-                                    .filter(|s| !s.is_empty())
+                                    .filter(|s| !s.is_empty() && end_cursor.as_deref() != Some(*s))
                                     .map(str::to_owned)
                             };
                             let page_eof = eof_flag || next_cursor.is_none();
@@ -3863,6 +3864,92 @@ mod tests {
                 assert!(accepted.contains(&topic), "{topic} is a topic Deribit accepted");
             }
         }
+    }
+
+    /// A declared subscribe template's parts.
+    struct DeclaredTemplate {
+        message: String,
+        fixed_topics: Vec<String>,
+        symbol_topics: Vec<String>,
+        keepalive: Option<(String, u64)>,
+    }
+
+    /// The one socket a source's declaration states, with its subscribe template's parts.
+    fn declared_template(source: &[u8]) -> DeclaredTemplate {
+        let declarations = codec::terms::decode_venue_terms(source).unwrap();
+        let manifest = declarations
+            .iter()
+            .find_map(|event| {
+                let view::Event::VenueTermDeclared(term) = event else {
+                    return None;
+                };
+                let view::VenueTermRule::FeedManifest(manifest) = &term.rule else {
+                    return None;
+                };
+                Some(manifest)
+            })
+            .unwrap();
+        let [stream] = manifest.ws_streams.as_slice() else {
+            panic!("one socket");
+        };
+        let view::WsSubscribeGrammar::Template { message, fixed_topics, symbol_topics, keepalive } = &stream.grammar else {
+            panic!("the socket subscribes by its declared template");
+        };
+        DeclaredTemplate {
+            message: message.clone(),
+            fixed_topics: fixed_topics.clone(),
+            symbol_topics: symbol_topics.clone(),
+            keepalive: keepalive.clone(),
+        }
+    }
+
+    fn recorded_payload(venue: &str, name: &str) -> serde_json::Value {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../rows/evidence/fixtures")
+            .join(venue)
+            .join(format!("{name}.json"));
+        let mut frame: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        frame["payload"].take()
+    }
+
+    /// OKX's declared template makes the subscribe message OKX accepted when recorded: the same
+    /// envelope around the recorded topics, each declared topic of the recorded swap among them,
+    /// and its documented "ping" as the keepalive.
+    #[test]
+    fn okx_template_reproduces_its_recorded_subscribe_request() {
+        let DeclaredTemplate { message, fixed_topics, symbol_topics, keepalive } =
+            declared_template(include_bytes!("../../../rows/sources/okx.json"));
+        let request = recorded_payload("okx", "ws_subscribe_request");
+        let topics = request["args"].as_array().unwrap().clone();
+        let made: serde_json::Value = serde_json::from_str(&template_message(&message, 0, &topics).unwrap()).unwrap();
+        assert_eq!(made, request);
+        assert!(!symbol_topics.is_empty());
+        for topic in &symbol_topics {
+            let topic = template_topic(topic, Some("BTC-USDT-SWAP")).unwrap();
+            assert!(topics.contains(&topic), "{topic} is a topic OKX accepted");
+        }
+        let fixed: Vec<serde_json::Value> = fixed_topics.iter().map(|topic| template_topic(topic, None).unwrap()).collect();
+        assert!(fixed.iter().any(|topic| topics.contains(topic)), "a fixed topic is one OKX accepted");
+        assert!(keepalive.is_some_and(|(text, every)| text == "ping" && every < 30));
+    }
+
+    /// Polymarket's declared template makes the recorded subscribe message exactly: its type and
+    /// the asset ids, each a bare token id, with its documented "PING" every ten seconds.
+    #[test]
+    fn polymarket_template_reproduces_its_recorded_subscribe_request() {
+        let DeclaredTemplate { message, fixed_topics, symbol_topics, keepalive } =
+            declared_template(include_bytes!("../../../rows/sources/polymarket-intl.json"));
+        let request = recorded_payload("polymarket-intl", "ws_subscribe_request");
+        let tokens: Vec<String> =
+            request["assets_ids"].as_array().unwrap().iter().map(|id| id.as_str().unwrap().to_owned()).collect();
+        let [topic] = symbol_topics.as_slice() else {
+            panic!("one topic per token");
+        };
+        let topics: Vec<serde_json::Value> = tokens.iter().map(|id| template_topic(topic, Some(id)).unwrap()).collect();
+        let made: serde_json::Value = serde_json::from_str(&template_message(&message, 0, &topics).unwrap()).unwrap();
+        assert_eq!(made, request);
+        assert!(fixed_topics.is_empty());
+        assert!(keepalive.is_some_and(|(text, every)| text == "PING" && every == 10));
     }
 
     /// A declared subscribe template fills its whole-string placeholders and nothing else, for the
