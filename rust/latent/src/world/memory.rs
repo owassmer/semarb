@@ -249,6 +249,9 @@ pub struct RecallCensus {
     pub audits: u64,
     pub audited: u64,
     pub found: u64,
+    /// Citations the tape makes that locate no passage in the document they cite (counted by the
+    /// history, which reads such a document whole).
+    pub unlocated_citations: usize,
 }
 
 /// Every tracked subject, one row each, in the order subjects were first tracked.
@@ -287,6 +290,10 @@ impl Memory {
     /// Take the maps the model has learned. The index holds content, so nothing is rekeyed.
     pub(super) fn set_maps(&mut self, recall: Recall) {
         self.recall = Some(recall);
+    }
+    /// Whether recall reads this memory: it has maps that ask for at least one neighbour.
+    pub(super) fn recalling(&self) -> bool {
+        self.recall.as_ref().is_some_and(|recall| recall.neighbors > 0)
     }
     /// Forget every subject, keeping the maps and the census, for a history that starts again.
     pub(super) fn clear(&mut self) {

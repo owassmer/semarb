@@ -791,7 +791,9 @@ pub(super) fn run(options: Options) -> Result<(), String> {
         move |digest| blobs.get_verified(digest).map_err(|e| e.to_string()),
         prior,
     )?;
-    history.audit_recall();
+    if options.audit_recall {
+        history.audit_recall();
+    }
     let mut run = Run {
         panel,
         table: Table::default(),
@@ -925,5 +927,6 @@ fn recall_census(history: &History) -> Result<serde_json::Value, String> {
         "audits": c.audits,
         "audited": c.audited,
         "found": c.found,
+        "unlocated_citations": c.unlocated_citations,
     }))
 }

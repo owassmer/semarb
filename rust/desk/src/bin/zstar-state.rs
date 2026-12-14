@@ -43,6 +43,9 @@ fn parse_prior(fields: &mut BTreeMap<String, String>) -> Result<Option<PriorOpti
 }
 struct Options {
     inspect: bool,
+    /// Rank recall exhaustively too at observations 1, 2, 4, 8, … and report how near it came
+    /// (`--audit-recall true`): for runs on the real tape, never for a test's few steps.
+    audit_recall: bool,
     architecture: latent::world::Architecture,
     horizons: Vec<u64>,
     tape: PathBuf,
@@ -108,6 +111,11 @@ impl Options {
         }
         let prior = parse_prior(&mut fields)?;
         let device = optional(&mut fields, "--device", "flex");
+        let audit_recall = match optional(&mut fields, "--audit-recall", "false").as_str() {
+            "true" => true,
+            "false" => false,
+            other => return Err(format!("--audit-recall takes true or false, not {other}")),
+        };
         // Experimental markout clocks (one second through one hour), not
         // a guessed latency or a cutoff for eventual settlement.
         let horizons = optional(
@@ -126,6 +134,7 @@ impl Options {
         };
         let mut options = Self {
             inspect: command == "preflight",
+            audit_recall,
             horizons,
             architecture: latent::world::Architecture::default(),
             tape: path("--tape")?,

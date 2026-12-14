@@ -93,7 +93,13 @@ fn recording(path: &Path, with_terms: bool) -> Result<u64, Box<dyn std::error::E
 fn options(root: &Path, reader: &Path, run: &str, offset: u64) -> Options {
     Options {
         inspect: false,
-        architecture: latent::world::Architecture::default(),
+        audit_recall: false,
+        // Recall has its own controls (latent's memory tests, and the audit on the real tape); with
+        // no recalled neighbours, these few steps code only what their rows' declared links state.
+        architecture: latent::world::Architecture {
+            neighbors: 0,
+            ..latent::world::Architecture::default()
+        },
         horizons: vec![1_000_000_000],
         tape: root.join("tape"),
         reader: reader.into(),

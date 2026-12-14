@@ -51,7 +51,8 @@ Checkpoints become `semarb world 5`; a world 4 checkpoint is refused, not reinte
 
 A key that reads only a subject's numeric state makes two unrelated markets at the same price and
 size identical. Every subject that the tape states text about carries a **text code**: its own
-statements (a listing's declared texts, such as title and rules; a governing source's document)
+statements (a listing's declared texts, such as title and rules; a governing source's passages
+that the venue terms cite, read as rows read them, or its whole text where nothing cites it)
 pooled through the reader and mapped to `C` dimensions by the network's learned `text_code`. The
 `text_code` map trains through each row's own language token; a neighbour's code is computed once,
 by the coder current when the subject is first tracked (open: in training the coder moves, so stored

@@ -14,9 +14,9 @@ use exact::{
 };
 use reading::{
     archive::Prior,
-    corpus::{Corpus, Document, Rulebook},
+    corpus::{Corpus, Document, DocumentError, Rulebook},
     processor::Processor,
-    source_text::{PassageText, SourceText},
+    source_text::{Fault, PassageText, SourceText},
 };
 use super::memory::{Code, Recall};
 use super::network::Coder;
@@ -119,6 +119,9 @@ pub struct History {
     /// of two, and how many observations there have been.
     audit: bool,
     observations: u64,
+    /// Every citation the tape makes that locates no passage in the document it cites, by the key
+    /// its passage would have: what is read of that document is its whole text.
+    unlocated: BTreeSet<[u8; 32]>,
     coder: Option<Arc<Coder>>,
     /// Subjects first tracked since the last coding, with their rows, in that order, whose
     /// statements the tape may state: listings and governing sources.
@@ -294,6 +297,7 @@ impl History {
             memory,
             audit: self.audit,
             observations: self.observations,
+            unlocated: std::mem::take(&mut self.unlocated),
             coder,
             ..Self::default()
         };
@@ -310,16 +314,26 @@ impl History {
     }
     /// What recall has cost, and how near the exhaustive ranking it came where audited.
     pub fn recall_census(&self) -> super::memory::RecallCensus {
-        self.memory.census()
+        let mut census = self.memory.census();
+        census.unlocated_citations = self.unlocated.len();
+        census
     }
     /// Code every subject first tracked since the last coding, from its own statements, before any
     /// recall reads the memory. Subjects the tape states no text about keep no code.
-    fn code_uncoded(&mut self, view: &View, processor: &Processor) -> Result<(), String> {
+    fn code_uncoded(&mut self, view: &View, processor: &Processor, only: Option<&[usize]>) -> Result<(), String> {
         if self.uncoded.is_empty() {
             return Ok(());
         }
+        // A code is computed when something first reads it: every subject where recall reads the
+        // memory, else only the rows named (a row's declared links).
+        let (uncoded, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.uncoded)
+            .into_iter()
+            .partition(|(_, row)| only.is_none_or(|rows| rows.contains(row)));
+        self.uncoded = waiting;
+        if uncoded.is_empty() {
+            return Ok(());
+        }
         let coder = Arc::clone(self.coder.as_ref().ok_or("subjects to code, and no coder")?);
-        let uncoded = std::mem::take(&mut self.uncoded);
         let mut stated: Vec<(usize, Vec<Text>)> = Vec::new();
         for (subject, row) in &uncoded {
             let texts = self.statements(view, subject, processor)?;
@@ -336,16 +350,24 @@ impl History {
         }
         Ok(())
     }
-    /// What the tape states about `subject` in text: a listing's declared texts, a governing
-    /// source's document as its lineage holds it at this cut.
+    /// What the tape states about `subject` in text: the inline passages of an agreement's resolved
+    /// terms, a listing's or not; a governing
+    /// source's passages that the venue terms cite from its active version at this cut, read as
+    /// rows read a cited passage, or its whole text where no declaration cites it.
     fn statements(&mut self, view: &View, subject: &Subject, processor: &Processor) -> Result<Vec<Text>, String> {
         match subject {
             Subject::Agreement(agreement) => {
-                let Some(listing) = view.listing(agreement) else {
-                    return Ok(Vec::new());
+                // A listing's resolved terms, or those of an agreement that is not a listing (a
+                // series, an event, a collection), resolved the same way.
+                let params = match view.listing(agreement) {
+                    Some(listing) => listing.params,
+                    None => match view.agreement_params(agreement) {
+                        Some(params) => params,
+                        None => return Ok(Vec::new()),
+                    },
                 };
                 let mut texts = Vec::new();
-                for p in &listing.params {
+                for p in &params {
                     if let ParamValue::Inline { source, text } = &p.value {
                         texts.push(self.inline(source, text.bytes(), processor)?);
                     }
@@ -376,10 +398,38 @@ impl History {
                 };
                 let doc = Document::of(record.version.clone(), bytes)
                     .map_err(|e| format!("source digest: {e:?}"))?;
-                Ok(vec![self.text(&doc, processor)?])
+                let cited: Vec<view::TermCitation> = view
+                    .venue_terms()
+                    .values()
+                    .flat_map(|term| term.provenance.iter())
+                    .cloned()
+                    .collect();
+                self.governing(&cited, &doc, processor)
             }
             Subject::Intervention(_) | Subject::Reported { .. } | Subject::Desk => Ok(Vec::new()),
         }
+    }
+    /// What is read of a governing document, by rows and by codes alike: the passages `citations`
+    /// name in its version that the tape locates in it, or its whole text where it locates none. A
+    /// row passes its own listing's citations; a source's code passes every venue term's.
+    fn governing(
+        &mut self,
+        citations: &[view::TermCitation],
+        doc: &Document,
+        processor: &Processor,
+    ) -> Result<Vec<Text>, String> {
+        let mut texts = Vec::new();
+        for citation in citations.iter().filter(|c| &c.version == doc.version()) {
+            if let Some(text) = self.cited_text(doc, citation, processor)? {
+                texts.push(text);
+            }
+        }
+        if texts.is_empty() {
+            return Ok(vec![self.text(doc, processor)?]);
+        }
+        texts.sort_by_key(|t| t.key);
+        texts.dedup_by(|a, b| a.key == b.key);
+        Ok(texts)
     }
     /// A passage a writer states in a message itself, tokenized once per distinct text.
     fn inline(&mut self, source: &Source, bytes: &[u8], processor: &Processor) -> Result<Text, String> {
@@ -533,12 +583,14 @@ impl History {
     /// Read only the exact verbatim span `[from..through]` established by a
     /// `TermCitation` (e.g. a two-sentence clause inside a 500 KB OpenAPI spec),
     /// preserving full fidelity without feeding unrelated specification boilerplate.
+    /// None when the citation locates no passage in `doc`: the tape then states no passage of it,
+    /// and the citation is counted in `unlocated`.
     fn cited_text(
         &mut self,
         doc: &Document,
         citation: &view::TermCitation,
         processor: &Processor,
-    ) -> Result<Text, String> {
+    ) -> Result<Option<Text>, String> {
         let version = doc.version().clone();
         let mut h = Sha256::new();
         h.update(b"cited_passage\0");
@@ -548,14 +600,28 @@ impl History {
         h.update(citation.through.as_bytes());
         let key: [u8; 32] = h.finalize().into();
         if let Some(tokens) = self.sources.get(&key).and_then(Weak::upgrade) {
-            return Ok(Text {
+            return Ok(Some(Text {
                 version,
                 key,
                 tokens,
-            });
+            }));
         }
         let layer = SourceText::read(doc).map_err(|e| e.to_string())?;
-        let [first, last] = layer.quoted_passages(citation).map_err(|e| e.to_string())?;
+        let [first, last] = match layer.quoted_passages(citation) {
+            Ok(passages) => passages,
+            Err(Fault::Span(DocumentError::Span)) => {
+                self.unlocated.insert(key);
+                return Ok(None);
+            }
+            Err(
+                fault @ (Fault::Text(_)
+                | Fault::Pdf(_)
+                | Fault::Workbook(_)
+                | Fault::Span(
+                    DocumentError::Digest | DocumentError::Version | DocumentError::CompetingVersion,
+                )),
+            ) => return Err(fault.to_string()),
+        };
         let bounds = |p: &PassageText| -> Result<(usize, std::ops::Range<usize>), String> {
             let small = |m: &Mag| -> Result<usize, String> {
                 match m {
@@ -594,11 +660,11 @@ impl History {
         }
         let tokens = Arc::new(ids);
         self.sources.insert(key, Arc::downgrade(&tokens));
-        Ok(Text {
+        Ok(Some(Text {
             version,
             key,
             tokens,
-        })
+        }))
     }
     pub fn observe(
         &mut self,
@@ -610,8 +676,8 @@ impl History {
         book_seq: Option<u64>,
     ) -> Result<Observation, String> {
         let cut = self.next.checked_sub(1).ok_or("empty history")?;
-        self.code_uncoded(view, processor)?;
-        {
+        if self.memory.recalling() {
+            self.code_uncoded(view, processor, None)?;
             let tracks = &self.tracks;
             self.memory.settle(&|row| &tracks[row].latest)?;
         }
@@ -752,15 +818,15 @@ impl History {
             let corpus = Corpus::default();
             let closure = book.close(&corpus);
             missing_sources = closure.disputed.len();
-            for doc in closure.documents {
-                sources.push(self.text(doc, processor)?);
-            }
             // Pre-tape archived documents are consulted ONLY when no on-tape lineage exists
             // for that source and the listing's own cited venue terms name that exact digest.
             let citations = match view.public_spec(&book.listing) {
                 Ok(Some((term, _))) => term.provenance.as_slice(),
                 Ok(None) | Err(_) => &[],
             };
+            for doc in closure.documents {
+                sources.extend(self.governing(citations, doc, processor)?);
+            }
             for source in closure.owed {
                 let matching_citation = citations.iter().find(|c| c.version.source == source);
                 if let Some(lineage) = view.source_lineage(&source) {
@@ -794,11 +860,7 @@ impl History {
                             }
                             let doc = Document::of(r.version.clone(), bytes)
                                 .map_err(|e| format!("source digest: {e:?}"))?;
-                            let item = match matching_citation.filter(|c| c.version == r.version) {
-                                Some(citation) => self.cited_text(&doc, citation, processor)?,
-                                None => self.text(&doc, processor)?,
-                            };
-                            sources.push(item);
+                            sources.extend(self.governing(citations, &doc, processor)?);
                             continue;
                         }
                     }
@@ -809,7 +871,7 @@ impl History {
                 if let Some(prior) = &self.prior {
                     if let Some(citation) = matching_citation {
                         if let Ok(doc) = prior.document(citation, at.wall_ns) {
-                            sources.push(self.cited_text(&doc, citation, processor)?);
+                            sources.extend(self.governing(citations, &doc, processor)?);
                             continue;
                         }
                     }
@@ -846,6 +908,7 @@ impl History {
             .filter(|row| !own_rows.contains(row))
             .collect();
         let exclude: Vec<usize> = declared_rows.iter().chain(&own_rows).copied().collect();
+        self.code_uncoded(view, processor, Some(&declared_rows))?;
         self.observations += 1;
         let audit = self.audit && self.observations.is_power_of_two();
         let recalled = {
