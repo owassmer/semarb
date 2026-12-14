@@ -1264,8 +1264,8 @@ struct Parts {
     strata: Vec<[usize; STRATA]>,
 }
 
-/// How many strata there are.
 // classified(wire_fact): the five strata of `Stratum`
+/// How many strata there are.
 const STRATA: usize = 5;
 
 const BY_RANK: [Stratum; STRATA] = [
