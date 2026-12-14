@@ -194,8 +194,12 @@ def base_env(
     # No compiler wrapper: a wrapper that returns rustc's output at the end of the compile (sccache)
     # hides each library's metadata from cargo until its codegen is done, so nothing pipelines.
     env.pop("RUSTC_WRAPPER", None)
+    # Set from the file as it is now, never inherited: a job's environment is the runner's, and
+    # a job (the gate's own Python suite) builds environments of its own from it.
     if TEST_PRIORITIES.is_file():
         env["SEMARB_NEXTEST_PRIORITIES"] = str(TEST_PRIORITIES)
+    else:
+        env.pop("SEMARB_NEXTEST_PRIORITIES", None)
     return env
 
 

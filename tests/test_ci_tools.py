@@ -719,6 +719,10 @@ def test_a_green_gates_slowest_tests_become_the_next_runs_priorities(tmp_path: P
     assert env["SEMARB_NEXTEST_PRIORITIES"] == str(path)
     path.unlink()
     assert runner.nextest_config_args(work, tmp_path) == []
+    # Inside a CI job the runner's own environment names the file; once it is gone, no
+    # environment built from that one names it (14 Dec 19:54-20:02Z: it did, and this suite failed
+    # in every gate until the file was moved aside).
+    monkeypatch.setenv("SEMARB_NEXTEST_PRIORITIES", str(path))
     assert "SEMARB_NEXTEST_PRIORITIES" not in runner.base_env(work, tmp_path / "target", tmp_path / "tmp", "", incremental=False)
 
 
