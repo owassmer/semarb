@@ -1631,10 +1631,6 @@ pub struct View {
     account_positions: BTreeMap<(String, String), AccountPositions>,
     open_rfqs: BTreeMap<(String, String), RfqRecord>,
     source_lineages: BTreeMap<Key, SourceLineage>,
-    /// Public inline bodies are pinned to the records that actually contained those bytes.
-    /// Listing record chains also contain unrelated metadata and inherited terms, so they
-    /// cannot establish a particular body's observation time.
-    inline_source_receipts: BTreeMap<(Key, [u8; 32]), BTreeSet<u64>>,
     /// Private account-scoped documentary evidence (`Event::AccountSourceServed`), completely
     /// isolated from public governing `source_lineages`, `reading::Corpus`, and `rust/latent`.
     account_evidence_lineages: BTreeMap<Key, SourceLineage>,
@@ -1877,7 +1873,6 @@ impl View {
                 params,
                 legs,
             } => {
-                self.record_inline_source_receipts(cut, params);
                 let key = scoped_key(listing.id());
                 let source = self.names.name(constituting_source.id());
                 let stated: Vec<stored::StoredParam> =
@@ -1917,7 +1912,6 @@ impl View {
                 }
             }
             Event::AgreementTerms { agreement, params } => {
-                self.record_inline_source_receipts(cut, params);
                 let key = scoped_key(agreement.id());
                 let stated: Vec<stored::StoredParam> =
                     params.iter().map(|p| self.names.store_param(p)).collect();
@@ -3802,11 +3796,6 @@ impl View {
             ("account_positions", n(self.account_positions.len())),
             ("open_rfqs", n(self.open_rfqs.len())),
             ("source_lineages", n(self.source_lineages.len())),
-            ("inline_source_receipts", n(self.inline_source_receipts.len())),
-            (
-                "inline_source_receipt_cuts",
-                n(self.inline_source_receipts.values().map(BTreeSet::len).sum()),
-            ),
             ("account_evidence_lineages", n(self.account_evidence_lineages.len())),
             ("open_reserves", n(self.open_reserves.len())),
             ("order_addresses", n(self.order_addresses.len())),
@@ -5227,30 +5216,6 @@ impl View {
             sources,
             verdict: self.check_account_conservation(origin, account),
         }
-    }
-
-    fn record_inline_source_receipts(&mut self, cut: u64, params: &[Param]) {
-        for param in params {
-            if let ParamValue::Inline { source, text } = &param.value {
-                let digest = crate::source::sha256_digest(text.bytes());
-                let bytes: [u8; 32] = digest.bytes().try_into().expect("SHA-256 width");
-                self.inline_source_receipts
-                    .entry((scoped_key(source.id()), bytes))
-                    .or_default()
-                    .insert(cut);
-            }
-        }
-    }
-
-    pub fn has_inline_source_receipt(
-        &self,
-        source: &Source,
-        digest: &[u8; 32],
-        observed_cut: u64,
-    ) -> bool {
-        self.inline_source_receipts
-            .get(&(scoped_key(source.id()), *digest))
-            .is_some_and(|receipts| receipts.contains(&observed_cut))
     }
 
     pub fn source_lineage(&self, source: &Source) -> Option<&SourceLineage> {
