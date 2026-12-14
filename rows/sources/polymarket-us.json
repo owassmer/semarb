@@ -14,6 +14,7 @@
     "rest/positions": "polymarket-us.positions",
     "rest/rfqs": "polymarket-us.rfqs",
     "rest/incentives": "polymarket-us.incentives",
+    "rest/incentive_earnings": "polymarket-us.incentive_earnings",
     "ws/markets": "polymarket-us.ws_markets",
     "ws/private": "polymarket-us.ws_private"
   },
@@ -60,6 +61,21 @@
         "includes": "none"
       },
       "fields": []
+    },
+    "incentive_earning": {
+      "declares": "account_terms",
+      "subject": {"at": "$.marketSlug", "with": ["$.date", "$.programType"], "registry": "polymarket-us incentive earning"},
+      "whole": false,
+      "provenance": [
+        {"doc_key": "pmus_get_your_incentive_earnings", "sha256": "720b12adcac0aa8371dd91192a866b3582b881b7f52042d536d950338afbc189", "file": "sources/720b12adcac0aa8371dd91192a866b3582b881b7f52042d536d950338afbc189.md", "from": "    gateway.incentives.v1.UserReward:", "through": "          type: string\n  securitySchemes:"}
+      ],
+      "fields": [
+        {"at": "$.marketSlug", "states": "market", "as": {"agreement": "polymarket-us market"}},
+        {"at": "$.date", "states": "date", "as": {"quantity": "polymarket-us eastern date"}},
+        {"at": "$.programType", "states": "program_type", "as": {"quantity": "polymarket-us incentive program type"}},
+        {"at": "$.status", "states": "status", "as": {"quantity": "polymarket-us incentive earning status"}},
+        {"at": "$.reward", "states": "reward_usd", "as": "decimal"}
+      ]
     },
     "incentive_market": {
       "declares": "agreement",
@@ -112,6 +128,14 @@
     }
   },
   "messages": {
+    "polymarket-us.incentive_earnings": {
+      "provenance": [
+        {"doc_key": "pmus_get_your_incentive_earnings", "sha256": "720b12adcac0aa8371dd91192a866b3582b881b7f52042d536d950338afbc189", "file": "sources/720b12adcac0aa8371dd91192a866b3582b881b7f52042d536d950338afbc189.md", "from": "Returns rewards earned by the authenticated caller.", "through": "            $ref: '#/components/schemas/gateway.incentives.v1.UserReward'"}
+      ],
+      "places": [
+        {"each": "$.rewards[*]", "record": "incentive_earning"}
+      ]
+    },
     "polymarket-us.incentives": {
       "provenance": [
         {"doc_key": "pmus_get_incentive_programs", "sha256": "983227ba012d28b86250ec04cbd69b9eda8ae0152f606ba9bcc1c6ed366c17ba", "file": "sources/983227ba012d28b86250ec04cbd69b9eda8ae0152f606ba9bcc1c6ed366c17ba.md", "from": "    v1ListIncentivesResponse:", "through": "description: Pagination token for next page. Empty if no more results"}
@@ -134,6 +158,34 @@
     }
   },
   "terms": [
+    {
+      "id": "pmus.liquidity_incentive",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {"doc_key": "pmus_liquidity_incentive_program", "sha256": "bce4bd22e209e4600df92ecbe46071025b76fa35e6fd2a7cef8ac948122a50ad", "file": "sources/bce4bd22e209e4600df92ecbe46071025b76fa35e6fd2a7cef8ac948122a50ad.md", "from": "### How does scoring work?", "through": "Rewards under \\$1.00 are not paid out."},
+        {"doc_key": "pmus_get_incentive_programs", "sha256": "983227ba012d28b86250ec04cbd69b9eda8ae0152f606ba9bcc1c6ed366c17ba", "file": "sources/983227ba012d28b86250ec04cbd69b9eda8ae0152f606ba9bcc1c6ed366c17ba.md", "from": "    v1TimePeriod:", "through": "description: TimePeriod describes a specific incentive program within a time window."}
+      ],
+      "why": "Polymarket US's Liquidity Incentive Program pays accounts for resting limit orders. Its page states the rule: every second a snapshot of the book; an order scores its size times the Discount Factor to the number of ticks from the best price; on each side the exchange walks from the best price outward until the Target Size is reached, the orders within that range score and those beyond it do not, and a side that does not reach it does not qualify; each side is normalized to 1.0 per snapshot; a program with a Max Spread pays a second only when both sides reach the Target Size with each side's size-adjusted price within the Max Spread of the midpoint between the two, and a second that fails is forfeited, not redistributed; a program without one scores each side on its own. Rewards under $1.00 are not paid. They are calculated within 5 business days of a period ending and credited within 2 business days of that, 7 in all. The page does not say how a second's reward divides between the two sides, so no side share is stated here. Each time period's own figures are the incentive_period records.",
+      "scope": {"role": null, "when": []},
+      "rule": {
+        "kind": "resting_reward",
+        "program_registry": "polymarket-us incentive period",
+        "applies": {"param": "program_type", "is": "liquidityProgram"},
+        "market": "market",
+        "asset": "USD",
+        "reward": {"param": "reward_pool_usd", "per_unit": "1"},
+        "start": "start",
+        "end": "end",
+        "target_size": "target_size",
+        "discount_factor": {"param": "discount_factor", "per_unit": "1"},
+        "max_spread": "max_spread",
+        "snapshot_seconds": "1",
+        "both_sides": false,
+        "minimum_payout": "1.00",
+        "credited_within_business_days": 7
+      }
+    },
     {
       "id": "pmus.taker_fee_api_straight",
       "effective_from": "2026-11-21T05:01:00Z",
@@ -619,6 +671,17 @@
             "every_n_cycles": 10,
             "phase_offset": 0,
             "dedup_unchanged": true
+          },
+          {
+            "channel": "rest/incentive_earnings",
+            "path": "/v1/incentives/earnings",
+            "host_kind": "primary",
+            "require_auth": true,
+            "auth_only": true,
+            "priority": "history_backfill",
+            "pagination": { "kind": "single" },
+            "every_n_cycles": 10,
+            "phase_offset": 0
           },
           {
             "channel": "rest/events_closed",

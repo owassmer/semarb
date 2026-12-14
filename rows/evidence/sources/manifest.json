@@ -2,8 +2,8 @@
   "schema_version": 2,
   "generated_utc": "2026-12-07T22:15:55+00:00",
   "note": "Every file in sources/ is the exact whole issuer document as fetched, named by its SHA-256 digest. Cited passages in rows.json are [byte_start, byte_end) spans of these exact bytes.",
-  "document_count": 407,
-  "total_bytes": 34287700,
+  "document_count": 408,
+  "total_bytes": 34292169,
   "documents": [
     {
       "doc_key": "forecastex_cfbtc",
@@ -7631,6 +7631,18 @@
       "http_or_ftp_status": 200,
       "content_type": "text/markdown; charset=utf-8",
       "bytes": 9560
+    },
+    {
+      "doc_key": "pmus_get_your_incentive_earnings",
+      "sha256": "720b12adcac0aa8371dd91192a866b3582b881b7f52042d536d950338afbc189",
+      "file": "720b12adcac0aa8371dd91192a866b3582b881b7f52042d536d950338afbc189.md",
+      "origin": "polymarket-us",
+      "issuer": "Polymarket US",
+      "url": "https://docs.polymarket.us/api-reference/incentives/get-your-incentive-earnings.md",
+      "fetched_utc": "2026-12-14T16:57:02+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/markdown; charset=utf-8",
+      "bytes": 4469
     }
   ]
 }

@@ -618,6 +618,60 @@ pub struct TransferEndpointSpec {
     pub history_stream: String,
 }
 
+/// A venue's program that pays accounts for orders resting near the price, as its published rule
+/// states it. Each program is an agreement of `program_registry` that names the market it pays
+/// in and states its own figures; this term says which of the program's parameters is which and
+/// the rule every program of the venue is scored by.
+///
+/// The rule: once every `snapshot_seconds` the venue reads the book, each snapshot weighted
+/// alike. On each side it walks from the best price outward, adding resting size, until the
+/// total reaches the program's target size; an order scores only if the walk reaches it, and a
+/// side that never reaches the target scores nothing. The anchor price is the first level at
+/// which the walked size reaches `anchor_share_of_target` of the target, or the best price.
+/// An order at or better than the anchor scores its size, one behind it its size times the
+/// discount factor to the power of the ticks behind. Each side's scores are divided by their
+/// sum, so a side of a counted snapshot is shared out whole. Where `both_sides`, a snapshot
+/// counts only when both sides reach the target; where the program states a maximum spread,
+/// only when both do and each side's walk ends within that distance of the midpoint of the two.
+/// A snapshot that does not count pays nobody, and its part of the reward is not shared out
+/// among the others.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RestingRewardSpec {
+    pub program_registry: String,
+    /// The program parameter and the value of it that marks a program this rule scores.
+    pub applies: (String, String),
+    /// The program parameter that names the market.
+    pub market: String,
+    pub asset: String,
+    /// The program's reward over its period: the parameter, and how many of its count are one
+    /// unit of the asset.
+    pub reward: (String, PosQ),
+    /// The parameters that state when the period starts and when it ends.
+    pub start: String,
+    pub end: String,
+    /// The parameter that states the target size, in contracts.
+    pub target_size: String,
+    /// The discount factor: the parameter, and how many of its count are a factor of one.
+    pub discount_factor: (String, PosQ),
+    /// The parameter that states the maximum spread, in price units, where a program has one.
+    pub max_spread: Option<String>,
+    /// The most one account is paid, where a program states it: the parameter and its count per
+    /// unit of the asset.
+    pub max_reward_per_account: Option<(String, PosQ)>,
+    pub snapshot_seconds: PosQ,
+    /// The share of the target at which the walk sets the anchor; none where the anchor is the
+    /// best price.
+    pub anchor_share_of_target: Option<PosQ>,
+    pub both_sides: bool,
+    /// The part of a counted snapshot's reward each side shares out, where the venue states it.
+    pub side_share: Option<PosQ>,
+    /// The least a program pays an account for a period; a smaller amount is not paid.
+    pub minimum_payout: PosQ,
+    /// The most business days after a period ends by which the venue states the reward is
+    /// credited, where it states a bound.
+    pub credited_within_business_days: Option<u64>,
+}
+
 /// A value of a transfer that enters its request body by slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransferSlot {
@@ -1071,6 +1125,7 @@ pub enum VenueTermRule {
     FeedManifest(FeedManifestSpec),
     CapitalEnvironment(CapitalEnvironmentSpec),
     TransferEndpoint(TransferEndpointSpec),
+    RestingReward(Box<RestingRewardSpec>),
 }
 
 /// A published posting law evaluated on named, independently recorded occurrence values.

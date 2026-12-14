@@ -994,6 +994,18 @@ impl<'f> Statement<'f> {
         self.params.iter().any(|param| param.quantity == quantity)
     }
 
+    /// Name the record's subject by a further member of the record, where the venue names it by
+    /// several. A record that lacks the member is refused.
+    pub fn subject_with(&mut self, part: Option<Value<'_>>) -> Result<(), DecodeError> {
+        let Some(part) = part.and_then(stated_text) else {
+            return Err(self.refused("lacks a member its subject is named by".into()));
+        };
+        if let Some((_, subject)) = &mut self.subject {
+            *subject = format!("{subject}/{part}");
+        }
+        Ok(())
+    }
+
     /// Name the record's subject within the record holding it: what the holder names there,
     /// then the record's own name. A record whose holder names nothing there is refused.
     pub fn within(&mut self, holder: Option<Value<'_>>) -> Result<(), DecodeError> {

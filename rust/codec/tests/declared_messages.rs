@@ -866,9 +866,9 @@ fn a_kalshi_settlement_is_stated_by_its_declaration() {
 }
 
 /// Kalshi's reply to a transfer between exchange shards is one record that is the whole payload:
-/// the id Kalshi gave the transfer, stated for the account that asked. No transfer has been
-/// made, so no reply is recorded; this is the shape its OpenAPI schema states
-/// (IntraExchangeInstanceTransferResponse), and a body without the id is refused.
+/// the id Kalshi gave the transfer, stated for the account that asked, in the shape its OpenAPI
+/// schema states (IntraExchangeInstanceTransferResponse); a body without the id is refused. The
+/// replies Kalshi gave the transfers of 2026-12-14 are read in tests/incentive_messages.rs.
 #[test]
 fn a_kalshi_transfer_reply_states_the_transfers_id() {
     let reply = br#"{"transfer_id":"3f2b7c0e-5d1a-4c8e-9b6f-0a1d2e3f4a5b"}"#;

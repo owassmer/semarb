@@ -1371,6 +1371,102 @@ fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
                 history_stream: text("history_stream")?,
             }))
         }
+        "resting_reward" => {
+            let refuse = |why: &str| DecodeError::new(origin, "venue/terms", format!("resting_reward: {why}"));
+            if let Some(key) = obj.keys().find(|k| {
+                !matches!(
+                    k.as_str(),
+                    "kind" | "program_registry" | "applies" | "market" | "asset" | "reward" | "start" | "end"
+                        | "target_size" | "discount_factor" | "max_spread" | "max_reward_per_account"
+                        | "snapshot_seconds" | "anchor_share_of_target" | "both_sides" | "side_share"
+                        | "minimum_payout" | "credited_within_business_days"
+                )
+            }) {
+                return Err(refuse(&format!("unknown field {key:?}")));
+            }
+            let text = |field: &str| {
+                obj.get(field)
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .ok_or_else(|| refuse(&format!("{field} is not a non-empty string")))
+            };
+            // A program parameter that counts in the venue's own unit: its name and how many of
+            // that count are one.
+            let counted = |field: &str, stated: &Value| -> Result<(String, PosQ), DecodeError> {
+                let param = stated
+                    .get("param")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| refuse(&format!("{field} names no param")))?;
+                let per_unit = parse_pos_q(
+                    origin,
+                    "resting_reward per_unit",
+                    stated.get("per_unit").ok_or_else(|| refuse(&format!("{field} states no per_unit")))?,
+                )?;
+                Ok((param.to_owned(), per_unit))
+            };
+            let required = |field: &str| obj.get(field).ok_or_else(|| refuse(&format!("missing {field}")));
+            let applies = required("applies")?;
+            let word = |stated: &Value, key: &str| {
+                stated
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .ok_or_else(|| refuse(&format!("applies states no {key}")))
+            };
+            let both_sides = match required("both_sides")? {
+                Value::Bool(both) => *both,
+                Value::Null | Value::Number(_) | Value::String(_) | Value::Array(_) | Value::Object(_) => {
+                    return Err(refuse("both_sides is true or false"))
+                }
+            };
+            let credited_within_business_days = match obj.get("credited_within_business_days") {
+                None => None,
+                Some(stated) => Some(
+                    stated
+                        .as_u64()
+                        .filter(|days| *days > 0)
+                        .ok_or_else(|| refuse("credited_within_business_days is a count of days"))?,
+                ),
+            };
+            let max_spread = match obj.get("max_spread") {
+                None => None,
+                Some(_) => Some(text("max_spread")?),
+            };
+            let max_reward_per_account = match obj.get("max_reward_per_account") {
+                None => None,
+                Some(stated) => Some(counted("max_reward_per_account", stated)?),
+            };
+            let anchor_share_of_target = match obj.get("anchor_share_of_target") {
+                None => None,
+                Some(stated) => Some(parse_pos_q(origin, "resting_reward anchor_share_of_target", stated)?),
+            };
+            let side_share = match obj.get("side_share") {
+                None => None,
+                Some(stated) => Some(parse_pos_q(origin, "resting_reward side_share", stated)?),
+            };
+            Ok(VenueTermRule::RestingReward(Box::new(view::RestingRewardSpec {
+                program_registry: text("program_registry")?,
+                applies: (word(applies, "param")?, word(applies, "is")?),
+                market: text("market")?,
+                asset: text("asset")?,
+                reward: counted("reward", required("reward")?)?,
+                start: text("start")?,
+                end: text("end")?,
+                target_size: text("target_size")?,
+                discount_factor: counted("discount_factor", required("discount_factor")?)?,
+                max_spread,
+                max_reward_per_account,
+                snapshot_seconds: parse_pos_q(origin, "resting_reward snapshot_seconds", required("snapshot_seconds")?)?,
+                anchor_share_of_target,
+                both_sides,
+                side_share,
+                minimum_payout: parse_pos_q(origin, "resting_reward minimum_payout", required("minimum_payout")?)?,
+                credited_within_business_days,
+            })))
+        }
         other => Err(DecodeError::new(
             origin,
             "venue/terms",

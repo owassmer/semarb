@@ -539,7 +539,8 @@
         {"doc_key": "kalshi_openapi", "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3", "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml", "from": "    CreditHistory:", "through": "description: Time the credit was created."}
       ],
       "fields": [
-        {"at": "$.type", "states": "credit type", "as": {"quantity": "kalshi credit type"}}
+        {"at": "$.type", "states": "credit type", "as": {"quantity": "kalshi credit type"}},
+        {"at": "$.reason", "states": "reason", "as": {"text": "kalshi credit reason"}}
       ]
     },
     "settlement": {
@@ -2582,6 +2583,35 @@
             }
           ]
         }
+      }
+    },
+    {
+      "id": "kalshi.liquidity_incentive",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {"doc_key": "kalshi_liquidity_incentive_program", "sha256": "ff06b1dbe91e1bfb434e81cf60fae757de58ae6c4a91056a354596c33b7306a5", "file": "sources/ff06b1dbe91e1bfb434e81cf60fae757de58ae6c4a91056a354596c33b7306a5.html", "from": "Kalshi takes a snapshot of the order book once per second", "through": "stay unpaid rather than combining"},
+        {"doc_key": "kalshi_openapi", "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3", "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml", "from": "    IncentiveProgram:", "through": "description: Maximum reward per account in centi-cents (optional)"}
+      ],
+      "why": "Kalshi's Liquidity Incentive Program pays accounts for orders resting near the price. Its help page states the rule: one snapshot of the book a second; the Reference Price is the first level, walking down from the best bid, where resting size reaches one fifth of the Target Size; an order at or better than it scores its size and one below it its size times the Discount Factor to the number of ticks away; only orders that help reach the Target Size on their side score; each side's scores are divided by their sum, so a snapshot is worth at most 2.0, one for each side; a snapshot counts only when both the yes side and the no side reach the Target Size, and the reward is scaled by the share of snapshots that count; less than $1.00 for a market's program is not paid. The page says credits are issued by a daily run that generally starts around 6:00 AM ET, which bounds nothing, so no day is stated here. Each program's own figures are the incentive_program records: its reward in centi-cents, its target size in contracts, its discount factor in basis points.",
+      "scope": {"role": null, "when": []},
+      "rule": {
+        "kind": "resting_reward",
+        "program_registry": "kalshi incentive program",
+        "applies": {"param": "incentive_type", "is": "liquidity"},
+        "market": "market",
+        "asset": "USD",
+        "reward": {"param": "period_reward_centicents", "per_unit": "10000"},
+        "start": "start",
+        "end": "end",
+        "target_size": "target_size",
+        "discount_factor": {"param": "discount_factor_bps", "per_unit": "10000"},
+        "max_reward_per_account": {"param": "max_reward_per_account_centicents", "per_unit": "10000"},
+        "snapshot_seconds": "1",
+        "anchor_share_of_target": "0.2",
+        "both_sides": true,
+        "side_share": "0.5",
+        "minimum_payout": "1.00"
       }
     },
     {

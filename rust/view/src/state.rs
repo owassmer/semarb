@@ -6219,7 +6219,8 @@ impl View {
                 | VenueTermRule::FeedManifest(_)
                 | VenueTermRule::PostingFormula(_)
                 | VenueTermRule::CapitalEnvironment(_)
-                | VenueTermRule::TransferEndpoint(_) => {}
+                | VenueTermRule::TransferEndpoint(_)
+                | VenueTermRule::RestingReward(_) => {}
             }
         }
 

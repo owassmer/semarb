@@ -7,7 +7,8 @@
 //!   `+(cost + fee)` and debit `-fee`. Order/fill YES-direction is `BUY_LONG | SELL_SHORT => Buy`
 //!   and `SELL_LONG | BUY_SHORT => Sell` (matching wire `order.side`).
 //! - `ACTIVITY_TYPE_POSITION_RESOLUTION`: signed `beforePosition.netPositionDecimal * long_side.price`.
-//! - `ACTIVITY_TYPE_ACCOUNT_DEPOSIT` / `WITHDRAWAL` / `TAKER_FEE_REBATE` / `REFERRAL_BONUS`:
+//! - `ACTIVITY_TYPE_ACCOUNT_DEPOSIT` / `WITHDRAWAL` / `TAKER_FEE_REBATE` / `REFERRAL_BONUS` /
+//!   `LIQUIDITY_PROGRAM` (a liquidity program's payout, a credit like the two before it):
 //!   COMPLETED posts signed `amount.value`, PENDING posts signed `advancedAmount.value`, REJECTED
 //!   posts `0`.
 
@@ -647,7 +648,8 @@ fn decode_activities(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
             "ACTIVITY_TYPE_ACCOUNT_DEPOSIT"
             | "ACTIVITY_TYPE_ACCOUNT_WITHDRAWAL"
             | "ACTIVITY_TYPE_TAKER_FEE_REBATE"
-            | "ACTIVITY_TYPE_REFERRAL_BONUS" => {
+            | "ACTIVITY_TYPE_REFERRAL_BONUS"
+            | "ACTIVITY_TYPE_LIQUIDITY_PROGRAM" => {
                 let c = a.get("accountBalanceChange").ok_or_else(|| {
                     DecodeError::new(ORIGIN, channel, "missing accountBalanceChange")
                 })?;

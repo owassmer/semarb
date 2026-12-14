@@ -120,3 +120,173 @@ fn each_polymarket_us_time_period_is_its_markets_own_agreement() {
         .remove("programId");
     assert!(read("polymarket-us", &unnamed).is_err());
 }
+
+fn account_fixture(venue: &str, name: &str) -> Value {
+    fixture(venue, &format!("account/{name}"))
+}
+
+fn read_on(venue: &str, channel: &str, payload: &Value) -> Result<Vec<Event>, codec::DecodeError> {
+    codec::declared_frame(venue, channel, "member", 1, &serde_json::to_vec(payload).expect("payload"))
+}
+
+/// The two transfers of 2026-12-14 between Kalshi's exchange shards, as Kalshi answered and then
+/// listed them: the reply is the transfer's id and nothing else, and the list states each
+/// transfer whole. A transfer between two shards of the event-contract instance posts no cash,
+/// because the account's total does not change.
+#[test]
+fn kalshis_recorded_shard_transfers_read_by_their_declarations() {
+    let reply = read_on("kalshi", "rest/intra_exchange_instance_transfer", &account_fixture("kalshi", "rest_intra_exchange_instance_transfer_reply"))
+        .expect("reply");
+    let [Event::AccountTerms { scope, .. }] = reply.as_slice() else {
+        panic!("one statement about the transfer");
+    };
+    assert!(scope.id().code() == b"6987e661-cf06-4cce-a622-4c6cae5d717d");
+    let listed = read_on("kalshi", "rest/intra_exchange_instance_transfers", &account_fixture("kalshi", "rest_intra_exchange_instance_transfers"))
+        .expect("list");
+    assert!(listed.len() == 7);
+    assert!(listed.iter().all(|event| matches!(event, Event::AccountTerms { .. })));
+    let moved = listed.iter().find_map(|event| {
+        if let Event::AccountTerms { scope, params, .. } = event {
+            if scope.id().code() == b"eba6fc53-9336-426b-9f6f-dc8ed36870c3" {
+                return Some(params.as_slice());
+            }
+        }
+        None
+    });
+    let moved = moved.expect("the $19.00 transfer");
+    assert!(scalar(moved, "amount") == q("19"));
+    assert!(scalar(moved, "source_exchange_shard") == q("2"));
+    assert!(scalar(moved, "destination_exchange_shard") == q("0"));
+}
+
+/// A Kalshi credit is cash, and it keeps the reason Kalshi gives for it, which is where a
+/// liquidity reward names its market: the account's one recorded credit, of type incentive.
+#[test]
+fn a_kalshi_credit_is_cash_and_keeps_its_stated_reason() {
+    let events = read_on("kalshi", "rest/credit_history", &account_fixture("kalshi", "rest_credit_history")).expect("credits");
+    let posted = events.iter().find_map(|event| {
+        if let Event::CashPosting { posting_id, amount, .. } = event {
+            return Some((posting_id.as_str(), amount.clone()));
+        }
+        None
+    });
+    assert!(posted == Some(("credit:0c4b3caf-bea1-4c17-9ece-941ef758bbc7", q("20"))));
+    let reason = events.iter().any(|event| {
+        if let Event::AccountTerms { params, .. } = event {
+            return value(params, "reason").is_some() && value(params, "credit type").is_some();
+        }
+        false
+    });
+    assert!(reason, "the credit's reason and type are stated");
+}
+
+/// Polymarket US states what the account has earned per market, Eastern date and program type.
+/// The account has earned nothing yet, and the recorded reply says so; a reward as the endpoint's
+/// schema states one (UserReward) is a statement about the account, named by all three, and no
+/// cash: the payout arrives as its own activity.
+#[test]
+fn polymarket_us_earnings_are_stated_per_market_date_and_program() {
+    let none = read_on("polymarket-us", "rest/incentive_earnings", &account_fixture("polymarket-us", "rest_incentive_earnings"))
+        .expect("earnings");
+    assert!(none.is_empty());
+    let stated = serde_json::json!({"rewards": [
+        {"reward": 1.25, "programType": "liquidityProgram", "marketSlug": "kpic-ttwo-gta6units-2026-12-31-gte60m", "date": "2026-12-15", "status": "paid"}
+    ]});
+    let events = read_on("polymarket-us", "rest/incentive_earnings", &stated).expect("earnings");
+    let [Event::AccountTerms { account, scope, params, .. }] = events.as_slice() else {
+        panic!("one statement, and no posting");
+    };
+    assert!(account == "member");
+    assert!(scope.id().registry() == b"polymarket-us incentive earning");
+    assert!(scope.id().code() == b"kpic-ttwo-gta6units-2026-12-31-gte60m/2026-12-15/liquidityProgram");
+    assert!(scalar(params, "reward_usd") == q("1.25"));
+    assert!(market(params, "polymarket-us market", "kpic-ttwo-gta6units-2026-12-31-gte60m"));
+    let undated = serde_json::json!({"rewards": [{"reward": 1.25, "programType": "liquidityProgram", "marketSlug": "m"}]});
+    assert!(read_on("polymarket-us", "rest/incentive_earnings", &undated).is_err());
+}
+
+/// A liquidity program's payout reaches the account as a balance change of its own activity type
+/// (ACTIVITY_TYPE_LIQUIDITY_PROGRAM, "Liquidity program payout" in Polymarket US's activity
+/// table), a credit like the taker fee rebate. None has been paid to this account, so the control
+/// is the recorded rebate's own balance change under that type: it posts the same cash, and the
+/// activity is read, not refused.
+#[test]
+fn a_polymarket_us_liquidity_payout_is_a_credit() {
+    let mut page = account_fixture("polymarket-us", "rest_portfolio_activities");
+    let posted = |events: &[Event]| -> Vec<(exact::num::Q, String)> {
+        events
+            .iter()
+            .filter_map(|event| {
+                if let Event::CashPosting { amount, kind, .. } = event {
+                    if kind == "ACTIVITY_TYPE_TAKER_FEE_REBATE" || kind == "ACTIVITY_TYPE_LIQUIDITY_PROGRAM" {
+                        return Some((amount.clone(), kind.clone()));
+                    }
+                }
+                None
+            })
+            .collect()
+    };
+    let rebate = posted(&read_on("polymarket-us", "rest/activities", &page).expect("activities"));
+    let [(amount, kind)] = rebate.as_slice() else {
+        panic!("the recorded page holds one balance change");
+    };
+    assert!(kind == "ACTIVITY_TYPE_TAKER_FEE_REBATE" && *amount == q("21.5"));
+    for activity in page["activities"].as_array_mut().expect("activities") {
+        if activity["type"] == "ACTIVITY_TYPE_TAKER_FEE_REBATE" {
+            activity["type"] = serde_json::json!("ACTIVITY_TYPE_LIQUIDITY_PROGRAM");
+        }
+    }
+    let payout = posted(&read_on("polymarket-us", "rest/activities", &page).expect("the payout is read"));
+    assert!(payout == [(q("21.5"), "ACTIVITY_TYPE_LIQUIDITY_PROGRAM".to_owned())]);
+}
+
+/// Each venue's liquidity program is declared with the rule its page states: Kalshi anchors at
+/// the level where a fifth of the target rests, counts a snapshot only with both sides at target
+/// and states each side's share; Polymarket US anchors at the best price, scores a side on its
+/// own, and states when a reward is credited. Each names the parameters of its program records.
+#[test]
+fn each_venues_liquidity_program_is_declared_with_its_stated_rule() {
+    let rule = |venue: &str| -> view::RestingRewardSpec {
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../rows/sources/{venue}.json"));
+        let events = codec::terms::decode_venue_terms(&std::fs::read(source).expect("declaration")).expect("terms");
+        let mut found = events.iter().filter_map(|event| {
+            if let Event::VenueTermDeclared(term) = event {
+                if let view::VenueTermRule::RestingReward(rule) = &term.rule {
+                    return Some((**rule).clone());
+                }
+            }
+            None
+        });
+        let rule = found.next().expect("the venue declares its liquidity program");
+        assert!(found.next().is_none());
+        rule
+    };
+    let pos = |text: &str| match q(text) {
+        exact::num::Q::Of { sign: exact::num::Sign::Pos, size } => size,
+        exact::num::Q::Zero | exact::num::Q::Of { sign: exact::num::Sign::Neg, .. } => panic!("positive"),
+    };
+    let kalshi = rule("kalshi");
+    assert!(kalshi.program_registry == "kalshi incentive program");
+    assert!(kalshi.reward == ("period_reward_centicents".to_owned(), pos("10000")));
+    assert!(kalshi.discount_factor == ("discount_factor_bps".to_owned(), pos("10000")));
+    assert!(kalshi.anchor_share_of_target == Some(pos("0.2")));
+    assert!(kalshi.both_sides && kalshi.side_share == Some(pos("0.5")));
+    assert!(kalshi.minimum_payout == pos("1") && kalshi.credited_within_business_days.is_none());
+    let pmus = rule("polymarket-us");
+    assert!(pmus.program_registry == "polymarket-us incentive period");
+    assert!(pmus.reward == ("reward_pool_usd".to_owned(), pos("1")));
+    assert!(pmus.anchor_share_of_target.is_none() && !pmus.both_sides && pmus.side_share.is_none());
+    assert!(pmus.max_spread.as_deref() == Some("max_spread"));
+    assert!(pmus.minimum_payout == pos("1") && pmus.credited_within_business_days == Some(7));
+    // The program records state the parameters the rule names.
+    let programs = read("kalshi", &fixture("kalshi", "incentive_programs")).expect("programs");
+    let program = terms(&programs, "kalshi incentive program", "1c9fc00f-7b66-46ab-be9c-30dd2e50d504");
+    for name in [&kalshi.market, &kalshi.reward.0, &kalshi.start, &kalshi.end, &kalshi.target_size, &kalshi.discount_factor.0, &kalshi.applies.0] {
+        assert!(value(program, name).is_some(), "a Kalshi program states {name}");
+    }
+    let periods = read("polymarket-us", &fixture("polymarket-us", "incentives")).expect("programs");
+    let period = terms(&periods, "polymarket-us incentive period", "lawec-anyst-vaxmandban-2026-12-31/politics_10_20261208-1");
+    for name in [&pmus.market, &pmus.reward.0, &pmus.start, &pmus.target_size, &pmus.discount_factor.0, &pmus.applies.0, "max_spread"] {
+        assert!(value(period, name).is_some(), "a Polymarket US period states {name}");
+    }
+}

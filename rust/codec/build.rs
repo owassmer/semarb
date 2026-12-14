@@ -495,6 +495,8 @@ struct Record {
     /// The member that names the record's subject and the registry it names it in; a typed
     /// event has none.
     subject: Option<(String, String)>,
+    /// Further members that name the subject with it, where the venue names it by several.
+    subject_with: Vec<String>,
     shape: Shape,
     /// Slots of attached events the declaration states, by event, slot and value.
     attached_constants: Vec<(String, String, String)>,
@@ -582,6 +584,8 @@ fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Recor
     let mut shape = Shape::default();
     let kind = map.get("declares").and_then(Value::as_str);
     let event = EVENTS.iter().find(|(event, _)| Some(*event) == kind);
+    let mut subject_with = Vec::new();
+    let mut subject_at = None;
     let subject = match (event, map.get("subject")) {
         (None, Some(subject)) => {
             let at = path(&text(subject, "at").ok_or("subject states no path")?)?;
@@ -589,8 +593,16 @@ fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Recor
                 return Err("a subject is one member of its record".into());
             };
             let registry = text(subject, "registry").ok_or("subject states no registry")?;
-            // The subject names the record; it is not one of its parameters.
-            shape.at(&at).withheld = true;
+            subject_at = Some(at.clone());
+            if let Some(stated) = subject.get("with") {
+                for part in stated.as_array().ok_or("subject with is a list of paths")? {
+                    let at = path(part.as_str().ok_or("subject with is a list of paths")?)?;
+                    let [Step::Member(member)] = at.as_slice() else {
+                        return Err("a subject is named by members of its record".into());
+                    };
+                    subject_with.push(member.clone());
+                }
+            }
             Some((member.clone(), registry))
         }
         (None, None) => return Err("a record of terms states its subject".into()),
@@ -946,6 +958,13 @@ fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Recor
             conditions.push(must_be);
         }
     }
+    // The subject names the record; it is not one of its parameters unless a field reads it as
+    // one too.
+    if let Some(at) = subject_at {
+        if shape.at(&at).fields.is_empty() {
+            shape.at(&at).withheld = true;
+        }
+    }
     shape.check("$")?;
     Ok(Record {
         venue: venue.to_owned(),
@@ -953,6 +972,7 @@ fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Recor
         function: format!("record_{}_{}", ident(origin), ident(name)),
         declares,
         subject,
+        subject_with,
         shape,
         attached_constants,
         conditions,
@@ -1286,6 +1306,9 @@ fn write_record(out: &mut String, record: &Record) {
                 lit(registry),
                 lit(member)
             );
+            for member in &record.subject_with {
+                let _ = writeln!(out, "    st.subject_with(r.member({}))?;", lit(member));
+            }
         }
         None => {
             let _ = writeln!(
