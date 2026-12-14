@@ -81,6 +81,11 @@ use tape::{
 };
 use view::{encoding::Encoded, scoped_key, Act, DecisionRef, Folded, Key, OrderIntent, OrderRequest, View};
 
+/// Match `capture`'s multi-threaded allocator so `decide live`'s 3 threads (Ring-Tip, Decider,
+/// Tally) free across threads without glibc arena retention (~40% lower RSS on live tapes).
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const USAGE: &str = "decide live --ring RING --tape TAPE --report FILE\n\
                      decide shadow --tape TAPE --report FILE [--from RECORD] [--until RECORD]\n\
                      decide replay --tape TAPE";

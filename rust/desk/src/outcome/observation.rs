@@ -367,22 +367,72 @@ pub fn up(p: f64) -> Q {
     Q::from_u64_ratio(Sign::Pos, n, PosMag::from_u64(GRID).expect("positive"))
 }
 
-/// One published series' path: its values at whole seconds, as the publisher stated them.
+/// One published series' path: its values at whole seconds, as the publisher stated them, plus
+/// O(1) cumulative squared-log-return prefix sums for fast multi-octave `variance_band` queries.
 #[derive(Clone, Default)]
 pub struct Path {
     /// Milliseconds of the UTC clock (a whole second) to the stated value.
     values: BTreeMap<i64, Q>,
+    /// Cumulative `(sum_sq_log_ret, return_count)` indexed by the right endpoint `t` of each
+    /// consecutive 1-second return `(t - 1000, t)` where both values are strictly positive.
+    prefix: BTreeMap<i64, (f64, u64)>,
     /// Seconds stated twice with different values: kept as first stated, and counted.
     pub conflicts: u64,
 }
 
 impl Path {
+    fn rebuild_prefix(&mut self) {
+        self.prefix.clear();
+        let mut sum = 0.0;
+        let mut cnt = 0u64;
+        let mut prev: Option<(i64, f64)> = None;
+        for (&t, v) in &self.values {
+            let x = q_f64(v);
+            if x <= 0.0 {
+                prev = None;
+                continue;
+            }
+            let lx = x.ln();
+            if let Some((pt, plx)) = prev {
+                // classified(wire_fact): consecutive whole seconds are 1,000 ms apart
+                if t - pt == 1000 {
+                    let r = lx - plx;
+                    sum += r * r;
+                    cnt += 1;
+                    self.prefix.insert(t, (sum, cnt));
+                }
+            }
+            prev = Some((t, lx));
+        }
+    }
+
     fn note(&mut self, at_ms: i64, value: &Q) {
         match self.values.get(&at_ms) {
             Some(held) if held != value => self.conflicts += 1,
             Some(_) => {}
             None => {
+                let append = self.values.keys().next_back().is_none_or(|&last| at_ms > last);
                 self.values.insert(at_ms, value.clone());
+                if append {
+                    let x = q_f64(value);
+                    // classified(wire_fact): consecutive whole seconds are 1,000 ms apart
+                    if x > 0.0 {
+                        if let Some(prev_q) = self.values.get(&(at_ms - 1000)) {
+                            let px = q_f64(prev_q);
+                            if px > 0.0 {
+                                let r = x.ln() - px.ln();
+                                let next = if let Some(&(sum, cnt)) = self.prefix.values().next_back() {
+                                    (sum + r * r, cnt + 1)
+                                } else {
+                                    (r * r, 1)
+                                };
+                                self.prefix.insert(at_ms, next);
+                            }
+                        }
+                    }
+                } else {
+                    self.rebuild_prefix();
+                }
             }
         }
     }
@@ -415,32 +465,27 @@ impl Path {
     /// The realized variance per second of the path's log returns between consecutive seconds
     /// stated at or before `at_ms`, over every octave of lookback from `shortest_ms` (the
     /// fixing's own window) that the path holds: the least and the most of them. `None` where no
-    /// lookback holds two returns.
+    /// lookback holds two returns. Evaluated in O(log N) per octave via `self.prefix`.
     pub fn variance_band(&self, at_ms: i64, shortest_ms: i64) -> Option<(f64, f64)> {
         let mut lookback_ms = shortest_ms;
         let first = self.first_ms()?;
+        let (hi_sum, hi_cnt) = match self.prefix.range(..=at_ms).next_back() {
+            Some((_, pair)) => *pair,
+            None => return None,
+        };
         let mut band: Option<(f64, f64)> = None;
         loop {
             let from = at_ms - lookback_ms;
-            let mut sum = 0.0;
-            let mut count = 0u64;
-            let mut prev: Option<(i64, f64)> = None;
-            for (t, v) in self.values.range(from..=at_ms) {
-                let x = q_f64(v);
-                if x <= 0.0 {
-                    prev = None;
-                    continue;
+            // A consecutive 1-second return `(t - 1000, t)` lies in `[from, at_ms]` iff
+            // `t >= from + 1000` and `t <= at_ms`.
+            // classified(wire_fact): consecutive whole seconds are 1,000 ms apart
+            let (sum, count) = match self.prefix.range(..(from + 1000)).next_back() {
+                Some((_, &(lo_sum, lo_cnt))) if hi_cnt >= lo_cnt => {
+                    ((hi_sum - lo_sum).max(0.0), hi_cnt - lo_cnt)
                 }
-                let lx = x.ln();
-                if let Some((pt, plx)) = prev {
-                    if (*t - pt) / 1000 == 1 {
-                        let r = lx - plx;
-                        sum += r * r;
-                        count += 1;
-                    }
-                }
-                prev = Some((*t, lx));
-            }
+                Some(_) => (0.0, 0),
+                None => (hi_sum, hi_cnt),
+            };
             if count > 1 {
                 let v = sum / f(count);
                 band = Some(match band {

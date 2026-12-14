@@ -2513,6 +2513,7 @@ dependencies = [
  "intake",
  "latent",
  "libm",
+ "mimalloc",
  "proposer",
  "reading",
  "serde",

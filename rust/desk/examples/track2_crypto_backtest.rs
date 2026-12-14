@@ -144,6 +144,17 @@ fn main() -> Result<(), String> {
                 break;
             }
         }
+        if records > 0 && records.is_multiple_of(250_000) {
+            eprintln!(
+                "track2: record {} claims={} checked={} taker_sigs={} maker_sigs={} settled={}",
+                records,
+                cached_claims.len(),
+                fixings_checked,
+                taker_seen.len(),
+                maker_seen.len(),
+                settled_awards.len()
+            );
+        }
         if env.stamp.wall_ns > 0 {
             first_wall.get_or_insert(env.stamp.wall_ns);
             last_wall = env.stamp.wall_ns;

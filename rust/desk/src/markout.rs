@@ -1701,6 +1701,13 @@ impl Fold {
             self.grade(view, listing, t.cut, &mut out);
         }
         for (key, listing) in updates {
+            if self.arrival_only
+                && !self.windows.contains_key(&key)
+                && self.routes.arrival_ns(&key.0, t.cut).filter(|ns| *ns > 0).is_none()
+                && self.routes.round_trip_ns(&key.0, t.cut).filter(|ns| *ns > 0).is_none()
+            {
+                continue;
+            }
             if listing_stopped(view, &key.0, listing) {
                 self.censor(&key, t.cut, &mut out);
                 continue;
