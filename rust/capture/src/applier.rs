@@ -330,6 +330,9 @@ fn follow(
                 None => break,
             }
         }
+        // Every read whose cut the fold has reached is answered before anything waits: a read
+        // collected above may need no receipt that has not been folded yet.
+        answer(&mut waiting, publisher);
         if let Some((env, pending)) = window.pop_front() {
             let step = publisher
                 .take_predecoded(&env, pending.wait())
