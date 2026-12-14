@@ -4237,6 +4237,17 @@ impl View {
         cut: u64,
         stamp: Stamp,
     ) {
+        if let PositionFact::WholeInventory { listings } = fact {
+            // Each listed instrument was attested by this receipt, at this cut.
+            let attestations = listings.iter().map(|listing| (listing.clone(), cut)).collect();
+            return self.apply_position_fact(
+                origin,
+                account,
+                &PositionFact::Inventory { attestations },
+                cut,
+                stamp,
+            );
+        }
         let inventory_source_retained = match fact {
             PositionFact::AbsentFromInventory {
                 inventory_source, ..
@@ -4246,6 +4257,7 @@ impl View {
             | PositionFact::Posting { .. }
             | PositionFact::Attestation { .. }
             | PositionFact::Inventory { .. }
+            | PositionFact::WholeInventory { .. }
             | PositionFact::Occurrence { .. }
             | PositionFact::PostingTerm { .. }
             | PositionFact::PostingCause { .. } => true,
@@ -4393,6 +4405,8 @@ impl View {
                     }
                 }
             }
+            // Applied above, as the inventory it states.
+            PositionFact::WholeInventory { .. } => {}
             PositionFact::Occurrence { occurrence } => {
                 match ledger.occurrences.get(&occurrence.id) {
                     Some(existing) if existing != occurrence => ledger
@@ -5377,17 +5391,46 @@ impl View {
         asset: &Asset,
         candidate_debit: &Q,
     ) -> Funded {
-        if self.funding_component(origin, account, asset).is_err() {
+        let Ok(component) = self.funding_component(origin, account, asset) else {
             return Funded::Invalid {
                 reason: FundingInvalid::ConservationRefused,
             };
-        }
+        };
         let coverage=self.keeper_coverage(origin,account,asset);
+        // A unit's available figure can count cash other units hold: the units it is liable to
+        // (its component), and the units liable for it with the rest of their accounts (a futures
+        // account's buying power counts the spot cash that backs it). A figure stated before a
+        // posting in any of them cannot reflect it, and an order open on one of them holds cash
+        // the figure may count: either way it funds nothing until the venue states it again
+        // with those orders closed.
+        let root = (origin.to_owned(), account.to_owned(), scoped_key(asset.id()));
+        let backers: BTreeSet<(&str, &str)> = self
+            .accounts
+            .values()
+            .filter(|unit| unit.recourse.contains(&root))
+            .map(|unit| (unit.origin.as_str(), unit.account.as_str()))
+            .collect();
+        let restated = |cut: u64| {
+            let own = |unit: &AccountLedger| {
+                unit.account == account && scoped_key(unit.asset.id()) == root.2
+            };
+            component.iter().all(|unit| {
+                own(unit) || unit.postings.values().all(|posting| posting.cut <= cut)
+            }) && self
+                .accounts
+                .values()
+                .filter(|unit| backers.contains(&(unit.origin.as_str(), unit.account.as_str())))
+                .all(|unit| {
+                    unit.postings.values().all(|posting| posting.cut <= cut)
+                        && unit.orders.values().all(|order| order.terminal)
+                })
+        };
         // The balance an order is funded from: the latest available figure, less every debit
         // its statement cannot reflect, or the figure itself, whichever is lower.
         let attested = match self.account(origin,account,asset) {
             Some(ledger) if ledger.holds_covered(&coverage) => match coverage
                 .available
+                .filter(|cut| restated(*cut))
                 .and_then(|cut| ledger.available_at(cut).map(|held| (cut, held)))
             {
                 Some((cut, held)) => {

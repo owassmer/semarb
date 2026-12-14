@@ -1184,6 +1184,10 @@
   "tape-20261214T0615Z-cb-kalshi/records.bin": {
    "bytes": 35164723,
    "sha256": "5cf5cfeeacdd974d9630f4daf105d40a3ba76f328cbedf2d644f5ca70b183ea9"
+  },
+  "tape-20261214T0615Z-coinbase/records.bin": {
+   "bytes": 4556444,
+   "sha256": "2fe3d6040e79128c668e7b54d8464018dabadbb365833a29c47348c3ef3492f7"
   }
  }
 }

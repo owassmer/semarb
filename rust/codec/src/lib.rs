@@ -1066,8 +1066,11 @@ mod tests {
         assert!(matches!(
             evs.as_slice(),
             [Event::PositionAttested { account, qty, realized_pnl: None,
-                unrealized_pnl: Some(pnl), .. }]
+                unrealized_pnl: Some(pnl), .. },
+             Event::PositionEvidence { account: whole,
+                fact: view::PositionFact::WholeInventory { listings }, .. }]
                 if account == "cb:fcm" && *qty == q("-2") && *pnl == q("-12.50")
+                    && whole == "cb:fcm" && listings.len() == 1
         ));
         let cb_403 =
             br#"{"error":"PERMISSION_DENIED","code":7,"message":"unspecified margin profile"}"#;
@@ -1089,8 +1092,8 @@ mod tests {
         let cb_ufcm = br#"{"channel":"futures_balance_summary","events":[{"fcm_balance_summary":{"total_usd_balance":"100.00","cbi_usd_balance":"75.00","cfm_usd_balance":"25.00","futures_buying_power":"80.00"}}]}"#;
         let evs = declared_frame("coinbase", "ws/user", "cb", 1, cb_ufcm).expect("cb user fcm");
         assert!(evs.iter().any(|event| matches!(event,
-            Event::BalanceAttested { account, total_cash: Some(total), available: None, .. }
-                if account == "cb:fcm" && *total == q("25.00")
+            Event::BalanceAttested { account, total_cash: Some(total), available: Some(power), .. }
+                if account == "cb:fcm" && *total == q("25.00") && *power == q("80.00")
         )));
         assert!(evs.iter().any(|event| matches!(event,
             Event::AccountTerms { origin, account, .. } if origin == "coinbase" && account == "cb:fcm"

@@ -1485,6 +1485,7 @@ choice!(PositionFact {
     3 => Posting { listing, posting_id, quantity },
     4 => Attestation { listing, quantity },
     5 => Inventory { attestations },
+    6 => WholeInventory { listings },
     7 => Occurrence { occurrence },
     8 => PostingTerm { term, source },
     9 => PostingCause { listing, posting_id, occurrence_id, term_id },

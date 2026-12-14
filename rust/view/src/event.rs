@@ -336,6 +336,11 @@ pub enum PositionFact {
     Inventory {
         attestations: Vec<(Agreement, u64)>,
     },
+    /// The receipt states the account's whole set of positions itself: the listed instruments,
+    /// each as this receipt attests it, and no other. An inventory pinned to this receipt.
+    WholeInventory {
+        listings: Vec<Agreement>,
+    },
     Occurrence {
         occurrence: Occurrence,
     },

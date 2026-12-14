@@ -249,7 +249,12 @@ fn decode_fcm_balance(
     // - `total_usd_balance` = CBI spot USD + CFM USD (combined!)
     // - `futures_buying_power` = cross-collateralized CBI USD + USDC + CFM USD
     // - `cfm_usd_balance` = strictly segregated CFTC futures USD NOT in spot wallets.
-    // Attest ONLY `cfm_usd_balance` onto `{account}:fcm` to guarantee zero spot/FCM double-counting.
+    // The futures account's cash is `cfm_usd_balance` alone (zero spot/FCM double-counting of
+    // what it holds). What it may use is `futures_buying_power`, "the amount of your cash balance
+    // that is available to trade CFM futures": the venue's own available figure for it, which
+    // counts cash the spot units hold. The funding law keeps the two from being spent twice:
+    // the units are one funding component, only one of them may hold an open order, and a
+    // figure stated before a posting elsewhere in the component funds nothing until restated.
     let cfm_cash = match summary
         .get("cfm_usd_balance")
         .and_then(|v| v.get("value"))
@@ -258,13 +263,21 @@ fn decode_fcm_balance(
         Some(v) => Some(parse_q_value(ORIGIN, channel, "cfm_usd_balance", v)?),
         None => None,
     };
+    let buying_power = match summary
+        .get("futures_buying_power")
+        .and_then(|v| v.get("value"))
+        .filter(|v| !v.is_null() && !matches!(v, Value::String(s) if s.is_empty()))
+    {
+        Some(v) => Some(parse_q_value(ORIGIN, channel, "futures_buying_power", v)?),
+        None => None,
+    };
     if cfm_cash.is_some() {
         events.push(Event::BalanceAttested {
             origin: ORIGIN.to_owned(),
             account: fcm_account,
             asset: usd_asset(),
             total_cash: cfm_cash,
-            available: None,
+            available: buying_power,
             hold: None,
             net_liquidation: None,
             as_of: None,
@@ -876,6 +889,7 @@ fn decode_cfm_positions(
         ));
     };
     let mut events = Vec::new();
+    let mut listings = Vec::new();
     for pos in positions {
         let pid = pos
             .get("product_id")
@@ -910,6 +924,7 @@ fn decode_cfm_positions(
             Some(v) => Some(parse_q_value(ORIGIN, channel, "unrealized_pnl", v)?),
             None => None,
         };
+        listings.push(listing(pid));
         events.push(Event::PositionAttested {
             origin: ORIGIN.to_owned(),
             account: format!("{account}:fcm"),
@@ -921,6 +936,14 @@ fn decode_cfm_positions(
             unrealized_pnl,
         });
     }
+    // The reply is the whole set of the futures account's positions (GET cfm/positions is one
+    // unpaginated list), so it states that account's inventory: these, and no other; none when
+    // it is empty.
+    events.push(Event::PositionEvidence {
+        origin: ORIGIN.to_owned(),
+        account: format!("{account}:fcm"),
+        fact: view::PositionFact::WholeInventory { listings },
+    });
     Ok(events)
 }
 
@@ -1329,13 +1352,21 @@ fn decode_ws_user(channel: &str, account: &str, val: &Value) -> Result<Vec<Event
                         params,
                     });
                 }
-                // Attest strictly segregated `cfm_usd_balance` (never combined `total_usd_balance`
-                // or cross-collateralized `futures_buying_power`) to avoid spot/FCM double-counting.
+                // The futures account's cash is the segregated `cfm_usd_balance` (never the
+                // combined `total_usd_balance`); what it may use is `futures_buying_power`, as
+                // the REST summary states it (`decode_fcm_balance`).
                 let cfm_cash = match fcm
                     .get("cfm_usd_balance")
                     .filter(|v| !v.is_null() && !matches!(v, Value::String(s) if s.is_empty()))
                 {
                     Some(v) => Some(parse_q_value(ORIGIN, channel, "cfm_usd_balance", v)?),
+                    None => None,
+                };
+                let buying_power = match fcm
+                    .get("futures_buying_power")
+                    .filter(|v| !v.is_null() && !matches!(v, Value::String(s) if s.is_empty()))
+                {
+                    Some(v) => Some(parse_q_value(ORIGIN, channel, "futures_buying_power", v)?),
                     None => None,
                 };
                 if cfm_cash.is_some() {
@@ -1344,7 +1375,7 @@ fn decode_ws_user(channel: &str, account: &str, val: &Value) -> Result<Vec<Event
                         account: fcm_account.clone(),
                         asset: usd_asset(),
                         total_cash: cfm_cash,
-                        available: None,
+                        available: buying_power,
                         hold: None,
                         net_liquidation: None,
                         as_of: None,
@@ -1431,10 +1462,18 @@ mod tests {
         // CBI spot USD = $0.16, segregated CFM USD = $0, cross-margined futures_buying_power = $104.99.
         let rest_live = br#"{"balance_summary":{"futures_buying_power":{"value":"104.99","currency":"USD"},"total_usd_balance":{"value":"0.16","currency":"USD"},"cbi_usd_balance":{"value":"0.16","currency":"USD"},"cfm_usd_balance":{"value":"0","currency":"USD"},"available_margin":{"value":"0.16","currency":"USD"}}}"#;
         let evs = decode("rest/balance_summary", "cb-acct", 0, rest_live).expect("rest fcm");
+        // The futures account's cash is what it holds; what it may use is its buying power.
+        let buying_power = parse_q_value(
+            ORIGIN,
+            "rest/balance_summary",
+            "futures_buying_power",
+            &Value::String("104.99".to_owned()),
+        )
+        .expect("a decimal");
         assert!(evs.iter().any(|e| matches!(
             e,
-            Event::BalanceAttested { account, total_cash: Some(c), available: None, .. }
-                if account == "cb-acct:fcm" && c.is_zero()
+            Event::BalanceAttested { account, total_cash: Some(c), available: Some(a), .. }
+                if account == "cb-acct:fcm" && c.is_zero() && *a == buying_power
         )));
         assert!(evs.iter().any(|e| matches!(e, Event::AccountTerms { account, .. } if account == "cb-acct:fcm")));
 
@@ -1442,8 +1481,8 @@ mod tests {
         let ws_evs = decode("ws/user", "cb-acct", 0, ws_live).expect("ws fcm");
         assert!(ws_evs.iter().any(|e| matches!(
             e,
-            Event::BalanceAttested { account, total_cash: Some(c), available: None, .. }
-                if account == "cb-acct:fcm" && c.is_zero()
+            Event::BalanceAttested { account, total_cash: Some(c), available: Some(a), .. }
+                if account == "cb-acct:fcm" && c.is_zero() && *a == buying_power
         )));
 
         // CDE futures fill MUST route to `{account}:fcm`, not spot `{account}`.
