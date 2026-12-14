@@ -162,3 +162,12 @@ same weights read runs without the reader, on the CPU.
   would never be found again.
 - **A file is what it states.** Each states its coder, its tokens and the digest of its contents;
   one that does not (altered, cut short, or under another tokens' name) is refused, never read.
+- **A combination is read through its legs.** A listing the venue states as a combination of others
+  (its `legs`, each naming the listing it holds and its side) says what its legs say: its own texts
+  render them (a Kalshi combination's title is each leg's side and subtitle, joined). So its
+  statements are its legs' own passages, each once, and it makes no reading of its own. That is
+  what keeps the coder's work proportional to the markets a venue states and not to the
+  combinations built from them: 387,297 of tape 2002Z's 696,492 listings by receipt 10M were Kalshi
+  cross-category combinations (lionrock's census, 2026-12-14). A leg the view does not hold when the
+  combination is read says nothing of it and is counted (`unstated_legs`). Its side is in its
+  state, not its code: a combination is about its legs' markets.

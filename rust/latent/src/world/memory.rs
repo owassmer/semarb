@@ -252,6 +252,9 @@ pub struct RecallCensus {
     /// Citations the tape makes that locate no passage in the document they cite (counted by the
     /// history, which reads such a document whole).
     pub unlocated_citations: usize,
+    /// Legs of combinations read through their legs whose instrument the view did not hold when
+    /// they were read: such a leg says nothing of the combination (counted by the history).
+    pub unstated_legs: u64,
     /// Subjects coded from their statements by the reader, and the time that took, reading their
     /// texts included (counted by the history, which codes them).
     pub coded: u64,

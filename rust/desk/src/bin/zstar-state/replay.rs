@@ -1583,6 +1583,7 @@ fn recall_census(history: &History) -> Result<serde_json::Value, String> {
         "audited": c.audited,
         "found": c.found,
         "unlocated_citations": c.unlocated_citations,
+        "unstated_legs": c.unstated_legs,
         "coded": c.coded,
         "coding_ns": ns(c.coding_ns)?,
         "readings_read": c.readings_read,

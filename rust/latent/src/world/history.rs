@@ -8,7 +8,7 @@ use crate::{
     Subject,
 };
 use exact::{
-    name::{Agreement, Source},
+    name::{Agreement, Scoped, Source},
     num::{Mag, Q},
     schema::{BookLevel, Digest, ParamValue, SourceVersion},
 };
@@ -125,6 +125,8 @@ pub struct History {
     /// Every citation the tape makes that locates no passage in the document it cites, by the key
     /// its passage would have: what is read of that document is its whole text.
     unlocated: BTreeSet<[u8; 32]>,
+    /// Legs of combinations the history read whose instrument the view did not hold then.
+    unstated_legs: u64,
     coder: Option<Arc<Coder>>,
     /// Subjects first tracked since the last coding, with their rows, in that order, whose
     /// statements the tape may state: listings and governing sources.
@@ -303,6 +305,7 @@ impl History {
             coded: self.coded,
             coding_ns: self.coding_ns,
             unlocated: std::mem::take(&mut self.unlocated),
+            unstated_legs: self.unstated_legs,
             coder,
             ..Self::default()
         };
@@ -321,6 +324,7 @@ impl History {
     pub fn recall_census(&self) -> super::memory::RecallCensus {
         let mut census = self.memory.census();
         census.unlocated_citations = self.unlocated.len();
+        census.unstated_legs = self.unstated_legs;
         census.coded = self.coded;
         census.coding_ns = self.coding_ns;
         if let Some(coder) = &self.coder {
@@ -370,22 +374,27 @@ impl History {
     fn statements(&mut self, view: &View, subject: &Subject, processor: &Processor) -> Result<Vec<Text>, String> {
         match subject {
             Subject::Agreement(agreement) => {
-                // A listing's resolved terms, or those of an agreement that is not a listing (a
-                // series, an event, a collection), resolved the same way.
-                let params = match view.listing(agreement) {
-                    Some(listing) => listing.params,
-                    None => match view.agreement_params(agreement) {
-                        Some(params) => params,
-                        None => return Ok(Vec::new()),
-                    },
-                };
-                let mut texts = Vec::new();
-                for p in &params {
-                    if let ParamValue::Inline { source, text } = &p.value {
-                        texts.push(self.inline(source, text.bytes(), processor)?);
+                // A listing the venue states as a combination of others says what its legs say:
+                // its own texts render them (a Kalshi combination's title is each leg's side and
+                // title), so it is read through its legs' own statements and makes no reading of
+                // its own. A leg the view does not hold yet says nothing, and is counted.
+                if let Some(listing) = view.listing(agreement) {
+                    if !listing.legs.is_empty() {
+                        let mut texts = Vec::new();
+                        for leg in &listing.legs {
+                            let id = leg.instrument.id();
+                            let of = Agreement::of(Scoped::of(id.registry(), id.code()));
+                            match self.own_statements(view, &of, processor)? {
+                                Some(stated) => texts.extend(stated),
+                                None => self.unstated_legs += 1,
+                            }
+                        }
+                        texts.sort_by_key(|t| t.key);
+                        texts.dedup_by(|a, b| a.key == b.key);
+                        return Ok(texts);
                     }
                 }
-                Ok(texts)
+                Ok(self.own_statements(view, agreement, processor)?.into_iter().flatten().collect())
             }
             Subject::Source(source) => {
                 let Some(record) = view
@@ -443,6 +452,30 @@ impl History {
         texts.sort_by_key(|t| t.key);
         texts.dedup_by(|a, b| a.key == b.key);
         Ok(texts)
+    }
+    /// An agreement's own inline passages, from its resolved terms: a listing's, or those of an
+    /// agreement that is not a listing (a series, an event, a collection), resolved the same way.
+    /// None where the view holds no such agreement.
+    fn own_statements(
+        &mut self,
+        view: &View,
+        agreement: &Agreement,
+        processor: &Processor,
+    ) -> Result<Option<Vec<Text>>, String> {
+        let params = match view.listing(agreement) {
+            Some(listing) => listing.params,
+            None => match view.agreement_params(agreement) {
+                Some(params) => params,
+                None => return Ok(None),
+            },
+        };
+        let mut texts = Vec::new();
+        for p in &params {
+            if let ParamValue::Inline { source, text } = &p.value {
+                texts.push(self.inline(source, text.bytes(), processor)?);
+            }
+        }
+        Ok(Some(texts))
     }
     /// A passage a writer states in a message itself, tokenized once per distinct text.
     fn inline(&mut self, source: &Source, bytes: &[u8], processor: &Processor) -> Result<Text, String> {
@@ -1003,6 +1036,98 @@ mod tests {
     use exact::name::Scoped;
     use exact::num::Q;
     use view::{Event, Op};
+
+    /// A listing the venue states as a combination of others is read through its legs: its
+    /// statements are its legs' own passages, each once, and its own rendering of them is not
+    /// among them, so coding it makes no reading of its own. A leg the view does not hold yet says
+    /// nothing and is counted, and a listing that states no legs reads its own passages as before.
+    /// The combination is tape 2002Z's KXMVECROSSCATEGORY-S2026XYKP266ZGE2VBXYP-HUO3MTL5N as Kalshi
+    /// stated it: five legs held long, a title and subtitle that render them, and Kalshi's shared
+    /// disclaimer.
+    #[test]
+    fn a_combination_is_read_through_its_legs() -> Result<(), Box<dyn std::error::Error>> {
+        use exact::name::{Asset, Quantity};
+        use exact::num::{PosQ, Sign};
+        use exact::schema::{Leg, Param};
+        let reader = std::path::PathBuf::from(std::env::var("SEMARB_TEST_READER")?);
+        let processor = Processor::load(&reader).map_err(|e| e.to_string())?;
+        const DISCLAIMER: &str = "Kalshi is not affiliated, associated, authorized, endorsed by, or in any way officially connected with the Governing League. All trademarks, logos, and brand names are the property of their respective owners.";
+        let market = |ticker: &str| Agreement::of(Scoped::of(b"kalshi market", ticker.as_bytes()));
+        let source = || Source::of(Scoped::of(b"source", b"kalshi_markets"));
+        let inline = |name: &[u8], text: &str| Param {
+            quantity: Quantity::of(Scoped::of(b"term", name)),
+            value: ParamValue::Inline {
+                source: source(),
+                text: exact::text::Text::from_bytes(text.as_bytes()),
+            },
+        };
+        let legs = [
+            ("KXNFLPASSYDSPROT-26DEC14PITJAC-JACTLAWRENCE16-225", "Trevor Lawrence: 225+"),
+            ("KXNFLRECYDSPROT-26DEC14PITJAC-JACBTHOMAS7-50", "Brian Thomas Jr.: 50+"),
+            ("KXNFLRECYDSPROT-26DEC14PITJAC-JACJCAMERON19-30", "Josh Cameron: 30+"),
+            ("KXNFLRECYDSPROT-26DEC14PITJAC-JACJMEYERS3-50", "Jakobi Meyers: 50+"),
+            ("KXNFLRECYDSPROT-26DEC14PITJAC-PITDMETCALF4-30", "DK Metcalf: 30+"),
+        ];
+        let rendering: Vec<String> = legs.iter().map(|(_, title)| format!("yes {title}")).collect();
+        let rendering = rendering.join(",");
+        let combination = market("KXMVECROSSCATEGORY-S2026XYKP266ZGE2VBXYP-HUO3MTL5N");
+        let stamp = |cut: u64| Stamp {
+            wall_ns: cut,
+            monotonic_ns: cut,
+        };
+        let mut folded = view::Folded::default();
+        // Four of the five legs are declared, each with its own subtitle and the disclaimer.
+        for (cut, (ticker, title)) in (1u64..).zip(legs.iter().take(4)) {
+            folded.apply(
+                cut,
+                stamp(cut),
+                &Event::ListingDeclared {
+                    listing: market(ticker),
+                    constituting_source: source(),
+                    params: vec![inline(b"yes_sub_title", title), inline(b"rules_secondary", DISCLAIMER)],
+                    legs: Vec::new(),
+                },
+            );
+        }
+        folded.apply(
+            9,
+            stamp(9),
+            &Event::ListingDeclared {
+                listing: combination.clone(),
+                constituting_source: source(),
+                params: vec![
+                    inline(b"title", &rendering),
+                    inline(b"yes_sub_title", &rendering),
+                    inline(b"rules_secondary", DISCLAIMER),
+                ],
+                legs: legs
+                    .iter()
+                    .map(|(ticker, _)| Leg {
+                        instrument: Asset::of(Scoped::of(b"kalshi market", ticker.as_bytes())),
+                        sign: Sign::Pos,
+                        ratio: PosQ::one(),
+                    })
+                    .collect(),
+            },
+        );
+        let digest = |text: &str| -> [u8; 32] { Sha256::digest(text.as_bytes()).into() };
+        let mut history = History::with_rates(vec![1.0])?;
+        let stated = history.statements(&folded.view, &Subject::Agreement(combination), &processor)?;
+        let keys: Vec<[u8; 32]> = stated.iter().map(|t| t.key).collect();
+        let mut expected: Vec<[u8; 32]> = legs.iter().take(4).map(|(_, title)| digest(title)).collect();
+        expected.push(digest(DISCLAIMER));
+        expected.sort();
+        assert_eq!(keys, expected, "its legs' own passages, each once");
+        assert!(!keys.contains(&digest(&rendering)), "its rendering of its legs is not read");
+        assert_eq!(history.unstated_legs, 1, "the leg the view does not hold");
+        let one = history.statements(&folded.view, &Subject::Agreement(market(legs[0].0)), &processor)?;
+        let mut own: Vec<[u8; 32]> = one.iter().map(|t| t.key).collect();
+        own.sort();
+        let mut expected_own = vec![digest(legs[0].1), digest(DISCLAIMER)];
+        expected_own.sort();
+        assert_eq!(own, expected_own, "a listing with no legs reads its own passages");
+        Ok(())
+    }
 
     /// Exact RTRL sensitivity `filtered_grad` must match central finite differences
     /// `(s(lambda + eps) - s(lambda - eps)) / (2 * eps)` across irregular timestamps.
