@@ -70,6 +70,7 @@ impl Connector {
                         &address,
                         port,
                         &trust,
+                        // classified(measured_machine): TCP/TLS handshake timeout for pre-warmed order connections
                         Duration::from_secs(5),
                         Some(super::http::RESPONSE_LIMIT),
                         stop.flag(),
@@ -217,7 +218,7 @@ impl Pool {
             .get_mut(origin)
             .filter(|c| c.host == host && c.port == port)
             .ok_or_else(|| io::Error::other("order connector identity changed"))?;
-        // How long an idle connection is used before it is replaced unused.
+        // classified(measured_machine): proactive idle keep-alive socket refresh before venue 60s FIN
         let life = Duration::from_secs(45);
         let mut taken = None;
         while c.ready(purpose) > 0 {

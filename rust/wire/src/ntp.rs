@@ -5,6 +5,7 @@ use std::io;
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+// classified(wire_fact): RFC 5905 §6 NTP epoch (1900-01-01) to Unix epoch (1970-01-01) offset in seconds
 /// Seconds between NTP epoch (1900-01-01) and Unix epoch (1970-01-01).
 const NTP_UNIX_OFFSET_SECS: u64 = 2_208_988_800;
 
@@ -31,6 +32,7 @@ impl NtpReading {
 }
 
 fn decode_ntp_timestamp_unix_ns(bytes: &[u8]) -> io::Result<i128> {
+    // classified(wire_fact): RFC 5905 §6 NTP 64-bit timestamp format is 8 bytes
     if bytes.len() < 8 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -58,6 +60,7 @@ fn decode_ntp_short_ns(bytes: &[u8]) -> u128 {
     secs * 1_000_000_000u128 + ((frac * 1_000_000_000u128) >> 16)
 }
 
+// classified(wire_fact): RFC 5905 §7.2 standard NTP UDP port 123
 /// The UDP port NTP servers listen on (RFC 5905, section 7.2).
 pub const PORT: u16 = 123;
 
@@ -96,6 +99,7 @@ pub fn query(addr: &str, timeout: Duration) -> io::Result<NtpReading> {
     let elapsed_ns = i128::try_from(t1_mono.elapsed().as_nanos())
         .map_err(|_| io::Error::other("NTP elapsed overflow"))?;
     let t4_ns = t1_ns + elapsed_ns;
+    // classified(wire_fact): RFC 5905 §7.3 minimum NTPv4 packet header is 48 bytes
     if n < 48 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -118,6 +122,7 @@ pub fn query(addr: &str, timeout: Duration) -> io::Result<NtpReading> {
             "NTP server clock unsynchronized (LI=3)",
         ));
     }
+    // classified(wire_fact): RFC 5905 §7.3 valid NTP server stratum range is 1..=15
     if stratum == 0 || stratum > 15 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,

@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use crate::tls::connect_tcp_with_timeout;
 
+// classified(measured_machine): bounded FTP object size cap preventing untrusted OOM allocation
 /// Maximum retrieved FTP object size (64 MiB).
 const MAX_FTP_BODY_BYTES: usize = 64 * 1024 * 1024;
 
@@ -99,6 +100,7 @@ impl FtpClient {
         let mut first = String::new();
         self.reader.read_line(&mut first)?;
         let fb = first.as_bytes();
+        // classified(wire_fact): RFC 959 §4.2 FTP reply code is a 3-digit ASCII prefix
         if fb.len() < 3 || !fb[0].is_ascii_digit() || !fb[1].is_ascii_digit() || !fb[2].is_ascii_digit() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,

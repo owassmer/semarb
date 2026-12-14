@@ -16,6 +16,7 @@ use tape::clock;
 use wire::http1::{PendingResponse, Response};
 use wire::poll::WakeHandle;
 
+// classified(measured_machine): upper bound on single HTTP order reply wait before wire-uncertain recovery
 pub(super) const RESPONSE_LIMIT: Duration = Duration::from_secs(10);
 
 pub(super) struct Read {

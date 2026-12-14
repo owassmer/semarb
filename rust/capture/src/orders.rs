@@ -304,7 +304,9 @@ impl TwsOrderSession {
             versions,
             minimum,
             client_id,
+            // classified(measured_machine): IBKR TWS TCP handshake timeout
             Duration::from_secs(5),
+            // classified(measured_machine): IBKR TWS poll read-timeout quantum during session setup
             Some(Duration::from_millis(250)),
             stop.flag(),
             |sock| {
@@ -318,6 +320,7 @@ impl TwsOrderSession {
         let mut account = String::new();
         let mut next_order_id: Option<i32> = None;
         let start = Instant::now();
+        // classified(measured_machine): IBKR TWS initial ManagedAccounts/NextValidId wait bound
         while start.elapsed() < Duration::from_secs(4) && !stop.is_stopped() {
             match conn.read_frame(stop.flag()) {
                 Ok(raw) => {
@@ -410,6 +413,7 @@ fn extract_endpoint_id_param<'a>(
             for (ts, asg) in rule.path.split('/').zip(path_only.split('/')) {
                 if ts.as_bytes().first() == Some(&b'{')
                     && ts.as_bytes().last() == Some(&b'}')
+                    // classified(wire_fact): RFC 6570 path placeholder `{x}` has minimum length 3
                     && ts.len() >= 3
                     && !asg.is_empty()
                 {
@@ -718,6 +722,7 @@ impl OrderInbox {
 
     fn wait(&mut self, listener: &Submissions, poll: &WakeablePoll) -> io::Result<()> {
         let now = Instant::now();
+        // classified(measured_machine): fallback poll cadence when waking on timer deadlines
         let mut idle = Duration::from_millis(20).min(self.broker.idle(now));
         for t in self.connecting.iter().map(|v| v.0) {
             idle = match t.checked_duration_since(now) {
@@ -2600,6 +2605,7 @@ fn handle_order(
                     };
                     sess.pending.insert(
                         (tws_order_id, is_cancel),
+                        // classified(measured_machine): IBKR TWS order/cancel acknowledgment deadline
                         (Instant::now() + Duration::from_secs(5), dispatch),
                     );
                     if !is_cancel {

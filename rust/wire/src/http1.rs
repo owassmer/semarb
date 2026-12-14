@@ -15,10 +15,13 @@ use crate::sign::Header;
 use crate::tls::{connect_tls_interruptible, ShutdownHandle, TrustStore};
 use crate::write::WriteProbe;
 
+// classified(measured_machine): bounded HTTP/1.1 response header cap preventing OOM
 /// Maximum HTTP response head size (256 KiB).
 const MAX_HTTP_HEAD_BYTES: usize = 256 * 1024;
+// classified(measured_machine): bounded HTTP/1.1 response body cap preventing OOM
 /// Maximum HTTP response body size (64 MiB).
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
+// classified(measured_machine): bounded HTTP/1.1 chunk/trailer line cap preventing OOM
 /// Maximum HTTP chunk size / trailer line length (8 KiB).
 const MAX_CHUNK_LINE_BYTES: usize = 8 * 1024;
 
@@ -600,6 +603,7 @@ impl ResponseDecoder {
                         if rest.len() > MAX_HTTP_HEAD_BYTES - self.head_bytes {
                             return Err(invalid("HTTP head exceeds limit"));
                         }
+                        // classified(wire_fact): RFC 9112 §2.1 CRLFCRLF header terminator spans 4 bytes (overlap 3)
                         self.searched = rest.len() - rest.len().min(3);
                         break;
                     };
@@ -676,6 +680,7 @@ impl ResponseDecoder {
                     };
                 }
                 Body::Separator => {
+                    // classified(wire_fact): RFC 9112 §7.1 chunk terminator is 2-byte CRLF
                     if rest.len() < 2 {
                         break;
                     }

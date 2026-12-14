@@ -24,6 +24,7 @@ use wire::tls::TrustStore;
 
 // The listener publishes its socket atomically after bind. Source loading
 // and replay run before publication and share the Linux test worker.
+#[cfg(test)]
 fn await_boundary(
     socket: &std::path::Path,
     runner: thread::JoinHandle<Result<String, String>>,
@@ -1662,6 +1663,7 @@ fn bounded_response_custody() {
     }
 }
 
+#[cfg(test)]
 fn leased_drill(dir: &std::path::Path, mode: &'static str) {
     use std::sync::mpsc;
     let (cfg, listener, tls) = seed(dir);

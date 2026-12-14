@@ -100,6 +100,7 @@ pub fn connect_tcp_interruptible(
         if rem.is_zero() {
             break;
         }
+        // classified(measured_machine): per-address TCP connect cap across multi-IP DNS endpoints
         let attempt = rem.min(Duration::from_secs(4));
         match TcpStream::connect_timeout(&sa, attempt) {
             Ok(sock) => {

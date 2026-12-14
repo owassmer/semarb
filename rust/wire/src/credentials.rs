@@ -85,6 +85,7 @@ impl Credentials {
         key_raw: &str,
     ) -> Result<(), SignError> {
         let key = PrivateKey::parse_auto(key_raw)?;
+        // classified(wire_fact): per-origin cryptographic wire-signing protocol dispatch (RSA-PSS/Ed25519/ES256 JWT)
         let signer = match origin {
             "kalshi" | "kalshi-margin" => {
                 OriginSigner::Kalshi(TimestampMethodPathSigner::new(key_id, key)?)

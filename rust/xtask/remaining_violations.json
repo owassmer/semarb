@@ -1,19 +1,19 @@
 {
   "by_owner": {
     "asuusiha": 1,
-    "avior": 102,
+    "avior": 14,
     "brachium": 86,
     "homam": 45,
     "liesma": 141,
     "marohu": 48,
     "montuno": 13,
-    "ukdah": 145
+    "ukdah": 144
   },
   "by_rule": {
-    "lint_evasion": 53,
-    "name_proxy": 80,
-    "pipeline_ignorance": 6,
-    "unclassified_number": 442
+    "lint_evasion": 52,
+    "name_proxy": 69,
+    "pipeline_ignorance": 5,
+    "unclassified_number": 366
   },
   "description": "Remaining canonical-realization proxy violations tracked monotonically toward zero. Entries may only be reduced or removed; delete this file when empty.",
   "entries": [
@@ -108,42 +108,6 @@
       "rule": "unclassified_number"
     },
     {
-      "count": 6,
-      "file": "rust/capture/src/orders.rs",
-      "owner": "avior",
-      "rule": "unclassified_number"
-    },
-    {
-      "count": 6,
-      "file": "rust/capture/src/orders/authority.rs",
-      "owner": "avior",
-      "rule": "name_proxy"
-    },
-    {
-      "count": 3,
-      "file": "rust/capture/src/orders/authority.rs",
-      "owner": "avior",
-      "rule": "unclassified_number"
-    },
-    {
-      "count": 2,
-      "file": "rust/capture/src/orders/connections.rs",
-      "owner": "avior",
-      "rule": "unclassified_number"
-    },
-    {
-      "count": 6,
-      "file": "rust/capture/src/orders/drills.rs",
-      "owner": "avior",
-      "rule": "unclassified_number"
-    },
-    {
-      "count": 2,
-      "file": "rust/capture/src/orders/http.rs",
-      "owner": "avior",
-      "rule": "unclassified_number"
-    },
-    {
       "count": 1,
       "file": "rust/codec/src/codecs.rs",
       "owner": "ukdah",
@@ -232,12 +196,6 @@
       "file": "rust/codec/src/num.rs",
       "owner": "ukdah",
       "rule": "unclassified_number"
-    },
-    {
-      "count": 3,
-      "file": "rust/codec/src/order_wire.rs",
-      "owner": "avior",
-      "rule": "name_proxy"
     },
     {
       "count": 2,
@@ -520,12 +478,6 @@
       "file": "rust/exact/src/certificate.rs",
       "owner": "avior",
       "rule": "lint_evasion"
-    },
-    {
-      "count": 1,
-      "file": "rust/exact/src/fees.rs",
-      "owner": "avior",
-      "rule": "pipeline_ignorance"
     },
     {
       "count": 1,
@@ -888,18 +840,6 @@
       "rule": "unclassified_number"
     },
     {
-      "count": 13,
-      "file": "rust/tape/src/record.rs",
-      "owner": "avior",
-      "rule": "unclassified_number"
-    },
-    {
-      "count": 11,
-      "file": "rust/tape/src/retention.rs",
-      "owner": "avior",
-      "rule": "unclassified_number"
-    },
-    {
       "count": 4,
       "file": "rust/tape/src/segment.rs",
       "owner": "liesma",
@@ -909,12 +849,6 @@
       "count": 12,
       "file": "rust/tape/src/shm.rs",
       "owner": "liesma",
-      "rule": "unclassified_number"
-    },
-    {
-      "count": 2,
-      "file": "rust/tape/src/store.rs",
-      "owner": "avior",
       "rule": "unclassified_number"
     },
     {
@@ -964,61 +898,7 @@
       "file": "rust/view/src/transition.rs",
       "owner": "liesma",
       "rule": "lint_evasion"
-    },
-    {
-      "count": 1,
-      "file": "rust/wire/src/credentials.rs",
-      "owner": "avior",
-      "rule": "name_proxy"
-    },
-    {
-      "count": 2,
-      "file": "rust/wire/src/ftp.rs",
-      "owner": "avior",
-      "rule": "unclassified_number"
-    },
-    {
-      "count": 5,
-      "file": "rust/wire/src/http1.rs",
-      "owner": "avior",
-      "rule": "unclassified_number"
-    },
-    {
-      "count": 5,
-      "file": "rust/wire/src/ntp.rs",
-      "owner": "avior",
-      "rule": "unclassified_number"
-    },
-    {
-      "count": 5,
-      "file": "rust/wire/src/sign.rs",
-      "owner": "avior",
-      "rule": "unclassified_number"
-    },
-    {
-      "count": 1,
-      "file": "rust/wire/src/tls.rs",
-      "owner": "avior",
-      "rule": "unclassified_number"
-    },
-    {
-      "count": 1,
-      "file": "rust/wire/src/tws.rs",
-      "owner": "avior",
-      "rule": "lint_evasion"
-    },
-    {
-      "count": 1,
-      "file": "rust/wire/src/tws.rs",
-      "owner": "avior",
-      "rule": "unclassified_number"
-    },
-    {
-      "count": 12,
-      "file": "rust/wire/src/ws.rs",
-      "owner": "avior",
-      "rule": "unclassified_number"
     }
   ],
-  "total_remaining": 581
+  "total_remaining": 492
 }

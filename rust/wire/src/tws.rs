@@ -13,6 +13,7 @@ use crate::tcp::Stamped;
 use crate::tls::{connect_tcp_interruptible, ShutdownHandle};
 use crate::write::WriteProbe;
 
+// classified(measured_machine): bounded TWS protobuf frame cap preventing untrusted OOM
 const MAX_TWS_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 /// Handshake result returned by IBKR Gateway / TWS.
@@ -168,10 +169,9 @@ impl TwsConnection {
         let ver_bytes = fields
             .next()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "empty TWS handshake"))?;
-        let time_bytes = match fields.next() {
-            Some(b) => b,
-            None => b"",
-        };
+        let time_bytes = fields.next().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "TWS handshake missing server time")
+        })?;
         let ver_str = std::str::from_utf8(ver_bytes)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-utf8 TWS version"))?;
         let server_version: u32 = ver_str.parse().map_err(|_| {

@@ -183,6 +183,7 @@ fn broker_contract(listing: &view::Listing) -> Result<Value, &'static str> {
         let mut values = listing
             .params
             .iter()
+            // classified(wire_fact): canonical view listing-parameter registry identifier
             .filter(|p| p.quantity.id().registry() == b"term" && p.quantity.id().code() == k)
             .map(|p| &p.value);
         let value = values.next().ok_or("missing_broker_coordinate")?;
@@ -300,6 +301,7 @@ pub fn encode_order_submission(
     let quantity = |padding| wire_decimal(&intent.qty, &terms.least_fill, padding);
     let price = |padding| wire_decimal(&intent.limit_price, &price_tick, padding);
 
+    // classified(wire_fact): per-origin wire order payload serialization schema
     let body: Value = match intent.origin.as_str() {
         "kalshi" => {
             // Kalshi V2 `FixedPointCount` uses 2dp (`"1.00"`) and `FixedPointDollars` uses 4dp.
@@ -727,6 +729,7 @@ pub fn decode_order_wire(
         return Err("missing_order_body");
     };
     let api_tags = vec![("order_entry".to_owned(), "api".to_owned())];
+    // classified(wire_fact): per-origin wire order payload decoding schema
     match origin {
         "kalshi" => {
             // Kalshi RFQ `CreateQuoteRequest` (`POST /trade-api/v2/communications/quotes`):

@@ -20,6 +20,7 @@ use crate::poll::WakeablePoll;
 use crate::sign::Header;
 use crate::tls::{connect_tls_interruptible, ShutdownHandle, TrustStore};
 
+// classified(measured_machine): bounded WebSocket message cap preventing untrusted OOM
 /// Maximum single WebSocket frame or reassembled message size (16 MiB).
 pub const MAX_WS_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 /// RFC 6455 §1.3 WebSocket handshake GUID.
@@ -359,6 +360,7 @@ impl WsConnection {
     }
 
     pub fn send_ping(&mut self, payload: &[u8]) -> io::Result<()> {
+        // classified(wire_fact): RFC 6455 §5.5 control frame payload max 125 bytes
         if payload.len() > 125 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -369,6 +371,7 @@ impl WsConnection {
     }
 
     pub fn send_pong(&mut self, payload: &[u8]) -> io::Result<()> {
+        // classified(wire_fact): RFC 6455 §5.5 control frame payload max 125 bytes
         if payload.len() > 125 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -388,6 +391,7 @@ impl WsConnection {
         let mut frame = Vec::with_capacity(14 + payload.len());
         frame.push(0x80 | (opcode & 0x0F));
         let len = payload.len();
+        // classified(wire_fact): RFC 6455 §5.2 7-bit payload length < 126 encodes inline
         if len < 126 {
             frame.push(0x80 | u8::try_from(len).expect("<126 fits u8"));
         } else if len <= usize::from(u16::MAX) {
@@ -608,6 +612,7 @@ impl WsConnection {
     fn try_pop_buffered_message(&mut self, offset: &mut usize) -> io::Result<Option<WsMessage>> {
         loop {
             let slice = &self.buf[*offset..];
+            // classified(wire_fact): RFC 6455 §5.2 minimum WebSocket frame header is 2 bytes
             if slice.len() < 2 {
                 return Ok(None);
             }
@@ -618,7 +623,9 @@ impl WsConnection {
             let masked = (b1 & 0x80) != 0;
             let len7 = b1 & 0x7F;
 
+            // classified(wire_fact): RFC 6455 §5.5 control frame opcodes >= 0x8
             let is_control = opcode >= 0x8;
+            // classified(wire_fact): RFC 6455 §5.5 control frames must have FIN=1 and len <= 125
             if is_control && (!fin || len7 > 125) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -627,6 +634,7 @@ impl WsConnection {
             }
 
             let mut header_len: usize = 2;
+            // classified(wire_fact): RFC 6455 §5.2 inline 7-bit payload length < 126
             let payload_len: usize = if len7 < 126 {
                 usize::from(len7)
             } else if len7 == 126 {
@@ -771,8 +779,9 @@ impl WsConnection {
             let masked = (b1 & 0x80) != 0;
             let len7 = b1 & 0x7F;
 
-            // RFC 6455 §5.5: control frames MUST have FIN=1 and payload length <= 125.
+            // classified(wire_fact): RFC 6455 §5.5 control frame opcodes >= 0x8
             let is_control = opcode >= 0x8;
+            // classified(wire_fact): RFC 6455 §5.5 control frames must have FIN=1 and len <= 125
             if is_control && (!fin || len7 > 125) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -781,6 +790,7 @@ impl WsConnection {
             }
 
             let mut header_len: usize = 2;
+            // classified(wire_fact): RFC 6455 §5.2 inline 7-bit payload length < 126
             let payload_len: usize = if len7 < 126 {
                 usize::from(len7)
             } else if len7 == 126 {
@@ -915,6 +925,7 @@ impl WsConnection {
 
     /// Read the next complete WebSocket message with a default 15-second deadline.
     pub fn read_message(&mut self, stop: &AtomicBool) -> io::Result<WsMessage> {
+        // classified(measured_machine): default WS read timeout for idle liveness detection
         let deadline = Instant::now() + Duration::from_secs(15);
         match self.read_message_until(stop, deadline, None)? {
             Some(msg) => Ok(msg),

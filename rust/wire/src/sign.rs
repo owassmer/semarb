@@ -227,10 +227,10 @@ fn pem(text: &str) -> Result<(String, Vec<u8>), SignError> {
     Ok((label.to_owned(), der))
 }
 
-const RSA_ENCRYPTION: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
-const ID_ED25519: &[u8] = &[0x2b, 0x65, 0x70];
-const ID_EC_PUBLIC_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
-const PRIME256V1: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+const RSA_ENCRYPTION: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01]; // classified(wire_fact): RFC 8017 ASN.1 OID 1.2.840.113549.1.1.1 rsaEncryption
+const ID_ED25519: &[u8] = &[0x2b, 0x65, 0x70]; // classified(wire_fact): RFC 8410 ASN.1 OID 1.3.101.112 id-Ed25519
+const ID_EC_PUBLIC_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]; // classified(wire_fact): RFC 5480 ASN.1 OID 1.2.840.10045.2.1 id-ecPublicKey
+const PRIME256V1: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]; // classified(wire_fact): RFC 5480 ASN.1 OID 1.2.840.10045.3.1.7 secp256r1/prime256v1
 
 enum Parameters<'a> {
     Absent,
@@ -247,6 +247,7 @@ fn der_element(input: &[u8], tag: u8) -> Result<(&[u8], &[u8]), SignError> {
         )));
     }
     let (&first, rest) = rest.split_first().ok_or_else(short)?;
+    // classified(wire_fact): ITU-T X.690 §8.1.3.4 ASN.1 DER short-form length high bit 0x80
     let (length, rest) = if first < 0x80 {
         (usize::from(first), rest)
     } else {
