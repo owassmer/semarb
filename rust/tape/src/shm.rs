@@ -7,7 +7,11 @@
 //! sequence numbers it did not see ([`Next::Overrun`]) and continues from the present; nothing is
 //! skipped silently and nothing blocks.
 //!
-//! The bytes of a record are opaque here: this crate carries them and cannot read their meaning.
+//! The writer states a preamble once, when it creates the ring, and every reader reads it back
+//! before any record: what a reader must know before it reads the records' bytes.
+//!
+//! The bytes of a record and of the preamble are opaque here: this crate carries them and cannot
+//! read their meaning.
 #![allow(unsafe_code)]
 
 use std::fs::{File, OpenOptions};
@@ -19,8 +23,9 @@ use std::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 
 use rustix::mm::{mmap, munmap, MapFlags, ProtFlags};
 
-const MAGIC: u64 = u64::from_le_bytes(*b"SEMRING1");
-/// The header occupies the first page; records start on the second.
+const MAGIC: u64 = u64::from_le_bytes(*b"SEMRING2");
+/// The header's words occupy the first page. The preamble follows it, and the records' region
+/// starts at the first page boundary after the preamble.
 const HEADER: usize = 4096;
 /// Record prefix: payload length (`u32`), zero (`u32`), sequence number (`u64`).
 const PREFIX: u64 = 16;
@@ -129,6 +134,16 @@ const H_TAIL_SEQ: usize = 64;
 /// more than one region past that offset. A reader checks it after copying, and that check is
 /// what makes a copied record whole: no assumption about how fast either side runs.
 const H_FRONT: usize = 72;
+/// The preamble's length in bytes. It starts at `HEADER`.
+const H_PREAMBLE: usize = H_FRONT + std::mem::size_of::<u64>();
+
+/// Where the records' region starts behind a preamble of `len` bytes: the first page boundary at
+/// or after its end.
+fn region_start(len: u64) -> io::Result<usize> {
+    let page = to_u64(HEADER);
+    let end = page.checked_add(len).ok_or_else(|| invalid("preamble size overflow"))?;
+    to_usize(end.div_ceil(page).checked_mul(page).ok_or_else(|| invalid("preamble size overflow"))?)
+}
 
 #[cfg(target_os = "linux")]
 fn wake_all(word: &AtomicU32) {
@@ -154,6 +169,8 @@ fn sleep_until_changed(word: &AtomicU32, seen: u32) {
 /// The one writer of a ring.
 pub struct RingWriter {
     map: Map,
+    /// Where the records' region starts in the file.
+    start: usize,
     capacity: u64,
     head: u64,
     next: u64,
@@ -164,8 +181,15 @@ pub struct RingWriter {
 impl RingWriter {
     /// Create (or replace) the ring at `path` holding `capacity` bytes of records, whose first
     /// record will carry sequence number `first`. `writer` identifies this writer's run, so a
-    /// reader attached to an earlier writer's ring can tell that it was replaced.
-    pub fn create(path: &Path, capacity: u64, writer: u64, first: u64) -> io::Result<Self> {
+    /// reader attached to an earlier writer's ring can tell that it was replaced. Every reader
+    /// reads `preamble` back ([`RingReader::preamble`]).
+    pub fn create(
+        path: &Path,
+        capacity: u64,
+        writer: u64,
+        first: u64,
+        preamble: &[u8],
+    ) -> io::Result<Self> {
         if capacity < 4096 || capacity % 8 != 0 {
             return Err(invalid("ring capacity must be a multiple of 8, at least one page"));
         }
@@ -177,11 +201,14 @@ impl RingWriter {
             .truncate(true)
             .mode(0o600)
             .open(&staging)?;
-        let len = to_u64(HEADER)
+        let start = region_start(to_u64(preamble.len()))?;
+        let len = to_u64(start)
             .checked_add(capacity)
             .ok_or_else(|| invalid("ring size overflow"))?;
         file.set_len(len)?;
         let map = Map::of(&file, to_usize(len)?, true)?;
+        map.copy_in(HEADER, preamble);
+        map.atomic_u64(H_PREAMBLE).store(to_u64(preamble.len()), Ordering::Release);
         map.atomic_u64(H_CAPACITY).store(capacity, Ordering::Release);
         map.atomic_u64(H_WRITER).store(writer, Ordering::Release);
         map.atomic_u64(H_LOCK).store(0, Ordering::Release);
@@ -195,6 +222,7 @@ impl RingWriter {
         std::fs::rename(&staging, path)?;
         Ok(Self {
             map,
+            start,
             capacity,
             head: 0,
             next: first,
@@ -217,8 +245,8 @@ impl RingWriter {
         let start = to_usize(at % self.capacity)?;
         let room = to_usize(self.capacity)? - start;
         let first = bytes.len().min(room);
-        self.map.copy_in(HEADER + start, &bytes[..first]);
-        self.map.copy_in(HEADER, &bytes[first..]);
+        self.map.copy_in(self.start + start, &bytes[..first]);
+        self.map.copy_in(self.start, &bytes[first..]);
         Ok(())
     }
 
@@ -231,8 +259,8 @@ impl RingWriter {
             let room = to_usize(self.capacity)? - start;
             let first = prefix.len().min(room);
             let (a, b) = prefix.split_at_mut(first);
-            self.map.copy_out(HEADER + start, a);
-            self.map.copy_out(HEADER, b);
+            self.map.copy_out(self.start + start, a);
+            self.map.copy_out(self.start, b);
             let len = u64::from(u32::from_le_bytes(prefix[..4].try_into().expect("four bytes")));
             let size = PREFIX + pad8(len).ok_or_else(|| invalid("record size overflow"))?;
             tail += size;
@@ -311,6 +339,10 @@ pub enum Next {
 /// One reader of a ring, in any process.
 pub struct RingReader {
     map: Map,
+    /// Where the records' region starts in the file.
+    start: usize,
+    /// The preamble's length; it starts at `HEADER`.
+    preamble: usize,
     capacity: u64,
     writer: u64,
     pos: u64,
@@ -357,12 +389,16 @@ impl RingReader {
             return Err(invalid("not a ring"));
         }
         let capacity = map.atomic_u64(H_CAPACITY).load(Ordering::Acquire);
-        if to_u64(len - HEADER) != capacity {
+        let preamble = map.atomic_u64(H_PREAMBLE).load(Ordering::Acquire);
+        let start = region_start(preamble)?;
+        if len < start || to_u64(len - start) != capacity {
             return Err(invalid("ring size differs from its header"));
         }
         let writer = map.atomic_u64(H_WRITER).load(Ordering::Acquire);
         let mut reader = Self {
             map,
+            start,
+            preamble: to_usize(preamble)?,
             capacity,
             writer,
             pos: 0,
@@ -377,6 +413,13 @@ impl RingReader {
     /// The writer's run identity, as given to [`RingWriter::create`].
     pub fn writer(&self) -> u64 {
         self.writer
+    }
+
+    /// The preamble the writer stated when it created the ring.
+    pub fn preamble(&self) -> Vec<u8> {
+        let mut preamble = vec![0; self.preamble];
+        self.map.copy_out(HEADER, &mut preamble);
+        preamble
     }
 
     /// The sequence number of the next record this reader will deliver.
@@ -411,8 +454,8 @@ impl RingReader {
         let room = to_usize(self.capacity)? - start;
         let first = out.len().min(room);
         let (a, b) = out.split_at_mut(first);
-        self.map.copy_out(HEADER + start, a);
-        self.map.copy_out(HEADER, b);
+        self.map.copy_out(self.start + start, a);
+        self.map.copy_out(self.start, b);
         Ok(())
     }
 
@@ -501,7 +544,7 @@ mod tests {
     #[test]
     fn a_reader_takes_every_record_in_order_across_the_wrap() {
         let path = scratch("order");
-        let mut writer = RingWriter::create(&path, 4096, 7, 100).expect("create");
+        let mut writer = RingWriter::create(&path, 4096, 7, 100, &[]).expect("create");
         let mut reader = RingReader::open(&path).expect("open");
         assert_eq!((reader.writer(), reader.cut()), (7, 100));
         let mut buf = Vec::new();
@@ -522,9 +565,37 @@ mod tests {
     }
 
     #[test]
+    fn a_reader_reads_the_preamble_back_and_the_records_behind_it() {
+        // 5,000 bytes take the preamble past the header's page, so the region starts two pages
+        // later; records that wrap the region must not touch it.
+        let path = scratch("preamble");
+        let preamble: Vec<u8> = (0..5_000u32).map(|i| u8::try_from(i % 253).expect("byte")).collect();
+        let mut writer = RingWriter::create(&path, 4096, 3, 0, &preamble).expect("create");
+        assert_eq!(std::fs::metadata(&path).expect("ring").len(), 3 * 4096 + 4096);
+        let mut reader = RingReader::open(&path).expect("open");
+        assert_eq!(reader.preamble(), preamble);
+        let mut buf = Vec::new();
+        for seq in 0..300u64 {
+            let payload = [u8::try_from(seq % 251).expect("byte"); 100];
+            writer.publish(seq, &payload).expect("publish");
+            assert_eq!(reader.next(&mut buf).expect("record"), Next::Record { seq });
+            assert_eq!(buf, payload);
+        }
+        assert_eq!(RingReader::open(&path).expect("reopen").preamble(), preamble, "the records left the preamble as written");
+        // A ring with no preamble reads back an empty one.
+        let bare = scratch("bare");
+        RingWriter::create(&bare, 4096, 3, 0, &[]).expect("create");
+        assert_eq!(std::fs::metadata(&bare).expect("ring").len(), 2 * 4096);
+        assert!(RingReader::open(&bare).expect("open").preamble().is_empty());
+        // A file cut short of its region is not read as one.
+        std::fs::OpenOptions::new().write(true).open(&path).expect("open").set_len(3 * 4096).expect("cut");
+        assert!(RingReader::open(&path).is_err(), "a ring shorter than its header says is refused");
+    }
+
+    #[test]
     fn a_lapped_reader_is_told_exactly_what_it_missed_and_resumes_at_the_present() {
         let path = scratch("overrun");
-        let mut writer = RingWriter::create(&path, 4096, 1, 0).expect("create");
+        let mut writer = RingWriter::create(&path, 4096, 1, 0, &[]).expect("create");
         let mut reader = RingReader::open(&path).expect("open");
         let mut buf = Vec::new();
         writer.publish(0, &[1; 100]).expect("publish");
@@ -546,7 +617,7 @@ mod tests {
     #[test]
     fn a_reader_attached_at_the_oldest_retained_record_takes_everything_the_ring_still_holds() {
         let path = scratch("retained");
-        let mut writer = RingWriter::create(&path, 4096, 1, 50).expect("create");
+        let mut writer = RingWriter::create(&path, 4096, 1, 50, &[]).expect("create");
         let mut buf = Vec::new();
         // Before anything wrapped, the oldest retained record is the ring's first.
         for seq in 50..53u64 {
@@ -591,7 +662,7 @@ mod tests {
         // handed must be whole, and every record it is not handed must be counted as missed.
         let path = scratch("torn");
         let total = 200_000u64;
-        let mut writer = RingWriter::create(&path, 4096, 1, 0).expect("create");
+        let mut writer = RingWriter::create(&path, 4096, 1, 0, &[]).expect("create");
         let mut reader = RingReader::open(&path).expect("open");
         let (taken, missed) = std::thread::scope(|scope| {
             let reading = scope.spawn(move || {
@@ -621,7 +692,7 @@ mod tests {
     #[test]
     fn a_reader_in_another_thread_sleeps_until_published_and_sees_the_same_bytes() {
         let path = scratch("wait");
-        let mut writer = RingWriter::create(&path, 1 << 16, 1, 0).expect("create");
+        let mut writer = RingWriter::create(&path, 1 << 16, 1, 0, &[]).expect("create");
         let mut reader = RingReader::open(&path).expect("open");
         // The writer here keeps within the ring of the reader by looking at how far the reader
         // has got, not by guessing how long the reader takes: the property under test is that a

@@ -15,6 +15,11 @@
 //! tape's first record, and publishes it with each step. Two folds of the same tape by the same
 //! build have the same chain at the same cut, live or from the recording, so a consumer can say
 //! exactly which input it has seen, and a follower checks each link as it reads.
+//!
+//! A step's bytes are the form of the build that wrote them. The ring states the forms of its
+//! steps ([`forms`]) before its first step, and a follower attaches only where its own build
+//! reads them ([`Forms::reads`]): a follower of another build is refused at the ring, naming the
+//! type whose form differs, before it reads a step's bytes as something they are not.
 
 use std::io;
 use std::path::Path;
@@ -26,7 +31,7 @@ use tape::blob::BlobStore;
 use tape::record::{Direction, Envelope, Record};
 use tape::sha256::Sha256;
 use tape::shm::{Next, RingReader, RingWriter};
-use view::encoding::{decode_all, field, variant_field, Encoded, Form, Input, Malformed};
+use view::encoding::{decode_all, field, variant_field, Encoded, Form, Forms, Input, Malformed};
 use view::release::Bulletin;
 use view::{Event, Folded, Op, Transition, View};
 
@@ -826,7 +831,8 @@ impl Publisher {
     /// Its first step is the one at `first`: steps this publisher takes before that one (a
     /// tape's earlier runs, read back at start) are folded and not put on the ring, and every
     /// step from `first` on is, with none skipped. `writer` names this run, so a follower of an
-    /// earlier run's ring can tell the ring was replaced.
+    /// earlier run's ring can tell the ring was replaced. The ring states the forms of its steps
+    /// ([`forms`]) for its followers to check.
     pub fn ring(&mut self, path: &Path, capacity: u64, writer: u64, first: u64) -> io::Result<()> {
         if first < self.taken {
             return Err(io::Error::new(
@@ -834,7 +840,9 @@ impl Publisher {
                 "the ring's first step is one the fold has already taken",
             ));
         }
-        self.ring = Some(RingWriter::create(path, capacity, writer, first)?);
+        let mut preamble = Vec::new();
+        forms().encode(&mut preamble);
+        self.ring = Some(RingWriter::create(path, capacity, writer, first, &preamble)?);
         Ok(())
     }
 
@@ -933,6 +941,12 @@ impl Publisher {
 /// state is the publisher's (it is, at the same cut) the bytes are the publisher's own, so the
 /// fold's thread hands over only its carried state, and the view and market, nearly all of the
 /// bytes, are encoded off that thread.
+/// The forms of the steps this build puts on a ring, and reads from one: [`Step`] and every type
+/// within it.
+pub fn forms() -> Forms {
+    Forms::of(&[Step::form])
+}
+
 pub fn snapshot_of(taken: u64, chain: &[u8; 32], folded: &Folded, carried: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     taken.encode(&mut out);
@@ -1147,9 +1161,23 @@ pub struct Follower {
 impl Follower {
     /// Attach to the ring at `path` and continue `replica` from it. The ring is read from the
     /// oldest step it still holds: steps the replica already has are passed over, and if the
-    /// ring no longer holds the step the replica needs next, that is a gap.
+    /// ring no longer holds the step the replica needs next, that is a gap. A ring whose steps
+    /// are in forms this build does not read ([`forms`], [`Forms::reads`]) is refused, with the
+    /// type whose form differs.
     pub fn attach(path: &Path, replica: Replica) -> io::Result<Follower> {
         let ring = RingReader::open_retained(path)?;
+        let theirs: Forms = decode_all(&ring.preamble()).map_err(|malformed| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("the ring {} states no forms of its steps ({malformed:?})", path.display()),
+            )
+        })?;
+        forms().reads(&theirs).map_err(|why| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("the ring {} carries steps in forms this build does not read: {why}", path.display()),
+            )
+        })?;
         let held = replica.next();
         let gap = (ring.cut() > held).then(|| (held, ring.cut()));
         Ok(Follower {
