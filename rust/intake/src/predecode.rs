@@ -24,7 +24,15 @@ use tape::record::{Direction, Envelope, Record};
 struct Job {
     env: Arc<Envelope>,
     codecs: Arc<Codecs>,
-    answer: SyncSender<Option<Predecoded>>,
+    answer: SyncSender<Made>,
+}
+
+/// What a worker made of a frame.
+enum Made {
+    Decoded(Predecoded),
+    /// The frame is the fold's to decode: it does not read alone after all, or its decoder
+    /// panicked (and will panic again on the fold's thread, where it stops the fold).
+    Fold,
 }
 
 /// Threads that decode frames ahead of the fold, as many as the machine runs at once.
@@ -40,7 +48,7 @@ pub struct Pending(Answer);
 enum Answer {
     /// Nothing to decode off the fold's thread: not a frame that reads alone.
     Now,
-    Later(Receiver<Option<Predecoded>>),
+    Later(Receiver<Made>),
 }
 
 impl Pending {
@@ -49,9 +57,9 @@ impl Pending {
         match self.0 {
             Answer::Now => None,
             Answer::Later(answer) => match answer.recv() {
-                Ok(decoded) => decoded,
-                // A worker that ended without answering leaves the frame to the fold.
-                Err(mpsc::RecvError) => None,
+                Ok(Made::Decoded(decoded)) => Some(decoded),
+                // A worker that ended without answering leaves the frame to the fold too.
+                Ok(Made::Fold) | Err(mpsc::RecvError) => None,
             },
         }
     }
@@ -142,17 +150,17 @@ fn decode_jobs(queue: &Mutex<Receiver<Job>>) {
             ..
         } = &job.env.record
         else {
-            let _ = job.answer.send(None);
+            let _ = job.answer.send(Made::Fold);
             continue;
         };
         // A decoder that panics here panics again when the fold decodes the frame itself, on
         // the fold's thread, where it stops the fold as it always has; this worker goes on.
-        let decoded = match catch_unwind(AssertUnwindSafe(|| {
+        let made = match catch_unwind(AssertUnwindSafe(|| {
             Predecoded::of(&job.codecs, origin, channel, account, *stream_id, payload)
         })) {
-            Ok(decoded) => decoded,
-            Err(_) => None,
+            Ok(Some(decoded)) => Made::Decoded(decoded),
+            Ok(None) | Err(_) => Made::Fold,
         };
-        let _ = job.answer.send(decoded);
+        let _ = job.answer.send(made);
     }
 }
