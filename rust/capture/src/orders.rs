@@ -1188,11 +1188,22 @@ pub fn wire_request(folded: &view::Folded, request: &OrderRequest, local: &Local
         Act::Cancel {
             client_order_id: entered,
         } => {
-            let key = (origin.to_owned(), account.clone(), entered.clone());
-            let Some(reserve) = view.open_reserves().get(&key) else {
-                return Err(refused("cancel_names_no_open_order".to_owned()));
+            let direct_key = (origin.to_owned(), account.clone(), entered.clone());
+            let (original_client_id, reserve) = match view.open_reserves().get(&direct_key) {
+                Some(reserve) => (entered.as_str(), reserve),
+                None => {
+                    let Some(mapped) = view.client_order_id_for(origin, &account, entered) else {
+                        return Err(refused("cancel_names_no_open_order".to_owned()));
+                    };
+                    let mapped_key = (origin.to_owned(), account.clone(), mapped.to_owned());
+                    let Some(reserve) = view.open_reserves().get(&mapped_key) else {
+                        return Err(refused("cancel_names_no_open_order".to_owned()));
+                    };
+                    (mapped, reserve)
+                }
             };
-            let Some(order_id) = view.exchange_order_id_for(origin, &account, entered) else {
+            let Some(order_id) = view.exchange_order_id_for(origin, &account, original_client_id)
+            else {
                 return Err(refused("cancel_order_has_no_venue_id".to_owned()));
             };
             encode_order_cancellation(
@@ -1201,7 +1212,7 @@ pub fn wire_request(folded: &view::Folded, request: &OrderRequest, local: &Local
                     origin,
                     asset: &reserve.asset,
                     client_order_id: &request.client_order_id,
-                    original_client_id: entered,
+                    original_client_id,
                     order_id: &order_id,
                     listing: reserve.listing.as_ref(),
                     deadline_monotonic_ns: request.deadline_monotonic_ns,

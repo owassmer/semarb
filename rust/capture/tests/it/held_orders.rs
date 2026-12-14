@@ -97,4 +97,39 @@ fn an_order_the_venue_states_open_at_the_tape_start_is_held_and_its_cancel_admit
     if let Err(refusal) = wire_request(view, &request, &local) {
         panic!("the gate refuses the held order's cancel: {}", refusal.reason);
     }
+    // Positive control: a cancel naming the raw venue order_id also resolves through the held
+    // order's client_order_id and is admitted cleanly (matching cross-tape PMUS held cancels).
+    let by_venue_id = OrderRequest {
+        client_order_id: "cancel-by-venue-id".to_owned(),
+        origin: "ibkr".to_owned(),
+        account: Some(key.1.clone()),
+        act: Act::Cancel {
+            client_order_id: order_id.clone(),
+        },
+        deadline_monotonic_ns: u64::MAX,
+        decision: None,
+        guards: Vec::new(),
+    };
+    if let Err(refusal) = wire_request(view, &by_venue_id, &local) {
+        panic!(
+            "the gate refuses the held order's cancel by raw venue order_id: {}",
+            refusal.reason
+        );
+    }
+    // Adversarial control: an unknown venue order_id still refuses fail-closed.
+    let unknown_id = OrderRequest {
+        client_order_id: "cancel-unknown-venue-id".to_owned(),
+        origin: "ibkr".to_owned(),
+        account: Some(key.1.clone()),
+        act: Act::Cancel {
+            client_order_id: "999999999".to_owned(),
+        },
+        deadline_monotonic_ns: u64::MAX,
+        decision: None,
+        guards: Vec::new(),
+    };
+    let Err(refusal) = wire_request(view, &unknown_id, &local) else {
+        panic!("unknown raw venue id must be refused");
+    };
+    assert_eq!(refusal.reason, "cancel_names_no_open_order");
 }

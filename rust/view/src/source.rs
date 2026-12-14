@@ -384,23 +384,41 @@ impl crate::View {
                         outlay_price: fill.outlay_price.clone(),
                     })
                     .collect();
+                let zero = Q::zero();
                 let mut verdict = missing();
                 for (schedule, trade_rounding) in schedules {
-                    let exact::fees::FeeSchedule::QuadraticAccumulator {
-                        rate,
-                        balance_precision,
-                        ..
-                    } = schedule
-                    else {
-                        continue;
-                    };
-                    let Some((rounding, quantum)) = trade_rounding else {
-                        continue;
+                    let (rate, rounding, quantum, balance_precision) = match schedule {
+                        exact::fees::FeeSchedule::QuadraticAccumulator {
+                            rate,
+                            balance_precision,
+                            ..
+                        } => {
+                            let Some((rounding, quantum)) = trade_rounding else {
+                                continue;
+                            };
+                            (rate, *rounding, quantum, balance_precision)
+                        }
+                        exact::fees::FeeSchedule::Zero => (
+                            &zero,
+                            exact::amount::Rounding::Up,
+                            &terms.balance_grid,
+                            &terms.balance_grid,
+                        ),
+                        exact::fees::FeeSchedule::PerContract { .. }
+                        | exact::fees::FeeSchedule::Notional { .. }
+                        | exact::fees::FeeSchedule::Quadratic { .. }
+                        | exact::fees::FeeSchedule::QuadraticCumulative { .. }
+                        | exact::fees::FeeSchedule::FlatTicket { .. }
+                        | exact::fees::FeeSchedule::MinTicketPerContract { .. }
+                        | exact::fees::FeeSchedule::MinTicketNotional { .. }
+                        | exact::fees::FeeSchedule::TieredNotional { .. }
+                        | exact::fees::FeeSchedule::CarryFinancing { .. }
+                        | exact::fees::FeeSchedule::Composite { .. } => continue,
                     };
                     let exact::opt::Opt::Some { value: charges } =
                         exact::fees::eval_accumulator_order_fees(
                             rate,
-                            *rounding,
+                            rounding,
                             quantum,
                             balance_precision,
                             &terms_of,

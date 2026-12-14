@@ -52,6 +52,71 @@ use crate::terms::{
     VenueTermRecord, VenueTermRule,
 };
 
+/// When two reports of the same posting carry `effective_at` at different precisions on the same
+/// clock (for example Kalshi WS `ts` whole seconds and REST `created_time` microseconds), accept
+/// the finer instant whenever it falls strictly inside the coarser tick `[t, t + step_ns)`.
+/// Any timestamp outside that tick, on a different clock, or differing at equal precision is a
+/// conflict (`None`).
+fn refine_effective_at(
+    a: &Option<UtcInstant>,
+    b: &Option<UtcInstant>,
+) -> Option<Option<UtcInstant>> {
+    if a == b {
+        return Some(a.clone());
+    }
+    let (Some(ia), Some(ib)) = (a, b) else {
+        return None;
+    };
+    if ia.clock() != ib.clock() {
+        return None;
+    }
+    let (coarse, fine) = match ia.precision().step_ns().compare(ib.precision().step_ns()) {
+        Cmp::Greater => (ia, ib),
+        Cmp::Less => (ib, ia),
+        Cmp::Equal => return None,
+    };
+    let lower_ok = !matches!(fine.ticks_ns().compare(coarse.ticks_ns()), Cmp::Less);
+    let upper = coarse
+        .ticks_ns()
+        .plus(coarse.precision().step_ns().as_mag());
+    let upper_ok = matches!(fine.ticks_ns().compare(&upper), Cmp::Less);
+    if lower_ok && upper_ok {
+        Some(Some(fine.clone()))
+    } else {
+        None
+    }
+}
+
+fn order_fee_inputs_refined(
+    existing: &OrderFeeInputs,
+    incoming: &OrderFeeInputs,
+) -> Option<OrderFeeInputs> {
+    if existing == incoming {
+        return Some(existing.clone());
+    }
+    let refined_at = refine_effective_at(&existing.effective_at, &incoming.effective_at)?;
+    let mut lhs = existing.clone();
+    let mut rhs = incoming.clone();
+    lhs.effective_at = refined_at.clone();
+    rhs.effective_at = refined_at;
+    (lhs == rhs).then_some(lhs)
+}
+
+fn posting_inputs_refined(
+    existing: &PostingInputs,
+    incoming: &PostingInputs,
+) -> Option<PostingInputs> {
+    if existing == incoming {
+        return Some(existing.clone());
+    }
+    let refined_at = refine_effective_at(&existing.effective_at, &incoming.effective_at)?;
+    let mut lhs = existing.clone();
+    let mut rhs = incoming.clone();
+    lhs.effective_at = refined_at.clone();
+    rhs.effective_at = refined_at;
+    (lhs == rhs).then_some(lhs)
+}
+
 /// Canonical `BTreeMap` key for any `exact::name::Scoped` identifier `(registry, code)`.
 pub type Key = (Vec<u8>, Vec<u8>);
 
@@ -2150,12 +2215,19 @@ impl View {
                 let ledger = self.accounts.entry(key).or_insert_with(|| {
                     AccountLedger::new(origin.clone(), account.clone(), asset.clone())
                 });
-                match ledger.postings.get(posting_id) {
+                match ledger.postings.get_mut(posting_id) {
                     Some(existing) => {
                         if existing.amount != *amount {
                             ledger
                                 .conflicts
                                 .push(format!("conflicting posting_id {posting_id}"));
+                        } else if let Some(refined) =
+                            refine_effective_at(&existing.effective_at, effective_at)
+                        {
+                            if refined != existing.effective_at {
+                                existing.effective_at = refined;
+                                ledger.law.stale = true;
+                            }
                         }
                     }
                     None => {
@@ -3526,11 +3598,20 @@ impl View {
                     ));
                 }
                 match ledger.posting_inputs.get(&posting.posting_id) {
-                    Some(existing) if existing != posting => ledger.conflicts.push(format!(
-                        "conflicting recorded inputs {}",
-                        posting.posting_id
-                    )),
-                    Some(_) => {}
+                    Some(existing) => match posting_inputs_refined(existing, posting) {
+                        Some(refined) => {
+                            if refined != *existing {
+                                ledger
+                                    .posting_inputs
+                                    .insert(posting.posting_id.clone(), refined);
+                                ledger.law.stale = true;
+                            }
+                        }
+                        None => ledger.conflicts.push(format!(
+                            "conflicting recorded inputs {}",
+                            posting.posting_id
+                        )),
+                    },
                     None => {
                         ledger
                             .posting_inputs
@@ -3611,10 +3692,20 @@ impl View {
                         .push(format!("conflicting fee application {}", inputs.posting_id));
                 }
                 match ledger.order_fee_inputs.get(&inputs.posting_id) {
-                    Some(existing) if existing != inputs.as_ref() => ledger.conflicts.push(
-                        format!("conflicting order fee inputs {}", inputs.posting_id),
-                    ),
-                    Some(_) => {}
+                    Some(existing) => match order_fee_inputs_refined(existing, inputs.as_ref()) {
+                        Some(refined) => {
+                            if refined != *existing {
+                                ledger
+                                    .order_fee_inputs
+                                    .insert(inputs.posting_id.clone(), refined);
+                                ledger.law.stale = true;
+                            }
+                        }
+                        None => ledger.conflicts.push(format!(
+                            "conflicting order fee inputs {}",
+                            inputs.posting_id
+                        )),
+                    },
                     None => {
                         ledger
                             .order_fee_inputs
@@ -3912,11 +4003,20 @@ impl View {
             }
             PositionFact::PostingInputs { posting } => {
                 match ledger.posting_inputs.get(&posting.posting_id) {
-                    Some(existing) if existing != posting => ledger.conflicts.push(format!(
-                        "conflicting position inputs {}",
-                        posting.posting_id
-                    )),
-                    Some(_) => {}
+                    Some(existing) => match posting_inputs_refined(existing, posting) {
+                        Some(refined) => {
+                            if refined != *existing {
+                                ledger
+                                    .posting_inputs
+                                    .insert(posting.posting_id.clone(), refined);
+                                ledger.law.stale = true;
+                            }
+                        }
+                        None => ledger.conflicts.push(format!(
+                            "conflicting position inputs {}",
+                            posting.posting_id
+                        )),
+                    },
                     None => {
                         ledger
                             .posting_inputs
@@ -5708,6 +5808,19 @@ impl View {
             }
         }
         None
+    }
+
+    /// Look up the desk/custody `client_order_id` bound to `(origin, account, order_id)` (including
+    /// `held:<order_id>` for adopted open orders with no echoed client ID).
+    pub fn client_order_id_for(
+        &self,
+        origin: &str,
+        account: &str,
+        order_id: &str,
+    ) -> Option<&str> {
+        self.order_id_to_client
+            .get(&(origin.to_owned(), account.to_owned(), order_id.to_owned()))
+            .map(String::as_str)
     }
 
     /// Do not cancel using an address of a different API client, a prior session,
@@ -8925,6 +9038,287 @@ mod tests {
         );
         assert_eq!(view.structural_venue_terms_for("kalshi").count(), 1);
         assert!(view.rate_quota("kalshi", &at).is_some());
+    }
+
+    #[test]
+    fn ws_and_rest_order_fee_inputs_refine_effective_at_precision_without_conflict_and_reject_divergence(
+    ) {
+        use exact::instant::Precision;
+        use exact::name::Clock;
+
+        let clock = Clock::of(Scoped::of(b"clock", b"kalshi"));
+        let secs = Precision::of(PosMag::from_u64(1_000_000_000).expect("nonzero"));
+        let micros = Precision::of(PosMag::from_u64(1_000).expect("nonzero"));
+        let sec_ts = UtcInstant::on(
+            clock.clone(),
+            Int::Of {
+                sign: Sign::Pos,
+                mag: PosMag::from_u64(1_797_280_000_000_000_000).expect("nonzero"),
+            },
+            secs.clone(),
+        );
+        let micro_inside = UtcInstant::on(
+            clock.clone(),
+            Int::Of {
+                sign: Sign::Pos,
+                mag: PosMag::from_u64(1_797_280_000_412_839_000).expect("nonzero"),
+            },
+            micros.clone(),
+        );
+        let micro_outside = UtcInstant::on(
+            clock,
+            Int::Of {
+                sign: Sign::Pos,
+                mag: PosMag::from_u64(1_797_280_001_000_001_000).expect("nonzero"),
+            },
+            micros,
+        );
+
+        let listing = Agreement::of(Scoped::of(b"kalshi", b"KXTEST-SBES"));
+        let make_inputs = |effective_at: Option<UtcInstant>, price: Q| {
+            Event::AccountEvidence {
+                origin: "kalshi".to_owned(),
+                account: "acct".to_owned(),
+                asset: usd(),
+                fact: AccountFact::OrderFeeInputs(Box::new(OrderFeeInputs {
+                    occurrence_id: 77,
+                    record_id: "fill-1".to_owned(),
+                    posting_id: "fill_f:fill-1".to_owned(),
+                    order_id: "ord-1".to_owned(),
+                    listing: listing.clone(),
+                    role: Some(crate::TermRole::Maker),
+                    context: Vec::new(),
+                    quantity: Q::from_u64(166),
+                    yes_price: price.clone(),
+                    outlay_price: price,
+                    cumulative_quantity: None,
+                    cumulative_fee: None,
+                    effective_at,
+                })),
+            }
+        };
+
+        // Positive 1 (WS whole-second then REST microsecond inside the same second): refines cleanly.
+        let mut ws_first = crate::Folded::default();
+        ws_first.apply(1, stamp(1), &make_inputs(Some(sec_ts.clone()), ratio(18, 1000)));
+        ws_first.apply(2, stamp(2), &make_inputs(Some(micro_inside.clone()), ratio(18, 1000)));
+        let ledger = ws_first.account("kalshi", "acct", &usd()).expect("ledger");
+        assert!(ledger.conflicts.is_empty(), "compatible refinement must not conflict");
+        assert!(
+            ledger.order_fee_inputs["fill_f:fill-1"].effective_at
+                == Some(micro_inside.clone())
+        );
+
+        // Positive 2 (REST microsecond then WS whole-second): keeps the finer timestamp cleanly.
+        let mut rest_first = crate::Folded::default();
+        rest_first.apply(1, stamp(1), &make_inputs(Some(micro_inside.clone()), ratio(18, 1000)));
+        rest_first.apply(2, stamp(2), &make_inputs(Some(sec_ts.clone()), ratio(18, 1000)));
+        let ledger = rest_first.account("kalshi", "acct", &usd()).expect("ledger");
+        assert!(ledger.conflicts.is_empty(), "reverse arrival order must not conflict");
+        assert!(
+            ledger.order_fee_inputs["fill_f:fill-1"].effective_at
+                == Some(micro_inside.clone())
+        );
+
+        // Adversarial 1: timestamp outside the coarser second MUST still conflict.
+        let mut bad_time = crate::Folded::default();
+        bad_time.apply(1, stamp(1), &make_inputs(Some(sec_ts), ratio(18, 1000)));
+        bad_time.apply(2, stamp(2), &make_inputs(Some(micro_outside), ratio(18, 1000)));
+        let ledger = bad_time.account("kalshi", "acct", &usd()).expect("ledger");
+        assert!(!ledger.conflicts.is_empty(), "out-of-tick timestamp must conflict");
+
+        // Adversarial 2: different economic field (price) MUST still conflict.
+        let mut bad_price = crate::Folded::default();
+        bad_price.apply(1, stamp(1), &make_inputs(Some(micro_inside.clone()), ratio(18, 1000)));
+        bad_price.apply(2, stamp(2), &make_inputs(Some(micro_inside), ratio(19, 1000)));
+        let ledger = bad_price.account("kalshi", "acct", &usd()).expect("ledger");
+        assert!(!ledger.conflicts.is_empty(), "economic price divergence must conflict");
+    }
+
+    #[test]
+    fn fee_accumulator_accepts_zero_maker_fee_schedule_and_refutes_nonzero_charge() {
+        use crate::source::RetainedSourceDocument;
+        use crate::terms::{
+            ContractSpecRule, FeeFormulaSpec, OrderFeeFoldSpec, RateSource, TermCitation,
+            TermScope,
+        };
+        use exact::certificate::Verdict;
+
+        let mut view = crate::Folded::default();
+        let doc = RetainedSourceDocument::from_bytes(
+            Source::of(Scoped::of(b"doc", b"kalshi-fees")),
+            b"maker zero fee accumulator".to_vec(),
+        );
+        let cite = TermCitation {
+            version: doc.version().clone(),
+            file: "sources/kalshi-fees.md".to_owned(),
+            from: "maker".to_owned(),
+            through: "accumulator".to_owned(),
+            cells: None,
+        };
+        view.apply(1, stamp(1), &doc.into_event());
+
+        let term = |id: &str, role: Option<TermRole>, rule: VenueTermRule| {
+            Event::VenueTermDeclared(VenueTermRecord {
+                id: id.to_owned(),
+                origin: "kalshi".to_owned(),
+                effective_from: None,
+                effective_until: None,
+                provenance: vec![cite.clone()],
+                why: "test".to_owned(),
+                scope: TermScope {
+                    role,
+                    when: Vec::new(),
+                },
+                rule,
+            })
+        };
+        let cent = PosQ::unit_fraction(PosMag::from_u64(100).expect("nonzero"));
+        let bp = PosQ::unit_fraction(PosMag::from_u64(10_000).expect("nonzero"));
+        view.apply(2, stamp(2), &term("fold", None, VenueTermRule::OrderFeeFold(OrderFeeFoldSpec::FeeAccumulator)));
+        view.apply(3, stamp(3), &term("bal", None, VenueTermRule::BalancePrecision { asset: "USD".to_owned(), quantum: bp.clone() }));
+        view.apply(4, stamp(4), &term("lf", None, VenueTermRule::LeastFill { quantum: cent.clone() }));
+        view.apply(5, stamp(5), &term("tick", None, VenueTermRule::PriceTick { quantum: PosQ::unit_fraction(PosMag::from_u64(1_000).expect("nonzero")) }));
+        view.apply(
+            6,
+            stamp(6),
+            &term(
+                "spec",
+                None,
+                VenueTermRule::ContractSpec(ContractSpecRule {
+                    is_binary: true,
+                    full_payout: Some(Q::one()),
+                    settlement_currency: Some(usd()),
+                    trading_close: Vec::new(),
+                    answer_side: Vec::new(),
+                    contract_size: None,
+                    short_unbounded: false,
+                    admits_sell: true,
+                    measured: None,
+                    exchange: None,
+                }),
+            ),
+        );
+        view.apply(
+            7,
+            stamp(7),
+            &term(
+                "taker",
+                Some(TermRole::Taker),
+                VenueTermRule::FeeFormula(FeeFormulaSpec::Quadratic {
+                    rate: RateSource::Const(ratio(7, 100)),
+                    trade_rounding: Some((exact::amount::Rounding::Up, PosQ::unit_fraction(PosMag::from_u64(1_000_000).expect("nonzero")))),
+                }),
+            ),
+        );
+        view.apply(
+            8,
+            stamp(8),
+            &term("maker", Some(TermRole::Maker), VenueTermRule::FeeFormula(FeeFormulaSpec::Zero)),
+        );
+
+        let listing = mkt("KXTRUMPADMINLEAVE-26DEC31-SBES");
+        view.apply(
+            9,
+            stamp(9),
+            &Event::ListingDeclared {
+                listing: listing.clone(),
+                constituting_source: Source::of(Scoped::of(b"kalshi", b"catalog")),
+                params: Vec::new(),
+                legs: Vec::new(),
+            },
+        );
+        view.apply(
+            10,
+            stamp(10),
+            &Event::OrderSubmitted {
+                client_order_id: "lip-sbes".to_owned(),
+                origin: "kalshi".to_owned(),
+                account: "acct".to_owned(),
+                asset: usd(),
+                worst_debit: ratio(332, 100),
+                worst_loss: ratio(332, 100),
+                order_intent: Some(OrderIntent::BuyLong),
+                listing: Some(listing.clone()),
+                body_sha256: None,
+                body_bytes: 0,
+                governing_term_sources: Vec::new(),
+            },
+        );
+        view.apply(
+            11,
+            stamp(11),
+            &Event::OrderState {
+                origin: "kalshi".to_owned(),
+                account: "acct".to_owned(),
+                asset: usd(),
+                listing: listing.clone(),
+                order_id: "ord-sbes".to_owned(),
+                client_order_id: "lip-sbes".to_owned(),
+                side: Side::Buy,
+                intent: OrderIntent::BuyLong,
+                limit: ratio(18, 1000),
+                qty: Q::from_u64(166),
+                filled: Some(Q::from_u64(166)),
+                terminal: true,
+                status: "executed".to_owned(),
+            },
+        );
+        view.apply(
+            12,
+            stamp(12),
+            &Event::AccountEvidence {
+                origin: "kalshi".to_owned(),
+                account: "acct".to_owned(),
+                asset: usd(),
+                fact: AccountFact::OrderFeeInputs(Box::new(OrderFeeInputs {
+                    occurrence_id: 99,
+                    record_id: "fill-sbes".to_owned(),
+                    posting_id: "fill_f:fill-sbes".to_owned(),
+                    order_id: "ord-sbes".to_owned(),
+                    listing: listing.clone(),
+                    role: Some(TermRole::Maker),
+                    context: Vec::new(),
+                    quantity: Q::from_u64(166),
+                    yes_price: ratio(18, 1000),
+                    outlay_price: ratio(18, 1000),
+                    cumulative_quantity: None,
+                    cumulative_fee: None,
+                    effective_at: Some(utc_from_wall_ns(12)),
+                })),
+            },
+        );
+        view.apply(
+            13,
+            stamp(13),
+            &Event::CashPosting {
+                origin: "kalshi".to_owned(),
+                account: "acct".to_owned(),
+                asset: usd(),
+                posting_id: "fill_f:fill-sbes".to_owned(),
+                amount: Q::zero(),
+                kind: "fill_fee".to_owned(),
+                effective_at: Some(utc_from_wall_ns(12)),
+                order: None,
+            },
+        );
+
+        let ledger = view.account("kalshi", "acct", &usd()).expect("ledger");
+        assert!(
+            matches!(
+                view.check_recorded_posting(ledger, "fill_f:fill-sbes", &Q::zero()),
+                Verdict::Established { .. }
+            ),
+            "$0 maker fill on FeeAccumulator must establish cleanly"
+        );
+        // Adversarial: charging $0.01 on a $0 maker fill MUST still be refuted!
+        assert!(
+            matches!(
+                view.check_recorded_posting(ledger, "fill_f:fill-sbes", &ratio(1, 100).neg()),
+                Verdict::Refuted { .. }
+            ),
+            "nonzero charge on $0 maker fill must be refuted"
+        );
     }
 }
 
