@@ -29,6 +29,7 @@ pub mod governor;
 pub mod latency;
 pub use intake::liquidity;
 pub mod orders;
+pub mod pools;
 
 use std::collections::BTreeMap;
 use std::fs;

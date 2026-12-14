@@ -8,6 +8,7 @@
 pub mod encoding;
 pub mod event;
 pub mod liquidity;
+pub mod names;
 pub mod release;
 pub mod source;
 pub mod state;
@@ -29,7 +30,8 @@ pub use state::{
     AccountKey, AccountLedger, AccountTermKey, AcquisitionGapSummary, AcquisitionObligation, Book,
     BookKey, ClockTruth, FillRecord, ForecastRecord, Key, LifecycleRecord, Listing,
     NormativeConflict, ObligationKey, ObligationKind, OfficialReleaseState, OrderRecord, PayoutFix,
-    PositionKey, PositionRecord, PostingRecord, ReleaseKey, ReleaseRevision, Reserve, ReserveKey,
+    PoolCause, PositionKey, PositionRecord, PostingRecord, ReleaseKey, ReleaseRevision, Reserve,
+    ReserveKey, Unexplained,
     RfqRecord, ScheduledTradingClose, SettlementClaimRecord, SharedResourceKey,
     SourceArchiveUnavailable, SourceLineage, SourceResolution, SourceRevision, StreamTickKey,
     StreamTickState, TopQuote, View, WordState,

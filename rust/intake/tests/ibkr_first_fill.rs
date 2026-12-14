@@ -200,3 +200,71 @@ fn on_an_order_the_desk_did_not_send_the_venues_commission_stands_as_it_states_i
         assert!(established(view, ledger), "a venue-stated commission stands");
     }
 }
+
+/// The records with every balance stated after the fill a cent lower and nothing else changed:
+/// the postings no longer explain the venue's figure.
+fn balances_a_cent_lower(mut records: Vec<Envelope>) -> Vec<Envelope> {
+    let mut totals = 0;
+    for envelope in &mut records {
+        let Record::Frame { origin, payload, .. } = &mut envelope.record else {
+            continue;
+        };
+        if origin == "ibkr" {
+            totals += replace(payload, b"58.43", b"58.42");
+        }
+    }
+    assert!(totals > 0, "the balances stated after the fill");
+    records
+}
+
+#[test]
+fn the_law_names_where_it_stops_with_the_figures_it_compared() {
+    // Established: nothing to name.
+    let fold_real = fold(&records());
+    let view = fold_real.view();
+    let real = ledger(view);
+    assert!(view.pool_cause("ibkr", &real.account, &real.asset).is_none());
+
+    // A total the postings do not explain: the statement before it (the opening, 59.00), the
+    // postings received between (the principal, then the commission), the figure they give
+    // (58.43), the venue's (58.42), and the difference.
+    let fold_lower = fold(&balances_a_cent_lower(records()));
+    let view = fold_lower.view();
+    let lower = ledger(view);
+    let Some(view::PoolCause::Unexplained(unexplained)) =
+        view.pool_cause("ibkr", &lower.account, &lower.asset)
+    else {
+        panic!("an unexplained total");
+    };
+    assert_eq!(unexplained.cut, 4_491_192);
+    assert!(unexplained.previous == q(59, 1));
+    let postings: Vec<(&str, &Q)> = unexplained
+        .postings
+        .iter()
+        .map(|(id, amount)| (id.as_str(), amount))
+        .collect();
+    let principal = format!("fill_p:{TRADE}");
+    let commission = format!("comm:{TRADE}");
+    assert!(
+        postings
+            == vec![
+                (principal.as_str(), &q(56, 100).neg()),
+                (commission.as_str(), &q(1, 100).neg())
+            ]
+    );
+    assert!(unexplained.expected == q(5843, 100));
+    assert!(unexplained.stated == q(5842, 100));
+    assert!(unexplained.difference == q(1, 100).neg());
+
+    // A posting off its term: the commission, at the figure the venue charged.
+    let fold_charged = fold(&charged_two_cents(records()));
+    let view = fold_charged.view();
+    let charged = ledger(view);
+    let Some(view::PoolCause::Posting { id, amount }) =
+        view.pool_cause("ibkr", &charged.account, &charged.asset)
+    else {
+        panic!("a posting off its term");
+    };
+    assert_eq!(id, commission);
+    assert!(amount == q(2, 100).neg());
+}

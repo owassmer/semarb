@@ -9,7 +9,9 @@ mod depth;
 mod funding;
 pub mod keeper;
 mod physical;
+mod pool;
 pub use depth::DepthSide;
+pub use pool::{PoolCause, Unexplained};
 mod recovery;
 mod stored;
 pub use recovery::{CapitalRelease, ClaimCash};
@@ -956,60 +958,126 @@ impl AccountLedger {
             .collect()
     }
 
-    /// The conservation law from the account's opening (ACCEPTANCE B2): each total stated after
-    /// it is the one before plus the postings after the opening received between the two, so
-    /// every total is the opening's plus every posting since. A total they do not explain
-    /// leaves the account pending (the posting that explains it has not arrived, or the account
-    /// moved without one), never refuted, since nothing states the postings are complete. Nothing
-    /// before the opening is a condition.
     fn check_opening_cash(
         &self,
         custody: Option<u64>,
         own: &BTreeSet<String>,
         clock: Option<ClockBound>,
     ) -> Verdict<Q> {
-        if !self.conflicts.is_empty() {
-            return Verdict::Rejected {
-                reason: RejectReason::AccountConflict,
-            };
+        match self.cash_walk(custody, own, clock) {
+            Ok(checked) => Verdict::Established { checked },
+            Err(stopped) => stopped.0,
         }
-        let Some(opening) = custody.and_then(|custody| self.opening(custody, own, clock)) else {
-            return Verdict::Rejected {
-                reason: RejectReason::IncompleteHistory,
-            };
+    }
+
+    /// The conservation law from the account's opening (ACCEPTANCE B2): each total stated after
+    /// it is the one before plus the postings after the opening received between the two, so
+    /// every total is the opening's plus every posting since. A total they do not explain
+    /// leaves the account pending (the posting that explains it has not arrived, or the account
+    /// moved without one), never refuted, since nothing states the postings are complete. Nothing
+    /// before the opening is a condition. Where it does not hold: the verdict, and the step.
+    fn cash_walk(
+        &self,
+        custody: Option<u64>,
+        own: &BTreeSet<String>,
+        clock: Option<ClockBound>,
+    ) -> Result<Q, Box<(Verdict<Q>, PoolCause)>> {
+        let pending = |cause| {
+            Box::new((
+                Verdict::Rejected {
+                    reason: RejectReason::IncompleteHistory,
+                },
+                cause,
+            ))
+        };
+        if !self.conflicts.is_empty() {
+            return Err(Box::new((
+                Verdict::Rejected {
+                    reason: RejectReason::AccountConflict,
+                },
+                PoolCause::Conflict,
+            )));
+        }
+        let Some(custody) = custody else {
+            return Err(pending(PoolCause::NoCustody));
+        };
+        let Some(opening) = self.opening(custody, own, clock) else {
+            return Err(pending(self.no_opening(custody, own, clock)));
         };
         let Some(attested) = self.cash_attestations.get(&opening) else {
-            return Verdict::Rejected {
-                reason: RejectReason::AttestationMissing,
-            };
+            return Err(pending(self.no_opening(custody, own, clock)));
         };
-        let mut after: Vec<&PostingRecord> = self
-            .after(opening, own, clock)
-            .into_iter()
-            .map(|(_, posting)| posting)
-            .collect();
-        after.sort_by_key(|posting| posting.cut);
+        let mut after = self.after(opening, own, clock);
+        after.sort_by_key(|(_, posting)| posting.cut);
         let mut previous = attested.total_cash.clone();
         let mut next = 0;
         for (cut, later) in self.cash_attestations.range(opening + 1..) {
             let mut between = Vec::new();
-            while let Some(posting) = after.get(next).filter(|posting| posting.cut < *cut) {
-                between.push(posting.amount.clone());
+            while let Some((id, posting)) = after.get(next).filter(|(_, posting)| posting.cut < *cut)
+            {
+                between.push((*id, *posting));
                 next += 1;
             }
+            let amounts: Vec<Q> = between.iter().map(|(_, posting)| posting.amount.clone()).collect();
             if !conservation_admits(&check_explained(
                 Coordinate::Cash,
                 &previous,
-                &between,
+                &amounts,
                 &later.total_cash,
             )) {
-                return Verdict::Rejected {
-                    reason: RejectReason::IncompleteHistory,
-                };
+                let expected = amounts
+                    .iter()
+                    .fold(previous.clone(), |sum, amount| sum.add(amount));
+                return Err(pending(PoolCause::Unexplained(Box::new(Unexplained {
+                    opening,
+                    cut: *cut,
+                    previous,
+                    postings: between
+                        .iter()
+                        .map(|(id, posting)| ((*id).clone(), posting.amount.clone()))
+                        .collect(),
+                    difference: later.total_cash.sub(&expected),
+                    expected,
+                    stated: later.total_cash.clone(),
+                }))));
             }
             previous = later.total_cash.clone();
         }
-        Verdict::Established { checked: previous }
+        Ok(previous)
+    }
+
+    /// Why no statement since custody began opens the account: how many there are, and the
+    /// postings the latest of them does not place.
+    fn no_opening(
+        &self,
+        custody: u64,
+        own: &BTreeSet<String>,
+        clock: Option<ClockBound>,
+    ) -> PoolCause {
+        let statements = self.cash_attestations.range(custody..).count();
+        let unplaced = match self.cash_attestations.range(custody..).next_back() {
+            Some((cut, attested)) => {
+                let stated = Stated {
+                    cut: *cut,
+                    received_wall_ns: attested.received_wall_ns,
+                    as_of: attested.as_of.as_ref(),
+                };
+                self.postings
+                    .iter()
+                    .filter(|(id, posting)| {
+                        !posting.amount.is_zero()
+                            && place(&self.placeable(id, posting, own), &stated, clock)
+                                == Placement::Unplaced
+                    })
+                    .map(|(id, _)| id.clone())
+                    .collect()
+            }
+            None => Vec::new(),
+        };
+        PoolCause::NoOpening {
+            statements,
+            unplaced,
+        }
     }
 }
 
@@ -4885,81 +4953,10 @@ impl View {
     fn check_conserved_ledgers<'a>(&self, origin: &str, account: &str,
         ledgers: impl IntoIterator<Item = &'a AccountLedger>) -> Verdict<Q> {
         let mut found = false;
-        for ledger in ledgers
-        {
+        for ledger in ledgers {
             found = true;
-            if self.physical_delivery(ledger).is_err() {
-                return Verdict::Rejected {
-                    reason: RejectReason::IncompleteHistory,
-                };
-            }
-            let cash = self.check_opening_cash(ledger);
-            if !conservation_admits(&cash) {
-                return cash;
-            }
-            let (custody, own, clock) = self.placement_context(ledger);
-            let Some(opening) = custody.and_then(|custody| ledger.opening(custody, &own, clock))
-            else {
-                return Verdict::Rejected {
-                    reason: RejectReason::IncompleteHistory,
-                };
-            };
-            if !ledger
-                .attestation_sources
-                .get(&opening)
-                .is_some_and(|source| self.has_retained_source(source))
-            {
-                return Verdict::Rejected {
-                    reason: RejectReason::AttestationMissing,
-                };
-            }
-            // What the law checks is the account's change since its opening: every posting after
-            // it, each by the term that governs it. Nothing before the opening is a condition.
-            let after = ledger.after(opening, &own, clock);
-            let mut applications = Vec::new();
-            for (id, _) in &after {
-                if let Some(evidence) = ledger.posting_terms.get(*id) {
-                    applications.push(PostingKey {
-                        occurrence_id: evidence.occurrence_id,
-                        term_id: evidence.term_id,
-                    });
-                }
-                if ledger.order_fee_inputs.contains_key(*id) && own.contains(*id) {
-                    match self.desk_fee_key(ledger, id) {
-                        Ok(key) => applications.push(key),
-                        Err(reason) => return Verdict::Rejected { reason },
-                    }
-                }
-            }
-            match check_posting_uniqueness(&applications) {
-                Verdict::Established { .. } => {}
-                Verdict::Rejected { reason } => return Verdict::Rejected { reason },
-                Verdict::Refuted {
-                    kind,
-                    loc,
-                    violation,
-                } => {
-                    return Verdict::Refuted {
-                        kind,
-                        loc,
-                        violation,
-                    }
-                }
-            }
-            for (id, posting) in &after {
-                let check = self.check_recorded_posting(ledger, id, &posting.amount);
-                if !conservation_admits(&check) {
-                    return check;
-                }
-            }
-            if ledger
-                .settlement_claims
-                .values()
-                .any(|claim| claim.applied_cash.is_none() && claim.received_cut > opening)
-            {
-                return Verdict::Rejected {
-                    reason: RejectReason::PostingTermMissing,
-                };
+            if let Err(stopped) = self.conserved_ledger(ledger) {
+                return stopped.0;
             }
         }
         if found {
@@ -4969,6 +4966,126 @@ impl View {
                 reason: RejectReason::AttestationMissing,
             }
         }
+    }
+
+    /// The first step of the conservation law that does not hold for `(origin, account)`'s pool
+    /// in `asset`, with the figures it compared; none where the pool is established. The law's
+    /// own walk, read for where it stops ([`Self::check_pool_conservation`] reads its verdict).
+    pub fn pool_cause(&self, origin: &str, account: &str, asset: &Asset) -> Option<PoolCause> {
+        let Some(ledger) = self.account(origin, account, asset) else {
+            return Some(PoolCause::NoStatement);
+        };
+        if let Err(stopped) = self.conserved_ledger(ledger) {
+            return Some(stopped.1);
+        }
+        (!conservation_admits(&self.check_account_positions(origin, account)))
+            .then_some(PoolCause::Positions)
+    }
+
+    /// The conservation law's walk over one account's cash, from its opening to its last
+    /// posting (ACCEPTANCE B2): where it does not hold, the verdict it ends on and the step.
+    fn conserved_ledger(&self, ledger: &AccountLedger) -> Result<(), Box<(Verdict<Q>, PoolCause)>> {
+        if let Err(reason) = self.physical_delivery(ledger) {
+            return Err(Box::new((
+                Verdict::Rejected {
+                    reason: RejectReason::IncompleteHistory,
+                },
+                PoolCause::PhysicalDelivery(reason),
+            )));
+        }
+        let (custody, own, clock) = self.placement_context(ledger);
+        ledger.cash_walk(custody, &own, clock)?;
+        let Some(opening) = custody.and_then(|custody| ledger.opening(custody, &own, clock)) else {
+            return Err(Box::new((
+                Verdict::Rejected {
+                    reason: RejectReason::IncompleteHistory,
+                },
+                PoolCause::NoCustody,
+            )));
+        };
+        if !ledger
+            .attestation_sources
+            .get(&opening)
+            .is_some_and(|source| self.has_retained_source(source))
+        {
+            return Err(Box::new((
+                Verdict::Rejected {
+                    reason: RejectReason::AttestationMissing,
+                },
+                PoolCause::OpeningSourceMissing { opening },
+            )));
+        }
+        // What the law checks is the account's change since its opening: every posting after
+        // it, each by the term that governs it. Nothing before the opening is a condition.
+        let after = ledger.after(opening, &own, clock);
+        let mut applications = Vec::new();
+        for (id, posting) in &after {
+            if let Some(evidence) = ledger.posting_terms.get(*id) {
+                applications.push(PostingKey {
+                    occurrence_id: evidence.occurrence_id,
+                    term_id: evidence.term_id,
+                });
+            }
+            if ledger.order_fee_inputs.contains_key(*id) && own.contains(*id) {
+                match self.desk_fee_key(ledger, id) {
+                    Ok(key) => applications.push(key),
+                    Err(reason) => {
+                        return Err(Box::new((
+                            Verdict::Rejected { reason },
+                            PoolCause::Posting {
+                                id: (*id).clone(),
+                                amount: posting.amount.clone(),
+                            },
+                        )))
+                    }
+                }
+            }
+        }
+        match check_posting_uniqueness(&applications) {
+            Verdict::Established { .. } => {}
+            Verdict::Rejected { reason } => {
+                return Err(Box::new((Verdict::Rejected { reason }, PoolCause::DuplicateApplication)))
+            }
+            Verdict::Refuted {
+                kind,
+                loc,
+                violation,
+            } => {
+                return Err(Box::new((
+                    Verdict::Refuted {
+                        kind,
+                        loc,
+                        violation,
+                    },
+                    PoolCause::DuplicateApplication,
+                )))
+            }
+        }
+        for (id, posting) in &after {
+            let check = self.check_recorded_posting(ledger, id, &posting.amount);
+            if !conservation_admits(&check) {
+                return Err(Box::new((
+                    check,
+                    PoolCause::Posting {
+                        id: (*id).clone(),
+                        amount: posting.amount.clone(),
+                    },
+                )));
+            }
+        }
+        if ledger
+            .settlement_claims
+            .values()
+            .any(|claim| claim.applied_cash.is_none() && claim.received_cut > opening)
+        {
+            return Err(Box::new((
+                Verdict::Rejected {
+                    reason: RejectReason::PostingTermMissing,
+                },
+                PoolCause::SettlementUnapplied,
+            )));
+        }
+        Ok(())
     }
 
     fn check_recorded_posting(&self, ledger: &AccountLedger, id: &str, amount: &Q) -> Verdict<Q> {

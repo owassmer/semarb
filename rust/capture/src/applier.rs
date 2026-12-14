@@ -572,6 +572,7 @@ fn follow(
             })
             .map_err(|err| format!("start the session stage: {err}"))?;
         let mut waiting = Vec::new();
+        let mut pools = crate::pools::PoolWatch::default();
         let ended = loop {
             match readings.recv() {
                 Ok(Staged::Receipt {
@@ -608,6 +609,9 @@ fn follow(
                         lag.record(&env);
                     }
                     note(&env, &step.step);
+                    for line in pools.after(publisher.view(), &step.step.transition, live) {
+                        eprintln!("capture: pool {line}");
+                    }
                     // Every read whose cut the fold has reached is answered before anything
                     // waits: a read collected earlier may need no receipt not yet folded.
                     answer(&mut waiting, publisher);
