@@ -11,7 +11,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use exact::num::Q;
-use reading::semantic::egraph::{Allowed, ClaimKey, LoweredJointRelation, NormativeOutcome, WallAuthority};
+use reading::semantic::egraph::{
+    Allowed, ClaimKey, CoordSpan, LoweredJointRelation, NormativeOutcome, WallAuthority,
+};
 use reading::semantic::live::SystemOne;
 use reading::semantic::relation::check_factors;
 use serde_json::{json, Value};
@@ -200,6 +202,89 @@ fn a_settlement_no_program_explains_leaves_its_construction_unread_and_counted()
     assert!(lowered.factors.is_empty());
     assert!(lowered.credal_factors.iter().all(|f| f.observation.is_none()));
     assert_eq!(lowered.claims.len(), 40);
+}
+
+/// The observations the texts establish: every class of two coordinates or more.
+fn classes(one: &SystemOne) -> BTreeSet<BTreeSet<CoordSpan>> {
+    one.lowered()
+        .expect("lowered")
+        .coordinate_classes
+        .into_values()
+        .filter(|m| m.len() > 1)
+        .collect()
+}
+
+/// D1: the same markets in the reverse order read the same observations. Each text's family
+/// (template, slots, the fields each slot moves with) is a function of its members, so which
+/// market came first decides nothing.
+#[test]
+fn the_same_markets_in_reverse_order_read_the_same_observations() {
+    let mut reply: Value = serde_json::from_str(REPLY).expect("the reply");
+    reply["markets"].as_array_mut().expect("markets").reverse();
+    let bytes = serde_json::to_vec(&reply).expect("bytes");
+    let (_, forward) = folded(REPLY.as_bytes());
+    let (_, backward) = folded(&bytes);
+    let established = classes(&forward);
+    assert_eq!(established.len(), 20);
+    assert_eq!(classes(&backward), established);
+}
+
+/// Every string the market states, with each written form of its day moved to another.
+fn moved(market: &Value, day: &[(&str, &str)], ticker: &str, event: &str) -> Value {
+    let mut out = market.clone();
+    for value in out.as_object_mut().expect("a market").values_mut() {
+        if let Some(s) = value.as_str() {
+            let mut s = s.to_owned();
+            for (from, to) in day {
+                s = s.replace(from, to);
+            }
+            *value = Value::from(s);
+        }
+    }
+    out["ticker"] = Value::from(ticker);
+    out["event_ticker"] = Value::from(event);
+    out
+}
+
+/// Adversarial: two buckets declared under one new event, each alone at its strike, whose texts
+/// differ in their day and whose declared times of observation (close, expected expiration,
+/// occurrence) move with it. Their day's slot moves with those instants as well as with the
+/// strikes, so it names what they observe: they read two observations. Every real day's four
+/// buckets still read one.
+#[test]
+fn a_slot_that_moves_with_a_declared_instant_names_the_observation() {
+    let mut reply: Value = serde_json::from_str(REPLY).expect("the reply");
+    let markets = reply["markets"].as_array_mut().expect("markets");
+    let day: Vec<Value> = markets
+        .iter()
+        .filter(|m| m["event_ticker"] == "KXHIGHNY-26DEC01" && m["strike_type"] == "between")
+        .cloned()
+        .collect();
+    assert!(day.len() >= 2);
+    let event = "KXHIGHNY-26DEC31X";
+    let a = moved(
+        &day[0],
+        &[("Dec 1, 2026", "Dec 30, 2026"), ("December 01, 2026", "December 30, 2026"), ("2026-12-02T", "2026-12-31T")],
+        "KXHIGHNY-26DEC31X-A",
+        event,
+    );
+    let b = moved(
+        &day[1],
+        &[("Dec 1, 2026", "Dec 31, 2026"), ("December 01, 2026", "December 31, 2026"), ("2026-12-02T", "2027-01-01T")],
+        "KXHIGHNY-26DEC31X-B",
+        event,
+    );
+    assert_ne!(a["close_time"], b["close_time"]);
+    markets.push(a);
+    markets.push(b);
+    let bytes = serde_json::to_vec(&reply).expect("bytes");
+    let (_, one) = folded(&bytes);
+    let census = one.census();
+    eprintln!("{census:?}");
+    assert_eq!(census.listings, 122);
+    assert_eq!(census.unaligned_texts, 0);
+    let (sizes, _, _) = shape(&one.lowered().expect("lowered"));
+    assert_eq!(sizes, vec![4; 20]);
 }
 
 const LADDER: &str = include_str!("fixtures/kalshi_kxbtcd_event_reply.json");

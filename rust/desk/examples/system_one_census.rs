@@ -265,6 +265,7 @@ fn main() -> Result<(), String> {
                 "without_program": census.without_program,
                 "unexplained": census.unexplained,
                 "refuted_kinds": census.refuted_kinds,
+                "unaligned_texts": census.unaligned_texts,
             },
             "decode_errors": decode_errors,
             "observation": observation,

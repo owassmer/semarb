@@ -408,6 +408,11 @@ impl<M: Ord + Clone, V: Ord + Clone> Family<M, V> {
         self.members.keys()
     }
 
+    /// A member's text.
+    pub fn text(&self, id: &M) -> Option<&str> {
+        self.members.get(id).map(|held| &*held.text)
+    }
+
     /// The template: the representative, and its tokens and bytes at each slot.
     pub fn template(&self) -> Option<Template<M>> {
         let id = self.representative()?;

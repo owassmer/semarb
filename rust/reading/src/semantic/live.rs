@@ -19,12 +19,17 @@
 //!   reached has no program, and a listing of it is counted as such, never read as another's.
 //!   Every listing of one construction pays by the same one of its programs.
 //! - A listing's **governing text** is its declared texts in parameter order, as one layer named
-//!   by its digest; its **observation** is that layer. Listings of one construction, declared
-//!   under the same agreements, whose texts are the same bytes outside the numbers every program
-//!   of their construction reads, read one observation by their texts: certified. Listings under
-//!   one agreement of a kind under which, for their issuer, every pair both determined stated one
-//!   value, read one observation by that history: credal, with its counts. One pair stating two
-//!   values refutes the kind, and its unifications are withdrawn.
+//!   by its digest; its **observation** is that layer. Listings of one construction declared under
+//!   the same agreements are siblings in form: each of their declared texts is a member of that
+//!   text's family ([`crate::semantic::family`]), aligned to its siblings', with every value the
+//!   listing declares as its fields. A slot of a text restates a strike where the declared fields
+//!   its fills move with are some, all of them numbers a program of the construction reads, and
+//!   every sibling writes digits there, however it writes them ("$38,600 or above" of a strike of
+//!   38599.99); every other slot names what its listings observe. Siblings whose texts write the
+//!   same bytes at every slot that names their observation read one observation by their texts:
+//!   certified. Listings under one agreement of a kind under which, for their issuer, every pair
+//!   both determined stated one value, read one observation by that history: credal, with its
+//!   counts. One pair stating two values refutes the kind, and its unifications are withdrawn.
 //! - A listing is **read** at tick zero, before anything about it settles: as the program its
 //!   declared terms compile where they compile one (certified); otherwise as its construction's
 //!   programs where its construction's determinations have left any; otherwise as every program
@@ -45,7 +50,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use exact::amount::ScalarExpr as E;
-use exact::num::{Cmp, Mag, PosMag, Q, Sign};
+use exact::num::{Cmp, Int, Mag, PosMag, PosQ, Q, Sign};
 use exact::schema::ParamValue;
 use exact::unit::{Denominator, Dimension};
 use sha2::{Digest, Sha256};
@@ -58,20 +63,127 @@ use crate::formula::{Awards, Bindings, Clock, Flow, FlowKey, Graph, Requirement,
 use crate::outcome::{Compiler, Settlement};
 use crate::quantity::quantity;
 use crate::safetensors::hex;
-use crate::semantic::determination::{
-    number_text, port_name, ports, program_edges, Port, READING_TASK, TASK,
-};
+use crate::semantic::determination::{port_name, ports, program_edges, Port, READING_TASK, TASK};
 use crate::semantic::egraph::{
     exact_credal_weights, Allowed, ClaimKey, ClauseId, CoordSpan, CredalAlternative, CredalEGraph,
     HyperEdge, HyperEdgeKind, LoweredJointRelation, Stratum, WallAuthority,
 };
 use crate::semantic::execution::{derive_supervision, CandidateInterpretation, ObservedHistory};
+use crate::semantic::family::{Families, FamilyDelta, Member, TemplateChange, ALIGNMENT_CELLS};
 use crate::semantic::graph::{ByteSpan, GraphChoice, TypedEdge};
 use crate::semantic::observed::{Observed, ObservedCensus};
 use crate::source_text::{PassageText, SourceText};
 
 /// An agreement a listing is declared under, by registry and code.
 type Parent = (String, String);
+
+/// One declared text of the listings of one form: the digest of their construction and
+/// agreements, the text's parameter, and which of a listing's texts of that parameter it is.
+type TextFamily = ([u8; 32], String, usize);
+
+/// The kinds of declared value, in the order a family holds them.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Kind {
+    Number,
+    Instant,
+    Named,
+    Leg,
+}
+
+/// A value a listing declares, as a family pairs it with a slot of one of its texts: compared
+/// exactly, and ordered only so a family can hold it.
+#[derive(Clone, PartialEq, Eq)]
+enum Declared {
+    Number(Q),
+    /// An instant: its clock by registry and code, its nanoseconds, and its step.
+    Instant {
+        clock: (Vec<u8>, Vec<u8>),
+        ticks_ns: Int,
+        step_ns: PosMag,
+    },
+    /// Something declared by its name, as an asset or a document is: registry and code.
+    Named(Vec<u8>, Vec<u8>),
+    /// One leg of a combination: its instrument by registry and code, whether it is held long,
+    /// and its ratio.
+    Leg {
+        instrument: (Vec<u8>, Vec<u8>),
+        long: bool,
+        ratio: PosQ,
+    },
+}
+
+/// A name's registry and code, as bytes.
+fn name_bytes(id: &exact::name::Scoped) -> (Vec<u8>, Vec<u8>) {
+    (id.registry().to_vec(), id.code().to_vec())
+}
+
+fn ordered(c: Cmp) -> Ordering {
+    match c {
+        Cmp::Less => Ordering::Less,
+        Cmp::Equal => Ordering::Equal,
+        Cmp::Greater => Ordering::Greater,
+    }
+}
+
+impl Declared {
+    fn kind(&self) -> Kind {
+        match self {
+            Declared::Number(_) => Kind::Number,
+            Declared::Instant { .. } => Kind::Instant,
+            Declared::Named(..) => Kind::Named,
+            Declared::Leg { .. } => Kind::Leg,
+        }
+    }
+}
+
+impl Ord for Declared {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Declared::Number(a), Declared::Number(b)) => ordered(a.compare(b)),
+            (
+                Declared::Instant {
+                    clock: c1,
+                    ticks_ns: t1,
+                    step_ns: s1,
+                },
+                Declared::Instant {
+                    clock: c2,
+                    ticks_ns: t2,
+                    step_ns: s2,
+                },
+            ) => c1
+                .cmp(c2)
+                .then_with(|| ordered(t1.compare(t2)))
+                .then_with(|| ordered(s1.compare(s2))),
+            (Declared::Named(r1, c1), Declared::Named(r2, c2)) => r1.cmp(r2).then_with(|| c1.cmp(c2)),
+            (
+                Declared::Leg {
+                    instrument: i1,
+                    long: l1,
+                    ratio: q1,
+                },
+                Declared::Leg {
+                    instrument: i2,
+                    long: l2,
+                    ratio: q2,
+                },
+            ) => i1
+                .cmp(i2)
+                .then_with(|| l1.cmp(l2))
+                .then_with(|| ordered(q1.compare(q2))),
+            (
+                Declared::Number(_) | Declared::Instant { .. } | Declared::Named(..) | Declared::Leg { .. },
+                Declared::Number(_) | Declared::Instant { .. } | Declared::Named(..) | Declared::Leg { .. },
+            ) => self.kind().cmp(&other.kind()),
+        }
+    }
+}
+
+impl PartialOrd for Declared {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
 
 /// What a listing's declaration says that the fold reads.
 #[derive(Clone, PartialEq, Eq)]
@@ -84,6 +196,8 @@ struct Read {
     parents: Vec<Parent>,
     /// Its governing text: its declared texts in parameter order, as one layer.
     text: String,
+    /// Its declared texts, each under its parameter's name, in parameter order.
+    texts: Vec<(String, Arc<str>)>,
     /// Every number it declares, by parameter.
     scalars: Vec<(String, Q)>,
     /// Every numeral its governing text writes, and where.
@@ -93,6 +207,9 @@ struct Read {
     /// The legs it declares it is a combination of, in the venue's order: each leg's listing,
     /// and whether the combination takes its paying side.
     legs: Vec<(ClaimKey, bool)>,
+    /// Every value it declares that is no categorical term, agreement or text, by parameter: what
+    /// a slot of one of its texts may write.
+    fields: Arc<BTreeMap<String, Vec<Declared>>>,
 }
 
 /// A declared number the governing text writes: the parameter, its value, and the first span
@@ -154,21 +271,22 @@ impl Read {
     }
 }
 
-/// A listing's construction, its agreements and its governing text with every numeral taken out.
-fn skeleton_of(construction: &str, read: &Read) -> String {
-    let mut text = String::new();
-    let mut at = 0;
-    for (_, span) in &read.numerals {
-        if span.start < at {
-            continue;
-        }
-        text.push_str(&read.text[at..span.start]);
-        text.push('\u{0}');
-        at = span.end;
-    }
-    text.push_str(&read.text[at..]);
+/// The digest of a listing's form: its construction and the agreements it is declared under.
+fn form_of(construction: &str, read: &Read) -> [u8; 32] {
     let parents: Vec<String> = read.parents.iter().map(|(r, c)| format!("{r} {c}")).collect();
-    digest(format!("{construction}\u{0}{}\u{0}{text}", parents.join("\u{1}")).as_bytes())
+    Sha256::digest(format!("{construction}\u{0}{}", parents.join("\u{1}")).as_bytes()).into()
+}
+
+/// Each of a listing's declared texts, with the family of its form it is a member of.
+fn families_of(form: [u8; 32], read: &Read) -> Vec<(TextFamily, Arc<str>)> {
+    let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut out = Vec::with_capacity(read.texts.len());
+    for (name, text) in &read.texts {
+        let k = seen.entry(name.as_str()).or_insert(0);
+        out.push(((form, name.clone(), *k), text.clone()));
+        *k += 1;
+    }
+    out
 }
 
 /// Why a listing is not read.
@@ -212,6 +330,7 @@ fn read(listing: &Listing) -> Result<Read, Unread> {
     let mut texts = Vec::new();
     let mut scalars = Vec::new();
     let mut sources = Vec::new();
+    let mut fields: BTreeMap<String, Vec<Declared>> = BTreeMap::new();
     for p in &listing.params {
         let name = utf8(p.quantity.id().code())?;
         match &p.value {
@@ -222,9 +341,40 @@ fn read(listing: &Listing) -> Result<Read, Unread> {
             ParamValue::Flag { value } => terms.push((name, value.to_string())),
             ParamValue::Agreement { agreement } => parents.push(scoped(agreement.id())?),
             ParamValue::Inline { text, .. } => texts.push((name, utf8(text.bytes())?)),
-            ParamValue::Scalar { value } => scalars.push((name, value.clone())),
-            ParamValue::Source { source } => sources.push(scoped(source.id())?),
-            ParamValue::Instant { .. } | ParamValue::Asset { .. } | ParamValue::Legs { .. } => {}
+            ParamValue::Scalar { value } => {
+                fields
+                    .entry(name.clone())
+                    .or_default()
+                    .push(Declared::Number(value.clone()));
+                scalars.push((name, value.clone()));
+            }
+            ParamValue::Source { source } => {
+                let (r, c) = name_bytes(source.id());
+                fields.entry(name).or_default().push(Declared::Named(r, c));
+                sources.push(scoped(source.id())?);
+            }
+            ParamValue::Instant { value } => fields.entry(name).or_default().push(Declared::Instant {
+                clock: name_bytes(value.clock().id()),
+                ticks_ns: value.ticks_ns().clone(),
+                step_ns: value.precision().step_ns().clone(),
+            }),
+            ParamValue::Asset { asset } => {
+                let (r, c) = name_bytes(asset.id());
+                fields.entry(name).or_default().push(Declared::Named(r, c));
+            }
+            ParamValue::Legs { items } => {
+                let held = fields.entry(name).or_default();
+                for leg in items {
+                    held.push(Declared::Leg {
+                        instrument: name_bytes(leg.instrument.id()),
+                        long: match leg.sign {
+                            Sign::Pos => true,
+                            Sign::Neg => false,
+                        },
+                        ratio: leg.ratio.clone(),
+                    });
+                }
+            }
         }
     }
     sources.sort();
@@ -274,10 +424,15 @@ fn read(listing: &Listing) -> Result<Read, Unread> {
         terms,
         parents,
         text,
+        texts: texts
+            .into_iter()
+            .map(|(name, body)| (name, Arc::from(body)))
+            .collect(),
         scalars,
         numerals,
         sources,
         legs,
+        fields: Arc::new(fields),
     })
 }
 
@@ -399,7 +554,7 @@ fn trial(written: &[Written], fix: &PayoutFix) -> Result<Result<(Trial, String),
 fn source_of(
     read: &Read,
     written: &[Written],
-    literals: Option<&BTreeSet<String>>,
+    literals: Option<&BTreeSet<Vec<u8>>>,
 ) -> Result<Source, String> {
     let document = Document::field(
         b"listing governing text",
@@ -412,8 +567,8 @@ fn source_of(
     for (_, _, span) in written {
         varying.push(text.cite(1, span.clone()).map_err(|e| format!("{e:?}"))?);
     }
-    for (q, span) in &read.numerals {
-        if literals.is_some_and(|shared| !shared.contains(&number_text(q))) {
+    for (_, span) in &read.numerals {
+        if literals.is_some_and(|shared| !shared.contains(&read.text.as_bytes()[span.clone()])) {
             varying.push(text.cite(1, span.clone()).map_err(|e| format!("{e:?}"))?);
         }
     }
@@ -504,9 +659,10 @@ struct Construction {
     space: Option<VersionSpace>,
     unexplained: Option<String>,
     members: BTreeSet<ClaimKey>,
-    /// The numerals every listing of it writes: the only literals its programs may use. A
-    /// number that differs from one listing to the next (a date, a strike) is never a literal.
-    literals: Option<BTreeSet<String>>,
+    /// The numerals every listing of it writes, by their bytes: the only literals its programs
+    /// may use. A number that differs from one listing to the next (a date, a strike) is never a
+    /// literal.
+    literals: Option<BTreeSet<Vec<u8>>>,
     /// Its determinations, by record, for a rebuild when one is revised.
     trials: BTreeMap<(Record, ClaimKey), Trial>,
     /// Its listings whose declared program a recorded settlement contradicted: while any is, no
@@ -516,6 +672,8 @@ struct Construction {
     /// programs reads: its strikes, kept as its programs change.
     slots: usize,
     strikes: BTreeSet<usize>,
+    /// The names of the coordinates its text writes, in the order its programs number them.
+    coordinates: Vec<String>,
 }
 
 /// The numbers any of these programs reads, among `slots`: the payout's parameters. Programs a
@@ -537,49 +695,6 @@ fn strikes_of(programs: &[Graph], slots: usize) -> BTreeSet<usize> {
     strikes
 }
 
-/// Whether the numerals of one position restate a strike: across the listings, each given as
-/// what it writes there and its strike values, the numeral is one affine image `a·s + b` of one
-/// of the strikes, with the same nonzero `a` and the same `b` for every listing (a subtitle
-/// writing "$38,600 or above" of a strike of 38599.99). Established only over three distinct
-/// strike values at least: two points fit any line. Such a position moves only as the strike
-/// moves, so it names nothing the strike does not.
-fn follows_a_strike(column: &[(&Q, &[Q])]) -> bool {
-    let strikes = match column.iter().map(|(_, s)| s.len()).min() {
-        Some(n) => n,
-        None => return false,
-    };
-    for j in 0..strikes {
-        let Some((v1, s1)) = column.first().map(|(v, s)| (*v, &s[j])) else {
-            return false;
-        };
-        let Some((v2, s2)) = column.iter().map(|(v, s)| (*v, &s[j])).find(|(_, s)| *s != s1) else {
-            continue;
-        };
-        let (sign, size) = match s2.sub(s1) {
-            Q::Of { sign, size } => (sign, size),
-            Q::Zero => continue,
-        };
-        let a = v2.sub(v1).over(sign, &size);
-        if a.is_zero() {
-            continue;
-        }
-        let b = v1.sub(&a.mul(s1));
-        let distinct: BTreeSet<String> = column.iter().map(|(_, s)| number_text(&s[j])).collect();
-        // classified(wire_fact): two points fit any line; a third establishes one
-        if distinct.len() >= 3 && column.iter().all(|(v, s)| **v == a.mul(&s[j]).add(&b)) {
-            return true;
-        }
-    }
-    false
-}
-
-/// The listings of one skeleton, and which numeral positions name what they observe.
-#[derive(Default)]
-struct Skeleton {
-    members: BTreeSet<ClaimKey>,
-    observed: Vec<bool>,
-}
-
 impl Construction {
     fn programs(&self) -> &[Graph] {
         match (&self.space, &self.unexplained) {
@@ -595,9 +710,9 @@ struct Listed {
     /// The family's coordinates its text writes.
     written: Vec<Written>,
     construction: String,
-    /// Its construction, its agreements and its governing text with every numeral taken out: the
-    /// listings sharing it are the same words, numeral for numeral in the same places.
-    skeleton: String,
+    /// The digest of its form, its construction and the agreements it is declared under: each of
+    /// its texts is a member of that text's family among the listings of its form.
+    form: [u8; 32],
     /// Its determination: the record it came in, its trial, and the stated value's text.
     determined: Option<(Mag, Trial, String)>,
     /// The program its declared terms compile, with the term as its authority.
@@ -612,6 +727,14 @@ struct Listed {
 }
 
 impl Listed {
+    /// The text families its declared texts are members of.
+    fn families(&self) -> Vec<TextFamily> {
+        families_of(self.form, &self.read)
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect()
+    }
+
     /// The text layers it is read over, by name and length: its declared texts, then its
     /// governing pages.
     fn layers(&self) -> Vec<(String, usize)> {
@@ -737,6 +860,9 @@ pub struct LiveCensus {
     pub refuted_kinds: usize,
     /// The search for each listing's fixing: the series tracked and what its groups' trials left.
     pub observed: ObservedCensus,
+    /// Declared texts held unaligned to their family, past the alignment bound: each names its
+    /// listing's observation alone.
+    pub unaligned_texts: usize,
 }
 
 /// System One's fold: the hypergraph of every listing's reading, kept current per receipt.
@@ -748,8 +874,10 @@ pub struct SystemOne {
     constructions: BTreeMap<String, Construction>,
     /// The listings whose governing text is each clause.
     by_clause: BTreeMap<ClauseId, BTreeSet<ClaimKey>>,
-    /// The listings of each skeleton, and the positions that name their observation.
-    skeletons: BTreeMap<String, Skeleton>,
+    /// Every declared text, filed in its family: one text of the listings of one form.
+    aligned: Families<TextFamily, ClaimKey, Vec<Declared>>,
+    /// For each text family, which of its slots name what its listings observe.
+    observing: BTreeMap<TextFamily, Vec<bool>>,
     /// The listings under each agreement.
     under: BTreeMap<Parent, BTreeSet<ClaimKey>>,
     /// The first listing read of each verbatim observation and under each (issuer, agreement).
@@ -830,7 +958,8 @@ impl SystemOne {
             unread: BTreeMap::new(),
             constructions: BTreeMap::new(),
             by_clause: BTreeMap::new(),
-            skeletons: BTreeMap::new(),
+            aligned: Families::new(ALIGNMENT_CELLS),
+            observing: BTreeMap::new(),
             under: BTreeMap::new(),
             verbatim: BTreeMap::new(),
             anchors: BTreeMap::new(),
@@ -1278,10 +1407,10 @@ impl SystemOne {
                 set.remove(claim);
             }
             touched.insert(clause);
-            if let Some(group) = self.skeletons.get_mut(&previous.skeleton) {
-                group.members.remove(claim);
+            for key in previous.families() {
+                let delta = self.aligned.remove(&key, claim)?;
+                touched.extend(self.realigned(&key, &delta)?);
             }
-            touched.extend(self.reclassify(&previous.skeleton)?);
             for p in &previous.read.parents {
                 if let Some(set) = self.under.get_mut(p) {
                     set.remove(claim);
@@ -1379,9 +1508,13 @@ impl SystemOne {
                     contradicted: BTreeSet::new(),
                     slots: written.len(),
                     strikes: BTreeSet::new(),
+                    coordinates: written.iter().map(|(name, _, _)| name.clone()).collect(),
                 });
-            let numerals: BTreeSet<String> =
-                read.numerals.iter().map(|(q, _)| number_text(q)).collect();
+            let numerals: BTreeSet<Vec<u8>> = read
+                .numerals
+                .iter()
+                .map(|(_, span)| read.text.as_bytes()[span.clone()].to_vec())
+                .collect();
             let c = self
                 .constructions
                 .get_mut(&construction)
@@ -1397,12 +1530,7 @@ impl SystemOne {
                 }
                 c.literals = Some(shared);
             }
-            let skeleton = skeleton_of(&construction, &read);
-            self.skeletons
-                .entry(skeleton.clone())
-                .or_default()
-                .members
-                .insert(claim.clone());
+            let form = form_of(&construction, &read);
             let compiled = match view.listing(agreement) {
                 Some(listing) => match self.compiler.compile(view, &listing) {
                     Ok(settlement) => declared_program(&settlement)?,
@@ -1443,13 +1571,15 @@ impl SystemOne {
             if let Some(c) = self.constructions.get_mut(&construction) {
                 c.contradicted.remove(claim);
             }
+            let texts = families_of(form, &read);
+            let fields = read.fields.clone();
             self.listings.insert(
                 claim.clone(),
                 Listed {
                     read,
                     written,
                     construction,
-                    skeleton: skeleton.clone(),
+                    form,
                     determined: None,
                     declared,
                     governing,
@@ -1457,7 +1587,17 @@ impl SystemOne {
                     combination,
                 },
             );
-            touched.extend(self.reclassify(&skeleton)?);
+            for (key, text) in texts {
+                let delta = self.aligned.add(
+                    key.clone(),
+                    Member {
+                        id: claim.clone(),
+                        text,
+                        fields: fields.clone(),
+                    },
+                )?;
+                touched.extend(self.realigned(&key, &delta)?);
+            }
             // A determination already folded for it is tried again under what it now declares.
             if view.payout_fix(agreement).is_some() {
                 self.untried.remove(claim);
@@ -1630,15 +1770,15 @@ impl SystemOne {
             if c.programs() != before.as_slice() {
                 c.strikes = strikes_of(c.programs(), c.slots);
                 let pool = c.pool.clone();
-                let mut skeletons = BTreeSet::new();
+                let mut families = BTreeSet::new();
                 for member in c.members.clone() {
                     if let Some(l) = self.listings.get(&member) {
                         touched.insert(l.read.clause()?);
-                        skeletons.insert(l.skeleton.clone());
+                        families.extend(l.families());
                     }
                 }
-                for skeleton in skeletons {
-                    touched.extend(self.reclassify(&skeleton)?);
+                for key in families {
+                    touched.extend(self.reobserve(&key)?);
                 }
                 // Its issuer's tick-zero readings are among its programs: restated where this
                 // changed which programs those are.
@@ -1755,15 +1895,15 @@ impl SystemOne {
         }
         c.strikes = strikes_of(c.programs(), c.slots);
         let pool = c.pool.clone();
-        let mut skeletons = BTreeSet::new();
+        let mut families = BTreeSet::new();
         for member in &c.members {
             if let Some(l) = self.listings.get(member) {
                 touched.insert(l.read.clause()?);
-                skeletons.insert(l.skeleton.clone());
+                families.extend(l.families());
             }
         }
-        for skeleton in skeletons {
-            touched.extend(self.reclassify(&skeleton)?);
+        for key in families {
+            touched.extend(self.reobserve(&key)?);
         }
         let now: Vec<Graph> = match self.constructions.get(construction) {
             Some(c) => c.programs().to_vec(),
@@ -1876,77 +2016,55 @@ impl SystemOne {
         });
     }
 
-    /// The strike values a listing's text writes: the declared numbers any program of its
-    /// construction reads.
-    fn strike_values(&self, l: &Listed) -> Vec<Q> {
-        let Some(c) = self.constructions.get(&l.construction) else {
-            return Vec::new();
+    /// The names of the declared numbers some program of `construction` reads: its strikes.
+    fn strike_names(&self, construction: &str) -> BTreeSet<String> {
+        let Some(c) = self.constructions.get(construction) else {
+            return BTreeSet::new();
         };
-        l.written
+        c.strikes
             .iter()
-            .enumerate()
-            .filter(|(k, _)| c.strikes.contains(k))
-            .map(|(_, (_, v, _))| v.clone())
+            .filter_map(|k| c.coordinates.get(*k).cloned())
             .collect()
     }
 
-    /// Which numeral positions of a skeleton name what its listings observe. Listings of one
-    /// skeleton are the same words with numerals in the same places. A place where every one of
-    /// them writes the same numeral says nothing apart, and neither does a place where each writes
-    /// one of its own strikes. A place whose numeral differs between them otherwise names what is
-    /// observed (a date, a time, a place).
-    fn classify(&self, skeleton: &str) -> Vec<bool> {
-        let members: Vec<(&Listed, Vec<Q>)> = self
-            .skeletons
-            .get(skeleton)
-            .into_iter()
-            .flat_map(|g| g.members.iter())
-            .filter_map(|c| self.listings.get(c))
-            .map(|l| (l, self.strike_values(l)))
-            .collect();
-        let Some((first, _)) = members.first() else {
+    /// Which slots of the text family under `key` name what its listings observe. A slot restates
+    /// a strike where the declared fields its fills move with are some, every one of them a strike
+    /// of the family's construction, and every sibling aligned to it writes digits there: it names
+    /// nothing the strike does not. Every other slot names what is observed (a date, a time, a
+    /// place, a name), and so does every slot of a construction no program reads yet.
+    fn observing_of(&self, key: &TextFamily) -> Vec<bool> {
+        let Some(family) = self.aligned.family(key) else {
             return Vec::new();
         };
-        let mut observed = Vec::with_capacity(first.read.numerals.len());
-        for (i, (value, _)) in first.read.numerals.iter().enumerate() {
-            let varies = members
-                .iter()
-                .any(|(m, _)| m.read.numerals.get(i).map(|(q, _)| q) != Some(value));
-            let every_strike = members.iter().all(|(m, values)| {
-                m.read
-                    .numerals
-                    .get(i)
-                    .is_some_and(|(q, _)| values.contains(q))
-            });
-            let column: Vec<(&Q, &[Q])> = members
-                .iter()
-                .filter_map(|(m, values)| {
-                    m.read.numerals.get(i).map(|(q, _)| (q, values.as_slice()))
-                })
-                .collect();
-            let restated = column.len() == members.len() && follows_a_strike(&column);
-            observed.push(varies && !every_strike && !restated);
+        let strikes = match family.ids().find_map(|c| self.listings.get(c)) {
+            Some(l) => self.strike_names(&l.construction),
+            None => BTreeSet::new(),
+        };
+        let choices = family.choices();
+        let mut digits = vec![true; choices.len()];
+        for id in family.ids() {
+            let (Some(fills), Some(text)) = (family.fills(id), family.text(id)) else {
+                continue;
+            };
+            for (writes, fill) in digits.iter_mut().zip(fills) {
+                if *writes && !tokens(&text[fill.clone()]).iter().any(|t| t.numeric) {
+                    *writes = false;
+                }
+            }
         }
-        observed
+        choices
+            .iter()
+            .zip(digits)
+            .map(|(fields, digits)| {
+                !(digits && !fields.is_empty() && fields.keys().all(|f| strikes.contains(f)))
+            })
+            .collect()
     }
 
-    /// Classify a skeleton again; where what names its observation changed, the clauses of every
-    /// listing of it to restate.
-    fn reclassify(&mut self, skeleton: &str) -> Result<BTreeSet<ClauseId>, String> {
-        let observed = self.classify(skeleton);
+    /// The clauses of these listings, as the fold holds them.
+    fn clauses_of(&self, members: &[ClaimKey]) -> Result<BTreeSet<ClauseId>, String> {
         let mut touched = BTreeSet::new();
-        let Some(group) = self.skeletons.get_mut(skeleton) else {
-            return Ok(touched);
-        };
-        if group.members.is_empty() {
-            self.skeletons.remove(skeleton);
-            return Ok(touched);
-        }
-        if group.observed == observed {
-            return Ok(touched);
-        }
-        group.observed = observed;
-        for m in &group.members {
+        for m in members {
             if let Some(l) = self.listings.get(m) {
                 touched.insert(l.read.clause()?);
             }
@@ -1954,20 +2072,82 @@ impl SystemOne {
         Ok(touched)
     }
 
-    /// A listing's observation, from its texts alone: its skeleton, and what it writes at each
-    /// position that names what is observed.
-    fn verbatim_key(&self, listed: &Listed) -> String {
-        let observed = match self.skeletons.get(&listed.skeleton) {
-            Some(g) => g.observed.as_slice(),
-            None => &[],
+    /// What a change to the text family under `key` restates: every listing of it where its
+    /// template, or which of its slots name the observation, changed; otherwise the listings whose
+    /// fills changed.
+    fn realigned(
+        &mut self,
+        key: &TextFamily,
+        delta: &FamilyDelta<ClaimKey>,
+    ) -> Result<BTreeSet<ClauseId>, String> {
+        let reshaped = match &delta.template {
+            TemplateChange::Same => false,
+            TemplateChange::Now(_) | TemplateChange::Gone => true,
         };
-        let mut names: Vec<String> = Vec::new();
-        for (i, (value, _)) in listed.read.numerals.iter().enumerate() {
-            if observed.get(i).is_some_and(|&o| o) {
-                names.push(format!("{i}={}", number_text(value)));
+        let observing = self.observing_of(key);
+        let members: Vec<ClaimKey> = match self.aligned.family(key) {
+            Some(family) if reshaped || self.observing.get(key) != Some(&observing) => {
+                family.ids().cloned().collect()
+            }
+            Some(_) | None => delta.fills.keys().cloned().collect(),
+        };
+        if self.aligned.family(key).is_some() {
+            self.observing.insert(key.clone(), observing);
+        } else {
+            self.observing.remove(key);
+        }
+        self.clauses_of(&members)
+    }
+
+    /// The strikes of a family's construction changed: where that changes which of its slots name
+    /// the observation, every listing of it to restate.
+    fn reobserve(&mut self, key: &TextFamily) -> Result<BTreeSet<ClauseId>, String> {
+        let members: Vec<ClaimKey> = match self.aligned.family(key) {
+            Some(family) => family.ids().cloned().collect(),
+            None => {
+                self.observing.remove(key);
+                return Ok(BTreeSet::new());
+            }
+        };
+        let observing = self.observing_of(key);
+        if self.observing.get(key) == Some(&observing) {
+            return Ok(BTreeSet::new());
+        }
+        self.observing.insert(key.clone(), observing);
+        self.clauses_of(&members)
+    }
+
+    /// A listing's observation, from its texts alone: its form, and what each of its texts writes
+    /// at every slot that names the observation. A text held unaligned names its listing alone.
+    fn verbatim_key(&self, claim: &ClaimKey, listed: &Listed) -> String {
+        let mut key = Sha256::new();
+        key.update(listed.form);
+        for (family, text) in families_of(listed.form, &listed.read) {
+            key.update(family.1.len().to_le_bytes());
+            key.update(family.1.as_bytes());
+            key.update(family.2.to_le_bytes());
+            let fills = self.aligned.family(&family).and_then(|f| f.fills(claim));
+            match (fills, self.observing.get(&family)) {
+                (Some(fills), Some(observing)) => {
+                    for (k, (fill, names)) in fills.iter().zip(observing).enumerate() {
+                        if *names {
+                            let bytes = &text.as_bytes()[fill.clone()];
+                            key.update(k.to_le_bytes());
+                            key.update(bytes.len().to_le_bytes());
+                            key.update(bytes);
+                        }
+                    }
+                }
+                (None, Some(_) | None) | (Some(_), None) => {
+                    key.update(claim.registry.len().to_le_bytes());
+                    key.update(claim.registry.as_bytes());
+                    key.update(claim.code.len().to_le_bytes());
+                    key.update(claim.code.as_bytes());
+                }
             }
         }
-        digest(format!("{}\u{0}{}", listed.skeleton, names.join(" ")).as_bytes())
+        let d: [u8; 32] = key.finalize().into();
+        hex(&d)
     }
 
     /// State again every listing of each clause: its reading, the numbers its text writes, and
@@ -2165,7 +2345,7 @@ impl SystemOne {
         }
         let observation = coords.first().ok_or("a listing with no observation")?.clone();
         // By its texts: the first listing read with the same verbatim observation.
-        let key = self.verbatim_key(listed);
+        let key = self.verbatim_key(claim, listed);
         let anchor = self.verbatim.entry(key).or_insert_with(|| claim.clone()).clone();
         if anchor != *claim {
             if let Some(a) = self.listings.get(&anchor) {
@@ -2285,6 +2465,12 @@ impl SystemOne {
             }
         }
         c.refuted_kinds = self.counts.values().filter(|(_, d)| *d > 0).count();
+        c.unaligned_texts = self
+            .observing
+            .keys()
+            .filter_map(|k| self.aligned.family(k))
+            .map(|f| f.unaligned())
+            .sum();
         for why in self.undeclared.values() {
             *c.undeclared.entry(why.clone()).or_default() += 1;
         }
