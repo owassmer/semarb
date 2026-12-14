@@ -611,6 +611,28 @@ impl<'f> Statement<'f> {
         self.addend(slot, index, value, read)
     }
 
+    /// One subtracted term of a slot stated as a difference, read as a decimal. A null is no term.
+    pub fn subtrahend_decimal(
+        &mut self,
+        slot: &'static str,
+        index: usize,
+        value: Value<'_>,
+    ) -> Result<(), DecodeError> {
+        let read = decimal(value).map(|q| q.neg());
+        self.addend(slot, index, value, read)
+    }
+
+    /// One subtracted term of a slot stated as a difference, read as a whole number of cents.
+    pub fn subtrahend_cents(
+        &mut self,
+        slot: &'static str,
+        index: usize,
+        value: Value<'_>,
+    ) -> Result<(), DecodeError> {
+        let read = cents(value).map(|q| q.neg());
+        self.addend(slot, index, value, read)
+    }
+
     fn addend(
         &mut self,
         slot: &'static str,

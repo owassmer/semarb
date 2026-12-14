@@ -41,7 +41,7 @@ fn balance(cut: u64) -> Envelope {
         "polymarket-us",
         "rest/balances",
         Direction::In,
-        json!({"balances":[{"currency":"USD","currentBalance":"0","buyingPower":"0"}]}),
+        json!({"balances":[{"currency":"USD","currentBalance":"0","buyingPower":"0","marginRequirement":"0"}]}),
     )
 }
 
@@ -728,5 +728,140 @@ fn filtered_requests_broken_cursors_and_a_missing_source_are_refused() {
              run does not retain: governing-document/pmus_portfolio_overview \
              57d60cb36c51139f35f25f49c96719003debfe10998617a3b653452ec002d138"
         )
+    );
+}
+
+#[test]
+fn pmus_2038z_open_short_fill_reconciles_exact_zero_residual_in_collateralized_cash_and_rejects_margin_tamper() {
+    use exact::certificate::Verdict;
+    use exact::decimal::{read as read_decimal, Exponents};
+
+    let q = |s: &str| read_decimal(s.as_bytes(), Exponents::None).expect("decimal");
+    let usd = exact::name::Asset::of(exact::name::Scoped::of(b"asset", b"USD"));
+
+    let bal_before_fermen = br#"{"balances":[{"currentBalance":154.5534,"currency":"USD","lastUpdated":null,"buyingPower":130.9234,"assetNotional":0,"assetAvailable":0,"pendingCredit":0,"openOrders":0,"unsettledFunds":0,"pendingWithdrawals":[],"marginRequirement":23.63,"balanceReservation":0,"depositReservation":0,"bonusReservation":0,"displayedBonus":0,"displayedAvailableSoon":0,"displayedCash":130.9234,"availableToWithdraw":130.92,"bonusHold":0,"bonusPositions":null}]}"#;
+    let bal_after_fermen = br#"{"balances":[{"currentBalance":154.5704,"currency":"USD","lastUpdated":null,"buyingPower":130.8904,"assetNotional":0,"assetAvailable":0,"pendingCredit":0,"openOrders":0,"unsettledFunds":0,"pendingWithdrawals":[],"marginRequirement":23.68,"balanceReservation":0,"depositReservation":0,"bonusReservation":0,"displayedBonus":0,"displayedAvailableSoon":0,"displayedCash":130.8904,"availableToWithdraw":130.89,"bonusHold":0,"bonusPositions":null}]}"#;
+    let bal_tampered_margin = br#"{"balances":[{"currentBalance":154.5704,"currency":"USD","lastUpdated":null,"buyingPower":130.8903,"assetNotional":0,"assetAvailable":0,"pendingCredit":0,"openOrders":0,"unsettledFunds":0,"pendingWithdrawals":[],"marginRequirement":23.6801,"balanceReservation":0,"depositReservation":0,"bonusReservation":0,"displayedBonus":0,"displayedAvailableSoon":0,"displayedCash":130.8903,"availableToWithdraw":130.89,"bonusHold":0,"bonusPositions":null}]}"#;
+    // Exact recorded 2038Z seq 22,701,299 ACTIVITY_TYPE_TRADE for EAWKDPG0H6Y0 (passive BUY_SHORT
+    // 0.05 @ 0.34 YES, cost = 0.033, fee = 0.0000, transactTime = 2026-12-14T20:48:26.433737684Z).
+    let act_fermen = br#"{"activities":[{"type":"ACTIVITY_TYPE_TRADE","trade":{"id":"EAWKDPG0H6Y0","aggressorExecution":{"id":"EAWKDPG0H6Y1","order":{"id":"EAWKDPG016MW","marketSlug":"astatc-nfl-passtds-ou-2027-01-10-fermen","side":"ORDER_SIDE_BUY","type":"ORDER_TYPE_LIMIT","price":{"value":"0.34","currency":"USD"},"quantity":0.05,"cumQuantity":0.05,"leavesQuantity":0,"tif":"TIME_IN_FORCE_GOOD_TILL_CANCEL","goodTillTime":null,"intent":"ORDER_INTENT_BUY_LONG","state":"ORDER_STATE_FILLED","commissionNotionalTotalCollected":{"value":"0.0000","currency":"USD"}},"lastShares":"0.0500","lastPx":{"value":"0.3400","currency":"USD"},"type":"EXECUTION_TYPE_FILL","transactTime":"2026-12-14T20:48:26.433737684Z","tradeId":"EAWKDPG0H6Y0","aggressor":true,"commissionNotionalCollected":{"value":"0.0000","currency":"USD"}},"passiveExecution":{"id":"EAWKDPG0H6Y2","order":{"id":"EAW5SWN016TE","marketSlug":"astatc-nfl-passtds-ou-2027-01-10-fermen","side":"ORDER_SIDE_SELL","type":"ORDER_TYPE_LIMIT","price":{"value":"0.34","currency":"USD"},"quantity":7,"cumQuantity":0.05,"leavesQuantity":6.95,"tif":"TIME_IN_FORCE_GOOD_TILL_CANCEL","goodTillTime":null,"intent":"ORDER_INTENT_BUY_SHORT","state":"ORDER_STATE_PARTIALLY_FILLED","commissionNotionalTotalCollected":{"value":"0.0000","currency":"USD"}},"lastShares":"0.0500","lastPx":{"value":"0.3400","currency":"USD"},"type":"EXECUTION_TYPE_PARTIAL_FILL","transactTime":"2026-12-14T20:48:26.433737684Z","tradeId":"EAWKDPG0H6Y0","aggressor":false,"commissionNotionalCollected":{"value":"0.0000","currency":"USD"}},"marketSlug":"astatc-nfl-passtds-ou-2027-01-10-fermen","state":"TRADE_STATE_NEW","createTime":"2026-12-14T20:48:26.433737684Z","updateTime":"2026-12-14T20:48:26.433737684Z","price":{"value":"0.3400","currency":"USD"},"qty":"0","cost":{"value":"0.033","currency":"USD"},"aggressor":{"id":"EAWKDPG016MW","marketSlug":"astatc-nfl-passtds-ou-2027-01-10-fermen","side":"ORDER_SIDE_BUY","intent":"ORDER_INTENT_BUY_LONG"},"passive":{"id":"EAW5SWN016TE","marketSlug":"astatc-nfl-passtds-ou-2027-01-10-fermen","side":"ORDER_SIDE_SELL","intent":"ORDER_INTENT_BUY_SHORT"},"isAggressor":false,"qtyDecimal":"0.0500"}}],"eof":true}"#;
+
+    let run_fold = |final_balance: &[u8]| {
+        let mut fold = fold_with_sources();
+        let raw_env = |seq: u64, wall_ns: u64, origin: &str, channel: &str, payload: &[u8]| Envelope {
+            seq: Seq(seq),
+            stamp: Stamp {
+                wall_ns,
+                monotonic_ns: seq,
+            },
+            record: Record::Frame {
+                stream_id: 1,
+                origin: origin.to_owned(),
+                channel: channel.to_owned(),
+                account: "pmus-2038z".to_owned(),
+                direction: Direction::In,
+                kind: 200,
+                payload: payload.to_vec(),
+            },
+        };
+        let t_open: u64 = 1_797_280_744_657_711_379; // 2026-12-14T20:39:04.657Z (seq 155)
+        let t_bal2: u64 = 1_797_281_320_781_845_611; // 2026-12-14T20:48:40.781Z (seq 22694408)
+        let t_act: u64 = 1_797_281_325_000_000_000;  // 2026-12-14T20:48:45.000Z (seq 22701299)
+        let t_bal3: u64 = 1_797_282_137_331_338_376; // 2026-12-14T21:02:17.331Z (seq 51560756)
+
+        // Establish custody and NTP clock truth (offset=0, ±1ms).
+        let word = Envelope {
+            seq: Seq(1),
+            stamp: Stamp {
+                wall_ns: t_open - 1_000_000_000,
+                monotonic_ns: 1,
+            },
+            record: Record::Word {
+                said: "2038Z PMUS short-fill conservation control".to_owned(),
+                at: "2026-12-14T20:39:03Z".to_owned(),
+                given_in: "test".to_owned(),
+                acting: vec!["polymarket-us".to_owned()],
+                withdrawn_bound: None,
+            },
+        };
+        assert!(fold.take(&word).decode_error.is_none());
+        let ntp_env = Envelope {
+            seq: Seq(2),
+            stamp: Stamp {
+                wall_ns: t_open - 500_000_000,
+                monotonic_ns: 2,
+            },
+            record: Record::Frame {
+                stream_id: 2,
+                origin: "ntp".to_owned(),
+                channel: "clock/ntp".to_owned(),
+                account: String::new(),
+                direction: Direction::In,
+                kind: 4,
+                payload: serde_json::to_vec(&json!({
+                    "authority": "time.cloudflare.com",
+                    "server_utc_ns": (t_open - 500_000_000).to_string(),
+                    "offset_ns": 0,
+                    "uncertainty_ns": 1_000_000,
+                }))
+                .expect("ntp json"),
+            },
+        };
+        assert!(fold.take(&ntp_env).decode_error.is_none());
+
+        // Opening rest/balances at seq 155: 154.5534 - 23.63 = 130.9234.
+        assert!(
+            fold.take(&raw_env(3, t_open, "polymarket-us", "rest/balances", bal_before_fermen))
+                .decode_error
+                .is_none()
+        );
+        // Next rest/balances at seq 22,694,408 arrives AHEAD of rest/activities: 130.8904 (pending).
+        assert!(
+            fold.take(&raw_env(4, t_bal2, "polymarket-us", "rest/balances", bal_after_fermen))
+                .decode_error
+                .is_none()
+        );
+        // rest/activities delivers fermen BUY_SHORT 0.05 @ 0.34, cost = 0.033 (-0.033).
+        assert!(
+            fold.take(&raw_env(5, t_act, "polymarket-us", "rest/activities", act_fermen))
+                .decode_error
+                .is_none()
+        );
+        // Final rest/balances confirms 130.9234 - 0.033 = 130.8904.
+        assert!(
+            fold.take(&raw_env(6, t_bal3, "polymarket-us", "rest/balances", final_balance))
+                .decode_error
+                .is_none()
+        );
+        fold
+    };
+
+    let ok = run_fold(bal_after_fermen);
+    let ledger = ok
+        .view()
+        .account("polymarket-us", "pmus-2038z", &usd)
+        .expect("pmus ledger");
+    assert!(
+        matches!(
+            ok.view().check_opening_cash(ledger),
+            Verdict::Established { ref checked } if *checked == q("130.8904")
+        ),
+        "exact 2038Z fermen short fill must reconcile to 130.8904 with zero residual"
+    );
+    assert!(ok.view().check_laws().is_ok());
+    assert!(ok.view().never_explained().is_empty());
+
+    // Adversarial control: a $0.0001 perturbation in marginRequirement MUST fail closed.
+    let bad = run_fold(bal_tampered_margin);
+    let bad_ledger = bad
+        .view()
+        .account("polymarket-us", "pmus-2038z", &usd)
+        .expect("bad pmus ledger");
+    assert!(
+        !matches!(
+            bad.view().check_opening_cash(bad_ledger),
+            Verdict::Established { .. }
+        ),
+        "marginRequirement perturbation of $0.0001 must refuse cash conservation"
     );
 }

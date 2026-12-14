@@ -596,10 +596,11 @@ fn recorded_payload(fixture: &str) -> Vec<u8> {
 }
 
 /// The recorded PMUS balances page (a live read-only capture) is read by the declared message its
-/// channel is bound to. The page's own figures fill the slots: currentBalance the cash,
-/// buyingPower what may be used, openOrders what is held. The venue wrote lastUpdated null, so
-/// the balance has no instant. Every other figure the page states is a parameter, and nothing
-/// is computed.
+/// channel is bound to. Collateralized cash is `currentBalance - marginRequirement` (matching
+/// `ACTIVITY_TYPE_TRADE` costs and `PositionResolution` payouts even when short positions carry
+/// marginRequirement > 0), buyingPower what may be used, openOrders what is held. The venue wrote
+/// lastUpdated null, so the balance has no instant. Every other figure the page states is a
+/// parameter.
 #[test]
 fn pmus_balances_state_the_figures_the_page_states_and_compute_none() {
     let payload = recorded_payload("polymarket-us/account/rest_account_balances.json");
@@ -632,10 +633,10 @@ fn pmus_balances_state_the_figures_the_page_states_and_compute_none() {
     assert!(*hold == q("0"));
     assert!(net_liquidation.is_none() && as_of.is_none() && includes.is_none());
     let names: Vec<String> = params.iter().map(name).collect();
-    for figure in ["availableToWithdraw", "marginRequirement", "unsettledFunds", "displayedCash"] {
+    for figure in ["availableToWithdraw", "unsettledFunds", "displayedCash"] {
         assert!(names.iter().any(|n| n == figure), "{figure}");
     }
-    for slot in ["currentBalance", "buyingPower", "openOrders", "currency", "lastUpdated"] {
+    for slot in ["currentBalance", "marginRequirement", "buyingPower", "openOrders", "currency", "lastUpdated"] {
         assert!(names.iter().all(|n| n != slot), "{slot} fills a slot, not a parameter");
     }
     let [cited] = stated.cited.as_slice() else {
@@ -643,29 +644,53 @@ fn pmus_balances_state_the_figures_the_page_states_and_compute_none() {
     };
     let mut slots: Vec<&str> = cited.slots.iter().map(|(slot, _)| *slot).collect();
     slots.sort_unstable();
-    assert_eq!(slots, ["asset", "available", "hold", "total_cash"]);
+    assert_eq!(slots, ["asset", "available", "hold", "total_cash", "total_cash"]);
     for (slot, (start, stop)) in &cited.slots {
         assert!(start < stop, "{slot}");
     }
     assert_eq!(each_parameter_cites_its_own_token(&payload, &stated, frame), params.len());
+
+    // Positive control (exact recorded 2038Z payloads with open short positions):
+    // BUY_SHORT credits currentBalance by +q*p_yes and increases marginRequirement by +q*$1, so
+    // currentBalance - marginRequirement drops by exactly -cost (-0.033 on fermen).
+    let seq_155 = br#"{"balances":[{"currentBalance":154.5534,"currency":"USD","lastUpdated":null,"buyingPower":130.9234,"assetNotional":0,"assetAvailable":0,"pendingCredit":0,"openOrders":0,"unsettledFunds":0,"pendingWithdrawals":[],"marginRequirement":23.63,"balanceReservation":0,"depositReservation":0,"bonusReservation":0,"displayedBonus":0,"displayedAvailableSoon":0,"displayedCash":130.9234,"availableToWithdraw":130.92,"bonusHold":0,"bonusPositions":null}]}"#;
+    let seq_22694408 = br#"{"balances":[{"currentBalance":154.5704,"currency":"USD","lastUpdated":null,"buyingPower":130.8904,"assetNotional":0,"assetAvailable":0,"pendingCredit":0,"openOrders":0,"unsettledFunds":0,"pendingWithdrawals":[],"marginRequirement":23.68,"balanceReservation":0,"depositReservation":0,"bonusReservation":0,"displayedBonus":0,"displayedAvailableSoon":0,"displayedCash":130.8904,"availableToWithdraw":130.89,"bonusHold":0,"bonusPositions":null}]}"#;
+    for (raw, expected_cash) in [(seq_155.as_slice(), "130.9234"), (seq_22694408.as_slice(), "130.8904")] {
+        let evs = codec::declared_frame("polymarket-us", "rest/balances", "acct", 1, raw).expect("2038Z balance");
+        let [Event::BalanceAttested { total_cash, available, .. }] = evs.as_slice() else {
+            panic!("one balance");
+        };
+        assert!(*total_cash == q(expected_cash));
+        assert!(*available == q(expected_cash));
+    }
+
+    // Adversarial control: omitting marginRequirement while stating currentBalance fails closed
+    // instead of silently fabricating marginRequirement = 0.
+    let missing_margin = br#"{"balances":[{"currentBalance":154.5704,"currency":"USD","buyingPower":130.8904}]}"#;
+    assert!(
+        codec::declared_frame("polymarket-us", "rest/balances", "acct", 1, missing_margin).is_err(),
+        "rest/balances omitting marginRequirement must fail closed"
+    );
 }
 
-/// The WS balance snapshot is the same declared message, reached through the private stream's
-/// reader; its record states no openOrders and no lastUpdated, so the balance states no hold and
-/// no instant. The payload is the documented example (pmus_ws_private 4ddf75e5), not a recording.
+/// The WS balance snapshot is read by the same declared message (`balance_snapshot` record):
+/// PMUS's WS balance schema omits `marginRequirement`, so it attests `available` (`buyingPower`)
+/// and keeps `currentBalance` as a parameter without fabricating un-deducted `total_cash`.
+/// The payload is the documented example (pmus_ws_private 4ddf75e5), not a recording.
 #[test]
 fn a_pmus_balance_snapshot_is_read_by_the_same_declaration() {
     let payload = recorded_payload("polymarket-us/account/ws_account_balances_snapshot.json");
     let events = codec::declared_frame("polymarket-us", "ws/private", "acct", 1, &payload).expect("read");
     let balances: Vec<&Event> =
         events.iter().filter(|event| matches!(event, Event::BalanceAttested { .. })).collect();
-    let [Event::BalanceAttested { total_cash, available, hold, as_of, .. }] = balances.as_slice() else {
+    let [Event::BalanceAttested { total_cash, available, hold, as_of, params, .. }] = balances.as_slice() else {
         panic!("one balance");
     };
     let q = |written: &str| codec::num::read_q(written.as_bytes());
-    assert!(*total_cash == q("1000.0"));
+    assert!(total_cash.is_none());
     assert!(*available == q("850.0"));
     assert!(hold.is_none() && as_of.is_none());
+    assert!(params.iter().any(|p| name(p) == "currentBalance"));
 }
 
 /// The recorded Coinbase accounts page (a live read-only capture) is read by the declared
@@ -714,10 +739,15 @@ fn a_pmus_balance_change_attests_the_balance_after_it_and_posts_nothing() {
         panic!("one balance");
     };
     let q = |written: &str| codec::num::read_q(written.as_bytes());
-    assert!(*total_cash == q("999.445") && *available == q("849.445") && hold.is_none());
+    assert!(total_cash.is_none() && *available == q("849.445") && hold.is_none());
     assert!(*as_of == codec::num::parse_rfc3339("polymarket-us", "2024-01-15T10:30:00Z"));
     let names: Vec<String> = params.iter().map(name).collect();
-    for stated in ["beforeBalance.currentBalance", "beforeBalance.buyingPower", "entryType"] {
+    for stated in [
+        "afterBalance.currentBalance",
+        "beforeBalance.currentBalance",
+        "beforeBalance.buyingPower",
+        "entryType",
+    ] {
         assert!(names.iter().any(|n| n == stated), "{stated}");
     }
 }
