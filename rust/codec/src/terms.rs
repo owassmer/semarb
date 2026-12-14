@@ -1534,7 +1534,7 @@ fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
                     "kind" | "program_registry" | "applies" | "market" | "asset" | "reward" | "start" | "end"
                         | "target_size" | "discount_factor" | "max_spread" | "max_reward_per_account"
                         | "snapshot_seconds" | "anchor_share_of_target" | "both_sides" | "side_share"
-                        | "minimum_payout" | "credited_within_business_days" | "period_kind" | "period_ends"
+                        | "minimum_payout" | "credited_within_business_days" | "period_kind" | "period_ends" | "period_starts"
                         | "event_start"
                 )
             }) {
@@ -1624,13 +1624,43 @@ fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
                     period_ends.push((kind.clone(), end));
                 }
             }
+            let mut period_starts = Vec::new();
+            if let Some(stated) = obj.get("period_starts") {
+                for (kind, start) in stated.as_object().ok_or_else(|| refuse("period_starts is an object of period kinds"))? {
+                    let start = match start.get("starts").and_then(Value::as_str) {
+                        Some("local_midnight") => view::PeriodStart::LocalMidnight {
+                            zone: start
+                                .get("zone")
+                                .and_then(Value::as_str)
+                                .filter(|zone| !zone.is_empty())
+                                .ok_or_else(|| refuse("a local midnight names its zone"))?
+                                .to_owned(),
+                        },
+                        Some("before_event_start") => view::PeriodStart::BeforeEventStart {
+                            seconds: start
+                                .get("seconds")
+                                .and_then(Value::as_u64)
+                                .ok_or_else(|| refuse("a start before the event's start states its seconds"))?,
+                        },
+                        Some(other) => return Err(refuse(&format!("no period start {other:?}"))),
+                        None => return Err(refuse("a period kind states how it starts")),
+                    };
+                    period_starts.push((kind.clone(), start));
+                }
+            }
             let period_kind = optional_text("period_kind")?;
             let event_start = optional_text("event_start")?;
             if period_ends.is_empty() != period_kind.is_none() {
                 return Err(refuse("period_kind and period_ends are stated together"));
             }
-            if event_start.is_none() && period_ends.iter().any(|(_, end)| matches!(end, view::PeriodEnd::BeforeEventStart { .. })) {
-                return Err(refuse("an end before the event's start needs event_start"));
+            if period_kind.is_none() && !period_starts.is_empty() {
+                return Err(refuse("period_starts needs period_kind"));
+            }
+            if event_start.is_none()
+                && (period_ends.iter().any(|(_, end)| matches!(end, view::PeriodEnd::BeforeEventStart { .. }))
+                    || period_starts.iter().any(|(_, start)| matches!(start, view::PeriodStart::BeforeEventStart { .. })))
+            {
+                return Err(refuse("a start or an end before the event's start needs event_start"));
             }
             let anchor_share_of_target = match obj.get("anchor_share_of_target") {
                 None => None,
@@ -1650,6 +1680,7 @@ fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
                 end: text("end")?,
                 period_kind,
                 period_ends,
+                period_starts,
                 event_start,
                 target_size: text("target_size")?,
                 discount_factor: counted("discount_factor", required("discount_factor")?)?,

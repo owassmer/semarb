@@ -655,6 +655,10 @@ pub struct RestingRewardSpec {
     /// starts.
     pub period_kind: Option<String>,
     pub period_ends: Vec<(String, PeriodEnd)>,
+    /// Where the venue's page states when a kind of period starts, a period of that kind pays
+    /// from then, whatever `start` its program states; a kind not listed here starts at its
+    /// program's `start`.
+    pub period_starts: Vec<(String, PeriodStart)>,
     pub event_start: Option<String>,
     /// The parameter that states the target size, in contracts.
     pub target_size: String,
@@ -689,6 +693,16 @@ pub enum PeriodEnd {
     BeforeEventStart { seconds: u64 },
     /// When the market settles.
     Settlement,
+}
+
+/// When a reward period of one kind starts, as the venue's page states it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PeriodStart {
+    /// At each midnight in `zone` (an IANA zone name): the pool is one local day's, and a new
+    /// one starts with each day from the program's `start` on.
+    LocalMidnight { zone: String },
+    /// This many seconds before the program's event starts; zero is the start itself.
+    BeforeEventStart { seconds: u64 },
 }
 
 /// A value of a transfer that enters its request body by slot.
