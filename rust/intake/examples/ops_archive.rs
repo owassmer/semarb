@@ -105,7 +105,7 @@ fn main() -> Result<()> {
     let mut reader = reader.with_blob_dir(PathBuf::from(blobs));
     let blob_store = reader.blob_store();
     let mut publisher = Publisher::new(Fold::with_blob_store(blob_store.clone()));
-    let mut store = Store::open(tape, &build, true)?;
+    let mut store = Store::open(tape, &build)?;
     if every.is_some() {
         store.keep(Keep::Every);
     }

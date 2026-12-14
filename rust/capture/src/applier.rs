@@ -486,7 +486,7 @@ fn restored(
             (fresh(), None)
         }
     };
-    let store = Store::open_at(dir, &ops.build, true, publisher.taken())
+    let store = Store::open_at(dir, &ops.build, publisher.taken())
         .map_err(|err| format!("open the ops store: {err}"))?;
     if store.next() != publisher.taken() {
         return Err(format!(

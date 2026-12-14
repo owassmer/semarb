@@ -4,9 +4,9 @@
 //! A publisher's step for each receipt goes into two streams. The ledger stream holds the step
 //! with its transition's ledger ops (every op not [`Op::is_market`]), where each of them stood
 //! among the receipt's ops, the publisher's chain through the receipt, and the fold's count after
-//! it. The market stream, written where a reader wants market history, holds each receipt's
-//! market ops with their places. Applied together, in place order, they are the receipt's whole
-//! transition; the ledger stream alone is its ledger.
+//! it. The market stream holds each receipt's market ops with their places. Applied together, in
+//! place order, they are the receipt's whole transition, and every store writes both: a reader
+//! links each step back into the publisher's chain from both halves.
 //!
 //! Each stream is chained on its own: every record carries SHA-256 over the chain before it and
 //! its own bytes, so a reader checks every link and stops at a torn tail. The publisher's chain
@@ -294,7 +294,7 @@ struct Mark {
     cut: u64,
     chain: [u8; 32],
     ledger: [u8; 32],
-    market: Option<[u8; 32]>,
+    market: [u8; 32],
 }
 view::encoded_record!(Mark { cut, chain, ledger, market });
 
@@ -743,7 +743,7 @@ fn cut_stream(
 pub struct Store {
     dir: PathBuf,
     ledger: Stream,
-    market: Option<Stream>,
+    market: Stream,
     /// One past the last receipt stored.
     next: u64,
     /// What the store keeps of the checkpoints it writes over.
@@ -753,22 +753,24 @@ pub struct Store {
 impl Store {
     /// Open the store of `tape_dir` for `build` to continue at its end, creating it if there is
     /// none: [`Self::open_at`] the store's last whole record.
-    pub fn open(tape_dir: &Path, build: &[u8; 32], market: bool) -> io::Result<Store> {
-        Self::open_at(tape_dir, build, market, u64::MAX)
+    pub fn open(tape_dir: &Path, build: &[u8; 32]) -> io::Result<Store> {
+        Self::open_at(tape_dir, build, u64::MAX)
     }
 
     /// Open the store of `tape_dir` for `build` to continue at receipt `from`, creating it if
     /// there is none. Every record at or after `from` (or after a record a crash left torn), every
     /// market record past the ledger's end and every checkpoint past it is moved to
     /// `superseded/`, so the store ends at `from`, or at its last whole receipt where that is
-    /// earlier ([`Self::next`]). `market` says whether the market stream is written.
-    pub fn open_at(tape_dir: &Path, build: &[u8; 32], market: bool, from: u64) -> io::Result<Store> {
-        Self::open_dir(&store_dir(tape_dir, build), market, from)
+    /// earlier ([`Self::next`]). It writes both streams: every reader of a store (a restart, the
+    /// checkpointer, [`Steps`]) links each step back into the publisher's chain from both halves,
+    /// and every fold publishes market ops (a run's start and stop retire its session's books).
+    pub fn open_at(tape_dir: &Path, build: &[u8; 32], from: u64) -> io::Result<Store> {
+        Self::open_dir(&store_dir(tape_dir, build), from)
     }
 
     /// [`Self::open_at`] the store in the directory `dir`: a tape's store for a build
     /// ([`store_dir`]) or a plane's ([`plane_dir`]).
-    pub fn open_dir(dir: &Path, market: bool, from: u64) -> io::Result<Store> {
+    pub fn open_dir(dir: &Path, from: u64) -> io::Result<Store> {
         let dir = dir.to_path_buf();
         fs::create_dir_all(&dir)?;
         // A checkpoint being written when the store stopped was never renamed into it.
@@ -822,13 +824,13 @@ impl Store {
         };
         Ok(Store {
             ledger: Stream { dir: dir.clone(), name: "ledger", roll_bytes: DEFAULT_SEGMENT_BYTES, writer: None, chain: chain_of(ledger) },
-            market: market.then(|| Stream {
+            market: Stream {
                 dir: dir.clone(),
                 name: "market",
                 roll_bytes: DEFAULT_ROLLING_SEGMENT_BYTES,
                 writer: None,
                 chain: chain_of(market_kept),
-            }),
+            },
             dir,
             next,
             keep: Keep::Newest,
@@ -877,12 +879,10 @@ impl Store {
         let mut body = Vec::new();
         entry.encode(&mut body);
         self.ledger.append(cut, &body)?;
-        if let Some(market) = &mut self.market {
-            if !market_ops.is_empty() {
-                let mut body = Vec::new();
-                MarketEntry { cut, ops: market_ops }.encode(&mut body);
-                market.append(cut, &body)?;
-            }
+        if !market_ops.is_empty() {
+            let mut body = Vec::new();
+            MarketEntry { cut, ops: market_ops }.encode(&mut body);
+            self.market.append(cut, &body)?;
         }
         self.next = cut + 1;
         Ok(())
@@ -905,14 +905,12 @@ impl Store {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "a checkpoint before any stored receipt"));
         };
         self.ledger.close()?;
-        if let Some(market) = &mut self.market {
-            market.close()?;
-        }
+        self.market.close()?;
         let mark = Mark {
             cut,
             chain: *chain,
             ledger: self.ledger.chain,
-            market: self.market.as_ref().map(|m| m.chain),
+            market: self.market.chain,
         };
         let mut bytes = Vec::new();
         mark.encode(&mut bytes);
@@ -937,7 +935,7 @@ impl Store {
             cut,
             chain: *chain,
             ledger: self.ledger.chain,
-            market: self.market.as_ref().map(|m| m.chain),
+            market: self.market.chain,
         };
         let mut bytes = Vec::new();
         mark.encode(&mut bytes);
@@ -947,10 +945,7 @@ impl Store {
     /// Flush both streams' open segments to the operating system.
     pub fn flush(&mut self) -> io::Result<()> {
         self.ledger.flush()?;
-        if let Some(market) = &mut self.market {
-            market.flush()?;
-        }
-        Ok(())
+        self.market.flush()
     }
 }
 
@@ -1196,7 +1191,7 @@ fn advance_to(
             cut: replica.next().wrapping_sub(1),
             chain: steps.chain,
             ledger: steps.ledger_chain,
-            market: light.mark.market.map(|_| steps.market_chain),
+            market: steps.market_chain,
         };
         if stands != light.mark {
             return Err(RestoreError::Diverged(format!(
@@ -1425,7 +1420,7 @@ impl Steps {
                 }
             }
         }
-        if mark.market.is_some_and(|expected| expected != market_chain) {
+        if mark.market != market_chain {
             return Err(RestoreError::Diverged(format!("the market stream's chain at {} is not the one its checkpoint names", mark.cut)));
         }
         Ok(Steps {
@@ -1873,7 +1868,7 @@ pub fn restore_dir(
                 cut: last,
                 chain: steps.chain,
                 ledger: steps.ledger_chain,
-                market: light.mark.market.map(|_| steps.market_chain),
+                market: steps.market_chain,
             };
             if stands != light.mark {
                 return Err(RestoreError::Diverged(format!(

@@ -309,7 +309,7 @@ fn the_checkpointer_builds_a_planes_checkpoints_under_its_own_build() {
     let binary = PathBuf::from(env!("CARGO_BIN_EXE_capture"));
     let build = sha256(&fs::read(&binary).expect("the capture binary"));
     let catalog = plane_dir(&tape, &build, Plane::Catalog);
-    let mut store = Store::open_dir(&catalog, true, u64::MAX).expect("the catalog plane's store");
+    let mut store = Store::open_dir(&catalog, u64::MAX).expect("the catalog plane's store");
     let mut reader = TapeReader::open(&tape).expect("open the tape");
     let mut publisher = Publisher::new(Fold::with_blob_store(reader.blob_store()));
     let mut last = None;

@@ -97,7 +97,7 @@ fn recording(path: &Path, with_terms: bool) -> Result<u64, Box<dyn std::error::E
 fn stored(tape: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let mut reader = TapeReader::open(tape)?;
     let mut publisher = Publisher::new(Intake::with_blob_store(reader.blob_store()));
-    let mut store = intake::ops::Store::open(tape, &[0x5a; 32], true)?;
+    let mut store = intake::ops::Store::open(tape, &[0x5a; 32])?;
     while let Some(env) = reader.read_next()? {
         let published = publisher.take(&env)?;
         store.append(
@@ -117,7 +117,7 @@ fn stored_through(tape: &Path, checkpoint: u64, through: u64) -> Result<(), Box<
     fs::remove_dir_all(tape.join(intake::ops::DIR))?;
     let mut reader = TapeReader::open(tape)?;
     let mut publisher = Publisher::new(Intake::with_blob_store(reader.blob_store()));
-    let mut store = intake::ops::Store::open(tape, &[0x5a; 32], true)?;
+    let mut store = intake::ops::Store::open(tape, &[0x5a; 32])?;
     while let Some(env) = reader.read_next()? {
         if env.seq.0 > through {
             break;

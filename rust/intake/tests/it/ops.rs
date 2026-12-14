@@ -162,7 +162,7 @@ fn straight(records: &[Envelope], stops: &[Stop]) -> Straight {
     let mut stores: Vec<Store> = stops
         .iter()
         .map(|stop| {
-            let mut store = Store::open(&stop.tape, &BUILD, true).expect("store");
+            let mut store = Store::open(&stop.tape, &BUILD).expect("store");
             store.keep(stop.keep);
             store
         })
@@ -236,7 +236,7 @@ fn restarts_into_the_straight_fold(records: &[Envelope], straight: &Straight, st
     }
     assert_eq!(restarted.divergence, None, "{name}: the restarted chain differs");
     assert!(restarted.end == straight.end, "{name}: the restarted publisher's state at the end differs");
-    let mut store = Store::open_at(&stop.tape, &BUILD, true, restarted.taken).expect("reopen the store");
+    let mut store = Store::open_at(&stop.tape, &BUILD, restarted.taken).expect("reopen the store");
     assert_eq!(store.next(), restarted.taken, "{name}: the reopened store ends elsewhere");
     for (published, count) in restarted.published {
         store.append(&published, count).expect("continue the store");
@@ -331,7 +331,7 @@ fn a_store_crashed_inside_a_run_restarts_from_its_carried_checkpoint() {
     assert_eq!(carried_files(&stops[0].tape), vec![newest.clone()], "only the newest carried checkpoint is kept");
     restarts_into_the_straight_fold(&records, &folded, &stops[0], FIRST_RUN + 100, true, Some(FIRST_RUN + 200), "a crash inside a run after a carried checkpoint");
 
-    drop(Store::open_at(&stops[1].tape, &BUILD, true, records[FIRST_RUN + 150].seq.0).expect("cut the store back"));
+    drop(Store::open_at(&stops[1].tape, &BUILD, records[FIRST_RUN + 150].seq.0).expect("cut the store back"));
     assert!(carried_files(&stops[1].tape).is_empty(), "the carried checkpoint past the cut was kept");
     restarts_into_the_straight_fold(&records, &folded, &stops[1], FIRST_RUN + 100, false, None, "a store cut back before its carried checkpoint");
 
@@ -438,7 +438,7 @@ fn a_torn_store_is_repaired_and_one_in_other_forms_or_corrupted_is_refused() {
     let last_segment = ledger_segments().pop().expect("a ledger segment");
     let bytes = fs::read(&last_segment).expect("segment");
     fs::write(&last_segment, &bytes[..bytes.len() * 2 / 3]).expect("tear the segment");
-    let mut store = Store::open(tape, &BUILD, true).expect("reopen a torn store");
+    let mut store = Store::open(tape, &BUILD).expect("reopen a torn store");
     let torn_at = store.next();
     let position = records
         .iter()
@@ -648,7 +648,7 @@ fn the_checkpointer_goes_on_while_the_store_is_written_ahead_of_it() {
     let stops = [Stop { tape: scratch("ahead"), last: first, checkpoints: vec![], carries: vec![first, second], from_store: false, keep: Keep::Newest }];
     let folded = straight(&records, &stops);
     let dir = store_dir(&stops[0].tape, &BUILD);
-    let mut store = Store::open(&stops[0].tape, &BUILD, true).expect("reopen the store");
+    let mut store = Store::open(&stops[0].tape, &BUILD).expect("reopen the store");
     assert_eq!(store.next(), records[first].seq.0 + 1, "the store ends elsewhere");
 
     // While the checkpoint at `first` is built, the store's writer goes on to a carried checkpoint
@@ -741,7 +741,7 @@ fn a_live_store_keeps_only_what_a_restart_reads() {
     assert_eq!(restarted.checkpoint, records[1_800].seq.0, "restarted from another checkpoint");
     assert_eq!(restarted.divergence, None, "the restarted chain differs");
     assert!(restarted.end == folded.end, "the restarted state differs");
-    let mut store = Store::open_at(tape, &BUILD, true, restarted.taken).expect("reopen the pruned store");
+    let mut store = Store::open_at(tape, &BUILD, restarted.taken).expect("reopen the pruned store");
     assert_eq!(store.next(), restarted.taken, "the reopened store ends elsewhere");
     for (published, count) in restarted.published {
         store.append(&published, count).expect("continue the store");
@@ -776,8 +776,8 @@ fn each_plane_keeps_a_store_of_its_own_and_its_checkpoints_are_built_from_it() {
     let tape = scratch("planes");
     let (custody, catalog) = (plane_dir(&tape, &BUILD, Plane::Custody), plane_dir(&tape, &BUILD, Plane::Catalog));
     let mut stores = [
-        Store::open_dir(&custody, true, u64::MAX).expect("the custody plane's store"),
-        Store::open_dir(&catalog, true, u64::MAX).expect("the catalog plane's store"),
+        Store::open_dir(&custody, u64::MAX).expect("the custody plane's store"),
+        Store::open_dir(&catalog, u64::MAX).expect("the catalog plane's store"),
     ];
     stores[1].keep(Keep::Every);
     let (custody_last, catalog_carries) = (500, [600, 1_200]);
