@@ -551,16 +551,8 @@ pub(crate) fn note_pending_outcome(
     }
 }
 
-/// A market-lane signal that a resting order's [`view::QuoteGuard`] breached at `cut`.
-/// Delivered directly to [`serve_order_boundary`] via [`GuardSender`] so the boundary emits a
-/// cancel from its local cache on `Purpose::Cancel` with zero fold read.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GuardBreach {
-    pub client_order_id: String,
-    pub origin: String,
-    pub account: String,
-    pub cut: u64,
-}
+pub use intake::guards::GuardBreach;
+use intake::guards::{GuardBook, Guarded};
 
 /// Sender half of [`guard_channel`]: pushes a [`GuardBreach`] and wakes the order boundary poll
 /// loop immediately.
@@ -836,10 +828,16 @@ impl OrderInbox {
         }
     }
 
-    fn on_dispatch_finished(&mut self, finished: DispatchFinished, reply_body: Option<&[u8]>) {
+    fn on_dispatch_finished(
+        &mut self,
+        finished: DispatchFinished,
+        reply_body: Option<&[u8]>,
+        guard_book: &GuardBook,
+    ) {
         if finished.is_cancel {
             if finished.status == DispatchStatus::Accepted {
                 if let Some(target_client) = finished.cancel_target_client {
+                    guard_book.release(&finished.origin, &target_client);
                     self.live_cancels
                         .remove(&(finished.origin, finished.account, target_client));
                 }
@@ -851,16 +849,19 @@ impl OrderInbox {
             return;
         };
         if finished.status != DispatchStatus::Accepted {
+            guard_book.release(&key.0, &key.2);
             return;
         }
         match entry.state {
             CachedOrderState::PendingAck { cancel_on_ack } => {
                 let Some(body) = reply_body else {
+                    guard_book.release(&key.0, &key.2);
                     return;
                 };
                 let Some(venue_order_id) =
                     extract_reply_order_id(body, &entry.endpoint.reply_order_id_path)
                 else {
+                    guard_book.release(&key.0, &key.2);
                     return;
                 };
                 let mut ack_seq = entry.enter_intent_seq;
@@ -873,6 +874,7 @@ impl OrderInbox {
                     tws_order_id: None,
                 };
                 if cancel_on_ack.is_some() {
+                    guard_book.release(&key.0, &key.2);
                     self.pending_guard_cancels.push_back((None, entry));
                 } else {
                     self.live_cancels.insert(key, entry);
@@ -915,6 +917,11 @@ pub fn serve_order_boundary(
         },
     };
     let _wake = stop.register_wake(wake.clone());
+    let guard_wake = wake.clone();
+    ledger.guards().set_wake(Box::new(move || {
+        let _ = guard_wake.wake();
+    }));
+    let lane_guard_rx = ledger.take_guard_breaches();
     // The origins the standing word acts on, each with the order endpoint its venue declares
     // now, read once the fold holds everything sequenced before this thread started.
     let now = utc_from_wall_ns(clock::now().wall_ns);
@@ -996,7 +1003,7 @@ pub fn serve_order_boundary(
                 &stop,
                 &mut inbox.pending_intents,
             );
-            inbox.on_dispatch_finished(finished, reply_body.as_deref());
+            inbox.on_dispatch_finished(finished, reply_body.as_deref(), ledger.guards());
         }
         if stop.is_stopped() {
             break;
@@ -1011,12 +1018,17 @@ pub fn serve_order_boundary(
                 &stop,
                 &mut inbox.pending_intents,
             );
-            inbox.on_dispatch_finished(finished, None);
+            inbox.on_dispatch_finished(finished, None, ledger.guards());
         }
         if stop.is_stopped() {
             break;
         }
         http_pool.collect();
+        if let Some(rx) = lane_guard_rx.as_ref() {
+            while let Ok(breach) = rx.try_recv() {
+                inbox.on_guard_breach(breach);
+            }
+        }
         if let Some(rx) = guard_rx.as_ref() {
             while let Ok(breach) = rx.try_recv() {
                 inbox.on_guard_breach(breach);
@@ -1031,6 +1043,7 @@ pub fn serve_order_boundary(
             run_id,
             &mut lane,
             &mut inbox,
+            ledger.guards(),
         );
         if stop.is_stopped() {
             break;
@@ -1887,6 +1900,11 @@ fn handle_order(
             return;
         }
     };
+    let request_guards = match &asked {
+        Asked::Request(request) => request.guards.clone(),
+        #[cfg(test)]
+        Asked::Wire(_) => Vec::new(),
+    };
     let (client_order_id, origin) = (client_order_id.as_str(), origin.as_str());
     // One reading of the world state, holding everything this process has committed to before
     // this moment, decides the order. It runs on the fold's thread between two receipts; nothing
@@ -1951,6 +1969,7 @@ fn handle_order(
             inbox.last_reading_cut = inbox.last_reading_cut.max(cut);
             for key in closed {
                 inbox.live_cancels.remove(&key);
+                ledger.guards().release(&key.0, &key.2);
             }
             match result {
                 Ok(admitted) => admitted,
@@ -2332,6 +2351,7 @@ fn handle_order(
             inbox
                 .live_cancels
                 .remove(&(origin.to_owned(), account.to_owned(), target_client.clone()));
+            ledger.guards().release(origin, target_client);
         }
     }
 
@@ -2413,6 +2433,14 @@ fn handle_order(
                                 },
                             },
                         );
+                        for guard in request_guards {
+                            ledger.guards().register(Guarded {
+                                client_order_id: client_order_id.to_owned(),
+                                origin: origin.to_owned(),
+                                account: account.to_owned(),
+                                guard,
+                            });
+                        }
                     }
                     let dispatch = Dispatch {
                         pending: Some(pending),
@@ -2594,6 +2622,14 @@ fn handle_order(
                                 },
                             },
                         );
+                        for guard in request_guards {
+                            ledger.guards().register(Guarded {
+                                client_order_id: client_order_id.to_owned(),
+                                origin: origin.to_owned(),
+                                account: account.to_owned(),
+                                guard,
+                            });
+                        }
                     }
                     return;
                 }
@@ -2633,7 +2669,7 @@ fn handle_order(
         stop,
         &mut inbox.pending_intents,
     );
-    inbox.on_dispatch_finished(finished, None);
+    inbox.on_dispatch_finished(finished, None, ledger.guards());
 }
 
 /// Drain every ready breached order from `inbox.pending_guard_cancels`, firing cancels on the
@@ -2648,6 +2684,7 @@ fn drain_guard_cancels(
     run_id: u64,
     lane: &mut http::Lane,
     inbox: &mut OrderInbox,
+    guard_book: &GuardBook,
 ) {
     let now = Instant::now();
     let count = inbox.pending_guard_cancels.len();
@@ -2669,6 +2706,7 @@ fn drain_guard_cancels(
             run_id,
             lane,
             inbox,
+            guard_book,
         ) {
             inbox.pending_guard_cancels.push_back((defer_until, retry));
         }
@@ -2694,6 +2732,7 @@ fn fire_guard_cancel(
     run_id: u64,
     lane: &mut http::Lane,
     inbox: &mut OrderInbox,
+    guard_book: &GuardBook,
 ) -> Option<(Option<Instant>, CachedLiveOrder)> {
     let (venue_order_id, ack_seq, tws_order_id) = match &entry.state {
         CachedOrderState::Ready {
@@ -2977,7 +3016,7 @@ fn fire_guard_cancel(
         stop,
         &mut inbox.pending_intents,
     );
-    inbox.on_dispatch_finished(finished, None);
+    inbox.on_dispatch_finished(finished, None, guard_book);
     None
 }
 

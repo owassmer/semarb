@@ -3072,6 +3072,257 @@ mod guard_cancel_drills {
         let _ = fs::remove_dir_all(&bad_cut);
         let _ = fs::remove_dir_all(&forged_target);
     }
+
+    #[test]
+    fn live_market_lane_breach_on_order_request_guards_fires_cancel_and_passes_auditor() {
+        use exact::name::{Agreement, Scoped};
+        use exact::num::{PosMag, PosQ, Sign, Q};
+        use view::{Act, GuardSource, OrderIntent, OrderRequest, QuoteGuard};
+
+        let dir = if std::path::Path::new("/dev/shm").is_dir() {
+            let d = PathBuf::from("/dev/shm").join(format!(
+                "sa-guard-lane-{}-{}",
+                std::process::id(),
+                tape::clock::now().monotonic_ns
+            ));
+            let _ = fs::remove_dir_all(&d);
+            d
+        } else {
+            scratch("guard-lane-m3")
+        };
+        let (cfg, listener, server_cfg) = seed(&dir);
+        let run_id = tape::clock::now().wall_ns;
+        let writer =
+            Arc::new(TapeWriter::open_live(&dir, TapeConfig::unbounded()).expect("open_live"));
+        let stop = StopSignal::new();
+
+        let (fold_handle, ledger) = crate::applier::spawn(
+            Arc::clone(&writer),
+            writer.tap().expect("tap"),
+            None,
+            None,
+            run_id,
+            Arc::new(crate::latency::LatencyRegistry::new()),
+            stop.clone(),
+        )
+        .expect("spawn applier");
+
+        writer
+            .append_durable(Record::Began {
+                run_id,
+                monotonic_clock: tape::clock::MONOTONIC_CLOCK.to_owned(),
+                binary_sha256: [0; 32],
+            })
+            .expect("began");
+        let bundle =
+            codec::provenance::load_scoped_bundle(&loopback_sources(), |origin| origin == "kalshi")
+                .expect("loopback bundle");
+        let governor = Arc::new(crate::governor::RateGovernor::new());
+        let _ = governor.configure_from_term_events(&bundle.declarations);
+        for source in bundle.frames {
+            writer
+                .append_with_class(
+                    Record::Frame {
+                        stream_id: 99,
+                        origin: source.origin,
+                        channel: source.channel,
+                        account: String::new(),
+                        direction: tape::record::Direction::In,
+                        kind: 200,
+                        payload: source.payload,
+                    },
+                    StorageClass::Permanent,
+                )
+                .expect("bundle frame");
+        }
+        writer
+            .append_durable(Record::Word {
+                said: "Live MarketLane guard drill".to_owned(),
+                at: "2026-12-14T21:00:00Z".to_owned(),
+                given_in: "guard-lane-drill".to_owned(),
+                acting: vec!["kalshi".to_owned()],
+                withdrawn_bound: None,
+            })
+            .expect("word");
+        let _ = ledger.now(|folded| folded.view.cut_u64()).expect("synced");
+
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let server_stop = Arc::new(AtomicBool::new(false));
+        let (cancel_tx, cancel_rx) = mpsc::channel::<(String, String, Instant)>();
+        let accepts_srv = Arc::clone(&accepts);
+        let server_stop_srv = Arc::clone(&server_stop);
+        let server = thread::spawn(move || {
+            listener.set_nonblocking(true).expect("nb");
+            let give_up = Instant::now() + Duration::from_secs(30);
+            while !server_stop_srv.load(Ordering::SeqCst) && Instant::now() < give_up {
+                let stream = match listener.accept() {
+                    Ok((s, _)) => s,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(1));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                accepts_srv.fetch_add(1, Ordering::SeqCst);
+                let server_cfg = Arc::clone(&server_cfg);
+                let cancel_tx = cancel_tx.clone();
+                thread::spawn(move || {
+                    stream.set_nonblocking(false).expect("blocking");
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                    let conn = ServerConnection::new(server_cfg).expect("srv conn");
+                    let mut tls = StreamOwned::new(conn, stream);
+                    while let Some((method, target, body)) = read_request(&mut tls) {
+                        if method == "DELETE" {
+                            let arrived = Instant::now();
+                            let path_part = target.split('?').next().expect("delete path");
+                            let oid = path_part.rsplit('/').next().expect("delete oid");
+                            let _ = cancel_tx.send((method, target.clone(), arrived));
+                            let payload = format!(
+                                r#"{{"order_id":"{oid}","reduced_by":"5.00","ts_ms":1796885253069}}"#
+                            );
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{payload}",
+                                payload.len()
+                            );
+                            let _ = tls.write_all(resp.as_bytes());
+                            let _ = tls.flush();
+                            continue;
+                        }
+                        let cid = serde_json::from_slice::<serde_json::Value>(&body)
+                            .expect("order json")["client_order_id"]
+                            .as_str()
+                            .expect("cid")
+                            .to_owned();
+                        let payload = format!(
+                            r#"{{"order_id":"ex-{cid}","client_order_id":"{cid}","fill_count":"0.00","remaining_count":"5.00","ts_ms":1796885233179}}"#
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 201 Created\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{payload}",
+                            payload.len()
+                        );
+                        let _ = tls.write_all(resp.as_bytes());
+                        let _ = tls.flush();
+                    }
+                });
+            }
+        });
+
+        // Production wiring: `guards: None` — breaches come strictly from `ledger.take_guard_breaches()`
+        // driven by `MarketLane` checking the `OrderRequest.guards` registered on enter!
+        let submissions = Submissions::bind(&dir).expect("bind submissions");
+        let boundary_writer = Arc::clone(&writer);
+        let boundary_ledger = ledger.clone();
+        let boundary_creds = Arc::clone(&cfg.credentials);
+        let boundary_trust = Arc::clone(&cfg.trust);
+        let boundary_overrides = cfg.host_overrides.clone();
+        let boundary_gov = Arc::clone(&governor);
+        let boundary_stop = stop.clone();
+        let boundary = thread::spawn(move || {
+            serve_order_boundary(
+                submissions,
+                boundary_writer,
+                boundary_ledger,
+                boundary_creds,
+                boundary_trust,
+                boundary_overrides,
+                None,
+                boundary_gov,
+                boundary_stop,
+                run_id,
+                None,
+            );
+        });
+
+        let ready_deadline = Instant::now() + Duration::from_secs(10);
+        while accepts.load(Ordering::SeqCst) < 2 && Instant::now() < ready_deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(accepts.load(Ordering::SeqCst) >= 2);
+
+        let ratio = |num: u64, den: u64| {
+            Q::Of {
+                sign: Sign::Pos,
+                size: PosQ::of(
+                    PosMag::from_u64(num).expect("num"),
+                    PosMag::from_u64(den).expect("den"),
+                ),
+            }
+        };
+        let listing = Agreement::of(Scoped::of(b"kalshi market", b"KXKA"));
+        let req = OrderRequest {
+            client_order_id: "ord-lane".to_owned(),
+            origin: "kalshi".to_owned(),
+            account: Some("drill-key".to_owned()),
+            act: Act::Enter {
+                listing: listing.clone(),
+                intent: OrderIntent::BuyLong,
+                quantity: Q::from_u64(5),
+                limit: ratio(45, 100),
+                immediate: false,
+                post_only: true,
+            },
+            deadline_monotonic_ns: tape::clock::now().monotonic_ns + 5_000_000_000,
+            decision: None,
+            guards: vec![QuoteGuard {
+                source: GuardSource::Book {
+                    origin: "kalshi".to_owned(),
+                    listing,
+                },
+                low: Some(ratio(46, 100)),
+                high: None,
+            }],
+        };
+        let mut encoded = Vec::new();
+        view::encoding::Encoded::encode(&req, &mut encoded);
+        assert_eq!(
+            Submitter::new(&dir).send(&encoded).expect("ord-lane"),
+            "http 201"
+        );
+
+        // Push a live Kalshi orderbook_snapshot dropping best YES bid from 0.48 to 0.40 (< 0.46).
+        // MarketLane must detect the breach and wake `serve_order_boundary` to fire DELETE automatically!
+        let pushed = Instant::now();
+        writer
+            .append_with_class(
+                Record::Frame {
+                    stream_id: 1,
+                    origin: "kalshi".to_owned(),
+                    channel: "ws/v2".to_owned(),
+                    account: String::new(),
+                    direction: tape::record::Direction::In,
+                    kind: 1,
+                    payload: br#"{"type":"orderbook_snapshot","sid":1,"seq":2,"msg":{"market_ticker":"KXKA","yes_dollars_fp":[["0.4000","20.00"]],"no_dollars_fp":[["0.5000","20.00"]]}}"#.to_vec(),
+                },
+                StorageClass::Rolling,
+            )
+            .expect("push breaching snapshot");
+
+        let (method, target, arrived) = cancel_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("MarketLane breach triggered automatic guard cancel");
+        println!(
+            "live MarketLane book-snapshot-to-wire guard cancel: {} us",
+            arrived.duration_since(pushed).as_micros()
+        );
+        assert_eq!(method, "DELETE");
+        assert_eq!(
+            target,
+            "/trade-api/v2/portfolio/events/orders/ex-ord-lane?market_ticker=KXKA"
+        );
+
+        stop.trigger("guard_lane_drill_done");
+        server_stop.store(true, Ordering::SeqCst);
+        boundary.join().expect("boundary join");
+        writer.close("guard_lane_drill_done").expect("close");
+        fold_handle.join().expect("fold join");
+        let _ = server.join();
+
+        let findings = audited(&dir);
+        assert_eq!(findings.len(), 2, "enter + MarketLane guard cancel");
+        assert_eq!(findings[0].verdict, Verdict::Supported);
+        assert_eq!(findings[1].verdict, Verdict::Supported);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
