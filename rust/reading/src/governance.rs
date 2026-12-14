@@ -9,6 +9,18 @@ use burn::prelude::*;
 use std::collections::BTreeMap;
 use std::path::Path;
 
+// classified(measured_machine): power-of-2 padding buckets up to checkpoint MAX_LEN=4096 prevent repeated CubeCL shape compilation on L4
+const BUCKETS: [usize; 7] = [64, 128, 256, 512, 1024, 2048, MAX_LEN];
+// classified(measured_machine): 4096-token micro-batch budget keeps 12-layer DeBERTa activation VRAM inside 24 GiB L4
+const BATCH_TOKEN_BUDGET: usize = 4096;
+
+/// One padded batch of encoded windows: `states` is `[rows, padded length, HIDDEN]`, and row `i`
+/// is the window `rows[i].0` of those asked for, whose first `rows[i].1` positions are its tokens.
+pub struct Padded {
+    pub states: Tensor<3>,
+    pub rows: Vec<(usize, usize)>,
+}
+
 #[derive(Module, Debug)]
 pub struct Reader {
     encoder: Deberta,
@@ -51,83 +63,79 @@ impl Reader {
         Ok(Tensor::cat(windows(ids, encode)?, 0))
     }
 
+    /// Windows of 1 to `MAX_LEN` tokens encoded together, in padded batches of fixed shapes: each
+    /// batch holds windows of one length bucket, padded to it, with exact key and token padding
+    /// masks, so a real token's states and gradients are those of [`Self::states`] on its window
+    /// alone. A batch names the windows its rows are and how many tokens each has; the rows past a
+    /// window's length are padding.
+    pub fn states_padded(&self, windows: &[&[u32]]) -> Result<Vec<Padded>, String> {
+        let mut by_bucket: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (window, ids) in windows.iter().enumerate() {
+            if ids.is_empty() {
+                return Err("empty token sequence".into());
+            }
+            let bucket = BUCKETS
+                .iter()
+                .copied()
+                .find(|&cap| ids.len() <= cap)
+                .ok_or("a window past the checkpoint's MAX_LEN")?;
+            by_bucket.entry(bucket).or_default().push(window);
+        }
+        let mut batches = Vec::new();
+        for (bucket_len, items) in by_bucket {
+            let max_rows = (BATCH_TOKEN_BUDGET / bucket_len).max(1);
+            for sub in items.chunks(max_rows) {
+                let slices: Vec<&[u32]> = sub.iter().map(|&window| windows[window]).collect();
+                let states = self
+                    .encoder
+                    .batch_states_padded(&slices, bucket_len)
+                    .map_err(|e| e.to_string())?;
+                batches.push(Padded {
+                    states,
+                    rows: sub.iter().map(|&window| (window, windows[window].len())).collect(),
+                });
+            }
+        }
+        Ok(batches)
+    }
+
     /// Encode a batch of variable-length token sequences into contextual token states
     /// (`[len_i, HIDDEN]` per sequence in input order) on the module's device and autodiff graph.
     ///
     /// Long sequences (`> MAX_LEN`) are split into non-overlapping `MAX_LEN` windows and
-    /// reassembled in order. Windows across the batch are grouped into fixed length buckets
-    /// (`64..=MAX_LEN`) with exact key/token padding masks so CUDA kernels batch across both
-    /// sequences and attention heads with zero repeated shape compilation and exact equivalence
-    /// to single-sequence [`Self::states`].
+    /// reassembled in order. The windows are encoded as [`Self::states_padded`] encodes them.
     pub fn states_batch(&self, sequences: &[&[u32]]) -> Result<Vec<Tensor<2>>, String> {
-        if sequences.is_empty() {
-            return Ok(Vec::new());
-        }
-        // classified(measured_machine): power-of-2 padding buckets up to checkpoint MAX_LEN=4096 prevent repeated CubeCL shape compilation on L4
-        const BUCKETS: [usize; 7] = [64, 128, 256, 512, 1024, 2048, MAX_LEN];
-        // classified(measured_machine): 4096-token micro-batch budget keeps 12-layer DeBERTa activation VRAM inside 24 GiB L4
-        const BATCH_TOKEN_BUDGET: usize = 4096;
-
-        struct Chunk<'a> {
-            seq: usize,
-            part: usize,
-            ids: &'a [u32],
-        }
-
-        let mut chunk_counts = Vec::with_capacity(sequences.len());
-        let mut by_bucket: BTreeMap<usize, Vec<Chunk<'_>>> = BTreeMap::new();
-        for (seq, ids) in sequences.iter().enumerate() {
+        let mut windows = Vec::new();
+        let mut of_sequence = Vec::with_capacity(sequences.len());
+        for ids in sequences {
             if ids.is_empty() {
                 return Err("empty token sequence".into());
             }
-            let mut count = 0usize;
-            for (part, slice) in ids.chunks(MAX_LEN).enumerate() {
-                let bucket = match BUCKETS.iter().copied().find(|&cap| slice.len() <= cap) {
-                    Some(cap) => cap,
-                    None => return Err("sequence chunk exceeds checkpoint MAX_LEN".into()),
-                };
-                by_bucket.entry(bucket).or_default().push(Chunk {
-                    seq,
-                    part,
-                    ids: slice,
-                });
-                count += 1;
-            }
-            chunk_counts.push(count);
+            let first = windows.len();
+            windows.extend(ids.chunks(MAX_LEN));
+            of_sequence.push(first..windows.len());
         }
-
-        let mut parts: Vec<Vec<Option<Tensor<2>>>> = chunk_counts
-            .into_iter()
-            .map(|count| vec![None; count])
-            .collect();
-
-        for (bucket_len, items) in by_bucket {
-            let max_rows = (BATCH_TOKEN_BUDGET / bucket_len).max(1);
-            for sub in items.chunks(max_rows) {
-                let slices: Vec<&[u32]> = sub.iter().map(|c| c.ids).collect();
-                let encoded = self
-                    .encoder
-                    .batch_states_padded(&slices, bucket_len)
-                    .map_err(|e| e.to_string())?;
-                for (row, chunk) in sub.iter().enumerate() {
-                    let states = encoded
+        let mut encoded: Vec<Option<Tensor<2>>> = vec![None; windows.len()];
+        for batch in self.states_padded(&windows)? {
+            for (row, (window, len)) in batch.rows.iter().enumerate() {
+                encoded[*window] = Some(
+                    batch
+                        .states
                         .clone()
                         .narrow(0, row, 1)
-                        .narrow(1, 0, chunk.ids.len())
-                        .reshape([chunk.ids.len(), HIDDEN]);
-                    parts[chunk.seq][chunk.part] = Some(states);
-                }
+                        .narrow(1, 0, *len)
+                        .reshape([*len, HIDDEN]),
+                );
             }
         }
-
         let mut out = Vec::with_capacity(sequences.len());
-        for seq_parts in parts {
-            let mut tensors = Vec::with_capacity(seq_parts.len());
-            for piece in seq_parts {
-                tensors.push(piece.ok_or("missing encoded sequence chunk")?);
+        for parts in of_sequence {
+            let mut tensors = Vec::with_capacity(parts.len());
+            for window in parts {
+                tensors.push(encoded[window].take().ok_or("missing encoded window")?);
             }
             if tensors.len() == 1 {
-                out.push(tensors.pop().ok_or("missing single sequence chunk")?);
+                out.push(tensors.pop().ok_or("missing single window")?);
             } else {
                 out.push(Tensor::cat(tensors, 0));
             }

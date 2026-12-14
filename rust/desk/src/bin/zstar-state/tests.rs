@@ -305,6 +305,8 @@ fn examples_writes_every_matured_label_as_a_row_a_step_takes(
     assert!(stats.loss.is_finite());
     assert!(stats.grad_norm > 0.0);
     assert!(stats.reader_updated);
+    // And `set` reads it whole.
+    super::census(&root.join("set"))?;
     // A set is written once: a second run on its directory is refused before it reads a frame.
     let mut again = options(&root, &reader, "again", offset);
     again.reads = None;

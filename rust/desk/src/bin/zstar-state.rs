@@ -222,7 +222,53 @@ fn execute() -> Result<(), String> {
             return Ok(());
         }
     }
+    if let [cmd, dir] = words.as_slice() {
+        if cmd == "set" {
+            return census(std::path::Path::new(dir));
+        }
+    }
     Options::parse(words.into_iter()).and_then(replay::run)
+}
+/// `set <dir>`: read a set of examples whole, every segment held to its seal and to what its
+/// writer stated, and print what it holds: its extent, the weights its observations were recalled
+/// and coded by, and its rows by kind, named as a run's report names its targets and lessons.
+fn census(dir: &std::path::Path) -> Result<(), String> {
+    use latent::world::{dataset, Target};
+    let set = dataset::Reader::open(dir)?;
+    let mut kinds = BTreeMap::<String, u64>::new();
+    let mut with_table = 0u64;
+    let mut rows = 0u64;
+    for segment in 0..set.extent().segments {
+        for row in set.segment(segment)? {
+            let kind = match &row.example.target {
+                Target::Scalar { query, .. } | Target::Fill { query, .. } => score::label(query),
+                Target::Reading(lesson) => format!("lesson {}", lesson.choice.task),
+                Target::Native { .. } => "native".into(),
+                Target::Decision(_) => "decision".into(),
+            };
+            *kinds.entry(kind).or_default() += 1;
+            with_table += u64::from(row.table.is_some());
+            rows += 1;
+        }
+    }
+    if rows != set.extent().rows {
+        return Err("a set whose segments do not hold the rows it states".into());
+    }
+    let origin = set.origin();
+    println!(
+        "{}",
+        serde_json::json!({
+            "segments": set.extent().segments,
+            "rows": rows,
+            "complete_through": set.extent().complete,
+            "weights_checkpoint": origin.checkpoint,
+            "weights_steps": origin.steps,
+            "weights_trained_through": origin.through,
+            "rows_with_table": with_table,
+            "kinds": kinds,
+        })
+    );
+    Ok(())
 }
 fn main() {
     if let Err(why) = execute() {

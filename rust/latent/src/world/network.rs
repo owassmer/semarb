@@ -161,13 +161,14 @@ impl Block {
     }
 }
 /// One pooled reader vector per group of texts `[groups, HIDDEN]`: each distinct text pooled by
-/// learned attention over its tokens, a group's texts averaged, an empty group zero. Deduplicate
-/// identical sources/passages inside this forward, batching
-/// single-window texts together and using exact streaming log-sum-exp pooling
-/// across `MAX_LEN` windows for multi-window documents so activation memory
-/// stays bounded without ever truncating tokens.
+/// learned attention over its tokens, a group's texts averaged, an empty group zero.
+///
+/// The work is a fixed number of operations of fixed shapes, whatever the texts: each distinct
+/// text is read once; single-window texts are read and pooled a padded batch at a time, the
+/// padding given no attention; a multi-window document is pooled exactly across its windows by
+/// streaming log-sum-exp, so no token is truncated and activation memory stays bounded; and the
+/// groups' averages are one product with the matrix that states which texts each group holds.
 fn pool_texts(reader: &Reader, pool: &Linear, groups: &[&[Text]], device: &Device) -> Result<Tensor<2>, String> {
-    let device = device.clone();
     let mut index = BTreeMap::<[u8; 32], usize>::new();
     let mut unique_tokens = Vec::<&[u32]>::new();
     for group in groups {
@@ -181,7 +182,13 @@ fn pool_texts(reader: &Reader, pool: &Linear, groups: &[&[Text]], device: &Devic
             }
         }
     }
-    let mut pooled: Vec<Option<Tensor<2>>> = vec![None; unique_tokens.len()];
+    if unique_tokens.is_empty() {
+        return Ok(Tensor::zeros([groups.len(), HIDDEN], device));
+    }
+    // Each distinct text's row among the pooled vectors, in the order they are made.
+    let mut row_of: Vec<Option<usize>> = vec![None; unique_tokens.len()];
+    let mut pooled = Vec::<Tensor<2>>::new();
+    let mut made = 0;
     let mut short_slots = Vec::new();
     let mut short_slices = Vec::new();
     for (slot, &slice) in unique_tokens.iter().enumerate() {
@@ -226,40 +233,37 @@ fn pool_texts(reader: &Reader, pool: &Linear, groups: &[&[Text]], device: &Devic
                 / total_z
                     .ok_or("empty multi-window normalizer")?
                     .unsqueeze::<2>();
-            pooled[slot] = Some(doc);
+            row_of[slot] = Some(made);
+            made += 1;
+            pooled.push(doc);
         }
     }
-    if !short_slices.is_empty() {
-        let encoded = reader.states_batch(&short_slices)?;
-        for (slot, states) in short_slots.into_iter().zip(encoded) {
-            let attention = softmax(pool.forward(states.clone()), 0);
-            pooled[slot] = Some(attention.transpose().matmul(states));
+    for batch in reader.states_padded(&short_slices)? {
+        let [rows, padded, _] = batch.states.dims();
+        // No attention on padding: its logit is minus infinity, so its weight is exactly zero
+        // and a text's pooled vector is the one its own tokens give.
+        let mut unread = vec![0f32; rows * padded];
+        for (row, (window, len)) in batch.rows.iter().enumerate() {
+            unread[row * padded + len..(row + 1) * padded].fill(f32::NEG_INFINITY);
+            row_of[short_slots[*window]] = Some(made + row);
+        }
+        let unread = Tensor::<3>::from_data(TensorData::new(unread, [rows, padded, 1]), device);
+        let attention = softmax(pool.forward(batch.states.clone()) + unread, 1);
+        pooled.push((attention * batch.states).sum_dim(1).reshape([rows, HIDDEN]));
+        made += rows;
+    }
+    // Which texts each group holds, each at one over the group's count: a group's row times the
+    // pooled vectors is the average of its texts, and an empty group's row is zero.
+    let mut holds = vec![0f32; groups.len() * made];
+    for (g, group) in groups.iter().enumerate() {
+        let stated = group.iter().filter(|text| !text.tokens.is_empty()).count();
+        for text in group.iter().filter(|text| !text.tokens.is_empty()) {
+            let row = row_of[index[&text.key]].ok_or("a text that was not pooled")?;
+            holds[g * made + row] += 1. / float_of_usize(stated);
         }
     }
-    let mut vectors = Vec::with_capacity(groups.len());
-    for group in groups {
-        let mut docs = Vec::new();
-        for text in group.iter() {
-            if text.tokens.is_empty() {
-                continue;
-            }
-            let slot = index[&text.key];
-            docs.push(
-                pooled[slot]
-                    .as_ref()
-                    .ok_or("missing pooled document vector")?
-                    .clone(),
-            );
-        }
-        vectors.push(if docs.is_empty() {
-            Tensor::zeros([1, HIDDEN], &device)
-        } else if docs.len() == 1 {
-            docs.pop().ok_or("missing single document vector")?
-        } else {
-            Tensor::cat(docs, 0).mean_dim(0)
-        });
-    }
-    Ok(Tensor::cat(vectors, 0))
+    let holds = Tensor::<2>::from_data(TensorData::new(holds, [groups.len(), made]), device);
+    Ok(holds.matmul(Tensor::cat(pooled, 0)))
 }
 
 /// What codes a subject's statements: the reader, its pooling and the code map, copied from one
@@ -901,5 +905,84 @@ impl World {
         domain.cut()?;
         let z = self.state(&domain.scope.iter().map(Arc::as_ref).collect::<Vec<_>>())?;
         self.scores_with_states(domain, z)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use exact::{
+        name::{Scoped, Source},
+        schema::{Digest, SourceVersion},
+    };
+
+    fn text(key: u8, len: usize) -> Text {
+        let tokens = (0..len)
+            .map(|i| 5 + u32::try_from(i % 97).expect("under 97"))
+            .map(|id| id + u32::from(key))
+            .collect();
+        Text {
+            version: SourceVersion {
+                source: Source::of(Scoped::of(b"test", b"pooling")),
+                digest: Digest::from_bytes(&[key; 32]).expect("32 bytes"),
+            },
+            key: [key; 32],
+            tokens: Arc::new(tokens),
+        }
+    }
+
+    /// Texts pooled a padded batch at a time are the texts pooled one at a time: each group's
+    /// vector is the average, over its texts, of the text's own tokens' states under the text's
+    /// own attention, whatever lengths share a batch, however a text recurs, and with groups
+    /// that hold nothing or a text of no tokens.
+    #[test]
+    fn texts_pooled_in_padded_batches_are_the_texts_pooled_one_at_a_time(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let path = std::path::PathBuf::from(std::env::var("SEMARB_TEST_READER")?);
+        // No autodiff: the reader's dropout is off, so two readings of a text are one reading.
+        let device = Device::flex();
+        let reader = Reader::load(&path, device.clone())?;
+        let pool = linear(HIDDEN, 1, &device);
+        let (a, b, c, d, none) = (text(1, 3), text(2, 70), text(3, 64), text(4, 200), text(5, 0));
+        let groups: Vec<Vec<Text>> = vec![
+            vec![a.clone(), b.clone()],
+            Vec::new(),
+            vec![c.clone()],
+            vec![a.clone(), a.clone()],
+            vec![b.clone(), c.clone(), d.clone()],
+            vec![none.clone(), a.clone()],
+            vec![none],
+        ];
+        let alone = |text: &Text| -> Result<Vec<f32>, String> {
+            let states = reader.states(&text.tokens)?;
+            let attention = softmax(pool.forward(states.clone()), 0);
+            floats(attention.transpose().matmul(states))
+        };
+        let mut expected = Vec::new();
+        for group in &groups {
+            let stated: Vec<&Text> = group.iter().filter(|t| !t.tokens.is_empty()).collect();
+            let mut mean = vec![0f32; HIDDEN];
+            for text in &stated {
+                for (slot, x) in mean.iter_mut().zip(alone(text)?) {
+                    *slot += x / float_of_usize(stated.len());
+                }
+            }
+            expected.extend(mean);
+        }
+        let slices: Vec<&[Text]> = groups.iter().map(Vec::as_slice).collect();
+        let pooled = floats(pool_texts(&reader, &pool, &slices, &device)?)?;
+        assert_eq!(pooled.len(), expected.len());
+        let mut furthest = 0f32;
+        let mut largest = 0f32;
+        for (x, y) in pooled.iter().zip(&expected) {
+            furthest = furthest.max((x - y).abs());
+            largest = largest.max(y.abs());
+        }
+        assert!(largest > 0.01, "the reference is not all zero: {largest}");
+        assert!(furthest < 1e-4, "furthest from the reference by {furthest}");
+        // The empty groups are exactly zero.
+        for group in [1, 6] {
+            assert!(pooled[group * HIDDEN..(group + 1) * HIDDEN].iter().all(|x| *x == 0.));
+        }
+        Ok(())
     }
 }
