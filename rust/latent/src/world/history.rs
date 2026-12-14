@@ -323,6 +323,9 @@ impl History {
         census.unlocated_citations = self.unlocated.len();
         census.coded = self.coded;
         census.coding_ns = self.coding_ns;
+        if let Some(coder) = &self.coder {
+            (census.readings_read, census.readings_found) = coder.counts();
+        }
         census
     }
     /// Code every subject first tracked since the last coding, from its own statements, before any

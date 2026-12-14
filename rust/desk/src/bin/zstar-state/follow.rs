@@ -355,8 +355,9 @@ impl FollowState {
         self.report.last_chain = Some(applied.chain);
         self.report.route_observations +=
             u64::try_from(applied.outcome.routes.len()).map_err(|_| "route count")?;
-        if applied.outcome.decode_error.is_some() {
+        if let Some(error) = &applied.outcome.decode_error {
             self.report.decode_errors += 1;
+            super::replay::unreadable_declaration(cut, &error.channel, error)?;
         }
         self.grids.note(t);
         if cut <= self.report.trained_through {

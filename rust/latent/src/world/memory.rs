@@ -256,6 +256,10 @@ pub struct RecallCensus {
     /// texts included (counted by the history, which codes them).
     pub coded: u64,
     pub coding_ns: u128,
+    /// Texts the coder read through the reader, and texts it found kept by an earlier run of the
+    /// same weights (`readings`), so read by none here.
+    pub readings_read: u64,
+    pub readings_found: u64,
 }
 
 /// Every tracked subject, one row each, in the order subjects were first tracked.

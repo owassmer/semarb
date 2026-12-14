@@ -81,6 +81,8 @@ pub struct Trainer {
     pub(super) lineage: Lineage,
     pub(super) device: Device,
     cached: Mutex<CachedState>,
+    /// Where readings are kept across runs (`readings`), where the run keeps them.
+    readings: Option<std::path::PathBuf>,
 }
 impl Trainer {
     pub fn new(
@@ -100,7 +102,13 @@ impl Trainer {
             lineage,
             device,
             cached: Mutex::new(None),
+            readings: None,
         })
+    }
+    /// Keep every reading the history's coder makes under `root`, and find there every reading an
+    /// earlier run of the same weights kept (`readings`).
+    pub fn keep_readings(&mut self, root: &std::path::Path) {
+        self.readings = Some(root.to_path_buf());
     }
     pub fn lineage(&self) -> &Lineage {
         &self.lineage
@@ -133,7 +141,7 @@ impl Trainer {
             recall: self
                 .net
                 .recall(self.lineage.architecture.neighbors, self.lineage.architecture.probes)?,
-            coder: std::sync::Arc::new(self.net.valid().coder()),
+            coder: std::sync::Arc::new(self.net.valid().coder(self.readings.as_deref())?),
         })
     }
     pub fn history(&self) -> Result<History, String> {

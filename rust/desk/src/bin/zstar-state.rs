@@ -62,7 +62,9 @@ struct Options {
     reads: Option<PathBuf>,
     device: String,
     through: Option<u64>,
-    end: u64,
+    /// The last cut the run reads: stated, or (`examples --score-through end`) the tape's last
+    /// record, which only reading the tape finds.
+    end: Option<u64>,
     batch: usize,
     rates: latent::world::Rates,
     resume: Option<PathBuf>,
@@ -73,6 +75,10 @@ struct Options {
     /// book change: books an hour of tape per stratum and horizon, ticks per horizon length, and a
     /// declaration read at tick zero with chance one in this many.
     sample: Option<SampleOptions>,
+    /// Where texts' readings are kept across runs (`latent::world` readings): found there where an
+    /// earlier run of the same weights read them, kept there where this run reads them. Only for
+    /// runs whose weights do not change (`examples`, `serve`).
+    readings: Option<PathBuf>,
 }
 #[derive(Clone, Copy)]
 struct SampleOptions {
@@ -134,12 +140,12 @@ impl Options {
         } else {
             None
         };
-        let end = fields
-            .remove("--score-through")
-            .ok_or("missing --score-through")?
-            .parse()
-            .map_err(|_| "invalid scoring cut")?;
-        if through.is_some_and(|t| t > end || (command != "preflight" && t == end)) {
+        let end = match fields.remove("--score-through").ok_or("missing --score-through")?.as_str() {
+            "end" if command == "examples" => None,
+            "end" => return Err("only examples reads to the tape's end; state the cut".into()),
+            cut => Some(cut.parse::<u64>().map_err(|_| "invalid scoring cut")?),
+        };
+        if through.is_some_and(|t| end.is_none_or(|end| t > end || (command != "preflight" && t == end))) {
             return Err("scoring prefix must extend training".into());
         }
         let reads = fields.remove("--reads").map(PathBuf::from);
@@ -152,6 +158,13 @@ impl Options {
             return Err("serve requires --reads and takes its weights from --checkpoint".into());
         }
         let prior = parse_prior(&mut fields)?;
+        let readings = fields.remove("--readings").map(PathBuf::from);
+        if readings.is_some() && through.is_some() {
+            return Err(
+                "a run that trains changes its coder every step: readings are kept only by examples and serve"
+                    .into(),
+            );
+        }
         let device = optional(&mut fields, "--device", "flex");
         let audit_recall = match optional(&mut fields, "--audit-recall", "false").as_str() {
             "true" => true,
@@ -197,6 +210,7 @@ impl Options {
             resume,
             rows,
             sample,
+            readings,
         };
         for (flag, d) in [
             ("--width", &mut options.architecture.width),
@@ -218,7 +232,7 @@ impl Options {
         }
         options.architecture.check()?;
         if options.inspect
-            && (options.resume.is_some() || options.reads.is_some() || options.through != Some(end))
+            && (options.resume.is_some() || options.reads.is_some() || options.through != end)
         {
             return Err(
                 "preflight must end at its training boundary and cannot issue or resume".into(),

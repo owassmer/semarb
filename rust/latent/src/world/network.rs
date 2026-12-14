@@ -18,7 +18,9 @@ use reading::{
     governance::Reader,
     semantic::model::SemanticHeads,
 };
-use std::{collections::BTreeMap, sync::Arc};
+use super::readings::{tokens_digest, Store};
+use sha2::{Digest as _, Sha256};
+use std::{collections::BTreeMap, path::Path, sync::Arc};
 /// Architecture belongs to a fitted artifact. Neither the number of markets,
 /// members in a query, observations, tokens, nor joint outcomes depends on it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -265,46 +267,106 @@ fn pool_texts(reader: &Reader, pool: &Linear, groups: &[&[Text]], device: &Devic
 /// checkpoint's weights (`NEIGHBORHOOD.md`).
 ///
 /// Its weights never change, so a text's pooled reading is a function of the text alone: each
-/// distinct text is read once and its pooled vector kept, and a subject's code is the code map of
-/// the mean of its texts' kept vectors, as `pool_texts` averages them. A series states one rules
-/// text for every market of it; it is read once, not once a market.
-/// Each distinct text's pooled reading, by the text's key.
-type Readings = Arc<std::sync::Mutex<BTreeMap<[u8; 32], Arc<[f32; HIDDEN]>>>>;
+/// distinct text is read once and its pooled vector held, and a subject's code is the code map of
+/// the mean of its texts' held vectors, as `pool_texts` averages them. A series states one rules
+/// text for every market of it; it is read once, not once a market. Where the run keeps readings
+/// (`readings`), a text read by any earlier run of the same weights is found there and not read.
 #[derive(Clone)]
 pub struct Coder {
     reader: Reader,
     pool: Linear,
     text_code: Linear,
     device: Device,
-    read: Readings,
+    held: Arc<std::sync::Mutex<Held>>,
+    /// Readings kept on disk under the digest of this coder's reader and pooling weights.
+    kept: Option<Arc<Store>>,
+}
+/// A text this coder holds no reading of: its key, the text, and the digest of its tokens where
+/// readings are kept.
+struct Unread<'a> {
+    key: [u8; 32],
+    text: &'a Text,
+    tokens: Option<[u8; 32]>,
+}
+/// Each distinct text's pooled reading held in memory, by the text's key, and how many readings
+/// this coder has made and how many it found kept.
+#[derive(Default)]
+struct Held {
+    readings: BTreeMap<[u8; 32], Arc<[f32; HIDDEN]>>,
+    read: u64,
+    found: u64,
 }
 impl Coder {
-    /// Each group's text code.
-    pub(super) fn codes(&self, groups: &[&[Text]]) -> Result<Vec<Code>, String> {
-        let mut read = match self.read.lock() {
+    /// The readings this coder has made, and those it found kept by an earlier run.
+    pub fn counts(&self) -> (u64, u64) {
+        let held = match self.held.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        // The texts not read before, each once.
+        (held.read, held.found)
+    }
+    /// The digest readings of this coder are kept under, where it keeps them.
+    pub fn kept_under(&self) -> Option<[u8; 32]> {
+        self.kept.as_ref().map(|kept| *kept.coder())
+    }
+    /// Each group's text code.
+    pub(super) fn codes(&self, groups: &[&[Text]]) -> Result<Vec<Code>, String> {
+        let mut held = match self.held.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        // The texts not held, each once.
         let mut fresh: BTreeMap<[u8; 32], &Text> = BTreeMap::new();
         for group in groups {
             for text in group.iter().filter(|text| !text.tokens.is_empty()) {
-                if !read.contains_key(&text.key) {
+                if !held.readings.contains_key(&text.key) {
                     fresh.entry(text.key).or_insert(text);
                 }
             }
         }
-        if !fresh.is_empty() {
-            let alone: Vec<[Text; 1]> = fresh.values().map(|text| [(*text).clone()]).collect();
+        // Those an earlier run kept are found; the rest are read now, and kept.
+        let mut unread: Vec<Unread> = Vec::new();
+        for (key, text) in fresh {
+            match &self.kept {
+                Some(kept) => {
+                    let tokens = tokens_digest(text);
+                    match kept.get(&tokens)? {
+                        Some(reading) => {
+                            held.readings.insert(key, Arc::new(reading));
+                            held.found += 1;
+                        }
+                        None => unread.push(Unread {
+                            key,
+                            text,
+                            tokens: Some(tokens),
+                        }),
+                    }
+                }
+                None => unread.push(Unread {
+                    key,
+                    text,
+                    tokens: None,
+                }),
+            }
+        }
+        if !unread.is_empty() {
+            let alone: Vec<[Text; 1]> = unread.iter().map(|u| [u.text.clone()]).collect();
             let alone: Vec<&[Text]> = alone.iter().map(|one| one.as_slice()).collect();
             let vectors = floats(pool_texts(&self.reader, &self.pool, &alone, &self.device)?)?;
             let (whole, rest) = vectors.as_chunks::<HIDDEN>();
-            if !rest.is_empty() || whole.len() != fresh.len() {
+            if !rest.is_empty() || whole.len() != unread.len() {
                 return Err("readings of the wrong width".into());
             }
-            for (key, vector) in fresh.keys().zip(whole) {
-                read.insert(*key, Arc::new(*vector));
+            for (u, vector) in unread.iter().zip(whole) {
+                // The reading kept is the reading: this one, or the one another run kept first.
+                let reading = match (&self.kept, &u.tokens) {
+                    (Some(kept), Some(tokens)) => kept.put(tokens, vector)?,
+                    (None, None) => *vector,
+                    (Some(_), None) | (None, Some(_)) => return Err("a reading without its tokens".into()),
+                };
+                held.readings.insert(u.key, Arc::new(reading));
             }
+            held.read += u64::try_from(unread.len()).map_err(|_| "a count of texts")?;
         }
         // Each group's mean of its texts' readings; an empty group reads zero.
         let mut means = vec![0f32; groups.len() * HIDDEN];
@@ -312,13 +374,13 @@ impl Coder {
             let stated: Vec<&Text> = group.iter().filter(|text| !text.tokens.is_empty()).collect();
             let row = &mut means[g * HIDDEN..(g + 1) * HIDDEN];
             for text in &stated {
-                let vector = read.get(&text.key).ok_or("a text that was not read")?;
+                let vector = held.readings.get(&text.key).ok_or("a text that was not read")?;
                 for (slot, x) in row.iter_mut().zip(vector.iter()) {
                     *slot += x / float_of_usize(stated.len());
                 }
             }
         }
-        drop(read);
+        drop(held);
         let means = Tensor::<2>::from_data(TensorData::new(means, [groups.len(), HIDDEN]), &self.device);
         let codes = floats(self.text_code.forward(means))?;
         let (whole, rest) = codes.as_chunks::<CODE>();
@@ -437,8 +499,79 @@ pub(super) struct World {
     joint: Linear,
     energy: Linear,
 }
+// classified(measured_machine): the seed every network is drawn from; any fixed value serves, and a network's weights are a function of it
+/// The seed every network is drawn from.
+const DRAWN_FROM: u64 = 0x7a73_7461_7277_6f72;
+/// Held while a network is drawn: the CPU backend draws from one generator for its whole process,
+/// so two networks drawn at once must not interleave their draws. A process draws its networks
+/// before it runs anything else that draws on the CPU backend (a step's dropout, a test's own
+/// layers), which would interleave with them too.
+static DRAWING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// The digest of modules' weights as they stand: each float tensor's shape and values, in the
+/// order the modules visit them.
+struct Digesting {
+    hash: Sha256,
+    fault: Option<String>,
+}
+/// Reads every float parameter of a module once, which draws each one not yet drawn.
+struct Drawing;
+impl burn::module::ModuleVisitor for Drawing {
+    fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+        let _drawn = param.val();
+    }
+}
+impl burn::module::ModuleVisitor for Digesting {
+    fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+        if self.fault.is_some() {
+            return;
+        }
+        let tensor = param.val();
+        for dim in tensor.dims() {
+            match u64::try_from(dim) {
+                Ok(dim) => self.hash.update(dim.to_le_bytes()),
+                Err(_) => {
+                    self.fault = Some("a dimension past 64 bits".into());
+                    return;
+                }
+            }
+        }
+        match tensor.try_into_vec_as::<f32>() {
+            Ok(values) => {
+                let mut bytes = Vec::with_capacity(4 * values.len());
+                for x in values {
+                    bytes.extend_from_slice(&x.to_le_bytes());
+                }
+                self.hash.update(&bytes);
+            }
+            Err(e) => self.fault = Some(format!("tensor read: {e:?}")),
+        }
+    }
+}
 impl World {
+    /// A network of architecture `a` reading with `reader`, on `d`.
+    ///
+    /// Its initial weights are drawn on the CPU from one seed, in one order, and only then moved to
+    /// `d`. So they are a function of the architecture and the reader alone: every run starts from
+    /// the same network on any device, and a text's reading under a network no step has changed is
+    /// the same in every run, which is what lets a reading be kept across runs (`readings`).
     pub fn new(reader: Reader, d: &Device, a: Architecture) -> Self {
+        let host = Device::flex().autodiff();
+        let drawn = {
+            let _drawing = match DRAWING.lock() {
+                Ok(held) => held,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            host.seed(DRAWN_FROM);
+            let drawn = Self::drawn(reader, &host, a);
+            // Burn draws a parameter when it is first read, on whatever device it stands on then:
+            // read every one here, in the module's order, so each is drawn from this seed on the CPU
+            // and none later on `d` from another generator.
+            drawn.visit(&mut Drawing);
+            drawn
+        };
+        drawn.fork(d)
+    }
+    fn drawn(reader: Reader, d: &Device, a: Architecture) -> Self {
         let width = a.width;
         let init_rates: Vec<f32> = (0..a.scales).map(|k| -2. * float_of_usize(k)).collect();
         let log_rates = Param::from_tensor(Tensor::from_data(
@@ -653,15 +786,35 @@ impl World {
             map(&self.recall_query_text)?,
         )
     }
-    /// The reader, its pooling and the code map as they stand, for the history to code subjects.
-    pub fn coder(&self) -> Coder {
-        Coder {
+    /// The reader, its pooling and the code map as they stand, for the history to code subjects,
+    /// keeping its readings under `kept` where given: under the digest of the reader's and the
+    /// pooling's weights as they stand, so a reading kept is found again only by a coder of the
+    /// same weights, whatever trained them.
+    pub fn coder(&self, kept: Option<&Path>) -> Result<Coder, String> {
+        let kept = match kept {
+            Some(root) => {
+                let mut digesting = Digesting {
+                    hash: Sha256::new(),
+                    fault: None,
+                };
+                digesting.hash.update(b"zstar coder\0");
+                self.reader.visit(&mut digesting);
+                self.pool.visit(&mut digesting);
+                if let Some(fault) = digesting.fault {
+                    return Err(fault);
+                }
+                Some(Arc::new(Store::open(root, digesting.hash.finalize().into())?))
+            }
+            None => None,
+        };
+        Ok(Coder {
             reader: self.reader.clone(),
             pool: self.pool.clone(),
             text_code: self.text_code.clone(),
             device: self.device(),
-            read: Arc::default(),
-        }
+            held: Arc::default(),
+            kept,
+        })
     }
     pub fn state(&self, rows: &[&Observation]) -> Result<Tensor<2>, String> {
         if rows.is_empty() {
@@ -996,6 +1149,59 @@ mod tests {
             key: [key; 32],
             tokens: Arc::new(tokens),
         }
+    }
+
+    /// The digest of a module's weights as they stand.
+    fn weights<M: Module>(module: &M) -> Result<[u8; 32], String> {
+        let mut digesting = Digesting {
+            hash: Sha256::new(),
+            fault: None,
+        };
+        module.visit(&mut digesting);
+        match digesting.fault {
+            Some(fault) => Err(fault),
+            None => Ok(digesting.hash.finalize().into()),
+        }
+    }
+
+    /// Two networks drawn for one architecture are one network, on any thread of one process. A
+    /// coder of them keeps its readings under one digest, and the next coder of the same weights
+    /// finds every reading the first made, reads none, and codes every group exactly as the first
+    /// did; a coder of other pooling weights keeps its readings apart and finds none of them.
+    #[test]
+    fn a_reading_kept_is_found_by_the_next_coder_of_the_same_weights(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let path = std::path::PathBuf::from(std::env::var("SEMARB_TEST_READER")?);
+        let device = crate::world::device("flex")?;
+        let architecture = Architecture::default();
+        let drawn = |device: Device| -> Result<World, String> {
+            Ok(World::new(Reader::load(&path, device.clone())?, &device, architecture))
+        };
+        let first = drawn(device.clone())?;
+        let second = std::thread::scope(|scope| scope.spawn(|| drawn(device.clone())).join())
+            .map_err(|_| "a network drawn on another thread")??;
+        assert_eq!(weights(&first)?, weights(&second)?, "two draws of one architecture are one network");
+
+        let root = std::env::temp_dir().join(format!("zstar-coder-{}", std::process::id()));
+        let texts = [text(1, 3), text(2, 70), text(3, 200)];
+        let groups: Vec<&[Text]> = vec![&texts[..1], &texts[1..], &texts[..]];
+        let one = first.valid().coder(Some(&root))?;
+        let made = one.codes(&groups)?;
+        assert_eq!(one.counts(), (3, 0));
+        let two = second.valid().coder(Some(&root))?;
+        assert_eq!(two.kept_under(), one.kept_under());
+        let found = two.codes(&groups)?;
+        assert_eq!(two.counts(), (0, 3), "the second coder reads nothing");
+        assert_eq!(found, made, "and codes every group exactly as the first");
+
+        let mut other = second.valid();
+        other.pool = linear(HIDDEN, 1, &Device::flex());
+        let three = other.coder(Some(&root))?;
+        assert_ne!(three.kept_under(), one.kept_under());
+        three.codes(&groups)?;
+        assert_eq!(three.counts(), (3, 0), "other weights find no reading of these");
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
     }
 
     /// Texts pooled a padded batch at a time are the texts pooled one at a time: each group's

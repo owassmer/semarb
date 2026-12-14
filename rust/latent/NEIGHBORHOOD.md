@@ -137,3 +137,28 @@ pool and session stage). Replay's label, panel and training machinery moves onto
 is deleted. markout's latency panel needs a step-based `observe` (brachium's file: a seam to agree).
 Serving reads (today's `follow`) and training are the same loop: it trains while labels mature before
 `--through`, and issues reads once trained.
+
+## Readings (2026-12-14)
+
+A subject's code is the code map of the mean of its texts' readings, and a text's reading (its tokens
+read by the reader, pooled by learned attention) is a function of three things only: the reader's
+weights, the pooling's weights and the token ids. So a reading is kept on disk
+(`world/readings.rs`, `--readings DIR`) under two digests: the coder's, over the reader's and the
+pooling's weights as they stand, and the tokens', over the ids in order. A text is read once per
+coder, whichever run, tape or device meets it next. A label pass whose texts an earlier run of the
+same weights read runs without the reader, on the CPU.
+
+- **The first reading kept is the reading.** A writer links its file into place only where none is
+  there; one that finds a reading already kept uses that one. Runs that read one text at once, on
+  any device, use the same numbers, and a run repeated later reads what the first one did. That
+  also settles a GPU's readings, which are not bit-reproducible run to run, at their first value.
+- **One network per architecture.** `World::new` draws every parameter on the CPU from one seed, in
+  the module's order, under a lock, and only then moves the network to the run's device. Burn draws a
+  parameter when it is first read, so the draw reads each one before the move. A fresh network is
+  then a function of its architecture and its reader, and so is its coder's digest: every label pass
+  that starts from no training shares its readings.
+- **Only where the weights stand still.** `examples` and `serve` keep readings; a run that trains
+  refuses `--readings`, since its reader and pooling move every step and a reading kept under them
+  would never be found again.
+- **A file is what it states.** Each states its coder, its tokens and the digest of its contents;
+  one that does not (altered, cut short, or under another tokens' name) is refused, never read.

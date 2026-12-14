@@ -106,6 +106,8 @@ pub struct Report {
     pub gaps: u64,
     pub decode_errors: u64,
     pub errors_by_channel: BTreeMap<String, u64>,
+    /// The digest of the coder whose readings this run kept and found (`--readings`).
+    pub readings: Option<[u8; 32]>,
     pub incomplete_sources: u64,
     pub stale_book_updates: u64,
     pub overlap_with_training: u64,

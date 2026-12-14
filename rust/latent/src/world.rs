@@ -7,6 +7,7 @@ pub mod decision;
 mod history;
 mod memory;
 mod network;
+mod readings;
 mod train;
 use crate::number::{count, rational};
 use burn::prelude::*;

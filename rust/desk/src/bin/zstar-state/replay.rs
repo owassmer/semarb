@@ -1229,10 +1229,10 @@ pub(super) fn run(options: Options) -> Result<(), String> {
         Some(&options.checkpoint)
     };
     let mut resumed = None;
-    let model = if let Some(checkpoint) = resume {
+    let mut model = if let Some(checkpoint) = resume {
         let (trainer, digest) = Trainer::resume(&options.reader, device, checkpoint)?;
         let c = trainer.lineage().through.ok_or("checkpoint without cut")?;
-        if c >= options.end || options.through.is_some_and(|t| t <= c) {
+        if options.end.is_some_and(|end| c >= end) || options.through.is_some_and(|t| t <= c) {
             return Err("checkpoint is not before requested cut".into());
         }
         if trainer.lineage().prior != prior_digest {
@@ -1251,9 +1251,13 @@ pub(super) fn run(options: Options) -> Result<(), String> {
         trainer.set_prior(prior_digest);
         trainer
     };
+    if let Some(root) = &options.readings {
+        model.keep_readings(root);
+    }
     let previous = model.lineage().through;
     let previous_prefix = model.lineage().prefix;
     let initial = model.learned()?;
+    report.readings = initial.coder.kept_under();
     let rows = match &options.rows {
         Some((dir, per_segment)) => Some(dataset::Writer::create(
             dir,
@@ -1389,10 +1393,12 @@ pub(super) fn run(options: Options) -> Result<(), String> {
     let mut first = None;
     loop {
         let read = std::time::Instant::now();
-        let env = reader
-            .read_next()
-            .map_err(|e| e.to_string())?
-            .ok_or("end of recording before requested cut")?;
+        let Some(env) = reader.read_next().map_err(|e| e.to_string())? else {
+            match run.options.end {
+                Some(_) => return Err("end of recording before requested cut".into()),
+                None => break,
+            }
+        };
         let seq = env.seq.0;
         run.report.first_seq.get_or_insert(seq);
         run.report.last_seq = Some(seq);
@@ -1426,6 +1432,7 @@ pub(super) fn run(options: Options) -> Result<(), String> {
                 .errors_by_channel
                 .entry(format!("{}:{}", error.origin, error.channel))
                 .or_default() += 1;
+            unreadable_declaration(seq, &error.channel, error)?;
         }
         let (origin, stream) = if let Record::Frame {
             origin, stream_id, ..
@@ -1465,11 +1472,15 @@ pub(super) fn run(options: Options) -> Result<(), String> {
                 serde_json::to_string(&run.report).map_err(|e| e.to_string())?
             );
         }
-        if seq == run.options.end {
+        if run.options.end == Some(seq) {
             break;
         }
     }
-    run.interrupt(run.options.end)?;
+    let end = run.report.last_seq.ok_or("a recording of no records")?;
+    if previous.is_some_and(|trained| trained >= end) {
+        return Err("checkpoint is not before the tape's end".into());
+    }
+    run.interrupt(end)?;
     if let Some(sampler) = &run.sampler {
         run.report.sample = serde_json::to_value(&sampler.census).map_err(|e| e.to_string())?;
     }
@@ -1510,7 +1521,7 @@ pub(super) fn run(options: Options) -> Result<(), String> {
     if let Some(rows) = run.rows {
         let started = std::time::Instant::now();
         let spent = rows.spent_ns();
-        let extent = rows.finish(run.options.end, prefix.clone().finalize().into())?;
+        let extent = rows.finish(end, prefix.clone().finalize().into())?;
         run.report.rows = Some((extent.segments, extent.rows));
         run.report.rows_ns = spent + started.elapsed().as_nanos();
     }
@@ -1548,5 +1559,21 @@ fn recall_census(history: &History) -> Result<serde_json::Value, String> {
         "unlocated_citations": c.unlocated_citations,
         "coded": c.coded,
         "coding_ns": ns(c.coding_ns)?,
+        "readings_read": c.readings_read,
+        "readings_found": c.readings_found,
     }))
+}
+/// A declaration this build cannot read stops the run, with its reason. Every label of its origin
+/// is priced on the venue's terms the declaration states, so a run past it would write nothing
+/// for that origin while appearing to run (`codec::superseded`: a recorded declaration reads
+/// through its recorder's row, or is refused here, by name).
+pub(super) fn unreadable_declaration(
+    cut: u64,
+    channel: &str,
+    error: &dyn std::fmt::Display,
+) -> Result<(), String> {
+    if channel == intake::DECLARATIONS {
+        return Err(format!("cut {cut}: a declaration this build cannot read: {error}"));
+    }
+    Ok(())
 }

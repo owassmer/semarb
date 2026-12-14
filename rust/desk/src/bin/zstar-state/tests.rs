@@ -109,13 +109,60 @@ fn options(root: &Path, reader: &Path, run: &str, offset: u64) -> Options {
         reads: Some(root.join(format!("{run}.reads"))),
         device: "flex".into(),
         through: (run == "train").then_some(offset + 1),
-        end: offset + 3,
+        end: Some(offset + 3),
         batch: 2,
         rates: latent::world::Rates::flat(0.00001),
         resume: None,
         rows: None,
         sample: None,
+        readings: None,
     }
+}
+/// A declaration this build cannot read stops the run at its cut, with its reason, and does not
+/// run on with no venue terms for its origin. The declaration is IBKR's as release 64fc5d55
+/// recorded it (codec's fixture, which this build refuses as it stands), the first record of a
+/// tape whose recorder no row of `rows/recorders.json` names, so it is read in this build's
+/// grammar.
+#[test]
+fn a_declaration_this_build_cannot_read_stops_the_run() -> Result<(), Box<dyn std::error::Error>> {
+    let reader = PathBuf::from(std::env::var("SEMARB_TEST_READER")?);
+    let root = std::env::temp_dir().join(format!("unreadable-{}", tape::clock::now().monotonic_ns));
+    fs::create_dir(&root)?;
+    let w = TapeWriter::open(&root.join("tape"), TapeConfig::unbounded())?;
+    let recorded = include_bytes!("../../../../codec/tests/fixtures/declarations/ibkr_64fc5d55.json");
+    w.append_batch_stamped(vec![(
+        Stamp {
+            wall_ns: 1,
+            monotonic_ns: 1,
+        },
+        Record::Frame {
+            stream_id: 1,
+            origin: "ibkr".into(),
+            channel: intake::DECLARATIONS.into(),
+            account: String::new(),
+            direction: Direction::In,
+            kind: 200,
+            payload: recorded.to_vec(),
+        },
+        StorageClass::Permanent,
+    )])?;
+    w.close("completed")?;
+    let mut write = options(&root, &reader, "rows", 0);
+    write.reads = None;
+    write.checkpoint = PathBuf::new();
+    write.rows = Some((root.join("set"), 1));
+    write.end = Some(0);
+    let Err(refused) = replay::run(write) else {
+        return Err("a run past a declaration it cannot read".into());
+    };
+    let stated: Vec<&str> = refused.splitn(4, ": ").take(3).collect();
+    assert_eq!(
+        stated,
+        ["cut 0", "a declaration this build cannot read", "ibkr/venue/terms"],
+        "{refused}"
+    );
+    fs::remove_dir_all(&root)?;
+    Ok(())
 }
 #[test]
 fn chronology_and_launcher() {
@@ -143,6 +190,29 @@ fn chronology_and_launcher() {
     assert!(args("2", "2").is_err());
     assert!(args("2", "1").is_err());
     assert!(args("2", "3").is_ok());
+    // Only a set of examples reads to the tape's end: a run that trains states its cuts.
+    assert!(args("2", "end").is_err());
+    let examples = |extra: &[&str]| {
+        let mut words: Vec<String> = [
+            "examples", "--tape", "p", "--reader", "r", "--report", "x", "--rows", "set",
+            "--score-through", "end",
+        ]
+        .map(String::from)
+        .to_vec();
+        words.extend(extra.iter().map(|w| String::from(*w)));
+        Options::parse(words.into_iter())
+    };
+    let parsed = examples(&["--readings", "kept"]).expect("examples to the tape's end, keeping readings");
+    assert_eq!(parsed.end, None);
+    assert_eq!(parsed.readings, Some(PathBuf::from("kept")));
+    // A run that trains changes its coder every step, so it keeps no readings.
+    let mut training: Vec<String> = [
+        "train", "--tape", "p", "--reader", "r", "--report", "x", "--checkpoint", "s",
+        "--train-through", "2", "--score-through", "3", "--readings", "kept",
+    ]
+    .map(String::from)
+    .to_vec();
+    assert!(Options::parse(training.drain(..)).is_err());
 }
 #[test]
 fn preflight_real_notices_never_updates_or_publishes() -> Result<(), Box<dyn std::error::Error>> {
@@ -152,7 +222,7 @@ fn preflight_real_notices_never_updates_or_publishes() -> Result<(), Box<dyn std
     let offset = recording(&root.join("tape"), true)?;
     let mut audit = options(&root, &reader, "audit", offset);
     audit.inspect = true;
-    audit.through = Some(audit.end);
+    audit.through = audit.end;
     audit.reads = None;
     replay::run(audit)?;
     let report: Value = serde_json::from_slice(&fs::read(root.join("audit.json"))?)?;
@@ -187,7 +257,7 @@ fn preflight_real_notices_never_updates_or_publishes() -> Result<(), Box<dyn std
     let missing_offset = recording(&uncompiled.join("tape"), false)?;
     let mut missing = options(&uncompiled, &reader, "missing", missing_offset);
     missing.inspect = true;
-    missing.through = Some(missing.end);
+    missing.through = missing.end;
     missing.reads = None;
     replay::run(missing)?;
     let missing_report: Value =
@@ -211,7 +281,7 @@ fn training_steps_on_observed_events_without_a_decision_comparison(
     fs::create_dir(&root)?;
     let offset = recording(&root.join("tape"), true)?;
     let mut learn = options(&root, &reader, "learn", offset);
-    learn.through = Some(learn.end);
+    learn.through = learn.end;
     learn.reads = None;
     replay::run(learn)?;
     let report: Value = serde_json::from_slice(&fs::read(root.join("learn.json"))?)?;
@@ -240,9 +310,9 @@ fn examples_writes_every_matured_label_as_a_row_a_step_takes(
     let offset = recording(&root.join("tape"), true)?;
     let mut audit = options(&root, &reader, "audit", offset);
     audit.inspect = true;
-    audit.through = Some(audit.end);
+    audit.through = audit.end;
     audit.reads = None;
-    let end = audit.end;
+    let end = audit.end.ok_or("an end cut")?;
     replay::run(audit)?;
     let audited: Value = serde_json::from_slice(&fs::read(root.join("audit.json"))?)?;
 
@@ -315,7 +385,7 @@ fn examples_writes_every_matured_label_as_a_row_a_step_takes(
     // checkpoint is bound to the recording as that replay's is: the same cut, the same digest
     // of the recording through it.
     let mut learn = options(&root, &reader, "learn", offset);
-    learn.through = Some(learn.end);
+    learn.through = learn.end;
     learn.reads = None;
     replay::run(learn)?;
     let learned: Value = serde_json::from_slice(&fs::read(root.join("learn.json"))?)?;
