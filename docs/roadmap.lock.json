@@ -1,7 +1,7 @@
 {
   "locked_document": "docs/ACCEPTANCE.md",
-  "frozen_from_commit": "owen-lock-2026-12-14-trading-inception",
-  "full_document_sha256": "7ca7877f2ed3b0e87cf926f6c6d6dbea49c87f62f91dce8043c225e437153b40",
+  "frozen_from_commit": "owen-lock-2026-12-14-d4-certified-on-declarations",
+  "full_document_sha256": "976f8275421fa26b0689dc18496d4b68ab075059e86c633b02f9de38700358df",
   "locked_sections": [
     {
       "id": "HEADER",
@@ -79,7 +79,7 @@
       "id": "D4",
       "section_marker": "### D4.",
       "title": "D4. 100%-Universe Settlement Validation, Empirical Wall Soundness & Immediate Semantic Repricing",
-      "body_sha256": "f1afcea55be2c36b271c714b82ba1ff2f1f36cc57fc4a2aea2fa8776387d800a"
+      "body_sha256": "304a657ba0afc690cacade423cfb79c3dffe5a519ac94b27a43f8a3bf603d34f"
     },
     {
       "id": "E1",
