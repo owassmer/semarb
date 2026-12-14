@@ -4,14 +4,16 @@
 //! The store reopened where the restarted publisher stands and continued by it is the store of a
 //! publisher that never stopped, and so is a store reopened after a crash tore its last record.
 //!
-//! The tape is the pinned prefix of the Ashburn operating tape (`intake/tests/snapshot.rs`): the
-//! start of its first run, catalog burst included, ending there as a crash would end it, and then
-//! its second run, then a third run's `Began`, as a recorder restarting writes it. One straight
-//! fold writes four stores, each a different stop: a stop at the end of the first run (the store
-//! holds the tape through it, as after every stop), a crash inside the second run with
-//! checkpoints only in the first, a crash inside the second run after a checkpoint within it, and
-//! a crash at the second run's last receipt with the fold level with the tape, its checkpoints
-//! written by a [`Checkpointer`] from its own replica as capture writes them.
+//! The tape is the start of the Ashburn operating tape's first two runs (`tests/common`): the
+//! first run, ending as a crash ends it, then the second, then a third run's `Began`, as a
+//! recorder restarting writes it. A straight fold writes stores as it goes, each a different stop:
+//! a stop at the end of the first run (the store holds the tape through it, as after every stop),
+//! a crash inside the second run with checkpoints only in the first, a crash inside the second run
+//! after a checkpoint within it, and a crash at the second run's last receipt with the fold level
+//! with the tape, its checkpoints written by a [`Checkpointer`] from its own replica as capture
+//! writes them. Each test folds the tape for the stores it reads, so the three run side by side.
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -19,46 +21,18 @@ use intake::bus::{Publisher, Replica, Step};
 use intake::ops::{restore, store_dir, Checkpointer, Counted, LedgerReader, MarketReader, Store};
 use intake::Fold;
 use tape::record::{Envelope, Record};
-use tape::store::TapeReader;
 
-const PREFIX: &str = "operating-20261213T0105Z-prefix";
-const RECORDS: usize = 17_600;
-/// The first run's receipts kept before the second run's.
-const FIRST_RUN: usize = 2_000;
+use common::FIRST_RUN;
+
 /// The build these stores are keyed by: any fixed value, since one build writes and reads them.
 const BUILD: [u8; 32] = [7; 32];
 
+/// The recorded receipts, then the next run's `Began`. A restart from a store resets what a run
+/// keeps for its connections there, as every run's start does.
 fn records() -> Vec<Envelope> {
-    let dir = evidence::root().join(PREFIX);
-    let mut names: Vec<String> = fs::read_dir(&dir)
-        .expect("the pinned operating-tape prefix is in the private store")
-        .map(|entry| entry.expect("a directory entry").file_name().into_string().expect("a UTF-8 name"))
-        .collect();
-    names.sort();
-    for name in &names {
-        let _ = evidence::read(&format!("{PREFIX}/{name}"));
-    }
-    let mut reader = TapeReader::open_with_rolling_limit(&dir, 0).expect("open the prefix");
-    let mut records = Vec::with_capacity(RECORDS);
-    while records.len() < RECORDS {
-        let Some(env) = reader.read_next().expect("read the prefix") else { break };
-        records.push(env);
-    }
-    assert_eq!(records.len(), RECORDS);
-    let second_run = records
-        .iter()
-        .skip(1)
-        .position(|env| matches!(env.record, Record::Began { .. }))
-        .map(|position| position + 1)
-        .expect("the prefix reaches the second run");
-    assert!(second_run > FIRST_RUN);
-    let mut kept = records[..FIRST_RUN].to_vec();
-    kept.extend_from_slice(&records[second_run..]);
-    // The tape goes on as it does when a recorder restarts: with the next run's `Began`. A
-    // restart from a store resets what a run keeps for its connections there, as every run's
-    // start does.
-    let last = kept[kept.len() - 1].clone();
-    kept.push(Envelope {
+    let mut records = common::records();
+    let last = records[records.len() - 1].clone();
+    records.push(Envelope {
         seq: tape::record::Seq(last.seq.0 + 1),
         stamp: last.stamp,
         record: Record::Began {
@@ -67,7 +41,7 @@ fn records() -> Vec<Envelope> {
             binary_sha256: BUILD,
         },
     });
-    kept
+    records
 }
 
 fn scratch(name: &str) -> PathBuf {
@@ -171,149 +145,194 @@ fn holds_the_straight_fold(tape: &Path, published: &[Step], chains: &[[u8; 32]],
     }
 }
 
-#[test]
-fn a_publisher_restarted_from_the_store_publishes_what_one_that_never_stopped_does() {
-    let records = records();
-    let total = records.len();
-    let stop = FIRST_RUN - 1;
-    let crash = FIRST_RUN + 300;
-    let in_run_checkpoint = FIRST_RUN + 100;
-    assert!(crash < total);
+/// A store a straight fold writes: under `tape`, through position `last`, with checkpoints at
+/// `checkpoints`; `follower` when its checkpoints are written as capture writes them, sealed by
+/// the store and written by a [`Checkpointer`] from its own replica.
+struct Stop {
+    tape: PathBuf,
+    last: usize,
+    checkpoints: Vec<usize>,
+    follower: bool,
+}
 
-    let full = scratch("full");
-    let stopped = scratch("stopped");
-    let crashed = scratch("crashed");
-    let crashed_after = scratch("crashed-after");
-    let mut stores = [
-        (Store::open(&stopped, &BUILD, true).expect("store"), stop, vec![800, 1_800]),
-        (Store::open(&crashed, &BUILD, true).expect("store"), crash, vec![800, 1_800]),
-        (Store::open(&crashed_after, &BUILD, true).expect("store"), crash, vec![800, in_run_checkpoint]),
-    ];
-    // The whole tape's store is kept as capture keeps it: the store seals each checkpoint, and a
-    // follower with its own replica, handed each step and the fold's carried state, writes it.
-    let mut follower_store = Store::open(&full, &BUILD, true).expect("store");
-    let mut checkpointer = Checkpointer::new(Replica::new(None), [0; 32]);
-    let follower_checkpoints = [800, FIRST_RUN + 50];
+/// What a straight fold of the tape published: each step, its chain and the fold's count after
+/// it, and the publisher's snapshot at the end.
+struct Straight {
+    steps: Vec<Step>,
+    chains: Vec<[u8; 32]>,
+    counts: Vec<Counted>,
+    end: Vec<u8>,
+}
 
+/// Fold `records` straight from the first, writing each of `stops`' stores as it goes.
+fn straight(records: &[Envelope], stops: &[Stop]) -> Straight {
+    let mut stores: Vec<(Store, Option<Checkpointer>)> = stops
+        .iter()
+        .map(|stop| {
+            let store = Store::open(&stop.tape, &BUILD, true).expect("store");
+            let checkpointer = stop.follower.then(|| Checkpointer::new(Replica::new(None), [0; 32]));
+            (store, checkpointer)
+        })
+        .collect();
     let mut publisher = Publisher::new(Fold::new());
-    let mut chains = Vec::with_capacity(total);
-    let mut published_steps = Vec::with_capacity(total);
-    let mut counts = Vec::with_capacity(total);
+    let total = records.len();
+    let (mut steps, mut chains, mut counts) = (Vec::with_capacity(total), Vec::with_capacity(total), Vec::with_capacity(total));
     for (position, env) in records.iter().enumerate() {
         let published = publisher.take(env).expect("fold and publish");
-        chains.push(published.chain);
-        let count = || Counted::of(publisher.fold().count(), &published.step.receipt);
-        for (store, last, checkpoints) in &mut stores {
-            if position <= *last {
-                store.append(&published, count()).expect("store the step");
-                if checkpoints.contains(&position) {
-                    store
-                        .checkpoint(&published.chain, &publisher.snapshot().expect("the fold holds its session"))
-                        .expect("checkpoint");
+        let count = Counted::of(publisher.fold().count(), &published.step.receipt);
+        // The snapshot at a checkpoint is encoded once, for every store that takes one there.
+        let mut snapshot = None;
+        for ((store, checkpointer), stop) in stores.iter_mut().zip(stops) {
+            if position > stop.last {
+                continue;
+            }
+            store.append(&published, count.clone()).expect("store the step");
+            if let Some(checkpointer) = checkpointer {
+                checkpointer.step(&published).expect("the follower applies the step");
+            }
+            if !stop.checkpoints.contains(&position) {
+                continue;
+            }
+            let own = snapshot.get_or_insert_with(|| publisher.snapshot().expect("the fold holds its session"));
+            match checkpointer {
+                Some(checkpointer) => {
+                    let mut carried = Vec::new();
+                    publisher.fold().carried(&mut carried).expect("the fold holds its session");
+                    let sealed = store.seal(&published.chain).expect("seal the checkpoint");
+                    checkpointer.checkpoint(sealed, &carried).expect("the follower's checkpoint");
+                    // Written from the follower's replica, it is the publisher's own snapshot.
+                    let file = fs::read(store_dir(&stop.tape, &BUILD).join(format!("checkpoint_{:020}.snap", env.seq.0)))
+                        .expect("the checkpoint is in the store");
+                    assert!(
+                        file.len() > own.len() && file[file.len() - own.len()..] == own[..],
+                        "the follower's checkpoint at {position} is not the publisher's snapshot"
+                    );
                 }
+                None => store.checkpoint(&published.chain, own).expect("checkpoint"),
             }
         }
-        if position + 1 < total {
-            follower_store.append(&published, count()).expect("store the step");
-            checkpointer.step(&published).expect("the follower applies the step");
-        }
-        if follower_checkpoints.contains(&position) {
-            let mut carried = Vec::new();
-            publisher.fold().carried(&mut carried).expect("the fold holds its session");
-            let sealed = follower_store.seal(&published.chain).expect("seal the checkpoint");
-            checkpointer.checkpoint(sealed, &carried).expect("the follower's checkpoint");
-            // Written from the follower's replica, it is the publisher's own snapshot.
-            let file = fs::read(store_dir(&full, &BUILD).join(format!("checkpoint_{:020}.snap", env.seq.0)))
-                .expect("the checkpoint is in the store");
-            let own = publisher.snapshot().expect("the fold holds its session");
-            assert!(
-                file.len() > own.len() && file[file.len() - own.len()..] == own[..],
-                "the follower's checkpoint at {position} is not the publisher's snapshot"
-            );
-        }
-        published_steps.push(published.step.clone());
-        counts.push(count());
+        steps.push(published.step.clone());
+        chains.push(published.chain);
+        counts.push(count);
     }
-    let straight_end = publisher.snapshot().expect("the fold holds its session");
-    for (store, _, _) in &mut stores {
+    for (store, _) in &mut stores {
         store.flush().expect("flush");
     }
-    follower_store.flush().expect("flush");
-    drop(stores);
-    drop(follower_store);
+    Straight { steps, chains, counts, end: publisher.snapshot().expect("the fold holds its session") }
+}
+
+/// Restart from `stop`'s store and fold what it does not cover: the restart begins at the
+/// checkpoint at `checkpoint_at`, applies stored receipts after it exactly when `applies_records`,
+/// publishes the straight chain and ends in the straight state. Then the store reopened where the
+/// restarted publisher stands, and continued by it, is the straight fold's store.
+fn restarts_into_the_straight_fold(records: &[Envelope], straight: &Straight, stop: &Stop, checkpoint_at: usize, applies_records: bool, name: &str) {
+    let restarted = restart(records, &straight.chains, &stop.tape);
+    assert_eq!(restarted.checkpoint, records[checkpoint_at].seq.0, "{name}: restarted from another checkpoint");
+    assert_eq!(restarted.applied > 0, applies_records, "{name}: applied {} stored receipts", restarted.applied);
+    assert_eq!(restarted.divergence, None, "{name}: the restarted chain differs");
+    assert!(restarted.end == straight.end, "{name}: the restarted publisher's state at the end differs");
+    let mut store = Store::open_at(&stop.tape, &BUILD, true, restarted.taken).expect("reopen the store");
+    assert_eq!(store.next(), restarted.taken, "{name}: the reopened store ends elsewhere");
+    for (published, count) in restarted.published {
+        store.append(&published, count).expect("continue the store");
+    }
+    store.flush().expect("flush");
+    drop(store);
+    holds_the_straight_fold(&stop.tape, &straight.steps, &straight.chains, name);
+}
+
+#[test]
+fn a_store_stopped_in_the_first_run_restarts_into_the_straight_fold() {
+    let records = records();
+    let stops = [
+        // A stop at the first run's end: the tape goes on with the second run.
+        Stop { tape: scratch("stopped"), last: FIRST_RUN - 1, checkpoints: vec![500, 1_200], follower: false },
+        // A crash inside the second run, checkpointed only in the first: the second run is decoded
+        // again from its start, so the store is cut inside a segment.
+        Stop { tape: scratch("crashed"), last: FIRST_RUN + 300, checkpoints: vec![500, 1_200], follower: false },
+    ];
+    let folded = straight(&records, &stops);
+    restarts_into_the_straight_fold(&records, &folded, &stops[0], 1_200, true, "a stop at the first run's end");
+    restarts_into_the_straight_fold(&records, &folded, &stops[1], 1_200, true, "a crash in the second run, checkpointed only in the first");
+    assert!(
+        store_dir(&stops[1].tape, &BUILD).join("superseded").is_dir(),
+        "the crashed store was cut without setting anything aside"
+    );
+    for stop in stops {
+        let _ = fs::remove_dir_all(stop.tape);
+    }
+}
+
+#[test]
+fn a_store_stopped_in_the_second_run_restarts_into_the_straight_fold() {
+    let records = records();
+    let total = records.len();
+    let stops = [
+        // A crash inside the second run after a checkpoint within it: decoded from the checkpoint.
+        Stop { tape: scratch("crashed-after"), last: FIRST_RUN + 300, checkpoints: vec![500, FIRST_RUN + 100], follower: false },
+        // A crash at the second run's last receipt with the fold level with the tape, its
+        // checkpoints written as capture writes them.
+        Stop { tape: scratch("follower"), last: total - 2, checkpoints: vec![500, FIRST_RUN + 50], follower: true },
+    ];
+    let folded = straight(&records, &stops);
     // Only the newest checkpoint is kept.
-    let kept: Vec<String> = fs::read_dir(store_dir(&full, &BUILD))
+    let kept: Vec<String> = fs::read_dir(store_dir(&stops[1].tape, &BUILD))
         .expect("store dir")
         .map(|entry| entry.expect("entry").file_name().into_string().expect("a name"))
         .filter(|name| name.split_once('_').is_some_and(|(kind, _)| kind == "checkpoint"))
         .collect();
     assert_eq!(kept, vec![format!("checkpoint_{:020}.snap", records[FIRST_RUN + 50].seq.0)]);
-    holds_the_straight_fold(&full, &published_steps[..total - 1], &chains, "the follower's store");
-
-    for (name, tape, checkpoint_at, applies_records) in [
-        ("a stop at the first run's end", &stopped, 1_800, true),
-        ("a crash in the second run, checkpointed only in the first", &crashed, 1_800, true),
-        ("a crash in the second run after a checkpoint within it", &crashed_after, in_run_checkpoint, false),
-        ("a crash with the fold level, kept by a follower", &full, FIRST_RUN + 50, true),
-    ] {
-        let restarted = restart(&records, &chains, tape);
-        assert_eq!(restarted.checkpoint, records[checkpoint_at].seq.0, "{name}: restarted from another checkpoint");
-        assert_eq!(restarted.applied > 0, applies_records, "{name}: applied {} stored receipts", restarted.applied);
-        assert_eq!(restarted.divergence, None, "{name}: the restarted chain differs");
-        assert!(restarted.end == straight_end, "{name}: the restarted publisher's state at the end differs");
-
-        // The store reopened where the restarted publisher stands, and continued by it, is the
-        // store of a publisher that never stopped. Records past that point go aside.
-        let mut store = Store::open_at(tape, &BUILD, true, restarted.taken).expect("reopen the store");
-        assert_eq!(store.next(), restarted.taken, "{name}: the reopened store ends elsewhere");
-        for (published, count) in restarted.published {
-            store.append(&published, count).expect("continue the store");
-        }
-        store.flush().expect("flush");
-        drop(store);
-        holds_the_straight_fold(tape, &published_steps, &chains, name);
+    restarts_into_the_straight_fold(&records, &folded, &stops[0], FIRST_RUN + 100, false, "a crash in the second run after a checkpoint within it");
+    restarts_into_the_straight_fold(&records, &folded, &stops[1], FIRST_RUN + 50, true, "a crash with the fold level, kept by a follower");
+    for stop in stops {
+        let _ = fs::remove_dir_all(stop.tape);
     }
-    // The crash checkpointed only in the first run restarts at the second run's start, inside a
-    // segment: the records after it went aside and the segment was rewritten without them.
-    assert!(
-        store_dir(&crashed, &BUILD).join("superseded").is_dir(),
-        "the crashed store was cut without setting anything aside"
-    );
+}
+
+#[test]
+fn a_torn_store_is_repaired_and_one_in_other_forms_or_corrupted_is_refused() {
+    let records = records();
+    let total = records.len();
+    let stops = [Stop { tape: scratch("whole"), last: total - 1, checkpoints: vec![500], follower: false }];
+    let folded = straight(&records, &stops);
+    let tape = &stops[0].tape;
+    let dir = store_dir(tape, &BUILD);
+    let ledger_segments = || -> Vec<PathBuf> {
+        let mut found: Vec<PathBuf> = fs::read_dir(&dir)
+            .expect("store dir")
+            .map(|entry| entry.expect("entry").path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|f| f.to_str())
+                    .and_then(|f| f.split_once('_'))
+                    .is_some_and(|(stream, _)| stream == "ledger")
+            })
+            .collect();
+        found.sort();
+        found
+    };
 
     // A crash that tears the store's last record: the store reopens at its last whole record,
     // and a publisher continuing from there leaves the straight fold's store.
-    let dir = store_dir(&stopped, &BUILD);
-    let last_segment = fs::read_dir(&dir)
-        .expect("store dir")
-        .map(|entry| entry.expect("entry").path())
-        .filter(|path| {
-            path.file_name()
-                .and_then(|f| f.to_str())
-                .and_then(|f| f.split_once('_'))
-                .is_some_and(|(stream, _)| stream == "ledger")
-        })
-        .max()
-        .expect("a ledger segment");
+    let last_segment = ledger_segments().pop().expect("a ledger segment");
     let bytes = fs::read(&last_segment).expect("segment");
     fs::write(&last_segment, &bytes[..bytes.len() * 2 / 3]).expect("tear the segment");
-    let mut store = Store::open(&stopped, &BUILD, true).expect("reopen a torn store");
+    let mut store = Store::open(tape, &BUILD, true).expect("reopen a torn store");
     let torn_at = store.next();
     let position = records
         .iter()
         .position(|env| env.seq.0 == torn_at)
         .expect("the torn store ends at a record");
-    assert!(position < total, "the torn store holds every record");
-    for ((step, chain), count) in published_steps.iter().zip(&chains).zip(&counts).skip(position) {
+    for ((step, chain), count) in folded.steps.iter().zip(&folded.chains).zip(&folded.counts).skip(position) {
         let published = intake::bus::Published { step: step.clone(), chain: *chain };
         store.append(&published, count.clone()).expect("continue the repaired store");
     }
     store.flush().expect("flush");
     drop(store);
-    holds_the_straight_fold(&stopped, &published_steps, &chains, "the store repaired after a torn record");
+    holds_the_straight_fold(tape, &folded.steps, &folded.chains, "the store repaired after a torn record");
 
     // A store written in forms this build does not read is refused, with the type named: here
     // a build whose Op had a variant this one lacks.
-    let dir = store_dir(&full, &BUILD);
     let stated = intake::ops::stored_forms(&dir).expect("read the forms").expect("the store states its forms");
     assert!(stated == intake::ops::forms(), "the store's forms are not this build's");
     let op = std::any::type_name::<view::Op>();
@@ -337,17 +356,7 @@ fn a_publisher_restarted_from_the_store_publishes_what_one_that_never_stopped_do
     fs::write(dir.join("forms"), &bytes).expect("restore the forms");
 
     // A byte changed in a ledger segment stops the reader there, and says why.
-    let segment = fs::read_dir(&dir)
-        .expect("store dir")
-        .map(|entry| entry.expect("entry").path())
-        .filter(|path| {
-            path.file_name()
-                .and_then(|f| f.to_str())
-                .and_then(|f| f.split_once('_'))
-                .is_some_and(|(stream, _)| stream == "ledger")
-        })
-        .min()
-        .expect("a ledger segment");
+    let segment = ledger_segments().into_iter().next().expect("a ledger segment");
     let mut bytes = fs::read(&segment).expect("segment");
     let middle = bytes.len() / 2;
     bytes[middle] ^= 0x40;
@@ -362,8 +371,7 @@ fn a_publisher_restarted_from_the_store_publishes_what_one_that_never_stopped_do
         }
     };
     assert!(stopped_early && read < total, "a corrupted segment was read through ({read} records)");
-
-    for dir in [full, stopped, crashed, crashed_after] {
-        let _ = fs::remove_dir_all(dir);
+    for stop in stops {
+        let _ = fs::remove_dir_all(stop.tape);
     }
 }

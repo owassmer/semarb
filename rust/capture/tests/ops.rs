@@ -18,13 +18,16 @@ use intake::bus::Publisher;
 use intake::ops::{store_dir, LedgerReader};
 use intake::Fold;
 use tape::clock;
-use tape::record::Record;
+use tape::record::{Record, Seq};
 use tape::retention::StorageClass;
 use tape::store::{TapeConfig, TapeReader, TapeWriter};
 
 const PREFIX: &str = "operating-20261213T0105Z-prefix";
-/// The first run's receipts recorded before the second run's.
-const FIRST_RUN: usize = 2_000;
+/// The first run's receipts recorded before the second run's, and the second run's: the start of
+/// each run as recorded, which holds every kind of receipt the prefix does at a tenth of the
+/// folding (the selection intake's controls read, `intake/tests/common`).
+const FIRST_RUN: usize = 1_500;
+const SECOND_RUN: usize = 700;
 const BUILD: [u8; 32] = [9; 32];
 
 fn scratch(name: &str) -> PathBuf {
@@ -34,7 +37,7 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 /// The recorded receipts: the start of the prefix's first run, which ends there as a crash
-/// would, then its second run to the prefix's end.
+/// would, then the start of its second.
 fn recorded() -> Vec<Record> {
     let dir = evidence::root().join(PREFIX);
     let mut names: Vec<String> = fs::read_dir(&dir)
@@ -46,20 +49,19 @@ fn recorded() -> Vec<Record> {
         let _ = evidence::read(&format!("{PREFIX}/{name}"));
     }
     let mut reader = TapeReader::open_with_rolling_limit(&dir, 0).expect("open the prefix");
-    let mut records = Vec::new();
-    while let Some(env) = reader.read_next().expect("read the prefix") {
-        records.push(env.record);
+    let mut records = Vec::with_capacity(FIRST_RUN + SECOND_RUN);
+    let mut second = false;
+    while records.len() < FIRST_RUN + SECOND_RUN {
+        let Some(env) = reader.read_next().expect("read the prefix") else { break };
+        if matches!(env.record, Record::Began { .. }) && !records.is_empty() {
+            second = true;
+        }
+        if second || records.len() < FIRST_RUN {
+            records.push(env.record);
+        }
     }
-    let second_run = records
-        .iter()
-        .skip(1)
-        .position(|record| matches!(record, Record::Began { .. }))
-        .map(|position| position + 1)
-        .expect("the prefix reaches the second run");
-    assert!(second_run > FIRST_RUN);
-    let mut kept: Vec<Record> = records[..FIRST_RUN].to_vec();
-    kept.extend(records.drain(second_run..));
-    kept
+    assert!(second && records.len() == FIRST_RUN + SECOND_RUN, "the prefix's runs are shorter than the control reads");
+    records
 }
 
 /// A tape holding the recorded receipts, as a recorder that stopped left it.
@@ -74,7 +76,7 @@ fn seeded(dir: &Path) {
 fn ops() -> Ops {
     Ops {
         build: BUILD,
-        checkpoint_every: NonZeroU64::new(700).expect("nonzero"),
+        checkpoint_every: NonZeroU64::new(500).expect("nonzero"),
     }
 }
 
@@ -110,24 +112,44 @@ fn run(dir: &Path, run_id: u64, during: impl FnOnce(&applier::Ledger)) -> Option
     restart
 }
 
-/// A fold of the whole tape from its first record, as an offline reader makes one: its chain
-/// after each receipt, and its snapshot at the end.
-fn cold(dir: &Path) -> (Vec<(u64, [u8; 32])>, Vec<u8>) {
-    let mut reader = TapeReader::open(dir).expect("open the tape");
-    let mut publisher = Publisher::new(Fold::with_blob_store(reader.blob_store()));
-    let mut chains = Vec::new();
-    while let Some(env) = reader.read_next().expect("read the tape") {
-        let published = publisher.take(&env).expect("fold");
-        chains.push((env.seq.0, published.chain));
-    }
-    (chains, publisher.snapshot().expect("the fold holds its session"))
+/// A fold of a tape from its first record, as an offline reader makes one, carried forward as the
+/// tape grows: its chain after each receipt.
+struct Cold {
+    publisher: Publisher,
+    chains: Vec<(u64, [u8; 32])>,
 }
 
-/// The store under `dir` holds a step for every receipt of the tape, with the chain the cold fold
-/// has there, and its one checkpoint is at the tape's last receipt and is the cold fold's
-/// snapshot.
-fn holds_the_cold_fold(dir: &Path, name: &str) {
-    let (chains, snapshot) = cold(dir);
+impl Cold {
+    fn new(dir: &Path) -> Cold {
+        let blobs = TapeReader::open(dir).expect("open the tape").blob_store();
+        Cold { publisher: Publisher::new(Fold::with_blob_store(blobs)), chains: Vec::new() }
+    }
+
+    /// This fold as it stood, carried on over the tape at `dir`, whose receipts before it are the
+    /// ones it folded.
+    fn resumed(dir: &Path, snapshot: &[u8], chains: Vec<(u64, [u8; 32])>) -> Cold {
+        let blobs = TapeReader::open(dir).expect("open the tape").blob_store();
+        Cold { publisher: Publisher::resume(snapshot, Some(blobs)).expect("the cold fold's snapshot"), chains }
+    }
+
+    /// Fold the receipts of the tape at `dir` this fold does not hold yet, through `through` when
+    /// it is given.
+    fn catch_up(&mut self, dir: &Path, through: Option<u64>) {
+        let mut reader = TapeReader::open_at(dir, Seq(self.publisher.taken())).expect("open the tape");
+        while through.is_none_or(|through| self.publisher.taken() <= through) {
+            let Some(env) = reader.read_next().expect("read the tape") else { break };
+            let published = self.publisher.take(&env).expect("fold");
+            self.chains.push((env.seq.0, published.chain));
+        }
+    }
+}
+
+/// The store under `dir` holds a step for every receipt the cold fold of its tape folded, with the
+/// chain the cold fold has there, and its one checkpoint is at the tape's last receipt and is the
+/// cold fold's snapshot.
+fn holds_the_cold_fold(dir: &Path, cold: &Cold, name: &str) {
+    let chains = &cold.chains;
+    let snapshot = cold.publisher.snapshot().expect("the fold holds its session");
     let store = store_dir(dir, &BUILD);
     let mut ledger = LedgerReader::open(&store).expect("ledger");
     let mut stored = Vec::new();
@@ -136,7 +158,7 @@ fn holds_the_cold_fold(dir: &Path, name: &str) {
     }
     assert_eq!(ledger.ended(), None, "{name}: the ledger stream stopped early");
     assert_eq!(stored.len(), chains.len(), "{name}: the store holds {} of {} receipts", stored.len(), chains.len());
-    for (held, folded) in stored.iter().zip(&chains) {
+    for (held, folded) in stored.iter().zip(chains) {
         assert_eq!(held, folded, "{name}: the stored chain at {} is not the cold fold's", folded.0);
     }
     let last = match chains.last() {
@@ -150,6 +172,16 @@ fn holds_the_cold_fold(dir: &Path, name: &str) {
         file.len() > snapshot.len() && file[file.len() - snapshot.len()..] == snapshot[..],
         "{name}: the last checkpoint is not the cold fold's snapshot"
     );
+}
+
+/// The last receipt of the tape at `dir`.
+fn last_receipt(dir: &Path) -> u64 {
+    let mut reader = TapeReader::open(dir).expect("open the tape");
+    let mut last = None;
+    while let Some(env) = reader.read_next().expect("read the tape") {
+        last = Some(env.seq.0);
+    }
+    last.expect("a tape with receipts")
 }
 
 /// The receipts of the store's checkpoints.
@@ -203,7 +235,13 @@ fn captures_fold_restarts_from_its_ops_store_after_a_stop_and_after_a_crash() {
         copy_dir(&tape, &crashed);
     });
     assert_eq!(first, None, "a fold with no store to restart from");
-    holds_the_cold_fold(&tape, "the first run");
+    // One cold fold serves the three runs: through what the crash left, where it is kept, then on.
+    let crash_end = last_receipt(&crashed);
+    let mut cold = Cold::new(&tape);
+    cold.catch_up(&tape, Some(crash_end));
+    let at_crash = (cold.publisher.snapshot().expect("the fold holds its session"), cold.chains.clone());
+    cold.catch_up(&tape, None);
+    holds_the_cold_fold(&tape, &cold, "the first run");
 
     // Stopped cleanly, the next run starts at the checkpoint at the first run's end and reads
     // nothing of the tape before its own records.
@@ -214,7 +252,8 @@ fn captures_fold_restarts_from_its_ops_store_after_a_stop_and_after_a_crash() {
         Some(Restart { checkpoint: stopped_at, applied: 0, next: stopped_at + 1 }),
         "the run after a stop"
     );
-    holds_the_cold_fold(&tape, "the run after a stop");
+    cold.catch_up(&tape, None);
+    holds_the_cold_fold(&tape, &cold, "the run after a stop");
 
     // After the crash, the next run starts at the checkpoint the crash left, inside the run, and
     // reads the tape from after it: the store past it went aside.
@@ -222,7 +261,10 @@ fn captures_fold_restarts_from_its_ops_store_after_a_stop_and_after_a_crash() {
     let third = run(&crashed, 3, |_| {});
     let restart = third.expect("the run after a crash restarts from the store");
     assert_eq!(restart.checkpoint, crash_checkpoint, "the run after a crash");
-    holds_the_cold_fold(&crashed, "the run after a crash");
+    let (snapshot, chains) = at_crash;
+    let mut crash_cold = Cold::resumed(&crashed, &snapshot, chains);
+    crash_cold.catch_up(&crashed, None);
+    holds_the_cold_fold(&crashed, &crash_cold, "the run after a crash");
 
     let _ = fs::remove_dir_all(&tape);
     let _ = fs::remove_dir_all(&crashed);
