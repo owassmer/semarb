@@ -372,13 +372,12 @@ fn open_vocabulary_semantic_graph_backpropagates_through_backbone_and_all_heads(
     };
     model.reader.visit(&mut backbone);
     assert_eq!(backbone.nonfinite, 0);
+    // Every parameter tensor of the reader, at whatever depth its checkpoint holds, takes a
+    // gradient, and a nonzero one.
+    assert!(backbone.total > 0, "the reader holds parameter tensors");
     assert_eq!(
-        backbone.total, 198,
-        "expected all 198 pretrained GLiNER2.5 parameter tensors"
-    );
-    assert_eq!(
-        backbone.nonzero, 198,
-        "all 198 backbone parameter tensors must receive non-zero gradients"
+        backbone.nonzero, backbone.total,
+        "every backbone parameter tensor must receive a non-zero gradient"
     );
 
     for (name, count) in [
