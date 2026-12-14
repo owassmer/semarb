@@ -422,7 +422,8 @@ fn restored(
         ));
     }
     let replica = Replica::of(publisher.folded().clone(), Some(blobs.clone()), publisher.taken());
-    let checkpointer = Checkpointer::new(replica, publisher.chain());
+    let checkpointer = Checkpointer::new(replica, publisher.chain())
+        .map_err(|err| format!("spawn the ops store's market lane: {err}"))?;
     Ok((publisher, store, checkpointer, restart))
 }
 

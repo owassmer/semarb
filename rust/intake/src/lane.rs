@@ -9,6 +9,7 @@
 //! read: it reads the market the fold would have held there, exactly.
 use std::sync::{Condvar, Mutex, MutexGuard};
 
+use view::encoding::Encoded;
 use view::{Folded, Lane, Market, Transition, View};
 
 /// The lane's market and how far it has applied, shared by the thread that applies it and the
@@ -74,6 +75,23 @@ impl MarketLane {
         let answer = read(folded);
         std::mem::swap(&mut folded.market, &mut held.lane.market);
         answer
+    }
+
+    /// The lane's market as it is once the lane has applied every step before `through`,
+    /// encoded: the market half of a snapshot there. The lane applies nothing while it encodes.
+    /// A lane that ended short of `through` holds another market than that, and says how far it
+    /// got instead.
+    pub fn encode_through(&self, through: u64) -> Result<Vec<u8>, u64> {
+        let mut held = self.lock();
+        while held.next < through && !held.ended {
+            held = self.applied.wait(held).expect("market lane poisoned");
+        }
+        if held.next != through {
+            return Err(held.next);
+        }
+        let mut out = Vec::new();
+        held.lane.market.encode(&mut out);
+        Ok(out)
     }
 
     /// The lane's market, for a fold that takes it back; the lane is left holding none.

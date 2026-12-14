@@ -152,7 +152,7 @@ fn straight(records: &[Envelope], stops: &[Stop]) -> Straight {
         .iter()
         .map(|stop| {
             let store = Store::open(&stop.tape, &BUILD, true).expect("store");
-            let checkpointer = stop.follower.then(|| Checkpointer::new(Replica::new(None), [0; 32]));
+            let checkpointer = stop.follower.then(|| Checkpointer::new(Replica::new(None), [0; 32]).expect("the checkpoints' market lane"));
             (store, checkpointer)
         })
         .collect();

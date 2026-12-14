@@ -1044,10 +1044,20 @@ pub fn forms() -> Forms {
 }
 
 pub fn snapshot_of(taken: u64, chain: &[u8; 32], folded: &Folded, carried: &[u8]) -> Vec<u8> {
+    let mut market = Vec::new();
+    folded.market.encode(&mut market);
+    snapshot_with(taken, chain, &folded.view, &market, carried)
+}
+
+/// [`snapshot_of`] from its parts: `market` is the fold's market as [`Encoded::encode`] writes
+/// it. A fold's state encodes as its view and then its market, so the bytes are the same, and
+/// the market can be encoded where it is held and the view where it is.
+pub fn snapshot_with(taken: u64, chain: &[u8; 32], view: &View, market: &[u8], carried: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     taken.encode(&mut out);
     chain.encode(&mut out);
-    folded.encode(&mut out);
+    view.encode(&mut out);
+    out.extend_from_slice(market);
     out.extend_from_slice(carried);
     out
 }
@@ -1126,6 +1136,32 @@ impl Replica {
 
     pub fn market(&self) -> &view::Market {
         &self.folded.market
+    }
+
+    /// The replica's market, taken out: the replica goes on with each step's ledger halves (its
+    /// market is [`view::Market::apart`], which takes no op), and the market goes to a lane that
+    /// applies the market halves.
+    pub fn take_market(&mut self) -> view::Market {
+        std::mem::replace(&mut self.folded.market, view::Market::apart())
+    }
+
+    /// Apply the next step to the state alone: [`Self::apply`] without the fold's outcome, for a
+    /// follower that holds the state and reads nothing else of a step (a checkpoints' replica).
+    pub fn advance(&mut self, step: &Step) -> Result<(), Diverged> {
+        let Transition { cut, stamp, ops } = &step.transition;
+        if *cut < self.next {
+            return Err(Diverged::OutOfOrder {
+                held: self.next,
+                given: *cut,
+            });
+        }
+        for op in ops {
+            if let Err(reason) = apply_recorded(&mut self.folded, *cut, *stamp, op, self.blobs.as_ref()) {
+                return Err(Diverged::Source { cut: *cut, reason });
+            }
+        }
+        self.next = *cut + 1;
+        Ok(())
     }
 
     /// Apply the next step. What the publisher's fold returned for the receipt comes back, so a

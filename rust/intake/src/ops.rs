@@ -62,6 +62,8 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Arc};
+use std::thread;
 
 use tape::blob::BlobStore;
 use tape::record::MAX_ENVELOPE_BYTES;
@@ -71,7 +73,8 @@ use tape::store::{DEFAULT_ROLLING_SEGMENT_BYTES, DEFAULT_SEGMENT_BYTES};
 use view::encoding::{decode_all, Encoded, Forms, Input, Malformed};
 use view::Op;
 
-use crate::bus::{snapshot_of, Applied, Diverged, Publisher, Published, Receipt, Replica, Step};
+use crate::bus::{snapshot_with, Applied, Diverged, Publisher, Published, Receipt, Replica, Step};
+use crate::lane::MarketLane;
 use crate::fold::{ChannelStats, Count};
 
 /// The directory of a tape's stores, one per build.
@@ -910,17 +913,43 @@ impl Sealed {
 /// the fold's carried state at the same receipt ([`crate::Fold::carried_with`]). The store's
 /// writer seals; this encodes the view, nearly all of a checkpoint, so neither the publisher nor
 /// the store waits for it.
+///
+/// The replica is split as the publisher's state is: this follower applies each step's ledger
+/// halves, and a lane of its own applies the market halves on a thread of its own. A replica
+/// that applied both on one thread, and encoded the whole state there too, fell behind a fold
+/// that applies no book, and the steps waiting for it held the memory. A checkpoint holds the
+/// lane only while the market encodes; the view encodes beside the lane as it goes on.
 pub struct Checkpointer {
+    /// The publisher's state but its market.
     replica: Replica,
+    /// The replica's market.
+    lane: Arc<MarketLane>,
+    /// The steps for the lane's thread, and the thread.
+    market: Option<(mpsc::Sender<Arc<Published>>, thread::JoinHandle<()>)>,
     /// The publisher's chain through the last step applied.
     chain: [u8; 32],
 }
 
 impl Checkpointer {
     /// Follow a publisher whose state is `replica`'s and whose chain through the last receipt
-    /// `replica` holds is `chain`.
-    pub fn new(replica: Replica, chain: [u8; 32]) -> Checkpointer {
-        Checkpointer { replica, chain }
+    /// `replica` holds is `chain`. The replica's market goes to a lane with a thread of its own.
+    pub fn new(mut replica: Replica, chain: [u8; 32]) -> io::Result<Checkpointer> {
+        let market = replica.take_market();
+        let lane = Arc::new(MarketLane::new(market, replica.view(), replica.next()));
+        let (steps, taken) = mpsc::channel::<Arc<Published>>();
+        let applying = Arc::clone(&lane);
+        let thread = thread::Builder::new().name("ops-market".to_owned()).spawn(move || {
+            for published in taken {
+                applying.apply(&published.step.transition);
+            }
+            applying.end();
+        })?;
+        Ok(Checkpointer {
+            replica,
+            lane,
+            market: Some((steps, thread)),
+            chain,
+        })
     }
 
     /// One past the last step applied.
@@ -928,12 +957,18 @@ impl Checkpointer {
         self.replica.next()
     }
 
-    /// Apply the next published step.
-    pub fn step(&mut self, published: &Published) -> Result<(), String> {
+    /// Apply the next published step: its ledger halves here, its market halves on the lane's
+    /// thread.
+    pub fn step(&mut self, published: &Arc<Published>) -> Result<(), String> {
         let cut = published.step.transition.cut;
         self.replica
-            .apply(&published.step)
+            .advance(&published.step)
             .map_err(|diverged| format!("the checkpoints' replica at {cut}: {diverged:?}"))?;
+        if let Some((steps, _)) = &self.market {
+            steps
+                .send(Arc::clone(published))
+                .map_err(|_| format!("the checkpoints' market lane stopped before {cut}"))?;
+        }
         self.chain = published.chain;
         Ok(())
     }
@@ -951,8 +986,23 @@ impl Checkpointer {
         if sealed.mark.chain != self.chain {
             return Err(format!("a checkpoint at {cut} sealed on another chain than the replica's"));
         }
-        let snapshot = snapshot_of(cut + 1, &self.chain, self.replica.folded(), carried);
+        let market = self.lane.encode_through(cut + 1).map_err(|next| {
+            format!("a checkpoint at {cut} where the replica's market lane holds the steps before {next}")
+        })?;
+        let snapshot = snapshot_with(cut + 1, &self.chain, self.replica.view(), &market, carried);
         sealed.write(&snapshot).map_err(|err| format!("checkpoint at {cut}: {err}"))
+    }
+}
+
+/// The lane's thread ends with the steps for it, after the last one sent.
+impl Drop for Checkpointer {
+    fn drop(&mut self) {
+        if let Some((steps, thread)) = self.market.take() {
+            drop(steps);
+            // A lane thread that panicked has poisoned the lane, and the checkpoint that read it
+            // has said so.
+            let _ = thread.join();
+        }
     }
 }
 
