@@ -1,22 +1,26 @@
 //! Capture's fold keeps its ops store and restarts from it. On a tape of recorded receipts (the
 //! pinned prefix of the Ashburn operating tape, as `intake/tests/ops.rs` reads it), a capture fold
-//! with an ops store stores every step it publishes and writes checkpoints from its follower; a
-//! fold started again on the same tape begins at the newest checkpoint and reads only what the
-//! store does not hold. Each time, the store holds the steps and chains of a fold that reads the
-//! whole tape from its first record and never stops, and its last checkpoint is that fold's own
-//! snapshot, byte for byte. That holds after a clean stop and after a crash, taken here as a copy
-//! of the tape's directory made while capture runs, after a checkpoint inside the run.
+//! with an ops store stores every step it publishes and a carried checkpoint every 100 receipts
+//! and at its stop, and writes no full checkpoint; the checkpointer builds those from the store
+//! alone ([`intake::ops::advance`]), here where a timer beside capture runs it, inside the run
+//! while the store is written and after the run stops. A fold started again on the same tape
+//! begins at the newest checkpoint and reads only what the store does not hold. Each time, the
+//! store holds the steps and chains of a fold that reads the whole tape from its first record and
+//! never stops, and the checkpoint built at its end is that fold's own snapshot, byte for byte.
+//! That holds after a clean stop and after a crash, taken here as a copy of the tape's directory
+//! made while capture runs, after a checkpoint built inside the run.
 use std::fs;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use capture::applier::{self, Ops, Restart, Spacing, Stored};
+use capture::applier::{self, Ops, Restart, Stored};
 use capture::latency::LatencyRegistry;
 use capture::StopSignal;
 use intake::bus::Publisher;
-use intake::ops::{store_dir, LedgerReader};
+use intake::ops::{advance, store_dir, Advanced, Keep, LedgerReader};
 use intake::Fold;
+use tape::blob::BlobStore;
 use tape::clock;
 use tape::record::{Record, Seq};
 use tape::retention::StorageClass;
@@ -76,11 +80,16 @@ fn seeded(dir: &Path) {
 fn ops() -> Ops {
     Ops {
         build: BUILD,
-        spacing: Spacing {
-            checkpoint_every: NonZeroU64::new(500).expect("nonzero"),
-            carry_every: Some(NonZeroU64::new(100).expect("nonzero")),
-        },
+        carry_every: NonZeroU64::new(100).expect("nonzero"),
     }
+}
+
+/// The checkpointer, run on the store of the tape at `dir` as a timer beside capture runs it: a
+/// full checkpoint at the newest carried one, once that is `every` receipts past the newest full
+/// one.
+fn checkpointer(dir: &Path, every: NonZeroU64) -> Vec<Advanced> {
+    advance(&store_dir(dir, &BUILD), Some(BlobStore::for_tape_dir(dir)), every, Keep::Newest)
+        .expect("the checkpointer builds from the store")
 }
 
 /// One run of capture's fold with its store on the tape in `dir`: started as capture starts it
@@ -148,8 +157,9 @@ impl Cold {
 }
 
 /// The store under `dir` holds a step for every receipt the cold fold of its tape folded, with the
-/// chain the cold fold has there, and its one checkpoint is at the tape's last receipt and is the
-/// cold fold's snapshot.
+/// chain the cold fold has there; and the checkpointer, run after the stop, builds the store's one
+/// checkpoint at the tape's last receipt, where the stop took a carried one, and it is the cold
+/// fold's snapshot.
 fn holds_the_cold_fold(dir: &Path, cold: &Cold, name: &str) {
     let chains = &cold.chains;
     let snapshot = cold.publisher.snapshot().expect("the fold holds its session");
@@ -168,6 +178,8 @@ fn holds_the_cold_fold(dir: &Path, cold: &Cold, name: &str) {
         Some((cut, _)) => *cut,
         None => panic!("{name}: an empty tape"),
     };
+    let built = checkpointer(dir, NonZeroU64::MIN);
+    assert_eq!(built.last().map(|advanced| advanced.cut), Some(last), "{name}: the checkpointer built {built:?}");
     let checkpoints = checkpoints(dir);
     assert_eq!(checkpoints, vec![last], "{name}: the store's checkpoints");
     let file = fs::read(store.join(format!("checkpoint_{last:020}.snap"))).expect("the last checkpoint");
@@ -223,18 +235,19 @@ fn captures_fold_restarts_from_its_ops_store_after_a_stop_and_after_a_crash() {
     seeded(&tape);
 
     // The first run folds the whole recording and keeps the store from its start. While it runs,
-    // once a checkpoint inside the run is on disk, the tape's directory is copied: what a crash
-    // at that moment leaves.
+    // the checkpointer builds a checkpoint inside the run from the store, and then the tape's
+    // directory is copied: what a crash at that moment leaves.
     let first = run(&tape, 1, |ledger| {
-        // The store has every step the fold has taken and is writing no checkpoint: what is on
-        // disk is a checkpoint inside the run and the steps after it, still being written.
+        // The store has every step the fold has taken; the checkpointer builds at its newest
+        // carried checkpoint while the run goes on.
         let held = ledger.now(|view| view.cut_u64()).expect("the fold holds the tape");
         let started = std::time::Instant::now();
-        while ledger.stored() != Some(Stored { next: held, checkpointing: false }) {
+        while ledger.stored() != Some(Stored { next: held }) {
             assert!(started.elapsed().as_secs() < 120, "the store did not catch up: {:?}", ledger.stored());
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        assert!(!checkpoints(&tape).is_empty(), "no checkpoint inside the run");
+        let built = checkpointer(&tape, NonZeroU64::new(500).expect("nonzero"));
+        assert!(!built.is_empty() && !checkpoints(&tape).is_empty(), "no checkpoint built inside the run");
         copy_dir(&tape, &crashed);
     });
     assert_eq!(first, None, "a fold with no store to restart from");
@@ -261,7 +274,7 @@ fn captures_fold_restarts_from_its_ops_store_after_a_stop_and_after_a_crash() {
     // After the crash, the next run starts at the checkpoint the crash left, inside the run, and
     // reads the tape from after it: the store past it went aside.
     let crash_checkpoint = *checkpoints(&crashed).last().expect("the crash left a checkpoint");
-    // The applier wrote carried checkpoints between the full ones, the newest kept.
+    // The applier wrote carried checkpoints every 100 receipts, the newest kept.
     let carried: Vec<String> = fs::read_dir(store_dir(&crashed, &BUILD))
         .expect("the crashed store")
         .map(|entry| entry.expect("entry").file_name().into_string().expect("a name"))

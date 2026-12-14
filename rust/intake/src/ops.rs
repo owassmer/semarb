@@ -13,13 +13,16 @@
 //! names the input a record stands for; the store's chain is what a reader can recompute, since a
 //! stream holds only part of each step.
 //!
-//! A checkpoint is the publisher's snapshot at a receipt ([`Publisher::snapshot`], or as a
-//! follower writes it, [`crate::bus::snapshot_of`]) with both streams' chains at that receipt.
-//! Taking one closes both streams' segments, synced, so a checkpoint names only records on disk
-//! and the next record begins a segment; only the newest checkpoint is kept. A checkpoint is
-//! sealed by the store's writer ([`Store::seal`]) and written by [`Checkpointer`], the follower
-//! that holds a replica of the publisher's state on a thread of its own, so neither the publisher
-//! nor the store's writer encodes the state or waits while it is encoded.
+//! A checkpoint is the publisher's snapshot at a receipt ([`Publisher::snapshot`]) with the
+//! publisher's chain and both streams' chains there. The process that writes a live store does
+//! not write them: a full checkpoint is a function of the store ([`advance`]), built in a process
+//! of its own from the newest checkpoint before it, the records stored since and the carried
+//! checkpoint at its receipt. So the store's writer holds one copy of the state, and the copy a
+//! checkpoint is encoded from exists only while the checkpoint is built, in a process the
+//! machine can stop first when memory runs short. A process that stores the steps of a fold it
+//! holds itself (an archive's) writes one directly ([`Store::checkpoint`]). A store keeps its
+//! newest checkpoint and carried checkpoint, or every one ([`Keep`]) for readers that start
+//! anywhere ([`resume_at`]).
 //!
 //! A carried checkpoint ([`Store::carry`]) is the fold's carried state at a receipt (everything
 //! but the view and market: its count, session, closed streams, run, history compiler and
@@ -28,7 +31,8 @@
 //! checkpoint, takes that one's carried state, and decodes the tape only after it. The records
 //! stored after a full checkpoint inside a run are otherwise not enough to restart from, since a
 //! run's session is decoded from its frames and a step does not carry it; so carried checkpoints
-//! taken often keep a restart's decoding short while full checkpoints stay rare.
+//! taken often keep a restart's decoding short, and each is a receipt a full checkpoint can be
+//! built at.
 //!
 //! [`Steps`] reads a tape's published steps back from its store, at disk speed and without
 //! decoding the tape: what a reader of history (System One's fold, Z*, decide) folds instead of the
@@ -61,6 +65,7 @@
 //! start, or not at all if a checkpoint was taken within the run, and the run is decoded.
 use std::fs;
 use std::io;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
 use std::thread;
@@ -689,6 +694,8 @@ pub struct Store {
     market: Option<Stream>,
     /// One past the last receipt stored.
     next: u64,
+    /// What the store keeps of the checkpoints it writes over.
+    keep: Keep,
 }
 
 impl Store {
@@ -766,6 +773,7 @@ impl Store {
             }),
             dir,
             next,
+            keep: Keep::Newest,
         })
     }
 
@@ -822,11 +830,19 @@ impl Store {
         Ok(())
     }
 
-    /// Seal a checkpoint at the last stored receipt, `chain` the publisher's chain through it:
-    /// both streams' segments end, synced, so the checkpoint names no record that is not on disk
-    /// and the next record begins a segment. The checkpoint is written by [`Sealed::write`], with
-    /// the snapshot, on whatever thread holds the state; the store goes on storing meanwhile.
-    pub fn seal(&mut self, chain: &[u8; 32]) -> io::Result<Sealed> {
+    /// Keep every checkpoint and carried checkpoint written from here on ([`Keep::Every`]), or only
+    /// the newest of each, as a store opened does ([`Keep::Newest`]).
+    pub fn keep(&mut self, keep: Keep) {
+        self.keep = keep;
+    }
+
+    /// A checkpoint at the last stored receipt, where the process that stores the steps holds the
+    /// state itself (an archive's fold): `snapshot` is the publisher's snapshot there and `chain`
+    /// its chain through it. Both streams' segments end first, synced, so the checkpoint names no
+    /// record that is not on disk and the next record begins a segment. It is written whole or not
+    /// at all (written aside, synced, renamed). Where the state is held by another process than
+    /// the one storing, a checkpoint is written from the store instead ([`advance`]).
+    pub fn checkpoint(&mut self, chain: &[u8; 32], snapshot: &[u8]) -> io::Result<()> {
         let Some(cut) = self.next.checked_sub(1) else {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "a checkpoint before any stored receipt"));
         };
@@ -834,21 +850,15 @@ impl Store {
         if let Some(market) = &mut self.market {
             market.close()?;
         }
-        Ok(Sealed {
-            dir: self.dir.clone(),
-            mark: Mark {
-                cut,
-                chain: *chain,
-                ledger: self.ledger.chain,
-                market: self.market.as_ref().map(|m| m.chain),
-            },
-        })
-    }
-
-    /// [`Self::seal`] and [`Sealed::write`] at once: a checkpoint at the last stored receipt with
-    /// `snapshot`, the publisher's snapshot there.
-    pub fn checkpoint(&mut self, chain: &[u8; 32], snapshot: &[u8]) -> io::Result<()> {
-        self.seal(chain)?.write(snapshot)
+        let mark = Mark {
+            cut,
+            chain: *chain,
+            ledger: self.ledger.chain,
+            market: self.market.as_ref().map(|m| m.chain),
+        };
+        let mut bytes = Vec::new();
+        mark.encode(&mut bytes);
+        write_whole(&self.dir, &format!("checkpoint_{cut:020}.snap"), &[&bytes, snapshot], checkpoints, cut, self.keep)
     }
 
     /// A carried checkpoint at the last stored receipt: the fold's carried state there
@@ -856,8 +866,10 @@ impl Store {
     /// each stream's chain through it, and not the view and market, which a restart rebuilds
     /// from the full checkpoint before it and the records stored since ([`restore`]). It is about
     /// a megabyte where a full checkpoint is gigabytes, so a store takes one often and a restart
-    /// decodes only the tape after it. The streams are flushed first, so the records it relies
-    /// on are readable when it is; the older carried checkpoints are removed once it is in place.
+    /// decodes only the tape after it, and a checkpointer builds a full checkpoint at it from the
+    /// store ([`advance`]). The streams are flushed first, so the records it relies on are
+    /// readable when it is; the older carried checkpoints are removed once it is in place, unless
+    /// the store keeps every one ([`Keep::Every`]).
     pub fn carry(&mut self, chain: &[u8; 32], carried: &[u8]) -> io::Result<()> {
         let Some(cut) = self.next.checked_sub(1) else {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "a carried checkpoint before any stored receipt"));
@@ -871,7 +883,7 @@ impl Store {
         };
         let mut bytes = Vec::new();
         mark.encode(&mut bytes);
-        write_whole(&self.dir, &format!("carried_{cut:020}.state"), &[&bytes, carried], carried_checkpoints, cut)
+        write_whole(&self.dir, &format!("carried_{cut:020}.state"), &[&bytes, carried], carried_checkpoints, cut, self.keep)
     }
 
     /// Flush both streams' open segments to the operating system.
@@ -884,126 +896,257 @@ impl Store {
     }
 }
 
-/// A checkpoint sealed in its store ([`Store::seal`]) and not yet written: the receipt it is at
-/// and the chains there, waiting for the snapshot.
-pub struct Sealed {
-    dir: PathBuf,
-    mark: Mark,
+/// What a store keeps of the files it writes over: its checkpoints and carried checkpoints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Keep {
+    /// The newest of each, since a restart reads nothing older: a live tape's store.
+    Newest,
+    /// Every one, so a reader starts at any of them ([`resume_at`]): an archived tape's store,
+    /// read in shards.
+    Every,
 }
 
-impl Sealed {
-    /// The receipt the checkpoint is at.
-    pub fn cut(&self) -> u64 {
-        self.mark.cut
+// classified(estimated_band): 0536Z's store held 30,088,726 receipts in 11 GB, about 370 bytes a step stored, so 4,096 steps queued are megabytes beside a state of gigabytes, and let the ledger replica run ahead of the lane across a burst of book frames
+/// How many steps the checkpointer's market lane may be behind its ledger replica.
+const LANE_QUEUE: usize = 4096;
+
+/// A checkpoint [`advance`] wrote: the receipt it is at, and how many stored receipts it applied
+/// to reach it from the checkpoint before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Advanced {
+    pub cut: u64,
+    pub applied: u64,
+}
+
+/// Whether a checkpoint at `cut` is `every` receipts past the checkpoint at `last` (or, with
+/// none, holds `every` receipts).
+fn far_enough(cut: u64, last: Option<u64>, every: u64) -> bool {
+    match last {
+        Some(last) => cut.checked_sub(last).is_some_and(|gap| gap >= every),
+        None => cut.checked_add(1).is_some_and(|held| held >= every),
     }
-
-    /// Write the checkpoint with `snapshot`, the publisher's snapshot at its receipt: whole or not
-    /// at all (written aside, synced, renamed). Once it is in place the older ones are removed,
-    /// since a restart reads only the newest.
-    pub fn write(self, snapshot: &[u8]) -> io::Result<()> {
-        let Sealed { dir, mark } = self;
-        let mut bytes = Vec::new();
-        mark.encode(&mut bytes);
-        write_whole(&dir, &format!("checkpoint_{:020}.snap", mark.cut), &[&bytes, snapshot], checkpoints, mark.cut)
-    }
 }
 
-/// The follower that writes a publisher's checkpoints: it holds a replica of the publisher's
-/// state, applies each published step, and writes each sealed checkpoint from its replica with
-/// the fold's carried state at the same receipt ([`crate::Fold::carried_with`]). The store's
-/// writer seals; this encodes the view, nearly all of a checkpoint, so neither the publisher nor
-/// the store waits for it.
-///
-/// The replica is split as the publisher's state is: this follower applies each step's ledger
-/// halves, and a lane of its own applies the market halves on a thread of its own. A replica
-/// that applied both on one thread, and encoded the whole state there too, fell behind a fold
-/// that applies no book, and the steps waiting for it held the memory. A checkpoint holds the
-/// lane only while the market encodes; the view encodes beside the lane as it goes on.
-pub struct Checkpointer {
-    /// The publisher's state but its market.
-    replica: Replica,
-    /// The replica's market.
-    lane: Arc<MarketLane>,
-    /// The steps for the lane's thread, and the thread.
-    market: Option<(mpsc::Sender<Arc<Published>>, thread::JoinHandle<()>)>,
-    /// The publisher's chain through the last step applied.
-    chain: [u8; 32],
-}
-
-impl Checkpointer {
-    /// Follow a publisher whose state is `replica`'s and whose chain through the last receipt
-    /// `replica` holds is `chain`. The replica's market goes to a lane with a thread of its own.
-    pub fn new(mut replica: Replica, chain: [u8; 32]) -> io::Result<Checkpointer> {
-        let market = replica.take_market();
-        let lane = Arc::new(MarketLane::new(market, replica.view(), replica.next()));
-        let (steps, taken) = mpsc::channel::<Arc<Published>>();
-        let applying = Arc::clone(&lane);
-        let thread = thread::Builder::new().name("ops-market".to_owned()).spawn(move || {
-            for published in taken {
-                applying.apply(&published.step.transition);
+/// The carried checkpoints of the store `dir` a full checkpoint is due at, after the newest full
+/// one at `from`: each at least `every` receipts past the one before it, or under
+/// [`Keep::Newest`] the newest carried checkpoint alone, where it is. Under [`Keep::Newest`] the
+/// store's writer replaces a carried checkpoint with the next and removes it, so a caller reads
+/// it at once.
+fn due(dir: &Path, from: Option<u64>, every: u64, keep: Keep) -> io::Result<Vec<(u64, PathBuf)>> {
+    let carried = carried_checkpoints(dir)?;
+    let mut due = Vec::new();
+    match keep {
+        Keep::Newest => {
+            if let Some((cut, path)) = carried.into_iter().last() {
+                if far_enough(cut, from, every) {
+                    due.push((cut, path));
+                }
             }
-            applying.end();
-        })?;
-        Ok(Checkpointer {
-            replica,
-            lane,
-            market: Some((steps, thread)),
-            chain,
-        })
-    }
-
-    /// One past the last step applied.
-    pub fn next(&self) -> u64 {
-        self.replica.next()
-    }
-
-    /// Apply the next published step: its ledger halves here, its market halves on the lane's
-    /// thread.
-    pub fn step(&mut self, published: &Arc<Published>) -> Result<(), String> {
-        let cut = published.step.transition.cut;
-        self.replica
-            .advance(&published.step)
-            .map_err(|diverged| format!("the checkpoints' replica at {cut}: {diverged:?}"))?;
-        if let Some((steps, _)) = &self.market {
-            steps
-                .send(Arc::clone(published))
-                .map_err(|_| format!("the checkpoints' market lane stopped before {cut}"))?;
         }
-        self.chain = published.chain;
-        Ok(())
-    }
-
-    /// Write `sealed`, which must be at the last step applied, with the publishing fold's carried
-    /// state there.
-    pub fn checkpoint(&mut self, sealed: Sealed, carried: &[u8]) -> Result<(), String> {
-        let cut = sealed.cut();
-        if self.replica.next() != cut + 1 {
-            return Err(format!(
-                "a checkpoint at {cut} sealed where the replica's last step is {}",
-                self.replica.next().wrapping_sub(1)
-            ));
+        Keep::Every => {
+            let mut last = from;
+            for (cut, path) in carried {
+                if far_enough(cut, last, every) {
+                    last = Some(cut);
+                    due.push((cut, path));
+                }
+            }
         }
-        if sealed.mark.chain != self.chain {
-            return Err(format!("a checkpoint at {cut} sealed on another chain than the replica's"));
-        }
-        let market = self.lane.encode_through(cut + 1).map_err(|next| {
-            format!("a checkpoint at {cut} where the replica's market lane holds the steps before {next}")
-        })?;
-        let snapshot = snapshot_with(cut + 1, &self.chain, self.replica.view(), &market, carried);
-        sealed.write(&snapshot).map_err(|err| format!("checkpoint at {cut}: {err}"))
     }
+    Ok(due)
 }
 
-/// The lane's thread ends with the steps for it, after the last one sent.
-impl Drop for Checkpointer {
-    fn drop(&mut self) {
-        if let Some((steps, thread)) = self.market.take() {
-            drop(steps);
-            // A lane thread that panicked has poisoned the lane, and the checkpoint that read it
-            // has said so.
-            let _ = thread.join();
+/// Write the store `dir`'s next full checkpoints from the store alone, in a process of its own,
+/// its fold reading governing bodies from `blobs`. A full checkpoint is a function of the store:
+/// the newest checkpoint before it (or the empty state, where there is none), the records stored
+/// after that one, and the carried checkpoint written at the receipt ([`Store::carry`]), which
+/// holds the fold's carried state there. So the process that writes the store holds one copy of
+/// the state, and the copy a checkpoint is encoded from is held here, only while it is built.
+///
+/// A checkpoint is written at each carried checkpoint at least `every` receipts past the one
+/// before it, or under [`Keep::Newest`] at the newest carried checkpoint alone, once that is
+/// `every` past the newest full one. The records after the newest full checkpoint are read in
+/// order, each receipt's ledger and market records merged into its whole step and linked into
+/// the publisher's chain ([`Steps`]); a replica applies their ledger halves and a market lane on
+/// a thread of its own their market halves, as the publisher's state is split. At a carried
+/// checkpoint the publisher's chain and each stream's chain must be the ones it names, and the
+/// segments holding its records are synced before the checkpoint is written, so a checkpoint
+/// never names a record the disk does not hold. The checkpoints written come back, oldest first;
+/// none when none is due.
+///
+/// The bytes are those the publisher's own snapshot at the receipt would be ([`snapshot_with`]).
+/// A store's writer may go on storing meanwhile: the records read are those the carried
+/// checkpoint names, written before it, and a market record cut off past them is not yet whole.
+/// One checkpointer runs on a store at a time; one stopped while it wrote leaves its unfinished
+/// file aside, and the next removes it.
+pub fn advance(dir: &Path, blobs: Option<BlobStore>, every: NonZeroU64, keep: Keep) -> Result<Vec<Advanced>, RestoreError> {
+    restorable(dir)?;
+    // A checkpoint a checkpointer stopped while writing was never renamed into the store; its
+    // bytes go. The store's writer writes its carried checkpoints through the same directory,
+    // so nothing else of it is touched.
+    for (_, path) in marked(&dir.join(WRITING), "checkpoint", "snap")? {
+        fs::remove_file(&path)?;
+    }
+    let base = match checkpoints(dir)?.pop() {
+        Some((_, path)) => Some(read_checkpoint(&path)?),
+        None => None,
+    };
+    let from = base.as_ref().map(|(checkpoint, _, _)| checkpoint.mark.cut);
+    // A carried checkpoint listed and then replaced by the store's writer before it is read is
+    // listed again, once.
+    let mut carried = due(dir, from, every.get(), keep)?;
+    let mut first = None;
+    if let Some((_, path)) = carried.first() {
+        first = match read_checkpoint(path) {
+            Ok(read) => Some(read),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                carried = due(dir, from, every.get(), keep)?;
+                match carried.first() {
+                    Some((_, path)) => Some(read_checkpoint(path)?),
+                    None => None,
+                }
+            }
+            Err(err) => return Err(err.into()),
+        };
+    }
+    let Some(first) = first else { return Ok(Vec::new()) };
+
+    let (mark, mut replica) = match base {
+        Some((checkpoint, file, at)) => {
+            let mut publisher = Publisher::resume(&file[at..], blobs.clone())?;
+            drop(file);
+            let folded = std::mem::take(publisher.fold_mut().folded_mut());
+            (Some(checkpoint.mark.clone()), Replica::of(folded, blobs, checkpoint.mark.cut + 1))
+        }
+        None => (None, Replica::new(blobs)),
+    };
+    let mut steps = Steps::after(dir, mark.as_ref())?;
+    let lane = Arc::new(MarketLane::new(replica.take_market(), replica.view(), replica.next()));
+    let (to_lane, taken) = mpsc::sync_channel::<Arc<Step>>(LANE_QUEUE);
+    let applying = Arc::clone(&lane);
+    let thread = thread::Builder::new().name("ops-advance-market".to_owned()).spawn(move || {
+        for step in taken {
+            applying.apply(&step.transition);
+        }
+        applying.end();
+    })?;
+    let written = advance_to(dir, keep, &mut steps, &mut replica, &lane, &to_lane, carried, first);
+    drop(to_lane);
+    if thread.join().is_err() {
+        return Err(RestoreError::Diverged("the checkpointer's market lane panicked".to_owned()));
+    }
+    written
+}
+
+/// [`advance`]'s walk: apply the stored steps through each carried checkpoint in `carried`, the
+/// first of them already read as `first`, and write a checkpoint there.
+#[allow(clippy::too_many_arguments)]
+fn advance_to(
+    dir: &Path,
+    keep: Keep,
+    steps: &mut Steps,
+    replica: &mut Replica,
+    lane: &MarketLane,
+    to_lane: &mpsc::SyncSender<Arc<Step>>,
+    carried: Vec<(u64, PathBuf)>,
+    first: (Checkpoint, Vec<u8>, usize),
+) -> Result<Vec<Advanced>, RestoreError> {
+    let mut written = Vec::new();
+    let mut read = Some(first);
+    for (cut, path) in carried {
+        let (light, bytes, at) = match read.take() {
+            Some(read) => read,
+            None => read_checkpoint(&path)?,
+        };
+        let mut applied = 0u64;
+        while replica.next() <= cut {
+            let Some(published) = steps.next_step()? else {
+                let why = match steps.ended() {
+                    Some(why) => why.to_owned(),
+                    None => "its end".to_owned(),
+                };
+                return Err(RestoreError::Diverged(format!(
+                    "the store stops before {}, its carried checkpoint's receipt: {why}",
+                    light.path.display()
+                )));
+            };
+            let step = Arc::new(published.step);
+            let at_cut = step.transition.cut;
+            replica
+                .advance(&step)
+                .map_err(|diverged| RestoreError::Diverged(format!("record {at_cut}: {diverged:?}")))?;
+            to_lane
+                .send(Arc::clone(&step))
+                .map_err(|_| RestoreError::Diverged(format!("the checkpointer's market lane stopped before {at_cut}")))?;
+            applied += 1;
+        }
+        let stands = Mark {
+            cut: replica.next().wrapping_sub(1),
+            chain: steps.chain,
+            ledger: steps.ledger_chain,
+            market: light.mark.market.map(|_| steps.market_chain),
+        };
+        if stands != light.mark {
+            return Err(RestoreError::Diverged(format!(
+                "the store's records through {} are not the ones {} names",
+                stands.cut,
+                light.path.display()
+            )));
+        }
+        let market = lane.encode_through(cut + 1).map_err(|next| {
+            RestoreError::Diverged(format!("the checkpointer's market lane ended at {next}, before {}", cut + 1))
+        })?;
+        let snapshot = snapshot_with(cut + 1, &stands.chain, replica.view(), &market, &bytes[at..]);
+        drop(bytes);
+        sync_segments(dir, cut)?;
+        let mut head = Vec::new();
+        stands.encode(&mut head);
+        write_whole(dir, &format!("checkpoint_{cut:020}.snap"), &[&head, &snapshot], checkpoints, cut, keep)?;
+        written.push(Advanced { cut, applied });
+    }
+    Ok(written)
+}
+
+/// Sync the segment of each stream of the store `dir` that holds receipt `cut`: the segments
+/// before it were synced as they were ended, and the one holding it may still be open.
+fn sync_segments(dir: &Path, cut: u64) -> io::Result<()> {
+    for name in ["ledger", "market"] {
+        let segments = Stream::segments(dir, name)?;
+        if let Some((_, path)) = segments.iter().rev().find(|(first, _)| *first <= cut) {
+            fs::File::open(path)?.sync_all()?;
         }
     }
+    Ok(())
+}
+
+/// A publisher resumed at a checkpoint of a store, and the store's steps after it.
+pub struct Resumed {
+    pub publisher: Publisher,
+    /// The receipt the checkpoint is at.
+    pub cut: u64,
+    /// The store's steps after the checkpoint, checked against it.
+    pub steps: Steps,
+}
+
+/// The newest checkpoint of the store `dir` at or before receipt `at`, its fold reading governing
+/// bodies from `blobs`, with the store's steps after it; `None` when the store has none there.
+/// Nothing stored after the checkpoint is applied: a reader of an archived tape's history in
+/// shards ([`Keep::Every`]) starts each shard here and folds its own span. The publisher's fold
+/// holds the session the checkpoint states, which the steps after it do not carry.
+pub fn resume_at(dir: &Path, blobs: Option<BlobStore>, at: u64) -> Result<Option<Resumed>, RestoreError> {
+    restorable(dir)?;
+    let Some((_, path)) = checkpoints(dir)?.into_iter().rev().find(|(cut, _)| *cut <= at) else {
+        return Ok(None);
+    };
+    let (checkpoint, file, snapshot_at) = read_checkpoint(&path)?;
+    let publisher = Publisher::resume(&file[snapshot_at..], blobs)?;
+    drop(file);
+    let steps = Steps::after(dir, Some(&checkpoint.mark))?;
+    Ok(Some(Resumed {
+        publisher,
+        cut: checkpoint.mark.cut,
+        steps,
+    }))
 }
 
 /// The receipt of the last whole record of the store `dir`'s ledger stream: one less than the
@@ -1059,11 +1202,19 @@ pub struct Steps {
     dir: PathBuf,
     ledger: LedgerReader,
     market: MarketReader,
-    /// The next market record, read ahead of the ledger record it belongs to.
-    pending: Option<MarketEntry>,
+    /// The next market record, read ahead of the ledger record it belongs to, with the market
+    /// stream's chain through it.
+    pending: Option<(MarketEntry, [u8; 32])>,
     market_done: bool,
+    /// Why the market stream's records ended before its end, where they did: a record cut off
+    /// there, in a store still being written, is one not yet whole.
+    market_stopped: Option<String>,
     /// The publisher's chain through the last step read.
     chain: [u8; 32],
+    /// The ledger stream's chain through the last step read.
+    ledger_chain: [u8; 32],
+    /// The market stream's chain through its last record merged into a step read.
+    market_chain: [u8; 32],
     bytes: Vec<u8>,
     ended: Option<String>,
 }
@@ -1077,7 +1228,68 @@ impl Steps {
             market: MarketReader::open(dir)?,
             pending: None,
             market_done: false,
+            market_stopped: None,
             chain: [0; 32],
+            ledger_chain: [0; 32],
+            market_chain: [0; 32],
+            bytes: Vec::new(),
+            ended: None,
+        })
+    }
+
+    /// The steps of the store `dir` after the receipt `mark` is at (from its first receipt
+    /// where there is no mark): each stream is read from the segment holding that receipt, and
+    /// the publisher's chain and each stream's chain there must be the ones `mark` names, which
+    /// anchors the links read after it.
+    fn after(dir: &Path, mark: Option<&Mark>) -> Result<Steps, RestoreError> {
+        let Some(mark) = mark else { return Ok(Steps::open_store(dir)?) };
+        let mut ledger = LedgerReader::open_from(dir, mark.cut)?;
+        loop {
+            let Some((entry, chain)) = ledger.next_entry()? else {
+                return Err(RestoreError::Diverged(format!("the ledger stream ends before its checkpoint {}", mark.cut)));
+            };
+            let cut = entry.step.transition.cut;
+            if cut < mark.cut {
+                continue;
+            }
+            if cut > mark.cut || chain != mark.ledger || entry.chain != mark.chain {
+                return Err(RestoreError::Diverged(format!("the ledger stream's record {} is not the one its checkpoint names", mark.cut)));
+            }
+            break;
+        }
+        let mut market = MarketReader::open_from(dir, mark.cut)?;
+        // With no market record at or before the mark, the stream's chain there is its start.
+        let mut market_chain = [0; 32];
+        let mut pending = None;
+        let mut market_done = false;
+        let mut market_stopped = None;
+        loop {
+            match market.next_entry()? {
+                Some((entry, chain)) if entry.cut <= mark.cut => market_chain = chain,
+                Some(read) => {
+                    pending = Some(read);
+                    break;
+                }
+                None => {
+                    market_done = true;
+                    market_stopped = market.ended().map(str::to_owned);
+                    break;
+                }
+            }
+        }
+        if mark.market.is_some_and(|expected| expected != market_chain) {
+            return Err(RestoreError::Diverged(format!("the market stream's chain at {} is not the one its checkpoint names", mark.cut)));
+        }
+        Ok(Steps {
+            dir: dir.to_path_buf(),
+            ledger,
+            market,
+            pending,
+            market_done,
+            market_stopped,
+            chain: mark.chain,
+            ledger_chain: mark.ledger,
+            market_chain,
             bytes: Vec::new(),
             ended: None,
         })
@@ -1140,7 +1352,7 @@ impl Steps {
         if self.ended.is_some() {
             return Ok(None);
         }
-        let Some((entry, _)) = self.ledger.next_entry()? else {
+        let Some((entry, ledger_chain)) = self.ledger.next_entry()? else {
             if let Some(why) = self.ledger.ended() {
                 let why = format!("the ledger stream: {why}");
                 return self.stop(why);
@@ -1150,24 +1362,28 @@ impl Steps {
         let cut = entry.step.transition.cut;
         if self.pending.is_none() && !self.market_done {
             match self.market.next_entry()? {
-                Some((market, _)) => self.pending = Some(market),
+                Some(read) => self.pending = Some(read),
                 None => {
+                    // The market records end here. A record cut off at the stream's end is one
+                    // not yet whole in a store still being written; a step that needed it is
+                    // not the step published, and fails its link below.
                     self.market_done = true;
-                    if let Some(why) = self.market.ended() {
-                        let why = format!("the market stream: {why}");
-                        return self.stop(why);
-                    }
+                    self.market_stopped = self.market.ended().map(str::to_owned);
                 }
             }
         }
+        let mut market_chain = self.market_chain;
         let market = match self.pending.take() {
-            Some(market) if market.cut == cut => Some(market.ops),
-            Some(market) if market.cut < cut => {
+            Some((market, chain)) if market.cut == cut => {
+                market_chain = chain;
+                Some(market.ops)
+            }
+            Some((market, _)) if market.cut < cut => {
                 let why = format!("a market record at {} with no ledger record", market.cut);
                 return self.stop(why);
             }
-            Some(market) => {
-                self.pending = Some(market);
+            Some(read) => {
+                self.pending = Some(read);
                 None
             }
             None => None,
@@ -1181,9 +1397,17 @@ impl Steps {
         step.encode(&mut self.bytes);
         let linked = link(&self.chain, &self.bytes);
         if linked != chain {
-            return self.stop(format!("the step at {cut} is not the one the publisher published there"));
+            let why = match &self.market_stopped {
+                Some(stopped) => format!(
+                    "the step at {cut} is not the one the publisher published there (the market stream's records end before it: {stopped})"
+                ),
+                None => format!("the step at {cut} is not the one the publisher published there"),
+            };
+            return self.stop(why);
         }
         self.chain = chain;
+        self.ledger_chain = ledger_chain;
+        self.market_chain = market_chain;
         Ok(Some(Published { step, chain }))
     }
 
@@ -1235,9 +1459,16 @@ fn marked(dir: &Path, kind: &str, extension: &str) -> io::Result<Vec<(u64, PathB
 }
 
 /// Write `parts` as the file `name` in the store `dir`, whole or not at all: written aside,
-/// synced, renamed into place. Then every file of `older` before `cut` is removed, since a
-/// restart reads only the newest.
-fn write_whole(dir: &Path, name: &str, parts: &[&[u8]], older: impl Fn(&Path) -> io::Result<Vec<(u64, PathBuf)>>, cut: u64) -> io::Result<()> {
+/// synced, renamed into place. Then, where the store keeps only the newest ([`Keep::Newest`]),
+/// every file of `older` before `cut` is removed, since a restart reads only the newest.
+fn write_whole(
+    dir: &Path,
+    name: &str,
+    parts: &[&[u8]],
+    older: impl Fn(&Path) -> io::Result<Vec<(u64, PathBuf)>>,
+    cut: u64,
+    keep: Keep,
+) -> io::Result<()> {
     let writing = dir.join(WRITING);
     fs::create_dir_all(&writing)?;
     let tmp = writing.join(name);
@@ -1251,9 +1482,11 @@ fn write_whole(dir: &Path, name: &str, parts: &[&[u8]], older: impl Fn(&Path) ->
     let path = dir.join(name);
     fs::rename(&tmp, &path)?;
     sync_parent_dir(&path)?;
-    for (before, before_path) in older(dir)? {
-        if before < cut {
-            fs::remove_file(&before_path)?;
+    if keep == Keep::Newest {
+        for (before, before_path) in older(dir)? {
+            if before < cut {
+                fs::remove_file(&before_path)?;
+            }
         }
     }
     sync_parent_dir(&path)
