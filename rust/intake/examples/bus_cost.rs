@@ -1,6 +1,8 @@
 //! What the one fold and one follower cost per receipt, on a recording.
 //!
-//! `bus_cost TAPE_DIR RING_PATH RING_BYTES [RECEIPTS]`
+//! `bus_cost TAPE_DIR RING_PATH RING_BYTES WIDTHS [RECEIPTS]`
+//!
+//! WIDTHS is a comma-separated list of decode-pool widths to replay the recording through.
 //!
 //! Folds the contiguous prefix of the tape through [`Publisher`] exactly as capture does, with a
 //! [`Follower`] of the ring in a second thread, and reports, in nanoseconds at p50, p99, p99.9
@@ -33,7 +35,8 @@ use std::sync::{mpsc, Arc};
 use intake::bus::{Followed, Follower, Publisher, Replica};
 use intake::Fold;
 use tape::clock;
-use tape::record::Record;
+use codec::Predecoded;
+use tape::record::{Direction, Record};
 use tape::store::TapeReader;
 use view::Op;
 
@@ -257,6 +260,48 @@ fn mean(total: u128, count: u64) -> u64 {
     u64::try_from(total / u128::from(count.max(1))).expect("a mean fits u64")
 }
 
+/// The live pipeline at one decode-pool width (`intake::predecode`), replayed on the recording's
+/// arrival stamps with the measured decode and apply times. A frame that reads alone decodes on
+/// the first of `width` workers free at or after its arrival; the fold applies every receipt in
+/// sequence, a frame that reads alone once its decode is done and any other as it arrives, with
+/// its decode on the fold's own thread.
+struct Pipeline {
+    width: usize,
+    workers: BinaryHeap<Reverse<u64>>,
+    applied_at: u64,
+    delay: Hist,
+}
+
+impl Pipeline {
+    fn new(width: std::num::NonZeroUsize) -> Self {
+        Pipeline {
+            width: width.get(),
+            workers: std::iter::repeat_n(Reverse(0), width.get()).collect(),
+            applied_at: 0,
+            delay: Hist::default(),
+        }
+    }
+
+    /// `decode` is the frame's decode time when it reads alone; `apply` is what the fold's
+    /// thread then spends on it.
+    fn take(&mut self, arrived: u64, decode: Option<u64>, apply: u64) {
+        let ready = match decode {
+            Some(decode) => {
+                let Reverse(free) = self
+                    .workers
+                    .pop()
+                    .expect("a pool of nonzero width has a worker");
+                let decoded = free.max(arrived) + decode;
+                self.workers.push(Reverse(decoded));
+                decoded
+            }
+            None => arrived,
+        };
+        self.applied_at = self.applied_at.max(ready) + apply;
+        self.delay.record(self.applied_at - arrived);
+    }
+}
+
 fn record_by_class(
     by_class: &mut BTreeMap<String, BTreeMap<String, Hist>>,
     origin: &str,
@@ -316,12 +361,18 @@ fn linux_rss_summary() -> Option<String> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let (Some(dir), Some(ring), Some(ring_bytes)) = (args.get(1), args.get(2), args.get(3)) else {
-        eprintln!("usage: bus_cost TAPE_DIR RING_PATH RING_BYTES [RECEIPTS]");
+    let (Some(dir), Some(ring), Some(ring_bytes), Some(widths)) =
+        (args.get(1), args.get(2), args.get(3), args.get(4))
+    else {
+        eprintln!("usage: bus_cost TAPE_DIR RING_PATH RING_BYTES WIDTHS [RECEIPTS]");
         std::process::exit(2);
     };
     let ring_bytes: u64 = ring_bytes.parse().expect("RING_BYTES is a byte count");
-    let limit: Option<u64> = args.get(4).map(|n| n.parse().expect("RECEIPTS is a count"));
+    let mut pipelines: Vec<Pipeline> = widths
+        .split(',')
+        .map(|w| Pipeline::new(w.parse().expect("each of WIDTHS is a positive count")))
+        .collect();
+    let limit: Option<u64> = args.get(5).map(|n| n.parse().expect("RECEIPTS is a count"));
     let ring = Path::new(ring).to_owned();
 
     let mut reader = TapeReader::open(Path::new(dir)).expect("open the tape");
@@ -385,6 +436,10 @@ fn main() {
     let mut to_view = Hist::default();
     let mut fold_free_at = 0u64;
     let mut by_class: BTreeMap<String, BTreeMap<String, Hist>> = BTreeMap::new();
+    let mut decode_by_class: BTreeMap<String, BTreeMap<String, Hist>> = BTreeMap::new();
+    let mut apply_service = Hist::default();
+    let mut apply_cpu = 0u128;
+    let mut alone_receipts = 0u64;
     let mut step_bytes = Hist::default();
     let mut inbound: BTreeMap<String, Hist> = BTreeMap::new();
     let mut decode_errors = 0u64;
@@ -425,11 +480,62 @@ fn main() {
             Record::Word { .. } => ("tape", "word"),
             Record::Stopped { .. } => ("tape", "stopped"),
         };
+        // A frame that reads alone is decoded here, timed, and handed to the fold as capture's
+        // decoders hand it (`intake::predecode`), so its decode and its ordered apply are
+        // measured apart. Any other receipt is decoded and applied by the fold, as in capture.
+        let alone = match &env.record {
+            Record::Frame {
+                direction: Direction::In,
+                origin,
+                channel,
+                account,
+                stream_id,
+                payload,
+                ..
+            } if publisher.codecs().reads_alone(origin, channel) => {
+                Some((origin, channel, account, *stream_id, payload))
+            }
+            Record::Frame { .. }
+            | Record::Began { .. }
+            | Record::Stopped { .. }
+            | Record::OrderIntent { .. }
+            | Record::OrderOutcome { .. }
+            | Record::Forecast { .. }
+            | Record::EconomicDecision { .. }
+            | Record::Word { .. } => None,
+        };
         let began_cpu = clock::thread_cpu_ns();
         let began = clock::now().monotonic_ns;
-        let published = publisher.take(&env).expect("fold and publish");
+        let (decode, decode_cpu, published) = match alone {
+            Some((origin, channel, account, stream_id, payload)) => {
+                let codecs = Arc::clone(publisher.codecs());
+                let predecoded =
+                    Predecoded::of(&codecs, origin, channel, account, stream_id, payload);
+                let decoded = clock::now().monotonic_ns;
+                let decoded_cpu = clock::thread_cpu_ns();
+                let published = publisher
+                    .take_predecoded(&env, predecoded)
+                    .expect("fold and publish");
+                (Some(decoded - began), decoded_cpu - began_cpu, published)
+            }
+            None => (None, 0, publisher.take(&env).expect("fold and publish")),
+        };
         let took = clock::now().monotonic_ns - began;
-        fold_cpu += u128::from(clock::thread_cpu_ns() - began_cpu);
+        let spent_cpu = clock::thread_cpu_ns() - began_cpu;
+        fold_cpu += u128::from(spent_cpu);
+        apply_cpu += u128::from(spent_cpu - decode_cpu);
+        let apply = match decode {
+            Some(decode) => {
+                alone_receipts += 1;
+                record_by_class(&mut decode_by_class, origin, channel, decode);
+                took - decode
+            }
+            None => took,
+        };
+        apply_service.record(apply);
+        for pipeline in &mut pipelines {
+            pipeline.take(env.stamp.monotonic_ns, decode, apply);
+        }
 
         let arrived = env.stamp.monotonic_ns;
         let fold_leaves = fold_free_at.max(arrived) + took;
@@ -507,6 +613,15 @@ fn main() {
         mean(fold_cpu, receipts),
         per_second(u128::from(receipts), fold_cpu),
     );
+    line("ordered apply per receipt (ns, wall)", &apply_service);
+    println!(
+        "{:<44} {} ns CPU  -> {} receipts/s on one core; {} of {} receipts read alone",
+        "ordered apply mean",
+        mean(apply_cpu, receipts),
+        per_second(u128::from(receipts), apply_cpu),
+        alone_receipts,
+        receipts,
+    );
     let mut classes: Vec<(String, String, Hist)> = Vec::new();
     for (origin, channels) in by_class {
         for (channel, hist) in channels {
@@ -514,13 +629,24 @@ fn main() {
         }
     }
     // Ranked by the fold's wall time each class took, since that is what blocks what queues
-    // behind it; every class is listed.
+    // behind it; every class is listed, with its decode (when it reads alone) and its ordered
+    // apply apart.
     classes.sort_by_key(|(_, _, hist)| Reverse(hist.sum()));
     let fold_wall = fold_service.sum();
+    let total = |map: &BTreeMap<String, BTreeMap<String, Hist>>, origin: &str, channel: &str| -> Option<u128> {
+        map.get(origin)
+            .and_then(|channels| channels.get(channel))
+            .map(Hist::sum)
+    };
     for (origin, channel, hist) in &classes {
         line(&format!("  {origin} {channel}"), hist);
+        // A class's total is its decode and its apply, so the apply is what the decode leaves.
+        let (decode, apply) = match total(&decode_by_class, origin, channel) {
+            Some(ns) => (format!("decode={ns} ns"), hist.sum() - ns),
+            None => ("decoded by the fold".to_owned(), hist.sum()),
+        };
         println!(
-            "{:<44} total={} ns  share={}",
+            "{:<44} total={} ns  share={}  {decode}  apply={apply} ns",
             "",
             hist.sum(),
             basis_points(hist.sum(), fold_wall),
@@ -549,6 +675,12 @@ fn main() {
     println!("computed online from the two measured series and the recording's arrival stamps:");
     line("arrival to the fold holding it (ns)", &to_view);
     line("arrival to the follower holding it (ns)", &to_follower);
+    for pipeline in &pipelines {
+        line(
+            &format!("  with {} decoders ahead of the fold", pipeline.width),
+            &pipeline.delay,
+        );
+    }
 }
 
 #[cfg(test)]
@@ -630,5 +762,26 @@ mod tests {
         assert_eq!(w.span_ns(), *sorted.last().expect("last") - sorted[0]);
         assert_eq!(w.best_1s, reference_busiest(&sorted, ONE_SECOND_NS));
         assert_eq!(w.best_10ms, reference_busiest(&sorted, TEN_MILLIS_NS));
+    }
+
+    /// Decoders ahead of the fold overlap the decodes of frames that read alone, but the fold
+    /// applies in sequence, so a receipt behind a slow decode waits for it at any width.
+    #[test]
+    fn the_pool_overlaps_decodes_and_the_fold_still_applies_in_sequence() {
+        let width = |w| Pipeline::new(std::num::NonZeroUsize::new(w).expect("nonzero"));
+        // Two pages arriving together, each decoding in 10 and applying in 1.
+        let mut one = width(1);
+        let mut two = width(2);
+        for pipeline in [&mut one, &mut two] {
+            pipeline.take(0, Some(10), 1);
+            pipeline.take(0, Some(10), 1);
+        }
+        assert_eq!((one.delay.max, two.delay.max), (21, 12));
+        // A book update that arrives just after a page decoding in 100 waits for that decode,
+        // though nothing of its own needs a decoder.
+        let mut many = width(64);
+        many.take(0, Some(100), 1);
+        many.take(1, None, 1);
+        assert_eq!(many.delay.max, 101);
     }
 }
