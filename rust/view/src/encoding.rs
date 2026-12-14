@@ -113,8 +113,10 @@ use crate::terms::WsStreamSpec;
 use crate::terms::{WsNumbered, WsSubscribe};
 use crate::transition::Act;
 use crate::transition::DecisionRef;
+use crate::transition::GuardSource;
 use crate::transition::Op;
 use crate::transition::OrderRequest;
+use crate::transition::QuoteGuard;
 use crate::transition::Transition;
 use exact::amount::Rounding;
 use exact::certificate::UnderlyingDomain;
@@ -1409,7 +1411,12 @@ record!(Transition { cut, stamp, ops });
 record!(Bulletin { version, product, office, heading, issued, issue_label, seq, text, boundaries });
 record!(Stamp { wall_ns, monotonic_ns });
 record!(DecisionRef { menu, alternative, chain, cut });
-record!(OrderRequest { client_order_id, origin, account, act, deadline_monotonic_ns, decision });
+choice!(GuardSource {
+    0 => Book { origin, listing },
+    1 => Stream { party, quantity },
+});
+record!(QuoteGuard { source, low, high });
+record!(OrderRequest { client_order_id, origin, account, act, deadline_monotonic_ns, decision, guards });
 choice!(Act {
     0 => Enter { listing, intent, quantity, limit, immediate, post_only },
     1 => Cancel { client_order_id },
@@ -1982,6 +1989,33 @@ mod tests {
             },
             deadline_monotonic_ns: 77,
             decision: None,
+            guards: vec![
+                QuoteGuard {
+                    source: GuardSource::Book {
+                        origin: "coinbase".to_owned(),
+                        listing: Agreement::of(Scoped::of(b"coinbase product", b"BTC-USD")),
+                    },
+                    low: Some(Q::Of {
+                        sign: Sign::Pos,
+                        size: PosQ::whole(PosMag::from_u64(90_000).expect("positive")),
+                    }),
+                    high: None,
+                },
+                QuoteGuard {
+                    source: GuardSource::Stream {
+                        party: exact::name::Party::of(Scoped::of(b"publisher", b"cf benchmarks")),
+                        quantity: exact::name::Quantity::of(Scoped::of(b"cf benchmarks", b"BRTI")),
+                    },
+                    low: Some(Q::Of {
+                        sign: Sign::Pos,
+                        size: PosQ::whole(PosMag::from_u64(89_500).expect("positive")),
+                    }),
+                    high: Some(Q::Of {
+                        sign: Sign::Pos,
+                        size: PosQ::whole(PosMag::from_u64(95_000).expect("positive")),
+                    }),
+                },
+            ],
         };
         let cancel = OrderRequest {
             client_order_id: "first-contact-1-cancel".to_owned(),
@@ -1990,6 +2024,7 @@ mod tests {
             act: Act::Cancel { client_order_id: "first-contact-1".to_owned() },
             deadline_monotonic_ns: 78,
             decision: Some(DecisionRef { menu: [7; 32], alternative: 2, chain: [9; 32], cut: 39 }),
+            guards: Vec::new(),
         };
         assert!(round(&enter) && round(&cancel));
         let mut bytes = Vec::new();

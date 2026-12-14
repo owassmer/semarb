@@ -11,7 +11,7 @@
 
 use std::sync::Arc;
 
-use exact::name::Agreement;
+use exact::name::{Agreement, Party, Quantity};
 use exact::num::Q;
 use exact::schema::{BookExtent, Side, SourceVersion};
 
@@ -34,6 +34,29 @@ pub struct DecisionRef {
     pub cut: u64,
 }
 
+/// What signal a [`QuoteGuard`] watches on the market lane: either a book cell (best bid/ask and
+/// retirement/halt) or a published observation stream (`Event::StreamTick`).
+#[derive(Clone, PartialEq, Eq)]
+pub enum GuardSource {
+    /// Market cell: triggers cancel if `best_bid < low`, `best_ask > high`, or the book retires/halts.
+    Book { origin: String, listing: Agreement },
+    /// Published stream (`Event::StreamTick` matching `(party, quantity)`): triggers cancel if
+    /// `value < low` or `value > high`.
+    Stream { party: Party, quantity: Quantity },
+}
+
+/// Fast-path cancel guard attached to a resting order at submission time. Evaluated on the market
+/// lane without reading the ledger fold; breaching `[low, high]` fires a cancel straight to the
+/// order boundary.
+#[derive(Clone, PartialEq, Eq)]
+pub struct QuoteGuard {
+    pub source: GuardSource,
+    /// Inclusive lower bound; `None` leaves the lower side unguarded.
+    pub low: Option<Q>,
+    /// Inclusive upper bound; `None` leaves the upper side unguarded.
+    pub high: Option<Q>,
+}
+
 /// An order as its decider asks for it on capture's submission socket: what to do at a venue,
 /// by when, and the decision it comes from. It names no venue path and carries no venue body:
 /// capture writes the venue's wire from the venue's own declared terms, and reserves the worst
@@ -49,6 +72,9 @@ pub struct OrderRequest {
     pub deadline_monotonic_ns: u64,
     /// Absent for an order no economic decision produced.
     pub decision: Option<DecisionRef>,
+    /// Fast-path cancel guards checked on the market lane for resting quotes; empty for unguarded
+    /// orders, takes, and cancels.
+    pub guards: Vec<QuoteGuard>,
 }
 
 /// What an [`OrderRequest`] asks the venue to do.

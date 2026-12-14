@@ -354,6 +354,7 @@ fn requests(
                 chain,
                 cut,
             }),
+            guards: Vec::new(),
         });
     }
     for (column, order) in cancel {
@@ -372,6 +373,7 @@ fn requests(
                 chain,
                 cut,
             }),
+            guards: Vec::new(),
         });
     }
     Ok(out)

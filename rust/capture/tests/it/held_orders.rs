@@ -84,6 +84,7 @@ fn an_order_the_venue_states_open_at_the_tape_start_is_held_and_its_cancel_admit
         },
         deadline_monotonic_ns: u64::MAX,
         decision: None,
+        guards: Vec::new(),
     };
     let local = Local {
         wall_ns,

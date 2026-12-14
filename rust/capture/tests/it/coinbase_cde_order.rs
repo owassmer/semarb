@@ -175,6 +175,7 @@ fn coinbase_cde_future_routes_through_recourse_subaccount_and_enforces_bounds() 
         },
         deadline_monotonic_ns: deadline,
         decision: None,
+        guards: Vec::new(),
     };
 
     // Positive: 1 contract of SHP-20DEC30-CDE (`contract_size = 10000`, notional $33.00 + fee)

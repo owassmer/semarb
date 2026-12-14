@@ -2139,6 +2139,7 @@ fn an_order_request_reaches_the_venue_as_the_wire_its_terms_state() {
         },
         deadline_monotonic_ns: within(),
         decision: None,
+        guards: Vec::new(),
     };
 
     // The venue receives exactly the body a hand-written wire for this order states.
@@ -2172,6 +2173,7 @@ fn an_order_request_reaches_the_venue_as_the_wire_its_terms_state() {
         act: view::Act::Cancel { client_order_id: entered.to_owned() },
         deadline_monotonic_ns: within(),
         decision: None,
+        guards: Vec::new(),
     };
     assert_eq!(
         send(&cancel("cancel-none", "never-entered")).expect_err("no open order").to_string(),
@@ -2315,6 +2317,7 @@ fn an_order_on_a_listing_its_venue_halted_is_refused_and_nothing_is_sent() {
         },
         deadline_monotonic_ns: tape::clock::now().monotonic_ns + 5_000_000_000,
         decision: None,
+        guards: Vec::new(),
     };
     let mut bytes = Vec::new();
     view::encoding::Encoded::encode(&request, &mut bytes);
