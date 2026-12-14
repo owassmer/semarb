@@ -1,0 +1,202 @@
+//! IBKR's first fill, read under the checked-in declarations from the records Ashburn recorded on
+//! tape-20261214T0436Z (ACCEPTANCE B2: every account reconciles from trading inception).
+//!
+//! The desk bought 1 NHS_1226_790000_YES at 0.56, immediate-or-cancel (client order
+//! fc-take-20261214T043803Z, perm 1424935702, execution 000187fc.6b1f22e4.01.01). TWS stated the
+//! execution (taker: lastLiquidity 2) and its commission report (0.01), and the account's total
+//! cash moved from 59.00 to 58.43. TWS states no cash posting for the execution's principal; the
+//! execution's own statement under ForecastEx Rule 401(d) is that posting.
+//!
+//! The records are the ones the IBKR account path reads, copied byte for byte from the tape's
+//! ledgers through cut 5,300,000: every record that is not a venue frame (the run, the word, the
+//! desk's intents and their outcomes) and every IBKR frame except the release's recorded
+//! venue/terms declaration and contract-data replies for other contracts. A release's recorded
+//! declaration need not parse under a later grammar; what this control holds is the account law
+//! under today's declarations.
+use codec::order_wire::format_ratio;
+use exact::certificate::Verdict;
+use exact::funding::Funded;
+use exact::num::{PosMag, Sign, Q};
+use intake::Fold;
+use tape::record::{decode_body, Envelope, Record};
+use view::{AccountLedger, View};
+
+/// Where the records are kept in the private store (`SEMARB_PRIVATE_EVIDENCE`).
+const RECORDS: &str = "tape-20261214T0436Z-ibkr-account/records.bin";
+/// The execution of the desk's taking order.
+const TRADE: &str = "000187fc.6b1f22e4.01.01";
+/// The desk's taking order, by the client id it entered under.
+const TAKE: &str = "fc-take-20261214T043803Z";
+
+fn q(numer: u64, denom: u64) -> Q {
+    Q::from_u64_ratio(Sign::Pos, numer, PosMag::from_u64(denom).expect("nonzero"))
+}
+
+/// The pinned records, each in its ledger framing: a little-endian u32 length, then the body.
+fn records() -> Vec<Envelope> {
+    let bytes = evidence::read(RECORDS);
+    let mut envelopes = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let length = bytes.get(at..at + 4).expect("a record length");
+        let length = u32::from_le_bytes(<[u8; 4]>::try_from(length).expect("four bytes"));
+        let length = usize::try_from(length).expect("a length fits usize");
+        let body = bytes.get(at + 4..at + 4 + length).expect("a whole record body");
+        envelopes.push(decode_body(body).expect("a record the tape wrote"));
+        at += 4 + length;
+    }
+    envelopes
+}
+
+/// Whether `needle` occurs in `bytes`.
+fn contains(bytes: &[u8], needle: &[u8]) -> bool {
+    let Some(last) = bytes.len().checked_sub(needle.len()) else {
+        return false;
+    };
+    (0..=last).any(|at| bytes.get(at..at + needle.len()) == Some(needle))
+}
+
+/// Replace every occurrence of `from` in `bytes` with `to`, of the same length; how many.
+fn replace(bytes: &mut [u8], from: &[u8], to: &[u8]) -> usize {
+    assert_eq!(from.len(), to.len());
+    let mut count = 0;
+    let mut at = 0;
+    while at + from.len() <= bytes.len() {
+        if bytes.get(at..at + from.len()) == Some(from) {
+            bytes
+                .get_mut(at..at + from.len())
+                .expect("in range")
+                .copy_from_slice(to);
+            count += 1;
+            at += from.len();
+        } else {
+            at += 1;
+        }
+    }
+    count
+}
+
+/// The records with the venue charging 0.02 for the execution in place of 0.01, and every
+/// balance it states after it a cent lower to match: the cash still adds up, and only the fee
+/// differs from the published terms.
+fn charged_two_cents(mut records: Vec<Envelope>) -> Vec<Envelope> {
+    // CommissionAndFeesReport.commissionAndFees (field 2, a double): 0.01 becomes 0.02.
+    let cent = [0x11, 0x7b, 0x14, 0xae, 0x47, 0xe1, 0x7a, 0x84, 0x3f];
+    let two_cents = [0x11, 0x7b, 0x14, 0xae, 0x47, 0xe1, 0x7a, 0x94, 0x3f];
+    let (mut fees, mut totals) = (0, 0);
+    for envelope in &mut records {
+        let Record::Frame { origin, payload, .. } = &mut envelope.record else {
+            continue;
+        };
+        if origin != "ibkr" {
+            continue;
+        }
+        // CommissionAndFeesReport is TWS message 259.
+        if payload.get(..4) == Some(&259u32.to_be_bytes()[..]) && contains(payload, TRADE.as_bytes()) {
+            fees += replace(payload, &cent, &two_cents);
+        }
+        totals += replace(payload, b"58.43", b"58.42");
+    }
+    // Each TWS connection states the execution's commission report: the order's and the session's.
+    assert_eq!(fees, 2, "the execution's commission report, on both connections");
+    assert!(totals > 0, "the balances stated after the fill");
+    records
+}
+
+/// The records as if the desk had not sent the taking order: its intent and outcomes removed.
+fn not_the_desks(records: Vec<Envelope>) -> Vec<Envelope> {
+    records
+        .into_iter()
+        .filter(|envelope| {
+            !matches!(
+                &envelope.record,
+                Record::OrderIntent { client_order_id, .. }
+                    | Record::OrderOutcome { client_order_id, .. } if client_order_id == TAKE
+            )
+        })
+        .collect()
+}
+
+fn fold(records: &[Envelope]) -> Fold {
+    let mut fold = Fold::declared().expect("checked-in declarations");
+    fold.load_default_venue_terms()
+        .expect("published declarations and their documents");
+    for envelope in records {
+        let _ = fold.take(envelope);
+    }
+    fold
+}
+
+/// The account the fill is in.
+fn ledger(view: &View) -> &AccountLedger {
+    view.accounts()
+        .values()
+        .find(|ledger| ledger.origin == "ibkr" && ledger.fills.contains_key(TRADE))
+        .expect("the account the execution is in")
+}
+
+fn established(view: &View, ledger: &AccountLedger) -> bool {
+    matches!(
+        view.check_pool_conservation("ibkr", &ledger.account, &ledger.asset),
+        Verdict::Established { .. }
+    )
+}
+
+#[test]
+fn the_first_ibkr_fill_is_explained_by_its_principal_and_commission_and_the_pool_stays_funded() {
+    let fold = fold(&records());
+    let view = fold.view();
+    let ledger = ledger(view);
+    // The venue's total after the fill, as it states it.
+    assert!(ledger.attested_total_cash == Some(q(5843, 100)));
+    // 59.00 - 0.56 - 0.01 = 58.43: the principal the execution states and the commission the
+    // venue reports.
+    let posted = |id: String| ledger.postings.get(&id).map(|posting| posting.amount.clone());
+    assert!(posted(format!("fill_p:{TRADE}")) == Some(q(56, 100).neg()));
+    assert!(posted(format!("comm:{TRADE}")) == Some(q(1, 100).neg()));
+    // Every posting since the opening holds to its declared term, every total since is
+    // explained, and the bought contract's position with it.
+    assert!(established(view, ledger), "the pool is established after the fill");
+    // The pool funds the next order: its cash less what the open order still holds.
+    let reserved = view
+        .open_reserves()
+        .values()
+        .filter(|reserve| reserve.origin == "ibkr" && reserve.account == ledger.account)
+        .fold(Q::zero(), |sum, reserve| sum.add(&reserve.worst_debit));
+    let expected = q(5843, 100).sub(&reserved);
+    match view.check_funded("ibkr", &ledger.account, &ledger.asset, &Q::zero()) {
+        Funded::Admits { left } => assert!(
+            left == expected,
+            "funds {}, expected {}",
+            format_ratio(&left),
+            format_ratio(&expected)
+        ),
+        Funded::Short { by } => panic!("reserves exceed cash by {}", format_ratio(&by)),
+        Funded::Invalid { .. } => panic!("the pool's funding figures are not bound"),
+    }
+}
+
+#[test]
+fn a_commission_off_the_declared_fee_on_the_desks_own_order_is_not_established() {
+    let fold = fold(&charged_two_cents(records()));
+    let view = fold.view();
+    let ledger = ledger(view);
+    assert!(ledger.attested_total_cash == Some(q(5842, 100)));
+    // The cash adds up (59.00 - 0.56 - 0.02 = 58.42), but ForecastEx's published fee for the
+    // taker is 0.01: an order the desk sent is held to its declared terms.
+    assert!(!established(view, ledger));
+}
+
+#[test]
+fn on_an_order_the_desk_did_not_send_the_venues_commission_stands_as_it_states_it() {
+    // The commission report is the venue's one statement of the fee (the execution's own fee
+    // field states nothing of it), so it stands, at either figure, and the cash it moved
+    // explains the total.
+    for records in [not_the_desks(records()), not_the_desks(charged_two_cents(records()))] {
+        let fold = fold(&records);
+        let view = fold.view();
+        let ledger = ledger(view);
+        assert!(!view.desk_submitted(ledger, "perm:1424935702"));
+        assert!(established(view, ledger), "a venue-stated commission stands");
+    }
+}

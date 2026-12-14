@@ -2,8 +2,8 @@
   "schema_version": 2,
   "generated_utc": "2026-12-07T22:15:55+00:00",
   "note": "Every file in sources/ is the exact whole issuer document as fetched, named by its SHA-256 digest. Cited passages in rows.json are [byte_start, byte_end) spans of these exact bytes.",
-  "document_count": 395,
-  "total_bytes": 22310643,
+  "document_count": 397,
+  "total_bytes": 22345258,
   "documents": [
     {
       "doc_key": "forecastex_cfbtc",
@@ -7474,6 +7474,43 @@
       "http_or_ftp_status": 200,
       "content_type": "text/html;charset=ISO-8859-1",
       "bytes": 65949
+    },
+    {
+      "doc_key": "ibkr_twsapi_1053_01_java_Liquidities",
+      "sha256": "c3c6d72992ca76b377fdf0a80c366b4d2084b5a3778b1df88b04050a4a48655f",
+      "file": "c3c6d72992ca76b377fdf0a80c366b4d2084b5a3778b1df88b04050a4a48655f.java",
+      "origin": "ibkr",
+      "issuer": "Interactive Brokers LLC",
+      "url": "https://download2.interactivebrokers.com/installers/tws-api/latest/tws-api-latest-linux-x64.sh",
+      "member": {
+        "container_sha256": "900d44ca088b4d80deb9003bd5cc481e54d543d819201095563e741065aeb3bb",
+        "container_bytes": 61228653,
+        "path": [
+          "6776.dat",
+          ".i4j_external_6770/source/javaclient/com/ib/client/Liquidities.java"
+        ],
+        "decoding": [
+          "install4j data entry",
+          "lzma alone",
+          "zip member"
+        ]
+      },
+      "fetched_utc": "2026-12-14T06:32:00+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "application/x-sh",
+      "bytes": 1425
+    },
+    {
+      "doc_key": "forecastex_how_contracts_work_html",
+      "sha256": "5c93e845f9654b639e25337559f0ede1bcddd2c2a49bcb3185537b2c84f579e8",
+      "file": "5c93e845f9654b639e25337559f0ede1bcddd2c2a49bcb3185537b2c84f579e8.html",
+      "origin": "forecastex",
+      "issuer": "ForecastEx LLC",
+      "url": "https://forecastex.com/about/how-forecast-contracts-work",
+      "fetched_utc": "2026-12-14T07:08:00+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/html; charset=utf-8",
+      "bytes": 33190
     }
   ]
 }

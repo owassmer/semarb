@@ -1145,6 +1145,133 @@
           "input": "instructed_amount"
         }
       }
+    },
+    {
+      "id": "ibkr.execution_principal",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "forecastex_how_contracts_work_html",
+          "sha256": "5c93e845f9654b639e25337559f0ede1bcddd2c2a49bcb3185537b2c84f579e8",
+          "file": "sources/5c93e845f9654b639e25337559f0ede1bcddd2c2a49bcb3185537b2c84f579e8.html",
+          "from": "they will buy a No contract for 25 cents",
+          "through": "The investor who paid 76 cents for the Yes contract receives $1.00 at settlement."
+        },
+        {
+          "doc_key": "forecastex_faq_html",
+          "sha256": "a0a5373ead9857c309361ec153e1d51463df5d6eac3592cf6d78cbc21f5df5b5",
+          "file": "sources/a0a5373ead9857c309361ec153e1d51463df5d6eac3592cf6d78cbc21f5df5b5.html",
+          "from": "Contracts are fully secured by cash deposited by the Member prior to their bids being accepted.",
+          "through": "Contracts are fully secured by cash deposited by the Member prior to their bids being accepted."
+        },
+        {
+          "doc_key": "ibkr_twsapi_1053_01_proto_Execution",
+          "sha256": "23c892542aba3c3548cfb8fc5dcf3a5b8a18db6295f3b8a253c03fad6673408b",
+          "file": "sources/23c892542aba3c3548cfb8fc5dcf3a5b8a18db6295f3b8a253c03fad6673408b.proto",
+          "from": "optional string side = 6;",
+          "through": "optional double price = 8; // The order's execution price excluding commissions."
+        },
+        {
+          "doc_key": "ibkr_twsapi_1053_01_proto_Contract",
+          "sha256": "b69199c80accea36ddf31b3b1d4f7299b79a5714b4a6080409effa8ce336e70f",
+          "file": "sources/b69199c80accea36ddf31b3b1d4f7299b79a5714b4a6080409effa8ce336e70f.proto",
+          "from": "optional double multiplier = 7;",
+          "through": "optional double multiplier = 7; // The instrument's multiplier (i.e. options, futures)."
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": [
+          {
+            "term": "exchange",
+            "in": [
+              "FORECASTX"
+            ]
+          }
+        ]
+      },
+      "why": "A ForecastEx contract is bought at its price, which the buyer pays and which fully secures it, and TWS states an execution's side, quantity and price and its contract's multiplier: a bought contract debits quantity times price times multiplier, a sold one credits it.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "execution_principal",
+        "inputs": [
+          "position_direction",
+          "quantity",
+          "execution_price",
+          "multiplier"
+        ],
+        "expression": {
+          "neg": {
+            "mul": [
+              {
+                "mul": [
+                  {
+                    "input": "position_direction"
+                  },
+                  {
+                    "input": "quantity"
+                  }
+                ]
+              },
+              {
+                "mul": [
+                  {
+                    "input": "execution_price"
+                  },
+                  {
+                    "input": "multiplier"
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "ibkr.execution_position",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "ibkr_twsapi_1053_01_proto_Execution",
+          "sha256": "23c892542aba3c3548cfb8fc5dcf3a5b8a18db6295f3b8a253c03fad6673408b",
+          "file": "sources/23c892542aba3c3548cfb8fc5dcf3a5b8a18db6295f3b8a253c03fad6673408b.proto",
+          "from": "optional string side = 6;",
+          "through": "optional string shares = 7; // The number of shares filled."
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": [
+          {
+            "term": "exchange",
+            "in": [
+              "FORECASTX"
+            ]
+          }
+        ]
+      },
+      "why": "An execution moves the contract it executes by its stated quantity, bought (BOT) adding to the position and sold subtracting from it.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "execution_position",
+        "inputs": [
+          "quantity",
+          "position_direction"
+        ],
+        "expression": {
+          "mul": [
+            {
+              "input": "quantity"
+            },
+            {
+              "input": "position_direction"
+            }
+          ]
+        }
+      }
     }
   ]
 }

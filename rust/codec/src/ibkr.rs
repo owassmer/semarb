@@ -2576,7 +2576,147 @@ pub fn contract_agreement(con_id: i32) -> Agreement {
     Agreement::of(Scoped::of(b"ibkr conid", con_id.to_string().as_bytes()))
 }
 
-/// Field 4 can also be just a trading day or contract month.
+/// What an execution report states that the postings beside its fill read.
+struct Execution<'a> {
+    account: &'a str,
+    asset: &'a exact::name::Asset,
+    listing: &'a Agreement,
+    order_id: &'a str,
+    exec_id: &'a str,
+    side: Side,
+    qty: &'a Q,
+    price: &'a Q,
+    multiplier: Option<&'a Q>,
+    last_liquidity: Option<i32>,
+    effective_at: Option<&'a UtcInstant>,
+}
+
+/// The postings an execution states beside its fill: its principal, the position it moves, and
+/// the inputs its commission is charged by.
+///
+/// TWS states an execution's cash only through the account's balances, so the principal is the
+/// execution's own statement read under ForecastEx Rule 401(d) (each party posts the price it
+/// entered the contract at, per contract), scaled by the contract's stated multiplier and held to
+/// the declared `ibkr.execution_principal`. A contract that states no multiplier states no
+/// principal: nothing stands in for it, and the balance it moved stays unexplained. The position
+/// posting is held to `ibkr.execution_position`. The commission arrives in its own report
+/// (`comm:<execId>`); its inputs are the execution's, with the role the execution states it took.
+fn execution_postings(execution: &Execution<'_>) -> Vec<Event> {
+    let direction = match execution.side {
+        Side::Buy => Q::one(),
+        Side::Sell => Q::one().neg(),
+    };
+    let occurrence_id =
+        crate::accounting::identity(&[ORIGIN, execution.account, "fill", execution.exec_id]);
+    let mut events = Vec::new();
+    if let Some(multiplier) = execution.multiplier {
+        let posting_id = format!("fill_p:{}", execution.exec_id);
+        events.push(Event::CashPosting {
+            origin: ORIGIN.to_owned(),
+            account: execution.account.to_owned(),
+            asset: execution.asset.clone(),
+            posting_id: posting_id.clone(),
+            amount: direction
+                .mul(execution.qty)
+                .mul(execution.price)
+                .mul(multiplier)
+                .neg(),
+            kind: "fill_principal".to_owned(),
+            effective_at: execution.effective_at.cloned(),
+            order: None,
+        });
+        events.push(Event::AccountEvidence {
+            origin: ORIGIN.to_owned(),
+            account: execution.account.to_owned(),
+            asset: execution.asset.clone(),
+            fact: view::AccountFact::PostingInputs {
+                posting: view::PostingInputs {
+                    occurrence_id,
+                    record_id: execution.exec_id.to_owned(),
+                    posting_id,
+                    kind: "execution_principal".to_owned(),
+                    listing: execution.listing.clone(),
+                    inputs: vec![
+                        ("position_direction".to_owned(), direction.clone()),
+                        ("quantity".to_owned(), execution.qty.clone()),
+                        ("execution_price".to_owned(), execution.price.clone()),
+                        ("multiplier".to_owned(), multiplier.clone()),
+                    ],
+                    effective_at: execution.effective_at.cloned(),
+                    order_id: Some(execution.order_id.to_owned()),
+                },
+            },
+        });
+    }
+    let position_id = format!("position:{}", execution.exec_id);
+    events.push(Event::PositionEvidence {
+        origin: ORIGIN.to_owned(),
+        account: execution.account.to_owned(),
+        fact: view::PositionFact::Posting {
+            listing: execution.listing.clone(),
+            posting_id: position_id.clone(),
+            quantity: execution.qty.mul(&direction),
+        },
+    });
+    events.push(Event::PositionEvidence {
+        origin: ORIGIN.to_owned(),
+        account: execution.account.to_owned(),
+        fact: view::PositionFact::PostingInputs {
+            posting: view::PostingInputs {
+                occurrence_id,
+                record_id: execution.exec_id.to_owned(),
+                posting_id: position_id,
+                kind: "execution_position".to_owned(),
+                listing: execution.listing.clone(),
+                inputs: vec![
+                    ("quantity".to_owned(), execution.qty.clone()),
+                    ("position_direction".to_owned(), direction),
+                ],
+                effective_at: execution.effective_at.cloned(),
+                order_id: Some(execution.order_id.to_owned()),
+            },
+        },
+    });
+    // The role IBKR states the execution took: Execution.lastLiquidity, read by IBKR's own
+    // `Liquidities` (retained as ibkr_twsapi_1053_01_java_Liquidities): 1 "Added Liquidity" is
+    // the maker's, 2 "Removed Liquidity" the taker's. 0 (none), 3 (routed out to another market)
+    // and an absent field state no role here; the fee path then decides among the roles the
+    // declarations admit by the fee charged.
+    let role = match execution.last_liquidity {
+        Some(1) => Some(view::TermRole::Maker),
+        Some(2) => Some(view::TermRole::Taker),
+        Some(_) | None => None,
+    };
+    events.push(Event::AccountEvidence {
+        origin: ORIGIN.to_owned(),
+        account: execution.account.to_owned(),
+        asset: execution.asset.clone(),
+        fact: view::AccountFact::OrderFeeInputs(Box::new(view::OrderFeeInputs {
+            occurrence_id,
+            record_id: execution.exec_id.to_owned(),
+            posting_id: format!("comm:{}", execution.exec_id),
+            order_id: execution.order_id.to_owned(),
+            listing: execution.listing.clone(),
+            role,
+            context: Vec::new(),
+            quantity: execution.qty.clone(),
+            // IBKR states one price, the traded contract's. The quadratic fee prices
+            // p(F - p) over the full payout F (exact::fees::raw_quadratic_fee), the same for
+            // either side of a binary contract, so the traded side's price stands for the YES
+            // side's.
+            yes_price: execution.price.clone(),
+            outlay_price: execution.price.clone(),
+            cumulative_quantity: None,
+            cumulative_fee: None,
+            effective_at: execution.effective_at.cloned(),
+        })),
+    });
+    events
+}
+
+/// An instant TWS states as `yyyymmdd HH:MM:SS <zone>`, in that zone: a contract's last trade
+/// time (whose field 4 can also be just a trading day or contract month), or an execution's time.
+/// A local time the zone's calendar makes ambiguous or skips states no instant.
 pub fn last_trade_instant(value: &str) -> Option<UtcInstant> {
     use chrono::{NaiveDateTime, TimeZone};
     let (local, zone) = value.trim().rsplit_once(' ')?;
@@ -3324,11 +3464,21 @@ fn decode_tws(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>
                 DecodeError::new(ORIGIN, channel, "ExecutionDetails missing price")
             })?;
             let price = parse_q_str(ORIGIN, channel, "Execution.price", price_s)?;
-            let _effective_at = exec.time.as_deref().and_then(parse_ibkr_utc_timestamp);
+            // The venue's clock for the execution, in UTC or in the zone the session states it in
+            // ("20261213 22:39:43 US/Central").
+            let effective_at = exec
+                .time
+                .as_deref()
+                .and_then(|time| parse_ibkr_utc_timestamp(time).or_else(|| last_trade_instant(time)));
+            let multiplier = match exec.contract.multiplier.as_deref() {
+                Some(stated) => Some(parse_q_str(ORIGIN, channel, "Contract.multiplier", stated)?),
+                None => None,
+            };
             let ccy = match exec.contract.currency.as_deref() {
                 Some(c) if !c.is_empty() => asset(c),
                 _ => usd_asset(),
             };
+            let listing = listing_agreement(&code);
             evs.push(Event::AccountEvidence {
                 origin: ORIGIN.to_owned(),
                 account: acct.clone(),
@@ -3340,17 +3490,30 @@ fn decode_tws(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>
             });
             evs.push(Event::Fill {
                 origin: ORIGIN.to_owned(),
-                account: acct,
-                asset: ccy,
-                listing: listing_agreement(&code),
-                order_id,
-                trade_id: exec_id,
+                account: acct.clone(),
+                asset: ccy.clone(),
+                listing: listing.clone(),
+                order_id: order_id.clone(),
+                trade_id: exec_id.clone(),
                 side,
                 intent: OrderIntent::from_two_way_side(side),
-                price,
-                qty,
+                price: price.clone(),
+                qty: qty.clone(),
                 fee: Q::zero(),
             });
+            evs.extend(execution_postings(&Execution {
+                account: &acct,
+                asset: &ccy,
+                listing: &listing,
+                order_id: &order_id,
+                exec_id: &exec_id,
+                side,
+                qty: &qty,
+                price: &price,
+                multiplier: multiplier.as_ref(),
+                last_liquidity: exec.last_liquidity,
+                effective_at: effective_at.as_ref(),
+            }));
             Ok(evs)
         }
         TwsMessage::CommissionReport {
@@ -5188,6 +5351,84 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
+    /// An execution states its principal (bought debits, sold credits, scaled by the multiplier),
+    /// its position, and its fee inputs with the role its lastLiquidity states; a contract that
+    /// states no multiplier states no principal.
+    #[test]
+    fn an_execution_states_its_principal_position_and_fee_inputs_with_its_role() {
+        use exact::num::{PosMag, Sign};
+        let q = |numer: u64, denom: u64| {
+            Q::from_u64_ratio(Sign::Pos, numer, PosMag::from_u64(denom).expect("nonzero"))
+        };
+        let asset = usd_asset();
+        let listing = listing_agreement("NHS_1226_790000_YES");
+        let at = parse_rfc3339(ORIGIN, "2026-12-14T04:39:43Z").expect("an instant");
+        let (qty, price, one) = (q(2, 1), q(56, 100), Q::one());
+        let execution = |side, multiplier, last_liquidity| Execution {
+            account: "U0",
+            asset: &asset,
+            listing: &listing,
+            order_id: "perm:1",
+            exec_id: "e1",
+            side,
+            qty: &qty,
+            price: &price,
+            multiplier,
+            last_liquidity,
+            effective_at: Some(&at),
+        };
+        let principal = |events: &[Event]| {
+            events.iter().find_map(|event| {
+                let Event::CashPosting { posting_id, amount, .. } = event else {
+                    return None;
+                };
+                (posting_id == "fill_p:e1").then(|| amount.clone())
+            })
+        };
+        let role = |events: &[Event]| {
+            events.iter().find_map(|event| {
+                let Event::AccountEvidence {
+                    fact: view::AccountFact::OrderFeeInputs(inputs),
+                    ..
+                } = event
+                else {
+                    return None;
+                };
+                Some(inputs.role)
+            })
+        };
+        let position = |events: &[Event]| {
+            events.iter().find_map(|event| {
+                let Event::PositionEvidence {
+                    fact: view::PositionFact::Posting { quantity, .. },
+                    ..
+                } = event
+                else {
+                    return None;
+                };
+                Some(quantity.clone())
+            })
+        };
+        for (side, last_liquidity, stated_role, cash, moved) in [
+            (Side::Buy, Some(2), Some(view::TermRole::Taker), q(112, 100).neg(), q(2, 1)),
+            (Side::Sell, Some(1), Some(view::TermRole::Maker), q(112, 100), q(2, 1).neg()),
+            (Side::Buy, Some(3), None, q(112, 100).neg(), q(2, 1)),
+            (Side::Buy, Some(0), None, q(112, 100).neg(), q(2, 1)),
+            (Side::Buy, None, None, q(112, 100).neg(), q(2, 1)),
+        ] {
+            let events = execution_postings(&execution(side, Some(&one), last_liquidity));
+            assert!(principal(&events) == Some(cash));
+            assert!(role(&events) == Some(stated_role));
+            assert!(position(&events) == Some(moved));
+        }
+        let hundred = q(100, 1);
+        let events = execution_postings(&execution(Side::Buy, Some(&hundred), Some(2)));
+        assert!(principal(&events) == Some(q(112, 1).neg()));
+        let events = execution_postings(&execution(Side::Buy, None, Some(2)));
+        assert!(principal(&events).is_none());
+        assert!(position(&events) == Some(q(2, 1)));
+    }
+
     #[test]
     fn only_requested_reportable_single_sale_is_external_evidence() {
         let mut fold = IbkrSessionFold::new();
@@ -5711,12 +5952,25 @@ mod tests {
                         trade_id: id,
                         order_id,
                         ..
-                    }] = evs.as_slice()
+                    }, beside @ ..] = evs.as_slice()
                     else {
                         panic!("ExecutionDetails must identify its separate commission and fill");
                     };
                     assert_eq!(trade_id, id);
                     assert_eq!(posting_id, &format!("comm:{id}"));
+                    // Beside the fill: the commission's fee inputs under its posting, the
+                    // position it moves, and the principal where the contract states its
+                    // multiplier.
+                    assert!(beside.iter().any(|event| matches!(event, Event::AccountEvidence {
+                        fact: view::AccountFact::OrderFeeInputs(inputs), ..
+                    } if inputs.posting_id == *posting_id && inputs.record_id == *id)));
+                    assert!(beside.iter().any(|event| matches!(event, Event::PositionEvidence {
+                        fact: view::PositionFact::Posting { posting_id: moved, .. }, ..
+                    } if *moved == format!("position:{id}"))));
+                    let principals = beside
+                        .iter()
+                        .filter(|event| matches!(event, Event::CashPosting { posting_id: principal, .. } if *principal == format!("fill_p:{id}")))
+                        .count();
                     // Counterfactual commission and receipt ordering around the
                     // original execution. No report must not mean zero fee.
                     let post = Event::CashPosting {
@@ -5755,7 +6009,7 @@ mod tests {
                             ledger.execution_postings.get(posting_id),
                             Some(&(order_id.clone(), id.clone()))
                         );
-                        assert_eq!(ledger.postings.len(), 1);
+                        assert_eq!(ledger.postings.len(), 1 + principals);
                     }
                 }
                 "account/tws_v228_position.json" => {

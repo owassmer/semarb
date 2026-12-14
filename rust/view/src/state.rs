@@ -6426,21 +6426,27 @@ impl View {
 }
 
 /// The fee posting of a fill on an order the desk did not send, as the venue states it: the fill
-/// it is the fee of is recorded, under that order, stating the same fee. A fill not yet recorded
-/// leaves it pending; two statements that disagree are a conflict.
+/// it is the fee of is recorded, under that order, stating the same fee. A venue that reports a
+/// fill's fee apart from the fill (IBKR's CommissionAndFeesReport, linked by `SeparateCommission`)
+/// states it once, in that posting, and the fill's own fee field states nothing of it. A fill not
+/// yet recorded leaves it pending; two statements that disagree are a conflict.
 fn stated_order_fee(ledger: &AccountLedger, inputs: &OrderFeeInputs, amount: &Q) -> Verdict<Q> {
-    match ledger.fills.get(&inputs.record_id) {
-        None => Verdict::Rejected {
+    let Some(fill) = ledger.fills.get(&inputs.record_id) else {
+        return Verdict::Rejected {
             reason: RejectReason::IncompleteHistory,
-        },
-        Some(fill) if fill.order_id != inputs.order_id || fill.fee.neg() != *amount => {
-            Verdict::Rejected {
-                reason: RejectReason::AccountConflict,
-            }
-        }
-        Some(_) => Verdict::Established {
-            checked: amount.clone(),
-        },
+        };
+    };
+    let reported_apart = ledger
+        .separate_commissions
+        .get(&inputs.record_id)
+        .is_some_and(|posting| *posting == inputs.posting_id);
+    if fill.order_id != inputs.order_id || (!reported_apart && fill.fee.neg() != *amount) {
+        return Verdict::Rejected {
+            reason: RejectReason::AccountConflict,
+        };
+    }
+    Verdict::Established {
+        checked: amount.clone(),
     }
 }
 
