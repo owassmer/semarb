@@ -219,7 +219,11 @@ fn decide_at(
     let requests = requests(&joint, &decision, &bankroll, menu, chain, cut, deadline_monotonic_ns)?;
     let mut record = record(&joint, &decision, &scoped, menu, chain, cut, &cash, &at_ns, &rate, &requests);
     record["system_one"] = lowered_summary(one, &lowered, &credal);
-    record["fill_laws"] = json!({"kinds_counted": fills.kinds.len(), "laws": fill_law_count});
+    record["fill_laws"] = json!({
+        "kinds_counted": fills.kinds.len(),
+        "unmeasured_orders": fills.unmeasured,
+        "laws": fill_law_count,
+    });
     Ok(Some(Made {
         record,
         requests,
@@ -451,8 +455,9 @@ impl Counted {
         step: &intake::FoldOutcome,
     ) -> Result<(), String> {
         self.panel.routes_mut().observe(env, step)?;
-        for item in self.panel.step(view, &step.transition)? {
-            self.fills.observe(&item);
+        let items = self.panel.step(view, &step.transition)?;
+        for item in &items {
+            self.fills.observe(item, self.panel.routes_mut());
         }
         Ok(())
     }

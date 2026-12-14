@@ -172,11 +172,15 @@ impl Routes {
         }
         median(deltas)
     }
+    /// The median round trip observed on the route to `origin` through `cut`.
+    pub fn round_trip_ns(&self, origin: &str, cut: u64) -> Option<u64> {
+        median(self.samples(origin, cut).map(|r| r.rtt_ns).collect())
+    }
     /// Register the directly observed round trip as a response horizon.
     /// No call to arrival_ns can see either one.
     pub fn horizons(&self, origin: &str, cut: u64) -> Vec<u64> {
         let mut h = Vec::new();
-        if let Some(rtt) = median(self.samples(origin, cut).map(|r| r.rtt_ns).collect()) {
+        if let Some(rtt) = self.round_trip_ns(origin, cut) {
             h.push(rtt);
         }
         for d in self.arrivals(origin, cut) {

@@ -2,8 +2,11 @@
 //! filled whole by the book standing when it would have arrived.
 //!
 //! `markout::Fold` issues, at every change of a book, the orders the venue's rules would have
-//! accepted there, each stamped with the measured delay of the route to its venue, and labels
-//! each with what the book standing at that delay would have filled. A kind of order is where
+//! accepted there, and labels each with what the book standing at each of its delays would have
+//! filled. The delay a count is read at is the order's arrival: the measured send-to-venue delay
+//! of the desk's own orders on that route where there is one, and the route's measured round
+//! trip where the desk has sent nothing yet (a round trip is no sooner than an arrival, so the
+//! book it meets is no fresher). A kind of order is where
 //! it is sent, its side, how it executes, its limit on the venue's grid and the quoted spread
 //! at issue. For each kind this counts the orders labelled at their arrival delay and those
 //! filled whole, and states, valid at every count (`markout::bound`), the least the chance of a
@@ -17,13 +20,13 @@ use super::{
     credal::{CredalSet, Law, OrderRef, Part},
     menu::Scoped,
 };
-use crate::markout::{bound::bound, ActionId, Emitted, Kind as LabelKind, Source};
+use crate::markout::{bound::bound, latency::Routes, ActionId, Emitted, Kind as LabelKind, Source};
 use exact::{
     num::{Cmp, PosMag, PosQ, Sign, Q},
     schema::Side,
 };
 use intake::order_wire::format_ratio;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use view::{Key, View};
 
 /// A kind of order: a fill law's coordinate.
@@ -61,6 +64,8 @@ struct Open {
 pub struct Fills {
     open: BTreeMap<ActionId, Open>,
     pub kinds: BTreeMap<Kind, Count>,
+    /// Orders issued on a route with no measured delay: never counted.
+    pub unmeasured: u64,
 }
 
 fn spread(bid: Option<&Q>, ask: Option<&Q>) -> Option<String> {
@@ -71,12 +76,19 @@ fn spread(bid: Option<&Q>, ask: Option<&Q>) -> Option<String> {
 }
 
 impl Fills {
-    /// Take one item the markout fold emitted.
-    pub fn observe(&mut self, item: &Emitted) {
+    /// Take one item the markout fold emitted, with the routes as measured at its cut.
+    pub fn observe(&mut self, item: &Emitted, routes: &Routes) {
         match item {
             Emitted::Action(action, baseline) => {
-                let (Source::Counterfactual, Some(arrival_ns)) = (&action.source, action.arrival_ns)
-                else {
+                let Source::Counterfactual = &action.source else {
+                    return;
+                };
+                let arrival = match action.arrival_ns {
+                    Some(ns) => Some(ns),
+                    None => routes.round_trip_ns(&action.origin, action.cut),
+                };
+                let Some(arrival_ns) = arrival.filter(|ns| action.horizons.contains(ns)) else {
+                    self.unmeasured += 1;
                     return;
                 };
                 self.open.insert(
@@ -147,7 +159,7 @@ impl Fills {
         risk: &Q,
     ) -> Result<(CredalSet, BTreeMap<String, u64>), String> {
         let mut laws = Vec::new();
-        let mut seen: Vec<OrderRef> = Vec::new();
+        let mut seen: BTreeSet<(String, Key, bool, bool, String, String)> = BTreeSet::new();
         let mut refusals: BTreeMap<String, u64> = BTreeMap::new();
         let mut refuse = |why: &str| *refusals.entry(why.to_owned()).or_default() += 1;
         let touches = touches(view);
@@ -157,11 +169,16 @@ impl Fills {
                     if !leg.mode.immediate() {
                         continue;
                     }
-                    let order = OrderRef::of(leg);
-                    if seen.contains(&order) {
+                    if !seen.insert((
+                        leg.origin.clone(),
+                        leg.listing.clone(),
+                        leg.side == Side::Buy,
+                        leg.mode.post_only,
+                        format_ratio(&leg.limit),
+                        format_ratio(&leg.quantity),
+                    )) {
                         continue;
                     }
-                    seen.push(order);
                     let (bid, ask) = match touches.get(&(leg.origin.clone(), leg.listing.clone())) {
                         Some((bid, ask)) => (bid.clone(), ask.clone()),
                         None => (None, None),
