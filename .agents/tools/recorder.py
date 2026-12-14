@@ -16,10 +16,13 @@ It never deletes or rewrites a tape file. The tape writer is the only process
 that removes one, and it does so only after it has matched a receipt's sha256
 and byte count against its own sealed receipt for that file.
 
-Which files are sealed: in each store (custody_, ledger_, seg_) every file but
-the highest-numbered one, which the writer still has open. A market segment is
-uploaded once it is in its compacted columnar form, so the object that is kept
-is the file that stays on disk.
+Which files are sealed: while the writer has the tape open, in each store
+(custody_, ledger_, seg_) every file but the highest-numbered one, which it is
+still writing; a market segment is uploaded once it is in its compacted columnar
+form, so the object that is kept is the file that stays on disk. Once the writer
+has let the tape go, every file is as it stays, the last of each store included.
+The writer says which it is: it holds an exclusive lock on TAPE/LOCK for as long
+as it has the tape open (rust/tape/src/store.rs).
 
 Governing bodies (TAPE/blobs/<aa>/<sha256>) are named by their digest, so each
 is stored create-only under BLOBS/<aa>/<sha256> and storing one twice is the
@@ -31,7 +34,8 @@ pruned tape without it. The writer appends to it, so each pass stores the bytes
 it read under PREFIX/retention/<sha256>.zst and the receipt for retention.zst
 names the latest.
 
-The process wakes when the directory changes (inotify), not on a timer.
+The process wakes when the directory changes (inotify), not on a timer, and ends
+once the tape is closed and wholly archived: one recorder runs per tape.
 
     recorder.py TAPE gs://BUCKET/PREFIX [gs://BUCKET/BLOBS]
 
@@ -42,6 +46,7 @@ from __future__ import annotations
 import base64
 import ctypes
 import ctypes.util
+import fcntl
 import hashlib
 import io
 import json
@@ -62,13 +67,33 @@ COLUMNAR_MAGIC = b'\xff\xff\xff\xff' + b'SACOL001'
 METADATA = 'http://metadata.google.internal/computeMetadata/v1'
 
 
-def sealed(names):
-    """Sealed tape files among `names`: all but the open (highest) file of each store."""
+def closed(tape):
+    """Whether the tape's writer has let it go. The writer holds an exclusive lock on TAPE/LOCK
+    while it has the tape open, so a lock this process can take says no writer does. A tape no
+    writer has opened yet has no LOCK, and is not closed."""
+    try:
+        fd = os.open(tape / 'LOCK', os.O_RDONLY)
+    except FileNotFoundError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    else:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return True
+    finally:
+        os.close(fd)
+
+
+def sealed(names, tape_closed=False):
+    """Sealed tape files among `names`: on an open tape all but the open (highest) file of each
+    store, on a closed tape every file."""
     result = []
     for prefix in STORES:
         files = sorted(n for n in names if n.startswith(prefix) and n.endswith('.zst')
                        and n[len(prefix):-4].isdigit())
-        result.extend(files[:-1])
+        result.extend(files if tape_closed else files[:-1])
     return result
 
 
@@ -189,13 +214,15 @@ def store_receipt(tape, bucket, file_name):
     bucket.store(path, md5, len(content), name=f'archive/{path.name}', content=content)
 
 
-def archive_once(tape, bucket, is_columnar=columnar):
-    """Archive every sealed file that has no receipt for its current bytes. Returns the names."""
+def archive_once(tape, bucket, is_columnar=columnar, tape_closed=False):
+    """Archive every sealed file that has no receipt for its current bytes. Returns the names.
+    On a closed tape nothing will compact a row-form segment any more, so it is archived as it
+    stays."""
     names = set(os.listdir(tape))
     done = []
-    for file_name in sealed(names):
+    for file_name in sealed(names, tape_closed):
         path = tape / file_name
-        if file_name.startswith('seg_') and not is_columnar(path):
+        if file_name.startswith('seg_') and not tape_closed and not is_columnar(path):
             continue
         try:
             sha256, md5, size = digests(path)
@@ -307,13 +334,24 @@ def run(argv):
     blobs = Bucket(argv[3] if len(argv) == 4 else argv[2].rstrip('/') + '/blobs')
     changes = Changes(tape)
     while True:
-        for name in archive_once(tape, bucket):
+        # Read before the pass: what a writer adds after this is the next pass's.
+        tape_closed = closed(tape)
+        archived = 0
+        for name in archive_once(tape, bucket, tape_closed=tape_closed):
             print(f'archived {name}', flush=True)
+            archived += 1
         for name in archive_blobs(tape, blobs):
             print(f'archived blob {name}', flush=True)
+            archived += 1
         name = archive_retention(tape, bucket)
         if name is not None:
             print(f'archived {name}', flush=True)
+            archived += 1
+        if tape_closed:
+            if archived == 0:
+                print(f'{tape.name} is closed and wholly archived', flush=True)
+                return 0
+            continue
         changes.wait()
 
 

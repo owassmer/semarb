@@ -217,7 +217,7 @@ def environment(mandate_args):
     }.items())
 (config / 'capture.env').write_text(environment(''))
 (config / 'recorder.env').write_text(
-    f"SEMARB_TAPE_ARCHIVE={host['bucket']['tapes']}/{tape.name}\nSEMARB_BLOB_ARCHIVE={host['bucket']['blobs']}\n")
+    f"SEMARB_TAPES_ARCHIVE={host['bucket']['tapes']}\nSEMARB_BLOB_ARCHIVE={host['bucket']['blobs']}\n")
 current = Path(desk['current'])
 staged = current.with_name(current.name + '.next')
 if staged.is_symlink():
@@ -300,7 +300,16 @@ else:
     (config / 'capture.env').write_text(environment(f'--mandate {mandate_path} --mandate-sha256 {sha256(mandate_path)}'))
 # Every other unit the release ships follows the tape capture records: it is enabled and (re)started
 # with it, so nothing a release carries is left off.
-followers = sorted(unit.stem for unit in (release / 'systemd').glob('*.service') if unit.stem != 'semarb-capture')
+# A unit shipped as `name@.service` runs once per tape, its instance the tape's directory name, so a
+# new tape's instance never stops an older tape's. The one unit it was before is retired.
+followers = sorted(unit.stem + (tape.name if unit.stem.endswith('@') else '')
+                   for unit in (release / 'systemd').glob('*.service') if unit.stem != 'semarb-capture')
+for unit in (release / 'systemd').glob('*@.service'):
+    former = units / unit.name.replace('@.service', '.service')
+    if former.exists():
+        sh('systemctl', 'disable', '--now', former.stem, check=False)
+        former.unlink()
+        sh('systemctl', 'daemon-reload')
 sh('systemctl', 'enable', 'semarb-capture', *followers)
 sh('systemctl', 'restart', *followers)
 print(json.dumps({'tape': str(tape), 'first_envelope': first, 'bus': bus, 'word': word, 'refusal': refusal,
@@ -359,7 +368,14 @@ if not stated:
     raise SystemExit('capture did not state its tape after the upgrade: ' + sh('tail', '-n', '15', str(root / 'capture.err'), check=False)[-1200:])
 if stated[0] != before[-1]:
     raise SystemExit(f'the tape states another first envelope: {stated[0]} after {before[-1]}')
-followers = sorted(unit.stem for unit in (release / 'systemd').glob('*.service') if unit.stem != 'semarb-capture')
+followers = sorted(unit.stem + (Path(tape).name if unit.stem.endswith('@') else '')
+                   for unit in (release / 'systemd').glob('*.service') if unit.stem != 'semarb-capture')
+for unit in (release / 'systemd').glob('*@.service'):
+    former = units / unit.name.replace('@.service', '.service')
+    if former.exists():
+        sh('systemctl', 'disable', '--now', former.stem, check=False)
+        former.unlink()
+        sh('systemctl', 'daemon-reload')
 sh('systemctl', 'enable', 'semarb-capture', *followers)
 sh('systemctl', 'restart', *followers)
 print(json.dumps({'tape': tape, 'release': sha, 'first_envelope': stated[0],

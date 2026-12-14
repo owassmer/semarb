@@ -1,0 +1,24 @@
+# The recorder of one tape (the instance name is the tape's directory name): uploads its sealed
+# files, governing bodies and retention index to the bucket and leaves a receipt beside each
+# sealed file. It holds no venue key and never deletes a tape file. It ends once its tape is
+# closed and wholly archived, so a new tape's recorder never stops an older tape's. Placed by the
+# release as /etc/systemd/system/semarb-recorder@.service.
+[Unit]
+Description=SemArb recorder for %i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+UMask=0077
+Nice=10
+IOSchedulingClass=idle
+# recorder.env states where tapes and governing bodies are archived; a tape's prefix is its name.
+EnvironmentFile=/data/operating/config/recorder.env
+ExecStart=/usr/bin/python3 -IS /opt/semarb/current/recorder.py /data/operating/%i ${SEMARB_TAPES_ARCHIVE}/%i ${SEMARB_BLOB_ARCHIVE}
+Restart=on-failure
+RestartSec=10s
+StandardOutput=append:/data/operating/recorder.log
+StandardError=append:/data/operating/recorder.err
+
+[Install]
+WantedBy=multi-user.target

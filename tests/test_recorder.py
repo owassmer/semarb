@@ -3,10 +3,12 @@
 It never removes a tape file: only the tape writer prunes, on a receipt it has verified.
 """
 import base64
+import fcntl
 import hashlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import tempfile
 import urllib.error
@@ -64,6 +66,50 @@ def test_sealed_is_every_file_but_the_open_one_of_each_store():
              'seg_00000000.zst', 'seg_00000001.zst', 'seg_00000002.zst', 'retention.zst',
              'seg_00000001.zst.compact.tmp', 'LOCK', 'live'}
     assert recorder.sealed(names) == ['ledger_00000000.zst', 'seg_00000000.zst', 'seg_00000001.zst']
+    # Once the writer has let the tape go, the last file of each store is as it stays.
+    assert recorder.sealed(names, tape_closed=True) == [
+        'custody_00000000.zst', 'ledger_00000000.zst', 'ledger_00000001.zst',
+        'seg_00000000.zst', 'seg_00000001.zst', 'seg_00000002.zst']
+
+
+def test_a_tape_is_closed_when_its_writer_holds_no_lock_and_never_before_one_opened_it():
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        # No writer has opened it: no LOCK, not closed.
+        assert recorder.closed(root) is False
+        (root / 'LOCK').write_bytes(b'')
+        writer = os.open(root / 'LOCK', os.O_RDWR)
+        fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert recorder.closed(root) is False
+        os.close(writer)
+        assert recorder.closed(root) is True
+        # Asking takes no lock a later writer would find held.
+        again = os.open(root / 'LOCK', os.O_RDWR)
+        fcntl.flock(again, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.close(again)
+
+
+def test_a_closed_tape_is_archived_whole_and_the_recorder_ends(monkeypatch, capsys):
+    with tempfile.TemporaryDirectory() as temp:
+        root = tape(Path(temp), {
+            'ledger_00000000.zst': b'L0', 'ledger_00000001.zst': b'the tail',
+            'seg_00000000.zst': b'row form, never compacted', 'custody_00000000.zst': b'C0', 'LOCK': b''})
+        store = Store()
+        writer = os.open(root / 'LOCK', os.O_RDWR)
+        fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # While the writer holds the tape, the last file of each store stays out.
+        assert recorder.archive_once(root, bucket(store), is_columnar=lambda p: False,
+                                     tape_closed=recorder.closed(root)) == ['ledger_00000000.zst']
+        os.close(writer)
+        real = recorder.Bucket
+        monkeypatch.setattr(recorder, 'Bucket', lambda uri: real(uri, authorize=lambda: 't', open_url=store))
+        monkeypatch.setattr(recorder, 'Changes', lambda directory: None)
+        assert recorder.run(['recorder.py', str(root), 'gs://b/ashburn/tapes/t1']) == 0
+        for name, body in [('custody_00000000.zst', b'C0'), ('ledger_00000001.zst', b'the tail'),
+                           ('seg_00000000.zst', b'row form, never compacted')]:
+            assert store.objects[f'ashburn%2Ftapes%2Ft1%2F{name}'] == body
+            assert (root / 'archive' / f'{name}.receipt').exists()
+        assert capsys.readouterr().out.splitlines()[-1].endswith('is closed and wholly archived')
 
 
 def test_archives_sealed_files_once_and_again_only_when_their_bytes_change():
