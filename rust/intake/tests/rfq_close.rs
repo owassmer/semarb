@@ -81,7 +81,7 @@ fn send(fold: &mut Fold, env: Envelope) {
 }
 
 fn open(fold: &Fold) -> Vec<String> {
-    fold.view()
+    fold.market()
         .open_rfqs()
         .values()
         .filter(|record| record.origin == ORIGIN)

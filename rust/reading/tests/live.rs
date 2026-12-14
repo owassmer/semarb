@@ -20,7 +20,7 @@ use view::{Stamp, View};
 const REPLY: &str = include_str!("fixtures/kalshi_kxhighny_markets_reply.json");
 
 /// Apply every event of one declared frame to the view, and fold each into System One.
-fn frame(view: &mut View, one: &mut SystemOne, origin: &str, channel: &str, bytes: &[u8]) {
+fn frame(view: &mut view::Folded, one: &mut SystemOne, origin: &str, channel: &str, bytes: &[u8]) {
     let stamp = Stamp {
         monotonic_ns: view.cut_u64(),
         wall_ns: 1_797_134_400_000_000_000,
@@ -34,13 +34,13 @@ fn frame(view: &mut View, one: &mut SystemOne, origin: &str, channel: &str, byte
 }
 
 /// The venue's declarations, then the reply, folded event by event.
-fn folded(reply: &[u8]) -> (View, SystemOne) {
+fn folded(reply: &[u8]) -> (view::Folded, SystemOne) {
     folded_on(&[("rest/markets", reply)])
 }
 
 /// The venue's declarations, then each Kalshi reply on its channel, folded event by event.
-fn folded_on(replies: &[(&str, &[u8])]) -> (View, SystemOne) {
-    let mut view = View::new();
+fn folded_on(replies: &[(&str, &[u8])]) -> (view::Folded, SystemOne) {
+    let mut view = view::Folded::default();
     let mut one = SystemOne::new("system-one test").expect("a version");
     let dir = codec::terms::locate_sources_dir().expect("rows/sources");
     for f in codec::provenance::load_scoped_bundle(&dir, |_| false)
@@ -245,7 +245,7 @@ fn ladder(fixture: &Value) -> (View, SystemOne) {
         frame(&mut view, &mut one, "issuer", "http/governing", &governing_record(url, body));
     }
     frame(&mut view, &mut one, "kalshi", "rest/events_settled", &event);
-    (view, one)
+    (view.view, one)
 }
 
 fn markets(fixture: &Value) -> &Vec<Value> {

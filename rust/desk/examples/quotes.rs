@@ -99,7 +99,7 @@ fn main() -> Result<(), String> {
             let _ = fold.take(&env);
         } else {
             passed += 1;
-            fold.view_mut().advance(
+            fold.folded_mut().view.advance(
                 env.seq.0,
                 view::Stamp {
                     wall_ns: env.stamp.wall_ns,
@@ -109,6 +109,7 @@ fn main() -> Result<(), String> {
         }
     }
     let view = fold.view();
+    let market = fold.market();
     let mut printed = 0u64;
     for listing in view
         .listings()
@@ -123,13 +124,18 @@ fn main() -> Result<(), String> {
                 continue;
             }
         }
-        let quote = view.top_quote(&origin, &listing.agreement);
-        let book = view.book(&origin, &listing.agreement);
+        let quote = market.top(&origin, &listing.agreement);
+        let book = market.book(&origin, &listing.agreement);
         if quote.is_none() && book.is_none() {
             continue;
         }
-        let level = |level: Option<&exact::schema::BookLevel>| {
-            level.map(|l| json!({ "price": decimal(&l.price), "size": decimal(&l.qty) }))
+        let level = |level: Option<exact::schema::BookLevel>| {
+            level.map(|l| {
+                json!({
+                    "price": decimal(&l.price),
+                    "size": decimal(&l.qty),
+                })
+            })
         };
         printed += 1;
         println!(

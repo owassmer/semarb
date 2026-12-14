@@ -37,7 +37,6 @@ use tape::live::{Nudge, Taken, Tap};
 use tape::record::{Envelope, Record, Seq};
 use tape::store::{TapeReader, TapeWriter};
 use view::encoding::Encoded;
-use view::View;
 
 use crate::latency::{LatencyRegistry, LatencySeries};
 use crate::StopSignal;
@@ -130,7 +129,7 @@ pub struct Ended;
 
 struct Read {
     through: u64,
-    run: Box<dyn FnOnce(&View) + Send>,
+    run: Box<dyn FnOnce(&view::Folded) + Send>,
 }
 
 /// Where a fold restarted from its ops store stood when it started.
@@ -244,12 +243,12 @@ impl Ledger {
     pub fn ask<R: Send + 'static>(
         &self,
         through: Seq,
-        read: impl FnOnce(&View) -> R + Send + 'static,
+        read: impl FnOnce(&view::Folded) -> R + Send + 'static,
     ) -> Result<Asked<R>, Ended> {
         let (reply, answer) = mpsc::sync_channel(1);
-        let run = Box::new(move |view: &View| {
+        let run = Box::new(move |folded: &view::Folded| {
             // A caller that stopped waiting is not an error of the fold's.
-            let _ = reply.send(read(view));
+            let _ = reply.send(read(folded));
         });
         self.reads
             .send(Read {
@@ -265,7 +264,7 @@ impl Ledger {
     pub fn at<R: Send + 'static>(
         &self,
         through: Seq,
-        read: impl FnOnce(&View) -> R + Send + 'static,
+        read: impl FnOnce(&view::Folded) -> R + Send + 'static,
     ) -> Result<R, Ended> {
         self.ask(through, read)?.wait()
     }
@@ -273,7 +272,7 @@ impl Ledger {
     /// [`Ledger::at`] everything sequenced before this call.
     pub fn now<R: Send + 'static>(
         &self,
-        read: impl FnOnce(&View) -> R + Send + 'static,
+        read: impl FnOnce(&view::Folded) -> R + Send + 'static,
     ) -> Result<R, Ended> {
         self.at(self.writer.next_seq(), read)
     }
@@ -365,7 +364,7 @@ fn restored(
             publisher.taken()
         ));
     }
-    let replica = Replica::of(publisher.view().clone(), Some(blobs.clone()), publisher.taken());
+    let replica = Replica::ledger(publisher.view().clone(), Some(blobs.clone()), publisher.taken());
     let checkpointer = Checkpointer::new(replica, publisher.chain());
     Ok((publisher, store, checkpointer, restart))
 }
@@ -537,7 +536,7 @@ fn answer(waiting: &mut Vec<Read>, publisher: &Publisher) {
     }
     for read in std::mem::take(waiting) {
         if read.through <= publisher.taken() {
-            (read.run)(publisher.view());
+            (read.run)(publisher.fold().folded());
         } else {
             waiting.push(read);
         }

@@ -86,10 +86,10 @@ impl Experiment {
     }
 }
 impl Run {
-    pub(super) fn actions(&mut self, view: &View, t: &Transition) -> Result<(), String> {
+    pub(super) fn actions(&mut self, folded: &view::Folded, t: &Transition) -> Result<(), String> {
         let mut observations = BTreeMap::new();
         let started = std::time::Instant::now();
-        let rows = self.panel.step(view, t)?;
+        let rows = self.panel.step(folded, t)?;
         self.report.panel_ns += started.elapsed().as_nanos();
         for row in rows {
             self.table.observe(&row);
@@ -103,7 +103,7 @@ impl Run {
                     observations.entry(key.clone())
                 {
                     let a = Agreement::of(Scoped::of(&action.listing.0, &action.listing.1));
-                    let o = self.observation(view, t, &action.origin, &a, Some(action.book_seq))?;
+                    let o = self.observation(folded, t, &action.origin, &a, Some(action.book_seq))?;
                     if baseline.bid.as_ref().map(value).transpose()? != o.bid
                         || baseline.ask.as_ref().map(value).transpose()? != o.ask
                     {

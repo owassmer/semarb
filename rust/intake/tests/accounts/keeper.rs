@@ -88,7 +88,7 @@ fn run_after(rows: &[Record], start: usize, days: u64) -> Fold {
     fold
 }
 fn receipt(f: &Fold) -> Value {
-    let v = f.view();
+    let v = f.folded();
     let l = v
         .account("ibkr", ACCOUNT, &codec::num::usd_asset())
         .unwrap();
@@ -159,7 +159,7 @@ fn roster_replacement_reprices_and_cannot_reuse_inflight_request_ids() {
     let mut rows = original.clone();
     rows.push(roster.clone());
     let f = run(&rows);
-    assert_eq!(f.view().last_keeper_change(), Some(f.view().cut_u64() - 1));
+    assert_eq!(f.folded().last_keeper_change(), Some(f.folded().cut_u64() - 1));
     assert!(receipt(&f)["reported_not_coverage"]["summary"].is_null());
     let i = original
         .iter()
@@ -175,7 +175,7 @@ fn roster_replacement_reprices_and_cannot_reuse_inflight_request_ids() {
     pending.push(roster);
     pending.extend_from_slice(&original[j..]);
     assert!(run(&pending)
-        .view()
+        .folded()
         .position_delivery("ibkr", ACCOUNT)
         .is_none());
 }
@@ -230,7 +230,7 @@ fn no_cross_session_account_request_or_unrequested_empty_inventory() {
             _ => unreachable!(),
         }
         let f = run(&bad);
-        let v = f.view();
+        let v = f.folded();
         let observed = &receipt(&f)["reported_not_coverage"];
         if case <= 3 || case == 6 {
             assert!(observed["summary"].is_null(), "case {case}");
@@ -302,20 +302,21 @@ fn terminal_354_withdraws_only_the_bound_quote_even_during_positions() {
     let suffix = rows.split_off(after_request);
     rows.extend([subscribe(15), live(15), partial, tick(15)]);
     let quoted = run(&rows);
-    let quote = quoted.view().top_quotes().values().next().unwrap();
-    assert!(quote.bids[0].qty == Q::from_u64(700));
+    let quoted_cell = quoted.folded().market.cells().iter().find(|cell| cell.top.is_some()).unwrap();
+    let quote = quoted_cell.top.as_ref().unwrap();
+    assert!(quote.bids.first().unwrap().qty == Q::from_u64(700));
     let mut other_stream = terminal.clone();
     if let Record::Frame { stream_id, .. } = &mut other_stream {
         *stream_id += 1;
     }
     rows.push(other_stream);
     let unaffected = run(&rows);
-    let preserved = unaffected.view().top_quote("ibkr", &quote.listing).unwrap();
+    let preserved = unaffected.folded().market.top("ibkr", &quoted_cell.listing).unwrap();
     assert_eq!(preserved.cut, quote.cut);
     rows.push(terminal.clone());
-    assert!(run(&rows).view().top_quotes().is_empty());
+    assert!(run(&rows).folded().market.top_count() == 0);
     rows.extend([live(15), tick(15)]);
-    assert!(run(&rows).view().top_quotes().is_empty());
+    assert!(run(&rows).folded().market.top_count() == 0);
 
     // A duplicate refusal and late cancellation of 15 must spare its replacement.
     rows.extend([subscribe(16), live(16), tick(16)]);
@@ -323,10 +324,10 @@ fn terminal_354_withdraws_only_the_bound_quote_even_during_positions() {
     rows.extend([terminal, send(Request::CancelMktData { req_id: 15 }), unknown]);
     rows.extend(suffix);
     let result = run(&rows);
-    let replacement = result.view().top_quote("ibkr", &quote.listing).unwrap();
+    let replacement = result.folded().market.top("ibkr", &quoted_cell.listing).unwrap();
     assert_eq!(replacement.cut, restored_seq);
-    assert!(replacement.bids[0].qty == Q::from_u64(700));
-    assert!(result.view().position_delivery("ibkr", ACCOUNT).is_some());
+    assert!(replacement.bids.first().unwrap().qty == Q::from_u64(700));
+    assert!(result.folded().position_delivery("ibkr", ACCOUNT).is_some());
 }
 
 fn statement_run(case: usize) -> Vec<Record> {
@@ -389,15 +390,15 @@ fn the_account_opens_after_custody_and_a_restart_keeps_what_is_covered() {
     let first = run(&records);
     let covered = receipt(&first)["covered"].clone();
     let ledger = first
-        .view()
+        .folded()
         .account("ibkr", ACCOUNT, &codec::num::usd_asset())
         .expect("ledger");
     assert!(
         covered["total"].is_u64(),
         "{} opening={:?} cash={} statements={:?} postings={:?}",
         receipt(&first),
-        first.view().opening(ledger),
-        matches!(first.view().check_opening_cash(ledger), exact::certificate::Verdict::Established { .. }),
+        first.folded().opening(ledger),
+        matches!(first.folded().check_opening_cash(ledger), exact::certificate::Verdict::Established { .. }),
         ledger.cash_attestations.keys().collect::<Vec<_>>(),
         ledger.postings.values().map(|p| (p.cut, p.effective_at.is_some())).collect::<Vec<_>>()
     );

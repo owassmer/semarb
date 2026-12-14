@@ -73,7 +73,7 @@ fn sealed_receipts_preserve_global_order_socket_identity_and_retirement() {
     let u = frame(2, 7, Direction::In, update());
     let result = f.take_prepared(a.prepare(u.clone()).unwrap()).unwrap();
     assert!(result.events == cold.take(&u).events);
-    let old = f.view().book(origin, listing).unwrap();
+    let old = f.folded().market.book(origin, listing).unwrap();
     assert!(old.stream_id == 7 && old.cut == 2 && old.updated_at.wall_ns == 998);
     // A truncated frame cannot publish the valid part or poison socket 8.
     let mut bad = snapshot();
@@ -82,7 +82,7 @@ fn sealed_receipts_preserve_global_order_socket_identity_and_retirement() {
     let answer = f.take_prepared(a.prepare(err.clone()).unwrap()).unwrap();
     assert!(answer.decode_error.is_some() && answer.events.is_empty());
     assert_eq!(answer.decode_error, cold.take(&err).decode_error);
-    let restored = f.view().book(origin, listing).unwrap();
+    let restored = f.folded().market.book(origin, listing).unwrap();
     assert_eq!((restored.stream_id, restored.cut), (8, 1));
     let closed = Envelope {
         seq: Seq(4),
@@ -100,18 +100,18 @@ fn sealed_receipts_preserve_global_order_socket_identity_and_retirement() {
     assert_eq!(BookLane::reset(&closed), Some(8));
     f.take(&closed);
     cold.take(&closed);
-    assert!(f.view().book(origin, listing).is_none());
+    assert!(f.folded().market.book(origin, listing).is_none());
     let delayed = frame(5, 8, Direction::In, snapshot());
     let late = f
         .take_prepared(b.prepare(delayed.clone()).unwrap())
         .unwrap();
     assert_eq!(late.decode_error, cold.take(&delayed).decode_error);
     assert!(late.decode_error.is_some() && late.events.is_empty());
-    assert!(f.view().book(origin, listing).is_none());
+    assert!(f.folded().market.book(origin, listing).is_none());
     let replacement = frame(6, 9, Direction::In, snapshot());
     let fresh = BookLane::new(9).prepare(replacement.clone()).unwrap();
     assert!(f.take_prepared(fresh).unwrap().events == cold.take(&replacement).events);
-    let book = f.view().book(origin, listing).unwrap();
+    let book = f.folded().market.book(origin, listing).unwrap();
     assert_eq!((book.stream_id, book.cut), (9, 6));
     assert_eq!(cold.count(), f.count());
 }
@@ -306,7 +306,7 @@ fn recorded_lane_equals_cold_at_each_receipt() {
                 && out.decode_error == reference.decode_error,
             "receipt {cut}"
         );
-        assert!(hot.count() == cold.count() && hot.view().cut_u64() == cold.view().cut_u64());
+        assert!(hot.count() == cold.count() && hot.folded().cut_u64() == cold.folded().cut_u64());
         for ev in &out.events {
             let (Event::BookUpdates {
                 origin, listing, ..
@@ -320,8 +320,8 @@ fn recorded_lane_equals_cold_at_each_receipt() {
             else {
                 continue;
             };
-            if let Some(a) = hot.view().book(origin, listing) {
-                let b = cold.view().book(origin, listing).unwrap();
+            if let Some(a) = hot.folded().market.book(origin, listing) {
+                let b = cold.folded().market.book(origin, listing).unwrap();
                 assert!(
                     a.stream_id == b.stream_id
                         && a.bids == b.bids
@@ -330,22 +330,18 @@ fn recorded_lane_equals_cold_at_each_receipt() {
                         && a.cut == b.cut
                         && a.epoch == b.epoch
                         && a.last_sequence == b.last_sequence
-                        && a.records == b.records
                 );
                 for (side, ladder) in [(Side::Buy, &a.bids), (Side::Sell, &a.asks)] {
-                    assert!(ladder.iter().all(|l| l.qty.is_positive()));
-                    assert!(ladder
-                        .iter()
-                        .zip(ladder.iter().skip(1))
-                        .all(|(l, r)| matches!(
-                            (side, l.price.compare(&r.price)),
-                            (Side::Buy, exact::num::Cmp::Greater)
-                                | (Side::Sell, exact::num::Cmp::Less)
-                        )));
+                    let levels: Vec<_> = ladder.iter().collect();
+                    assert!(levels.iter().all(|l| l.qty.is_positive()));
+                    assert!(levels.iter().zip(levels.iter().skip(1)).all(|(l, r)| match side {
+                        Side::Buy => matches!(l.price.compare(&r.price), exact::num::Cmp::Greater),
+                        Side::Sell => matches!(l.price.compare(&r.price), exact::num::Cmp::Less),
+                    }));
                     depth += ladder.len();
                 }
             } else {
-                assert!(cold.view().book(origin, listing).is_none());
+                assert!(cold.folded().market.book(origin, listing).is_none());
             }
         }
         total += 1;

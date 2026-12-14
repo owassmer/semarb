@@ -5,6 +5,7 @@
 //! ordered issuer revision lineages, multi-asset windowed account ledgers, determinations,
 //! orthogonal streams/official releases/lifecycle signals/clock truths, and `--word` reserves.
 
+pub mod market;
 pub mod encoding;
 pub mod event;
 pub mod liquidity;
@@ -24,17 +25,17 @@ pub use source::{
     ConservationObligation, ConservationRequirement, ConservationSubject, OccurrenceSource,
     OrderFeeApplication, OrderFeeInputs, PostingInputs, RetainedSourceDocument,
 };
-pub use state::{DepthSide, PreparedBooks};
+pub use market::{Cell, Folded, Ladder, Market, OriginState, PreparedBooks, SocketBook, Top};
 pub use transition::{Act, DecisionRef, Op, OrderRequest, Transition};
 pub use state::{
-    AccountKey, AccountLedger, AccountTermKey, AcquisitionGapSummary, AcquisitionObligation, Book,
-    BookKey, ClockTruth, FillRecord, ForecastRecord, Key, LifecycleRecord, Listing,
+    AccountKey, AccountLedger, AccountTermKey, AcquisitionGapSummary, AcquisitionObligation,
+    ClockTruth, FillRecord, ForecastRecord, Key, LifecycleRecord, Listing,
     NormativeConflict, ObligationKey, ObligationKind, OfficialReleaseState, OrderRecord, PayoutFix,
     PoolCause, PositionKey, PositionRecord, PostingRecord, ReleaseKey, ReleaseRevision, Reserve,
     ReserveKey, Unexplained,
     RfqRecord, ScheduledTradingClose, SettlementClaimRecord, SharedResourceKey,
     SourceArchiveUnavailable, SourceLineage, SourceResolution, SourceRevision, StreamTickKey,
-    StreamTickState, TopQuote, View, WordState,
+    StreamTickState, View, WordState,
 };
 pub use terms::{
     AssetExchange, ExchangeRule, BrokerageSessionSpec, CancelForm, CancelQuery, CapitalEnvironmentSpec, CashHistorySpec,

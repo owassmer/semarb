@@ -760,31 +760,29 @@ impl Manifest {
         Ok(m)
     }
 
-    /// A receipt can arrive after more deltas. Reconstruct the cited prefix
-    /// of the active snapshot lineage, including the last change before pricing.
-    fn check_book(&self, book: &view::Book, expected: u64) -> Result<(), String> {
-        let mut last = None;
-        for record in &book.records {
-            let Mag::Small { value } = record else {
-                return Err("invalid book receipt".into());
-            };
-            if *value >= self.cut {
-                break;
-            }
-            if self.evidence_seqs.binary_search(value).is_err() {
-                return Err("incomplete book lineage".into());
-            }
-            last = Some(*value);
-        }
-        if last != Some(expected) {
+    /// The book a forecast priced on is named by its observation: the book's state at a cut is
+    /// a function of the tape up to that cut. A receipt can arrive after more deltas, so the
+    /// book is read as it stood before the forecast's cut: its last change then must be the one
+    /// the forecast priced, and the forecast must cite that cut and the snapshot the book is
+    /// built on (a delta alone establishes no book).
+    fn check_book(&self, book: &view::SocketBook, expected: u64) -> Result<(), String> {
+        let Some(last) = book.change_before(self.cut) else {
             return Err("book differs at pricing cut".into());
+        };
+        if last != expected {
+            return Err("book differs at pricing cut".into());
+        }
+        if self.evidence_seqs.binary_search(&expected).is_err()
+            || self.evidence_seqs.binary_search(&book.base).is_err()
+        {
+            return Err("incomplete book lineage".into());
         }
         Ok(())
     }
 
     fn check_order_books(
         &self,
-        view: &View,
+        folded: &view::Folded,
         menu: &PublicMenu,
         observed: u64,
     ) -> Result<(), String> {
@@ -800,7 +798,7 @@ impl Manifest {
                 continue;
             }
             let listing = members.get(order.claim).ok_or("unknown order listing")?;
-            let source = view
+            let source = folded
                 .execution_book(&order.origin, listing, &at)
                 .ok_or("missing active ticket book")?;
             if let Some(mirror) = source.mirror {
@@ -817,7 +815,8 @@ impl Manifest {
 
     /// Check the *physical* receipt against the pre-append world, including intervening
     /// close revisions, even preliminary determinations, and explicit early closes.
-    pub fn at_receipt(&self, view: &View, seq: Seq, wall_ns: u64) -> Result<Vec<Q>, String> {
+    pub fn at_receipt(&self, folded: &view::Folded, seq: Seq, wall_ns: u64) -> Result<Vec<Q>, String> {
+        let view = &folded.view;
         let observed = wall_ns.max(view.last_stamp().ok_or("missing prior receipt")?.wall_ns);
         let law = self.validate(seq, observed)?;
         let live = |listing: &Agreement| -> Result<(), String> {
@@ -854,7 +853,8 @@ impl Manifest {
                     .claims()
                     .find(|id| scoped_key(id.id()) == anchor.claim)
                     .ok_or("anchor outside forecast domain")?;
-                let book = view
+                let book = folded
+                    .market
                     .book(&anchor.origin, &listing)
                     .ok_or("missing anchor book")?;
                 self.check_book(book, expected)?;
@@ -862,7 +862,7 @@ impl Manifest {
         }
         if let Some(plan) = &self.observation {
             if let Some(menu) = &plan.menu {
-                self.check_order_books(view, menu, observed)?;
+                self.check_order_books(folded, menu, observed)?;
                 let claims = self.domain.claims().count();
                 let mut grids = Vec::with_capacity(menu.deliveries.len());
                 for d in &menu.deliveries {
@@ -915,7 +915,7 @@ impl Manifest {
 
 pub(crate) fn event(
     env: &Envelope,
-    view: &View,
+    folded: &view::Folded,
     store: Option<&BlobStore>,
 ) -> Result<Option<Event>, String> {
     let Record::Forecast {
@@ -936,7 +936,7 @@ pub(crate) fn event(
             if m.record(reference) != env.record {
                 return Err("forecast differs from manifest".into());
             }
-            m.at_receipt(view, env.seq, env.stamp.wall_ns)?;
+            m.at_receipt(folded, env.seq, env.stamp.wall_ns)?;
             return Ok(None);
         }
         // Historical records have no reproducible issuer; never admitted to the scorecard.

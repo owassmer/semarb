@@ -5507,7 +5507,7 @@ mod tests {
         // ContractData field 2 from alphard_ibkr_union, sequences 90169 and 78212.
         let call = decode_b64("CMaCsMcDEgVDRkJUQxoDT1BUIhwyMDI2MTIxMyAxNjoxNTowMCBVUy9DZW50cmFsKQAAAACAUOZAMgFDOQAAAAAAAPA/QglGT1JFQ0FTVFhSA1VTRFoYQ0ZCVENfMTIxMzI2MDBfNDU3MDBfWUVTYgVDRkJUQ6oBCDIwMjYxMjEz");
         let put = decode_b64("CNzal8cDEgVVSExHQRoDT1BUIggyMDI2MTIxMikAAAAAAABJQDIBUDkAAAAAAADwP0IJRk9SRUNBU1RYUgNVU0RaElVITEdBXzEyMTIyNl81MF9OT2IFVUhMR0GqAQgyMDI2MTIxMg==");
-        let mut view = View::new();
+        let mut view = view::Folded::default();
         let stamp = Stamp {
             wall_ns: 1_797_134_400_000_000_000,
             monotonic_ns: 1,
@@ -5554,7 +5554,7 @@ mod tests {
             }
         }
         assert!(sides(&view, &yes).is_empty());
-        let publish = |v: &mut View, bytes: &[u8]| {
+        let publish = |v: &mut view::Folded, bytes: &[u8]| {
             for event in crate::declared_frame(DOCUMENT_ORIGIN, document, "", 1, bytes).unwrap() {
                 v.apply(v.cut_u64(), stamp, &event);
             }
@@ -5687,7 +5687,7 @@ mod tests {
         // currency, account and value fields. No outside account required.
         let root =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/evidence/fixtures/ibkr/account");
-        let mut view = view::View::new();
+        let mut view = view::Folded::default();
         let mut seq = 0;
         for (file, summary) in [
             ("tws_v228_account_summary.json", true),
@@ -5766,7 +5766,7 @@ mod tests {
             assert!(read(Reader::Tws, "tws/v228", "", &encode("SettledCash", "EUR", "", "1")).is_err());
         }
         assert_eq!(view.account_terms_len(), 4);
-        assert!(view.stream_ticks().is_empty() && view.accounts().is_empty());
+        assert!(view.market.stream_ticks().is_empty() && view.accounts().is_empty());
     }
 
     #[test]
@@ -5965,7 +5965,7 @@ mod tests {
                             monotonic_ns: 1,
                             wall_ns: 1,
                         };
-                        let mut v = view::View::new();
+                        let mut v = view::Folded::default();
                         if early {
                             v.apply(1, stamp, &post);
                         }

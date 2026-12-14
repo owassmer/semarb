@@ -15,7 +15,6 @@ use tape::record::Seq;
 use view::liquidity::{
     check_inventory_uses, reserved_uses, RecordedLiquidityReservation, RecordedRouteUse,
 };
-use view::View;
 
 pub struct CheckedLiquidity {
     pub reservation: RecordedLiquidityReservation,
@@ -26,23 +25,24 @@ pub struct CheckedLiquidity {
 /// jointly with the custodian's recorded reservations. This is an observed-capacity bound, not a
 /// promise of fills; the economic policy separately has to cover partial/no-fill trajectories.
 pub fn admit_wire_liquidity(
-    view: &View,
+    folded: &view::Folded,
     origin: &str,
     body: &Value,
     at: &UtcInstant,
 ) -> Result<CheckedLiquidity, String> {
-    let wire = decode_order_wire(origin, body, view).map_err(str::to_owned)?;
+    let view = &folded.view;
+    let wire = decode_order_wire(origin, body, folded).map_err(str::to_owned)?;
     let listing = view
         .resolved_listing_by_code(origin, &wire.listing_code)
         .ok_or("liquidity_listing_unestablished")?;
     let inventory = view::liquidity::LiquidityInventory::for_orders(
-        view,
+        folded,
         at,
         [(origin.to_owned(), listing.agreement)],
     );
     let held = reserved_uses(view, &inventory)
         .map_err(|e| format!("liquidity_reservation_binding:{e:?}"))?;
-    let (proposed, result) = project(view, &inventory, origin, body)?;
+    let (proposed, result) = project(folded, &inventory, origin, body)?;
     match check_inventory_uses(&inventory.resources, &inventory.routes, &held, &proposed) {
         Verdict::Established { .. } => {}
         Verdict::Refuted { .. } => return Err("liquidity_capacity_exceeded".to_owned()),
@@ -60,12 +60,13 @@ impl CheckedLiquidity {
 /// Bind the native wire to the exact depth that would be consumed. The
 /// callers independently verify it as proposed or already reserved, never both.
 pub(crate) fn project(
-    view: &View,
+    folded: &view::Folded,
     inventory: &view::liquidity::LiquidityInventory,
     origin: &str,
     body: &Value,
 ) -> Result<(Vec<RouteUse>, CheckedLiquidity), String> {
-    let wire = decode_order_wire(origin, body, view).map_err(str::to_owned)?;
+    let view = &folded.view;
+    let wire = decode_order_wire(origin, body, folded).map_err(str::to_owned)?;
     let listing = view
         .resolved_listing_by_code(origin, &wire.listing_code)
         .ok_or("liquidity_listing_unestablished")?;

@@ -29,7 +29,7 @@ use exact::{
 };
 use intake::order_wire::format_ratio;
 use std::collections::{BTreeMap, BTreeSet};
-use view::{Key, View};
+use view::{Folded, Key};
 
 /// A kind of order: a fill law's coordinate.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -175,7 +175,7 @@ impl Fills {
     /// `1/((k+1)(k+2))` of it). Also how many of the menus' orders no count speaks to, by why.
     pub fn laws(
         &self,
-        view: &View,
+        view: &Folded,
         scoped: &Scoped,
         risk: &Q,
     ) -> Result<(CredalSet, BTreeMap<String, u64>), String> {
@@ -250,23 +250,16 @@ impl Fills {
 }
 
 /// The best bid and ask displayed for every listing at the cut, a full book before its top quote.
-fn touches(view: &View) -> BTreeMap<(String, Key), (Option<Q>, Option<Q>)> {
+fn touches(view: &Folded) -> BTreeMap<(String, Key), (Option<Q>, Option<Q>)> {
+    let price = |l: exact::schema::BookLevel| l.price;
     let mut out = BTreeMap::new();
-    for ((origin, _), book) in view.books() {
-        out.entry((origin.clone(), view::scoped_key(book.listing.id()))).or_insert_with(|| {
-            (
-                book.bids.first().map(|l| l.price.clone()),
-                book.asks.first().map(|l| l.price.clone()),
-            )
-        });
-    }
-    for ((origin, _), top) in view.top_quotes() {
-        out.entry((origin.clone(), view::scoped_key(top.listing.id()))).or_insert_with(|| {
-            (
-                top.bids.first().map(|l| l.price.clone()),
-                top.asks.first().map(|l| l.price.clone()),
-            )
-        });
+    for cell in view.market.cells() {
+        let touch = match (&cell.book, &cell.top) {
+            (Some(book), _) => (book.bids.first().map(price), book.asks.first().map(price)),
+            (None, Some(top)) => (top.bids.first().map(price), top.asks.first().map(price)),
+            (None, None) => continue,
+        };
+        out.insert((cell.origin.clone(), view::scoped_key(cell.listing.id())), touch);
     }
     out
 }

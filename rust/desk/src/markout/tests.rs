@@ -136,11 +136,11 @@ fn depth_deterioration_does_not_become_a_paid_fill_or_a_gap_loss() {
         .resolved_listing_by_code("coinbase", "BTC-USD")
         .unwrap()
         .agreement;
-    let book = f.view().book("coinbase", &listing).unwrap();
-    let ask = book.asks.first().unwrap().clone();
-    let bid = book.bids.first().unwrap().clone();
+    let book = f.folded().market.book("coinbase", &listing).unwrap();
+    let ask = book.asks.first().unwrap();
+    let bid = book.bids.first().unwrap();
     let mut panel = Fold::new(vec![1, 2], Routes::default()).unwrap();
-    let rows = panel.step(f.view(), &t).unwrap();
+    let rows = panel.step(f.folded(), &t).unwrap();
     let mut table = Table::default();
     let mut buy = None;
     let mut sell = None;
@@ -199,12 +199,12 @@ fn depth_deterioration_does_not_become_a_paid_fill_or_a_gap_loss() {
             sending_wall_ns: None,
         }],
     };
-    assert!(panel.step(f.view(), &delta).is_err());
-    f.view_mut().apply_transition(&delta);
+    assert!(panel.step(f.folded(), &delta).is_err());
+    f.folded_mut().apply_transition(&delta);
     let mut seen = 0;
     let mut changes = 0;
     let (mut proceeds, mut closing) = (None, None);
-    let rows = panel.step(f.view(), &delta).unwrap();
+    let rows = panel.step(f.folded(), &delta).unwrap();
     assert!(panel.unpriced.is_empty(), "{:?}", panel.unpriced);
     for item in rows {
         table.observe(&item);
@@ -248,8 +248,8 @@ fn depth_deterioration_does_not_become_a_paid_fill_or_a_gap_loss() {
     let proceeds = proceeds.unwrap();
     let (action, base) = sold.unwrap();
     let offered = f
-        .view()
-        .book("coinbase", &market)
+        .folded()
+        .market.book("coinbase", &market)
         .unwrap()
         .asks
         .iter()
@@ -308,8 +308,8 @@ fn depth_deterioration_does_not_become_a_paid_fill_or_a_gap_loss() {
         ],
     };
     let first = entered(1);
-    f.view_mut().apply_transition(&first);
-    let mut issued = panel.step(f.view(), &first).unwrap();
+    f.folded_mut().apply_transition(&first);
+    let mut issued = panel.step(f.folded(), &first).unwrap();
     let Some(Emitted::Action(own, _)) = issued.pop() else {
         panic!(
             "the entered order is issued as an action: {:?}",
@@ -326,8 +326,8 @@ fn depth_deterioration_does_not_become_a_paid_fill_or_a_gap_loss() {
     assert_eq!((own.cut, own.book_seq), (first.cut, delta.cut));
     // The same client order written again is no second action.
     let again = entered(2);
-    f.view_mut().apply_transition(&again);
-    assert!(panel.step(f.view(), &again).unwrap().is_empty());
+    f.folded_mut().apply_transition(&again);
+    assert!(panel.step(f.folded(), &again).unwrap().is_empty());
     assert_eq!(panel.refusals.get("own order registered twice"), Some(&1));
     let fee = Q::from_u64(1);
     let report = Transition {
@@ -374,9 +374,9 @@ fn depth_deterioration_does_not_become_a_paid_fill_or_a_gap_loss() {
         })
         .collect(),
     };
-    f.view_mut().apply_transition(&report);
+    f.folded_mut().apply_transition(&report);
     let mut reported = 0;
-    for item in panel.step(f.view(), &report).unwrap() {
+    for item in panel.step(f.folded(), &report).unwrap() {
         if let Emitted::Label(row) = item {
             if row.action != own.id() {
                 continue;
@@ -428,12 +428,12 @@ fn a_receipt_that_leaves_the_full_book_standing_does_not_end_its_paths() {
         .resolved_listing_by_code("coinbase", "BTC-USD")
         .unwrap()
         .agreement;
-    let book = f.view().book("coinbase", &listing).unwrap();
-    let ask = book.asks.first().unwrap().clone();
-    let bid = book.bids.first().unwrap().clone();
+    let book = f.folded().market.book("coinbase", &listing).unwrap();
+    let ask = book.asks.first().unwrap();
+    let bid = book.bids.first().unwrap();
     let mut panel = Fold::new(vec![2], Routes::default()).unwrap();
     let issued = panel
-        .step(f.view(), &t)
+        .step(f.folded(), &t)
         .unwrap()
         .iter()
         .filter(|item| matches!(item, Emitted::Action(..)))
@@ -466,10 +466,10 @@ fn a_receipt_that_leaves_the_full_book_standing_does_not_end_its_paths() {
             sequence: None,
         },
     );
-    f.view_mut().apply_transition(&top);
-    assert_eq!(f.view().book("coinbase", &listing).unwrap().cut, t.cut);
-    assert!(f.view().top_quote("coinbase", &listing).is_some());
-    assert!(panel.step(f.view(), &top).unwrap().is_empty());
+    f.folded_mut().apply_transition(&top);
+    assert_eq!(f.folded().market.book("coinbase", &listing).unwrap().cut, t.cut);
+    assert!(f.folded().market.top("coinbase", &listing).is_some());
+    assert!(panel.step(f.folded(), &top).unwrap().is_empty());
     // At the delay the same displayed depth still stands, and every path
     // issued on it is labelled as observed, not as cut short.
     let later = at(
@@ -488,11 +488,11 @@ fn a_receipt_that_leaves_the_full_book_standing_does_not_end_its_paths() {
             sequence: Some(25),
         },
     );
-    f.view_mut().apply_transition(&later);
+    f.folded_mut().apply_transition(&later);
     // (A resting order's label is cut short here for its own reason: this
     // fixture carries no print stream to say nothing traded through it.)
     let mut fills = 0;
-    for item in panel.step(f.view(), &later).unwrap() {
+    for item in panel.step(f.folded(), &later).unwrap() {
         if let Emitted::Label(row) = item {
             if let Kind::Fill {
                 filled,
@@ -510,7 +510,7 @@ fn a_receipt_that_leaves_the_full_book_standing_does_not_end_its_paths() {
     // stream is retired does end the full book's paths.
     let mut gone = Fold::new(vec![2], Routes::default()).unwrap();
     let (mut g, t) = coinbase_book();
-    gone.step(g.view(), &t).unwrap();
+    gone.step(g.folded(), &t).unwrap();
     let mut retire = top.clone();
     retire.ops.insert(
         0,
@@ -519,9 +519,9 @@ fn a_receipt_that_leaves_the_full_book_standing_does_not_end_its_paths() {
             stream_id: 1,
         },
     );
-    g.view_mut().apply_transition(&retire);
-    assert!(g.view().book("coinbase", &listing).is_none());
-    let cut_short = gone.step(g.view(), &retire).unwrap();
+    g.folded_mut().apply_transition(&retire);
+    assert!(g.folded().market.book("coinbase", &listing).is_none());
+    let cut_short = gone.step(g.folded(), &retire).unwrap();
     assert!(cut_short
         .iter()
         .any(|item| matches!(item, Emitted::Label(row) if row.censored)));
@@ -539,15 +539,14 @@ fn accounts_charged_alike_price_one_order_and_accounts_charged_differently_do_no
             .unwrap()
             .agreement;
         let ask = f
-            .view()
-            .book("coinbase", &listing)
+            .folded()
+            .market.book("coinbase", &listing)
             .unwrap()
             .asks
             .first()
-            .unwrap()
-            .clone();
+            .unwrap();
         let mut panel = Fold::new(vec![1], Routes::default()).unwrap();
-        let mut rows = panel.step(f.view(), &t).unwrap();
+        let mut rows = panel.step(f.folded(), &t).unwrap();
         let delta = Transition {
             cut: t.cut + 1,
             stamp: view::Stamp {
@@ -571,8 +570,8 @@ fn accounts_charged_alike_price_one_order_and_accounts_charged_differently_do_no
                 sending_wall_ns: None,
             }],
         };
-        f.view_mut().apply_transition(&delta);
-        rows.extend(panel.step(f.view(), &delta).unwrap());
+        f.folded_mut().apply_transition(&delta);
+        rows.extend(panel.step(f.folded(), &delta).unwrap());
         let cash = rows
             .iter()
             .filter_map(|item| match item {
@@ -651,16 +650,15 @@ fn an_offer_pulled_and_replaced_inside_the_delay_fills_the_order_that_arrives_af
             .unwrap()
             .agreement;
         let ask = f
-            .view()
-            .book("coinbase", &listing)
+            .folded()
+            .market.book("coinbase", &listing)
             .unwrap()
             .asks
             .first()
-            .unwrap()
-            .clone();
+            .unwrap();
         let mut panel = Fold::new(vec![3], Routes::default()).unwrap();
         let buy = panel
-            .step(f.view(), &t)
+            .step(f.folded(), &t)
             .unwrap()
             .into_iter()
             .find_map(|item| match item {
@@ -683,8 +681,8 @@ fn an_offer_pulled_and_replaced_inside_the_delay_fills_the_order_that_arrives_af
         let mut filled = None;
         for (n, set) in (1..).zip(steps) {
             let delta = levels(&t, n, &listing, set);
-            f.view_mut().apply_transition(&delta);
-            for item in panel.step(f.view(), &delta).unwrap() {
+            f.folded_mut().apply_transition(&delta);
+            for item in panel.step(f.folded(), &delta).unwrap() {
                 if let Emitted::Label(row) = item {
                     if let (
                         true,
@@ -767,13 +765,13 @@ fn every_limit_behind_the_best_is_issued_with_its_stated_chance() {
             .resolved_listing_by_code("coinbase", "BTC-USD")
             .unwrap()
             .agreement;
-        let book = f.view().book("coinbase", &listing).unwrap();
+        let book = f.folded().market.book("coinbase", &listing).unwrap();
         let (bid, ask) = (
-            book.bids.first().unwrap().clone(),
-            book.asks.first().unwrap().clone(),
+            book.bids.first().unwrap(),
+            book.asks.first().unwrap(),
         );
         let mut panel = Fold::new(vec![1], Routes::default()).unwrap();
-        panel.step(f.view(), &t).unwrap();
+        panel.step(f.folded(), &t).unwrap();
         // Forty levels a side behind the best, each a whole unit further out.
         let mut set = Vec::new();
         let (mut down, mut up) = (bid.price.clone(), ask.price.clone());
@@ -784,9 +782,9 @@ fn every_limit_behind_the_best_is_issued_with_its_stated_chance() {
             set.push((Side::Sell, up.clone(), ask.qty.clone()));
         }
         let deep = levels(&t, 1, &listing, set);
-        f.view_mut().apply_transition(&deep);
+        f.folded_mut().apply_transition(&deep);
         let actions: Vec<_> = panel
-            .step(f.view(), &deep)
+            .step(f.folded(), &deep)
             .unwrap()
             .into_iter()
             .filter_map(|item| match item {
@@ -850,9 +848,9 @@ fn top_quotes_lifecycle_halts_and_rejected_own_orders_label_exact_physics() {
         .resolved_listing_by_code("coinbase", "BTC-USD")
         .unwrap()
         .agreement;
-    let book = f.view().book("coinbase", &listing).unwrap();
-    let ask = book.asks.first().unwrap().clone();
-    let bid = book.bids.first().unwrap().clone();
+    let book = f.folded().market.book("coinbase", &listing).unwrap();
+    let ask = book.asks.first().unwrap();
+    let bid = book.bids.first().unwrap();
 
     // 1. Retire the full book stream and supply a top-of-book quote alone:
     // the fold issues touch actions on TopQuote with inclusion_prob == 1.
@@ -883,10 +881,10 @@ fn top_quotes_lifecycle_halts_and_rejected_own_orders_label_exact_physics() {
             },
         ],
     };
-    f.view_mut().apply_transition(&top_only);
-    assert!(f.view().book("coinbase", &listing).is_none());
+    f.folded_mut().apply_transition(&top_only);
+    assert!(f.folded().market.book("coinbase", &listing).is_none());
     let top_actions: Vec<_> = panel
-        .step(f.view(), &top_only)
+        .step(f.folded(), &top_only)
         .unwrap()
         .into_iter()
         .filter_map(|item| match item {
@@ -925,8 +923,8 @@ fn top_quotes_lifecycle_halts_and_rejected_own_orders_label_exact_physics() {
             },
         ],
     };
-    f.view_mut().apply_transition(&enter_own);
-    let mut own_emitted = panel.step(f.view(), &enter_own).unwrap();
+    f.folded_mut().apply_transition(&enter_own);
+    let mut own_emitted = panel.step(f.folded(), &enter_own).unwrap();
     let Some(Emitted::Action(own, _)) = own_emitted.pop() else {
         panic!("expected own action on top quote");
     };
@@ -987,8 +985,8 @@ fn top_quotes_lifecycle_halts_and_rejected_own_orders_label_exact_physics() {
         })
         .collect(),
     };
-    f.view_mut().apply_transition(&reject_and_fill);
-    let rej_rows = panel.step(f.view(), &reject_and_fill).unwrap();
+    f.folded_mut().apply_transition(&reject_and_fill);
+    let rej_rows = panel.step(f.folded(), &reject_and_fill).unwrap();
     assert_eq!(
         panel.refusals.get("fill on a refused or rejected own order"),
         Some(&1)
@@ -1022,9 +1020,9 @@ fn top_quotes_lifecycle_halts_and_rejected_own_orders_label_exact_physics() {
             sending_wall_ns: None,
         }],
     };
-    f.view_mut().apply_transition(&halt);
-    assert!(f.view().top_quote("coinbase", &listing).is_some());
-    let halted_rows = panel.step(f.view(), &halt).unwrap();
+    f.folded_mut().apply_transition(&halt);
+    assert!(f.folded().market.top("coinbase", &listing).is_some());
+    let halted_rows = panel.step(f.folded(), &halt).unwrap();
     // Counterfactual market paths were censored on halt, while the rejected own
     // order's horizon fill label stays uncensored at zero!
     assert!(halted_rows

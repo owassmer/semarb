@@ -220,13 +220,6 @@ fn level(out: &mut [f32], side: Option<&BookLevel>) -> Result<Option<f32>, Strin
     out[4..7].copy_from_slice(&rational(&v.qty));
     Ok(Some(value(&v.price)?))
 }
-fn total_qty<'a>(levels: impl Iterator<Item = &'a BookLevel>) -> Q {
-    let mut sum = Q::zero();
-    for lvl in levels {
-        sum = sum.add(&lvl.qty);
-    }
-    sum
-}
 impl History {
     pub fn with_learned(learned: Learned) -> Result<Self, String> {
         let mut history = Self::default();
@@ -454,7 +447,8 @@ impl History {
             tokens,
         })
     }
-    pub fn advance(&mut self, view: &View, transition: &Transition) -> Result<(), String> {
+    pub fn advance(&mut self, folded: &view::Folded, transition: &Transition) -> Result<(), String> {
+        let view = &folded.view;
         use burn::tensor::ElementConversion;
         if self.rates.is_empty() {
             return Err("history missing learned filter rates".into());
@@ -478,7 +472,7 @@ impl History {
                 let row = self.rows.get(&key).copied();
                 let old = row.map(|r| &self.tracks[r]);
                 let dt = old.map(|prev| since(&now, &Mag::from_u64(prev.wall)));
-                let encoded = encode::event(event, &subject, stamp, dt.as_ref(), view)
+                let encoded = encode::event(event, &subject, stamp, dt.as_ref(), folded)
                     .map_err(|e| format!("event layout {} overflow", e.kind.index()))?
                     .ok_or("private event has no predictive coordinates")?;
                 let latest = vector(encoded);
@@ -668,13 +662,14 @@ impl History {
     }
     pub fn observe(
         &mut self,
-        view: &View,
+        folded: &view::Folded,
         processor: &Processor,
         at: Stamp,
         origin: &str,
         listing: &Agreement,
         book_seq: Option<u64>,
     ) -> Result<Observation, String> {
+        let view = &folded.view;
         let cut = self.next.checked_sub(1).ok_or("empty history")?;
         if self.memory.recalling() {
             self.code_uncoded(view, processor, None)?;
@@ -692,34 +687,35 @@ impl History {
         let mut ask = None;
         let listing_key = scoped_key(listing.id());
         if let Some(seq) = book_seq {
+            let depth = |ladder: &view::Ladder| -> Q { ladder.iter().fold(Q::zero(), |sum, l| sum.add(&l.qty)) };
             let (best_bid, best_ask, bid_count, ask_count, bid_total_q, ask_total_q, when, is_full) =
-                if let Some(b) = view.book(origin, listing).filter(|b| b.cut == seq) {
+                if let Some(b) = folded.market.book(origin, listing).filter(|b| b.cut == seq) {
                     (
                         b.bids.first(),
                         b.asks.first(),
                         b.bids.len(),
                         b.asks.len(),
-                        total_qty(b.bids.iter()),
-                        total_qty(b.asks.iter()),
+                        depth(&b.bids),
+                        depth(&b.asks),
                         b.updated_at,
                         true,
                     )
-                } else if let Some(t) = view.top_quote(origin, listing).filter(|t| t.cut == seq) {
+                } else if let Some(t) = folded.market.top(origin, listing).filter(|t| t.cut == seq) {
                     (
                         t.bids.first(),
                         t.asks.first(),
                         t.bids.len(),
                         t.asks.len(),
-                        total_qty(t.bids.iter()),
-                        total_qty(t.asks.iter()),
+                        depth(&t.bids),
+                        depth(&t.asks),
                         t.updated_at,
                         false,
                     )
                 } else {
                     return Err("foreign book version".into());
                 };
-            bid = level(&mut touch[..7], best_bid)?;
-            ask = level(&mut touch[7..14], best_ask)?;
+            bid = level(&mut touch[..7], best_bid.as_ref())?;
+            ask = level(&mut touch[7..14], best_ask.as_ref())?;
             touch[14] = 1.;
             touch[15..18].copy_from_slice(&integer(&since(
                 &Mag::from_u64(at.wall_ns),
@@ -999,7 +995,7 @@ mod tests {
         ];
         let run = |lam: f32| -> (Features, Features) {
             let mut h = History::with_rates(vec![lam]).expect("rates");
-            let mut view = View::new();
+            let mut view = view::Folded::default();
             for (seq, &(wall_ns, price)) in steps.iter().enumerate() {
                 let cut = u64::try_from(seq).expect("seq");
                 let stamp = Stamp {

@@ -6,7 +6,7 @@
 use exact::name::{Agreement, Scoped};
 use exact::schema::ParamValue;
 use serde_json::{json, Value};
-use view::{Stamp, View};
+use view::Stamp;
 
 fn recorded_milestone() -> Value {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -24,7 +24,7 @@ fn an_agreement_that_is_not_a_listing_states_its_terms() {
     let page = serde_json::to_vec(&json!({ "milestones": [milestone] })).expect("JSON");
     let events =
         codec::declared_frame("kalshi", "rest/milestones", "", 1, &page).expect("declared reader");
-    let mut view = View::new();
+    let mut view = view::Folded::default();
     let stamp = Stamp {
         wall_ns: 1_796_608_723_046_855_000,
         monotonic_ns: 1,

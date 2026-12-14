@@ -218,9 +218,9 @@ fn cancellation_evidence_preserves_partial_unknown_and_late_execution_exposure()
         ("0.50", "1.00", DispatchOutcome::Accepted),
         ("0.00", "1.00", DispatchOutcome::WireUncertain),
     ] {
-        let mut view = View::new();
+        let mut view = view::Folded::default();
         let mut cut = 0;
-        let mut apply = |view: &mut View, events: Vec<Event>| {
+        let mut apply = |view: &mut view::Folded, events: Vec<Event>| {
             for event in events {
                 cut += 1;
                 view.apply(
@@ -378,7 +378,7 @@ fn cancellation_evidence_preserves_partial_unknown_and_late_execution_exposure()
 
     // The older generic terminal/None representation cannot preserve an exact zero merely
     // because an earlier snapshot said zero, especially when canceled and prior quantities differ.
-    let mut view = View::new();
+    let mut view = view::Folded::default();
     for event in codec::declared_frame("kalshi", 
         "rest/order",
         account,
@@ -491,7 +491,7 @@ fn replay_reviewer_kalshi_demo_capture_through_our_stack() {
         "expected all 20 captured demo exchanges"
     );
 
-    let mut view = View::new();
+    let mut view = view::Folded::default();
     let sources_dir = repo_root().join("rows/sources");
     for ev in codec::terms::load_venue_terms_dir(&sources_dir).expect("load venue terms") {
         view.apply(
@@ -504,7 +504,7 @@ fn replay_reviewer_kalshi_demo_capture_through_our_stack() {
         );
     }
     let mut cut: u64 = 1;
-    let mut apply = |v: &mut View, evs: Vec<Event>| {
+    let mut apply = |v: &mut view::Folded, evs: Vec<Event>| {
         for ev in evs {
             let st = Stamp {
                 wall_ns: 1_796_885_212_000_000_000 + cut * 1_000_000,
@@ -828,7 +828,7 @@ fn replay_rust_custodian_kalshi_demo_capture_through_our_stack() {
         "expected all 27 archived rust demo drill entries"
     );
 
-    let mut view = View::new();
+    let mut view = view::Folded::default();
     let sources_dir = repo_root().join("rows/sources");
     for ev in codec::terms::load_venue_terms_dir(&sources_dir).expect("load venue terms") {
         view.apply(
@@ -841,7 +841,7 @@ fn replay_rust_custodian_kalshi_demo_capture_through_our_stack() {
         );
     }
     let mut cut: u64 = 1;
-    let mut apply = |v: &mut View, evs: Vec<Event>| {
+    let mut apply = |v: &mut view::Folded, evs: Vec<Event>| {
         for ev in evs {
             let st = Stamp {
                 wall_ns: 1_796_887_141_000_000_000 + cut * 1_000_000,
@@ -1641,7 +1641,7 @@ fn live_kalshi_demo_order_drill() {
     assert_eq!(pre_errs, 0);
     let now_utc = view::terms::utc_from_wall_ns(clock::now().wall_ns);
     let (bound_rest, _) = recompute_wire_order_bounds_at(
-        Some(pre_fold.view()),
+        Some(pre_fold.folded()),
         "kalshi",
         &account,
         "POST",
@@ -1753,7 +1753,7 @@ fn live_kalshi_demo_order_drill() {
     });
     let now_utc_ask = view::terms::utc_from_wall_ns(clock::now().wall_ns);
     let (bound_ask, _) = recompute_wire_order_bounds_at(
-        Some(after_cxl_fold.view()),
+        Some(after_cxl_fold.folded()),
         "kalshi",
         &account,
         "POST",
@@ -1864,7 +1864,7 @@ fn live_kalshi_demo_order_drill() {
     });
     let now_utc2 = view::terms::utc_from_wall_ns(clock::now().wall_ns);
     let (bound_ioc, _) = recompute_wire_order_bounds_at(
-        Some(after_cxl_fold.view()),
+        Some(after_cxl_fold.folded()),
         "kalshi",
         &account,
         "POST",

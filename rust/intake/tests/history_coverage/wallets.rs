@@ -71,7 +71,7 @@ fn page(cut: u64, id: &str, i: usize, row: &Value) -> Envelope {
     )
 }
 fn ledger(f: &Fold) -> &view::AccountLedger {
-    f.view()
+    f.folded()
         .account("coinbase", "coverage-control", &codec::num::usd_asset())
         .unwrap()
 }
@@ -135,12 +135,12 @@ fn delivered_assets_follow_the_wallet_and_the_native_order_total() {
     send(&mut f, body(12, "rest/fills", &x[3]["body"]));
     send(&mut f, body(13, "rest/orders", &x[2]["body"]));
     send(&mut f, body(14, "rest/orders", &x[2]["body"]));
-    assert_eq!(f.view().physical_delivery(ledger(&f)).unwrap().len(), 2);
-    assert!(intake::admission::funding_basis(f.view(), &codec::num::usd_asset()).is_err());
+    assert_eq!(f.folded().physical_delivery(ledger(&f)).unwrap().len(), 2);
+    assert!(intake::admission::funding_basis(f.folded(), &codec::num::usd_asset()).is_err());
     let mut changed = x[2]["body"].clone();
     changed["orders"][0]["filled_size"] = json!("90.0000097087960664");
     send(&mut f, body(15, "rest/orders", &changed));
-    assert!(f.view().physical_delivery(ledger(&f)).is_err());
+    assert!(f.folded().physical_delivery(ledger(&f)).is_err());
 }
 
 #[test]
@@ -161,7 +161,7 @@ fn all_wallet_pages_and_fills_bind_the_account_snapshot() {
     send(&mut f, body(10, "rest/fills", &x[3]["body"]));
     let l = ledger(&f);
     assert_eq!(l.postings.len(), 23);
-    let report = intake::admission::keeper_receipt(f.view(), l);
+    let report = intake::admission::keeper_receipt(f.folded(), l);
     // Each commission carries the role the venue states (liquidity_indicator) in its fee inputs,
     // so no role is assumed and the report lists no conditional fill fee; the fee is held to its
     // declared term on those inputs.
@@ -193,7 +193,7 @@ fn all_wallet_pages_and_fills_bind_the_account_snapshot() {
     let first = &l.order_fee_inputs[commissions[0].0];
     let order = first.order_id.clone();
     let client = "desk-usdt".to_owned();
-    let mut desk = f.view().clone();
+    let mut desk = f.folded().clone();
     let stamp = view::Stamp { wall_ns: 1, monotonic_ns: 1 };
     for event in [
         view::Event::OrderState {
@@ -274,7 +274,7 @@ fn all_wallet_pages_and_fills_bind_the_account_snapshot() {
         );
     }
     assert!(!matches!(
-        f.view()
+        f.folded()
             .check_account_conservation("coinbase", "coverage-control"),
         Verdict::Established { .. }
     ));

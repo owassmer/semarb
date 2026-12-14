@@ -99,7 +99,7 @@ impl SpoolIndex {
         if !self.meta.finalized {
             return Err("spool index not finalized".into());
         }
-        let mut result = base.clone();
+        let mut result = view::Folded { view: base.clone(), market: view::Market::default() };
         let mut seen = HashSet::new();
         let mut queue = keys.to_vec();
         let mut buf = Vec::new();
@@ -172,7 +172,7 @@ impl SpoolIndex {
                 result.apply(cut, stamp, &ev);
             }
         }
-        Ok(result)
+        Ok(result.view)
     }
 }
 
@@ -290,13 +290,13 @@ mod tests {
         let dir = codec::terms::locate_sources_dir().ok_or("missing sources directory")?;
         let bundle =
             codec::provenance::load_scoped_bundle(&dir, |_| false).map_err(|e| e.to_string())?;
-        let mut full = View::new();
-        let mut base = View::new();
+        let mut full = view::Folded::default();
+        let mut base = view::Folded::default();
         let mut spool = SpoolIndex::create(&scratch_path("inv"))?;
         {
             let mut writer = spool.writer()?;
             let mut feed = |origin: &str, channel: &str, payload: &[u8]| -> Result<(), String> {
-                let seq = full.cut_u64();
+                let seq = full.view.cut_u64();
                 let stamp = Stamp {
                     monotonic_ns: seq,
                     wall_ns: 1_797_134_400_000_000_000 + seq,
@@ -308,7 +308,7 @@ mod tests {
                     if is_base_public_event(&ev) {
                         base.apply(seq, stamp, &ev);
                     } else {
-                        base.advance(seq, stamp);
+                        base.view.advance(seq, stamp);
                         writer.record(seq, stamp, true, ev)?;
                     }
                 }
@@ -333,8 +333,8 @@ mod tests {
         let mut expected = Vec::new();
         for k in &keys {
             let id = Agreement::of(Scoped::of(&k.0, &k.1));
-            let listing = full.listing(&id).ok_or("missing full listing")?;
-            let law = full_compiler.compile(&full, &listing)?;
+            let listing = full.view.listing(&id).ok_or("missing full listing")?;
+            let law = full_compiler.compile(&full.view, &listing)?;
             expected.push((law.listing, law.asset, law.law, law.schedule));
         }
 
@@ -343,7 +343,7 @@ mod tests {
             let mut part_compiler = Compiler::default();
             let mut got = Vec::new();
             for chunk in keys.chunks(batch) {
-                let state = spool.load_partition(&base, chunk)?;
+                let state = spool.load_partition(&base.view, chunk)?;
                 for k in chunk {
                     let id = Agreement::of(Scoped::of(&k.0, &k.1));
                     let listing = state.listing(&id).ok_or("missing spooled listing")?;

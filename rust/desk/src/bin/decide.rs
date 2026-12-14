@@ -62,7 +62,7 @@ use tape::{
     store::TapeReader,
     submission::Submitter,
 };
-use view::{encoding::Encoded, scoped_key, Act, DecisionRef, Key, OrderIntent, OrderRequest, View};
+use view::{encoding::Encoded, scoped_key, Act, DecisionRef, Folded, Key, OrderIntent, OrderRequest, View};
 
 const USAGE: &str = "decide live --ring RING --tape TAPE --report FILE\n\
                      decide shadow --tape TAPE --report FILE\n\
@@ -164,7 +164,7 @@ fn ratio(q: &Q) -> String {
 /// where no pool is funded: there is nothing to decide with.
 #[allow(clippy::too_many_arguments)]
 fn decide_at(
-    view: &View,
+    view: &Folded,
     compiler: &mut Compiler,
     one: &SystemOne,
     kinds: &mut BTreeMap<String, u64>,
@@ -452,7 +452,7 @@ impl Counted {
     fn step(
         &mut self,
         env: &tape::record::Envelope,
-        view: &View,
+        view: &Folded,
         step: &intake::FoldOutcome,
     ) -> Result<(), String> {
         self.panel.routes_mut().observe(env, step)?;
@@ -527,8 +527,8 @@ fn rebuild(tape: &Path, target: u64) -> Result<Replica, String> {
         }
         fold.take(&env);
     }
-    let view = std::mem::replace(fold.view_mut(), View::new());
-    Ok(Replica::of(view, Some(blobs), target))
+    let folded = std::mem::take(fold.folded_mut());
+    Ok(Replica::of(folded, Some(blobs), target))
 }
 
 fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
@@ -571,7 +571,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 Followed::Step(applied) => {
                     fold_one(&mut one, follower.view(), &applied.outcome.events)?;
                     let env = record_at(&mut behind, applied.outcome.cut)?;
-                    counted.step(&env, follower.view(), &applied.outcome)?;
+                    counted.step(&env, follower.folded(), &applied.outcome)?;
                     chain = Some(applied.chain);
                     moved = true;
                 }
@@ -592,7 +592,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             if let Followed::Step(applied) = follower.wait().map_err(|s| format!("ring stopped: {s:?}"))? {
                 fold_one(&mut one, follower.view(), &applied.outcome.events)?;
                 let env = record_at(&mut behind, applied.outcome.cut)?;
-                counted.step(&env, follower.view(), &applied.outcome)?;
+                counted.step(&env, follower.folded(), &applied.outcome)?;
                 chain = Some(applied.chain);
             }
             continue;
@@ -601,7 +601,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             if let Followed::Step(applied) = follower.wait().map_err(|s| format!("ring stopped: {s:?}"))? {
                 fold_one(&mut one, follower.view(), &applied.outcome.events)?;
                 let env = record_at(&mut behind, applied.outcome.cut)?;
-                counted.step(&env, follower.view(), &applied.outcome)?;
+                counted.step(&env, follower.folded(), &applied.outcome)?;
                 chain = Some(applied.chain);
             }
             continue;
@@ -612,7 +612,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             .checked_add(u64::try_from(took.as_nanos()).map_err(|_| "decision time overflow")?)
             .ok_or("the deadline does not fit the clock")?;
         match decide_at(
-            follower.view(),
+            follower.folded(),
             &mut compiler,
             &one,
             &mut kinds,
@@ -679,8 +679,8 @@ fn shadow(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     while let Some(env) = reader.read_next().map_err(|e| format!("read tape: {e}"))? {
         let step = fold.take(&env);
         fold_one(&mut one, fold.view(), &step.events)?;
-        counted.step(&env, fold.view(), &step)?;
-        let view = fold.view();
+        counted.step(&env, fold.folded(), &step)?;
+        let view = fold.folded();
         let Some(now) = view.current_utc() else {
             continue;
         };
@@ -753,7 +753,7 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             let recorded: Value =
                 serde_json::from_slice(bytes).map_err(|e| format!("decision at {cut}: {e}"))?;
             let chain = chain_of(&recorded)?;
-            let made = decide_at(fold.view(), &mut compiler, &one, &mut kinds, &counted.fills, chain, &ledger, 0)?
+            let made = decide_at(fold.folded(), &mut compiler, &one, &mut kinds, &counted.fills, chain, &ledger, 0)?
                 .ok_or_else(|| format!("a decision was recorded at cut {cut} with no funded pool"))?;
             if made.record != recorded {
                 return Err(format!("the decision recorded at cut {cut} differs from its replay"));
@@ -764,7 +764,7 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         }
         let step = fold.take(&env);
         fold_one(&mut one, fold.view(), &step.events)?;
-        counted.step(&env, fold.view(), &step)?;
+        counted.step(&env, fold.folded(), &step)?;
     }
     if pending.peek().is_some() {
         return Err("a recorded decision's cut lies past the tape".into());

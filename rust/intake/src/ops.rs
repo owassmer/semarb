@@ -1295,7 +1295,7 @@ pub fn restore(
     drop(file);
     let applied = u64::try_from(after.len()).map_err(|_| RestoreError::Diverged("too many records".into()))?;
     if let Some(last) = after.last() {
-        let mut replica = Replica::of(std::mem::take(publisher.fold_mut().view_mut()), blobs, from + 1);
+        let mut replica = Replica::of(std::mem::take(publisher.fold_mut().folded_mut()), blobs, from + 1);
         for entry in &after {
             let cut = entry.step.transition.cut;
             let mut step = entry.step.clone();
@@ -1311,7 +1311,7 @@ pub fn restore(
                 fold.end_history_session();
             }
         }
-        *publisher.fold_mut().view_mut() = replica.into_view();
+        *publisher.fold_mut().folded_mut() = replica.into_folded();
         publisher.restore_position(last.step.transition.cut + 1, last.chain);
     }
     Ok(Some(Restored {

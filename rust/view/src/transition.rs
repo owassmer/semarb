@@ -211,25 +211,12 @@ impl View {
     /// Make the call `op` records, at `cut` and `stamp`. A refusal by the call itself is part of
     /// the recorded history (the fold that produced the op got the same one), so it is not an
     /// error here.
-    pub fn apply_op(&mut self, cut: u64, stamp: Stamp, op: &Op) {
+    pub(crate) fn apply_op(&mut self, cut: u64, stamp: Stamp, op: &Op) {
         match op {
             Op::Advance => self.advance(cut, stamp),
-            Op::Apply {
-                event,
-                sequenced,
-                sending_wall_ns,
-            } => self.apply_delivery(cut, stamp, event, *sequenced, *sending_wall_ns),
-            Op::RetireSubscription {
-                origin,
-                stream_id,
-                listing,
-                extent,
-            } => self.retire_subscription(origin, *stream_id, listing, *extent),
-            Op::RetireStreamBooks { origin, stream_id } => {
-                let _ = self.retire_stream_books(origin, *stream_id);
-            }
-            Op::RetireSessionBooks => {
-                let _ = self.retire_all_session_books();
+            Op::Apply { event, .. } => self.apply_ledger(cut, stamp, event),
+            Op::RetireSubscription { .. } | Op::RetireStreamBooks { .. } | Op::RetireSessionBooks => {
+                unreachable!("a market op applied to the ledger view")
             }
             Op::DesignateAccount { origin, account } => {
                 self.designate_account(origin, account, cut)
@@ -265,10 +252,4 @@ impl View {
         }
     }
 
-    /// Apply every op of `transition` in order.
-    pub fn apply_transition(&mut self, transition: &Transition) {
-        for op in &transition.ops {
-            self.apply_op(transition.cut, transition.stamp, op);
-        }
-    }
 }

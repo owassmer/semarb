@@ -29,7 +29,7 @@ use std::{
 use view::Stamp;
 use view::{
     liquidity::{reserved_uses, LiquidityInventory, NativeRouteKey},
-    scoped_key, Key, LifecycleKind, TermRole, View,
+    scoped_key, Folded, Key, LifecycleKind, TermRole, View,
 };
 
 pub type MenuId = [u8; 32];
@@ -735,7 +735,7 @@ impl Scoped {
     /// working order is in exactly one scope. Every book, listing and scope left out is counted by
     /// reason.
     pub fn from_view(
-        view: &View,
+        view: &Folded,
         compiler: &mut Compiler,
         lowered: &LoweredJointRelation,
         chain: [u8; 32],
@@ -755,13 +755,13 @@ impl Scoped {
         // The shared depth of the books a funded pool can act on, and of every reservation
         // standing: the inventory projected onto that roster, not built for every book the view
         // holds at origins the desk has no cash at.
-        let roster: Vec<(String, Agreement)> = view
-            .books()
+        let cells = view.market.cells_by_listing();
+        let roster: Vec<(String, Agreement)> = cells
             .iter()
-            .map(|((origin, _), book)| (origin, &book.listing))
-            .chain(view.top_quotes().iter().map(|((origin, _), top)| (origin, &top.listing)))
-            .filter(|(origin, _)| acting.contains(origin.as_str()))
-            .map(|(origin, listing)| (origin.clone(), listing.clone()))
+            .filter(|cell| cell.book.is_some())
+            .chain(cells.iter().filter(|cell| cell.top.is_some()))
+            .filter(|cell| acting.contains(cell.origin.as_str()))
+            .map(|cell| (cell.origin.clone(), cell.listing.clone()))
             .collect();
         let inventory = Arc::new(LiquidityInventory::for_orders(view, &now, roster));
         let reserved = Arc::new(reserved_uses(view, &inventory).map_err(|e| format!("{e:?}"))?);
@@ -791,16 +791,15 @@ impl Scoped {
                 Err(reason) => *refusals.entry(reason).or_default() += 1,
             }
         };
-        for ((origin, _), book) in view.books() {
-            take(
-                origin,
-                &book.listing,
-                book.bids.iter().cloned().collect(),
-                book.asks.iter().cloned().collect(),
-            );
+        for cell in &cells {
+            if let Some(book) = &cell.book {
+                take(&cell.origin, &cell.listing, book.bids.iter().collect(), book.asks.iter().collect());
+            }
         }
-        for ((origin, _), top) in view.top_quotes() {
-            take(origin, &top.listing, top.bids.clone(), top.asks.clone());
+        for cell in &cells {
+            if let Some(top) = &cell.top {
+                take(&cell.origin, &cell.listing, top.bids.iter().collect(), top.asks.iter().collect());
+            }
         }
 
         lap("books", &mut timing);

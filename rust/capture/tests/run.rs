@@ -151,7 +151,7 @@ fn c1_wire_order_bounds_real_pmus_buy_short_coinbase_kalshi_and_declarative_venu
     //    directly from the venue payload, zero hardcoded fallback defaults!):
     let pmus_bytes = evidence::read("20261205T073848Z/pmus/portfolio_activities_p001.json");
     let pmus_json: serde_json::Value = serde_json::from_slice(&pmus_bytes).expect("parse json");
-    let mut view = view::View::new();
+    let mut view = view::Folded::default();
     let mut cut: u64 = 1;
     let mk_stamp = |c: u64| view::Stamp {
         wall_ns: 1_796_860_000_000_000_000 + c * 1_000_000,
@@ -245,7 +245,7 @@ fn c1_wire_order_bounds_real_pmus_buy_short_coinbase_kalshi_and_declarative_venu
             .expect("read Coinbase transaction_summary fixture"),
         )
         .expect("parse tx summary");
-    let mut publish_tier = |view: &mut view::View, summary: &serde_json::Value| {
+    let mut publish_tier = |view: &mut view::Folded, summary: &serde_json::Value| {
         let receipt = cut;
         for ev in codec::declared_frame("coinbase", 
             "rest/transaction_summary",
@@ -533,7 +533,7 @@ fn c1_wire_order_bounds_real_pmus_buy_short_coinbase_kalshi_and_declarative_venu
     .expect("coinbase buy");
     assert!(cb_buy == q_dec("1009"));
 
-    let reserve = |view: &view::View, condition, in_quote: bool| {
+    let reserve = |view: &view::Folded, condition, in_quote: bool| {
         let mode = intake::admission::LimitMode::parse(condition)?;
         let kind = if mode.immediate() {
             "sor_limit_ioc"

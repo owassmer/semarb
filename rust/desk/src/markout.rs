@@ -42,8 +42,8 @@ use std::{
 };
 use tape::clock::Stamp;
 use view::{
-    scoped_key, Book, DispatchOutcome, Event, Key, LifecycleKind, Op, ResolvedVenueTerms,
-    TermRole, TopQuote, Transition, View,
+    scoped_key, DispatchOutcome, Event, Folded, Key, LifecycleKind, Op, ResolvedVenueTerms,
+    SocketBook, TermRole, Top, Transition, View,
 };
 
 /// One digest over the concatenated fields.
@@ -254,18 +254,18 @@ struct Depth {
     asks: Arc<[BookLevel]>,
 }
 impl Depth {
-    fn at(book: &Book) -> Self {
+    fn at(book: &SocketBook) -> Self {
         Self {
             seq: book.cut,
-            bids: book.bids.iter().cloned().collect(),
-            asks: book.asks.iter().cloned().collect(),
+            bids: book.bids.iter().collect(),
+            asks: book.asks.iter().collect(),
         }
     }
-    fn top(quote: &TopQuote) -> Self {
+    fn top(quote: &Top) -> Self {
         Self {
             seq: quote.cut,
-            bids: quote.bids.clone().into(),
-            asks: quote.asks.clone().into(),
+            bids: quote.bids.iter().collect(),
+            asks: quote.asks.iter().collect(),
         }
     }
     fn asks_or_bids(&self, asks: bool) -> Arc<[BookLevel]> {
@@ -1045,7 +1045,7 @@ impl Fold {
     #[allow(clippy::too_many_arguments)]
     fn launch(
         &mut self,
-        view: &View,
+        folded: &Folded,
         t: &Transition,
         listing_id: &Agreement,
         book_cut: u64,
@@ -1053,11 +1053,12 @@ impl Fold {
         key: &Market,
         out: &mut Vec<Emitted>,
     ) -> Result<(), String> {
+        let view = &folded.view;
         let listing = view.listing(listing_id).ok_or("no declaration")?;
         let now = view.current_utc().ok_or("no as-of clock")?;
         match extent {
             BookExtent::Full => {
-                let execution = view
+                let execution = folded
                     .execution_book(&key.0, listing_id, &now)
                     .ok_or("retired or disputed book")?;
                 if execution.mirror.is_some() || execution.authority.cut != book_cut {
@@ -1370,7 +1371,7 @@ impl Fold {
     #[allow(clippy::too_many_arguments)]
     fn advance_window(
         &mut self,
-        view: &View,
+        folded: &Folded,
         t: &Transition,
         key: &Market,
         listing: &Agreement,
@@ -1383,6 +1384,7 @@ impl Fold {
         now: u64,
         out: &mut Vec<Emitted>,
     ) {
+        let view = &folded.view;
         if self.windows.get(key).is_some_and(|w| {
             w.extent != extent
                 || w.stream != stream
@@ -1426,13 +1428,14 @@ impl Fold {
         if view.payout_fix(listing).is_some() {
             return;
         }
-        if let Err(reason) = self.launch(view, t, listing, book_cut, extent, key, out) {
+        if let Err(reason) = self.launch(folded, t, listing, book_cut, extent, key, out) {
             *self.refusals.entry(reason).or_default() += 1;
         }
     }
 
     /// Step once after the canonical transition, using the view at exactly its cut.
-    pub fn step(&mut self, view: &View, t: &Transition) -> Result<Vec<Emitted>, String> {
+    pub fn step(&mut self, folded: &Folded, t: &Transition) -> Result<Vec<Emitted>, String> {
+        let view = &folded.view;
         if t.cut.checked_add(1) != Some(view.cut_u64()) {
             return Err("future view for market observation".into());
         }
@@ -1632,7 +1635,7 @@ impl Fold {
                 self.censor(&key, t.cut, &mut out);
                 continue;
             }
-            if let Some(book) = view.book(&key.0, listing) {
+            if let Some(book) = folded.market.book(&key.0, listing) {
                 // If this listing upgraded from top-of-book to full depth,
                 // close the top-of-book window first.
                 if self
@@ -1650,20 +1653,20 @@ impl Fold {
                 }
                 let depth = Depth::at(book);
                 self.advance_window(
-                    view,
+                    folded,
                     t,
                     &key,
                     listing,
                     BookExtent::Full,
                     book.stream_id,
                     book.epoch,
-                    book.sequence_run(),
+                    book.sequence_run,
                     book.cut,
                     depth,
                     now,
                     &mut out,
                 );
-            } else if let Some(top) = view.top_quote(&key.0, listing) {
+            } else if let Some(top) = folded.market.top(&key.0, listing) {
                 // If a full book was standing and left, end its paths before
                 // considering the surviving top-of-book quote.
                 if self
@@ -1678,7 +1681,7 @@ impl Fold {
                 }
                 let depth = Depth::top(top);
                 self.advance_window(
-                    view,
+                    folded,
                     t,
                     &key,
                     listing,

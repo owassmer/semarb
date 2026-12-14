@@ -1206,7 +1206,7 @@ mod tests {
     fn kalshi_push_market_lossless_constituting_terms_stated_underlying_and_non_leakage_invariance()
     {
         use exact::schema::ParamValue;
-        use view::{StatedValue, View};
+        use view::StatedValue;
 
         // 1. Real-shaped settled numeric Kalshi market (KXDOGE15M with 7-digit yes_sub_title vs
         //    truncated floor_strike, custom_strike.round_digits, timing fields, and unseen future
@@ -1438,7 +1438,7 @@ mod tests {
         // 3. View finality + stated_underlying enrichment control:
         //    a final settlement arriving before `expiration_value` gets enriched without losing
         //    finality or falsely marking disputed, while a conflicting value still marks disputed.
-        let mut view = View::new();
+        let mut view = view::Folded::default();
         let (listing, det_unit) = settled_evs
             .iter()
             .find_map(|ev| {
@@ -1493,7 +1493,7 @@ mod tests {
 
     #[test]
     fn kalshi_push_market_emits_lifecycle_signal_for_null_payout_finalized_markets() {
-        use view::{LifecycleKind, View};
+        use view::LifecycleKind;
 
         // Real-shaped examples from Kalshi's settled tier (69 markets with null settlement_value_dollars):
         // INX-24OCT25-T6174.99 (result="no") and KXDOGE-25DEC0517-T0.2349999 (result="").
@@ -1529,7 +1529,7 @@ mod tests {
         )
         .expect("decode null-payout finalized markets");
 
-        let mut view = View::new();
+        let mut view = view::Folded::default();
         let stamp = view::Stamp {
             wall_ns: 1_796_980_000_000_000_000,
             monotonic_ns: 1_000,

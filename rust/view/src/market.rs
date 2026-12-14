@@ -1,0 +1,1436 @@
+//! The market as the venues state it: one cell per listing.
+//!
+//! A cell holds a listing's full book as one socket states it (with any other socket's book of
+//! the same listing as an alternate), its top of book, and the cut of the last op that changed
+//! it. RFQs, published series' ticks and the count of trade prints sit beside the cells. Nothing
+//! here is ledger state: the ledger [`View`](crate::View) holds none of it.
+//!
+//! A ladder holds every figure a venue states, exactly. Where each price and size of a side is
+//! a decimal that 64 bits hold, its levels are integers in the ladder's own units (a power of
+//! ten for its prices and one for its sizes, widened when an update states a finer figure), so
+//! a level is two machine words and a book update is a binary search over integers. A side with
+//! a figure that is no such decimal is kept as the rationals stated. Nothing is rounded and no
+//! book is refused for its figures; a reader takes levels as exact rationals from either form.
+//!
+//! What a book is evidence of is named by its observation (origin, stream, epoch, sequence and
+//! cut), which the tape re-derives exactly; the cell keeps no lineage of the deltas behind it.
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+
+use exact::name::Agreement;
+use exact::num::{Cmp, Mag, PosMag, Q, Sign};
+use exact::schema::{BookExtent, BookLevel, Side};
+
+use crate::event::{scoped_key, Event, LevelOp, LevelUpdate, RfqAction, RfqDetails, Stamp};
+use crate::state::{Key, RfqRecord, StreamTickKey, StreamTickState};
+use crate::transition::{Op, Transition};
+use crate::View;
+
+// classified(wire_fact): venues state prices and sizes in decimal notation; these are the powers of ten below 2^63
+/// The powers of ten a ladder's units can be.
+const POW10: [i64; 19] = [
+    1,
+    10,
+    100,
+    1_000,
+    10_000,
+    100_000,
+    1_000_000,
+    10_000_000,
+    100_000_000,
+    1_000_000_000,
+    10_000_000_000,
+    100_000_000_000,
+    1_000_000_000_000,
+    10_000_000_000_000,
+    100_000_000_000_000,
+    1_000_000_000_000_000,
+    10_000_000_000_000_000,
+    100_000_000_000_000_000,
+    1_000_000_000_000_000_000,
+];
+
+// classified(measured_machine): 10^18 is the largest power of ten a signed 64-bit integer holds
+/// The finest units a ladder states integers in: 10⁻¹⁸.
+const FINEST: u8 = 18;
+
+/// One level in its ladder's units: the price a whole number of 10^-`price_scale`, the size a
+/// whole number of 10^-`qty_scale`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Units {
+    price: i64,
+    qty: i64,
+}
+
+/// `q` as a whole number of 10^-`scale`, where it is one and fits 64 bits.
+fn at_scale(q: &Q, scale: u8) -> Option<i64> {
+    let Q::Of { sign, size } = q else {
+        return Some(0);
+    };
+    let (Mag::Small { value: numer }, Mag::Small { value: denom }) = (size.numer().as_mag(), size.denom().as_mag())
+    else {
+        return None;
+    };
+    let unit = POW10.get(usize::from(scale))?.unsigned_abs();
+    if !unit.is_multiple_of(*denom) {
+        return None;
+    }
+    let Ok(units) = i64::try_from(u128::from(*numer).checked_mul(u128::from(unit.checked_div(*denom)?))?) else {
+        return None;
+    };
+    match sign {
+        Sign::Pos => Some(units),
+        Sign::Neg => units.checked_neg(),
+    }
+}
+
+/// The coarsest units, no coarser than 10^-`from`, in which `q` is a whole number that fits 64
+/// bits, where there are such units.
+fn scale_for(q: &Q, from: u8) -> Option<u8> {
+    (from..=FINEST).find(|scale| at_scale(q, *scale).is_some())
+}
+
+/// A whole number of 10^-`scale` as the exact rational it stands for.
+fn q_at(units: i64, scale: u8) -> Q {
+    let sign = if units < 0 { Sign::Neg } else { Sign::Pos };
+    let denom = PosMag::from_u64(POW10[usize::from(scale)].unsigned_abs()).expect("a power of ten is positive");
+    Q::from_u64_ratio(sign, units.unsigned_abs(), denom)
+}
+
+/// Side order of two prices, best first: bids by descending price, asks by ascending.
+fn in_order(a: &Q, b: &Q, descending: bool) -> Ordering {
+    let order = if descending { b.compare(a) } else { a.compare(b) };
+    match order {
+        Cmp::Less => Ordering::Less,
+        Cmp::Equal => Ordering::Equal,
+        Cmp::Greater => Ordering::Greater,
+    }
+}
+
+/// `levels` in units finer by 10^`price_by` and 10^`qty_by`, where every figure still fits.
+fn rescaled(levels: &[Units], price_by: u8, qty_by: u8) -> Option<Vec<Units>> {
+    let (price_by, qty_by) = (*POW10.get(usize::from(price_by))?, *POW10.get(usize::from(qty_by))?);
+    levels
+        .iter()
+        .map(|l| {
+            Some(Units {
+                price: l.price.checked_mul(price_by)?,
+                qty: l.qty.checked_mul(qty_by)?,
+            })
+        })
+        .collect()
+}
+
+/// One update on integer levels: `Some(true)` applied, `Some(false)` a level would go negative
+/// (the batch is bad), `None` a figure is no whole number of these units that fits.
+fn update_scaled(levels: &mut Vec<Units>, price_scale: u8, qty_scale: u8, u: &LevelUpdate, descending: bool) -> Option<bool> {
+    let price = at_scale(&u.price, price_scale)?;
+    let amount = at_scale(&u.qty, qty_scale)?;
+    let at = if descending {
+        levels.binary_search_by(|l| price.cmp(&l.price))
+    } else {
+        levels.binary_search_by(|l| l.price.cmp(&price))
+    };
+    let qty = match (at, u.op) {
+        (Ok(i), LevelOp::AddDelta) => levels[i].qty.checked_add(amount)?,
+        (Err(_), LevelOp::AddDelta) | (_, LevelOp::SetLevel) => amount,
+    };
+    if qty < 0 {
+        return Some(false);
+    }
+    match at {
+        Ok(i) if qty == 0 => {
+            levels.remove(i);
+        }
+        Ok(i) => levels[i].qty = qty,
+        Err(i) if qty > 0 => levels.insert(i, Units { price, qty }),
+        Err(_) => {}
+    }
+    Some(true)
+}
+
+/// One update on stated levels: `false` where a level would go negative.
+fn update_stated(levels: &mut Vec<BookLevel>, u: &LevelUpdate, descending: bool) -> bool {
+    let at = levels.binary_search_by(|l| in_order(&l.price, &u.price, descending));
+    let qty = match (at, u.op) {
+        (Ok(i), LevelOp::AddDelta) => levels[i].qty.add(&u.qty),
+        (Err(_), LevelOp::AddDelta) | (_, LevelOp::SetLevel) => u.qty.clone(),
+    };
+    if qty.is_negative() {
+        return false;
+    }
+    match at {
+        Ok(i) if qty.is_zero() => {
+            levels.remove(i);
+        }
+        Ok(i) => levels[i].qty = qty,
+        Err(i) if qty.is_positive() => levels.insert(i, BookLevel { price: u.price.clone(), qty }),
+        Err(_) => {}
+    }
+    true
+}
+
+/// The two forms a ladder keeps its levels in. Both state the same figures exactly.
+#[derive(Clone)]
+enum Levels {
+    /// Every figure a decimal 64 bits hold: prices in units of 10^-`price_scale`, sizes in units
+    /// of 10^-`qty_scale`.
+    Scaled { price_scale: u8, qty_scale: u8, levels: Vec<Units> },
+    /// The figures as the venue stated them, where one of them is no such decimal.
+    Stated(Vec<BookLevel>),
+}
+
+/// One side of a book, best level first: bids by descending price, asks by ascending price.
+/// It holds whatever figures the venue states; which form holds them is not a reader's concern.
+#[derive(Clone)]
+pub struct Ladder {
+    levels: Levels,
+}
+
+impl Default for Ladder {
+    fn default() -> Self {
+        Self { levels: Levels::Scaled { price_scale: 0, qty_scale: 0, levels: Vec::new() } }
+    }
+}
+
+impl std::fmt::Debug for Ladder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.levels {
+            Levels::Scaled { price_scale, qty_scale, levels } => f
+                .debug_struct("Ladder")
+                .field("price_scale", price_scale)
+                .field("qty_scale", qty_scale)
+                .field("levels", levels)
+                .finish(),
+            Levels::Stated(levels) => f.debug_struct("Ladder").field("stated_levels", &levels.len()).finish(),
+        }
+    }
+}
+
+/// Two ladders are equal where they state the same figures, whichever form each is in.
+impl PartialEq for Ladder {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len() && self.iter().zip(other.iter()).all(|(a, b)| a == b)
+    }
+}
+
+impl Eq for Ladder {}
+
+impl Ladder {
+    /// The levels a venue states, in its order: each price's last positive statement stands.
+    pub fn from_wire(raw: &[BookLevel], descending: bool) -> Self {
+        let stated = || raw.iter().rev().filter(|l| l.qty.is_positive());
+        let scaled = stated()
+            .try_fold((0, 0), |(price, qty), l| Some((scale_for(&l.price, price)?, scale_for(&l.qty, qty)?)))
+            .and_then(|(price_scale, qty_scale)| {
+                let mut levels = stated()
+                    .map(|l| {
+                        Some(Units {
+                            price: at_scale(&l.price, price_scale)?,
+                            qty: at_scale(&l.qty, qty_scale)?,
+                        })
+                    })
+                    .collect::<Option<Vec<Units>>>()?;
+                if descending {
+                    levels.sort_by_key(|l| std::cmp::Reverse(l.price));
+                } else {
+                    levels.sort_by_key(|l| l.price);
+                }
+                levels.dedup_by(|a, b| a.price == b.price);
+                Some(Levels::Scaled { price_scale, qty_scale, levels })
+            });
+        let levels = match scaled {
+            Some(levels) => levels,
+            None => {
+                let mut levels: Vec<BookLevel> = stated().cloned().collect();
+                levels.sort_by(|a, b| in_order(&a.price, &b.price, descending));
+                levels.dedup_by(|a, b| a.price == b.price);
+                Levels::Stated(levels)
+            }
+        };
+        Self { levels }
+    }
+
+    pub fn len(&self) -> usize {
+        match &self.levels {
+            Levels::Scaled { levels, .. } => levels.len(),
+            Levels::Stated(levels) => levels.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The level `i` places from the best, as the exact figures it states.
+    pub fn get(&self, i: usize) -> Option<BookLevel> {
+        match &self.levels {
+            Levels::Scaled { price_scale, qty_scale, levels } => levels.get(i).map(|l| BookLevel {
+                price: q_at(l.price, *price_scale),
+                qty: q_at(l.qty, *qty_scale),
+            }),
+            Levels::Stated(levels) => levels.get(i).cloned(),
+        }
+    }
+
+    /// The best level.
+    pub fn first(&self) -> Option<BookLevel> {
+        self.get(0)
+    }
+
+    /// Every level, best first, as the exact figures it states.
+    pub fn iter(&self) -> impl Iterator<Item = BookLevel> + '_ {
+        (0..self.len()).filter_map(|i| self.get(i))
+    }
+
+    /// One update: `false` where a level would go negative (the batch is bad). A figure outside
+    /// the ladder's units widens them to hold it, and one no units hold moves the ladder to its
+    /// stated form; the update is applied either way.
+    fn update(&mut self, u: &LevelUpdate, descending: bool) -> bool {
+        if let Levels::Scaled { price_scale, qty_scale, levels } = &mut self.levels {
+            if let Some(applied) = update_scaled(levels, *price_scale, *qty_scale, u, descending) {
+                return applied;
+            }
+            let wider = scale_for(&u.price, *price_scale)
+                .zip(scale_for(&u.qty, *qty_scale))
+                .and_then(|(price, qty)| {
+                    let wide = rescaled(levels, price.checked_sub(*price_scale)?, qty.checked_sub(*qty_scale)?)?;
+                    Some((price, qty, wide))
+                });
+            if let Some((price, qty, mut wide)) = wider {
+                if let Some(applied) = update_scaled(&mut wide, price, qty, u, descending) {
+                    (*price_scale, *qty_scale, *levels) = (price, qty, wide);
+                    return applied;
+                }
+            }
+            let stated = levels
+                .iter()
+                .map(|l| BookLevel {
+                    price: q_at(l.price, *price_scale),
+                    qty: q_at(l.qty, *qty_scale),
+                })
+                .collect();
+            self.levels = Levels::Stated(stated);
+        }
+        match &mut self.levels {
+            Levels::Stated(levels) => update_stated(levels, u, descending),
+            Levels::Scaled { .. } => unreachable!("a ladder whose units cannot hold an update states its figures"),
+        }
+    }
+}
+
+// classified(estimated_band): 2^20 receipts is 30 to 52 s of tape at the 20,000 to 35,000 receipts a second measured live on tapes 0536Z and 0615Z; a forecast older than that at its receipt is refused, not misjudged
+/// How many receipts back a book keeps the cuts of its own changes. A question about a book at
+/// an earlier cut than it retains is refused, never answered from what it holds now. The window
+/// bounds what the whole market keeps of this: at most one cut per receipt inside it.
+pub const CHANGE_WINDOW: u64 = 1 << 20;
+
+/// A full book as one socket states it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SocketBook {
+    pub stream_id: u64,
+    /// The cut of the snapshot this book is built on: what its deltas rest on.
+    pub base: u64,
+    /// The cuts of the deltas applied since `base`, oldest first, within [`CHANGE_WINDOW`].
+    changes: VecDeque<u64>,
+    /// The newest delta cut no longer kept in `changes`.
+    dropped: Option<u64>,
+    pub bids: Ladder,
+    pub asks: Ladder,
+    pub last_sequence: Option<u64>,
+    /// The cut of the snapshot a verified delivery sequence runs from.
+    pub sequence_run: Option<u64>,
+    pub sending_wall_ns: Option<u64>,
+    pub epoch: u64,
+    pub updated_at: Stamp,
+    pub cut: u64,
+}
+
+impl SocketBook {
+    /// The cut of this book's last change strictly before `cut`: the state a reader at `cut`
+    /// saw. `None` where that lies before what the book retains, or before the book itself.
+    pub fn change_before(&self, cut: u64) -> Option<u64> {
+        if let Some(last) = self.changes.iter().rev().find(|change| **change < cut) {
+            return Some(*last);
+        }
+        match self.dropped {
+            Some(dropped) => (dropped < cut).then_some(dropped),
+            None => (self.base < cut).then_some(self.base),
+        }
+    }
+
+    fn changed(&mut self, cut: u64) {
+        if self.changes.back().is_none_or(|last| *last < cut) {
+            self.changes.push_back(cut);
+        }
+        while self.changes.front().is_some_and(|oldest| cut.checked_sub(*oldest).is_some_and(|age| age > CHANGE_WINDOW)) {
+            self.dropped = self.changes.pop_front();
+        }
+    }
+}
+
+/// Top of book from a ticker feed, kept apart from the full book so a ticker never overwrites
+/// a depth ladder or its sequence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Top {
+    pub stream_id: u64,
+    pub bids: Ladder,
+    pub asks: Ladder,
+    pub sequence: Option<u64>,
+    pub epoch: u64,
+    pub updated_at: Stamp,
+    pub cut: u64,
+}
+
+/// One listing's market.
+#[derive(Clone)]
+pub struct Cell {
+    pub origin: String,
+    pub listing: Agreement,
+    pub book: Option<SocketBook>,
+    alternates: Vec<SocketBook>,
+    pub top: Option<Top>,
+}
+
+impl Cell {
+    pub fn alternates(&self) -> &[SocketBook] {
+        &self.alternates
+    }
+}
+
+/// What the fold knows of an origin when it applies one of its market events.
+#[derive(Debug, Clone, Copy)]
+pub struct OriginState {
+    pub epoch: u64,
+    pub in_maintenance: bool,
+}
+
+/// The market: every listing's cell, by slot, and what sits beside the cells.
+#[derive(Clone, Default)]
+pub struct Market {
+    slots: HashMap<(String, Key), usize>,
+    /// Each origin's slots, so an origin's maintenance reaches only its cells.
+    by_origin: HashMap<String, Vec<usize>>,
+    cells: Vec<Cell>,
+    /// Which cells each socket carries a book in, so a socket's retirement reaches only them.
+    sockets: BTreeSet<(String, u64, usize)>,
+    /// Which cells each socket carries the top of book of.
+    top_sockets: BTreeSet<(String, u64, usize)>,
+    rfqs: BTreeMap<(String, String), RfqRecord>,
+    ticks: BTreeMap<StreamTickKey, StreamTickState>,
+    trade_prints: u64,
+}
+
+impl Market {
+    /// The slot of `(origin, listing)`, if any market event has named it.
+    pub fn slot(&self, origin: &str, listing: &Agreement) -> Option<usize> {
+        self.slots.get(&(origin.to_owned(), scoped_key(listing.id()))).copied()
+    }
+
+    pub fn cell(&self, slot: usize) -> Option<&Cell> {
+        self.cells.get(slot)
+    }
+
+    /// The cell of `(origin, listing)`.
+    pub fn cell_of(&self, origin: &str, listing: &Agreement) -> Option<&Cell> {
+        self.cell(self.slot(origin, listing)?)
+    }
+
+    /// The full book of `(origin, listing)`.
+    pub fn book(&self, origin: &str, listing: &Agreement) -> Option<&SocketBook> {
+        self.cell_of(origin, listing)?.book.as_ref()
+    }
+
+    /// The top of book of `(origin, listing)`.
+    pub fn top(&self, origin: &str, listing: &Agreement) -> Option<&Top> {
+        self.cell_of(origin, listing)?.top.as_ref()
+    }
+
+    pub fn cells(&self) -> &[Cell] {
+        &self.cells
+    }
+
+    /// Every cell in the order of (origin, listing): an order that is the same for the same
+    /// market whatever order its listings first appeared in.
+    pub fn cells_by_listing(&self) -> Vec<&Cell> {
+        let mut slots: Vec<(&(String, Key), usize)> = self.slots.iter().map(|(key, slot)| (key, *slot)).collect();
+        slots.sort_unstable();
+        slots.into_iter().filter_map(|(_, slot)| self.cells.get(slot)).collect()
+    }
+
+    /// Every published full book, cell by cell.
+    pub fn books(&self) -> impl Iterator<Item = &SocketBook> {
+        self.cells.iter().filter_map(|c| c.book.as_ref())
+    }
+
+    /// Every top of book, cell by cell.
+    pub fn tops(&self) -> impl Iterator<Item = &Top> {
+        self.cells.iter().filter_map(|c| c.top.as_ref())
+    }
+
+    /// How many cells hold a full book.
+    pub fn book_count(&self) -> usize {
+        self.cells.iter().filter(|c| c.book.is_some()).count()
+    }
+
+    /// How many cells hold a top of book.
+    pub fn top_count(&self) -> usize {
+        self.cells.iter().filter(|c| c.top.is_some()).count()
+    }
+
+    pub fn open_rfqs(&self) -> &BTreeMap<(String, String), RfqRecord> {
+        &self.rfqs
+    }
+
+    pub fn stream_ticks(&self) -> &BTreeMap<StreamTickKey, StreamTickState> {
+        &self.ticks
+    }
+
+    pub fn trade_print_count(&self) -> u64 {
+        self.trade_prints
+    }
+
+    /// The ticks of every published series of `quantity`, one per publisher and label.
+    pub fn stream_ticks_of(&self, quantity: &exact::name::Quantity) -> Vec<&StreamTickState> {
+        let key = scoped_key(quantity.id());
+        self.ticks.iter().filter(|((_, q, _), _)| *q == key).map(|(_, state)| state).collect()
+    }
+
+    /// How many (socket, listing) books the sockets carry, published or alternate.
+    pub fn socket_count(&self) -> usize {
+        self.sockets.len()
+    }
+
+    fn slot_for(&mut self, origin: &str, listing: &Agreement) -> usize {
+        let key = (origin.to_owned(), scoped_key(listing.id()));
+        if let Some(slot) = self.slots.get(&key) {
+            return *slot;
+        }
+        let slot = self.cells.len();
+        self.cells.push(Cell {
+            origin: origin.to_owned(),
+            listing: listing.clone(),
+            book: None,
+            alternates: Vec::new(),
+            top: None,
+        });
+        self.slots.insert(key, slot);
+        self.by_origin.entry(origin.to_owned()).or_default().push(slot);
+        slot
+    }
+
+    /// Publish `book` as its cell's full book; the socket it replaces becomes an alternate.
+    fn publish(&mut self, slot: usize, book: SocketBook) {
+        let cell = &mut self.cells[slot];
+        let stream_id = book.stream_id;
+        cell.alternates.retain(|b| b.stream_id != stream_id);
+        if let Some(old) = cell.book.replace(book) {
+            if old.stream_id != stream_id {
+                cell.alternates.retain(|b| b.stream_id != old.stream_id);
+                cell.alternates.push(old);
+            }
+        }
+    }
+
+    /// Retire socket `stream_id`'s book in `slot`. Where it was the full book, the freshest
+    /// alternate of the same epoch takes its place: on a bad batch the largest stream among
+    /// equal cuts, on a disconnect the smallest.
+    fn drop_socket(&mut self, slot: usize, stream_id: u64, underflow: bool, epoch: u64) {
+        let cell = &mut self.cells[slot];
+        self.sockets.remove(&(cell.origin.clone(), stream_id, slot));
+        if !cell.book.as_ref().is_some_and(|b| b.stream_id == stream_id) {
+            cell.alternates.retain(|b| b.stream_id != stream_id);
+            return;
+        }
+        cell.book = None;
+        let next = cell
+            .alternates
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.epoch == epoch)
+            .max_by_key(|(_, b)| (b.cut, if underflow { b.stream_id } else { !b.stream_id }))
+            .map(|(i, _)| i);
+        if let Some(i) = next {
+            cell.book = Some(cell.alternates.swap_remove(i));
+        }
+    }
+
+    /// A full or top snapshot of one listing from one socket.
+    #[allow(clippy::too_many_arguments)]
+    pub fn snapshot(
+        &mut self,
+        origin: &str,
+        stream_id: u64,
+        listing: &Agreement,
+        extent: BookExtent,
+        bids: &[BookLevel],
+        asks: &[BookLevel],
+        sequence: Option<u64>,
+        at: OriginState,
+        sequenced: bool,
+        sending_wall_ns: Option<u64>,
+        cut: u64,
+        stamp: Stamp,
+        prepared: Option<(Ladder, Ladder)>,
+    ) {
+        if at.in_maintenance {
+            return;
+        }
+        let slot = self.slot_for(origin, listing);
+        match extent {
+            BookExtent::Full => {
+                let cell = &self.cells[slot];
+                let current = cell
+                    .book
+                    .as_ref()
+                    .filter(|b| b.stream_id == stream_id)
+                    .or_else(|| cell.alternates.iter().find(|b| b.stream_id == stream_id));
+                let accept = match current {
+                    Some(cur) if cur.epoch == at.epoch => match (cur.last_sequence, sequence) {
+                        (Some(old), Some(new)) => new >= old,
+                        (Some(_), None) => false,
+                        (None, _) => true,
+                    },
+                    Some(_) | None => true,
+                };
+                if !accept {
+                    return;
+                }
+                let (bids, asks) = match prepared {
+                    Some(ladders) => ladders,
+                    None => (Ladder::from_wire(bids, true), Ladder::from_wire(asks, false)),
+                };
+                let book = SocketBook {
+                    stream_id,
+                    base: cut,
+                    changes: VecDeque::new(),
+                    dropped: None,
+                    bids,
+                    asks,
+                    last_sequence: sequence,
+                    sequence_run: (sequenced && sequence.is_some()).then_some(cut),
+                    sending_wall_ns,
+                    epoch: at.epoch,
+                    updated_at: stamp,
+                    cut,
+                };
+                self.sockets.insert((origin.to_owned(), stream_id, slot));
+                self.publish(slot, book);
+            }
+            BookExtent::Top => {
+                let cell = &mut self.cells[slot];
+                let accept = match &cell.top {
+                    Some(cur) if cur.epoch == at.epoch => match (cur.sequence, sequence) {
+                        (Some(old), Some(new)) => new >= old,
+                        (Some(_), None) | (None, _) => true,
+                    },
+                    Some(_) | None => true,
+                };
+                if !accept {
+                    return;
+                }
+                if let Some(old) = cell.top.as_ref().filter(|t| t.stream_id != stream_id) {
+                    self.top_sockets.remove(&(origin.to_owned(), old.stream_id, slot));
+                }
+                self.top_sockets.insert((origin.to_owned(), stream_id, slot));
+                cell.top = Some(Top {
+                    stream_id,
+                    bids: Ladder::from_wire(bids, true),
+                    asks: Ladder::from_wire(asks, false),
+                    sequence,
+                    epoch: at.epoch,
+                    updated_at: stamp,
+                    cut,
+                });
+            }
+        }
+    }
+
+    /// Updates to one listing's full book from one socket. Updating an alternate socket's book
+    /// publishes it; a batch that would leave a level negative retires that socket's book.
+    #[allow(clippy::too_many_arguments)]
+    pub fn updates(
+        &mut self,
+        origin: &str,
+        stream_id: u64,
+        listing: &Agreement,
+        updates: &[LevelUpdate],
+        sequence: Option<u64>,
+        at: OriginState,
+        sequenced: bool,
+        sending_wall_ns: Option<u64>,
+        cut: u64,
+        stamp: Stamp,
+    ) {
+        if at.in_maintenance {
+            return;
+        }
+        let Some(slot) = self.slot(origin, listing) else {
+            return;
+        };
+        let cell = &mut self.cells[slot];
+        let (book, alternate) = match cell.book.as_mut().filter(|b| b.stream_id == stream_id) {
+            Some(book) => (book, None),
+            None => match cell.alternates.iter_mut().position(|b| b.stream_id == stream_id) {
+                Some(i) => (&mut cell.alternates[i], Some(i)),
+                None => return,
+            },
+        };
+        if book.epoch == at.epoch
+            && book
+                .last_sequence
+                .is_some_and(|old| sequence.is_none_or(|new| new <= old))
+        {
+            return;
+        }
+        let applied = book.epoch == at.epoch
+            && updates.iter().all(|u| match u.side {
+                Side::Buy => book.bids.update(u, true),
+                Side::Sell => book.asks.update(u, false),
+            });
+        if !applied {
+            self.drop_socket(slot, stream_id, true, at.epoch);
+            return;
+        }
+        if !sequenced {
+            book.sequence_run = None;
+        }
+        book.sending_wall_ns = sending_wall_ns;
+        book.last_sequence = sequence;
+        book.updated_at = stamp;
+        book.cut = cut;
+        book.changed(cut);
+        if let Some(i) = alternate {
+            let promoted = cell.alternates.swap_remove(i);
+            self.publish(slot, promoted);
+        }
+    }
+
+    /// One trade print.
+    pub fn print(&mut self) {
+        if let Some(next) = self.trade_prints.checked_add(1) {
+            self.trade_prints = next;
+        }
+    }
+
+    /// One RFQ signal: a created or quoted RFQ is open with its details merged over what it
+    /// stated before; a deleted or executed one is closed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rfq(
+        &mut self,
+        origin: &str,
+        listing: &Agreement,
+        rfq_id: &str,
+        action: RfqAction,
+        side: Option<Side>,
+        qty: Option<&Q>,
+        price: Option<&Q>,
+        details: Option<&RfqDetails>,
+        cut: u64,
+        stamp: Stamp,
+    ) {
+        let key = (origin.to_owned(), rfq_id.to_owned());
+        match action {
+            RfqAction::Deleted | RfqAction::QuoteExecuted => {
+                self.rfqs.remove(&key);
+            }
+            RfqAction::Created | RfqAction::QuoteCreated | RfqAction::QuoteAccepted => {
+                let mut merged = match details {
+                    Some(details) => details.clone(),
+                    None => RfqDetails::default(),
+                };
+                if let Some(prev) = self.rfqs.get(&key) {
+                    if merged.legs.is_empty() && !prev.details.legs.is_empty() {
+                        merged.legs = prev.details.legs.clone();
+                    }
+                    if merged.collection_id.is_none() {
+                        merged.collection_id = prev.details.collection_id.clone();
+                    }
+                    if merged.allowed_leg_misses.is_none() {
+                        merged.allowed_leg_misses = prev.details.allowed_leg_misses;
+                    }
+                    if merged.batch_id.is_none() {
+                        merged.batch_id = prev.details.batch_id.clone();
+                    }
+                    if merged.batch_child_index.is_none() {
+                        merged.batch_child_index = prev.details.batch_child_index;
+                    }
+                    if merged.target_cost.is_none() {
+                        merged.target_cost = prev.details.target_cost.clone();
+                    }
+                }
+                self.rfqs.insert(
+                    key,
+                    RfqRecord {
+                        origin: origin.to_owned(),
+                        listing: listing.clone(),
+                        rfq_id: rfq_id.to_owned(),
+                        action,
+                        side,
+                        qty: qty.cloned(),
+                        price: price.cloned(),
+                        details: merged,
+                        cut,
+                        stamp,
+                    },
+                );
+            }
+        }
+    }
+
+    /// One tick of a published series: the latest by its stated instant stands.
+    pub fn tick(&mut self, key: StreamTickKey, state: StreamTickState) {
+        match self.ticks.get_mut(&key) {
+            Some(existing) => {
+                let older = match (&existing.valid_at, &state.valid_at) {
+                    (Some(current), Some(new)) => new.strictly_before(current),
+                    (Some(_), None) | (None, Some(_)) | (None, None) => false,
+                };
+                if !older {
+                    existing.value = state.value;
+                    existing.unit = state.unit;
+                    existing.valid_at = state.valid_at;
+                    existing.stamp = state.stamp;
+                    existing.cut = state.cut;
+                }
+            }
+            None => {
+                self.ticks.insert(key, state);
+            }
+        }
+    }
+
+    /// A subscription to one listing ended: its socket's full book or its top of book goes.
+    pub fn retire_subscription(&mut self, origin: &str, stream_id: u64, listing: &Agreement, extent: BookExtent, epoch: u64) {
+        let Some(slot) = self.slot(origin, listing) else {
+            return;
+        };
+        match extent {
+            BookExtent::Full => self.drop_socket(slot, stream_id, false, epoch),
+            BookExtent::Top => {
+                let cell = &mut self.cells[slot];
+                if cell.top.as_ref().is_some_and(|t| t.stream_id == stream_id) {
+                    cell.top = None;
+                    self.top_sockets.remove(&(origin.to_owned(), stream_id, slot));
+                }
+            }
+        }
+    }
+
+    /// A socket closed or overflowed: every book it carried goes, each replaced by its freshest
+    /// alternate, and every top of book it carried goes. Reaches only the cells it carried.
+    pub fn retire_stream_books(&mut self, origin: &str, stream_id: u64, epoch: u64) -> usize {
+        let start = (origin.to_owned(), stream_id, 0);
+        let end = (origin.to_owned(), stream_id, usize::MAX);
+        let carried: Vec<usize> = self.sockets.range(start..=end).map(|(_, _, slot)| *slot).collect();
+        for slot in &carried {
+            self.drop_socket(*slot, stream_id, false, epoch);
+        }
+        let tops: Vec<usize> = self.top_sockets.range((origin.to_owned(), stream_id, 0)..=(origin.to_owned(), stream_id, usize::MAX)).map(|(_, _, slot)| *slot).collect();
+        for slot in tops {
+            self.top_sockets.remove(&(origin.to_owned(), stream_id, slot));
+            let cell = &mut self.cells[slot];
+            if cell.top.as_ref().is_some_and(|t| t.stream_id == stream_id) {
+                cell.top = None;
+            }
+        }
+        carried.len()
+    }
+
+    /// `origin` entered maintenance: every book and top of book it stated goes.
+    pub fn retire_origin(&mut self, origin: &str) {
+        let Some(slots) = self.by_origin.get(origin) else {
+            return;
+        };
+        for slot in slots {
+            let cell = &mut self.cells[*slot];
+            cell.book = None;
+            cell.alternates.clear();
+            cell.top = None;
+        }
+        let start = (origin.to_owned(), 0, 0);
+        let end = (origin.to_owned(), u64::MAX, usize::MAX);
+        let books: Vec<_> = self.sockets.range(start.clone()..=end.clone()).cloned().collect();
+        for key in books {
+            self.sockets.remove(&key);
+        }
+        let tops: Vec<_> = self.top_sockets.range(start..=end).cloned().collect();
+        for key in tops {
+            self.top_sockets.remove(&key);
+        }
+    }
+
+    /// A run began or stopped: every book, top of book and open RFQ goes. Slots stay, so a
+    /// listing keeps its slot across runs.
+    pub fn retire_all(&mut self) -> usize {
+        let removed = self.cells.iter().filter(|c| c.book.is_some()).count();
+        for cell in &mut self.cells {
+            cell.book = None;
+            cell.alternates.clear();
+            cell.top = None;
+        }
+        self.sockets.clear();
+        self.top_sockets.clear();
+        self.rfqs.clear();
+        removed
+    }
+}
+
+/// What a fold holds: the ledger view and the market, each op applied to its side.
+#[derive(Clone, Default)]
+pub struct Folded {
+    pub view: View,
+    pub market: Market,
+}
+
+/// A fold's state is its ledger view, with the market beside it: every ledger read is the view's.
+impl std::ops::Deref for Folded {
+    type Target = View;
+    fn deref(&self) -> &View {
+        &self.view
+    }
+}
+
+impl std::ops::DerefMut for Folded {
+    fn deref_mut(&mut self) -> &mut View {
+        &mut self.view
+    }
+}
+
+impl Folded {
+    /// Apply one event at `cut` and `stamp`.
+    pub fn apply(&mut self, cut: u64, stamp: Stamp, event: &Event) {
+        self.apply_delivery(cut, stamp, event, false, None);
+    }
+
+    /// Apply one event after its transport sequence was resolved at session scope. A market event
+    /// moves the ledger's clock and goes to the market; any other goes to the ledger, and an
+    /// origin's maintenance also retires its books.
+    pub fn apply_delivery(&mut self, cut: u64, stamp: Stamp, event: &Event, sequenced: bool, sending_wall_ns: Option<u64>) {
+        if !event.is_market() {
+            self.view.apply_ledger(cut, stamp, event);
+            if let Event::Maintenance { origin, active: true } = event {
+                self.market.retire_origin(origin);
+            }
+            return;
+        }
+        self.view.advance(cut, stamp);
+        match event {
+            Event::BookSnapshot { origin, stream_id, listing, extent, bids, asks, sequence } => {
+                let at = self.view.origin_state(origin);
+                self.market.snapshot(
+                    origin, *stream_id, listing, *extent, bids, asks, *sequence, at, sequenced, sending_wall_ns, cut, stamp,
+                    None,
+                );
+            }
+            Event::BookUpdates { origin, stream_id, listing, updates, sequence } => {
+                let at = self.view.origin_state(origin);
+                self.market
+                    .updates(origin, *stream_id, listing, updates, *sequence, at, sequenced, sending_wall_ns, cut, stamp);
+            }
+            Event::TradePrint { .. } => self.market.print(),
+            Event::RfqSignal { origin, listing, rfq_id, action, side, qty, price, details } => self.market.rfq(
+                origin,
+                listing,
+                rfq_id,
+                *action,
+                *side,
+                qty.as_ref(),
+                price.as_ref(),
+                details.as_deref(),
+                cut,
+                stamp,
+            ),
+            Event::StreamTick { party, quantity, stream_label, value, unit, valid_at } => self.market.tick(
+                (scoped_key(party.id()), scoped_key(quantity.id()), stream_label.clone()),
+                StreamTickState {
+                    party: party.clone(),
+                    quantity: quantity.clone(),
+                    stream_label: stream_label.clone(),
+                    value: value.clone(),
+                    unit: unit.clone(),
+                    valid_at: valid_at.clone(),
+                    stamp,
+                    cut,
+                },
+            ),
+            Event::ListingDeclared { .. }
+            | Event::AgreementTerms { .. }
+            | Event::AccountTerms { .. }
+            | Event::AccountLifecycle { .. }
+            | Event::VenueTermDeclared(_)
+            | Event::Determination { .. }
+            | Event::SettlementFinalized { .. }
+            | Event::OfficialRelease { .. }
+            | Event::LifecycleSignal { .. }
+            | Event::ClockReading { .. }
+            | Event::BalanceAttested { .. }
+            | Event::PositionAttested { .. }
+            | Event::CashPosting { .. }
+            | Event::AccountEvidence { .. }
+            | Event::PositionEvidence { .. }
+            | Event::Fill { .. }
+            | Event::OrderState { .. }
+            | Event::SourceServed { .. }
+            | Event::AccountSourceServed { .. }
+            | Event::SourceUnavailable { .. }
+            | Event::Maintenance { .. }
+            | Event::WordStated { .. }
+            | Event::OrderSubmitted { .. }
+            | Event::OrderDispatched { .. }
+            | Event::ForecastIssued { .. } => unreachable!("is_market says this event is the ledger's"),
+        }
+    }
+
+    /// Make the call `op` records: a market op on the market (a retirement's ledger half on the
+    /// ledger), every other op on the ledger.
+    pub fn apply_op(&mut self, cut: u64, stamp: Stamp, op: &Op) {
+        match op {
+            Op::Apply { event, sequenced, sending_wall_ns } => {
+                self.apply_delivery(cut, stamp, event, *sequenced, *sending_wall_ns)
+            }
+            Op::RetireSubscription { origin, stream_id, listing, extent } => {
+                let epoch = self.view.origin_state(origin).epoch;
+                self.market.retire_subscription(origin, *stream_id, listing, *extent, epoch);
+            }
+            Op::RetireStreamBooks { origin, stream_id } => {
+                self.view.retire_stream_keeper(origin, *stream_id);
+                let epoch = self.view.origin_state(origin).epoch;
+                let _ = self.market.retire_stream_books(origin, *stream_id, epoch);
+            }
+            Op::RetireSessionBooks => {
+                self.view.retire_session();
+                let _ = self.market.retire_all();
+            }
+            Op::Advance
+            | Op::DesignateAccount { .. }
+            | Op::Observation(_)
+            | Op::DecisionReceipt { .. }
+            | Op::OrderEntered { .. }
+            | Op::LiquidityReservation { .. }
+            | Op::BindEntry { .. }
+            | Op::RetireKeeperStream { .. }
+            | Op::KeeperDelivery(_)
+            | Op::HistoryRevision { .. } => self.view.apply_op(cut, stamp, op),
+        }
+    }
+
+    /// The ledger half of one event, with the market left as it is: a market event moves the
+    /// ledger's clock and nothing else. What a replica that keeps no market makes of an event.
+    pub fn apply_ledger_delivery(&mut self, cut: u64, stamp: Stamp, event: &Event) {
+        if event.is_market() {
+            self.view.advance(cut, stamp);
+        } else {
+            self.view.apply_ledger(cut, stamp, event);
+        }
+    }
+
+    /// The ledger half of the call `op` records ([`Self::apply_op`] without its market half).
+    pub fn apply_ledger_op(&mut self, cut: u64, stamp: Stamp, op: &Op) {
+        match op {
+            Op::Apply { event, .. } => self.apply_ledger_delivery(cut, stamp, event),
+            Op::RetireSubscription { .. } => {}
+            Op::RetireStreamBooks { origin, stream_id } => self.view.retire_stream_keeper(origin, *stream_id),
+            Op::RetireSessionBooks => self.view.retire_session(),
+            Op::Advance
+            | Op::DesignateAccount { .. }
+            | Op::Observation(_)
+            | Op::DecisionReceipt { .. }
+            | Op::OrderEntered { .. }
+            | Op::LiquidityReservation { .. }
+            | Op::BindEntry { .. }
+            | Op::RetireKeeperStream { .. }
+            | Op::KeeperDelivery(_)
+            | Op::HistoryRevision { .. } => self.view.apply_op(cut, stamp, op),
+        }
+    }
+
+    /// Apply every op of `transition` in order.
+    pub fn apply_transition(&mut self, transition: &Transition) {
+        for op in &transition.ops {
+            self.apply_op(transition.cut, transition.stamp, op);
+        }
+    }
+}
+
+/// A whole public frame decoded ahead of the fold, with each full snapshot's ladders already
+/// built. Which socket, epoch and lifecycle a book belongs to is decided when it is
+/// published, at the frame's cut.
+pub struct PreparedBooks {
+    events: Vec<Event>,
+    /// One pair per full snapshot, in order.
+    ladders: VecDeque<(Ladder, Ladder)>,
+}
+
+impl PreparedBooks {
+    pub fn new(events: Vec<Event>) -> Self {
+        let ladders = events
+            .iter()
+            .filter_map(|event| {
+                if let Event::BookSnapshot { bids, asks, extent: BookExtent::Full, .. } = event {
+                    Some((Ladder::from_wire(bids, true), Ladder::from_wire(asks, false)))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        Self { events, ladders }
+    }
+
+    /// Publish one indivisible, unsequenced public receipt at its cut, and hand back its events.
+    pub fn publish(mut self, folded: &mut Folded, cut: u64, stamp: Stamp) -> Vec<Event> {
+        for event in &self.events {
+            if let Event::BookSnapshot { origin, stream_id, listing, extent: BookExtent::Full, bids, asks, sequence } = event {
+                let prepared = self.ladders.pop_front().expect("one pair of ladders per full snapshot");
+                folded.view.advance(cut, stamp);
+                let at = folded.view.origin_state(origin);
+                folded.market.snapshot(
+                    origin, *stream_id, listing, BookExtent::Full, bids, asks, *sequence, at, false, None, cut, stamp,
+                    Some(prepared),
+                );
+            } else {
+                folded.apply(cut, stamp, event);
+            }
+        }
+        if self.events.is_empty() {
+            folded.view.advance(cut, stamp);
+        }
+        self.events
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use exact::name::Scoped;
+
+    fn stamp(ns: u64) -> Stamp {
+        Stamp { wall_ns: ns, monotonic_ns: ns }
+    }
+
+    fn mkt(code: &str) -> Agreement {
+        Agreement::of(Scoped::of(b"kalshi market", code.as_bytes()))
+    }
+
+    fn lvl(price: u64, qty: u64) -> BookLevel {
+        BookLevel { price: Q::from_u64(price), qty: Q::from_u64(qty) }
+    }
+
+    fn all(ladder: &Ladder) -> Vec<BookLevel> {
+        ladder.iter().collect()
+    }
+
+    fn ratio(n: u64, d: u64) -> Q {
+        Q::from_u64_ratio(Sign::Pos, n, PosMag::from_u64(d).expect("nonzero"))
+    }
+
+    #[test]
+    fn a_figure_is_a_whole_number_of_a_ladders_units_exactly_or_not_at_all() {
+        assert_eq!(at_scale(&ratio(1, 5), 9), Some(200_000_000));
+        assert_eq!(at_scale(&ratio(1, 5), 1), Some(2));
+        assert_eq!(at_scale(&ratio(1, 5), 0), None);
+        assert_eq!(at_scale(&Q::from_u64(3).neg(), 2), Some(-300));
+        assert_eq!(at_scale(&ratio(1, 3), 18), None);
+        assert_eq!(at_scale(&Q::from_u64(u64::MAX), 0), None);
+        assert_eq!(scale_for(&ratio(1, 10_000_000_000), 0), Some(10));
+        assert_eq!(scale_for(&Q::from_u64(13_597_965_900), 0), Some(0));
+        assert_eq!(scale_for(&ratio(1, 4), 5), Some(5));
+        assert_eq!(scale_for(&ratio(1, 3), 0), None);
+        for (figure, scale) in [(ratio(1, 5), 3), (ratio(123_456_789, 1_000), 9), (Q::from_u64(7).neg(), 0), (Q::zero(), 18)] {
+            assert!(q_at(at_scale(&figure, scale).expect("whole"), scale) == figure);
+        }
+    }
+
+    /// The reference a ladder is held to: the stated levels kept as rationals, in side order.
+    fn reference(levels: &mut Vec<BookLevel>, u: &LevelUpdate, descending: bool) -> bool {
+        update_stated(levels, u, descending)
+    }
+
+    #[test]
+    fn a_ladder_holds_every_figure_exactly_whatever_form_it_takes() {
+        let set = |price: Q, qty: Q| LevelUpdate { side: Side::Buy, price, qty, op: LevelOp::SetLevel };
+        let add = |price: Q, qty: Q| LevelUpdate { side: Side::Buy, price, qty, op: LevelOp::AddDelta };
+        // Figures the fixed nano-unit could not hold, each first as a snapshot, then as updates on
+        // a plain book: ten decimals, a size past 64 bits of nano-units, past 64 bits outright,
+        // nineteen decimals, and a rational that is no decimal.
+        let fine = ratio(19, 10_000_000_000);
+        let large = Q::from_u64(13_597_965_900);
+        let huge = Q::from_u64(u64::MAX).mul(&Q::from_u64(1_000));
+        let finer = ratio(1, 10_000_000_000_000_000_000);
+        let third = ratio(1, 3);
+        for descending in [true, false] {
+            for odd in [&fine, &large, &huge, &finer, &third] {
+                let wire = vec![
+                    BookLevel { price: ratio(1, 2), qty: Q::from_u64(5) },
+                    BookLevel { price: odd.clone(), qty: odd.clone() },
+                    BookLevel { price: ratio(1, 4), qty: Q::zero() },
+                    BookLevel { price: ratio(1, 2), qty: Q::from_u64(7) },
+                ];
+                let ladder = Ladder::from_wire(&wire, descending);
+                let mut stated = vec![BookLevel { price: ratio(1, 2), qty: Q::from_u64(7) }, BookLevel { price: odd.clone(), qty: odd.clone() }];
+                stated.sort_by(|a, b| in_order(&a.price, &b.price, descending));
+                assert!(all(&ladder) == stated);
+
+                let mut ladder = Ladder::from_wire(&[lvl(42, 2), lvl(41, 3)], descending);
+                let mut levels = vec![lvl(42, 2), lvl(41, 3)];
+                levels.sort_by(|a, b| in_order(&a.price, &b.price, descending));
+                assert!(matches!(ladder.levels, Levels::Scaled { .. }));
+                for u in [
+                    set(odd.clone(), Q::from_u64(9)),
+                    add(Q::from_u64(42), odd.clone()),
+                    add(odd.clone(), ratio(1, 8)),
+                    set(Q::from_u64(41), Q::zero()),
+                    add(Q::from_u64(42), Q::from_u64(2).neg()),
+                    set(ratio(7, 100), odd.clone()),
+                ] {
+                    assert!(ladder.update(&u, descending) == reference(&mut levels, &u, descending));
+                    assert!(all(&ladder) == levels);
+                    assert!(ladder.first() == levels.first().cloned() && ladder.len() == levels.len());
+                }
+                // A level taken below nothing is the bad batch in either form.
+                let below = add(Q::from_u64(42), huge.mul(&Q::from_u64(1_000_000)).neg());
+                assert!(!ladder.update(&below, descending) && !reference(&mut levels, &below, descending));
+            }
+        }
+        // Decimals of any fineness stay integers; only what no decimal holds is kept as stated.
+        let decimal = Ladder::from_wire(&[BookLevel { price: fine.clone(), qty: large.clone() }], true);
+        assert!(matches!(decimal.levels, Levels::Scaled { price_scale: 10, qty_scale: 0, .. }));
+        assert!(matches!(Ladder::from_wire(&[BookLevel { price: third.clone(), qty: Q::one() }], true).levels, Levels::Stated(_)));
+        // The two forms of one book are equal.
+        let mut widened = Ladder::from_wire(&[lvl(42, 2)], true);
+        assert!(widened.update(&set(third.clone(), Q::one()), true) && widened.update(&set(third, Q::zero()), true));
+        assert!(matches!(widened.levels, Levels::Stated(_)) && widened == Ladder::from_wire(&[lvl(42, 2)], true));
+    }
+
+    #[test]
+    fn a_book_answers_its_last_change_before_a_cut_exactly_or_not_at_all() {
+        let mut f = Folded::default();
+        let m = mkt("W");
+        let add = |cut: u64, f: &mut Folded| {
+            f.apply(
+                cut,
+                stamp(cut),
+                &Event::BookUpdates {
+                    origin: "feed".into(),
+                    stream_id: 1,
+                    listing: m.clone(),
+                    updates: vec![LevelUpdate { side: Side::Buy, price: Q::from_u64(42), qty: Q::one(), op: LevelOp::AddDelta }],
+                    sequence: Some(cut),
+                },
+            );
+        };
+        f.apply(10, stamp(10), &Event::BookSnapshot {
+            origin: "feed".into(),
+            stream_id: 1,
+            listing: m.clone(),
+            extent: BookExtent::Full,
+            bids: vec![BookLevel { price: Q::from_u64(42), qty: Q::one() }],
+            asks: vec![],
+            sequence: Some(1),
+        });
+        add(20, &mut f);
+        add(30, &mut f);
+        let book = f.market.book("feed", &m).expect("book");
+        assert_eq!(book.base, 10);
+        // Before the snapshot there is no book to ask about; from it on, the last change stands.
+        assert_eq!(book.change_before(10), None);
+        assert_eq!(book.change_before(11), Some(10));
+        assert_eq!(book.change_before(20), Some(10));
+        assert_eq!(book.change_before(21), Some(20));
+        assert_eq!(book.change_before(1_000), Some(30));
+        // Past the window the oldest change cuts go; a cut they would answer is refused.
+        let far = 30 + CHANGE_WINDOW + 5;
+        add(far, &mut f);
+        let book = f.market.book("feed", &m).expect("book");
+        assert_eq!(book.change_before(far + 1), Some(far));
+        assert_eq!(book.change_before(far), Some(30));
+        assert_eq!(book.change_before(31), Some(30));
+        assert_eq!(book.change_before(30), None);
+        assert_eq!(book.change_before(25), None);
+    }
+
+    #[test]
+    fn a_published_socket_moves_once_and_a_bad_batch_promotes_the_freshest_alternate() {
+        let mut f = Folded::default();
+        let m = mkt("X");
+        let level = |q| BookLevel { price: Q::from_u64(42), qty: Q::from_u64(q) };
+        let snap = |stream_id, q| Event::BookSnapshot {
+            origin: "feed".into(),
+            stream_id,
+            listing: m.clone(),
+            extent: BookExtent::Full,
+            bids: vec![level(9), level(q), level(0)],
+            asks: vec![],
+            sequence: Some(10),
+        };
+        let add = |qty| LevelUpdate { side: Side::Buy, price: Q::from_u64(42), qty, op: LevelOp::AddDelta };
+        let change = |stream_id, seq, updates| Event::BookUpdates {
+            origin: "feed".into(),
+            stream_id,
+            listing: m.clone(),
+            updates,
+            sequence: Some(seq),
+        };
+        f.apply(1, stamp(1), &snap(0, 1));
+        f.apply(2, stamp(2), &snap(u64::MAX, 3));
+        f.apply(3, stamp(3), &change(0, 11, vec![add(Q::one())]));
+        // A duplicate sequence from the alternate cannot promote it.
+        f.apply(4, stamp(4), &change(u64::MAX, 10, vec![add(Q::one())]));
+        let active = f.market.book("feed", &m).expect("published");
+        assert!(active.stream_id == 0 && all(&active.bids) == [lvl(42, 2)]);
+        assert_eq!(f.market.cell_of("feed", &m).expect("cell").alternates().len(), 1);
+        for (seq, cut) in [(12, 3), (13, 1), (14, 5), (15, 5)] {
+            f.apply(cut, stamp(seq), &change(0, seq, vec![add(Q::one())]));
+        }
+        let active = f.market.book("feed", &m).expect("published");
+        assert!(all(&active.bids) == [lvl(42, 6)] && active.cut == 5);
+        // The first change applies; the second would go negative, so the whole socket goes.
+        f.apply(6, stamp(16), &change(0, 16, vec![add(Q::one()), add(Q::from_u64(8).neg())]));
+        let restored = f.market.book("feed", &m).expect("alternate promoted");
+        assert!(restored.stream_id == u64::MAX && restored.cut == 2 && all(&restored.bids) == [lvl(42, 3)]);
+        assert_eq!(f.market.retire_stream_books("feed", 0, 0), 0);
+        f.apply(7, stamp(17), &snap(0, 2));
+        assert_eq!(f.market.retire_stream_books("feed", 0, 0), 1);
+        assert!(all(&f.market.book("feed", &m).expect("alternate").bids) == [lvl(42, 3)]);
+        assert_eq!(f.market.retire_stream_books("feed", u64::MAX, 0), 1);
+        assert!(f.market.book("feed", &m).is_none());
+        assert!(f.market.cell_of("feed", &m).expect("cell").alternates().is_empty());
+    }
+
+    #[test]
+    fn full_books_and_tops_are_orthogonal_and_a_batch_is_atomic() {
+        let mut f = Folded::default();
+        let m = mkt("BTC-USD");
+        let bl = |p, q| BookLevel { price: Q::from_u64(p), qty: Q::from_u64(q) };
+        let set = |p, q| LevelUpdate { side: Side::Buy, price: Q::from_u64(p), qty: Q::from_u64(q), op: LevelOp::SetLevel };
+        let snapshot = |stream_id, extent, bids, asks, sequence| Event::BookSnapshot {
+            origin: "coinbase".to_owned(),
+            stream_id,
+            listing: m.clone(),
+            extent,
+            bids,
+            asks,
+            sequence: Some(sequence),
+        };
+        f.apply(0, stamp(1), &snapshot(1, BookExtent::Full, vec![bl(99, 5), bl(100, 2)], vec![bl(101, 3)], 10));
+        assert!(f.market.book("coinbase", &m).expect("full").bids.first() == Some(lvl(100, 2)));
+        // A ticker's top of book leaves the full book as it was.
+        f.apply(1, stamp(2), &snapshot(2, BookExtent::Top, vec![bl(100, 1)], vec![], 11));
+        assert_eq!(f.market.book("coinbase", &m).expect("full intact").bids.len(), 2);
+        assert_eq!(f.market.top("coinbase", &m).expect("top").bids.len(), 1);
+        // One batch of absolute levels: 100 goes, 98 is set.
+        f.apply(
+            2,
+            stamp(3),
+            &Event::BookUpdates {
+                origin: "coinbase".to_owned(),
+                stream_id: 1,
+                listing: m.clone(),
+                updates: vec![set(100, 0), set(98, 4)],
+                sequence: Some(12),
+            },
+        );
+        let b = f.market.book("coinbase", &m).expect("updated");
+        assert!(all(&b.bids) == [lvl(99, 5), lvl(98, 4)]);
+        // Socket 2's full book stands apart from socket 1's underflow.
+        f.apply(3, stamp(4), &snapshot(2, BookExtent::Full, vec![bl(97, 6)], vec![], 1));
+        let underflow = |stream_id, price, sequence| Event::BookUpdates {
+            origin: "coinbase".to_owned(),
+            stream_id,
+            listing: m.clone(),
+            updates: vec![LevelUpdate { side: Side::Buy, price: Q::from_u64(price), qty: Q::from_u64(10).neg(), op: LevelOp::AddDelta }],
+            sequence: Some(sequence),
+        };
+        f.apply(4, stamp(5), &underflow(1, 99, 13));
+        let b2 = f.market.book("coinbase", &m).expect("socket 2 stands");
+        assert!(b2.stream_id == 2 && all(&b2.bids) == [lvl(97, 6)]);
+        f.apply(5, stamp(6), &underflow(2, 97, 2));
+        assert!(f.market.book("coinbase", &m).is_none());
+    }
+
+    #[test]
+    fn maintenance_blocks_books_while_active_and_resumes_when_cleared() {
+        let mut f = Folded::default();
+        let m = mkt("KX");
+        let snap = |sequence| Event::BookSnapshot {
+            origin: "kalshi".to_owned(),
+            stream_id: 1,
+            listing: m.clone(),
+            extent: BookExtent::Full,
+            bids: vec![BookLevel { price: ratio(50, 100), qty: Q::one() }],
+            asks: vec![],
+            sequence: Some(sequence),
+        };
+        f.apply(0, stamp(1), &Event::Maintenance { origin: "kalshi".to_owned(), active: true });
+        f.apply(1, stamp(2), &snap(1));
+        assert!(f.market.book("kalshi", &m).is_none());
+        f.apply(2, stamp(3), &Event::Maintenance { origin: "kalshi".to_owned(), active: false });
+        f.apply(3, stamp(4), &snap(2));
+        assert!(f.market.book("kalshi", &m).is_some());
+        // Maintenance again retires the book it stated.
+        f.apply(4, stamp(5), &Event::Maintenance { origin: "kalshi".to_owned(), active: true });
+        assert!(f.market.book("kalshi", &m).is_none());
+    }
+
+    #[test]
+    fn a_book_with_a_figure_no_decimal_holds_stands_and_updates_like_any_other() {
+        let mut f = Folded::default();
+        let m = mkt("THIRDS");
+        let third = ratio(1, 3);
+        f.apply(1, stamp(1), &Event::BookSnapshot {
+            origin: "venue".to_owned(),
+            stream_id: 1,
+            listing: m.clone(),
+            extent: BookExtent::Full,
+            bids: vec![BookLevel { price: third.clone(), qty: Q::one() }],
+            asks: vec![],
+            sequence: Some(1),
+        });
+        let book = f.market.book("venue", &m).expect("the book stands");
+        assert!(book.bids.first() == Some(BookLevel { price: third.clone(), qty: Q::one() }) && book.cut == 1);
+        // A decimal book takes an update naming such a figure, and one finer than its units.
+        f.apply(2, stamp(2), &Event::BookSnapshot {
+            origin: "venue".to_owned(),
+            stream_id: 1,
+            listing: m.clone(),
+            extent: BookExtent::Full,
+            bids: vec![BookLevel { price: ratio(1, 2), qty: Q::one() }],
+            asks: vec![],
+            sequence: Some(2),
+        });
+        f.apply(3, stamp(3), &Event::BookUpdates {
+            origin: "venue".to_owned(),
+            stream_id: 1,
+            listing: m.clone(),
+            updates: vec![
+                LevelUpdate { side: Side::Buy, price: third.clone(), qty: Q::one(), op: LevelOp::SetLevel },
+                LevelUpdate { side: Side::Buy, price: ratio(1, 10_000_000_000), qty: Q::from_u64(u64::MAX), op: LevelOp::SetLevel },
+            ],
+            sequence: Some(3),
+        });
+        let book = f.market.book("venue", &m).expect("the book stands");
+        assert!(
+            all(&book.bids)
+                == [
+                    BookLevel { price: ratio(1, 2), qty: Q::one() },
+                    BookLevel { price: third, qty: Q::one() },
+                    BookLevel { price: ratio(1, 10_000_000_000), qty: Q::from_u64(u64::MAX) },
+                ]
+                && book.cut == 3
+                && book.change_before(4) == Some(3)
+        );
+        // A top of book takes the same figures.
+        f.apply(4, stamp(4), &Event::BookSnapshot {
+            origin: "venue".to_owned(),
+            stream_id: 2,
+            listing: m.clone(),
+            extent: BookExtent::Top,
+            bids: vec![BookLevel { price: ratio(1, 7), qty: Q::from_u64(u64::MAX) }],
+            asks: vec![],
+            sequence: None,
+        });
+        let top = f.market.top("venue", &m).expect("the top stands");
+        assert!(top.bids.first() == Some(BookLevel { price: ratio(1, 7), qty: Q::from_u64(u64::MAX) }));
+    }
+}

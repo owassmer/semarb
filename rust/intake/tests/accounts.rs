@@ -1,5 +1,5 @@
 //! Real retained exchange account tie-outs across all four connected venues, run end-to-end
-//! through `TapeWriter -> TapeReader -> Fold::take -> View`:
+//! through `TapeWriter -> TapeReader -> Fold::take -> view::Folded`:
 //! - Polymarket US: 71-page cursor-to-EOF activity traversal -> $155.4499 (2,676 postings, 1,258
 //!   fills, $0.000000 residual)
 //! - Kalshi: witnessed $100.31 opening + 595 dated postings -> $22.6911 ($0.000000 residual) +
@@ -93,7 +93,7 @@ fn pmus_71_page_capture_reconciles_end_to_end_to_zero_residual() {
 
     let usd = codec::num::usd_asset();
     let ledger = fold
-        .view()
+        .folded()
         .account("polymarket-us", "pmus-retail", &usd)
         .expect("pmus ledger");
     assert_eq!(ledger.fills.len(), 1_258);
@@ -114,10 +114,10 @@ fn pmus_71_page_capture_reconciles_end_to_end_to_zero_residual() {
     for (id, cause) in &ledger.posting_terms {
         let occurrence = &ledger.occurrences[&cause.occurrence_id];
         let (term, source) = &ledger.published_posting_terms[&cause.term_id];
-        assert!(fold.view().has_retained_source(source));
+        assert!(fold.folded().has_retained_source(source));
         assert!(ledger.occurrence_sources[&cause.occurrence_id]
             .iter()
-            .any(|source| fold.view().has_retained_source(&source.source)));
+            .any(|source| fold.folded().has_retained_source(&source.source)));
         let posting = exact::conservation::TermPosting {
             occurrence_id: cause.occurrence_id,
             term_id: cause.term_id,
@@ -151,7 +151,7 @@ fn pmus_71_page_capture_reconciles_end_to_end_to_zero_residual() {
     for (id, inputs) in &ledger.order_fee_inputs {
         let application =
             match fold
-                .view()
+                .folded()
                 .order_fee_application("polymarket-us", "pmus-retail", &usd, id)
             {
                 Ok(application) => application,
@@ -162,7 +162,7 @@ fn pmus_71_page_capture_reconciles_end_to_end_to_zero_residual() {
         assert!(application
             .sources
             .iter()
-            .all(|source| fold.view().has_retained_source(source)));
+            .all(|source| fold.folded().has_retained_source(source)));
         assert!(application.sources.iter().any(|source| {
             source.source.id().registry() == b"governing-document"
                 && source.source.id().code() == b"pmus_changelog"
@@ -201,7 +201,7 @@ fn pmus_71_page_capture_reconciles_end_to_end_to_zero_residual() {
         // statement of the fee it charged and counts as stated, while the term check stays
         // conditional on the unresolved order_entry above.
         assert!(matches!(
-            fold.view()
+            fold.folded()
                 .check_cash_posting("polymarket-us", "pmus-retail", &usd, id),
             exact::certificate::Verdict::Established { checked } if checked == application.posting.amount
         ));
@@ -239,7 +239,7 @@ fn pmus_71_page_capture_reconciles_end_to_end_to_zero_residual() {
     assert!(actual_fees == q(3_117, 100));
     assert!(published_fees == q(3_117, 100));
     let control = multi_fill_control.expect("a positive matching native multi-fill order");
-    assert_order_fee_binding_controls(fold.view(), &usd, &control);
+    assert_order_fee_binding_controls(fold.folded(), &usd, &control);
     // All 244 have identified native causes and complete execution prefixes. None of these
     // orders was sent by the desk, so under Owen's rule (room #2399) each fee is taken as the
     // venue states it and asks for no applicable term: the native automatic/manual flag states
@@ -247,7 +247,7 @@ fn pmus_71_page_capture_reconciles_end_to_end_to_zero_residual() {
     // know for an order it did not send.
     let fee_ids: std::collections::BTreeSet<_> = ledger.order_fee_inputs.keys().cloned().collect();
     let obligations = fold
-        .view()
+        .folded()
         .account_conservation_obligations("polymarket-us", "pmus-retail");
     assert!(!obligations
         .iter()
@@ -280,7 +280,7 @@ fn pmus_71_page_capture_reconciles_end_to_end_to_zero_residual() {
     );
     assert!(!exact::conservation::conservation_admits(
         &fold
-            .view()
+            .folded()
             .check_account_conservation("polymarket-us", "pmus-retail")
     ));
 }
@@ -388,7 +388,7 @@ fn assert_order_fee_binding_controls(
     future.id = "test.future_taker_rate".to_owned();
     future.effective_from = Some(view::terms::utc_from_wall_ns(2_000_000_000_000_000_000));
     let stamp = view.last_stamp().expect("receipt clock");
-    let mut future_view = view.clone();
+    let mut future_view = view::Folded { view: view.clone(), market: view::Market::default() };
     future_view.apply(view.cut_u64(), stamp, &Event::VenueTermDeclared(future));
     let future_application =
         match future_view.order_fee_application("polymarket-us", "pmus-retail", asset, id) {
@@ -400,7 +400,7 @@ fn assert_order_fee_binding_controls(
 
     let mut competing = declaration.clone();
     competing.id = "test.competing_taker_rate".to_owned();
-    let mut ambiguous = view.clone();
+    let mut ambiguous = view::Folded { view: view.clone(), market: view::Market::default() };
     ambiguous.apply(view.cut_u64(), stamp, &Event::VenueTermDeclared(competing));
     assert!(matches!(
         ambiguous.order_fee_application("polymarket-us", "pmus-retail", asset, id),
@@ -414,7 +414,7 @@ fn assert_order_fee_binding_controls(
         values: vec![String::from_utf8_lossy(inputs.listing.id().code()).into_owned()],
     });
     unretained.provenance[0].version.digest = view::source::sha256_digest(b"unretained fee source");
-    let mut unsupported = view.clone();
+    let mut unsupported = view::Folded { view: view.clone(), market: view::Market::default() };
     unsupported.apply(view.cut_u64(), stamp, &Event::VenueTermDeclared(unretained));
     assert!(matches!(
         unsupported.order_fee_application("polymarket-us", "pmus-retail", asset, id),
@@ -522,13 +522,13 @@ fn the_desks_own_kalshi_fills_are_held_to_the_declared_fee_accumulator() {
                 status: "executed".to_owned(),
             },
         ] {
-            let at = fold.view().cut_u64();
-            fold.view_mut().apply(at, stamp, &event);
+            let at = fold.folded().cut_u64();
+            fold.folded_mut().apply(at, stamp, &event);
         }
         for (channel, payload) in deliveries {
             take(&mut fold, channel, "acct", serde_json::to_vec(&payload).expect("json"));
         }
-        let posted = |id: &str| fold.view().check_cash_posting("kalshi", "acct", &usd, &format!("fill_f:{id}"));
+        let posted = |id: &str| fold.folded().check_cash_posting("kalshi", "acct", &usd, &format!("fill_f:{id}"));
         (posted(two), posted(four))
     };
     let ws = |fill: &Value| serde_json::json!({"type":"fill","sid":13,"msg":fill});
@@ -609,7 +609,7 @@ fn kalshi_capture_reconciles_end_to_end_with_witnessed_opening_and_canceled_orde
     // after it is the venue's $22.6911: 595 postings across fills, settlements and deposits.
     let cutoff = codec::num::parse_rfc3339("kalshi", "2026-12-03T09:56:26Z").expect("cutoff");
     let ledger = fold
-        .view()
+        .folded()
         .account("kalshi", "kalshi-member", &usd)
         .expect("kalshi ledger");
     assert!(ledger.conflicts.is_empty());
@@ -644,10 +644,10 @@ fn kalshi_capture_reconciles_end_to_end_with_witnessed_opening_and_canceled_orde
     for (id, cause) in &ledger.posting_terms {
         let occurrence = &ledger.occurrences[&cause.occurrence_id];
         let (term, source) = &ledger.published_posting_terms[&cause.term_id];
-        assert!(fold.view().has_retained_source(source));
+        assert!(fold.folded().has_retained_source(source));
         assert!(ledger.occurrence_sources[&cause.occurrence_id]
             .iter()
-            .any(|s| fold.view().has_retained_source(&s.source)));
+            .any(|s| fold.folded().has_retained_source(&s.source)));
         let posting = exact::conservation::TermPosting {
             occurrence_id: cause.occurrence_id,
             term_id: cause.term_id,
@@ -743,7 +743,7 @@ fn coinbase_usd_account_reconciles_end_to_end_to_zero_residual() {
 
     let usd = codec::num::usd_asset();
     let ledger = fold
-        .view()
+        .folded()
         .account("coinbase", "cb-retail", &usd)
         .expect("coinbase ledger");
     assert!(ledger.conflicts.is_empty());
@@ -766,10 +766,10 @@ fn coinbase_usd_account_reconciles_end_to_end_to_zero_residual() {
     for (id, cause) in &ledger.posting_terms {
         let occurrence = &ledger.occurrences[&cause.occurrence_id];
         let (term, source) = &ledger.published_posting_terms[&cause.term_id];
-        assert!(fold.view().has_retained_source(source));
+        assert!(fold.folded().has_retained_source(source));
         assert!(ledger.occurrence_sources[&cause.occurrence_id]
             .iter()
-            .any(|s| fold.view().has_retained_source(&s.source)));
+            .any(|s| fold.folded().has_retained_source(&s.source)));
         let posting = exact::conservation::TermPosting {
             occurrence_id: cause.occurrence_id,
             term_id: cause.term_id,
@@ -791,16 +791,16 @@ fn coinbase_usd_account_reconciles_end_to_end_to_zero_residual() {
     assert_eq!(ledger.physical_fills.len(), 2);
     assert_eq!(ledger.wallet_legs.len(), 2);
     assert!(fold
-        .view()
+        .folded()
         .account_positions("coinbase", "cb-retail")
         .is_none_or(|positions| positions.positions.is_empty()));
     assert!(
-        fold.view().physical_delivery(ledger).is_err(),
+        fold.folded().physical_delivery(ledger).is_err(),
         "USD legs alone cannot prove receipt in the USDT wallet"
     );
     assert!(!exact::conservation::conservation_admits(
         &fold
-            .view()
+            .folded()
             .check_account_conservation("coinbase", "cb-retail")
     ));
 }
@@ -850,7 +850,7 @@ fn ibkr_tws_v228_fixture_attests_orthogonal_balances_end_to_end() {
 
     let usd = codec::num::usd_asset();
     let ledger = fold
-        .view()
+        .folded()
         .account("ibkr", "U00000000", &usd)
         .expect("ibkr ledger");
     assert!(ledger.attested_total_cash == Some(Q::from_u64(59)));
@@ -858,7 +858,7 @@ fn ibkr_tws_v228_fixture_attests_orthogonal_balances_end_to_end() {
     assert!(ledger.attested_net_liquidation == Some(Q::from_u64(59)));
     // No word began custody of IBKR here, so no statement opens the account: nothing fabricates
     // an opening.
-    assert!(fold.view().opening(ledger).is_none());
+    assert!(fold.folded().opening(ledger).is_none());
 }
 
 #[test]
@@ -932,14 +932,14 @@ fn typed_order_intent_and_forecast_roundtrip_preserve_reserves_across_replay() {
     let usd = codec::num::usd_asset();
     // The exact 30 USD reserve survived replay and the uncertain write.
     let held = fold
-        .view()
+        .folded()
         .open_reserves()
         .values()
         .filter(|r| r.origin == "kalshi" && r.asset == usd)
         .fold(Q::zero(), |sum, r| sum.add(&r.worst_debit));
     assert!(held == Q::from_u64(30));
-    assert_eq!(fold.view().forecasts().len(), 1);
-    assert_eq!(fold.view().forecasts()[0].probabilities.len(), 2);
+    assert_eq!(fold.folded().forecasts().len(), 1);
+    assert_eq!(fold.folded().forecasts()[0].probabilities.len(), 2);
 }
 
 /// Automated Foundation `0/A` deterministic live-vs-replay equivalence verification across real
@@ -959,7 +959,7 @@ fn live_vs_replay_equivalence_on_real_four_venue_tapes() {
     // The live fold is the one publisher. A follower is another process: it holds a world state
     // of its own, never sees a frame, and takes each step as bytes from the shared ring. Both
     // begin from the same declared venue terms.
-    let begun = live_fold.view().clone();
+    let begun = live_fold.folded().clone();
     let mut publisher = intake::bus::Publisher::new(live_fold);
     let ring = scratch("live-vs-replay-ring");
     publisher.ring(&ring, 64 << 20, 1, 0).expect("create the ring");
@@ -1135,7 +1135,7 @@ fn live_vs_replay_equivalence_on_real_four_venue_tapes() {
         deadline_monotonic_ns: 999_999_999,
         payload: b"{}".to_vec(),
     });
-    let live_cut = publisher.view().cut_u64();
+    let live_cut = publisher.folded().cut_u64();
     writer.close("sealed").expect("close");
     let _ = fs::remove_file(&ring);
 
@@ -1228,8 +1228,8 @@ fn live_vs_replay_equivalence_on_real_four_venue_tapes() {
     let _ = fs::remove_dir_all(&dir);
     assert!(saw_stopped, "tape must seal with Record::Stopped");
 
-    let lv = publisher.view();
-    let rv = replay_fold.view();
+    let lv = publisher.folded();
+    let rv = replay_fold.folded();
     assert_eq!(
         live_cut + 1,
         rv.cut_u64(),
@@ -1252,7 +1252,7 @@ fn live_vs_replay_equivalence_on_real_four_venue_tapes() {
     assert_eq!(lv.listings().len(), rv.listings().len());
 
     // The follower equals the live fold at the same cut, coordinate for coordinate.
-    let fv = follower.view();
+    let fv = follower.folded();
     assert!(!followed.is_empty());
     assert_eq!(fv.cut_u64(), lv.cut_u64());
     assert_eq!(fv.accounts().len(), lv.accounts().len());
@@ -1727,8 +1727,8 @@ fn permanent_history_survives_rolling_pruning_restart_and_torn_tails_on_real_fou
     let pinned_ag =
         exact::name::Agreement::of(exact::name::Scoped::of(b"kalshi market", b"KXBTC-PINNED"));
     let live_book_run1 = live_fold
-        .view()
-        .book("kalshi", &pinned_ag)
+        .folded()
+        .market.book("kalshi", &pinned_ag)
         .expect("live View must hold pinned rolling L2 book during Run 1")
         .clone();
 
@@ -1756,7 +1756,7 @@ fn permanent_history_survives_rolling_pruning_restart_and_torn_tails_on_real_fou
         .expect("load venue terms");
     let mut local_reader = TapeReader::open(&dir).expect("open local reader");
     let mut saw_pinned_at_exact_seq = false;
-    let mut replay_book_run1: Option<view::Book> = None;
+    let mut replay_book_run1: Option<view::SocketBook> = None;
     let mut local_count = 0usize;
     while let Some(env) = local_reader.read_next().expect("local read") {
         if env.seq == pinned_book_seq {
@@ -1770,7 +1770,7 @@ fn permanent_history_survives_rolling_pruning_restart_and_torn_tails_on_real_fou
             out.decode_error
         );
         if env.seq == pinned_book_seq {
-            replay_book_run1 = local_fold.view().book("kalshi", &pinned_ag).cloned();
+            replay_book_run1 = local_fold.folded().market.book("kalshi", &pinned_ag).cloned();
         }
         local_count += 1;
     }
@@ -1784,8 +1784,8 @@ fn permanent_history_survives_rolling_pruning_restart_and_torn_tails_on_real_fou
         "local replay must have actually pruned transient unpinned rolling ticks"
     );
 
-    let lv = live_fold.view();
-    let rv = local_fold.view();
+    let lv = live_fold.folded();
+    let rv = local_fold.folded();
     assert_eq!(lv.accounts().len(), rv.accounts().len());
     assert!(lv.accounts().len() >= 4);
     for (k, la) in lv.accounts() {
@@ -1848,11 +1848,11 @@ fn permanent_history_survives_rolling_pruning_restart_and_torn_tails_on_real_fou
     assert_eq!(live_book_run1.bids.len(), replay_book_run1.bids.len());
     assert_eq!(live_book_run1.asks.len(), replay_book_run1.asks.len());
     assert!(
-        lv.book("kalshi", &pinned_ag).is_none(),
+        lv.market.book("kalshi", &pinned_ag).is_none(),
         "live View must retire abandoned Run 1 socket book upon Run 2 Record::Began"
     );
     assert!(
-        rv.book("kalshi", &pinned_ag).is_none(),
+        rv.market.book("kalshi", &pinned_ag).is_none(),
         "replayed View must retire abandoned Run 1 socket book upon Run 2 Record::Began"
     );
 
@@ -2002,7 +2002,7 @@ fn shared_book_mirror_deduplicates_only_when_licensed_by_source_rule_and_preserv
             monotonic_ns: 1_000_000,
         };
         for ls in ["CFBTC_12102616_46000_YES", "CFBTC_12102616_46000_NO"] {
-            fold.view_mut().apply(
+            fold.folded_mut().apply(
                 0,
                 stamp,
                 &view::Event::ListingDeclared {
@@ -2091,32 +2091,32 @@ fn shared_book_mirror_deduplicates_only_when_licensed_by_source_rule_and_preserv
     // `(NO, Buy, 0.40)` and `(YES, Sell, 0.60)` to the IDENTICAL `SharedResourceKey`!
     let mut licensed_fold = run_fold(true);
     assert_eq!(
-        licensed_fold.view().books().len(),
+        licensed_fold.folded().market.book_count(),
         2,
         "native YES and NO execution books must BOTH remain intact (preserving BUY NO)"
     );
     let yes_book = licensed_fold
-        .view()
-        .book("ibkr", &yes_ag)
+        .folded()
+        .market.book("ibkr", &yes_ag)
         .expect("native YES book");
     let no_book = licensed_fold
-        .view()
-        .book("ibkr", &no_ag)
+        .folded()
+        .market.book("ibkr", &no_ag)
         .expect("native NO book");
     assert_eq!(yes_book.bids.len(), 1);
     assert_eq!(yes_book.asks.len(), 1);
-    assert!(yes_book.asks[0].qty == Q::from_u64(500));
+    assert!(yes_book.asks.first().unwrap().qty == Q::from_u64(500));
     assert_eq!(no_book.bids.len(), 1);
-    assert!(no_book.bids[0].price == p04 && no_book.bids[0].qty == Q::from_u64(500));
+    assert!(no_book.bids.first().unwrap().price == p04 && no_book.bids.first().unwrap().qty == Q::from_u64(500));
 
-    let res_yes_ask = licensed_fold.view().shared_liquidity_resource(
+    let res_yes_ask = licensed_fold.folded().shared_liquidity_resource(
         "ibkr",
         &yes_ag,
         exact::schema::Side::Sell,
         &p06,
         &at,
     );
-    let res_no_bid = licensed_fold.view().shared_liquidity_resource(
+    let res_no_bid = licensed_fold.folded().shared_liquidity_resource(
         "ibkr",
         &no_ag,
         exact::schema::Side::Buy,
@@ -2131,7 +2131,7 @@ fn shared_book_mirror_deduplicates_only_when_licensed_by_source_rule_and_preserv
     // Actual source-backed admission, beyond equal keys: the legal BUY NO route is derived
     // from the canonical YES bid, whose quantity is 250, even though no NO ask callback was
     // received. The unrelated NO bid callback has a different receipt cut and quantity 500.
-    let inventory = licensed_fold.view().liquidity_inventory(&at);
+    let inventory = licensed_fold.folded().liquidity_inventory(&at);
     let buy_no_key = view::liquidity::NativeRouteKey {
         origin: "ibkr".to_owned(),
         listing: no_ag.clone(),
@@ -2169,11 +2169,10 @@ fn shared_book_mirror_deduplicates_only_when_licensed_by_source_rule_and_preserv
     let mirror = buy_no.mirror.as_ref().expect("explicit inverse-book law");
     assert_eq!(mirror.term.id, "ibkr.forecastex_shared_book_mirror");
     assert_eq!(mirror.term.provenance[0].version.source.id().code(), b"forecastex_rulebook_pdf");
-    assert!(buy_no.records.contains(&exact::num::Mag::from_u64(4)));
-    assert!(buy_no.records.contains(&exact::num::Mag::from_u64(5)));
-    // The second positional TWS callback is an incremental source dependency, not a new
-    // independent raw snapshot. Both callbacks must survive evidence retention.
-    assert!(yes_book.records == vec![exact::num::Mag::from_u64(4), exact::num::Mag::from_u64(5)]);
+    // The alias cites the authoritative book by its observation: the second positional TWS
+    // callback, at cut 5, is the book's last change, not a new independent snapshot.
+    assert_eq!(buy_no.authoritative.cut, 5);
+    assert_eq!(yes_book.cut, 5);
     assert!(matches!(
         exact::liquidity::check_shared_liquidity(
             &inventory.resources,
@@ -2193,7 +2192,7 @@ fn shared_book_mirror_deduplicates_only_when_licensed_by_source_rule_and_preserv
         }
     ));
     let no_terms = licensed_fold
-        .view()
+        .folded()
         .resolve_venue_terms("ibkr", "paper", "CFBTC_12102616_46000_NO", None, &[], &at)
         .expect("source-declared buy-only native terms");
     assert!(
@@ -2204,7 +2203,7 @@ fn shared_book_mirror_deduplicates_only_when_licensed_by_source_rule_and_preserv
     // Defect #3 regression: retiring `X_NO`'s book leaves no projected key behind and does not
     // corrupt `X_YES`'s native observation history. A halt is read where it is asked and
     // removes no book; the book leaves when its feed stops carrying it.
-    licensed_fold.view_mut().apply(
+    licensed_fold.folded_mut().apply(
         10,
         view::Stamp {
             wall_ns: 1_796_880_000_000_000_010,
@@ -2219,44 +2218,45 @@ fn shared_book_mirror_deduplicates_only_when_licensed_by_source_rule_and_preserv
         },
     );
     assert!(
-        licensed_fold.view().book("ibkr", &no_ag).is_some(),
+        licensed_fold.folded().market.book("ibkr", &no_ag).is_some(),
         "a halt removes no book"
     );
     assert!(licensed_fold
-        .view()
+        .folded()
         .lifecycle("ibkr", &no_ag)
         .is_some_and(|record| record.kind == view::LifecycleKind::Halted));
-    licensed_fold.view_mut().retire_subscription(
+    licensed_fold.folded_mut().market.retire_subscription(
         "ibkr",
         9,
         &no_ag,
         exact::schema::BookExtent::Full,
+        0,
     );
     assert!(
-        licensed_fold.view().book("ibkr", &no_ag).is_none(),
+        licensed_fold.folded().market.book("ibkr", &no_ag).is_none(),
         "the feed's retirement of X_NO removes X_NO's book"
     );
     let yes_after = licensed_fold
-        .view()
-        .book("ibkr", &yes_ag)
+        .folded()
+        .market.book("ibkr", &yes_ag)
         .expect("X_YES's own native observation stream remains intact");
-    assert!(yes_after.records == vec![exact::num::Mag::from_u64(4), exact::num::Mag::from_u64(5)]);
-    assert!(yes_after.asks.len() == 1 && yes_after.asks[0].qty == Q::from_u64(500));
+    assert_eq!(yes_after.cut, 5);
+    assert!(yes_after.asks.len() == 1 && yes_after.asks.first().unwrap().qty == Q::from_u64(500));
 
     // Case 2 (Negative control + Defect #2 late-rule invariance):
     // WITHOUT SharedBookMirror rule, YES and NO map to DISTINCT independent resources;
     // when the rule arrives LATE and a subsequent empty X_NO snapshot arrives, X_NO clears cleanly
     // with ZERO orphaned stale quotes!
     let mut indep_fold = run_fold(false);
-    assert_eq!(indep_fold.view().books().len(), 2);
-    let indep_yes = indep_fold.view().shared_liquidity_resource(
+    assert_eq!(indep_fold.folded().market.book_count(), 2);
+    let indep_yes = indep_fold.folded().shared_liquidity_resource(
         "ibkr",
         &yes_ag,
         exact::schema::Side::Sell,
         &p06,
         &at,
     );
-    let indep_no = indep_fold.view().shared_liquidity_resource(
+    let indep_no = indep_fold.folded().shared_liquidity_resource(
         "ibkr",
         &no_ag,
         exact::schema::Side::Buy,
@@ -2271,7 +2271,7 @@ fn shared_book_mirror_deduplicates_only_when_licensed_by_source_rule_and_preserv
     indep_fold
         .load_default_venue_terms()
         .expect("load late SharedBookMirror rule");
-    indep_fold.view_mut().apply(
+    indep_fold.folded_mut().apply(
         20,
         view::Stamp {
             wall_ns: 1_796_880_000_000_000_020,
@@ -2288,8 +2288,8 @@ fn shared_book_mirror_deduplicates_only_when_licensed_by_source_rule_and_preserv
         },
     );
     let cleared_no = indep_fold
-        .view()
-        .book("ibkr", &no_ag)
+        .folded()
+        .market.book("ibkr", &no_ag)
         .expect("empty X_NO snapshot replaces pre-rule X_NO cleanly");
     assert!(
         cleared_no.bids.is_empty() && cleared_no.asks.is_empty(),
@@ -2400,15 +2400,15 @@ fn shared_book_mirror_deduplicates_only_when_licensed_by_source_rule_and_preserv
             out.decode_error
         );
     }
-    assert_eq!(replay_fold.view().books().len(), 2);
-    let r_yes = replay_fold.view().shared_liquidity_resource(
+    assert_eq!(replay_fold.folded().market.book_count(), 2);
+    let r_yes = replay_fold.folded().shared_liquidity_resource(
         "ibkr",
         &yes_ag,
         exact::schema::Side::Sell,
         &p06,
         &at,
     );
-    let r_no = replay_fold.view().shared_liquidity_resource(
+    let r_no = replay_fold.folded().shared_liquidity_resource(
         "ibkr",
         &no_ag,
         exact::schema::Side::Buy,
@@ -2416,11 +2416,11 @@ fn shared_book_mirror_deduplicates_only_when_licensed_by_source_rule_and_preserv
         &at,
     );
     assert!(r_yes == r_no);
-    let no = replay_fold.view().book("ibkr", &no_ag).expect("NO replay");
-    let yes = replay_fold.view().book("ibkr", &yes_ag).expect("YES replay");
+    let no = replay_fold.folded().market.book("ibkr", &no_ag).expect("NO replay");
+    let yes = replay_fold.folded().market.book("ibkr", &yes_ag).expect("YES replay");
     assert_eq!((no.bids.len(), yes.asks.len()), (1, 1));
-    assert!(no.bids[0].price == p04 && no.bids[0].qty == Q::from_u64(500));
-    assert!(yes.asks[0].price == p06 && yes.asks[0].qty == Q::from_u64(500));
+    assert!(no.bids.first().unwrap().price == p04 && no.bids.first().unwrap().qty == Q::from_u64(500));
+    assert!(yes.asks.first().unwrap().price == p06 && yes.asks.first().unwrap().qty == Q::from_u64(500));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2428,7 +2428,7 @@ fn shared_book_mirror_deduplicates_only_when_licensed_by_source_rule_and_preserv
 fn order_intent_projects_four_way_intent_wire_digest_and_governing_term_sources_into_reserve() {
     let dir = scratch("reserve-provenance");
     let sources_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/sources");
-    let mut seed_view = view::View::new();
+    let mut seed_view = view::Folded::default();
     let zero_stamp = view::Stamp {
         wall_ns: 1_796_880_000_000_000_000,
         monotonic_ns: 1,
@@ -2565,13 +2565,13 @@ fn order_intent_projects_four_way_intent_wire_digest_and_governing_term_sources_
     let bytes = fs::read_to_string(sources_dir.join("../evidence").join(&citation.file)).unwrap();
     assert_eq!(bytes.lines().filter(|row| *row == citation.through).count(), 1);
     let maker_source = fold
-        .view()
+        .folded()
         .term_publication(&citation)
         .unwrap()
         .version
         .clone();
     maker.provenance = vec![citation];
-    fold.view_mut()
+    fold.folded_mut()
         .apply(0, zero_stamp, &view::Event::VenueTermDeclared(maker));
     let mut replies = 0;
     let mut entered = Vec::new();
@@ -2639,7 +2639,7 @@ fn order_intent_projects_four_way_intent_wire_digest_and_governing_term_sources_
         "cid-buy-short-prov".to_owned(),
     );
     let reserve = fold
-        .view()
+        .folded()
         .open_reserves()
         .get(&rkey)
         .expect("reserve recorded");
@@ -2651,7 +2651,7 @@ fn order_intent_projects_four_way_intent_wire_digest_and_governing_term_sources_
     assert!(reserve.body_sha256.as_ref() == Some(&expected_digest));
     assert_eq!(reserve.body_bytes, expected_len);
     let terms = fold
-        .view()
+        .folded()
         .resolve_venue_terms(
             &outbound.origin,
             &outbound.account,
@@ -2663,7 +2663,7 @@ fn order_intent_projects_four_way_intent_wire_digest_and_governing_term_sources_
         .unwrap();
     let sources = |immediate| {
         let ids = terms.reachable_term_ids(immediate, false).unwrap();
-        fold.view()
+        fold.folded()
             .governing_sources_for_terms(&outbound.origin, &ids)
     };
     assert!(sources(false).contains(&maker_source));
@@ -2675,7 +2675,7 @@ fn order_intent_projects_four_way_intent_wire_digest_and_governing_term_sources_
     );
     for source in &reserve.governing_term_sources {
         assert!(
-            fold.view().has_retained_source(source),
+            fold.folded().has_retained_source(source),
             "every reserve governing term source must be retained in View"
         );
     }
@@ -2686,7 +2686,7 @@ fn private_documentary_evidence_isolated_from_governing_lineages_and_pmus_price_
 ) {
     let mut fold = Fold::declared().expect("checked-in declarations");
     fold.load_default_venue_terms().expect("load terms");
-    let governing_before: Vec<_> = fold.view().source_lineages().keys().cloned().collect();
+    let governing_before: Vec<_> = fold.folded().source_lineages().keys().cloned().collect();
 
     // 1. Fold real private balance frame (`retain_native_sources`) + standalone `history/request`
     //    frame (`intake::history::document`, emitted WITHOUT AccountEvidence!).
@@ -2734,13 +2734,13 @@ fn private_documentary_evidence_isolated_from_governing_lineages_and_pmus_price_
 
     // Public `source_lineages()` MUST remain strictly identical (ZERO private venue-frame or
     // history-request sources leaked into public governing lineages!).
-    let governing_after: Vec<_> = fold.view().source_lineages().keys().cloned().collect();
+    let governing_after: Vec<_> = fold.folded().source_lineages().keys().cloned().collect();
     assert_eq!(
         governing_before, governing_after,
         "private balance & standalone history/request frames must NEVER enter View::source_lineages()"
     );
     assert!(
-        fold.view().account_evidence_lineages().len() >= 2,
+        fold.folded().account_evidence_lineages().len() >= 2,
         "both private balance frame and standalone history/request must populate account_evidence_lineages()"
     );
 
@@ -2781,14 +2781,14 @@ fn private_documentary_evidence_isolated_from_governing_lineages_and_pmus_price_
         b"cpc-btc-pricerange-yr-12-31-2026-47500",
     ));
     let win_end = fold
-        .view()
+        .folded()
         .declared_settlement_window_end(&mkt)
         .expect("windowEnd preserved as declared_settlement_window_end");
     let expected_win_end = codec::num::parse_rfc3339("polymarket-us", "2027-01-01T05:00:00Z")
         .expect("parse Jan 1 05:00Z");
     assert!(win_end.ticks_ns() == expected_win_end.ticks_ns());
     assert!(matches!(
-        fold.view().scheduled_trading_close(&mkt),
+        fold.folded().scheduled_trading_close(&mkt),
         view::ScheduledTradingClose::Declared(close) if close.ticks_ns() == expected_win_end.ticks_ns()
     ));
 
@@ -2819,7 +2819,7 @@ fn private_documentary_evidence_isolated_from_governing_lineages_and_pmus_price_
         out_flex.decode_error
     );
     let ibkr_ledger = fold
-        .view()
+        .folded()
         .account("ibkr", "U30490765", &codec::num::usd_asset())
         .expect("ibkr ledger");
     assert!(
@@ -2841,7 +2841,7 @@ fn private_documentary_evidence_isolated_from_governing_lineages_and_pmus_price_
     for (id, cause) in &ibkr_ledger.posting_terms {
         let occ = &ibkr_ledger.occurrences[&cause.occurrence_id];
         let (term, src) = &ibkr_ledger.published_posting_terms[&cause.term_id];
-        assert!(fold.view().has_retained_source(src));
+        assert!(fold.folded().has_retained_source(src));
         let p = exact::conservation::TermPosting {
             occurrence_id: cause.occurrence_id,
             term_id: cause.term_id,
@@ -2900,7 +2900,7 @@ fn session_environment_stream_book_retirement_and_flex_cash_report_controls() {
         )
         .into_event();
         let s = st(seq);
-        fold.view_mut().apply(
+        fold.folded_mut().apply(
             seq,
             view::Stamp {
                 wall_ns: s.wall_ns,
@@ -2947,7 +2947,7 @@ fn session_environment_stream_book_retirement_and_flex_cash_report_controls() {
     assert!(fold.take(&unverified).decode_error.is_none());
     let scope = Agreement::of(Scoped::of(b"capital_environment", b"acct-1"));
     assert!(fold
-        .view()
+        .folded()
         .account_term_params("kalshi", "acct-1", &scope)
         .is_none());
 
@@ -2967,7 +2967,7 @@ fn session_environment_stream_book_retirement_and_flex_cash_report_controls() {
     };
     assert!(fold.take(&verified).decode_error.is_none());
     let params = fold
-        .view()
+        .folded()
         .account_term_params("kalshi", "acct-1", &scope)
         .expect("verified production capital_environment bound");
     assert!(params.iter().any(|p| p.quantity.id().code() == b"capital_environment"
@@ -3001,7 +3001,7 @@ fn session_environment_stream_book_retirement_and_flex_cash_report_controls() {
         .take(&snap(9, 200, "KX-STREAM-B"))
         .decode_error
         .is_none());
-    assert_eq!(fold.view().books().len(), 2);
+    assert_eq!(fold.folded().market.book_count(), 2);
 
     let overflow_env = Envelope {
         seq: Seq(10),
@@ -3018,7 +3018,7 @@ fn session_environment_stream_book_retirement_and_flex_cash_report_controls() {
     };
     assert!(fold.take(&overflow_env).decode_error.is_none());
     assert_eq!(
-        fold.view().books().len(),
+        fold.folded().market.book_count(),
         1,
         "code 25 overflow MUST retire stream 100 books while preserving stream 200"
     );
@@ -3038,7 +3038,7 @@ fn session_environment_stream_book_retirement_and_flex_cash_report_controls() {
     };
     assert!(fold.take(&closed_env).decode_error.is_none());
     assert!(
-        fold.view().books().is_empty(),
+        fold.folded().market.book_count() == 0,
         "stream/closed MUST retire stream 200 books"
     );
 
@@ -3061,7 +3061,7 @@ fn session_environment_stream_book_retirement_and_flex_cash_report_controls() {
     };
     assert!(fold.take(&env_no_inv).decode_error.is_none());
     assert!(
-        fold.view().account_positions("ibkr", "U-NO-INV").is_none(),
+        fold.folded().account_positions("ibkr", "U-NO-INV").is_none(),
         "omitted <OpenPositions> MUST NOT install empty position inventory"
     );
 
@@ -3081,7 +3081,7 @@ fn session_environment_stream_book_retirement_and_flex_cash_report_controls() {
     };
     assert!(fold.take(&env_full).decode_error.is_none());
     let full_ledger = fold
-        .view()
+        .folded()
         .account("ibkr", "U-FULL", &codec::num::usd_asset())
         .expect("U-FULL ledger");
     assert!(
@@ -3114,7 +3114,7 @@ fn session_environment_stream_book_retirement_and_flex_cash_report_controls() {
     };
     assert!(fold.take(&env_base).decode_error.is_none());
     let base_ledger = fold
-        .view()
+        .folded()
         .account("ibkr", "U-BASE", &codec::num::usd_asset())
         .expect("U-BASE ledger");
     assert!(
@@ -3122,12 +3122,12 @@ fn session_environment_stream_book_retirement_and_flex_cash_report_controls() {
         "the BaseCurrency closing cash is the period's term, not the USD total now"
     );
     assert!(
-        fold.view()
+        fold.folded()
             .account_positions("ibkr", "U-BASE")
             .is_none_or(|positions| positions.inventory.is_none()),
         "the statement's <OpenPositions /> is the period's term, not the inventory now"
     );
-    let coverage = intake::admission::keeper_receipt(fold.view(), base_ledger);
+    let coverage = intake::admission::keeper_receipt(fold.folded(), base_ledger);
     assert!(coverage["observed"]["total"].is_null());
 
     // 6. Session-stop book retirement control (`delta` #423): live session books active before
@@ -3147,7 +3147,7 @@ fn session_environment_stream_book_retirement_and_flex_cash_report_controls() {
     };
     assert!(fold.take(&book_env).decode_error.is_none());
     assert!(
-        !fold.view().books().is_empty(),
+        fold.folded().market.book_count() > 0,
         "snapshot must install a live book before Record::Stopped"
     );
     let stop_env = Envelope {
@@ -3159,11 +3159,11 @@ fn session_environment_stream_book_retirement_and_flex_cash_report_controls() {
     };
     assert!(fold.take(&stop_env).decode_error.is_none());
     assert!(
-        fold.view().books().is_empty(),
+        fold.folded().market.book_count() == 0,
         "Record::Stopped MUST immediately retire live session books"
     );
     assert!(
-        fold.view()
+        fold.folded()
             .account("ibkr", "U-BASE", &codec::num::usd_asset())
             .is_some(),
         "Record::Stopped MUST preserve permanent account ledgers"
@@ -3188,8 +3188,8 @@ fn session_environment_stream_book_retirement_and_flex_cash_report_controls() {
             payload,
         };
         assert!(fold.take(&Envelope { seq: Seq(seq), stamp: st(seq), record }).decode_error.is_none());
-        let ledger = fold.view().account("ibkr", "U-BASE", &codec::num::usd_asset()).unwrap();
-        let receipt = intake::admission::keeper_receipt(fold.view(), ledger);
+        let ledger = fold.folded().account("ibkr", "U-BASE", &codec::num::usd_asset()).unwrap();
+        let receipt = intake::admission::keeper_receipt(fold.folded(), ledger);
         assert!(
             receipt["history"]["opening"].is_null(),
             "no word began custody, so no statement opens the account"
@@ -3208,10 +3208,10 @@ fn session_environment_stream_book_retirement_and_flex_cash_report_controls() {
     };
     assert!(fold.take(&repeated).decode_error.is_none());
     let ledger = fold
-        .view()
+        .folded()
         .account("ibkr", "U-BASE", &codec::num::usd_asset())
         .unwrap();
-    let repeated = intake::admission::keeper_receipt(fold.view(), ledger);
+    let repeated = intake::admission::keeper_receipt(fold.folded(), ledger);
     // The statement redelivered in the same bytes states nothing new: the total stays the one
     // received at 18.
     assert_eq!(repeated["observed"]["total"], 18);

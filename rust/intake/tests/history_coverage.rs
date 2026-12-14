@@ -124,11 +124,11 @@ fn fold_with_sources() -> Fold {
 /// (ACCEPTANCE B2).
 fn established(fold: &Fold) -> bool {
     let ledger = fold
-        .view()
+        .folded()
         .account("polymarket-us", "coverage-control", &codec::num::usd_asset())
         .expect("ledger");
     matches!(
-        fold.view().check_opening_cash(ledger),
+        fold.folded().check_opening_cash(ledger),
         Verdict::Established { .. }
     )
 }
@@ -136,10 +136,10 @@ fn established(fold: &Fold) -> bool {
 /// The statement the control account opens at.
 fn opening(fold: &Fold) -> Option<u64> {
     let ledger = fold
-        .view()
+        .folded()
         .account("polymarket-us", "coverage-control", &codec::num::usd_asset())
         .expect("ledger");
-    fold.view().opening(ledger)
+    fold.folded().opening(ledger)
 }
 
 #[test]
@@ -163,10 +163,10 @@ fn complete_native_empty_portfolio_and_history_establish_a_whole_account() {
     }
     let cash = established(&fold);
     let position_check = fold
-        .view()
+        .folded()
         .check_account_positions("polymarket-us", "coverage-control");
     let positions = fold
-        .view()
+        .folded()
         .account_positions("polymarket-us", "coverage-control")
         .expect("source-declared empty inventory");
     // The account, whose custody began before both walks, is conserved from its opening
@@ -174,13 +174,13 @@ fn complete_native_empty_portfolio_and_history_establish_a_whole_account() {
     assert!(cash);
     assert!(matches!(position_check, Verdict::Established { .. }));
     assert!(matches!(
-        fold.view().check_account_conservation("polymarket-us", "coverage-control"),
+        fold.folded().check_account_conservation("polymarket-us", "coverage-control"),
         Verdict::Established { .. }
     ));
     // The inventory is the walk's own: received with its last page.
     assert_eq!(positions.inventory_cut, Some(3));
     assert!(fold
-        .view()
+        .folded()
         .account_conservation_obligations("polymarket-us", "coverage-control")
         .is_empty());
     let asset = codec::num::usd_asset();
@@ -196,22 +196,22 @@ fn complete_native_empty_portfolio_and_history_establish_a_whole_account() {
             }),
         )
     };
-    assert!(intake::admission::funding_basis(fold.view(), &asset).is_err());
+    assert!(intake::admission::funding_basis(fold.folded(), &asset).is_err());
     assert!(fold.take(&environment(6)).decode_error.is_none());
-    let fingerprint = intake::admission::funding_basis_sha256(fold.view(), &asset).unwrap();
+    let fingerprint = intake::admission::funding_basis_sha256(fold.folded(), &asset).unwrap();
     let mut other = balance(7);
     if let Record::Frame { account, .. } = &mut other.record {
         *account = "independent".into();
     }
     assert!(fold.take(&other).decode_error.is_none());
-    let basis = intake::admission::funding_basis(fold.view(), &asset).unwrap();
+    let basis = intake::admission::funding_basis(fold.folded(), &asset).unwrap();
     assert_eq!(basis.len(), 1);
     assert_eq!(basis[0].account, "coverage-control");
     assert_eq!(
-        intake::admission::funding_basis_sha256(fold.view(), &asset).unwrap(),
+        intake::admission::funding_basis_sha256(fold.folded(), &asset).unwrap(),
         fingerprint
     );
-    let mut linked = fold.view().clone();
+    let mut linked = fold.folded().clone();
     let recourse = |pool: &str, liable: &str| view::Event::AccountEvidence {
         origin: "polymarket-us".into(),
         account: pool.into(),
@@ -242,7 +242,7 @@ fn complete_native_empty_portfolio_and_history_establish_a_whole_account() {
         ),
         exact::funding::Funded::Invalid { .. }
     ));
-    fold.view_mut().apply(
+    fold.folded_mut().apply(
         8,
         stamp,
         &view::Event::WordStated {
@@ -259,9 +259,10 @@ fn complete_native_empty_portfolio_and_history_establish_a_whole_account() {
         },
     };
     assert!(fold.take(&decision).decode_error.is_none());
-    assert_eq!(fold.view().decision_receipt(), Some((9, 8)));
-    let mut restarted = fold.view().clone();
-    restarted.retire_all_session_books();
+    assert_eq!(fold.folded().decision_receipt(), Some((9, 8)));
+    let mut restarted = fold.folded().clone();
+    let cut = restarted.cut_u64();
+    restarted.apply_op(cut, view::Stamp { wall_ns: 0, monotonic_ns: 0 }, &view::Op::RetireSessionBooks);
     assert_eq!(restarted.decision_receipt(), None);
     let ledger = restarted
         .account("polymarket-us", "coverage-control", &asset)
@@ -271,12 +272,12 @@ fn complete_native_empty_portfolio_and_history_establish_a_whole_account() {
     // what is covered stays covered (ACCEPTANCE B2).
     assert!(
         restarted.keeper_coverage(&ledger.origin, &ledger.account, &asset)
-            == fold.view().keeper_coverage(&ledger.origin, &ledger.account, &asset)
+            == fold.folded().keeper_coverage(&ledger.origin, &ledger.account, &asset)
     );
     // A later balance equal to the opening with no posting since is explained by it: the pool
     // still funds, and the account still opens at the first statement after custody.
     assert!(fold.take(&balance(10)).decode_error.is_none());
-    assert!(intake::admission::funding_basis(fold.view(), &asset).is_ok());
+    assert!(intake::admission::funding_basis(fold.folded(), &asset).is_ok());
     assert_eq!(opening(&fold), Some(1));
 }
 
@@ -309,7 +310,7 @@ fn complete_inventory_covers_zero_closed_positions() {
         assert!(fold.take(&record).decode_error.is_none());
     }
     let positions = fold
-        .view()
+        .folded()
         .account_positions("polymarket-us", "coverage-control")
         .expect("positions");
     let position = positions
@@ -325,25 +326,25 @@ fn complete_inventory_covers_zero_closed_positions() {
     assert!(position.attestation.is_none());
     assert_eq!(positions.inventory_cut, Some(3));
     assert!(!matches!(
-        fold.view()
+        fold.folded()
             .check_account_positions("polymarket-us", "coverage-control"),
         Verdict::Refuted { .. }
     ));
     // A zero fee charged on an order the desk did not send stands as the venue states it (Owen's
     // rule, room #2399): it asks for no applicable fee term, and each such posting is established
     // at its stated amount.
-    assert!(!fold.view().account_conservation_obligations("polymarket-us", "coverage-control").iter().any(|need|
+    assert!(!fold.folded().account_conservation_obligations("polymarket-us", "coverage-control").iter().any(|need|
         matches!(&need.required, view::ConservationRequirement::ApplicablePostingTerm { posting_id, .. }
             if posting_id.split_once(':').is_some_and(|(kind, _)| kind == "trade_f"))));
     let ledger = fold
-        .view()
+        .folded()
         .account("polymarket-us", "coverage-control", &codec::num::usd_asset())
         .expect("ledger");
     let fees: Vec<String> = ledger.order_fee_inputs.keys().cloned().collect();
     assert!(!fees.is_empty());
     for id in &fees {
         assert!(matches!(
-            fold.view().check_cash_posting(
+            fold.folded().check_cash_posting(
                 "polymarket-us",
                 "coverage-control",
                 &codec::num::usd_asset(),
@@ -367,7 +368,7 @@ fn a_complete_inventory_zeroes_a_held_position_it_omits() {
         )
     };
     let held = |fold: &Fold| {
-        fold.view()
+        fold.folded()
             .account_positions("polymarket-us", "coverage-control")
             .and_then(|positions| positions.positions.values().next())
             .and_then(|position| position.attestation.clone())
@@ -390,7 +391,7 @@ fn a_complete_inventory_zeroes_a_held_position_it_omits() {
     assert!(result.decode_error.is_none(), "{:?}", result.decode_error);
     assert!(held(&fold).is_some_and(|attested| attested.qty.is_zero() && attested.cut == 5));
     assert_eq!(
-        fold.view()
+        fold.folded()
             .account_positions("polymarket-us", "coverage-control")
             .and_then(|positions| positions.inventory_cut),
         Some(5)
@@ -465,7 +466,7 @@ fn only_streams_witnessing_inception_require_query_free_base_paths() {
         fold.load_venue_terms_bytes(&serde_json::to_vec(doc).unwrap())?;
         let at = codec::num::parse_rfc3339("kalshi", "2026-12-13T00:00:00Z").unwrap();
         Ok::<_, codec::DecodeError>(
-            fold.view()
+            fold.folded()
                 .cash_history_spec("kalshi", &at)
                 .unwrap()
                 .clone(),
@@ -562,7 +563,7 @@ fn live_and_archive_walks_reconcile_overlapping_kalshi_fills_once() {
             assert!(result.decode_error.is_none(), "{:?}", result.decode_error);
             cut += 1;
             let ledger = fold
-                .view()
+                .folded()
                 .account("kalshi", "coverage-control", &asset)
                 .unwrap();
             if page_no == 2 {
@@ -664,7 +665,7 @@ fn original_pages_and_manifest_bind_history_but_not_all_fee_causes() {
     }
     assert_eq!(count, 15);
     let ledger = fold
-        .view()
+        .folded()
         .account(
             "polymarket-us",
             "coverage-control",
@@ -674,7 +675,7 @@ fn original_pages_and_manifest_bind_history_but_not_all_fee_causes() {
     assert_eq!(ledger.postings.len(), 2676);
     assert_eq!(ledger.postings.len() - ledger.posting_terms.len(), 244);
     assert!(!matches!(
-        fold.view()
+        fold.folded()
             .check_account_conservation("polymarket-us", "coverage-control"),
         Verdict::Established { .. }
     ));

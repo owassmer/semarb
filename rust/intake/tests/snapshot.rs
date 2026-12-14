@@ -62,7 +62,7 @@ fn a_resumed_publisher_publishes_what_the_straight_one_does_on_the_recorded_oper
     // fold's carried state with the stage's session as of the same receipt.
     let mut staged = Publisher::new(Fold::new());
     let mut session = staged.take_session();
-    let mut follower = intake::bus::Replica::of(staged.view().clone(), None, 0);
+    let mut follower = intake::bus::Replica::of(staged.folded().clone(), None, 0);
     let mut chains = Vec::with_capacity(total);
     let mut at = std::collections::BTreeMap::new();
     for (position, env) in records.iter().enumerate() {
@@ -80,7 +80,7 @@ fn a_resumed_publisher_publishes_what_the_straight_one_does_on_the_recorded_oper
                 "a fold whose session a stage holds wrote its carried state without it"
             );
             staged.fold().carried_with(&stage, &mut carried).expect("the stage holds the session");
-            let written = intake::bus::snapshot_of(staged.taken(), &staged.chain(), follower.view(), &carried);
+            let written = intake::bus::snapshot_of(staged.taken(), &staged.chain(), follower.folded(), &carried);
             at.insert(position, written);
         }
     }

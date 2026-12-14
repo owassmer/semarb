@@ -33,7 +33,7 @@ use std::{
     sync::Arc,
 };
 use reading::formula::{Bindings, Graph};
-use view::{scoped_key, Key, View};
+use view::{scoped_key, Folded, Key};
 
 /// Positive MECE classification of which governing clause generated a claim's
 /// resolution at a world point.
@@ -525,14 +525,18 @@ impl BankrollState {
     /// that pass funding and production clearing admission, deriving non-numeraire
     /// asset marks from live executable spot/exchange books where available.
     pub fn from_view(
-        view: &View,
+        view: &Folded,
         compiler: &mut Compiler,
         numeraire: Key,
     ) -> Result<Self, String> {
         // Discover live executable bid marks into `numeraire` for non-numeraire assets.
         let mut spot_marks: BTreeMap<(String, Key), Q> = BTreeMap::new();
-        for ((origin, _), book) in view.books() {
-            let Some(declared) = view.listing(&book.listing) else {
+        for cell in view.market.cells_by_listing() {
+            let Some(book) = &cell.book else {
+                continue;
+            };
+            let origin = &cell.origin;
+            let Some(declared) = view.listing(&cell.listing) else {
                 continue;
             };
             if let Ok(Some(delivery)) = intake::forecast::delivery(view, &declared) {
@@ -541,7 +545,7 @@ impl BankrollState {
                 if quote_key == numeraire {
                     if let Some(best_bid) = book.bids.first() {
                         if best_bid.price.is_positive() {
-                            spot_marks.insert((origin.clone(), base_key), best_bid.price.clone());
+                            spot_marks.insert((origin.clone(), base_key), best_bid.price);
                         }
                     }
                 }

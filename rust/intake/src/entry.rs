@@ -5,7 +5,7 @@ use exact::name::{Scoped, Source};
 use exact::schema::SourceVersion;
 use serde::{Deserialize, Serialize};
 use tape::record::{Direction, Record};
-use view::{DispatchOutcome, EndpointDecision, Event, RetainedSourceDocument, View};
+use view::{DispatchOutcome, EndpointDecision, Event, RetainedSourceDocument};
 
 pub const CHANNEL: &str = "order/entry-receipt";
 #[derive(Serialize, Deserialize)]
@@ -37,7 +37,7 @@ impl Reply {
     }
 }
 pub(crate) fn accept(
-    view: &mut View,
+    folded: &mut view::Folded,
     ops: &mut Vec<view::Op>,
     env: &tape::record::Envelope,
     run: Option<(u64, u64)>,
@@ -66,7 +66,7 @@ pub(crate) fn accept(
         return Err("foreign order entry response");
     }
     let key = (x.origin.clone(), account.clone(), x.client.clone());
-    let (cut, reserve) = view
+    let (cut, reserve) = folded.view
         .entry_intent(&key)
         .ok_or("missing original entry intent")?;
     if cut != x.intent_seq || reserve.dispatch_status != Some(DispatchOutcome::Accepted) {
@@ -79,7 +79,7 @@ pub(crate) fn accept(
             .clone()
             .ok_or("missing order request digest")?,
     };
-    let bytes = view
+    let bytes = folded.view
         .retained_account_evidence(&version)
         .ok_or("missing order request bytes")?
         .bytes();
@@ -88,7 +88,7 @@ pub(crate) fn accept(
     let method = sent["method"].as_str().ok_or("missing order method")?;
     let target = sent["target"].as_str().ok_or("missing order endpoint")?;
     let at = view::terms::utc_from_wall_ns(env.stamp.wall_ns);
-    let endpoint = view
+    let endpoint = folded.view
         .order_endpoint_config(&x.origin, &at)
         .ok_or("missing order endpoint")?;
     if endpoint.ack_channel.as_deref() != Some(CHANNEL) {
@@ -99,7 +99,7 @@ pub(crate) fn accept(
         payload.clone(),
     );
     // Cancellations share a transport, never the creation proof.
-    if view.check_order_endpoint(&x.origin, method, target, &at) == EndpointDecision::AllowedSubmit
+    if folded.view.check_order_endpoint(&x.origin, method, target, &at) == EndpointDecision::AllowedSubmit
     {
         let mut clients = endpoint
             .idempotency_body_keys
@@ -109,7 +109,7 @@ pub(crate) fn accept(
         if clients.peek().is_none() || clients.any(|value| value != &x.client) {
             return Err("order body changes client identity");
         }
-        let wire = codec::order_wire::decode_order_wire(&x.origin, &sent["body"], view)?;
+        let wire = codec::order_wire::decode_order_wire(&x.origin, &sent["body"], folded)?;
         if reserve.order_intent != Some(wire.intent)
             || reserve
                 .listing
@@ -134,7 +134,7 @@ pub(crate) fn accept(
                 return Err("submission response changes native order");
             }
         }
-        let bound = view.bind_entry(
+        let bound = folded.view.bind_entry(
             key.clone(),
             id,
             version.clone(),

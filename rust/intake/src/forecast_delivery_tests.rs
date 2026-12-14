@@ -61,7 +61,7 @@ fn recorded() -> (Fold, Manifest) {
     let listing = view
         .resolved_listing_by_code("coinbase", "BTC-USD")
         .unwrap();
-    let book = view.book("coinbase", &listing.agreement).unwrap();
+    let book = fold.market().book("coinbase", &listing.agreement).unwrap();
     let d = delivery(view, &listing)
         .unwrap()
         .unwrap()
@@ -125,11 +125,11 @@ fn recorded() -> (Fold, Manifest) {
 fn standalone_exchange_has_a_unit_law_and_a_real_action_deadline() {
     let (fold, m) = recorded();
     let wall = WALL + m.cut;
-    let receipt = |candidate: &Manifest| candidate.at_receipt(fold.view(), Seq(m.cut), wall);
+    let receipt = |candidate: &Manifest| candidate.at_receipt(fold.folded(), Seq(m.cut), wall);
     assert!(m.domain.payouts().unwrap() == vec![Vec::<Q>::new()]);
     assert!(receipt(&m).expect("exchange before deadline") == vec![Q::one()]);
     assert!(m
-        .at_receipt(fold.view(), Seq(m.cut), m.close_wall_ns)
+        .at_receipt(fold.folded(), Seq(m.cut), m.close_wall_ns)
         .is_err());
     for rows in [vec![], vec![vec![], vec![]], vec![vec![0]]] {
         let mut bad = m.clone();
@@ -182,7 +182,7 @@ fn ticket_uses_the_physical_book_at_the_exclusive_pricing_cut() {
     order(&mut bad, m.evidence_seqs[0]);
     assert!(bad.validate(Seq(m.cut), WALL + m.cut).is_ok());
     assert!(bad
-        .at_receipt(fold.view(), Seq(m.cut), WALL + m.cut)
+        .at_receipt(fold.folded(), Seq(m.cut), WALL + m.cut)
         .is_err());
 
     // First level of each successive update in physical receipts 211153..=211155.
@@ -200,7 +200,7 @@ fn ticket_uses_the_physical_book_at_the_exclusive_pricing_cut() {
         );
     }
     let cut = fold.view().cut_u64();
-    let receipt = |candidate: &Manifest| candidate.at_receipt(fold.view(), Seq(cut), WALL + cut);
+    let receipt = |candidate: &Manifest| candidate.at_receipt(fold.folded(), Seq(cut), WALL + cut);
     receipt(&m).expect("a later delta does not reprice the original ticket");
     m.cut = cut;
     m.evidence_seqs.push(cut - 1);

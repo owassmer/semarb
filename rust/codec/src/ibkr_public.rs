@@ -675,8 +675,8 @@ mod tests {
         let first = read(raw);
         let wire = contract_page(channel, "", raw).expect("wire page");
         assert!(wire.declaration.digest == first.1 && wire.receipt.source == first.2);
-        let mut view = view::View::new();
-        let apply = |v: &mut view::View, cut, bytes: &[u8]| {
+        let mut view = view::Folded::default();
+        let apply = |v: &mut view::Folded, cut, bytes: &[u8]| {
             for event in decode(channel, "", bytes).expect("valid declaration") {
                 v.apply(
                     cut,

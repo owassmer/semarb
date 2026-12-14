@@ -4236,7 +4236,7 @@ mod tests {
 
     /// Whether a page says anything `view` has not been told; when it does it is recorded, and
     /// the fold applies what it holds.
-    fn news(view: &mut view::View, origin: &str, channel: &str, account: &str, body: &[u8]) -> bool {
+    fn news(view: &mut view::Folded, origin: &str, channel: &str, account: &str, body: &[u8]) -> bool {
         let codecs = codec::declared().expect("checked-in declarations");
         let news = match super::page_declarations(&codecs, origin, channel, account, 1, body) {
             Some(declared) => !declared
@@ -4264,7 +4264,7 @@ mod tests {
 
     #[test]
     fn a_catalog_page_is_recorded_exactly_when_it_tells_the_state_something_new() {
-        let mut state = view::View::new();
+        let mut state = view::Folded::default();
         let base_page = serde_json::json!({
             "cursor": "cur-1",
             "events": [{
@@ -4309,7 +4309,7 @@ mod tests {
         // 3. The answer comes from the state and not from this process's memory: a state built
         //    by another process from the one recorded page gives it too. This is what a restart
         //    is, and what used to re-record the whole catalog.
-        let mut restarted = view::View::new();
+        let mut restarted = view::Folded::default();
         assert!(news(&mut restarted, "kalshi", "rest/events_open", "", base.as_bytes()));
         assert!(!news(&mut restarted, "kalshi", "rest/events_open", "", volatile_bytes.as_bytes()));
 

@@ -34,7 +34,7 @@ use tape::{
     record::{encode_envelope, Record},
     store::TapeReader,
 };
-use view::{scoped_key, Event, Key, Transition, View};
+use view::{scoped_key, Event, Key, Transition};
 
 // Label arrival and read origin are distinct. The latter fixes all features,
 // weights and baselines, even for a determination received days later.
@@ -456,7 +456,7 @@ impl Run {
     /// Fold the transition's events into System One, then every lesson it taught that may train
     /// by this cut: queued while it is inside the training prefix, scored prospectively by the
     /// trained reader after it.
-    fn fold_system_one(&mut self, view: &View, t: &Transition) -> Result<(), String> {
+    fn fold_system_one(&mut self, view: &view::View, t: &Transition) -> Result<(), String> {
         let started = std::time::Instant::now();
         self.one.apply_transition(view, t.events())?;
         for lesson in self.one.take_lessons() {
@@ -565,12 +565,13 @@ impl Run {
     }
     fn observation(
         &mut self,
-        view: &View,
+        folded: &view::Folded,
         t: &Transition,
         origin: &str,
         a: &Agreement,
         seq: Option<u64>,
     ) -> Result<Arc<Observation>, String> {
+        let view = &folded.view;
         let key = (origin.to_owned(), scoped_key(a.id()), seq);
         if let Some(o) = self.snapshots.get(&key) {
             if o.cut != t.cut {
@@ -580,7 +581,7 @@ impl Run {
         }
         let mut o = self
             .history
-            .observe(view, &self.processor, t.stamp, origin, a, seq)?;
+            .observe(folded, &self.processor, t.stamp, origin, a, seq)?;
         if let Some(listing) = view.listing(a) {
             match self.compiler.compile(view, &listing) {
                 Ok(settlement) => match settlement.law {
@@ -607,16 +608,17 @@ impl Run {
     }
     fn transition(
         &mut self,
-        view: &View,
+        folded: &view::Folded,
         t: &Transition,
         origin: Option<&str>,
         stream: Option<u64>,
     ) -> Result<(), String> {
+        let view = &folded.view;
         let started = std::time::Instant::now();
         self.snapshots.clear();
-        self.history.advance(view, t)?;
+        self.history.advance(folded, t)?;
         self.report.history_ns += started.elapsed().as_nanos();
-        self.actions(view, t)?;
+        self.actions(folded, t)?;
         let mut books = BTreeMap::new();
         let mut fixes = BTreeMap::new();
         let mut prints = BTreeMap::new();
@@ -627,7 +629,7 @@ impl Run {
                 let key = scoped_key(listing.id());
                 if !self.listing_read.contains_key(&key) && view.payout_fix(listing).is_none() {
                     let origin = origin.ok_or("declaration without publisher")?;
-                    let observation = self.observation(view, t, origin, listing, None)?;
+                    let observation = self.observation(folded, t, origin, listing, None)?;
                     if observation.payout_limit.is_some() || observation.settlement_scale.is_some()
                     {
                         let pending = self.issue(
@@ -705,11 +707,13 @@ impl Run {
         }
         for (key, listing) in books {
             let (origin, id, stream) = &key;
-            if view
+            if folded
+                .market
                 .book(origin, listing)
                 .is_none_or(|b| b.cut != t.cut || b.stream_id != *stream)
-                && view
-                    .top_quote(origin, listing)
+                && folded
+                    .market
+                    .top(origin, listing)
                     .is_none_or(|b| b.cut != t.cut || b.stream_id != *stream)
             {
                 self.report.stale_book_updates += 1;
@@ -718,7 +722,7 @@ impl Run {
                 }
                 continue;
             }
-            let o = self.observation(view, t, origin, listing, Some(t.cut))?;
+            let o = self.observation(folded, t, origin, listing, Some(t.cut))?;
             if let Some([bid, ask]) = self.next_book.remove(&key) {
                 self.reveal(bid, t.cut, o.bid)?;
                 self.reveal(ask, t.cut, o.ask)?;
@@ -753,8 +757,8 @@ impl Run {
         }
         for (key, (listing, price)) in prints {
             self.history.record_print_scale(listing, price);
-            let seq = view.book(&key.0, listing).map(|b| b.cut);
-            let mut observation = self.observation(view, t, &key.0, listing, seq)?;
+            let seq = folded.market.book(&key.0, listing).map(|b| b.cut);
+            let mut observation = self.observation(folded, t, &key.0, listing, seq)?;
             // One stamp can carry several trades. Predict the next frame's
             // first from this frame's last, never from another market's quote.
             Arc::make_mut(&mut observation).last_print = Some(price);
@@ -979,7 +983,7 @@ pub(super) fn run(options: Options) -> Result<(), String> {
             (None, None)
         };
         run.panel.routes_mut().observe(&env, &out)?;
-        run.transition(desk.view(), &out.transition, origin, stream)?;
+        run.transition(desk.folded(), &out.transition, origin, stream)?;
         if run.queue.len() >= run.options.batch {
             run.flush(seq)?;
         }

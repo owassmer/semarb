@@ -145,7 +145,7 @@ fn a_follower_of_captures_ring_holds_the_state_a_decoding_fold_of_the_tape_holds
     // Second run, on the same tape. Capture's fold reads the first run back from the tape and
     // puts only the second on a new ring. A follower that holds the first run's state continues
     // from the new ring's first step with nothing missing between them.
-    let held = follower.view().clone();
+    let held = follower.folded().clone();
     drop(follower);
     run_once(&dir, &ring, &stop_file);
     let mut follower = Follower::attach(&ring, Replica::of(held, Some(blobs.clone()), after_first))

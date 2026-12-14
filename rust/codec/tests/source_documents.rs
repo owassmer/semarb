@@ -1,5 +1,5 @@
 use exact::schema::SourceVersion;
-use view::{Event, Stamp, View};
+use view::{Event, Stamp};
 
 #[test]
 fn raw_document_frames_restore_exact_governing_bytes() {
@@ -20,7 +20,7 @@ fn raw_document_frames_restore_exact_governing_bytes() {
         source: source.clone(),
         digest: digest.clone(),
     };
-    let mut replay = View::new();
+    let mut replay = view::Folded::default();
     for event in &events {
         replay.apply(
             1,
@@ -40,7 +40,7 @@ fn raw_document_frames_restore_exact_governing_bytes() {
     );
     let digest_events = codec::declared_frame("issuer", url, "", 0, version.digest.bytes())
         .expect("legacy digest observation");
-    let mut digest_only = View::new();
+    let mut digest_only = view::Folded::default();
     for event in &digest_events {
         digest_only.apply(
             1,
@@ -76,7 +76,7 @@ fn governing_fetch_and_raw_source_frames_share_one_verified_revision() {
         &serde_json::to_vec(&envelope).expect("envelope"),
     )
     .expect("governing capture");
-    let mut view = View::new();
+    let mut view = view::Folded::default();
     for (cut, events) in [(0, &raw), (1, &fetched)] {
         for event in events {
             view.apply(
@@ -147,7 +147,7 @@ fn posting_law_requires_its_named_document_and_can_retain_a_historical_revision(
         wall_ns: 1,
         monotonic_ns: 1,
     };
-    let mut view = View::new();
+    let mut view = view::Folded::default();
     view.apply(
         1,
         stamp,
@@ -220,7 +220,7 @@ fn a_term_citing_a_pdf_is_retained_by_its_cited_version() {
                 None
             })
             .expect("the declared term");
-        let mut view = View::new();
+        let mut view = view::Folded::default();
         assert!(view.retained_governing_source(&declaration).is_none());
         let mut cited_a_pdf = false;
         for (cut, citation) in (1u64..).zip(&declaration.provenance) {

@@ -720,8 +720,9 @@ pub fn encode_kalshi_rfq_quote_cancel(
 pub fn decode_order_wire(
     origin: &str,
     body: &Value,
-    view: &View,
+    folded: &view::Folded,
 ) -> Result<DecodedOrderWire, &'static str> {
+    let view = &folded.view;
     let Some(obj) = body.as_object() else {
         return Err("missing_order_body");
     };
@@ -729,7 +730,7 @@ pub fn decode_order_wire(
     match origin {
         "kalshi" => {
             // Kalshi RFQ `CreateQuoteRequest` (`POST /trade-api/v2/communications/quotes`):
-            // bind strictly to the live open `RfqRecord` in `View`, enforce `allowed_leg_misses`
+            // bind strictly to the live open `RfqRecord` in the market, enforce `allowed_leg_misses`
             // contract law, and compute exact worst-case maker outlay across YES vs NO execution
             // (including target-cost leverage `C_side = T / (1 - bid_side)`).
             if let Some(rfq_id_val) = obj.get("rfq_id") {
@@ -759,7 +760,8 @@ pub fn decode_order_wire(
                 if obj.get("rest_remainder").and_then(Value::as_bool).is_none() {
                     return Err("missing_rest_remainder");
                 }
-                let Some(rfq) = view
+                let Some(rfq) = folded
+                    .market
                     .open_rfqs()
                     .get(&("kalshi".to_owned(), rfq_id.to_owned()))
                 else {
@@ -1126,7 +1128,7 @@ pub fn decode_order_wire(
 /// multipliers, or endpoint paths live in the gate. Any missing venue term, missing listing term,
 /// missing account fee tier, expired schedule, or undeclared wire origin fails closed.
 pub fn recompute_wire_order_bounds_at(
-    view: Option<&View>,
+    folded: Option<&view::Folded>,
     origin: &str,
     account: &str,
     method: &str,
@@ -1134,9 +1136,10 @@ pub fn recompute_wire_order_bounds_at(
     body: Option<&Value>,
     at: &UtcInstant,
 ) -> Result<(Q, Q), &'static str> {
-    let Some(v) = view else {
+    let Some(f) = folded else {
         return Err("missing_view_listing_terms");
     };
+    let v = &f.view;
     match v.check_order_endpoint(origin, method, target, at) {
         EndpointDecision::AllowedCancel => return Ok((Q::zero(), Q::zero())),
         EndpointDecision::AllowedSubmit => {}
@@ -1147,14 +1150,14 @@ pub fn recompute_wire_order_bounds_at(
             let Some(raw_body) = body else {
                 return Err("missing_order_body");
             };
-            let _ = decode_order_wire(origin, raw_body, v)?;
+            let _ = decode_order_wire(origin, raw_body, f)?;
             return Err("missing_venue_terms");
         }
     }
     let Some(raw_body) = body else {
         return Err("missing_order_body");
     };
-    let wire = decode_order_wire(origin, raw_body, v)?;
+    let wire = decode_order_wire(origin, raw_body, f)?;
     let terms = v.resolve_venue_terms(origin, account, &wire.listing_code, None, &wire.tags, at)?;
     wire.check_conditions(&terms)?;
     if !terms.admits_sell && matches!(wire.side, Side::Sell) {
@@ -1524,7 +1527,7 @@ mod tests {
 
     #[test]
     fn encode_order_submission_roundtrips_through_decode_order_wire_across_all_4_venues() {
-        let mut view = View::new();
+        let mut view = view::Folded::default();
         let sources_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/sources");
         let zero = Stamp {
             wall_ns: 0,
@@ -1895,7 +1898,7 @@ mod tests {
 
     #[test]
     fn kalshi_rfq_quote_wire_bounds_target_cost_leverage_and_enforces_leg_misses() {
-        let mut view = View::new();
+        let mut view = view::Folded::default();
         let st = view::Stamp {
             wall_ns: 1_797_060_000_000_000_000,
             monotonic_ns: 1,

@@ -385,7 +385,7 @@ impl Desk {
                     wall_ns: env.stamp.wall_ns,
                     monotonic_ns: env.stamp.monotonic_ns,
                 };
-                self.fold.view_mut().advance(env.seq.0, stamp);
+                self.fold.folded_mut().view.advance(env.seq.0, stamp);
                 self.counts.records += 1;
                 continue;
             }
@@ -434,6 +434,11 @@ impl Desk {
 
     pub fn view(&self) -> &View {
         self.fold.view()
+    }
+
+    /// The ledger view and the market.
+    pub fn folded(&self) -> &view::Folded {
+        self.fold.folded()
     }
 
     pub fn fold_mut(&mut self) -> &mut Fold {

@@ -161,7 +161,7 @@ pub(super) fn rebuild_through(
             history.reset(seq)?;
         }
         let outcome = fold.take(&env);
-        history.advance(fold.view(), &outcome.transition)?;
+        history.advance(fold.folded(), &outcome.transition)?;
         record_prints(&mut history, &outcome.transition)?;
     }
     if !reached_target && fold.view().cut_u64() < target_cut {
@@ -173,8 +173,8 @@ pub(super) fn rebuild_through(
     if history.next() != target_cut {
         history.reset(target_cut)?;
     }
-    let view = std::mem::replace(fold.view_mut(), View::new());
-    Ok((Replica::of(view, Some(blobs), target_cut), history))
+    let folded = std::mem::take(fold.folded_mut());
+    Ok((Replica::of(folded, Some(blobs), target_cut), history))
 }
 
 /// Stateful bus follower owning [`Follower`] + [`History`] with explicit gap/resync fences.
@@ -260,7 +260,7 @@ impl BusTracker {
                     self.history.reset(cut)?;
                 }
                 self.history
-                    .advance(self.follower.view(), &applied.outcome.transition)?;
+                    .advance(self.follower.folded(), &applied.outcome.transition)?;
                 record_prints(&mut self.history, &applied.outcome.transition)?;
                 Ok(Some(*applied))
             }
@@ -308,15 +308,16 @@ impl FollowState {
         if let Some(existing) = self.snapshots.get(&key) {
             return Ok(Arc::clone(existing));
         }
-        let view = self.tracker.follower.view();
+        let folded = self.tracker.follower.folded();
         let mut obs = self.tracker.history.observe(
-            view,
+            folded,
             &self.processor,
             stamp,
             origin,
             listing,
             book_seq,
         )?;
+        let view = &folded.view;
         if let Some(resolved) = view.listing(listing) {
             match self.compiler.compile(view, &resolved) {
                 Ok(settlement) => match settlement.law {
@@ -457,13 +458,13 @@ impl FollowState {
         for ((origin, id, stream), listing) in books {
             let live = self
                 .tracker
-                .view()
+                .follower.folded().market
                 .book(&origin, listing)
                 .is_some_and(|b| b.cut == cut && b.stream_id == stream)
                 || self
                     .tracker
-                    .view()
-                    .top_quote(&origin, listing)
+                    .follower.folded().market
+                    .top(&origin, listing)
                     .is_some_and(|b| b.cut == cut && b.stream_id == stream);
             if !live {
                 self.report.stale_book_updates += 1;
@@ -504,7 +505,7 @@ impl FollowState {
             }
         }
         for ((origin, _, _), (listing, price)) in prints {
-            let seq = self.tracker.view().book(&origin, listing).map(|b| b.cut);
+            let seq = self.tracker.follower.folded().market.book(&origin, listing).map(|b| b.cut);
             let mut obs = self.observe(t.stamp, &origin, listing, seq)?;
             Arc::make_mut(&mut obs).last_print = Some(price);
             if obs.scale().is_some() {

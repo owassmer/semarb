@@ -37,9 +37,9 @@ fn an_exchange_posts_both_assets_at_execution_and_an_unfilled_order_posts_nothin
         .resolved_listing_by_code("coinbase", "BTC-USD")
         .unwrap()
         .agreement;
-    let book = f.view().book("coinbase", &listing).unwrap();
-    let ask = book.asks.first().unwrap().clone();
-    let bid = book.bids.first().unwrap().clone();
+    let book = f.folded().market.book("coinbase", &listing).unwrap();
+    let ask = book.asks.first().unwrap();
+    let bid = book.bids.first().unwrap();
     let (venue, lot, ..) = Fold::venue(f.view(), "coinbase", &listing).unwrap();
     let venue = Arc::new(venue.unwrap());
     let Venue::Delivery(terms, exchange) = &*venue else {
@@ -368,7 +368,7 @@ mod decision {
             [0; 32],
             numeraire,
             domain,
-            Arc::new(LiquidityInventory::at(f.view(), &now)),
+            Arc::new(LiquidityInventory::at(f.folded(), &now)),
             Arc::new(Vec::new()),
             vec![Alternative::hold(), take],
             Vec::new(),

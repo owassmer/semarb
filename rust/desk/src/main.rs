@@ -273,12 +273,12 @@ fn run() -> Result<(), String> {
                 c.streams_answered(),
                 c.streams_declared(),
                 desk.view().listings().len(),
-                desk.view().books().len(),
-                desk.view().top_quotes().len(),
-                desk.view().stream_ticks().len(),
+                desk.folded().market.book_count(),
+                desk.folded().market.top_count(),
+                desk.folded().market.stream_ticks().len(),
                 desk.view().accounts().len(),
                 desk.view().positions().len(),
-                desk.view().open_rfqs().len(),
+                desk.folded().market.open_rfqs().len(),
                 desk.view().source_lineages().len(),
                 gaps.total_acquisition_gaps(),
                 gaps.parent_agreements_missing,
@@ -315,24 +315,22 @@ fn run() -> Result<(), String> {
         }
         "books" => {
             desk.catch_up().map_err(|err| err.to_string())?;
-            println!(
-                "full_books={} top_quotes={}",
-                desk.view().books().len(),
-                desk.view().top_quotes().len()
-            );
-            for book in desk.view().books().values().take(50) {
-                let code = String::from_utf8_lossy(book.listing.id().code());
+            let market = &desk.folded().market;
+            println!("full_books={} top_quotes={}", market.book_count(), market.top_count());
+            let level = |l: exact::schema::BookLevel| format!("{}@{}", format_q(&l.qty), format_q(&l.price));
+            for (cell, book) in market.cells().iter().filter_map(|c| c.book.as_ref().map(|b| (c, b))).take(50) {
+                let code = String::from_utf8_lossy(cell.listing.id().code());
                 let best_bid = match book.bids.first() {
-                    Some(b) => format!("{}@{}", format_q(&b.qty), format_q(&b.price)),
+                    Some(b) => level(b),
                     None => "none".to_owned(),
                 };
                 let best_ask = match book.asks.first() {
-                    Some(a) => format!("{}@{}", format_q(&a.qty), format_q(&a.price)),
+                    Some(a) => level(a),
                     None => "none".to_owned(),
                 };
                 println!(
                     "  {} {} stream={} bids={}({}) asks={}({}) seq={:?}",
-                    book.origin,
+                    cell.origin,
                     code,
                     book.stream_id,
                     book.bids.len(),
@@ -442,8 +440,8 @@ fn run() -> Result<(), String> {
                     c.events,
                     c.decode_errors,
                     desk.view().listings().len(),
-                    desk.view().books().len(),
-                    desk.view().top_quotes().len()
+                    desk.folded().market.book_count(),
+                    desk.folded().market.top_count()
                 );
             }
             if let Some(reason) = desk.stopped_reason() {

@@ -470,7 +470,7 @@ pub(crate) fn event(
     subject: &Subject,
     stamp: Stamp,
     since_ns: Option<&Int>,
-    view: &view::View,
+    folded: &view::Folded,
 ) -> Result<Option<Encoded>, EncodingOverflow> {
     let wall = Mag::from_u64(stamp.wall_ns);
     match ev {
@@ -604,7 +604,7 @@ pub(crate) fn event(
                         row[3..6].copy_from_slice(&rational(grade));
                     }
                     if let Some(book) =
-                        rfq_instrument(leg).and_then(|claim| view.book(origin, claim))
+                        rfq_instrument(leg).and_then(|claim| folded.market.book(origin, claim))
                     {
                         for (i, level) in [(6, book.bids.first()), (13, book.asks.first())] {
                             if let Some(level) = level {

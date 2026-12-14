@@ -329,8 +329,8 @@ impl AsyncTapeSink {
     /// judged (it is not all declarations, or the fold has ended) is news.
     pub(crate) fn page_is_news(&self,origin:&str,channel:&str,account:&str,stream_id:u64,body:&[u8])->bool {
         let Some(declared)=feeds::page_declarations(&self.codecs,origin,channel,account,stream_id,body) else {return true;};
-        let told=self.ledger.now(move |view| {
-            declared.iter().all(|(entity,digest)| view.last_declared(entity)==Some(digest))
+        let told=self.ledger.now(move |folded| {
+            declared.iter().all(|(entity,digest)| folded.view.last_declared(entity)==Some(digest))
         });
         match told {
             Ok(all)=>!all,
@@ -505,7 +505,7 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
     // deployment that must record through that time keeps the previous capture running until
     // this one prints the line below.
     let folding = std::time::Instant::now();
-    match ledger.now(|view| view.cut_u64()) {
+    match ledger.now(|folded| folded.view.cut_u64()) {
         Ok(cut) => println!(
             "capture: the state holds the tape through cut {cut}, folded in {} ms",
             folding.elapsed().as_millis()

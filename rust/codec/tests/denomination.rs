@@ -4,7 +4,7 @@
 use exact::name::{Agreement, Scoped};
 use exact::schema::ParamValue;
 use serde_json::Value;
-use view::{Event, Stamp, View};
+use view::{Event, Stamp};
 
 fn payload(filename: &str) -> Value {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -101,7 +101,7 @@ fn absent_currency_does_not_inherit_the_only_cash_precision_currency() {
             .expect("side money")
             .remove("currency");
     }
-    let mut view = View::new();
+    let mut view = view::Folded::default();
     let stamp = Stamp {
         wall_ns: 1_796_835_491_000_000_000,
         monotonic_ns: 1,

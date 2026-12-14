@@ -8,7 +8,7 @@ use exact::decimal::{read, Exponents};
 use exact::funding::{Funded, FundingInvalid};
 use exact::name::{Agreement, Asset, Party, Scoped, Source};
 use exact::num::Q;
-use view::{AccountFact, Event, PositionFact, RetainedSourceDocument, Stamp, View};
+use view::{Folded, AccountFact, Event, PositionFact, RetainedSourceDocument, Stamp, View};
 
 fn q(s: &str) -> Q {
     read(s.as_bytes(), Exponents::None).expect("exact decimal")
@@ -34,10 +34,10 @@ fn coverage_source() -> RetainedSourceDocument {
         b"Constructed control issuer statement: the declared cash and position inventory covers account inception through the explicitly bound keeper attestation. This fixture is not a venue statement.".to_vec(),
     )
 }
-fn fact(view: &mut View, value: AccountFact) {
+fn fact(view: &mut Folded, value: AccountFact) {
     fact_at(view, 1, value);
 }
-fn fact_at(view: &mut View, cut: u64, value: AccountFact) {
+fn fact_at(view: &mut Folded, cut: u64, value: AccountFact) {
     if let AccountFact::Occurrence { occurrence } = &value {
         view.apply(cut, stamp(), &coverage_source().into_event());
         view.apply(
@@ -66,7 +66,7 @@ fn fact_at(view: &mut View, cut: u64, value: AccountFact) {
         },
     );
 }
-fn position_fact(view: &mut View, cut: u64, value: PositionFact) {
+fn position_fact(view: &mut Folded, cut: u64, value: PositionFact) {
     if let PositionFact::Occurrence { occurrence } = &value {
         view.apply(cut, stamp(), &coverage_source().into_event());
         view.apply(
@@ -93,10 +93,10 @@ fn position_fact(view: &mut View, cut: u64, value: PositionFact) {
         },
     );
 }
-fn balance(view: &mut View, amount: Q) {
+fn balance(view: &mut Folded, amount: Q) {
     balance_at(view, 1, amount);
 }
-fn balance_at(view: &mut View, cut: u64, amount: Q) {
+fn balance_at(view: &mut Folded, cut: u64, amount: Q) {
     view.apply(cut, stamp(), &coverage_source().into_event());
     fact_at(
         view,
@@ -122,11 +122,11 @@ fn balance_at(view: &mut View, cut: u64, amount: Q) {
         },
     );
 }
-fn posting(view: &mut View, id: &str, occurrence_id: u64, amount: Q, order: Option<&str>) {
+fn posting(view: &mut Folded, id: &str, occurrence_id: u64, amount: Q, order: Option<&str>) {
     posting_at(view, 1, id, occurrence_id, amount, order);
 }
 fn posting_at(
-    view: &mut View,
+    view: &mut Folded,
     cut: u64,
     id: &str,
     occurrence_id: u64,
@@ -169,7 +169,7 @@ fn posting_at(
     );
 }
 /// `posting_at`, booked at `booked_ns` on the venue's clock.
-fn posting_booked(view: &mut View, cut: u64, id: &str, occurrence_id: u64, amount: Q, booked_ns: u64) {
+fn posting_booked(view: &mut Folded, cut: u64, id: &str, occurrence_id: u64, amount: Q, booked_ns: u64) {
     fact_at(
         view,
         cut,
@@ -205,8 +205,8 @@ fn posting_booked(view: &mut View, cut: u64, id: &str, occurrence_id: u64, amoun
         },
     );
 }
-fn account_with_source(retain_body: bool) -> View {
-    let mut view = View::new();
+fn account_with_source(retain_body: bool) -> Folded {
+    let mut view = view::Folded::default();
     // Custody of the control origin begins here: its trading inception (ACCEPTANCE B2).
     view.apply(
         0,
@@ -259,7 +259,7 @@ fn account_with_source(retain_body: bool) -> View {
     balance(&mut view, q("10"));
     view
 }
-fn admitted_account() -> View {
+fn admitted_account() -> Folded {
     account_with_source(true)
 }
 
@@ -431,7 +431,7 @@ fn at(wall_ns: u64) -> Stamp {
         monotonic_ns: wall_ns,
     }
 }
-fn custody(view: &mut View, cut: u64, wall_ns: u64) {
+fn custody(view: &mut Folded, cut: u64, wall_ns: u64) {
     view.apply(
         cut,
         at(wall_ns),
@@ -441,7 +441,7 @@ fn custody(view: &mut View, cut: u64, wall_ns: u64) {
     );
 }
 /// A time authority measured this desk's clock at offset zero within one millisecond.
-fn measured_clock(view: &mut View, cut: u64, wall_ns: u64) {
+fn measured_clock(view: &mut Folded, cut: u64, wall_ns: u64) {
     view.apply(
         cut,
         at(wall_ns),
@@ -453,7 +453,7 @@ fn measured_clock(view: &mut View, cut: u64, wall_ns: u64) {
         },
     );
 }
-fn stated(view: &mut View, cut: u64, wall_ns: u64, total: &str) {
+fn stated(view: &mut Folded, cut: u64, wall_ns: u64, total: &str) {
     view.apply(
         cut,
         at(wall_ns),
@@ -471,7 +471,7 @@ fn stated(view: &mut View, cut: u64, wall_ns: u64, total: &str) {
         },
     );
 }
-fn booked(view: &mut View, cut: u64, wall_ns: u64, id: &str, amount: &str, booked_ns: Option<u64>) {
+fn booked(view: &mut Folded, cut: u64, wall_ns: u64, id: &str, amount: &str, booked_ns: Option<u64>) {
     view.apply(
         cut,
         at(wall_ns),
@@ -509,7 +509,7 @@ fn pending(verdict: &Verdict<Q>) -> bool {
 /// pending, never refuted.
 #[test]
 fn the_account_opens_at_the_first_statement_after_custody_and_each_later_total_is_explained() {
-    let mut view = View::new();
+    let mut view = view::Folded::default();
     measured_clock(&mut view, 1, T0);
     stated(&mut view, 2, T0 + SECOND, "7");
     assert_eq!(opening(&view), None, "no word names the origin");
@@ -536,7 +536,7 @@ fn the_account_opens_at_the_first_statement_after_custody_and_each_later_total_i
 /// statement, received after it. A posting with no booking instant is placed only by receipt.
 #[test]
 fn a_posting_nothing_places_moves_the_opening_to_the_next_statement() {
-    let mut view = View::new();
+    let mut view = view::Folded::default();
     measured_clock(&mut view, 1, T0);
     custody(&mut view, 2, T0 + 2 * SECOND);
     stated(&mut view, 3, T0 + 3 * SECOND, "10");
@@ -547,7 +547,7 @@ fn a_posting_nothing_places_moves_the_opening_to_the_next_statement() {
     assert_eq!(opening(&view), Some(5));
     assert!(matches!(opening_cash(&view), Verdict::Established { .. }));
     // With no measured clock, a posting received after a statement states nothing of its side.
-    let mut unmeasured = View::new();
+    let mut unmeasured = view::Folded::default();
     custody(&mut unmeasured, 1, T0);
     stated(&mut unmeasured, 2, T0 + SECOND, "10");
     booked(&mut unmeasured, 3, T0 + 2 * SECOND, "late", "10", Some(T0 - 3600 * SECOND));
@@ -672,7 +672,8 @@ fn a_restart_keeps_the_opening_and_what_it_funds() {
     let mut view = admitted_account();
     let before = view.check_funded("control", "account", &usd(), &q("1"));
     assert!(matches!(before, Funded::Admits { .. }));
-    view.retire_all_session_books();
+    let cut = view.cut_u64();
+    view.apply_op(cut, Stamp { wall_ns: 0, monotonic_ns: 0 }, &view::Op::RetireSessionBooks);
     let after = view.check_funded("control", "account", &usd(), &q("1"));
     assert!(before == after);
     assert_eq!(opening(&view), Some(1));
@@ -685,7 +686,7 @@ fn a_restart_keeps_the_opening_and_what_it_funds() {
 #[test]
 fn positions_open_at_the_first_inventory_after_custody_and_each_later_one_is_explained() {
     let listing = Agreement::of(Scoped::of(b"control", b"native-position"));
-    let inventory = |view: &mut View, cut: u64, quantity: &str| {
+    let inventory = |view: &mut Folded, cut: u64, quantity: &str| {
         position_fact(
             view,
             cut,
@@ -702,7 +703,7 @@ fn positions_open_at_the_first_inventory_after_custody_and_each_later_one_is_exp
             },
         );
     };
-    let mut view = View::new();
+    let mut view = view::Folded::default();
     inventory(&mut view, 1, "2");
     custody(&mut view, 2, T0);
     assert!(pending(&view.check_account_positions("control", "account")));

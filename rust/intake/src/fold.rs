@@ -15,7 +15,7 @@ use tape::blob::BlobStore;
 use tape::record::{Direction, DispatchStatus, Envelope, Record};
 use view::encoding::{Encoded, Input, Malformed};
 use view::terms::utc_from_wall_ns;
-use view::{DispatchOutcome, Event, Op, RfqAction, Stamp, Transition, View};
+use view::{DispatchOutcome, Event, Folded, Op, RfqAction, Stamp, Transition, View};
 
 /// Per-`(origin, channel)` accounting tally produced by [`Fold`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -548,7 +548,7 @@ impl Session {
 
 /// The single venue-agnostic fold composing `tape` → `codec::SessionDecoder` → `view::View` + `Count`.
 pub struct Fold {
-    view: View,
+    folded: Folded,
     count: Count,
     // Decodes each receipt in sequence when this fold makes its own readings; a fold whose
     // readings come from a session stage ahead of it holds none ([`Fold::take_session`]).
@@ -594,7 +594,8 @@ fn advance(view: &mut View, ops: &mut Vec<Op>, cut: u64, stamp: Stamp) {
 /// for its remaining quantity at its limit: the `AccountFact::HeldOrder` that makes it custody's
 /// (ACCEPTANCE B2). An open order custody cannot price is refused with the order as its witness:
 /// held unpriced, its hold would be counted as cash.
-fn held_orders(view: &View, decoded: &[Event], stamp: Stamp) -> Result<Vec<Event>, DecodeError> {
+fn held_orders(folded: &Folded, decoded: &[Event], stamp: Stamp) -> Result<Vec<Event>, DecodeError> {
+    let view = &folded.view;
     let mut held = Vec::new();
     for event in decoded {
         let Event::OrderState {
@@ -669,7 +670,7 @@ fn held_orders(view: &View, decoded: &[Event], stamp: Stamp) -> Result<Vec<Event
             return Err(refuse("its wire names no method and target"));
         };
         let (worst_debit, worst_loss) = codec::order_wire::recompute_wire_order_bounds_at(
-            Some(view),
+            Some(folded),
             origin,
             account,
             method,
@@ -697,8 +698,8 @@ fn held_orders(view: &View, decoded: &[Event], stamp: Stamp) -> Result<Vec<Event
     Ok(held)
 }
 
-fn apply(view: &mut View, ops: &mut Vec<Op>, cut: u64, stamp: Stamp, event: &Event) {
-    view.apply(cut, stamp, event);
+fn apply(folded: &mut Folded, ops: &mut Vec<Op>, cut: u64, stamp: Stamp, event: &Event) {
+    folded.apply(cut, stamp, event);
     ops.push(Op::Apply {
         event: event.clone(),
         sequenced: false,
@@ -706,29 +707,34 @@ fn apply(view: &mut View, ops: &mut Vec<Op>, cut: u64, stamp: Stamp, event: &Eve
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn retire_subscription(
-    view: &mut View,
+    folded: &mut Folded,
     ops: &mut Vec<Op>,
+    cut: u64,
+    stamp: Stamp,
     origin: &str,
     stream_id: u64,
     listing: &Agreement,
     extent: exact::schema::BookExtent,
 ) {
-    view.retire_subscription(origin, stream_id, listing, extent);
-    ops.push(Op::RetireSubscription {
+    let op = Op::RetireSubscription {
         origin: origin.to_owned(),
         stream_id,
         listing: listing.clone(),
         extent,
-    });
+    };
+    folded.apply_op(cut, stamp, &op);
+    ops.push(op);
 }
 
-fn retire_stream_books(view: &mut View, ops: &mut Vec<Op>, origin: &str, stream_id: u64) {
-    view.retire_stream_books(origin, stream_id);
-    ops.push(Op::RetireStreamBooks {
+fn retire_stream_books(folded: &mut Folded, ops: &mut Vec<Op>, cut: u64, stamp: Stamp, origin: &str, stream_id: u64) {
+    let op = Op::RetireStreamBooks {
         origin: origin.to_owned(),
         stream_id,
-    });
+    };
+    folded.apply_op(cut, stamp, &op);
+    ops.push(op);
 }
 
 /// Whether this is the header of a governing source whose body is in the blob store and not in
@@ -757,13 +763,15 @@ fn source_header(read: &Event) -> Event {
 }
 
 /// Apply one op of a transition as the fold that recorded it did, reading from `store` the
-/// body of a source the transition carries as a header.
+/// body of a source the transition carries as a header. With `market` false only the op's
+/// ledger half is applied ([`Folded::apply_ledger_op`]).
 pub(crate) fn apply_recorded(
-    view: &mut View,
+    folded: &mut Folded,
     cut: u64,
     stamp: Stamp,
     op: &Op,
     store: Option<&BlobStore>,
+    market: bool,
 ) -> Result<(), String> {
     if let Op::Apply {
         event,
@@ -782,11 +790,19 @@ pub(crate) fn apply_recorded(
         ) {
             let mut whole = event.clone();
             hydrate_source(&mut whole, store)?;
-            view.apply_delivery(cut, stamp, &whole, *sequenced, *sending_wall_ns);
+            if market {
+                folded.apply_delivery(cut, stamp, &whole, *sequenced, *sending_wall_ns);
+            } else {
+                folded.apply_ledger_delivery(cut, stamp, &whole);
+            }
             return Ok(());
         }
     }
-    view.apply_op(cut, stamp, op);
+    if market {
+        folded.apply_op(cut, stamp, op);
+    } else {
+        folded.apply_ledger_op(cut, stamp, op);
+    }
     Ok(())
 }
 
@@ -870,7 +886,7 @@ fn whole_set_of(
 /// cut, after `start`, and an RFQ created during the walk was received after it, so both stay.
 /// A set the state holds no collection for is refused.
 fn close_absent(
-    view: &View,
+    folded: &Folded,
     origin: &str,
     channel: &str,
     set: &str,
@@ -891,7 +907,8 @@ fn close_absent(
                     }
                 })
                 .collect();
-            Ok(view
+            Ok(folded
+                .market
                 .open_rfqs()
                 .values()
                 .filter(|open| {
@@ -924,7 +941,7 @@ fn close_absent(
                 })
                 .collect();
             let mut closed = Vec::new();
-            for ledger in view.accounts().values().filter(|ledger| ledger.origin == origin) {
+            for ledger in folded.view.accounts().values().filter(|ledger| ledger.origin == origin) {
                 for (order_id, order) in &ledger.orders {
                     if order.terminal || order.cut >= start || listed.contains(order_id.as_str()) {
                         continue;
@@ -959,7 +976,7 @@ fn close_absent(
 impl Fold {
     pub fn new() -> Self {
         Self {
-            view: View::new(),
+            folded: Folded::default(),
             count: Count::default(),
             session: Session::default(),
             closed_streams: Default::default(),
@@ -1005,7 +1022,7 @@ impl Fold {
     /// Only an independent reader that starts at the original prefix may
     /// request derived observations. Both lanes retain identical raw evidence.
     pub fn subscribe_publications(&mut self)->Result<(),String>{
-        if self.count.records!=0||self.view.cut_u64()!=0{return Err("publications require the original prefix".into());}
+        if self.count.records!=0||self.folded.view.cut_u64()!=0{return Err("publications require the original prefix".into());}
         self.publications=true;
         Ok(())
     }
@@ -1023,8 +1040,17 @@ impl Fold {
         self.blob_store = Some(blob_store);
     }
 
+    /// The ledger view and the market this fold holds.
+    pub fn folded(&self) -> &Folded {
+        &self.folded
+    }
+
+    pub fn market(&self) -> &view::Market {
+        &self.folded.market
+    }
+
     pub fn view(&self) -> &View {
-        &self.view
+        &self.folded.view
     }
 
     /// The state this fold carries from one receipt to the next, appended to `out` in
@@ -1037,7 +1063,7 @@ impl Fold {
     /// of the receipt being taken are made and handed out within that receipt, so between
     /// receipts there are none.
     pub fn snapshot(&self, out: &mut Vec<u8>) -> Result<(), SessionElsewhere> {
-        Encoded::encode(&self.view, out);
+        Encoded::encode(&self.folded.view, out);
         self.carried(out)
     }
 
@@ -1073,7 +1099,7 @@ impl Fold {
 
     fn carried_around(&self, session: &[u8], out: &mut Vec<u8>) {
         let Fold {
-            view: _,
+            folded: _,
             count,
             session: _,
             closed_streams,
@@ -1099,7 +1125,7 @@ impl Fold {
         form.record(
             "intake::fold::Fold::snapshot",
             vec![
-                ("view", field(|fold: Fold| fold.view)),
+                ("view", field(|fold: Fold| fold.folded.view)),
                 ("count", field(|fold: Fold| fold.count)),
                 ("session", field(|fold: Fold| fold.session)),
                 ("closed_streams", field(|fold: Fold| fold.closed_streams)),
@@ -1126,7 +1152,8 @@ impl Fold {
     /// the fold again ([`Self::take_session`]), as from a fold that began at the tape's start.
     pub(crate) fn resume_from(input: &mut Input<'_>, blob_store: Option<BlobStore>) -> Result<Self, Malformed> {
         Ok(Fold {
-            view: Encoded::decode(input)?,
+            // The checkpoint is the ledger's: a run begins with no books, so its market starts empty.
+            folded: Folded { view: Encoded::decode(input)?, market: view::Market::default() },
             count: Encoded::decode(input)?,
             session: Encoded::decode(input)?,
             closed_streams: Encoded::decode(input)?,
@@ -1139,8 +1166,8 @@ impl Fold {
         })
     }
 
-    pub fn view_mut(&mut self) -> &mut View {
-        &mut self.view
+    pub fn folded_mut(&mut self) -> &mut Folded {
+        &mut self.folded
     }
 
     pub(crate) fn count_mut(&mut self) -> &mut Count {
@@ -1157,7 +1184,7 @@ impl Fold {
         &self.count
     }
 
-    /// Load declarative venue term records from raw JSON bytes directly into `self.view`.
+    /// Load declarative venue term records from raw JSON bytes directly into `self.folded.view`.
     /// The declaration's reader bindings join this fold's own ([`Self::declare_readers`]).
     pub fn load_venue_terms_bytes(&mut self, bytes: &[u8]) -> Result<usize, DecodeError> {
         let evs = terms::decode_venue_terms(bytes)?;
@@ -1168,7 +1195,7 @@ impl Fold {
             monotonic_ns: 0,
         };
         for ev in &evs {
-            self.view.apply(0, zero_stamp, ev);
+            self.folded.apply(0, zero_stamp, ev);
         }
         Ok(n)
     }
@@ -1192,7 +1219,7 @@ impl Fold {
         self.session.standing = Some(std::sync::Arc::new(standing));
     }
 
-    /// Load every `*.json` venue term file in `dir` directly into `self.view`, binding the
+    /// Load every `*.json` venue term file in `dir` directly into `self.folded.view`, binding the
     /// readers each states.
     pub fn load_venue_terms_dir(&mut self, dir: &Path) -> Result<usize, DecodeError> {
         let stated = Codecs::from_dir(dir)?;
@@ -1206,7 +1233,7 @@ impl Fold {
             monotonic_ns: 0,
         };
         for ev in &evs {
-            self.view.apply(0, zero_stamp, ev);
+            self.folded.apply(0, zero_stamp, ev);
         }
         Ok(n)
     }
@@ -1219,7 +1246,7 @@ impl Fold {
         }
     }
 
-    /// Fold one tape envelope into `self.view` and `self.count`, returning all emitted events.
+    /// Fold one tape envelope into `self.folded.view` and `self.count`, returning all emitted events.
     /// Fold one envelope through the canonical session decoder and apply every decoded event to
     /// [`View`]. Equivalent to `self.take_projected(env, |_| true)`.
     pub fn take(&mut self, env: &Envelope) -> FoldOutcome {
@@ -1263,8 +1290,8 @@ impl Fold {
     /// envelope. The publication boundary is still the global physical fold.
     pub fn take_prepared(&mut self, prepared: crate::book_lane::Prepared) -> Result<FoldOutcome, String> {
         let (env, decoded) = prepared.into_parts();
-        if env.seq.0 != self.view.cut_u64() {
-            return Err(format!("prepared cut {}, expected {}", env.seq.0, self.view.cut_u64()));
+        if env.seq.0 != self.folded.view.cut_u64() {
+            return Err(format!("prepared cut {}, expected {}", env.seq.0, self.folded.view.cut_u64()));
         }
         let sessioned = self.session.take(&env, decoded.is_some(), None);
         Ok(self.transition(&env, |_| true, decoded, sessioned))
@@ -1298,11 +1325,11 @@ impl Fold {
         let mut decode_error = None;
         // Which of the recorder's own records this is, as the run's declarations bind it.
         let own = session.own;
-        match self.history.request(env, own, &self.view) {
+        match self.history.request(env, own, &self.folded.view) {
             Ok(recorded) => {
                 for event in recorded {
                     if keep(&event) {
-                        apply(&mut self.view, &mut self.ops, cut, stamp, &event);
+                        apply(&mut self.folded, &mut self.ops, cut, stamp, &event);
                     }
                     events.push(event);
                 }
@@ -1317,23 +1344,23 @@ impl Fold {
                 self.closed_streams.clear();
                 self.history.end_session();
                 if self.count.began > 1 {
-                    let _ = self.view.retire_all_session_books();
-                self.ops.push(Op::RetireSessionBooks);
+                    self.folded.apply_op(cut, stamp, &Op::RetireSessionBooks);
+                    self.ops.push(Op::RetireSessionBooks);
                 }
                 // Each run reads its frames by its own recorder's bindings, which the session
                 // took up at this record.
                 if let Some(error) = session.began.take() {
                     decode_error = Some(error);
                 }
-                advance(&mut self.view, &mut self.ops, cut, stamp);
+                advance(&mut self.folded.view, &mut self.ops, cut, stamp);
             }
             Record::Stopped { .. } => {
                 self.run=None;
                 self.count.stopped += 1;
                 self.history.end_session();
-                let _ = self.view.retire_all_session_books();
+                self.folded.apply_op(cut, stamp, &Op::RetireSessionBooks);
                 self.ops.push(Op::RetireSessionBooks);
-                advance(&mut self.view, &mut self.ops, cut, stamp);
+                advance(&mut self.folded.view, &mut self.ops, cut, stamp);
             }
             Record::Frame {
                 stream_id,
@@ -1361,7 +1388,7 @@ impl Fold {
                             Direction::Out => stats.frames_out += 1,
                         }
                         stats.errors += 1;
-                        advance(&mut self.view, &mut self.ops, cut, stamp);
+                        advance(&mut self.folded.view, &mut self.ops, cut, stamp);
                         decode_error = Some(DecodeError::new(
                             origin,
                             channel,
@@ -1378,7 +1405,7 @@ impl Fold {
                             Direction::In => stats.frames_in += 1,
                             Direction::Out => stats.frames_out += 1,
                         }
-                        advance(&mut self.view, &mut self.ops, cut, stamp);
+                        advance(&mut self.folded.view, &mut self.ops, cut, stamp);
                         let valid = if own == Some(CaptureRecord::OrderTransport) {
                             crate::transport::decode(env).map(|receipt| {
                                 routes.push(Route::OrderRoundTrip {
@@ -1403,25 +1430,25 @@ impl Fold {
                     Direction::Out => {
                         stats.frames_out += 1;
                         for (listing, extent) in std::mem::take(&mut session.outbound) {
-                            retire_subscription(&mut self.view, &mut self.ops, origin, *stream_id, &listing, extent);
+                            retire_subscription(&mut self.folded, &mut self.ops, cut, stamp, origin, *stream_id, &listing, extent);
                         }
-                        advance(&mut self.view, &mut self.ops, cut, stamp);
+                        advance(&mut self.folded.view, &mut self.ops, cut, stamp);
                     }
                     Direction::In => {
                         stats.frames_in += 1;
                         if own == Some(CaptureRecord::OrderEntryReceipt) {
-                            match crate::entry::accept(&mut self.view, &mut self.ops, env, self.run) {
+                            match crate::entry::accept(&mut self.folded, &mut self.ops, env, self.run) {
                                 Ok(event) => {
                                     stats.events += 1;
                                     if keep(&event) {
-                                        apply(&mut self.view, &mut self.ops, cut, stamp, &event);
+                                        apply(&mut self.folded, &mut self.ops, cut, stamp, &event);
                                     } else {
-                                        advance(&mut self.view, &mut self.ops, cut, stamp);
+                                        advance(&mut self.folded.view, &mut self.ops, cut, stamp);
                                     }
                                     events.push(event);
                                 }
                                 Err(reason) => {
-                                    advance(&mut self.view, &mut self.ops, cut, stamp);
+                                    advance(&mut self.folded.view, &mut self.ops, cut, stamp);
                                     stats.errors += 1;
                                     decode_error = Some(DecodeError::new(origin, channel, reason));
                                 }
@@ -1429,21 +1456,21 @@ impl Fold {
                         } else if own == Some(CaptureRecord::StreamClosed) {
                             match decode_capture_stream_closed(payload) {
                                 Ok((native_origin, closed_sid)) => {
-                                    retire_stream_books(&mut self.view, &mut self.ops, &native_origin, closed_sid);
+                                    retire_stream_books(&mut self.folded, &mut self.ops, cut, stamp, &native_origin, closed_sid);
                                     self.closed_streams
                                         .entry(native_origin)
                                         .or_default()
                                         .insert(closed_sid);
-                                    advance(&mut self.view, &mut self.ops, cut, stamp);
+                                    advance(&mut self.folded.view, &mut self.ops, cut, stamp);
                                 }
                                 Err(err) => {
                                     stats.errors += 1;
-                                    advance(&mut self.view, &mut self.ops, cut, stamp);
+                                    advance(&mut self.folded.view, &mut self.ops, cut, stamp);
                                     decode_error = Some(err);
                                 }
                             }
                         } else if own == Some(CaptureRecord::RuntimeLatency) {
-                            advance(&mut self.view, &mut self.ops, cut, stamp);
+                            advance(&mut self.folded.view, &mut self.ops, cut, stamp);
                             match decode_capture_latency(payload) {
                                 Ok((rows, observed)) => {
                                     latency = rows;
@@ -1457,15 +1484,15 @@ impl Fold {
                         } else if own == Some(CaptureRecord::KeeperDesignation) {
                             match std::str::from_utf8(payload){
                                 Ok(o) if !o.is_empty() && !account.is_empty() && *kind==1 && self.run.is_some()=>{
-                                    self.view.designate_account(o,account,cut);
+                                    self.folded.view.designate_account(o,account,cut);
                                     self.ops.push(Op::DesignateAccount{origin:o.to_owned(),account:account.clone()});
                                 }
                                 _=>{stats.errors+=1;decode_error=Some(DecodeError::new(origin,channel,"unbound production account selection"));}
                             }
-                            advance(&mut self.view, &mut self.ops, cut, stamp);
+                            advance(&mut self.folded.view, &mut self.ops, cut, stamp);
                         } else if own == Some(CaptureRecord::SessionEnvironment) {
                             match decode_capture_session_environment(
-                                &self.view, stamp, account, payload,
+                                &self.folded.view, stamp, account, payload,
                             ) {
                                 Ok(env_events) => {
                                     stats.events +=
@@ -1473,25 +1500,25 @@ impl Fold {
                                     let mut applied_any = false;
                                     for ev in &env_events {
                                         if keep(ev) {
-                                            apply(&mut self.view, &mut self.ops, cut, stamp, ev);
+                                            apply(&mut self.folded, &mut self.ops, cut, stamp, ev);
                                             applied_any = true;
                                         }
                                     }
                                     if !applied_any {
-                                        advance(&mut self.view, &mut self.ops, cut, stamp);
+                                        advance(&mut self.folded.view, &mut self.ops, cut, stamp);
                                     }
                                     events.extend(env_events);
                                 }
                                 Err(err) => {
                                     stats.errors += 1;
-                                    advance(&mut self.view, &mut self.ops, cut, stamp);
+                                    advance(&mut self.folded.view, &mut self.ops, cut, stamp);
                                     decode_error = Some(err);
                                 }
                             }
                         } else if let Some(frame) = prepared {
                             match frame {
                                 Ok(books) => {
-                                    let decoded = books.publish(&mut self.view, cut, stamp);
+                                    let decoded = books.publish(&mut self.folded, cut, stamp);
                                     if decoded.is_empty() {
                                         self.ops.push(Op::Advance);
                                     }
@@ -1504,9 +1531,9 @@ impl Fold {
                                     if events.is_empty() { events = decoded; } else { events.extend(decoded); }
                                 }
                                 Err(err) => {
-                                    retire_stream_books(&mut self.view, &mut self.ops, origin, *stream_id);
+                                    retire_stream_books(&mut self.folded, &mut self.ops, cut, stamp, origin, *stream_id);
                                     stats.errors += 1;
-                                    advance(&mut self.view, &mut self.ops, cut, stamp);
+                                    advance(&mut self.folded.view, &mut self.ops, cut, stamp);
                                     decode_error = Some(err);
                                 }
                             }
@@ -1528,13 +1555,13 @@ impl Fold {
                                     trade = print;
                                     reportable = read.reportable;
                                     if let Some((listing, extent)) = read.retired {
-                                        retire_subscription(&mut self.view, &mut self.ops, origin, *stream_id, &listing, extent);
+                                        retire_subscription(&mut self.folded, &mut self.ops, cut, stamp, origin, *stream_id, &listing, extent);
                                     }
                                     if delivery.retire {
-                                        retire_stream_books(&mut self.view, &mut self.ops, origin, *stream_id);
+                                        retire_stream_books(&mut self.folded, &mut self.ops, cut, stamp, origin, *stream_id);
                                     }
                                     if *kind == FRAME_KIND_HISTORY_COMPLETE {
-                                    match whole_set_of(&self.view, origin, channel, stamp) {
+                                    match whole_set_of(&self.folded.view, origin, channel, stamp) {
                                     Err(err) => {
                                         stats.errors += 1;
                                         decode_error = Some(err);
@@ -1546,7 +1573,7 @@ impl Fold {
                                         if let Some(start) = self.history.take_whole_set_start(
                                             *stream_id, origin, account, channel,
                                         ) {
-                                            match close_absent(&self.view, origin, channel, &set, start, &decoded) {
+                                            match close_absent(&self.folded, origin, channel, &set, start, &decoded) {
                                                 Ok(closed) => decoded.extend(closed),
                                                 Err(err) => {
                                                     stats.errors += 1;
@@ -1560,7 +1587,7 @@ impl Fold {
                                     Ok(None) => {}
                                     }
                                 }
-                                self.history.retain_new_statement_facts(&self.view, origin, channel, payload, &mut decoded);
+                                self.history.retain_new_statement_facts(&self.folded.view, origin, channel, payload, &mut decoded);
                                 let compile_accounting = decoded.iter().any(|event| {
                                     matches!(
                                         event,
@@ -1592,7 +1619,7 @@ impl Fold {
                                 let mut numbered = Vec::new();
                                 for (ev, header) in decoded.iter().zip(headers) {
                                     if keep(ev) {
-                                        self.view.apply_delivery(cut, stamp, ev, delivery.sequenced, delivery.sending_wall_ns);
+                                        self.folded.apply_delivery(cut, stamp, ev, delivery.sequenced, delivery.sending_wall_ns);
                                         self.ops.push(Op::Apply {
                                             event: if header { source_header(ev) } else { ev.clone() },
                                             sequenced: delivery.sequenced,
@@ -1603,7 +1630,7 @@ impl Fold {
                                             let result=decode_publication(ev,cut,stamp).and_then(|release| {
                                                 for row in release.observations {
                                                     let row=std::sync::Arc::new(row);
-                                                    let recorded=self.view.record_observation(row.clone());
+                                                    let recorded=self.folded.view.record_observation(row.clone());
                                                     self.ops.push(Op::Observation(row.clone()));
                                                     recorded?;
                                                     if let Some(event)=row.numbered(){numbered.push(event);}
@@ -1619,16 +1646,16 @@ impl Fold {
                                         }
                                     }
                                 }
-                                for event in &numbered {if keep(event){apply(&mut self.view, &mut self.ops, cut, stamp, event);}}
+                                for event in &numbered {if keep(event){apply(&mut self.folded, &mut self.ops, cut, stamp, event);}}
                                 stats.events+=u64::try_from(numbered.len()).expect("release count");
                                 decoded.extend(numbered);
                                 if compile_accounting {
-                                    let compiled = codec::accounting::compile_pending(&self.view);
+                                    let compiled = codec::accounting::compile_pending(&self.folded.view);
                                     stats.events +=
                                         u64::try_from(compiled.len()).expect("len fits u64");
                                     for event in &compiled {
                                         if keep(event) {
-                                            apply(&mut self.view, &mut self.ops, cut, stamp, event);
+                                            apply(&mut self.folded, &mut self.ops, cut, stamp, event);
                                             applied_any = true;
                                         }
                                     }
@@ -1636,11 +1663,11 @@ impl Fold {
                                 }
                                 // An order the venue states open in an account in custody, which no
                                 // submission on the tape names, is held as the venue states it.
-                                match held_orders(&self.view, &decoded, stamp) {
+                                match held_orders(&self.folded, &decoded, stamp) {
                                     Ok(held) => {
                                         for event in &held {
                                             if keep(event) {
-                                                apply(&mut self.view, &mut self.ops, cut, stamp, event);
+                                                apply(&mut self.folded, &mut self.ops, cut, stamp, event);
                                                 applied_any = true;
                                             }
                                         }
@@ -1652,14 +1679,14 @@ impl Fold {
                                     }
                                 }
                                     if !applied_any {
-                                        advance(&mut self.view, &mut self.ops, cut, stamp);
+                                        advance(&mut self.folded.view, &mut self.ops, cut, stamp);
                                     }
                                     events.extend(decoded);
                                 }
                                 Err(err) => {
-                                    retire_stream_books(&mut self.view, &mut self.ops, origin, *stream_id);
+                                    retire_stream_books(&mut self.folded, &mut self.ops, cut, stamp, origin, *stream_id);
                                     stats.errors += 1;
-                                    advance(&mut self.view, &mut self.ops, cut, stamp);
+                                    advance(&mut self.folded.view, &mut self.ops, cut, stamp);
                                     decode_error = Some(err);
                                 }
                             }
@@ -1669,9 +1696,9 @@ impl Fold {
             }
             Record::EconomicDecision { cut: valuation, .. } => {
                 self.count.economic_decisions += 1;
-                self.view.record_decision_receipt(cut, valuation.0);
+                self.folded.view.record_decision_receipt(cut, valuation.0);
                 self.ops.push(Op::DecisionReceipt { valuation: valuation.0 });
-                advance(&mut self.view, &mut self.ops, cut, stamp);
+                advance(&mut self.folded.view, &mut self.ops, cut, stamp);
             }
             Record::Word { acting, .. } => {
                 self.count.words += 1;
@@ -1679,9 +1706,9 @@ impl Fold {
                     acting: acting.clone(),
                 };
                 if keep(&ev) {
-                    apply(&mut self.view, &mut self.ops, cut, stamp, &ev);
+                    apply(&mut self.folded, &mut self.ops, cut, stamp, &ev);
                 } else {
-                    advance(&mut self.view, &mut self.ops, cut, stamp);
+                    advance(&mut self.folded.view, &mut self.ops, cut, stamp);
                 }
                 events.push(ev);
             }
@@ -1730,7 +1757,7 @@ impl Fold {
                                 });
                             }
                             if let Ok(wire) =
-                                codec::order_wire::decode_order_wire(origin, body_val, &self.view)
+                                codec::order_wire::decode_order_wire(origin, body_val, &self.folded)
                             {
                                 order_intent = Some(wire.intent);
                                 if let codec::order_wire::OrderQtyWire::ContractsAtLimit {
@@ -1749,11 +1776,11 @@ impl Fold {
                                     ));
                                 }
                                 listing = self
-                                    .view
+                                    .folded.view
                                     .resolved_listing_by_code(origin, &wire.listing_code)
                                     .map(|l| l.agreement);
                                 let at = utc_from_wall_ns(stamp.wall_ns);
-                                if let Ok(ids) = self.view.resolve_venue_terms(
+                                if let Ok(ids) = self.folded.view.resolve_venue_terms(
                                     origin,
                                     account,
                                     &wire.listing_code,
@@ -1762,17 +1789,17 @@ impl Fold {
                                     &at,
                                 ).and_then(|terms| terms.reachable_term_ids(wire.immediate, wire.post_only)) {
                                     governing_term_sources = self
-                                        .view
+                                        .folded.view
                                         .governing_sources_for_terms(origin, &ids);
                                 }
                             }
                         }
                         let reservation_res =
-                            codec::liquidity::reservation_from_intent(payload, &self.view, cut);
+                            codec::liquidity::reservation_from_intent(payload, &self.folded.view, cut);
                         if let Ok(Some(ref reservation)) = reservation_res {
                             for used in &reservation.uses {
                                 if let Some(ref mterm) = used.mirror_term {
-                                    if let Some(ver) = self.view.retained_governing_source(mterm) {
+                                    if let Some(ver) = self.folded.view.retained_governing_source(mterm) {
                                         if !governing_term_sources.contains(&ver) {
                                             governing_term_sources.push(ver);
                                         }
@@ -1795,13 +1822,13 @@ impl Fold {
                             governing_term_sources,
                         };
                         if keep(&ev) {
-                            apply(&mut self.view, &mut self.ops, cut, stamp, &ev);
+                            apply(&mut self.folded, &mut self.ops, cut, stamp, &ev);
                             if let Some((quantity, limit, side, intent, immediate, post_only)) =
                                 limit_shape
                             {
                                 let key =
                                     (origin.clone(), account.clone(), client_order_id.clone());
-                                let limited = self.view.record_order_limit(
+                                let limited = self.folded.view.record_order_limit(
                                     key.clone(),
                                     cut,
                                     quantity.clone(),
@@ -1824,20 +1851,20 @@ impl Fold {
                                 }
                             }
                         } else {
-                            advance(&mut self.view, &mut self.ops, cut, stamp);
+                            advance(&mut self.folded.view, &mut self.ops, cut, stamp);
                         }
                         events.push(ev);
                         if self
-                            .view
+                            .folded.view
                             .current_utc()
-                            .and_then(|at| self.view.order_endpoint_config(origin, &at))
+                            .and_then(|at| self.folded.view.order_endpoint_config(origin, &at))
                             .and_then(|t| t.ack_channel.as_deref())
                             == Some(crate::entry::CHANNEL)
                         {
                             let source = crate::entry::request(cut, payload)
                                 .into_account_event(origin, account);
                             if keep(&source) {
-                                apply(&mut self.view, &mut self.ops, cut, stamp, &source);
+                                apply(&mut self.folded, &mut self.ops, cut, stamp, &source);
                             }
                             events.push(source);
                         }
@@ -1846,7 +1873,7 @@ impl Fold {
                                 let key =
                                     (origin.clone(), account.clone(), client_order_id.clone());
                                 let reserved = self
-                                    .view
+                                    .folded.view
                                     .record_liquidity_reservation(key.clone(), reservation.clone());
                                 self.ops.push(Op::LiquidityReservation { key, reservation });
                                 if reserved.is_err() {
@@ -1865,7 +1892,7 @@ impl Fold {
                         }
                     }
                     (Err(err), _) | (_, Err(err)) => {
-                        advance(&mut self.view, &mut self.ops, cut, stamp);
+                        advance(&mut self.folded.view, &mut self.ops, cut, stamp);
                         decode_error = Some(err);
                     }
                 }
@@ -1885,29 +1912,29 @@ impl Fold {
                     outcome: map_dispatch_status(*status),
                 };
                 if keep(&ev) {
-                    apply(&mut self.view, &mut self.ops, cut, stamp, &ev);
+                    apply(&mut self.folded, &mut self.ops, cut, stamp, &ev);
                 } else {
-                    advance(&mut self.view, &mut self.ops, cut, stamp);
+                    advance(&mut self.folded.view, &mut self.ops, cut, stamp);
                 }
                 events.push(ev);
             }
             Record::Forecast { manifest_blob, .. } => {
                 self.count.forecasts += 1;
-                match crate::forecast::event(env, &self.view, self.blob_store.as_ref()) {
+                match crate::forecast::event(env, &self.folded, self.blob_store.as_ref()) {
                     Ok(None) => {
                         forecast_receipt = *manifest_blob;
-                        advance(&mut self.view, &mut self.ops, cut, stamp);
+                        advance(&mut self.folded.view, &mut self.ops, cut, stamp);
                     }
                     Ok(Some(ev)) => {
                         if keep(&ev) {
-                            apply(&mut self.view, &mut self.ops, cut, stamp, &ev);
+                            apply(&mut self.folded, &mut self.ops, cut, stamp, &ev);
                         } else {
-                            advance(&mut self.view, &mut self.ops, cut, stamp);
+                            advance(&mut self.folded.view, &mut self.ops, cut, stamp);
                         }
                         events.push(ev);
                     }
                     Err(err) => {
-                        advance(&mut self.view, &mut self.ops, cut, stamp);
+                        advance(&mut self.folded.view, &mut self.ops, cut, stamp);
                         decode_error = Some(DecodeError::new("desk", "forecast", err));
                     }
                 }
@@ -1916,7 +1943,7 @@ impl Fold {
 
         let (retired,reports)=std::mem::take(&mut session.keeper);
         if let Some((origin,stream))=retired {
-            self.view.retire_keeper_stream(origin,stream);
+            self.folded.view.retire_keeper_stream(origin,stream);
             self.ops.push(Op::RetireKeeperStream{origin:origin.to_owned(),stream});
         }
         if decode_error.is_none(){
@@ -1924,25 +1951,25 @@ impl Fold {
                 if let view::state::keeper::Report::Positions(inventory)=&report.report {
                     let attestations=inventory.rows.iter().map(|(k,r)|(Agreement::of(Scoped::of(&k.0,&k.1)),r.seq)).collect();
                     let event=Event::PositionEvidence{origin:report.origin.clone(),account:report.account.clone(),fact:view::PositionFact::Inventory{attestations}};
-                    if keep(&event){apply(&mut self.view, &mut self.ops, cut, stamp, &event);}else{events.push(event);continue;}
+                    if keep(&event){apply(&mut self.folded, &mut self.ops, cut, stamp, &event);}else{events.push(event);continue;}
                     events.push(event);
                 }
                 self.ops.push(Op::KeeperDelivery(report.clone()));
-                self.view.record_keeper_delivery(report);
+                self.folded.view.record_keeper_delivery(report);
             }
         }
         match self
             .history
-            .response(env, decode_error.is_none(), &events, &self.view)
+            .response(env, decode_error.is_none(), &events, &self.folded.view)
         {
             Ok(crate::history::Responded { events: recorded, revisions }) => {
                 for crate::history::Revision { stream, id, sources } in revisions {
-                    self.view.record_history_revision(stream.clone(), id.clone(), sources.clone());
+                    self.folded.view.record_history_revision(stream.clone(), id.clone(), sources.clone());
                     self.ops.push(Op::HistoryRevision { stream, id, sources });
                 }
                 for event in recorded {
                     if keep(&event) {
-                        apply(&mut self.view, &mut self.ops, cut, stamp, &event);
+                        apply(&mut self.folded, &mut self.ops, cut, stamp, &event);
                     }
                     events.push(event);
                 }
@@ -2119,8 +2146,8 @@ mod tests {
         assert_eq!(out_f1.events.len(), out_p1.events.len());
         assert!(proj.view().cut() == full.view().cut());
         assert!(proj.view().cut() == exact::num::Mag::from_u64(2));
-        assert_eq!(proj.view().top_quotes().len(), 0);
-        assert_eq!(full.view().top_quotes().len(), 1);
+        assert_eq!(proj.market().top_count(), 0);
+        assert_eq!(full.market().top_count(), 1);
         assert_eq!(full.count().records, proj.count().records);
 
         // Verify `take_projected` skips retaining `Event::AccountSourceServed` bodies emitted by

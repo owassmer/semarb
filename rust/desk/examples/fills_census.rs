@@ -30,7 +30,7 @@ fn main() -> Result<(), String> {
         let t1 = std::time::Instant::now();
         panel.routes_mut().observe(&env, &step)?;
         let t2 = std::time::Instant::now();
-        let items = panel.step(fold.view(), &step.transition)?;
+        let items = panel.step(fold.folded(), &step.transition)?;
         let t3 = std::time::Instant::now();
         issued += u64::try_from(items.len()).map_err(|_| "a count")?;
         for item in &items {

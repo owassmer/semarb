@@ -9,9 +9,9 @@ use reading::{
     quantity::quantity,
 };
 use serde_json::Value;
-use view::{Stamp, View};
+use view::Stamp;
 
-fn append(v: &mut View, origin: &str, channel: &str, bytes: &[u8]) {
+fn append(v: &mut view::Folded, origin: &str, channel: &str, bytes: &[u8]) {
     let stamp = Stamp {
         monotonic_ns: v.cut_u64(),
         wall_ns: 1_797_134_400_000_000_000,
@@ -21,8 +21,8 @@ fn append(v: &mut View, origin: &str, channel: &str, bytes: &[u8]) {
         v.apply(seq, stamp, &ev);
     }
 }
-fn public() -> View {
-    let mut v = View::new();
+fn public() -> view::Folded {
+    let mut v = view::Folded::default();
     let dir = codec::terms::locate_sources_dir().unwrap();
     for f in codec::provenance::load_scoped_bundle(&dir, |_| false)
         .unwrap()
@@ -51,7 +51,7 @@ fn offline_pinned_possession_is_neither_a_delivery_nor_an_override() -> Result<(
         "1fd3d30a1a339481f69bdcec79ff682ddb453ed90dd6339d4ef52e302f939588"
     );
     assert!(Prior::open(&dir, prior.pin().available_ns - 1).is_err());
-    let mut view = View::new();
+    let mut view = view::Folded::default();
     append(
         &mut view,
         "kalshi",
@@ -85,7 +85,7 @@ fn offline_pinned_possession_is_neither_a_delivery_nor_an_override() -> Result<(
         .all(|w| matches!(&w.provenance,Provenance::Archived(pin) if pin==prior.pin())));
     assert!(view.term_publication(&c).is_none());
     assert!(Compiler::default().compile(&view, &listing).is_err());
-    let replace = |v: &mut View, raw: Vec<u8>| {
+    let replace = |v: &mut view::Folded, raw: Vec<u8>| {
         let seq = v.cut_u64();
         let doc = view::RetainedSourceDocument::from_bytes(c.version.source.clone(), raw);
         v.apply(

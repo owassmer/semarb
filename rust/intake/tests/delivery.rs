@@ -131,19 +131,19 @@ fn withdrawn_symbols_need_a_new_subscription_and_snapshot() {
         snapshot["msg"]["market_ticker"] = symbol;
         assert!(f.take(&frame(seq, 7, &snapshot)).decode_error.is_none());
     }
-    assert_eq!(f.view().books().len(), 3);
+    assert_eq!(f.folded().market.book_count(), 3);
     f.take(&command(4, "delete_markets"));
-    assert_eq!(f.view().books().len(), 1);
+    assert_eq!(f.folded().market.book_count(), 1);
     snapshot["seq"] = json!(4);
     snapshot["msg"]["market_ticker"] = ticker.clone();
     assert!(f.take(&frame(5, 7, &snapshot)).decode_error.is_none());
-    assert_eq!(f.view().books().len(), 1);
+    assert_eq!(f.folded().market.book_count(), 1);
     f.take(&command(6, "add_markets"));
-    assert_eq!(f.view().books().len(), 1);
+    assert_eq!(f.folded().market.book_count(), 1);
     snapshot["seq"] = json!(5);
     f.take(&frame(7, 7, &snapshot));
-    assert_eq!(f.view().books().len(), 2);
-    assert!(f.view().books().values().any(|b| b.cut == 3));
+    assert_eq!(f.folded().market.book_count(), 2);
+    assert!(f.folded().market.books().any(|b| b.cut == 3));
 }
 
 #[test]
@@ -179,30 +179,30 @@ fn subscription_sequence_is_not_a_listing_sequence() {
             assert!(f.take(&frame(3, 7, v)).decode_error.is_none());
         }
         assert!(f.take(&frame(4, 7, &delta)).decode_error.is_none());
-        let books = f.view().books();
+        let books = &f.folded().market;
         assert!(books
-            .values()
-            .any(|b| b.stream_id == 9 && b.sequence_run() == Some(2)));
+            .books()
+            .any(|b| b.stream_id == 9 && b.sequence_run == Some(2)));
         assert_eq!(
-            books.values().any(|b| b.stream_id == 7
+            books.books().any(|b| b.stream_id == 7
                 && b.last_sequence == Some(3)
-                && b.sequence_run() == Some(1)),
+                && b.sequence_run == Some(1)),
             between.is_some()
         );
         assert!(f.take(&frame(5, 7, &delta)).decode_error.is_some());
-        assert!(f.view().books().values().all(|b| b.stream_id == 9));
+        assert!(f.folded().market.books().all(|b| b.stream_id == 9));
         let mut replacement = base.clone();
         replacement["seq"] = json!(15);
         assert!(f.take(&frame(6, 7, &replacement)).decode_error.is_none());
         assert!(f
-            .view()
+            .folded()
+            .market
             .books()
-            .values()
-            .any(|b| b.sequence_run() == Some(6)));
+            .any(|b| b.sequence_run == Some(6)));
         let mut different = delta.clone();
         different["sid"] = json!(2);
         different["seq"] = json!(16);
         assert!(f.take(&frame(7, 7, &different)).decode_error.is_none());
-        assert!(f.view().books().values().all(|b| b.stream_id == 9));
+        assert!(f.folded().market.books().all(|b| b.stream_id == 9));
     }
 }

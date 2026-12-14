@@ -15,8 +15,9 @@ use exact::name::Agreement;
 use exact::num::{Cmp, Mag, Q};
 use exact::schema::{ParamValue, Side};
 
+use crate::market::{Folded, Market, SocketBook};
 use crate::{
-    scoped_key, Book, DispatchOutcome, Key, LifecycleKind, Listing, ReserveKey, SharedResourceKey,
+    scoped_key, DispatchOutcome, Key, LifecycleKind, Listing, ReserveKey, SharedResourceKey,
     VenueTermRecord, VenueTermRule, View,
 };
 
@@ -98,10 +99,11 @@ pub struct BookObservation {
 }
 
 impl BookObservation {
-    pub fn of(book: &Book) -> Self {
+    /// The observation of `book`, the full book of `listing` on `origin` as one socket stated it.
+    pub fn of(origin: &str, listing: &Agreement, book: &SocketBook) -> Self {
         Self {
-            origin: book.origin.clone(),
-            listing: book.listing.clone(),
+            origin: origin.to_owned(),
+            listing: listing.clone(),
             stream_id: book.stream_id,
             epoch: book.epoch,
             cut: book.cut,
@@ -255,16 +257,16 @@ pub struct LiquidityInventory {
 // A price level borrows its quantity from the immutable cut. Every level on one book
 // shares its observation. The insertion index links a route to one pending resource;
 // published IDs are assigned only after conflict removal, in canonical key order.
-struct PendingResource<'a> {
+struct PendingResource {
     index: usize,
     observation: Arc<BookObservation>,
-    capacity: &'a Q,
+    capacity: Q,
     records: Arc<[Mag]>,
 }
 
-struct PendingRoute<'a> {
+struct PendingRoute {
     resource: usize,
-    capacity: &'a Q,
+    capacity: Q,
     observation: Arc<BookObservation>,
     native_observation: Option<Arc<BookObservation>>,
     mirror: Option<Arc<SharedBookMirrorBinding>>,
@@ -279,12 +281,6 @@ fn extend_records(target: &mut Vec<Mag>, additional: &[Mag]) {
         Cmp::Greater => Ordering::Greater,
     });
     target.dedup_by(|a, b| matches!(a.compare(b), Cmp::Equal));
-}
-
-fn listing_records(listing: &Listing, book: &Book) -> Vec<Mag> {
-    let mut records = listing.records.clone();
-    extend_records(&mut records, &book.records);
-    records
 }
 
 /// Lifecycle is checked at query time as well as when frames are folded. A delayed snapshot
@@ -335,7 +331,9 @@ pub fn retired(view: &View, origin: &str, listing: &Listing, at: &UtcInstant) ->
 /// an inverse market the conId, payout and wire stay native; both the price
 /// and its receipt come from the publisher-designated opposite side.
 pub struct ExecutionBook<'a> {
-    pub authority: &'a Book,
+    /// The listing whose book is authoritative: the order's own, or the mirror's canonical one.
+    pub canonical: Agreement,
+    pub authority: &'a SocketBook,
     pub mirror: Option<SharedBookMirrorBinding>,
 }
 
@@ -364,39 +362,42 @@ impl ExecutionBook<'_> {
             Side::Sell => self.authority.asks.first()?,
         };
         let (_, price) = self.canonical(physical, &level.price);
-        Some((price, level.qty.clone()))
+        Some((price, level.qty))
     }
 }
 
-impl View {
+impl Folded {
+    /// The book an order on `listing` executes against: its own, or the one a cited mirror law
+    /// makes authoritative for it, read from the market's cells.
     pub fn execution_book(
         &self,
         origin: &str,
         listing: &Agreement,
         at: &UtcInstant,
     ) -> Option<ExecutionBook<'_>> {
-        let Ok(mirror) = self.shared_book_mirror_binding(origin, listing, at) else {
+        let view = &self.view;
+        let Ok(mirror) = view.shared_book_mirror_binding(origin, listing, at) else {
             return None;
         };
         let canonical = match &mirror {
             Some(m) => &m.canonical_listing,
             None => listing,
         };
-        let authority = self.book(origin, canonical)?;
-        if retired(self, origin, &self.listing(listing)?, at)
-            || (mirror.is_some() && retired(self, origin, &self.listing(canonical)?, at))
+        let authority = self.market.book(origin, canonical)?;
+        if retired(view, origin, &view.listing(listing)?, at)
+            || (mirror.is_some() && retired(view, origin, &view.listing(canonical)?, at))
         {
             return None;
         }
-        Some(ExecutionBook { authority, mirror })
+        Some(ExecutionBook { canonical: canonical.clone(), authority, mirror })
     }
 }
 
 type Scope = BTreeMap<String, BTreeMap<Key, Agreement>>;
 
 impl LiquidityInventory {
-    pub fn at(view: &View, at: &UtcInstant) -> Self {
-        Self::build(view, at, None)
+    pub fn at(folded: &Folded, at: &UtcInstant) -> Self {
+        Self::build(&folded.view, &folded.market, at, None)
     }
 
     /// Project the same inventory onto a roster, never onto a price or
@@ -404,16 +405,16 @@ impl LiquidityInventory {
     /// including uses of an alias absent from the proposed roster. Indices
     /// are local: compare native identities, not ordinals, between scopes.
     pub fn for_orders(
-        view: &View,
+        folded: &Folded,
         at: &UtcInstant,
         orders: impl IntoIterator<Item = (String, Agreement)>,
     ) -> Self {
         Self::for_quotes(
-            view,
+            folded,
             at,
             orders
                 .into_iter()
-                .chain(view.liquidity_reservations().values().flat_map(|r| {
+                .chain(folded.view.liquidity_reservations().values().flat_map(|r| {
                     r.uses
                         .iter()
                         .map(|u| (u.native.origin.clone(), u.native.listing.clone()))
@@ -423,7 +424,7 @@ impl LiquidityInventory {
 
     /// Public discovery has no account, reservation, word or funding inputs.
     pub fn for_quotes(
-        view: &View,
+        folded: &Folded,
         at: &UtcInstant,
         quotes: impl IntoIterator<Item = (String, Agreement)>,
     ) -> Self {
@@ -434,10 +435,10 @@ impl LiquidityInventory {
                 .or_default()
                 .insert(scoped_key(listing.id()), listing);
         }
-        Self::build(view, at, Some(&scope))
+        Self::build(&folded.view, &folded.market, at, Some(&scope))
     }
 
-    fn build(view: &View, at: &UtcInstant, scope: Option<&Scope>) -> Self {
+    fn build(view: &View, market: &Market, at: &UtcInstant, scope: Option<&Scope>) -> Self {
         let mut inventory = Self::default();
         // A mirror can create a route even when no native book was received. Without a
         // declared mirror rule every possible route must have its own full book.
@@ -449,28 +450,32 @@ impl LiquidityInventory {
             .collect();
         let origins: BTreeSet<String> = match scope {
             Some(orders) => orders.keys().cloned().collect(),
-            None => view
-                .books()
-                .keys()
-                .map(|(o, _)| o.clone())
+            None => market
+                .cells()
+                .iter()
+                .filter(|cell| cell.book.is_some())
+                .map(|cell| cell.origin.clone())
                 .chain(view.venue_terms().keys().map(|(o, _)| o.clone()))
                 .collect(),
         };
         let mut resources: BTreeMap<NativeRouteKey, PendingResource> = BTreeMap::new();
         let mut routes: BTreeMap<NativeRouteKey, PendingRoute> = BTreeMap::new();
-        // A raw snapshot/delta ancestry belongs to its source observation, not to every
-        // displayed level. Share the complete immutable chain across all capacities/routes.
+        // A book is evidence by its observation; what governs a listing is its declaration
+        // lineage, shared across every capacity and route the book backs.
         let mut canonical_records: BTreeMap<BookObservation, Arc<[Mag]>> = BTreeMap::new();
         let mut conflicting_resources = BTreeSet::new();
         let mut conflicting_routes = BTreeSet::new();
         if scope.is_none() {
-            for ((origin, key), book) in view.books() {
-                if !view.has_listing_key(key) {
+            for cell in market.cells() {
+                let Some(book) = &cell.book else {
+                    continue;
+                };
+                if !view.has_listing_key(&scoped_key(cell.listing.id())) {
                     inventory.obligations.push(LiquidityObligation {
-                        origin: origin.clone(),
-                        listing: book.listing.clone(),
+                        origin: cell.origin.clone(),
+                        listing: cell.listing.clone(),
                         kind: LiquidityObligationKind::ListingMissing,
-                        records: book.records.clone(),
+                        records: vec![Mag::from_u64(book.cut)],
                     });
                 }
             }
@@ -486,10 +491,11 @@ impl LiquidityInventory {
                 Box::new(view.resolved_listings())
             } else {
                 Box::new(
-                    view.books()
-                        .values()
-                        .filter(|book| book.origin == origin)
-                        .filter_map(|book| view.listing(&book.listing)),
+                    market
+                        .cells()
+                        .iter()
+                        .filter(|cell| cell.book.is_some() && cell.origin == origin)
+                        .filter_map(|cell| view.listing(&cell.listing)),
                 )
             };
             for listing in candidates {
@@ -513,12 +519,12 @@ impl LiquidityInventory {
                         continue;
                     }
                 };
-                let native_book = view.book(&origin, &listing.agreement);
+                let native_book = market.book(&origin, &listing.agreement);
                 let canonical_listing = match &mirror {
                     Some(binding) => &binding.canonical_listing,
                     None => &listing.agreement,
                 };
-                let Some(authority) = view.book(&origin, canonical_listing) else {
+                let Some(authority) = market.book(&origin, canonical_listing) else {
                     if mirror.is_some() {
                         inventory.obligations.push(LiquidityObligation {
                             origin: origin.clone(),
@@ -543,7 +549,7 @@ impl LiquidityInventory {
                         origin: origin.clone(),
                         listing: canonical_listing.clone(),
                         kind: LiquidityObligationKind::ListingMissing,
-                        records: authority.records.clone(),
+                        records: vec![Mag::from_u64(authority.cut)],
                     });
                     continue;
                 };
@@ -554,24 +560,21 @@ impl LiquidityInventory {
                     (origin.clone(), scoped_key(listing.agreement.id())),
                     listing.agreement.clone(),
                 );
-                let observation = Arc::new(BookObservation::of(authority));
+                let observation = Arc::new(BookObservation::of(&origin, canonical_listing, authority));
                 let native_observation = if mirror.is_none() {
                     Some(observation.clone())
                 } else {
-                    native_book.map(|book| Arc::new(BookObservation::of(book)))
+                    native_book.map(|book| Arc::new(BookObservation::of(&origin, &listing.agreement, book)))
                 };
                 let authority_records = canonical_records
                     .entry(observation.as_ref().clone())
-                    .or_insert_with(|| Arc::from(listing_records(canonical, authority)))
+                    .or_insert_with(|| Arc::from(canonical.records.clone()))
                     .clone();
                 let records: Arc<[Mag]> = if mirror.is_none() {
                     authority_records.clone()
                 } else {
                     let mut records = authority_records.as_ref().to_vec();
                     extend_records(&mut records, &listing.records);
-                    if let Some(book) = native_book {
-                        extend_records(&mut records, &book.records);
-                    }
                     if let Some(binding) = &mirror {
                         extend_records(&mut records, &binding.records);
                     }
@@ -579,23 +582,25 @@ impl LiquidityInventory {
                 };
                 for side in [Side::Buy, Side::Sell] {
                     let levels = if matches!(side, Side::Buy) {
-                        &authority.asks
+                        authority.asks.iter()
                     } else {
-                        &authority.bids
+                        authority.bids.iter()
                     };
                     for level in levels {
+                        let price = level.price;
+                        let qty = level.qty;
                         let canonical_key = NativeRouteKey {
                             origin: origin.clone(),
                             listing: canonical_listing.clone(),
                             side,
-                            price: level.price.clone(),
+                            price: price.clone(),
                         };
                         let (native_side, native_price) =
                             match mirror.as_ref().map(|binding| &binding.term.rule) {
                                 Some(VenueTermRule::SharedBookMirror(rule)) => {
-                                    (flip(side), rule.full_payout.sub(&level.price))
+                                    (flip(side), rule.full_payout.sub(&price))
                                 }
-                                _ => (side, level.price.clone()),
+                                _ => (side, price.clone()),
                             };
                         let key = NativeRouteKey {
                             origin: origin.clone(),
@@ -604,9 +609,7 @@ impl LiquidityInventory {
                             price: native_price,
                         };
                         let resource = if let Some(existing) = resources.get(&canonical_key) {
-                            if existing.observation != observation
-                                || existing.capacity != &level.qty
-                            {
+                            if existing.observation != observation || existing.capacity != qty {
                                 conflicting_resources.insert(canonical_key.clone());
                                 inventory.obligations.push(LiquidityObligation {
                                     origin: origin.clone(),
@@ -625,7 +628,7 @@ impl LiquidityInventory {
                                 PendingResource {
                                     index,
                                     observation: observation.clone(),
-                                    capacity: &level.qty,
+                                    capacity: qty.clone(),
                                     records: authority_records.clone(),
                                 },
                             );
@@ -633,7 +636,7 @@ impl LiquidityInventory {
                         };
                         let pending = PendingRoute {
                             resource,
-                            capacity: &level.qty,
+                            capacity: qty,
                             observation: observation.clone(),
                             native_observation: native_observation.clone(),
                             mirror: mirror.clone(),
@@ -819,7 +822,7 @@ impl LiquidityInventory {
     }
 }
 
-impl View {
+impl Folded {
     pub fn liquidity_inventory(&self, at: &UtcInstant) -> LiquidityInventory {
         LiquidityInventory::at(self, at)
     }
@@ -1017,7 +1020,7 @@ mod tests {
             monotonic_ns: cut,
         }
     }
-    fn declare(view: &mut View, code: &str, cut: u64) {
+    fn declare(view: &mut crate::Folded, code: &str, cut: u64) {
         view.apply(
             cut,
             stamp(cut),
@@ -1076,7 +1079,7 @@ mod tests {
             }),
         }
     }
-    fn book(view: &mut View, code: &str, cut: u64, bid: (&str, &str), ask: (&str, &str)) {
+    fn book(view: &mut crate::Folded, code: &str, cut: u64, bid: (&str, &str), ask: (&str, &str)) {
         view.apply(
             cut,
             stamp(cut),
@@ -1097,7 +1100,7 @@ mod tests {
             },
         );
     }
-    fn retain_mirror_source(view: &mut View) {
+    fn retain_mirror_source(view: &mut crate::Folded) {
         let document = crate::source::RetainedSourceDocument::from_bytes(
             Source::of(Scoped::of(b"governing-document", b"forecastex_rulebook_pdf")),
             include_bytes!("../../../rows/evidence/sources/0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a.pdf").to_vec(),
@@ -1106,8 +1109,8 @@ mod tests {
         view.apply(0, stamp(0), &document.into_event());
     }
 
-    fn setup(with_mirror: bool) -> View {
-        let mut view = View::new();
+    fn setup(with_mirror: bool) -> crate::Folded {
+        let mut view = crate::Folded::default();
         retain_mirror_source(&mut view);
         declare(&mut view, "X_YES", 1);
         declare(&mut view, "X_NO", 2);
@@ -1118,7 +1121,7 @@ mod tests {
         book(&mut view, "X_NO", 20, ("0.3", "99"), ("0.4", "99"));
         view
     }
-    fn inventory(view: &View) -> LiquidityInventory {
+    fn inventory(view: &crate::Folded) -> LiquidityInventory {
         view.liquidity_inventory(&crate::terms::utc_from_wall_ns(stamp(100).wall_ns))
     }
     fn key(code: &str, side: Side, price: &str) -> NativeRouteKey {
@@ -1155,9 +1158,11 @@ mod tests {
         );
         assert!(inventory.route_capacity(buy_no.id).expect("route").capacity == q("3"));
         assert!(
-            view.book("venue", &agreement("X_NO"))
+            view.market.book("venue", &agreement("X_NO"))
                 .expect("native history remains")
-                .asks[0]
+                .asks
+                .first()
+                .expect("a level")
                 .qty
                 == q("99")
         );
@@ -1204,7 +1209,7 @@ mod tests {
 
     #[test]
     fn derived_native_buy_does_not_require_alias_callback_and_payoffs_do_not_merge_books() {
-        let mut view = View::new();
+        let mut view = crate::Folded::default();
         retain_mirror_source(&mut view);
         declare(&mut view, "X_YES", 1);
         declare(&mut view, "X_NO", 2);
@@ -1279,7 +1284,7 @@ mod tests {
             },
         );
         book(&mut view, "X_NO", 22, ("0.3", "99"), ("0.4", "99"));
-        assert!(view.book("venue", &agreement("X_NO")).is_some());
+        assert!(view.market.book("venue", &agreement("X_NO")).is_some());
         assert!(inventory(&view)
             .routes_for("venue", &agreement("X_NO"))
             .next()
@@ -1320,12 +1325,8 @@ mod tests {
                 },
             );
         }
-        assert!(
-            view.book("venue", &agreement("X_YES"))
-                .expect("book")
-                .records
-                == vec![Mag::from_u64(10), Mag::from_u64(21), Mag::from_u64(22)]
-        );
+        // The book is evidence by its observation: its last change, at cut 22.
+        assert_eq!(view.market.book("venue", &agreement("X_YES")).expect("book").cut, 22);
         let before = inventory(&view);
         assert!(Arc::ptr_eq(
             &before.resource_bindings[0].records,
@@ -1347,19 +1348,14 @@ mod tests {
             mirror.mirror.as_ref().expect("rule"),
             other_alias.mirror.as_ref().expect("rule")
         ));
+        // The alias cites the mirror law's record and the authoritative book's observation.
         assert!(mirror.records.contains(&Mag::from_u64(3)));
-        assert!(mirror.records.contains(&Mag::from_u64(10)));
-        assert!(mirror.records.contains(&Mag::from_u64(21)));
+        assert_eq!(mirror.authoritative.cut, 22);
         book(&mut view, "X_YES", 23, ("0.6", "5"), ("0.7", "8"));
-        assert!(
-            view.book("venue", &agreement("X_YES"))
-                .expect("new base")
-                .records
-                == vec![Mag::from_u64(23)]
-        );
+        assert_eq!(view.market.book("venue", &agreement("X_YES")).expect("new base").cut, 23);
     }
 
-    fn reserve(view: &mut View, inventory: &LiquidityInventory) -> ReserveKey {
+    fn reserve(view: &mut crate::Folded, inventory: &LiquidityInventory) -> ReserveKey {
         let native = key("X_NO", Side::Buy, "0.4");
         let route = inventory.route(&native).expect("route");
         let key = ("venue".to_owned(), "account".to_owned(), "order".to_owned());

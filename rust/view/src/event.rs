@@ -735,6 +735,22 @@ impl Event {
 
 
 /// Ordered byte key for indexing `exact::name::Scoped` identifiers in `BTreeMap`s.
+impl Event {
+    /// Whether this event states the market: a book, a top of book, a print, an RFQ or a
+    /// published series' tick. The market's cells hold these ([`crate::market::Market`]); the
+    /// ledger view holds the rest.
+    pub fn is_market(&self) -> bool {
+        matches!(
+            self,
+            Event::BookSnapshot { .. }
+                | Event::BookUpdates { .. }
+                | Event::TradePrint { .. }
+                | Event::RfqSignal { .. }
+                | Event::StreamTick { .. }
+        )
+    }
+}
+
 pub fn scoped_key(id: &Scoped) -> (Vec<u8>, Vec<u8>) {
     (id.registry().to_vec(), id.code().to_vec())
 }

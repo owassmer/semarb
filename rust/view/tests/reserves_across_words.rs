@@ -5,14 +5,14 @@ use exact::{
     name::{Asset, Scoped},
     num::Q,
 };
-use view::{DispatchOutcome, Event, Stamp, View};
+use view::{DispatchOutcome, Event, Folded, Stamp};
 fn usd() -> Asset {
     Asset::of(Scoped::of(b"asset", b"USD"))
 }
 fn q(s: &str) -> Q {
     read(s.as_bytes(), Exponents::None).unwrap()
 }
-fn apply(v: &mut View, e: Event) {
+fn apply(v: &mut Folded, e: Event) {
     let at = v.cut_u64();
     v.apply(
         at,
@@ -23,7 +23,7 @@ fn apply(v: &mut View, e: Event) {
         &e,
     );
 }
-fn word(v: &mut View, origins: &[&str]) {
+fn word(v: &mut Folded, origins: &[&str]) {
     apply(
         v,
         Event::WordStated {
@@ -31,7 +31,7 @@ fn word(v: &mut View, origins: &[&str]) {
         },
     );
 }
-fn submit(v: &mut View, o: &str, k: &str, debit: &str, loss: &str) {
+fn submit(v: &mut Folded, o: &str, k: &str, debit: &str, loss: &str) {
     apply(
         v,
         Event::OrderSubmitted {
@@ -49,7 +49,7 @@ fn submit(v: &mut View, o: &str, k: &str, debit: &str, loss: &str) {
         },
     );
 }
-fn dispatch(v: &mut View, o: &str, k: &str, outcome: DispatchOutcome) {
+fn dispatch(v: &mut Folded, o: &str, k: &str, outcome: DispatchOutcome) {
     apply(
         v,
         Event::OrderDispatched {
@@ -65,7 +65,7 @@ fn key(o: &str, k: &str) -> (String, String, String) {
 }
 #[test]
 fn reserves_belong_to_their_pools_and_no_word_moves_them() {
-    let mut v = View::new();
+    let mut v = view::Folded::default();
     word(&mut v, &["pmus", "kalshi"]);
     submit(&mut v, "pmus", "a", "30", "4");
     dispatch(&mut v, "pmus", "a", DispatchOutcome::WireUncertain);
@@ -88,7 +88,7 @@ fn reserves_belong_to_their_pools_and_no_word_moves_them() {
 }
 #[test]
 fn refusal_tombstone_and_later_positive_evidence() {
-    let mut v = View::new();
+    let mut v = view::Folded::default();
     word(&mut v, &["kalshi"]);
     submit(&mut v, "kalshi", "k", "8", "2");
     dispatch(&mut v, "kalshi", "k", DispatchOutcome::PreSendRefused);

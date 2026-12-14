@@ -29,7 +29,7 @@ use exact::instant::UtcInstant;
 use exact::num::{Cmp, Mag, Part, PosMag, PosQ, Sign, Q};
 use exact::opt::Opt;
 use serde_json::{json, Value};
-use view::{OrderFeeFoldSpec, Stamp, TermRole, View};
+use view::{OrderFeeFoldSpec, Stamp, TermRole};
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -130,7 +130,7 @@ fn mk_stamp(cut: u64) -> Stamp {
     }
 }
 
-fn load_venue_terms_into(view: &mut View, json_bytes: &[u8]) {
+fn load_venue_terms_into(view: &mut view::Folded, json_bytes: &[u8]) {
     let zero = Stamp {
         wall_ns: 0,
         monotonic_ns: 0,
@@ -355,7 +355,7 @@ fn replay_pmus_with_terms(pmus_terms_json: &[u8]) -> VenueReport {
         .collect();
     assert_eq!(pages.len(), 71, "expected all 71 PMUS activity pages");
 
-    let mut view = View::new();
+    let mut view = view::Folded::default();
     load_venue_terms_into(&mut view, pmus_terms_json);
     let mut cut: u64 = 1;
 
@@ -730,7 +730,7 @@ fn replay_kalshi_with_terms(kalshi_terms_json: &[u8]) -> VenueReport {
     // 1. Load venue terms + 100% REAL Kalshi venue captures (`catalog_series`, `catalog_events`,
     //    `catalog_markets`) + real live `rest_market_binary_strike.json` fixture into `View`.
     //    Zero test-synthesized `price_ranges`!
-    let mut view = View::new();
+    let mut view = view::Folded::default();
     load_venue_terms_into(&mut view, kalshi_terms_json);
     let mut cut: u64 = 1;
     for (channel, fname) in [
@@ -1075,7 +1075,7 @@ fn replay_coinbase_with_terms(coinbase_terms_json: &[u8]) -> VenueReport {
     )
     .expect("parse coinbase tx summary");
 
-    let mut view = View::new();
+    let mut view = view::Folded::default();
     load_venue_terms_into(&mut view, coinbase_terms_json);
     let mut cut: u64 = 1;
     for ev in codec::declared_frame("coinbase", 
@@ -1290,7 +1290,7 @@ fn replay_ibkr_with_terms(ibkr_terms_bytes: &[u8]) -> VenueReport {
     let codec::ibkr::TwsMessage::OpenOrder(oo) = msg else {
         panic!("expected OpenOrder in tws_v228_open_order_whatif.json");
     };
-    let mut view = View::new();
+    let mut view = view::Folded::default();
     load_venue_terms_into(&mut view, ibkr_terms_bytes);
     for (cut, ev) in (1u64..).zip(
         codec::declared_frame("ibkr", "tws/v228", "DUR416015", 0, &raw).expect("fold ibkr whatIf"),
@@ -1490,7 +1490,7 @@ fn real_recorded_fills_exact_fee_equality_and_live_gate_replay() {
     );
 
     // Zero-fallback acquisition-gap control: unseen ticker & real tapered_deci_cent sub-cent tick.
-    let mut check_view = View::new();
+    let mut check_view = view::Folded::default();
     load_venue_terms_into(&mut check_view, &kalshi_bytes);
     let live_kx: Value = serde_json::from_slice(
         &fs::read(evidence().join("fixtures/kalshi/catalog/rest_market_binary_strike.json"))
@@ -1649,8 +1649,8 @@ fn gate_endpoint_and_contract_term_mutations_break_and_recover() {
 
     // 5. Coinbase `2026-12-10` post-stablepair gate tests: `taker_fee_account_tier`,
     //    `contract_spec_spot`, `contract_spec_future` (`short_unbounded`)!
-    let make_cb_view = |terms_bytes: &[u8]| -> View {
-        let mut v = View::new();
+    let make_cb_view = |terms_bytes: &[u8]| -> view::Folded {
+        let mut v = view::Folded::default();
         load_venue_terms_into(&mut v, terms_bytes);
         let mut cut = 1u64;
         for ev in codec::declared_frame("coinbase", 

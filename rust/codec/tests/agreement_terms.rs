@@ -23,8 +23,8 @@ fn stamp() -> Stamp {
     }
 }
 
-fn terms_view() -> View {
-    let mut view = View::new();
+fn terms_view() -> view::Folded {
+    let mut view = view::Folded::default();
     for event in
         codec::terms::decode_venue_terms(include_bytes!("../../../rows/sources/polymarket-us.json"))
             .expect("source declarations")
@@ -34,7 +34,7 @@ fn terms_view() -> View {
     view
 }
 
-fn record(view: &mut View, cut: u64, channel: &str, payload: &Value) -> Vec<Event> {
+fn record(view: &mut view::Folded, cut: u64, channel: &str, payload: &Value) -> Vec<Event> {
     let events = codec::declared_frame(
         "polymarket-us",
         channel,

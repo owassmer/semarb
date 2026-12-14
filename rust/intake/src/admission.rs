@@ -83,24 +83,24 @@ pub struct Certificate {
 }
 
 pub fn verify(
-    view: &View,
+    folded: &view::Folded,
     key: &DecisionKey,
     manifest: &Manifest,
     certificate: &Value,
     leg: usize,
 ) -> Result<(), String> {
-    current(view, Some(key), manifest, certificate, leg, None)
+    current(folded, Some(key), manifest, certificate, leg, None)
 }
 
 pub fn verify_after(
-    view: &View,
+    folded: &view::Folded,
     key: &DecisionKey,
     manifest: &Manifest,
     certificate: &Value,
     leg: usize,
     wal_seq: u64,
 ) -> Result<(), String> {
-    current(view, Some(key), manifest, certificate, leg, Some(wal_seq))
+    current(folded, Some(key), manifest, certificate, leg, Some(wal_seq))
 }
 
 fn prior(m: &Mag, cut: u64) -> bool {
@@ -119,18 +119,19 @@ fn production(view: &View, ledger: &view::AccountLedger) -> Result<(), String> {
 
 /// The producer checks exactly the candidate roster, before it has a physical
 /// receipt. This never manufactures a DecisionKey or grants wire authority.
-pub fn check_choice(view: &View, m: &Manifest, certificate: &Value) -> Result<(), String> {
-    current(view, None, m, certificate, 0, None)
+pub fn check_choice(folded: &view::Folded, m: &Manifest, certificate: &Value) -> Result<(), String> {
+    current(folded, None, m, certificate, 0, None)
 }
 
 fn current(
-    view: &View,
+    folded: &view::Folded,
     receipt: Option<&DecisionKey>,
     m: &Manifest,
     certificate: &Value,
     leg: usize,
     wal: Option<u64>,
 ) -> Result<(), String> {
+    let view = &folded.view;
     let cut = match receipt {
         Some(k) if k.cut <= k.seq && k.seq < view.cut_u64() => {
             if view.decision_receipt() != Some((k.seq, k.cut)) {
@@ -178,7 +179,7 @@ fn current(
         .ok_or("roster names no unit")?;
     let asset = &exact::name::Asset::of(exact::name::Scoped::of(b"asset", unit.as_bytes()));
     native(
-        view,
+        folded,
         m,
         Market {
             asset,
@@ -208,7 +209,8 @@ pub struct Market<'a> {
 }
 
 /// Gross principal and loss required for a fresh roster, before operator limits.
-pub fn requirements(view: &View, m: &Manifest, c: Market<'_>) -> Result<(Q, Q), String> {
+pub fn requirements(folded: &view::Folded, m: &Manifest, c: Market<'_>) -> Result<(Q, Q), String> {
+    let view = &folded.view;
     m.validate()?;
     let n = m.legs.len();
     if c.evidence_cut > view.cut_u64()
@@ -218,11 +220,11 @@ pub fn requirements(view: &View, m: &Manifest, c: Market<'_>) -> Result<(Q, Q), 
     {
         return Err("invalid native roster".into());
     }
-    native(view, m, c, None, 0, None, None)
+    native(folded, m, c, None, 0, None, None)
 }
 
 fn native(
-    view: &View,
+    folded: &view::Folded,
     m: &Manifest,
     c: Market<'_>,
     receipt: Option<&DecisionKey>,
@@ -230,6 +232,7 @@ fn native(
     wal: Option<u64>,
     approval: Option<(&Issue, [u8; 32])>,
 ) -> Result<(Q, Q), String> {
+    let view = &folded.view;
     let (cut, mut previous) = match receipt {
         Some(r) => (r.cut, r.seq),
         None => (view.cut_u64(), view.cut_u64()),
@@ -329,13 +332,13 @@ fn native(
         if v.get("cancellation").is_some() {
             continue;
         }
-        let wire = decode_order_wire(&entry.origin, &v["body"], view)?;
+        let wire = decode_order_wire(&entry.origin, &v["body"], folded)?;
         let listing = view
             .resolved_listing_by_code(&entry.origin, &wire.listing_code)
             .ok_or("missing listing")?;
         roster.push((entry.origin.clone(), listing.agreement));
     }
-    let inventory = (!roster.is_empty()).then(||view::liquidity::LiquidityInventory::for_orders(view, &at, roster));
+    let inventory = (!roster.is_empty()).then(||view::liquidity::LiquidityInventory::for_orders(folded, &at, roster));
     let mut cancellations = BTreeSet::new();
     let mut proposed = Vec::new();
     let mut pending = BTreeMap::<(&str, &str), Vec<Q>>::new();
@@ -371,11 +374,11 @@ fn native(
         if view.check_order_endpoint(o, method, target, &at) != EndpointDecision::AllowedSubmit {
             return Err("unavailable submit endpoint".into());
         }
-        let wire = decode_order_wire(o, &v["body"], view)?;
+        let wire = decode_order_wire(o, &v["body"], folded)?;
         let listing = view
             .resolved_listing_by_code(o, &wire.listing_code)
             .ok_or("missing listing")?;
-        let source = view
+        let source = folded
             .execution_book(o, &listing.agreement, &at)
             .ok_or("missing active book")?;
         if c.books[i] >= c.evidence_cut
@@ -450,7 +453,7 @@ fn native(
         let loss = amount(v, "worst_loss")?;
         if let Some(law) = law {
             let ticket = &law.tickets[i];
-            if ticket.canonical_listing != scoped_key(source.authority.listing.id())
+            if ticket.canonical_listing != scoped_key(source.canonical.id())
                 || ticket.listing != scoped_key(listing.agreement.id())
                 || ticket.buy != (wire.side == Side::Buy)
                 || number(&ticket.quantity)? != qty || number(&ticket.limit)? != limit_price {
@@ -483,7 +486,7 @@ fn native(
         }
         let (physical_side, physical_limit) = source.canonical(wire.side, &limit_price);
         let buy = physical_side == Side::Buy;
-        let side_key = (o, scoped_key(source.authority.listing.id()), buy);
+        let side_key = (o, scoped_key(source.canonical.id()), buy);
         if targets
             .insert(side_key.clone(), physical_limit.clone())
             .is_some()
@@ -567,7 +570,7 @@ fn native(
             return Err("underfunded wire".into());
         }
         let depth=inventory.as_ref().ok_or("missing submission inventory")?;
-        let (uses, claim) = crate::liquidity::project(view, depth, o, &v["body"])?;
+        let (uses, claim) = crate::liquidity::project(folded, depth, o, &v["body"])?;
         if claim.evidence_seqs.iter().any(|s| s.0 >= cut) {
             return Err("changed mirrored resource".into());
         }

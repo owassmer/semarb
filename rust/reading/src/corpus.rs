@@ -810,7 +810,7 @@ mod retained_blob_tests {
         let digest = view::source::sha256_digest(bytes);
         let length = u64::try_from(bytes.len()).expect("publisher document length");
         for declared_length in [length, length + 1] {
-            let mut view = View::new();
+            let mut view = view::Folded::default();
             view.apply(
                 0,
                 Stamp {

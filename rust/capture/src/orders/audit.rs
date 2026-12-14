@@ -234,7 +234,8 @@ impl Auditor {
             }
         }
         self.replay_to(reading.cut)?;
-        let view = self.fold.view();
+        let folded = self.fold.folded();
+        let view = &folded.view;
         if view.cut_u64() != reading.cut {
             return Err(format!(
                 "the replay is at cut {}, not {}",
@@ -276,7 +277,7 @@ impl Auditor {
                 .into_iter()
                 .collect(),
         };
-        let verdict = match (admit(view, &request, &local), self.undecoded.of(origin)) {
+        let verdict = match (admit(folded, &request, &local), self.undecoded.of(origin)) {
             (Err(refusal), _) => Verdict::Contradicted(refusal.reason),
             // A new order is not admitted on a state that lacks one of its origin's receipts.
             (Ok(admitted), Some(refused)) if !admitted.cancel => Verdict::Contradicted(format!(

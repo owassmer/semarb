@@ -306,7 +306,7 @@ fn live_ibkr_paper_readonly_and_whatif_verification() {
                             });
                             let now_utc = utc_from_wall_ns(clock::now().wall_ns);
                             let (bound_debit, _) = recompute_wire_order_bounds_at(
-                                Some(fold.view()),
+                                Some(fold.folded()),
                                 "ibkr",
                                 &acct,
                                 "TWS",
@@ -915,11 +915,11 @@ fn live_ibkr_paper_generic_manifest_capture_and_replay_equivalence() {
     assert_eq!(total_a, total_b);
     assert_eq!(errs_b, 0);
 
-    let va = fold_a.view();
-    let vb = fold_b.view();
+    let va = fold_a.folded();
+    let vb = fold_b.folded();
     assert_eq!(va.listings().len(), vb.listings().len());
-    assert_eq!(va.books().len(), vb.books().len());
-    assert_eq!(va.top_quotes().len(), vb.top_quotes().len());
+    assert_eq!(va.market.book_count(), vb.market.book_count());
+    assert_eq!(va.market.top_count(), vb.market.top_count());
     assert_eq!(va.accounts().len(), vb.accounts().len());
     assert_eq!(va.positions().len(), vb.positions().len());
 
@@ -974,10 +974,10 @@ fn live_ibkr_paper_generic_manifest_capture_and_replay_equivalence() {
          venue_terms={} clock_uncertainty_ns={:?}",
         va.accounts().len(),
         va.listings().len(),
-        va.books().len(),
-        va.top_quotes().len(),
+        va.market.book_count(),
+        va.market.top_count(),
         va.positions().len(),
-        va.open_rfqs().len(),
+        va.market.open_rfqs().len(),
         va.venue_terms().len(),
         va.clock_uncertainty_ns(),
     );
@@ -992,10 +992,11 @@ fn live_ibkr_paper_generic_manifest_capture_and_replay_equivalence() {
             l.params.len()
         );
     }
-    for ((o, k), b) in va.books().iter().take(10) {
+    for (cell, b) in va.market.cells().iter().filter_map(|c| c.book.as_ref().map(|b| (c, b))).take(10) {
         println!(
-            "  BOOK: {o}/{} bids={} asks={}",
-            String::from_utf8_lossy(&k.1),
+            "  BOOK: {}/{} bids={} asks={}",
+            cell.origin,
+            String::from_utf8_lossy(cell.listing.id().code()),
             b.bids.len(),
             b.asks.len()
         );

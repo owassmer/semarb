@@ -10,7 +10,7 @@ fn payload(path: &str) -> Value {
     frame["payload"].take()
 }
 
-fn ingest(view: &mut View, origin: &str, channel: &str, bytes: &[u8]) {
+fn ingest(view: &mut view::Folded, origin: &str, channel: &str, bytes: &[u8]) {
     let cut = view.cut_u64();
     let stamp = Stamp {
         wall_ns: 1_796_592_000_000_000_000,
@@ -21,7 +21,7 @@ fn ingest(view: &mut View, origin: &str, channel: &str, bytes: &[u8]) {
     }
 }
 
-fn publish(view: &mut View, origin: &str) {
+fn publish(view: &mut view::Folded, origin: &str) {
     let dir = codec::terms::locate_sources_dir().unwrap();
     let bundle = codec::provenance::load_scoped_bundle(&dir, |_| false).unwrap();
     for f in bundle.frames {
@@ -55,7 +55,7 @@ fn assert_resolution(listing: &Listing, expected: Option<&str>) {
 fn issued_clock_and_shared_fixing_require_the_current_product_schedule() {
     // alphard_ibkr_union 90169, unmodified ContractData including session hours.
     let raw = include_bytes!("../../../rows/evidence/fixtures/ibkr/cfbtc-contract.pb");
-    let mut view = View::new();
+    let mut view = view::Folded::default();
     ingest(&mut view, "ibkr", "tws/v228", raw);
     let original = view.resolved_listings().next().unwrap();
     let listing = |v: &View| v.listing(&original.agreement).unwrap();
@@ -112,7 +112,7 @@ fn issued_clock_and_shared_fixing_require_the_current_product_schedule() {
         .iter()
         .any(|v| v.source.id().code() == b"forecastex_cfbtc"));
 
-    let amend = |v: &mut View, time: &[u8; 5]| {
+    let amend = |v: &mut view::Folded, time: &[u8; 5]| {
         let mut bytes = *raw;
         let index = bytes.windows(5).position(|w| w == b"12 AM").unwrap();
         bytes[index..index + 5].copy_from_slice(time);
@@ -169,7 +169,7 @@ fn independent_close_disagreement_prevents_execution_and_fixing_join() {
     use exact::name::{Quantity, Scoped};
     use exact::schema::Param;
     let raw = include_bytes!("../../../rows/evidence/fixtures/ibkr/cfbtc-contract.pb");
-    let mut view = View::new();
+    let mut view = view::Folded::default();
     ingest(&mut view, "ibkr", "tws/v228", raw);
     publish(&mut view, "ibkr");
     let listing = view.resolved_listings().next().unwrap();
@@ -211,7 +211,7 @@ fn independent_close_disagreement_prevents_execution_and_fixing_join() {
 
 #[test]
 fn asset_trading_ends_at_the_window_only_with_current_issuer_evidence() {
-    let mut view = View::new();
+    let mut view = view::Folded::default();
     let catalog = payload("polymarket-us/catalog/rest_events_price_range.json");
     ingest(
         &mut view,
@@ -245,7 +245,7 @@ fn asset_trading_ends_at_the_window_only_with_current_issuer_evidence() {
 
 #[test]
 fn ordinary_expiration_and_earlier_actual_closure_are_both_retained() {
-    let mut view = View::new();
+    let mut view = view::Folded::default();
     publish(&mut view, "polymarket-us");
     let mut catalog = payload("polymarket-us/catalog/rest_markets_list.json");
     catalog["markets"].as_array_mut().unwrap().truncate(1);
@@ -271,7 +271,7 @@ fn ordinary_expiration_and_earlier_actual_closure_are_both_retained() {
 /// for the recorded market stating its market_type, as GET /markets states it.
 #[test]
 fn lifecycle_declaration_supplies_the_same_economic_inputs_as_the_catalogue() {
-    let mut view = View::new();
+    let mut view = view::Folded::default();
     publish(&mut view, "kalshi");
     let mut ticker = String::new();
     for file in ["lifecycle_event_lifecycle", "lifecycle_created"] {
@@ -333,7 +333,7 @@ fn lifecycle_declaration_supplies_the_same_economic_inputs_as_the_catalogue() {
 
 #[test]
 fn product_session_is_distinct_from_expiry_and_spot_uses_its_own_quote_grid() {
-    let mut view = View::new();
+    let mut view = view::Folded::default();
     publish(&mut view, "coinbase");
     let future = payload("coinbase/rest_product_cde_future.json");
     ingest(
@@ -406,7 +406,7 @@ fn futures_order_bounds_count_contracts_and_price_their_underlying_units() {
     let products = include_bytes!(
         "../../../rows/evidence/sources/0d01c7258d9488bb038e88ec2e5fa33787e2275f024509fd6212117b578a0ae2.json"
     );
-    let mut view = View::new();
+    let mut view = view::Folded::default();
     publish(&mut view, "coinbase");
     ingest(&mut view, "coinbase", "rest/products", products);
     let summary = payload("coinbase/account/rest_transaction_summary.json");
@@ -468,7 +468,7 @@ fn futures_order_bounds_count_contracts_and_price_their_underlying_units() {
 
 #[test]
 fn order_size_bounds_and_modes_follow_product_updates_in_their_native_units() {
-    let mut view = View::new();
+    let mut view = view::Folded::default();
     for file in ["rest_product_spot", "rest_product_cde_future"] {
         let product = payload(&format!("coinbase/{file}.json"));
         let bytes = serde_json::to_vec(&product).unwrap();
@@ -589,7 +589,7 @@ fn a_kalshi_strike_type_declares_the_markets_program() {
         ("less_or_equal", "cap_strike", ["1", "1", "0"]),
     ];
     for (strike_type, field, paid) in cases {
-        let mut view = View::new();
+        let mut view = view::Folded::default();
         publish(&mut view, "kalshi");
         ingest(&mut view, "kalshi", "rest/markets", &serde_json::to_vec(&market(strike_type, field)).unwrap());
         let listing = view.resolved_listings().next().unwrap();
@@ -603,7 +603,7 @@ fn a_kalshi_strike_type_declares_the_markets_program() {
         assert!(award.upper == Some(exact::num::Q::one()));
     }
     for strike_type in ["between", "custom", "structured"] {
-        let mut view = View::new();
+        let mut view = view::Folded::default();
         publish(&mut view, "kalshi");
         ingest(&mut view, "kalshi", "rest/markets", &serde_json::to_vec(&market(strike_type, "floor_strike")).unwrap());
         let listing = view.resolved_listings().next().unwrap();

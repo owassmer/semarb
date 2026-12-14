@@ -52,8 +52,8 @@ fn mirror_identity_requires_the_declared_source_namespace() {
     assert!(codec::liquidity::mirror_term_identity(&term).is_err());
 }
 
-fn declared_view() -> View {
-    let mut view = View::new();
+fn declared_view() -> view::Folded {
+    let mut view = view::Folded::default();
     view.apply(
         0,
         stamp(),

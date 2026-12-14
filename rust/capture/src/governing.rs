@@ -1863,7 +1863,7 @@ mod tests {
             }],
             legs: Vec::new(),
         };
-        fold.view_mut().apply(
+        fold.folded_mut().apply(
             0,
             Stamp {
                 wall_ns: 1,
@@ -1956,7 +1956,7 @@ mod tests {
 
         let assert_unavailable_replay =
             |mut replay: Fold, expected_failure_cuts: &[u64], retained_revisions: usize| {
-                replay.view_mut().apply(
+                replay.folded_mut().apply(
                     0,
                     Stamp {
                         wall_ns: 1,

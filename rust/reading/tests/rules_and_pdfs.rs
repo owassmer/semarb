@@ -17,7 +17,7 @@ use reading::corpus::{Corpus, Document, Reference, ReferenceKind, Rulebook};
 use reading::source_text::SourceText;
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
-use view::{Event, Stamp, View};
+use view::{Event, Stamp};
 
 fn stamp(ns: u64) -> Stamp {
     Stamp {
@@ -146,7 +146,7 @@ fn invalid_later_page_does_not_publish_the_successful_prefix() {
 
 #[test]
 fn kalshi_market_event_series_pdf_chain_and_governs_push_closure_hold() {
-    let mut view = View::new();
+    let mut view = view::Folded::default();
     let pdf_url = "https://kalshi-public-docs.s3.amazonaws.com/contract_terms/KXCPI.pdf";
 
     // 1. Series declares governing PDF URL
@@ -342,7 +342,7 @@ fn kalshi_market_event_series_pdf_chain_and_governs_push_closure_hold() {
 
 #[test]
 fn corpus_from_view_with_loader_verifies_blob_digests_and_rejects_tampering() {
-    let mut view = View::new();
+    let mut view = view::Folded::default();
     let pdf_src = Source::of(Scoped::of(b"url", b"https://kalshi.com/rules/kxcpi.pdf"));
     let real_bytes = b"Kalshi CPI Official Rulebook Canonical PDF Bytes".to_vec();
     let digest_arr: [u8; 32] = Sha256::digest(&real_bytes)

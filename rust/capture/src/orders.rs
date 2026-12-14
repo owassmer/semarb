@@ -236,18 +236,18 @@ fn read_json_q(val: &Value) -> Option<Q> {
 /// Convenience wrapper evaluating [`recompute_wire_order_bounds_at`] at `view.current_utc()`
 /// (or the host UTC clock if the view has no non-zero stamp yet).
 pub fn recompute_wire_order_bounds_with_view(
-    view: Option<&View>,
+    folded: Option<&view::Folded>,
     origin: &str,
     account: &str,
     method: &str,
     target: &str,
     body: Option<&Value>,
 ) -> Result<(Q, Q), &'static str> {
-    let at = match view.and_then(View::current_utc) {
+    let at = match folded.and_then(|f| f.view.current_utc()) {
         Some(ts) => ts,
         None => utc_from_wall_ns(clock::now().wall_ns),
     };
-    recompute_wire_order_bounds_at(view, origin, account, method, target, body, &at)
+    recompute_wire_order_bounds_at(folded, origin, account, method, target, body, &at)
 }
 
 /// Persistent length-prefixed TCP protobuf session for `OrderTransport::TwsProto` origins.
@@ -677,7 +677,8 @@ pub fn serve_order_boundary(
     // The origins the standing word acts on, each with the order endpoint its venue declares
     // now, read once the fold holds everything sequenced before this thread started.
     let now = utc_from_wall_ns(clock::now().wall_ns);
-    let acting = ledger.now(move |view| {
+    let acting = ledger.now(move |folded| {
+        let view = &folded.view;
         view.word()
             .into_iter()
             .flat_map(|w| w.acting.iter())
@@ -1028,7 +1029,8 @@ fn destination(
 /// declared worst debit and loss exactly what those terms price the body at. Nothing in it is
 /// the requester's: a request names an order, and the venue's terms in the world state say
 /// what that order is on the wire and what it can cost.
-pub fn wire_request(view: &View, request: &OrderRequest, local: &Local) -> Result<Value, Refusal> {
+pub fn wire_request(folded: &view::Folded, request: &OrderRequest, local: &Local) -> Result<Value, Refusal> {
+    let view = &folded.view;
     let at = utc_from_wall_ns(local.wall_ns);
     let origin = request.origin.as_str();
     let (_, _, account) = destination(view, origin, request.account.as_deref(), local, &at)?;
@@ -1080,7 +1082,7 @@ pub fn wire_request(view: &View, request: &OrderRequest, local: &Local) -> Resul
             };
             let unpriced = written(&order)?;
             let (debit, loss) = recompute_wire_order_bounds_at(
-                Some(view),
+                Some(folded),
                 origin,
                 &account,
                 unpriced["method"].as_str().ok_or_else(|| refused("missing_method".to_owned()))?,
@@ -1186,7 +1188,8 @@ impl Asked {
 /// is not already reserved, the deadline has not passed, and the destination is a host the
 /// venue declares as production. It reads `view` and `local` and nothing else, so the same
 /// request at the same cut is admitted or refused the same way wherever it is run.
-pub fn admit(view: &View, req: &Value, local: &Local) -> Result<Admitted, Refusal> {
+pub fn admit(folded: &view::Folded, req: &Value, local: &Local) -> Result<Admitted, Refusal> {
+    let view = &folded.view;
     let Some(client_order_id) = req["client_order_id"].as_str().filter(|s| !s.is_empty()) else {
         return Err(Refusal::reply("missing_client_order_id"));
     };
@@ -1280,7 +1283,7 @@ pub fn admit(view: &View, req: &Value, local: &Local) -> Result<Admitted, Refusa
     // through `#![no_std]` `exact::funding` / `exact::fees` — refuse any caller whose declared
     // bound understates the actual wire payload!
     let (body_debit, body_loss) = match recompute_wire_order_bounds_at(
-        Some(view),
+        Some(folded),
         origin,
         account,
         method,
@@ -1371,7 +1374,7 @@ pub fn admit(view: &View, req: &Value, local: &Local) -> Result<Admitted, Refusa
 
     if let Some(raw_body) = req.get("body") {
         if !is_cancel {
-            if let Ok(wire) = decode_order_wire(origin, raw_body, view) {
+            if let Ok(wire) = decode_order_wire(origin, raw_body, folded) {
                 if !view.check_shard_funded(
                     origin,
                     account,
@@ -1389,7 +1392,7 @@ pub fn admit(view: &View, req: &Value, local: &Local) -> Result<Admitted, Refusa
     // leaves. A cancel always goes.
     if !is_cancel {
         if let Some(body) = req.get("body") {
-            let wire = decode_order_wire(origin, body, view)
+            let wire = decode_order_wire(origin, body, folded)
                 .map_err(|reason| Refusal::recorded(account, reason))?;
             let listing = view
                 .resolved_listing_by_code(origin, &wire.listing_code)
@@ -1407,7 +1410,7 @@ pub fn admit(view: &View, req: &Value, local: &Local) -> Result<Admitted, Refusa
         let Some(body) = req.get("body") else {
             return Err(Refusal::recorded(account, "missing_order_body"));
         };
-        match crate::liquidity::admit_wire_liquidity(view, origin, body, &now_utc) {
+        match crate::liquidity::admit_wire_liquidity(folded, origin, body, &now_utc) {
             Ok(admission) => Some(admission),
             Err(reason) => {
                 return Err(Refusal::recorded(account, &reason));
@@ -1510,13 +1513,13 @@ fn handle_order(
     };
     let admission = {
         let local = local.clone();
-        ledger.now(move |view| {
+        ledger.now(move |folded| {
             let wire = match asked {
-                Asked::Request(request) => wire_request(view, &request, &local)?,
+                Asked::Request(request) => wire_request(folded, &request, &local)?,
                 #[cfg(test)]
                 Asked::Wire(wire) => wire,
             };
-            let admitted = admit(view, &wire, &local)?;
+            let admitted = admit(folded, &wire, &local)?;
             Ok((wire, admitted))
         })
     };
@@ -2276,8 +2279,8 @@ mod tests {
     #[test]
     fn a_listing_its_venue_last_called_halted_closed_or_finalized_takes_no_new_order() {
         let listing = exact::name::Agreement::of(Scoped::of(b"kalshi market", b"KXLIFE"));
-        let mut view = View::new();
-        let say = |view: &mut View, seq: u64, origin: &str, kind: view::LifecycleKind| {
+        let mut view = view::Folded::default();
+        let say = |view: &mut view::Folded, seq: u64, origin: &str, kind: view::LifecycleKind| {
             view.apply(
                 seq,
                 view::Stamp {
@@ -2521,7 +2524,7 @@ mod tests {
 
     #[test]
     fn kalshi_rfq_quote_bounds_handle_target_cost_leverage_and_non_integer_lots() {
-        let mut view = View::new();
+        let mut view = view::Folded::default();
         let st = Stamp {
             wall_ns: 1_797_060_000_000_000_000,
             monotonic_ns: 1,

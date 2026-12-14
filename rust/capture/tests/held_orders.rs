@@ -48,7 +48,7 @@ fn an_order_the_venue_states_open_at_the_tape_start_is_held_and_its_cancel_admit
         }
     }
     let key = held.expect("the venue's open order is held as a reserve");
-    let view = fold.view();
+    let view = fold.folded();
     let reserve = &view.open_reserves()[&key];
     // One contract bought at 0.01: the gate's bound is its principal and fee, nothing less.
     assert!(reserve.worst_debit.is_positive());

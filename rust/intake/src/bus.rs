@@ -28,7 +28,7 @@ use tape::sha256::Sha256;
 use tape::shm::{Next, RingReader, RingWriter};
 use view::encoding::{decode_all, field, variant_field, Encoded, Form, Input, Malformed};
 use view::release::Bulletin;
-use view::{Event, Op, Transition, View};
+use view::{Event, Folded, Op, Transition, View};
 
 use crate::book_lane::Prepared;
 use crate::fold::{apply_recorded, Fold, FoldOutcome, LatencyRow, Route};
@@ -740,6 +740,11 @@ impl Publisher {
         self.fold.view()
     }
 
+    /// The publisher's ledger view and market.
+    pub fn folded(&self) -> &Folded {
+        self.fold.folded()
+    }
+
     /// One past the last receipt folded: the state holds every receipt before this one.
     pub fn taken(&self) -> u64 {
         self.taken
@@ -975,23 +980,33 @@ pub enum Diverged {
 
 /// A world state held by applying steps.
 pub struct Replica {
-    view: View,
+    folded: Folded,
     blobs: Option<BlobStore>,
     /// One past the last step applied: the replica holds every step before this one.
     next: u64,
+    /// Whether this replica keeps the market. One that does not applies each step's ledger half
+    /// and passes over its market ops, and its market stays empty.
+    market: bool,
 }
 
 impl Replica {
     /// An empty world state, as the publisher's fold began. `blobs` is the store the publisher
     /// reads governing bodies from; a step carries such a body as its header and digest.
     pub fn new(blobs: Option<BlobStore>) -> Replica {
-        Replica::of(View::new(), blobs, 0)
+        Replica::of(Folded::default(), blobs, 0)
     }
 
     /// A world state someone else built that holds every step before `next`, to be continued by
     /// the steps from `next` on.
-    pub fn of(view: View, blobs: Option<BlobStore>, next: u64) -> Replica {
-        Replica { view, blobs, next }
+    pub fn of(folded: Folded, blobs: Option<BlobStore>, next: u64) -> Replica {
+        Replica { folded, blobs, next, market: true }
+    }
+
+    /// A ledger someone else built that holds every step before `next`, continued by the ledger
+    /// half of the steps from `next` on, with no market kept. A checkpoint is the ledger's, so
+    /// this is what its follower holds: no second copy of the books.
+    pub fn ledger(view: View, blobs: Option<BlobStore>, next: u64) -> Replica {
+        Replica { folded: Folded { view, market: view::Market::default() }, blobs, next, market: false }
     }
 
     /// The first step this replica does not hold.
@@ -1000,14 +1015,23 @@ impl Replica {
     }
 
     pub fn view(&self) -> &View {
-        &self.view
+        &self.folded.view
+    }
+
+    /// The ledger view and the market this replica holds.
+    pub fn folded(&self) -> &Folded {
+        &self.folded
+    }
+
+    pub fn market(&self) -> &view::Market {
+        &self.folded.market
     }
 
     /// Apply the next step. What the publisher's fold returned for the receipt comes back, so a
     /// consumer written against a fold reads the same thing from a replica.
     /// The world state this replica holds.
-    pub fn into_view(self) -> View {
-        self.view
+    pub fn into_folded(self) -> Folded {
+        self.folded
     }
 
     pub fn apply(&mut self, step: &Step) -> Result<FoldOutcome, Diverged> {
@@ -1023,7 +1047,7 @@ impl Replica {
         let mut events = Vec::new();
         let mut observations = Vec::new();
         for op in ops {
-            if let Err(reason) = apply_recorded(&mut self.view, *cut, *stamp, op, self.blobs.as_ref()) {
+            if let Err(reason) = apply_recorded(&mut self.folded, *cut, *stamp, op, self.blobs.as_ref(), self.market) {
                 return Err(Diverged::Source { cut: *cut, reason });
             }
             match op {
@@ -1149,6 +1173,11 @@ impl Follower {
 
     pub fn view(&self) -> &View {
         self.replica.view()
+    }
+
+    /// The ledger view and the market this follower holds.
+    pub fn folded(&self) -> &Folded {
+        self.replica.folded()
     }
 
     /// The run of the publisher this follower is attached to.
