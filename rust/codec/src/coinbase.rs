@@ -607,40 +607,45 @@ fn decode_fills(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>,
             // What the commission is a function of, for the fee formula and fold the declarations
             // name (coinbase.*_fee_account_tier at the account's stated tier rate,
             // coinbase.order_fee_fold per fill): the order, the fill's liquidity indicator, its
-            // base quantity and price. A fill whose indicator names neither side states no
-            // inputs; its commission then stands as the venue states it.
-            let role = match f.get("liquidity_indicator").and_then(Value::as_str) {
+            // base quantity and price. A fill whose indicator names neither side
+            // (UNKNOWN_LIQUIDITY_INDICATOR, or a value this reader does not know) states no
+            // role; the indicator it wrote is kept in the inputs' context, and every role the
+            // declarations admit is a candidate its stated commission decides among.
+            let indicator = f.get("liquidity_indicator").and_then(Value::as_str);
+            let role = match indicator {
                 Some("TAKER") => Some(view::TermRole::Taker),
                 Some("MAKER") => Some(view::TermRole::Maker),
                 Some(_) | None => None,
             };
-            if let Some(role) = role {
-                events.push(Event::AccountEvidence {
-                    origin: ORIGIN.to_owned(),
-                    account: fill_account.clone(),
-                    asset: quote_asset.clone(),
-                    fact: view::AccountFact::OrderFeeInputs(Box::new(view::OrderFeeInputs {
-                        occurrence_id: crate::accounting::identity(&[
-                            ORIGIN,
-                            &fill_account,
-                            "fill",
-                            trade_id,
-                        ]),
-                        record_id: trade_id.to_owned(),
-                        posting_id: format!("cb_fee:{trade_id}"),
-                        order_id: order_id.to_owned(),
-                        listing: listing(product_id),
-                        role,
-                        context: Vec::new(),
-                        quantity: base_qty.clone(),
-                        yes_price: price.clone(),
-                        outlay_price: price.clone(),
-                        cumulative_quantity: None,
-                        cumulative_fee: None,
-                        effective_at: effective_at.clone(),
-                    })),
-                });
-            }
+            let context = match (role, indicator) {
+                (None, Some(stated)) => vec![("liquidity_indicator".to_owned(), stated.to_owned())],
+                (Some(_), _) | (None, None) => Vec::new(),
+            };
+            events.push(Event::AccountEvidence {
+                origin: ORIGIN.to_owned(),
+                account: fill_account.clone(),
+                asset: quote_asset.clone(),
+                fact: view::AccountFact::OrderFeeInputs(Box::new(view::OrderFeeInputs {
+                    occurrence_id: crate::accounting::identity(&[
+                        ORIGIN,
+                        &fill_account,
+                        "fill",
+                        trade_id,
+                    ]),
+                    record_id: trade_id.to_owned(),
+                    posting_id: format!("cb_fee:{trade_id}"),
+                    order_id: order_id.to_owned(),
+                    listing: listing(product_id),
+                    role,
+                    context,
+                    quantity: base_qty.clone(),
+                    yes_price: price.clone(),
+                    outlay_price: price.clone(),
+                    cumulative_quantity: None,
+                    cumulative_fee: None,
+                    effective_at: effective_at.clone(),
+                })),
+            });
             events.push(Event::CashPosting {
                 origin: ORIGIN.to_owned(),
                 account: fill_account.clone(),

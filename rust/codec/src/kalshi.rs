@@ -852,12 +852,13 @@ fn fee_inputs(
     fill: &Value,
     effective_at: &Option<exact::instant::UtcInstant>,
 ) -> Result<Option<Event>, DecodeError> {
-    let (Some(is_taker), Some(yes_price)) = (
-        fill.get("is_taker").and_then(Value::as_bool),
-        fill.get("yes_price_dollars").filter(|value| !value.is_null()),
-    ) else {
+    let Some(yes_price) = fill.get("yes_price_dollars").filter(|value| !value.is_null()) else {
         return Ok(None);
     };
+    let role = fill
+        .get("is_taker")
+        .and_then(Value::as_bool)
+        .map(|taker| if taker { TermRole::Taker } else { TermRole::Maker });
     let yes_price = parse_q_value(ORIGIN, channel, "yes_price_dollars", yes_price)?;
     Ok(Some(Event::AccountEvidence {
         origin: ORIGIN.to_owned(),
@@ -869,7 +870,7 @@ fn fee_inputs(
             posting_id: format!("fill_f:{fill_id}"),
             order_id: order_id.to_owned(),
             listing: listing(ticker),
-            role: if is_taker { TermRole::Taker } else { TermRole::Maker },
+            role,
             context: Vec::new(),
             quantity: quantity.clone(),
             yes_price,

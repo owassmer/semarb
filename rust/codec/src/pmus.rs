@@ -433,7 +433,7 @@ fn decode_activities(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                             posting_id: format!("trade_f:{ex_id}"),
                             order_id: order_id.to_owned(),
                             listing: listing(slug),
-                            role: TermRole::Taker,
+                            role: Some(TermRole::Taker),
                             context,
                             quantity: qty.clone(),
                             // PMUS states one price per execution (trade.price), the one its

@@ -172,13 +172,20 @@ fn all_wallet_pages_and_fills_bind_the_account_snapshot() {
     );
     let commissions: Vec<_> = l.postings.iter().filter(|(_, p)| p.kind == "commission").collect();
     assert_eq!(commissions.len(), 2);
+    let mut roles = Vec::new();
     for (id, _) in &commissions {
         let inputs = &l.order_fee_inputs[*id];
-        assert!(matches!(inputs.role, view::TermRole::Taker));
         let fill = &l.fills[&inputs.record_id];
         assert!(fill.order_id == inputs.order_id);
         assert!(fill.qty == inputs.quantity && fill.price == inputs.outlay_price);
+        roles.push((inputs.record_id.clone(), inputs.role, inputs.context.clone()));
     }
+    roles.sort_by(|a, b| a.0.cmp(&b.0));
+    // The recorded fills state UNKNOWN_LIQUIDITY_INDICATOR for trade 6 and TAKER for trade 8:
+    // the first states no role and keeps the token it wrote; the second is the taker's.
+    assert!(matches!(&roles[0], (_, None, context)
+        if context == &vec![("liquidity_indicator".to_owned(), "UNKNOWN_LIQUIDITY_INDICATOR".to_owned())]));
+    assert!(matches!(&roles[1], (_, Some(view::TermRole::Taker), context) if context.is_empty()));
     assert_eq!(
         l.inception_completions[&l.active_inception_completion.unwrap()].attestation_cut,
         2

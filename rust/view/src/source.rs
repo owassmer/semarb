@@ -120,7 +120,10 @@ pub struct OrderFeeInputs {
     pub posting_id: String,
     pub order_id: String,
     pub listing: Agreement,
-    pub role: crate::TermRole,
+    /// Whether the fill took or made liquidity, as the venue states it; none where it states
+    /// neither (Coinbase's UNKNOWN_LIQUIDITY_INDICATOR), and then every role the declarations
+    /// admit is a candidate the stated fee decides among.
+    pub role: Option<crate::TermRole>,
     pub context: Vec<(String, String)>,
     pub quantity: Q,
     /// The price of the contract's YES side at the fill, which a quadratic fee formula reads.
@@ -993,7 +996,8 @@ impl crate::View {
             candidates.retain(|(score, _)| *score == max);
             (candidates.len() == 1).then(|| candidates[0].1)
         };
-        let formula = select(Some(inputs.role), |rule| {
+        let role = inputs.role.ok_or(RejectReason::PostingTermMissing)?;
+        let formula = select(Some(role), |rule| {
             matches!(rule, VenueTermRule::FeeFormula(_))
         })
         .ok_or(RejectReason::PostingTermMissing)?;

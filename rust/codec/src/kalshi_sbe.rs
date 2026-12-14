@@ -758,7 +758,7 @@ pub(crate) fn decode_delivery(
                     posting_id: format!("fill_f:{trade_id}"),
                     order_id: order_id.clone(),
                     listing: listing(ticker),
-                    role,
+                    role: Some(role),
                     context: Vec::new(),
                     quantity: qty.clone(),
                     yes_price,
