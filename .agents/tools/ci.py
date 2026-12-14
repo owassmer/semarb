@@ -429,12 +429,27 @@ def cmd_sync(repo: Path, name: str, ref: str | None, wip: bool) -> int:
     return 0
 
 
-def detect_submitter(repo: Path) -> str:
+def detect_submitter(repo: Path, ref: str | None = None) -> str:
+    """`<branch>@<worktree>`: the branch the submission is of. With no target that is the branch
+    checked out; with a target, the local branch the target names, and none ("detached") when it
+    names a commit. A branch's newer submission replaces its older, so a submission of one branch
+    must never be filed under the branch that happens to be checked out where it was made."""
     branch = "detached"
     try:
-        raw_branch = git_out(["rev-parse", "--abbrev-ref", "HEAD"], repo)
-        if raw_branch and raw_branch != "HEAD":
-            branch = raw_branch
+        if ref:
+            full = subprocess.run(
+                ["git", "rev-parse", "--verify", "-q", "--symbolic-full-name", ref],
+                cwd=repo,
+                capture_output=True,
+                text=True,
+                check=False,
+            ).stdout.strip()
+            if full.startswith("refs/heads/"):
+                branch = full[len("refs/heads/"):]
+        else:
+            raw_branch = git_out(["rev-parse", "--abbrev-ref", "HEAD"], repo)
+            if raw_branch and raw_branch != "HEAD":
+                branch = raw_branch
     except RuntimeError:
         pass
     raw = f"{branch}@{repo.name}"
@@ -573,7 +588,7 @@ def main(argv: list[str] | None = None) -> int:
             prio = 1
         else:
             prio = 2
-    submitter = detect_submitter(repo)
+    submitter = detect_submitter(repo, ref_arg)
     force_flag = (
         (" --force" if args.force else "")
         + (" --all-lanes" if args.all_lanes else "")

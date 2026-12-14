@@ -1159,3 +1159,23 @@ def test_lake_build_dir_seeds_from_an_idle_build_and_keeps_one_lake_is_writing(t
     (work / "lean" / "Exact" / "Funs.lean").write_text("a third model\n", encoding="utf-8")
     runner.select_lake_build_dir(work, builds, kept=1)
     assert not busy.exists() and not (builds / f"{busy.name}.lock").exists()
+
+
+def test_a_submission_is_filed_under_the_branch_it_submits_not_the_one_checked_out(tmp_path: Path) -> None:
+    ci = _load("ci")
+    repo = tmp_path / "semarb-liesma"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "work/liesma")
+    first = _commit(repo, "a.txt", "a\n")
+    _git(repo, "branch", "work/brachium-decide")
+    _git(repo, "branch", "work/alkaid-memory", first)
+    # Submitting HEAD: the branch checked out.
+    assert ci.detect_submitter(repo) == "work/liesma@semarb-liesma"
+    # Submitting other branches from this worktree: each under its own, so neither replaces the other.
+    assert ci.detect_submitter(repo, "work/brachium-decide") == "work/brachium-decide@semarb-liesma"
+    assert ci.detect_submitter(repo, "work/alkaid-memory") == "work/alkaid-memory@semarb-liesma"
+    # Submitting a commit: no branch, so it replaces nothing and nothing replaces it.
+    assert ci.detect_submitter(repo, first) == "detached@semarb-liesma"
+    assert ci.detect_submitter(repo, first[:12]) == "detached@semarb-liesma"
+    runner = _load("ci_runner")
+    assert runner.branch_of({"submitted_by": ci.detect_submitter(repo, first)}) == ""
