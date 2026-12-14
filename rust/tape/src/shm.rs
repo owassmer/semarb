@@ -14,6 +14,8 @@
 //! read their meaning.
 #![allow(unsafe_code)]
 
+pub mod cells;
+
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::fs::OpenOptionsExt;
