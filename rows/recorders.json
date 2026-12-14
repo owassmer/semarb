@@ -1800,6 +1800,7 @@
     },
     {
       "binary_sha256": "81448dff48561d3ede676858e5c67de173c408d435d9249e393cac4ee277e129",
+      "declarations_before": "46ce4c2b",
       "readers": {
         "capture": {
           "history/request": "capture.history_request",
@@ -1938,7 +1939,7 @@
           "http/governing_root": "governing.root_summary"
         }
       },
-      "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): operating_20261213T0105Z runs began at seq 140597, 3940268, 54443235, 65471610, 255853118, 261497545, 267215765, 269869779, 272314706, 273122710. 5019956 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too."
+      "witness": "recorder census of the permanent ledger (rust/intake/examples/recorder_census.rs): operating_20261213T0105Z runs began at seq 140597, 3940268, 54443235, 65471610, 255853118, 261497545, 267215765, 269869779, 272314706, 273122710. 5019956 frames, each bound by a grammar below; the channels of each run's recorded feed manifests are bound by them too. Its declarations are written before 46ce4c2b: each of the ten runs records IBKR's declaration with measured awards, which this build refuses as an invalid measured award (recorder_census declarations, 2026-12-14), and rows/sources/ibkr.json states measured awards in one form only before 46ce4c2b, naming the series by reference (from 7bbc2338)."
     },
     {
       "binary_sha256": "8470dc415d7f0f878ce91cdb6fb2461406bad93fdcbbe0dd011717286a85cc99",

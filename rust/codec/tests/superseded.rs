@@ -103,6 +103,13 @@ fn the_recorders_rows_name_the_grammar_each_binary_wrote_its_declarations_in() {
         Codecs::declarations_as_of(&before_thresholds).expect("the rows parse"),
         change("b569f5ff")
     );
+    // The operating tape's recorder from seq 140,597, which no CI build matches.
+    let operating =
+        digest("81448dff48561d3ede676858e5c67de173c408d435d9249e393cac4ee277e129");
+    assert_eq!(
+        Codecs::declarations_as_of(&operating).expect("the rows parse"),
+        change("46ce4c2b")
+    );
     assert_eq!(
         Codecs::declarations_as_of(&[7u8; 32]).expect("the rows parse"),
         None
