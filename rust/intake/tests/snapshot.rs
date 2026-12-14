@@ -20,7 +20,8 @@ use intake::bus::Publisher;
 use intake::Fold;
 use view::encoding::{Encoded, Input};
 
-use common::{records, FIRST_RUN};
+use common::{excerpt, records, FIRST_RUN};
+use tape::record::Envelope;
 
 /// How far each resumed publisher folds before its state is compared whole.
 const WINDOW: usize = 300;
@@ -45,32 +46,23 @@ fn forget_decoder(snapshot: &[u8]) -> Vec<u8> {
     out
 }
 
-#[test]
-fn a_resumed_publisher_publishes_what_the_straight_one_does_on_the_recorded_operating_tape() {
-    let records = records();
-    let total = records.len();
-    // The cuts, by position: in the first run's TWS session after its declarations and terms,
-    // its last receipt before the second run began (a restart), inside its sweep of contract
-    // lists, and inside the second run.
-    let cuts = [700, FIRST_RUN - 1, FIRST_RUN + 250];
-    assert!(cuts.iter().all(|cut| cut + WINDOW < total));
-    let horizons: Vec<usize> = cuts.iter().map(|cut| cut + WINDOW).collect();
-
-    // The straight fold, as capture runs it: the session decodes each receipt on a stage of its
-    // own ahead of the fold, and a follower applies every published step. At each cut and
-    // horizon the snapshot is written as capture's follower writes it: its own view, and the
-    // fold's carried state with the stage's session as of the same receipt.
+/// The straight fold of `records`, as capture runs it: the session decodes each receipt on a
+/// stage of its own ahead of the fold, and a follower applies every published step. At each of
+/// `positions` the snapshot is written as capture's follower writes it: its own view, and the
+/// fold's carried state with the stage's session as of the same receipt. The chain after each
+/// receipt, and the snapshots by position.
+fn straight(records: &[Envelope], positions: &[usize]) -> (Vec<[u8; 32]>, std::collections::BTreeMap<usize, Vec<u8>>) {
     let mut staged = Publisher::new(Fold::new());
     let mut session = staged.take_session();
-    let mut follower = intake::bus::Replica::of(staged.folded().clone(), None, 0);
-    let mut chains = Vec::with_capacity(total);
+    let mut follower = intake::bus::Replica::of(staged.view().clone(), None, 0);
+    let mut chains = Vec::with_capacity(records.len());
     let mut at = std::collections::BTreeMap::new();
     for (position, env) in records.iter().enumerate() {
         let read = session.take(env, false, None);
         let published = staged.take_sessioned(env, read).expect("fold and publish");
         follower.apply(&published.step).expect("the follower applies the step");
         chains.push(published.chain);
-        if cuts.contains(&position) || horizons.contains(&position) {
+        if positions.contains(&position) {
             let mut stage = Vec::new();
             session.encode(&mut stage);
             let mut carried = Vec::new();
@@ -80,39 +72,41 @@ fn a_resumed_publisher_publishes_what_the_straight_one_does_on_the_recorded_oper
                 "a fold whose session a stage holds wrote its carried state without it"
             );
             staged.fold().carried_with(&stage, &mut carried).expect("the stage holds the session");
-            let written = intake::bus::snapshot_of(staged.taken(), &staged.chain(), follower.folded(), &carried);
+            let written = intake::bus::snapshot_of(staged.taken(), &staged.chain(), follower.view(), &carried);
             at.insert(position, written);
         }
     }
-    assert_eq!(
-        Fold::new().carried_with(&[], &mut Vec::new()),
-        Err(intake::SessionElsewhere::HeldByFold),
-        "a fold that holds its own session took another in its place"
-    );
-    let views: Vec<usize> = cuts.iter().map(|cut| at[cut].len()).collect();
-    assert!(views.iter().all(|&len| len > 1_000_000), "the state at the cuts is too small to say much: {views:?}");
+    (chains, at)
+}
 
-    let resume_window = |snapshot: &[u8], cut: usize| -> (Option<usize>, Vec<u8>) {
-        let mut resumed = Publisher::resume(snapshot, None).expect("the snapshot reads back");
-        for position in cut + 1..=cut + WINDOW {
-            if resumed.take(&records[position]).expect("fold and publish").chain != chains[position] {
-                return (Some(position), Vec::new());
-            }
+/// Resume from `snapshot` at position `cut` and fold the next `window` receipts: the first
+/// position whose chain differs from `chains`, or the resumed publisher's snapshot at the end.
+fn resume_window(records: &[Envelope], chains: &[[u8; 32]], snapshot: &[u8], cut: usize, window: usize) -> (Option<usize>, Vec<u8>) {
+    let mut resumed = Publisher::resume(snapshot, None).expect("the snapshot reads back");
+    for position in cut + 1..=cut + window {
+        if resumed.take(&records[position]).expect("fold and publish").chain != chains[position] {
+            return (Some(position), Vec::new());
         }
-        (None, resumed.snapshot().expect("the fold holds its session"))
-    };
+    }
+    (None, resumed.snapshot().expect("the fold holds its session"))
+}
 
-    for (&cut, &horizon) in cuts.iter().zip(&horizons) {
+/// At each cut: the snapshot re-encodes to its own bytes, and the publisher resumed from it
+/// publishes the straight chain for `window` receipts and ends in the state the straight fold's
+/// follower wrote there, which differs from the state at the cut.
+fn resumes_into_the_straight_fold(records: &[Envelope], chains: &[[u8; 32]], at: &std::collections::BTreeMap<usize, Vec<u8>>, cuts: &[usize], window: usize) {
+    for &cut in cuts {
         // The resumed publisher holds its own session and decodes on its own thread, as a fold
         // that began at the tape's start does. Its snapshot at the horizon is written from the
         // fold alone, and must be the bytes capture's follower wrote there.
         let snapshot = &at[&cut];
+        let horizon = cut + window;
         let again = Publisher::resume(snapshot, None)
             .expect("the snapshot reads back")
             .snapshot()
             .expect("the fold holds its session");
         assert!(again == *snapshot, "re-encoding the snapshot at position {cut} changed its bytes");
-        let (divergence, state) = resume_window(snapshot, cut);
+        let (divergence, state) = resume_window(records, chains, snapshot, cut, window);
         assert_eq!(divergence, None, "resumed at position {cut}, the chain differs at position {divergence:?}");
         assert!(
             state == at[&horizon],
@@ -120,10 +114,31 @@ fn a_resumed_publisher_publishes_what_the_straight_one_does_on_the_recorded_oper
         );
         assert!(*snapshot != at[&horizon], "the state did not change between {cut} and {horizon}");
     }
+}
+
+#[test]
+fn a_resumed_publisher_publishes_what_the_straight_one_does_on_the_recorded_operating_tape() {
+    let records = records();
+    let total = records.len();
+    // The cuts, by position: in the first run's TWS session after its declarations and terms,
+    // its last receipt before the second run began (a restart), inside its sweep of contract
+    // lists, and inside the second run.
+    let cuts = [700, FIRST_RUN - 1, FIRST_RUN + 250];
+    assert!(cuts.iter().all(|cut| cut + WINDOW < total));
+    let positions: Vec<usize> = cuts.iter().flat_map(|cut| [*cut, cut + WINDOW]).collect();
+    let (chains, at) = straight(&records, &positions);
+    assert_eq!(
+        Fold::new().carried_with(&[], &mut Vec::new()),
+        Err(intake::SessionElsewhere::HeldByFold),
+        "a fold that holds its own session took another in its place"
+    );
+    let views: Vec<usize> = cuts.iter().map(|cut| at[cut].len()).collect();
+    assert!(views.iter().all(|&len| len > 1_000_000), "the state at the cuts is too small to say much: {views:?}");
+    resumes_into_the_straight_fold(&records, &chains, &at, &cuts, WINDOW);
 
     // Adversary: the same snapshot without the decoder's session state must not pass.
     let forgotten = forget_decoder(&at[&cuts[0]]);
-    let (divergence, _) = resume_window(&forgotten, cuts[0]);
+    let (divergence, _) = resume_window(&records, &chains, &forgotten, cuts[0], WINDOW);
     assert!(
         divergence.is_some(),
         "a publisher whose decoder forgot its session at position {} published the straight chain: \
@@ -138,4 +153,55 @@ fn a_resumed_publisher_publishes_what_the_straight_one_does_on_the_recorded_oper
     longer.push(0);
     assert!(Publisher::resume(&longer, None).is_err());
     assert!(Publisher::resume(&[], None).is_err());
+}
+
+/// The snapshot with every book of its view retired: what a snapshot that left the market out
+/// would give back.
+fn forget_books(snapshot: &[u8]) -> Vec<u8> {
+    let mut input = Input::new(snapshot);
+    let taken = u64::decode(&mut input).expect("taken");
+    let chain = <[u8; 32]>::decode(&mut input).expect("chain");
+    let mut view = view::View::decode(&mut input).expect("view");
+    let retired = view.retire_all_session_books();
+    assert!(retired > 0, "the view at the cut holds no book to forget");
+    let rest = &snapshot[snapshot.len() - input.remaining()..];
+    let mut out = Vec::new();
+    taken.encode(&mut out);
+    chain.encode(&mut out);
+    view.encode(&mut out);
+    out.extend_from_slice(rest);
+    out
+}
+
+/// The control over a recorded run's market: the excerpt of tape-20261214T0037Z (`tests/common`),
+/// cut where its books are live.
+#[test]
+fn a_resumed_publisher_publishes_what_the_straight_one_does_with_a_recorded_runs_books() {
+    let records = excerpt();
+    // Cuts in the run once its books are subscribed (about 1,100 at the first, 1,700 at the
+    // second), each followed by a thousand receipts of their updates.
+    let window = 1_000;
+    let cuts = [4_000, 6_000];
+    assert!(cuts.iter().all(|cut| cut + window + 1 < records.len()));
+    let positions: Vec<usize> = cuts.iter().flat_map(|cut| [*cut, cut + window]).collect();
+    let (chains, at) = straight(&records, &positions);
+    for cut in cuts {
+        let resumed = Publisher::resume(&at[&cut], None).expect("the snapshot reads back");
+        let books = resumed.view().census().into_iter().find(|(name, _)| *name == "socket_books");
+        assert!(
+            books.is_some_and(|(_, held)| held > 1_000),
+            "the state at position {cut} holds too few books to say much: {books:?}"
+        );
+    }
+    resumes_into_the_straight_fold(&records, &chains, &at, &cuts, window);
+
+    // Adversary: the same snapshot with its books forgotten must not come out the same.
+    let forgotten = forget_books(&at[&cuts[0]]);
+    let (divergence, state) = resume_window(&records, &chains, &forgotten, cuts[0], window);
+    assert!(
+        divergence.is_some() || state != at[&(cuts[0] + window)],
+        "a publisher resumed without its books at position {} came out as the straight one: \
+         this excerpt does not exercise the books, so the control above could not fail on them",
+        cuts[0]
+    );
 }

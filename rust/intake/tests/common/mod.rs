@@ -8,6 +8,11 @@
 //! The controls read the start of each run, as recorded: the declarations, the terms, the TWS
 //! session and the first part of the sweep, then the second run's beginning. Every kind of receipt
 //! the prefix holds is in it, at about a tenth of the folding of the whole.
+//!
+//! The prefix was copied without its rolling segments, so it holds no market records. The books
+//! are read from a second tape: the first 20,000 receipts of Ashburn's tape-20261214T0037Z, ledger
+//! and market records each in the segment class it was recorded in, closed by a `Stopped`
+//! ([`excerpt`]). Inside its run the fold holds about 2,000 books and 245,000 levels.
 use std::fs;
 
 use tape::record::{Envelope, Record};
@@ -20,21 +25,46 @@ pub const FIRST_RUN: usize = 1_500;
 /// The second run's receipts read, from its `Began`.
 pub const SECOND_RUN: usize = 700;
 
-/// The first [`FIRST_RUN`] receipts of the prefix's first run and the first [`SECOND_RUN`] of its
-/// second, each file of the prefix first held to its pin. The second run begins at position
-/// [`FIRST_RUN`].
-pub fn records() -> Vec<Envelope> {
-    let dir = evidence::root().join(PREFIX);
-    let mut names: Vec<String> = fs::read_dir(&dir)
-        .expect("the pinned operating-tape prefix is in the private store")
+/// Where the excerpt with books is kept in the private store.
+pub const EXCERPT: &str = "tape-20261214T0037Z-excerpt";
+
+/// Every file of `name` in the private store, each held to its pin first.
+fn pinned(name: &str) -> std::path::PathBuf {
+    let dir = evidence::root().join(name);
+    let listing = match fs::read_dir(&dir) {
+        Ok(listing) => listing,
+        Err(err) => panic!("{name} is not in the private store: {err}"),
+    };
+    let mut names: Vec<String> = listing
         .map(|entry| entry.expect("a directory entry").file_name().into_string().expect("a UTF-8 name"))
         .collect();
     names.sort();
     assert!(!names.is_empty(), "{} holds no files", dir.display());
-    for name in &names {
+    for file in &names {
         // Panics unless the file is pinned and its bytes are the pinned bytes.
-        let _ = evidence::read(&format!("{PREFIX}/{name}"));
+        let _ = evidence::read(&format!("{name}/{file}"));
     }
+    dir
+}
+
+/// The excerpt's receipts, all of them, market records included: one run, its `Began` first and
+/// its `Stopped` last.
+pub fn excerpt() -> Vec<Envelope> {
+    let mut reader = TapeReader::open(&pinned(EXCERPT)).expect("open the excerpt");
+    let mut records = Vec::new();
+    while let Some(env) = reader.read_next().expect("read the excerpt") {
+        records.push(env);
+    }
+    assert!(matches!(records.first().map(|env| &env.record), Some(Record::Began { .. })));
+    assert!(matches!(records.last().map(|env| &env.record), Some(Record::Stopped { .. })));
+    records
+}
+
+/// The first [`FIRST_RUN`] receipts of the prefix's first run and the first [`SECOND_RUN`] of its
+/// second, each file of the prefix first held to its pin. The second run begins at position
+/// [`FIRST_RUN`].
+pub fn records() -> Vec<Envelope> {
+    let dir = pinned(PREFIX);
     let mut reader = TapeReader::open_with_rolling_limit(&dir, 0).expect("open the prefix");
     let mut records = Vec::with_capacity(FIRST_RUN + SECOND_RUN);
     let mut second = false;

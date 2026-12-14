@@ -1173,6 +1173,18 @@
    "bytes": 2328285,
    "sha256": "b7a12772a7337612471140898ecef4a85b0e800cf1437dc2312b5bede26cbbeb"
   },
+  "tape-20261214T0037Z-excerpt/ledger_00000000.zst": {
+   "bytes": 5334353,
+   "sha256": "5c0a26f92dc1fac8ecd305675d9e1f9ae71d6c371ed9b30a2acc75b4338d5283"
+  },
+  "tape-20261214T0037Z-excerpt/retention.zst": {
+   "bytes": 1622,
+   "sha256": "b27fef8c044aeabe898367c0ea35fa6659a099300706ca299a86610596f8af1b"
+  },
+  "tape-20261214T0037Z-excerpt/seg_00000000.zst": {
+   "bytes": 5732412,
+   "sha256": "93e9fb631a1621bec9c375ca40263b583e8d2c7458e3968b6b176f51675a4bba"
+  },
   "tape-20261214T0436Z-ibkr-account/records.bin": {
    "bytes": 2030635,
    "sha256": "55fae16d1034f18e253fb946a1793b3293fe164552d48847b676a7bb5913d547"

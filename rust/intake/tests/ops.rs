@@ -387,3 +387,20 @@ fn a_torn_store_is_repaired_and_one_in_other_forms_or_corrupted_is_refused() {
         let _ = fs::remove_dir_all(stop.tape);
     }
 }
+
+#[test]
+fn a_store_kept_through_a_runs_books_restarts_into_the_straight_fold() {
+    // The first 9,000 receipts of the excerpt of tape-20261214T0037Z (`tests/common`): the run ends
+    // where a crash ends it, with its books live (about 1,950 by then).
+    let mut records = common::excerpt();
+    records.truncate(9_000);
+    let stops = [Stop { tape: scratch("books"), last: 7_000, checkpoints: vec![3_000, 5_000], follower: true }];
+    let folded = straight(&records, &stops);
+    let end = Publisher::resume(&folded.end, None).expect("the straight state reads back");
+    let books = end.view().census().into_iter().find(|(name, _)| *name == "socket_books");
+    assert!(books.is_some_and(|(_, held)| held > 1_000), "the run ends with too few books to say much: {books:?}");
+    restarts_into_the_straight_fold(&records, &folded, &stops[0], 5_000, false, "a crash inside a run with books, after a checkpoint within it");
+    for stop in stops {
+        let _ = fs::remove_dir_all(stop.tape);
+    }
+}
