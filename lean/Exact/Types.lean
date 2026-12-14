@@ -928,7 +928,7 @@ inductive schema.Side where
 | Sell : schema.Side
 
 /-- [exact::fees::PriceLevelAccum]
-    Source: 'exact/src/fees.rs', lines 431:0-435:1 -/
+    Source: 'exact/src/fees.rs', lines 553:0-557:1 -/
 structure fees.PriceLevelAccum where
   price : num.Q
   cum_raw : num.Q
@@ -992,6 +992,87 @@ structure decimal.Exponent where
   extent : decimal.Extent
   count : Std.Usize
   «end» : Std.Usize
+
+/-- [exact::factored::FactoredLeg]
+    Source: 'exact/src/factored.rs', lines 36:0-39:1
+    Visibility: public -/
+structure factored.FactoredLeg where
+  column : Std.Usize
+  cash : alloc.vec.Vec num.Q
+
+/-- [exact::factored::FactoredTerm]
+    Source: 'exact/src/factored.rs', lines 44:0-49:1
+    Visibility: public -/
+structure factored.FactoredTerm where
+  row : Std.Usize
+  world : Std.Usize
+  legs : alloc.vec.Vec Std.Usize
+  coefficient : num.Q
+
+/-- [exact::factored::FactoredScope]
+    Source: 'exact/src/factored.rs', lines 54:0-60:1
+    Visibility: public -/
+structure factored.FactoredScope where
+  worlds : Std.Usize
+  base : alloc.vec.Vec num.Q
+  continuation : alloc.vec.Vec num.Q
+  legs : alloc.vec.Vec factored.FactoredLeg
+  terms : alloc.vec.Vec factored.FactoredTerm
+
+/-- [exact::factored::FactoredDomain]
+    Source: 'exact/src/factored.rs', lines 65:0-70:1
+    Visibility: public -/
+structure factored.FactoredDomain where
+  free_wealth : num.Q
+  scopes : alloc.vec.Vec factored.FactoredScope
+  bounds : alloc.vec.Vec num.Q
+  columns : Std.Usize
+
+/-- [exact::factored::FactoredDual]
+    Source: 'exact/src/factored.rs', lines 75:0-80:1
+    Visibility: public -/
+structure factored.FactoredDual where
+  normalization : num.Q
+  rows : alloc.vec.Vec num.Q
+  breakpoints : alloc.vec.Vec num.Q
+  log_terms : Std.U64
+
+/-- [exact::factored::FactoredPoint]
+    Source: 'exact/src/factored.rs', lines 84:0-87:1
+    Visibility: public -/
+structure factored.FactoredPoint where
+  worlds : alloc.vec.Vec Std.Usize
+  fills : alloc.vec.Vec (alloc.vec.Vec Bool)
+
+/-- [exact::factored::CheckedFactored]
+    Source: 'exact/src/factored.rs', lines 91:0-95:1
+    Visibility: public -/
+structure factored.CheckedFactored where
+  lower : num.Q
+  wealth_min : num.Q
+  wealth_max : num.Q
+
+/-- [exact::factored::ScopeMinimum]
+    Source: 'exact/src/factored.rs', lines 100:0-104:1
+    Visibility: public -/
+structure factored.ScopeMinimum where
+  value : num.Q
+  world : Std.Usize
+  fills : alloc.vec.Vec Bool
+
+/-- [exact::logarithm::LogInterval]
+    Source: 'exact/src/logarithm.rs', lines 11:0-14:1
+    Visibility: public -/
+structure logarithm.LogInterval where
+  lower : num.Q
+  upper : num.Q
+
+/-- [exact::logarithm::DyadicNormalization]
+    Source: 'exact/src/logarithm.rs', lines 19:0-22:1
+    Visibility: public -/
+structure logarithm.DyadicNormalization where
+  mantissa : num.PosQ
+  exponent : num.Q
 
 /-- [exact::funding::spot::SpotReserve]
     Source: 'exact/src/funding/spot.rs', lines 11:0-14:1
@@ -1142,20 +1223,6 @@ structure growth_certificate.CheckedGrowth where
   gap : num.Q
   candidate_wealth : alloc.vec.Vec num.Q
   adverse_law : alloc.vec.Vec num.Q
-
-/-- [exact::logarithm::LogInterval]
-    Source: 'exact/src/logarithm.rs', lines 11:0-14:1
-    Visibility: public -/
-structure logarithm.LogInterval where
-  lower : num.Q
-  upper : num.Q
-
-/-- [exact::logarithm::DyadicNormalization]
-    Source: 'exact/src/logarithm.rs', lines 19:0-22:1
-    Visibility: public -/
-structure logarithm.DyadicNormalization where
-  mantissa : num.PosQ
-  exponent : num.Q
 
 /-- [exact::instant::Precision]
     Source: 'exact/src/instant.rs', lines 47:0-49:1

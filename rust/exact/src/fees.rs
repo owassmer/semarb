@@ -6,7 +6,7 @@
 use alloc::vec::Vec;
 
 use crate::amount::Rounding;
-use crate::num::{Cmp, PosQ, Sign, Q};
+use crate::num::{Cmp, Mag, PosMag, PosQ, Sign, Q};
 use crate::opt::Opt;
 
 /// One executed fill term for exact multi-fill venue fee settlement evaluation.
@@ -143,6 +143,128 @@ pub fn raw_quadratic_fee(rate: &Q, qty: &Q, price: &Q, full_payout: &Q) -> Opt<Q
                 value: numer.over(Sign::Pos, &fp),
             }
         }
+    }
+}
+
+/// What rounding a fill's fee to `quantum` can take from its raw amount: nothing when it
+/// rounds up, half a quantum to the nearest, a whole quantum down.
+fn rounding_allowance(rounding: &Rounding, quantum: &PosQ) -> Q {
+    match rounding {
+        Rounding::Up => Q::zero(),
+        Rounding::HalfUp | Rounding::HalfEven => quantum
+            .to_q()
+            .over(Sign::Pos, &PosQ::whole(PosMag::one().plus(&Mag::one()))),
+        Rounding::Down => quantum.to_q(),
+    }
+}
+
+/// `raw` less `allowance`, held at zero where `raw` is a charge: a charge rounds to no less
+/// than nothing, and a rebate keeps its sign.
+fn floored_rate(raw: &Q, allowance: &Q) -> Q {
+    if raw.is_negative() {
+        return raw.sub(allowance);
+    }
+    raw.sub(allowance).max(&Q::zero())
+}
+
+/// The least fee per unit of quantity that any fill of at least one unit at `price` can be
+/// charged under `schedule`: the unrounded rate, less what rounding a fill can take from it;
+/// fixed tickets and minimums add nothing per unit; a tiered schedule at its lowest tier. A
+/// candidate priced at this floor is never shown dead by a fee no fill would charge. `None`
+/// where the schedule or price is malformed.
+pub fn fee_floor_per_unit(schedule: &FeeSchedule, price: &Q, full_payout: &Q) -> Opt<Q> {
+    match schedule {
+        FeeSchedule::Zero => Opt::Some { value: Q::zero() },
+        FeeSchedule::FlatTicket { .. } => Opt::Some { value: Q::zero() },
+        FeeSchedule::PerContract {
+            rate,
+            rounding,
+            quantum,
+        }
+        | FeeSchedule::MinTicketPerContract {
+            rate,
+            rounding,
+            quantum,
+            ..
+        } => Opt::Some {
+            value: floored_rate(rate, &rounding_allowance(rounding, quantum)),
+        },
+        FeeSchedule::Notional {
+            rate,
+            rounding,
+            quantum,
+        }
+        | FeeSchedule::MinTicketNotional {
+            rate,
+            rounding,
+            quantum,
+            ..
+        } => Opt::Some {
+            value: floored_rate(&rate.mul(price), &rounding_allowance(rounding, quantum)),
+        },
+        FeeSchedule::Quadratic {
+            rate,
+            rounding,
+            quantum,
+        } => match raw_quadratic_fee(rate, &Q::one(), price, full_payout) {
+            Opt::Some { value } => Opt::Some {
+                value: floored_rate(&value, &rounding_allowance(rounding, quantum)),
+            },
+            Opt::None => Opt::None,
+        },
+        FeeSchedule::QuadraticCumulative {
+            rate,
+            rounding,
+            quantum,
+            rebate_rate,
+        } => {
+            if rebate_rate.is_negative() || !le_q(rebate_rate, &Q::one()) {
+                return Opt::None;
+            }
+            match raw_quadratic_fee(rate, &Q::one(), price, full_payout) {
+                Opt::Some { value } => Opt::Some {
+                    value: floored_rate(
+                        &value.mul(&Q::one().sub(rebate_rate)),
+                        &rounding_allowance(rounding, quantum),
+                    ),
+                },
+                Opt::None => Opt::None,
+            }
+        }
+        FeeSchedule::QuadraticAccumulator { rate, .. } => {
+            raw_quadratic_fee(rate, &Q::one(), price, full_payout)
+        }
+        FeeSchedule::TieredNotional {
+            tiers,
+            rounding,
+            quantum,
+        } => {
+            if tiers.is_empty() {
+                return Opt::None;
+            }
+            let mut least = tiers[0].rate.clone();
+            let mut i = 1usize;
+            while i < tiers.len() {
+                if !le_q(&least, &tiers[i].rate) {
+                    least = tiers[i].rate.clone();
+                }
+                i += 1;
+            }
+            Opt::Some {
+                value: floored_rate(&least.mul(price), &rounding_allowance(rounding, quantum)),
+            }
+        }
+        FeeSchedule::CarryFinancing {
+            rate_per_period,
+            periods,
+            rounding,
+            quantum,
+        } => Opt::Some {
+            value: floored_rate(
+                &rate_per_period.mul(periods).mul(price),
+                &rounding_allowance(rounding, quantum),
+            ),
+        },
     }
 }
 

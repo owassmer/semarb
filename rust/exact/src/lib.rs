@@ -19,6 +19,7 @@ pub mod circuit;
 pub mod conservation;
 pub mod cumulative;
 pub mod decimal;
+pub mod factored;
 pub mod fees;
 pub mod funding;
 pub mod growth_certificate;
