@@ -782,53 +782,143 @@ def test_replay_onto_tip_names_the_commit_and_files_that_conflict(tmp_path: Path
     assert runner.replay_onto_tip(w["second"], tip)["ok"] is True
 
 
+def _fake_gate(runner, mirror: Path, gates: list, *, red_if_tree_has: str = "", on_gate=None):
+    """A release gate that is red exactly when the commit's tree holds `red_if_tree_has`."""
+
+    def fake_run_ci_job(job):
+        assert job["mode"] == "release-gate" and job["merge"] is False
+        gates.append(job["sha"])
+        if on_gate is not None:
+            on_gate()
+        names = _git(mirror, "ls-tree", "--name-only", job["sha"]).split()
+        red = bool(red_if_tree_has) and red_if_tree_has in names
+        return {"sha": job["sha"], "mode": "release-gate", "status": "FAIL" if red else "PASS", "exit_code": 1 if red else 0, "lanes": {}}
+
+    return fake_run_ci_job
+
+
+def _branch(w: dict, name: str, files: dict) -> str:
+    src, mirror = w["src"], w["mirror"]
+    _git(src, "switch", "-q", "-c", name, w["tip"])
+    for f, text in files.items():
+        (src / f).write_text(text, encoding="utf-8")
+    _git(src, "add", "-A")
+    _git(src, "commit", "-q", "-m", f"{name} change")
+    sha = _git(src, "rev-parse", "HEAD")
+    _git(src, "push", "-q", str(mirror), f"{sha}:refs/ci/commit-{name.replace('/', '-')}")
+    _git(src, "switch", "-q", "integration/one-state")
+    return sha
+
+
+def _land_jobs(*shas: str) -> list:
+    return [
+        {"sha": sha, "mode": "land", "priority": 0, "submitted_by": f"work/{i}@wt", "submitted_utc": f"2026-12-14T05:00:0{i}Z"}
+        for i, sha in enumerate(shas)
+    ]
+
+
 def test_land_job_moves_integration_only_on_a_green_gate_and_retries_when_the_tip_moves(
     tmp_path: Path, monkeypatch
 ) -> None:
     w = _land_world(tmp_path, monkeypatch)
     runner, src, mirror = w["runner"], w["src"], w["mirror"]
     gates: list[str] = []
-
-    def gate(status: str, move_tip_first: bool = False):
-        def fake_run_ci_job(job):
-            assert job["mode"] == "release-gate" and job["merge"] is True
-            gates.append(job["sha"])
-            if move_tip_first:
-                # Someone pushes to integration during the gate.
-                (src / "p.txt").write_text("pushed by hand\n", encoding="utf-8")
-                _git(src, "add", "-A")
-                _git(src, "commit", "-q", "-m", "pushed by hand")
-                _git(src, "push", "-q", "-f", str(mirror), "integration/one-state")
-            verdict = {"sha": job["sha"], "mode": "release-gate", "status": status, "exit_code": 0 if status == "PASS" else 1}
-            if status == "PASS":
-                verdict["integration"] = runner.advance_integration(job["sha"])
-            return verdict
-        return fake_run_ci_job
-
     job = {"sha": w["second"], "mode": "land", "priority": 0, "submitted_by": "work/x@wt", "submitted_utc": "2026-12-14T05:00:00Z"}
 
-    monkeypatch.setattr(runner, "run_ci_job", gate("FAIL"))
+    monkeypatch.setattr(runner, "run_ci_job", _fake_gate(runner, mirror, gates, red_if_tree_has="c.txt"))
     red = runner.run_land_job(job)
-    assert red["status"] == "FAIL" and runner.integration_tip() == w["tip"]
-    assert "integration" not in red or not red["integration"].get("advanced")
+    assert red["status"] == "FAIL" and runner.integration_tip() == w["tip"] and len(gates) == 1
 
-    monkeypatch.setattr(runner, "run_ci_job", gate("PASS", move_tip_first=True))
+    def push_by_hand():
+        (src / "p.txt").write_text("pushed by hand\n", encoding="utf-8")
+        _git(src, "add", "-A")
+        _git(src, "commit", "-q", "-m", "pushed by hand")
+        _git(src, "push", "-q", "-f", str(mirror), "integration/one-state")
+
+    monkeypatch.setattr(runner, "run_ci_job", _fake_gate(runner, mirror, gates, on_gate=push_by_hand))
     assert runner.run_land_job(job) is None
     requeued = [json.loads(p.read_text(encoding="utf-8")) for p in (tmp_path / "queue").glob("*.json")]
     assert len(requeued) == 1 and requeued[0]["attempt"] == 2 and requeued[0]["submitted_utc"] == job["submitted_utc"]
 
     moved_tip = runner.integration_tip()
-    monkeypatch.setattr(runner, "run_ci_job", gate("PASS"))
+    monkeypatch.setattr(runner, "run_ci_job", _fake_gate(runner, mirror, gates))
     green = runner.run_land_job(requeued[0])
     cand = green["candidate"]
     assert green["status"] == "PASS" and green["integration"]["advanced"] is True
-    assert green["base_tip"] == moved_tip and runner.integration_tip() == cand
+    assert green["base_tip"] == moved_tip and runner.integration_tip() == cand == green["landed_as"]
     assert _git(mirror, "rev-parse", f"{cand}^") == moved_tip
     saved = json.loads((tmp_path / "verdicts" / "land" / f"{w['second']}.json").read_text(encoding="utf-8"))
     assert saved["candidate"] == cand and saved["attempt"] == 2
-    # Landed again, it adds nothing and moves nothing.
     again = runner.run_land_job(job)
     assert again["integration"] == {"advanced": False, "reason": "every change is already in integration", "tip": cand}
+
+
+def test_a_green_batch_lands_every_change_on_one_gate(tmp_path: Path, monkeypatch) -> None:
+    w = _land_world(tmp_path, monkeypatch)
+    runner, mirror = w["runner"], w["mirror"]
+    shas = [_branch(w, f"work/b{i}", {f"b{i}.txt": f"{i}\n"}) for i in range(4)]
+    gates: list[str] = []
+    monkeypatch.setattr(runner, "run_ci_job", _fake_gate(runner, mirror, gates))
+    out = runner.run_land_batch(_land_jobs(*shas))
+    assert len(gates) == 1
+    top = runner.integration_tip()
+    assert all(out[s]["status"] == "PASS" and out[s]["landed_as"] == top for s in shas)
+    assert gates == [top] and int(_git(mirror, "rev-list", "--count", f"{w['tip']}..{top}")) == 4
+    assert [out[s]["candidate"] for s in shas] == _git(mirror, "rev-list", "--reverse", f"{w['tip']}..{top}").split()
+
+
+def test_a_red_batch_lands_what_precedes_the_first_red_change_and_requeues_what_follows(
+    tmp_path: Path, monkeypatch
+) -> None:
+    w = _land_world(tmp_path, monkeypatch)
+    runner, mirror = w["runner"], w["mirror"]
+    shas = [_branch(w, f"work/b{i}", {f"b{i}.txt": f"{i}\n"}) for i in range(5)]
+    gates: list[str] = []
+    # The fourth change breaks the gate.
+    monkeypatch.setattr(runner, "run_ci_job", _fake_gate(runner, mirror, gates, red_if_tree_has="b3.txt"))
+    out = runner.run_land_batch(_land_jobs(*shas))
+    assert [out[s]["status"] if out[s] else None for s in shas] == ["PASS", "PASS", "PASS", "FAIL", None]
+    # One gate on the whole chain (c5, red), then the binary search: c2 green, c3 green, c4 red.
+    # 1 + ceil(log2 5) = 4 gates.
+    assert len(gates) == 4
+    landed = out[shas[0]]["landed_as"]
+    assert runner.integration_tip() == landed == out[shas[2]]["candidate"]
+    assert "green on integration" in out[shas[3]]["reason"]
+    requeued = [json.loads(p.read_text(encoding="utf-8")) for p in (tmp_path / "queue").glob("*.json")]
+    assert [j["sha"] for j in requeued] == [shas[4]] and requeued[0]["submitted_utc"] == "2026-12-14T05:00:04Z"
+    assert "attempt" not in requeued[0]
+
+
+def test_a_change_that_conflicts_with_one_ahead_of_it_stays_out_and_the_rest_land(tmp_path: Path, monkeypatch) -> None:
+    w = _land_world(tmp_path, monkeypatch)
+    runner, mirror = w["runner"], w["mirror"]
+    a = _branch(w, "work/a", {"shared.txt": "a\n"})
+    b = _branch(w, "work/b", {"shared.txt": "b\n"})
+    c = _branch(w, "work/c", {"c-own.txt": "c\n"})
+    gates: list[str] = []
+    monkeypatch.setattr(runner, "run_ci_job", _fake_gate(runner, mirror, gates))
+    out = runner.run_land_batch(_land_jobs(a, b, c))
+    assert out[a]["status"] == "PASS" and out[c]["status"] == "PASS" and len(gates) == 1
+    assert out[b]["status"] == "FAIL" and "shared.txt" in out[b]["reason"] and "1 change(s) queued ahead" in out[b]["reason"]
+
+
+def test_a_land_batch_takes_the_queued_land_jobs_in_order_and_stops_at_another_mode(tmp_path: Path, monkeypatch) -> None:
+    w = _land_world(tmp_path, monkeypatch)
+    runner = w["runner"]
+    qdir = tmp_path / "queue"
+    rows = [
+        ("0-1", {"sha": "1" * 40, "mode": "land", "priority": 0, "submitted_by": "work/a@w", "submitted_utc": "2026-12-14T05:00:01Z"}),
+        ("0-2", {"sha": "2" * 40, "mode": "land", "priority": 0, "submitted_by": "work/b@w", "submitted_utc": "2026-12-14T05:00:02Z"}),
+        ("0-3", {"sha": "3" * 40, "mode": "land", "priority": 0, "submitted_by": "work/c@w", "submitted_utc": "2026-12-14T05:00:03Z"}),
+        ("0-4", {"sha": "4" * 40, "mode": "release-gate", "merge": True, "priority": 0, "submitted_by": "integration/candidate-40@w", "submitted_utc": "2026-12-14T05:00:04Z"}),
+        ("0-5", {"sha": "5" * 40, "mode": "land", "priority": 0, "submitted_by": "work/d@w", "submitted_utc": "2026-12-14T05:00:05Z"}),
+    ]
+    for name, job in rows:
+        runner.atomic_write_json(qdir / f"{name}.json", job)
+    runner.set_hold("work/b", "liesma", "")
+    head_path, head = runner.pick_next_job()
+    batch = runner.land_batch_from(head_path, head)
+    assert [d["sha"][0] for _, d in batch] == ["1", "3"]
 
 
 def test_a_hold_stops_land_jobs_at_the_queue_and_a_branchs_newer_land_job_replaces_its_older(
@@ -853,3 +943,38 @@ def test_a_hold_stops_land_jobs_at_the_queue_and_a_branchs_newer_land_job_replac
     res = runner.enqueue_job({"sha": "d" * 40, "mode": "land", "priority": 0, "submitted_by": "work/x@wt2"})
     assert res["state"] == "queued" and res["superseded"] == 1
     assert sorted(json.loads(p.read_text(encoding="utf-8"))["sha"][0] for p in qdir.glob("*.json")) == ["b", "c", "d"]
+
+
+def test_a_per_commit_check_runs_on_the_change_as_it_would_land(tmp_path: Path, monkeypatch) -> None:
+    w = _land_world(tmp_path, monkeypatch)
+    runner, src, mirror = w["runner"], w["src"], w["mirror"]
+    checked: list[str] = []
+
+    def fake_run_ci_job(job):
+        checked.append(job["sha"])
+        return {"sha": job["sha"], "mode": job["mode"], "status": "PASS", "exit_code": 0, "log_dir": "x"}
+
+    monkeypatch.setattr(runner, "run_ci_job", fake_run_ci_job)
+
+    # A branch on an old base is checked replayed onto the tip, and the verdict is filed under it.
+    v = runner.run_per_commit_job({"sha": w["second"], "mode": "release"})
+    assert v["sha"] == w["second"] and v["base_tip"] == w["tip"] and v["replayed"] == 1
+    assert checked == [v["tested_as"]] and _git(mirror, "rev-parse", f"{v['tested_as']}^") == w["tip"]
+    saved = json.loads((tmp_path / "verdicts" / "release" / f"{w['second']}.json").read_text(encoding="utf-8"))
+    assert saved["tested_as"] == v["tested_as"]
+
+    # A branch already on the tip is checked as it is.
+    on_tip = runner.replay_onto_tip(w["second"], w["tip"])["candidate"]
+    assert runner.run_per_commit_job({"sha": on_tip, "mode": "fast"})["tested_as"] == on_tip
+
+    # A change that does not apply to the tip is red without a build, naming what conflicts.
+    _git(src, "switch", "-q", "-c", "work/y", w["base"])
+    (src / "o.txt").write_text("mine\n", encoding="utf-8")
+    _git(src, "add", "-A")
+    _git(src, "commit", "-q", "-m", "a different o.txt")
+    mine = _git(src, "rev-parse", "HEAD")
+    _git(src, "push", "-q", str(mirror), f"{mine}:refs/ci/commit-y")
+    checked.clear()
+    red = runner.run_per_commit_job({"sha": mine, "mode": "release"})
+    assert red["status"] == "FAIL" and checked == []
+    assert "o.txt" in red["reason"] and "a different o.txt" in red["reason"]

@@ -1352,71 +1352,251 @@ def clear_hold(key: str) -> bool:
     return existed
 
 
-def run_land_job(job: dict[str, Any]) -> dict[str, Any] | None:
-    """Land one submitted change: replay it onto the tip, run the release gate on the result, and
-    on green move integration to it. Returns the land verdict, or None when the job was queued
-    again because the tip moved during its gate."""
+def run_per_commit_job(job: dict[str, Any]) -> dict[str, Any]:
+    """A per-commit check (fast, release) of a change as it would land: replayed onto the current
+    integration tip, as a land job is, and checked there.
+
+    Every job then builds on the one tree the tip is, and recompiles only what its own change
+    touches, where a job on its branch's own base recompiled everything between that base and the
+    last job's. Its verdict is also the question a worker asks: would this pass if it landed now.
+    The verdict is stored under the submitted commit and names the commit checked (`tested_as`)
+    and the tip it was replayed onto. A change that does not apply to the tip is red, naming the
+    commit and files that conflict.
+    """
     sha = str(job["sha"])
-    started_utc = utc_now()
+    mode = str(job.get("mode", "fast"))
+    tip = integration_tip()
+    replay = replay_onto_tip(sha, tip) if tip else {"ok": True, "empty": False, "candidate": sha, "replayed": 0}
+    context = {"base_tip": tip, "replayed": replay.get("replayed", 0)}
+    if not replay.get("ok"):
+        reason = (
+            f"conflicts with integration {tip[:12]} at {str(replay.get('at', ''))[:12]} "
+            f"({replay.get('at_subject', '')}): {', '.join(replay['conflict'])}"
+            if replay.get("conflict")
+            else str(replay.get("error", "replay failed"))
+        )
+        verdict = {
+            "sha": sha,
+            "mode": mode,
+            "status": "FAIL",
+            "exit_code": 1,
+            "started_utc": utc_now(),
+            "finished_utc": utc_now(),
+            "wall_ms": 0,
+            "reason": reason,
+            "replay": replay,
+            **context,
+        }
+        atomic_write_json(VERDICTS_DIR / mode / f"{sha}.json", verdict)
+        return verdict
+    candidate = str(replay["candidate"])
+    checked = run_ci_job({**job, "sha": candidate})
+    if candidate == sha:
+        verdict = {**checked, **context, "tested_as": sha}
+    else:
+        verdict = {**checked, **context, "sha": sha, "tested_as": candidate}
+    atomic_write_json(VERDICTS_DIR / mode / f"{sha}.json", verdict)
+    return verdict
+
+
+LAND_BATCH_MAX = 8
+
+
+def _requeue_land(job: dict[str, Any], *, attempt: int | None = None) -> None:
+    """Put a land job back in the queue at the place its submission gave it."""
+    again = {**job}
+    if attempt is not None:
+        again["attempt"] = attempt
+    sha = str(job["sha"])
+    job_id = f"0-{int(time.time() * 1000)}-{sha[:12]}-{LAND_MODE}"
+    again["job_id"] = job_id
+    QUEUE_DIR.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(QUEUE_DIR / f"{job_id}.json", again)
+
+
+def run_land_batch(jobs: list[dict[str, Any]]) -> dict[str, dict[str, Any] | None]:
+    """Land submitted changes, in order, with as few release gates as their outcome allows.
+
+    Each change is replayed onto the tip as the changes ahead of it left it, so the batch is a
+    chain tip -> c1 -> ... -> cn whose every commit is a state integration would pass through. A
+    change that does not apply is red (a conflict) and stays out of the chain; one that adds
+    nothing passes without a gate. The release gate runs on cn. Green: integration moves to cn and
+    every change in the chain has landed. Red: a binary search over the chain finds the first
+    commit ck whose gate is red, with c(k-1) green (the tip is green, being integration):
+    integration moves to c(k-1), change k is red with ck's verdict, and the changes after it go
+    back to the queue at their places, to be replayed onto the new tip. One gate when all are
+    green; 1 + ceil(log2 n) when one is red.
+
+    Returns each submitted sha's land verdict, or None for a change put back in the queue.
+    """
     t0 = monotonic_ms()
-    verdict_path = VERDICTS_DIR / LAND_MODE / f"{sha}.json"
-    base = {
-        "sha": sha,
-        "mode": LAND_MODE,
-        "branch": branch_of(job),
-        "submitted_by": job.get("submitted_by", ""),
-        "submitted_utc": job.get("submitted_utc", ""),
-        "started_utc": started_utc,
-        "attempt": int(job.get("attempt", 1)),
-    }
+    started_utc = utc_now()
+    results: dict[str, dict[str, Any] | None] = {}
+    batch = [str(job["sha"]) for job in jobs]
+
+    def finish(job: dict[str, Any], verdict: dict[str, Any]) -> None:
+        sha = str(job["sha"])
+        record = {
+            "sha": sha,
+            "mode": LAND_MODE,
+            "branch": branch_of(job),
+            "submitted_by": job.get("submitted_by", ""),
+            "submitted_utc": job.get("submitted_utc", ""),
+            "started_utc": started_utc,
+            "attempt": int(job.get("attempt", 1)),
+            "batch": batch,
+            **verdict,
+            "finished_utc": utc_now(),
+            "land_wall_ms": monotonic_ms() - t0,
+        }
+        atomic_write_json(VERDICTS_DIR / LAND_MODE / f"{sha}.json", record)
+        results[sha] = record
+
     tip = integration_tip()
     if not tip:
-        verdict = {**base, "status": "FAIL", "exit_code": 2, "reason": f"the mirror has no {INTEGRATION_REF}"}
-    else:
-        replay = replay_onto_tip(sha, tip)
-        base["base_tip"] = tip
+        for job in jobs:
+            finish(job, {"status": "FAIL", "exit_code": 2, "reason": f"the mirror has no {INTEGRATION_REF}"})
+        return results
+
+    chain: list[tuple[dict[str, Any], str, int]] = []
+    cur = tip
+    for job in jobs:
+        sha = str(job["sha"])
+        replay = replay_onto_tip(sha, cur)
+        ahead = f" with the {len(chain)} change(s) queued ahead of it" if chain else ""
         if not replay.get("ok"):
             reason = (
-                f"conflicts with integration {tip[:12]} at {replay.get('at', '')[:12]} "
+                f"conflicts with integration {tip[:12]}{ahead} at {str(replay.get('at', ''))[:12]} "
                 f"({replay.get('at_subject', '')}): {', '.join(replay['conflict'])}"
                 if replay.get("conflict")
                 else str(replay.get("error", "replay failed"))
             )
-            verdict = {**base, "status": "FAIL", "exit_code": 1, "reason": reason, "replay": replay}
+            finish(job, {"status": "FAIL", "exit_code": 1, "reason": reason, "replay": replay, "base_tip": tip})
         elif replay.get("empty"):
-            verdict = {
-                **base,
-                "status": "PASS",
-                "exit_code": 0,
-                "candidate": tip,
-                "replayed": 0,
-                "integration": {"advanced": False, "reason": "every change is already in integration", "tip": tip},
-            }
-        else:
-            candidate = str(replay["candidate"])
-            gate = run_ci_job(
-                {"sha": candidate, "mode": "release-gate", "merge": True, "all_lanes": bool(job.get("all_lanes"))}
+            finish(
+                job,
+                {
+                    "status": "PASS",
+                    "exit_code": 0,
+                    "base_tip": tip,
+                    "candidate": cur,
+                    "replayed": 0,
+                    "integration": {"advanced": False, "reason": "every change is already in integration", "tip": cur},
+                },
             )
-            integ = gate.get("integration") or {}
-            if gate.get("exit_code") == 0 and not integ.get("advanced") and integration_tip() != tip:
+        else:
+            cur = str(replay["candidate"])
+            chain.append((job, cur, int(replay.get("replayed", 0))))
+    if not chain:
+        return results
+
+    all_lanes = any(bool(job.get("all_lanes")) for job, _, _ in chain)
+    gates: dict[int, dict[str, Any]] = {}
+
+    def gate(k: int) -> bool:
+        commit = chain[k - 1][1]
+        gates[k] = run_ci_job({"sha": commit, "mode": "release-gate", "merge": False, "all_lanes": all_lanes})
+        return gates[k].get("exit_code") == 0
+
+    n = len(chain)
+    if gate(n):
+        green, red = n, None
+    else:
+        green, red = 0, n
+        while red - green > 1:
+            mid = (green + red) // 2
+            if gate(mid):
+                green = mid
+            else:
+                red = mid
+
+    integ: dict[str, Any] = {}
+    if green > 0:
+        integ = advance_integration(chain[green - 1][1])
+        if not integ.get("advanced"):
+            # The tip moved under the batch (a push by hand): replay every change onto the new tip.
+            for job, _, _ in chain:
                 attempt = int(job.get("attempt", 1))
                 if attempt < LAND_ATTEMPTS:
-                    again = {**job, "attempt": attempt + 1}
-                    job_id = f"0-{int(time.time() * 1000)}-{sha[:12]}-{LAND_MODE}"
-                    again["job_id"] = job_id
-                    atomic_write_json(QUEUE_DIR / f"{job_id}.json", again)
-                    return None
-            verdict = {
-                **base,
-                **{k: v for k, v in gate.items() if k not in ("sha", "mode", "started_utc")},
-                "candidate": candidate,
-                "replayed": replay.get("replayed", 0),
-                "gate_verdict": str(VERDICTS_DIR / "release-gate" / f"{candidate}.json"),
-            }
-    verdict["finished_utc"] = utc_now()
-    verdict["land_wall_ms"] = monotonic_ms() - t0
-    atomic_write_json(verdict_path, verdict)
-    return verdict
+                    _requeue_land(job, attempt=attempt + 1)
+                    results[str(job["sha"])] = None
+                else:
+                    finish(job, {"status": "FAIL", "exit_code": 1, "base_tip": tip, "reason": f"integration kept moving: {integ.get('reason', '')}"})
+            return results
+
+    gate_fields = ("lanes", "red_lanes", "stopped_lanes", "stopped_by", "log_dir", "linker", "load_start", "load_end", "wall_ms", "lake_build")
+    for position, (job, candidate, replayed) in enumerate(chain, start=1):
+        if position <= green:
+            g = gates[green]
+            finish(
+                job,
+                {
+                    **{k: g[k] for k in gate_fields if k in g},
+                    "status": "PASS",
+                    "exit_code": 0,
+                    "base_tip": tip,
+                    "candidate": candidate,
+                    "replayed": replayed,
+                    "landed_as": chain[green - 1][1],
+                    "integration": integ,
+                    "gate_verdict": str(VERDICTS_DIR / "release-gate" / f"{chain[green - 1][1]}.json"),
+                },
+            )
+        elif position == red:
+            g = gates[red]
+            before = f"integration {tip[:12]} with the {position - 1} change(s) ahead of it" if position > 1 else f"integration {tip[:12]}"
+            finish(
+                job,
+                {
+                    **{k: g[k] for k in gate_fields if k in g},
+                    "status": "FAIL",
+                    "exit_code": 1,
+                    "base_tip": tip,
+                    "candidate": candidate,
+                    "replayed": replayed,
+                    "reason": f"the release gate is red with this change and green on {before}",
+                    "gate_verdict": str(VERDICTS_DIR / "release-gate" / f"{candidate}.json"),
+                },
+            )
+        else:
+            _requeue_land(job)
+            results[str(job["sha"])] = None
+    return results
+
+
+def run_land_job(job: dict[str, Any]) -> dict[str, Any] | None:
+    """Land one submitted change ([`run_land_batch`] of one)."""
+    return run_land_batch([job])[str(job["sha"])]
+
+
+def land_batch_from(head_path: Path, head: dict[str, Any]) -> list[tuple[Path, dict[str, Any]]]:
+    """The land jobs to take together: the one the runner picked, then those after it in queue
+    order, up to LAND_BATCH_MAX, stopping at the first job of another mode at the same priority
+    so nothing is landed out of its turn. Held jobs stay where they are."""
+    order = []
+    for path, data in _read_queue():
+        if held_by(data) is not None:
+            continue
+        order.append(((int(data.get("priority", 1)), 0 if data.get("mode") == "build-bin" else 1, str(data.get("submitted_utc", "")), path.name), path, data))
+    order.sort(key=lambda item: item[0])
+    batch: list[tuple[Path, dict[str, Any]]] = [(head_path, head)]
+    seen = {str(head.get("sha", ""))}
+    started = False
+    for _, path, data in order:
+        if path == head_path:
+            started = True
+            continue
+        if not started:
+            continue
+        if verdict_mode_key(data) != LAND_MODE or int(data.get("priority", 1)) != int(head.get("priority", 0)):
+            break
+        if str(data.get("sha", "")) in seen:
+            continue
+        seen.add(str(data.get("sha", "")))
+        batch.append((path, data))
+        if len(batch) >= LAND_BATCH_MAX:
+            break
+    return batch
 
 
 def branch_of(job: dict[str, Any]) -> str:
@@ -1715,20 +1895,30 @@ def daemon_loop(idle_exit_s: int) -> int:
                 continue
 
             # Crash-safe transition: move primary job to in_progress/ until verdict is written
+            batch = land_batch_from(job_path, job) if mode_key == LAND_MODE else [(job_path, job)]
             in_prog_path = IN_PROGRESS_DIR / job_path.name
             os.replace(job_path, in_prog_path)
             for p in dup_paths[1:]:
                 p.unlink(missing_ok=True)
+            batch_in_progress = []
+            for path, _ in batch[1:]:
+                moved = IN_PROGRESS_DIR / path.name
+                os.replace(path, moved)
+                batch_in_progress.append(moved)
 
             atomic_write_json(
                 ACTIVE_JOB,
                 {"sha": sha, "mode": mode_key, "started_utc": utc_now(), "pid": os.getpid()},
             )
             if mode_key == LAND_MODE:
-                run_land_job(job)
+                run_land_batch([data for _, data in batch])
+            elif mode_key in PER_COMMIT_MODES:
+                run_per_commit_job(job)
             else:
                 run_ci_job(job)
             in_prog_path.unlink(missing_ok=True)
+            for moved in batch_in_progress:
+                moved.unlink(missing_ok=True)
             ACTIVE_JOB.unlink(missing_ok=True)
     finally:
         ACTIVE_JOB.unlink(missing_ok=True)

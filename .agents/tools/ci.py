@@ -296,6 +296,15 @@ def print_verdict(verdict: dict[str, Any], *, cached: bool = False) -> None:
             print(f"  not landed: {verdict['reason']}")
         elif candidate:
             print(f"  replayed {verdict.get('replayed', 0)} commit(s) onto integration {base} as {candidate}; the gate ran on {candidate}")
+    elif verdict.get("base_tip"):
+        if verdict.get("reason"):
+            print(f"  not checked: {verdict['reason']}")
+        else:
+            tested = str(verdict.get("tested_as", ""))[:12]
+            print(
+                f"  checked as it would land: {verdict.get('replayed', 0)} commit(s) replayed onto integration "
+                f"{str(verdict['base_tip'])[:12]} as {tested}"
+            )
     if verdict.get("log_dir"):
         print(f"  logs: gate-1:{verdict.get('log_dir', '')}")
     if "load_start" in verdict:
