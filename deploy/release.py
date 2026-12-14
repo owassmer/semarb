@@ -16,12 +16,12 @@ runner build each binary once, lays the release out on the gate from the runner'
 is pinned by, and unpacks it on the desk under its commit, checking every file against the
 manifest there.
 
-start begins a new tape beside whatever is recording: a fresh tape directory, the launcher's
-own --check, then the unit, recording without a word. It reads the digest of the tape's first
-envelope from capture's start line, writes the mandate as it was given and pinned to that
-digest, and restarts capture with it while the other capture still records, so the union of
-the two recordings has no hole. A word capture refuses is reported with capture's reason, and
-capture goes on recording without it. While another capture runs, the new one's memory
+start begins a new tape beside whatever is recording: a fresh tape directory, the mandate as it
+was given with no tape digest (capture takes such a word only on a tape that very run begins),
+the launcher's own --check, then the unit. It reads the digest of the tape's first envelope from
+capture's start line and pins the mandate to it for every later start, with no restart now. A
+word capture refuses is reported with capture's reason, and capture is started again on the
+same tape without it, so the tape records either way. While another capture runs, the new one's memory
 ceiling is what that one leaves and it yields the processor to it; retire lifts both.
 
 upgrade moves the tape capture is recording to a staged release: the release is held to its
@@ -267,29 +267,39 @@ def started(since, waited=120):
     return None
 def why():
     return sh('tail', '-n', '15', str(root / 'capture.err'), check=False)[-1200:]
+if mandate_path.exists():
+    os.replace(mandate_path, config / f'mandate.json.before-{genesis}')
+mandate_path.write_text(json.dumps(dict(mandate, tape=str(tape)), sort_keys=True))
+(config / 'capture.env').write_text(environment(f'--mandate {mandate_path} --mandate-sha256 {sha256(mandate_path)}'))
 mark = log.stat().st_size if log.exists() else 0
 sh('systemctl', 'start', 'semarb-capture')
 first = started(mark)
-if first is None:
-    raise SystemExit('capture did not state its tape: ' + why())
-sh('systemctl', 'enable', 'semarb-capture', 'semarb-recorder', 'semarb-order-audit')
-sh('systemctl', 'start', 'semarb-recorder', 'semarb-order-audit')
-# The tape exists, so the mandate names it by its first envelope, and capture takes it on a restart.
-if mandate_path.exists():
-    os.replace(mandate_path, config / f'mandate.json.before-{genesis}')
-mandate_path.write_text(json.dumps(dict(mandate, tape=str(tape), tape_sha256=first), sort_keys=True))
-(config / 'capture.env').write_text(environment(f'--mandate {mandate_path} --mandate-sha256 {sha256(mandate_path)}'))
-mark = log.stat().st_size
-sh('systemctl', 'restart', 'semarb-capture')
-word = 'taken' if started(mark) == first and active('semarb-capture') == 'active' else None
-refusal = None
+def restarts():
+    return int(sh('systemctl', 'show', 'semarb-capture', '-p', 'NRestarts', '--value').strip() or 0)
+def word_taken(before):
+    # capture binds the tape's order socket only once it holds a word; it exits on a refused one.
+    while True:
+        if (tape / 'submissions').exists():
+            return True
+        if active('semarb-capture') != 'active' or restarts() > before:
+            return False
+        time.sleep(1)
+word, refusal = ('taken', None) if first is not None and word_taken(restarts()) else (None, why())
 if word is None:
-    refusal = why()
+    # The word was refused (or capture did not start): the tape records without one.
     (config / 'capture.env').write_text(environment(''))
-    mark = log.stat().st_size
+    sh('systemctl', 'reset-failed', 'semarb-capture', check=False)
+    mark = log.stat().st_size if log.exists() else 0
     sh('systemctl', 'restart', 'semarb-capture')
-    if started(mark) != first:
-        raise SystemExit('capture refused the word and did not start again without it: ' + why())
+    first = started(mark)
+    if first is None:
+        raise SystemExit('capture did not start, with or without the word: ' + why())
+else:
+    # Every later start names this tape by its first envelope.
+    mandate_path.write_text(json.dumps(dict(mandate, tape=str(tape), tape_sha256=first), sort_keys=True))
+    (config / 'capture.env').write_text(environment(f'--mandate {mandate_path} --mandate-sha256 {sha256(mandate_path)}'))
+sh('systemctl', 'enable', 'semarb-capture', 'semarb-recorder', 'semarb-order-audit')
+sh('systemctl', 'restart', 'semarb-recorder', 'semarb-order-audit')
 print(json.dumps({'tape': str(tape), 'first_envelope': first, 'bus': bus, 'word': word, 'refusal': refusal,
                   'memory_ceiling': ceiling if others else None,
                   'capture': active('semarb-capture'), 'recorder': active('semarb-recorder'),
