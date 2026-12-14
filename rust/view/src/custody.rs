@@ -286,10 +286,12 @@ pub enum CatalogReply {
         why: String,
         cut: u64,
     },
-    /// Matching listings found at `cut`.
+    /// Matching listings found at `cut`, plus `complete` naming every issuer whose latest listing
+    /// walk stated its whole set at or before `cut` (`@montuno #3007`).
     Found {
         cut: u64,
         listings: Vec<Agreement>,
+        complete: Vec<String>,
     },
     /// Lowered System One relation (`reading::semantic::LoweredJointRelation`) at `cut`, tagged
     /// with the digest `form` of its `view::encoding::Forms` so mismatched builds fail closed.
@@ -346,7 +348,7 @@ choice!(CatalogRequest {
 choice!(CatalogReply {
     0 => Pinned(f0),
     1 => Unknown { why, cut },
-    2 => Found { cut, listings },
+    2 => Found { cut, listings, complete },
     3 => Lowered { cut, form, relation },
     4 => Changes { from, to, form, removed, replaced },
 });
@@ -480,6 +482,7 @@ mod tests {
             CatalogReply::Found {
                 cut: 42,
                 listings: vec![pin.listing.clone()],
+                complete: vec!["kalshi".to_owned()],
             },
             CatalogReply::Lowered {
                 cut: 42,

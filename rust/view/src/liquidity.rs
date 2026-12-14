@@ -409,17 +409,33 @@ impl LiquidityInventory {
         at: &UtcInstant,
         orders: impl IntoIterator<Item = (String, Agreement)>,
     ) -> Self {
-        Self::for_quotes(
-            folded,
-            at,
-            orders
-                .into_iter()
-                .chain(folded.view.liquidity_reservations().values().flat_map(|r| {
-                    r.uses
-                        .iter()
-                        .map(|u| (u.native.origin.clone(), u.native.listing.clone()))
-                })),
-        )
+        Self::for_orders_with_market(&folded.view, &folded.market, at, orders)
+    }
+
+    /// Like [`Self::for_orders`], reading books from an explicit `market` (such as a single-listing
+    /// Plane 2 shared-memory cell snapshot) while keeping all custody reservations and venue terms
+    /// from `view` without cloning `view`.
+    pub fn for_orders_with_market(
+        view: &View,
+        market: &Market,
+        at: &UtcInstant,
+        orders: impl IntoIterator<Item = (String, Agreement)>,
+    ) -> Self {
+        let mut scope = Scope::new();
+        for (origin, listing) in orders
+            .into_iter()
+            .chain(view.liquidity_reservations().values().flat_map(|r| {
+                r.uses
+                    .iter()
+                    .map(|u| (u.native.origin.clone(), u.native.listing.clone()))
+            }))
+        {
+            scope
+                .entry(origin)
+                .or_default()
+                .insert(scoped_key(listing.id()), listing);
+        }
+        Self::build(view, market, at, Some(&scope))
     }
 
     /// Public discovery has no account, reservation, word or funding inputs.

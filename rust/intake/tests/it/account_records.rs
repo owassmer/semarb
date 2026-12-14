@@ -697,10 +697,21 @@ fn plane1_custody_mode_matches_full_fold_on_all_four_venues_while_dropping_unpin
             }
         }
 
+        let mut custody_bytes = Vec::new();
+        view::encoding::Encoded::encode(custody.view(), &mut custody_bytes);
+        let mut full_bytes = Vec::new();
+        view::encoding::Encoded::encode(full.view(), &mut full_bytes);
+        assert!(
+            custody_bytes.len() < 100 * 1024 * 1024,
+            "{name}: custody encoded footprint {} exceeded 100 MiB",
+            custody_bytes.len()
+        );
         eprintln!(
-            "plane1_custody_parity {name} ({origin}): full_listings={} custody_listings={} unpinned_discovered={} accounts={} reserves={}",
+            "plane1_custody_parity {name} ({origin}): full_listings={} custody_listings={} full_bytes={} custody_bytes={} unpinned_discovered={} accounts={} reserves={}",
             full.view().listings().len(),
             custody.view().listings().len(),
+            full_bytes.len(),
+            custody_bytes.len(),
             cold_unpinned.len(),
             custody.view().accounts().len(),
             custody.view().open_reserves().len(),

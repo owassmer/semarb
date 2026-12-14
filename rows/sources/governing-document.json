@@ -7,8 +7,8 @@
   },
   "planes": {
     "frames": {
-      "{document}": "catalog",
-      "archive-manifest/{digest}": "catalog"
+      "{document}": ["custody", "catalog"],
+      "archive-manifest/{digest}": ["custody", "catalog"]
     }
   },
   "public": {

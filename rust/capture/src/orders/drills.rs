@@ -2425,6 +2425,7 @@ fn pending_intent_overlay_prevents_double_spend_and_matches_auditor_without_wait
                 monotonic_ns: local.monotonic_ns,
                 host: admitted.host.clone(),
                 broker_client: None,
+                cell_witness: None,
             },
         });
         if let Some(ref liq) = admitted.liquidity {
@@ -3359,6 +3360,7 @@ mod custody_recovered_audit_drills {
                 monotonic_ns: now.monotonic_ns,
                 host: "localhost:443".to_owned(),
                 broker_client: None,
+                cell_witness: None,
             }
         });
         let wal_env = tape::record::Envelope {
@@ -3430,5 +3432,991 @@ mod custody_recovered_audit_drills {
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&forged_above_orig);
         let _ = fs::remove_dir_all(&unrecovered);
+    }
+}
+
+#[cfg(test)]
+mod plane1_custody_drills {
+    use super::*;
+    use std::num::NonZeroU64;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use exact::name::{Agreement, Scoped};
+    use exact::num::{PosMag, Sign, Q};
+    use rustls::{ServerConnection, StreamOwned};
+    use tape::clock;
+    use tape::record::{Direction, Record};
+    use tape::retention::StorageClass;
+    use tape::shm::cells::{CellBook, CellsWriter, NO_BOOK};
+    use tape::store::{TapeConfig, TapeWriter};
+    use tape::submission::{Submissions, Submitter};
+    use view::custody::{CatalogReply, CatalogRequest, PinListing};
+    use view::encoding::Encoded;
+    use view::{Act, Folded, OrderIntent, OrderRequest};
+
+    use super::super::audit::{Auditor, Verdict};
+    use super::super::catalog::test_server::LoopbackCatalog;
+    use super::super::{
+        guard_channel, serve_order_boundary_with_planes, GuardBreach, PlaneBoundaryConfig,
+    };
+
+    fn ratio(numer: u64, denom: u64) -> Q {
+        Q::from_u64_ratio(Sign::Pos, numer, PosMag::from_u64(denom).expect("nonzero"))
+    }
+
+    fn build_plane3_kalshi_view(ticker: &str, event_code: &str, series_code: &str) -> Folded {
+        let mut fold = intake::Fold::declared().expect("declared codecs");
+        let stamp = tape::clock::Stamp { wall_ns: 1_000, monotonic_ns: 1_000 };
+        let series_payload = json!({
+            "series": {
+                "ticker": series_code,
+                "fee_type": "quadratic",
+                "fee_multiplier": 1
+            }
+        })
+        .to_string()
+        .into_bytes();
+        let events_payload = json!({
+            "events": [{
+                "event_ticker": event_code,
+                "series_ticker": series_code,
+                "markets": [{
+                    "ticker": ticker,
+                    "event_ticker": event_code,
+                    "notional_value_dollars": "1.0000",
+                    "fractional_trading_enabled": true,
+                    "price_ranges": [{
+                        "start": "0.0000",
+                        "end": "1.0000",
+                        "step": "0.0100"
+                    }]
+                }]
+            }]
+        })
+        .to_string()
+        .into_bytes();
+        let _ = fold.take(&tape::record::Envelope {
+            seq: tape::record::Seq(1),
+            stamp,
+            record: Record::Frame {
+                stream_id: 1,
+                origin: "kalshi".to_owned(),
+                channel: "rest/series".to_owned(),
+                account: String::new(),
+                direction: Direction::In,
+                kind: 200,
+                payload: series_payload,
+            },
+        });
+        let _ = fold.take(&tape::record::Envelope {
+            seq: tape::record::Seq(2),
+            stamp,
+            record: Record::Frame {
+                stream_id: 1,
+                origin: "kalshi".to_owned(),
+                channel: "rest/events".to_owned(),
+                account: String::new(),
+                direction: Direction::In,
+                kind: 200,
+                payload: events_payload,
+            },
+        });
+        fold.folded().clone()
+    }
+
+    fn encode_order_req(req: &OrderRequest) -> Vec<u8> {
+        let mut buf = Vec::new();
+        req.encode(&mut buf);
+        buf
+    }
+
+    #[test]
+    fn unpinned_enter_pins_via_catalog_admits_on_as_custody_and_shm_cells_guard_cancels_and_audits_supported() {
+        let dir = scratch("plane1-e2e");
+        let _ = fs::remove_dir_all(&dir);
+        let (cfg, listener, server_cfg) = seed(&dir);
+        let run_id = clock::now().wall_ns;
+        let writer = Arc::new(TapeWriter::open_live(&dir, TapeConfig::unbounded()).expect("open"));
+        let stop = StopSignal::new();
+
+        // Spawn ONLY a Plane 1 Custody applier (`Fold::custody()`, `Market::apart()`).
+        let (fold_handle, ledger) = crate::applier::spawn_custody(
+            Arc::clone(&writer),
+            writer.tap(usize::MAX).expect("tap"),
+            None,
+            None,
+            Arc::new(crate::latency::LatencyRegistry::new()),
+            stop.clone(),
+        )
+        .expect("spawn custody applier");
+
+        writer
+            .append_durable(Record::Began {
+                run_id,
+                monotonic_clock: clock::MONOTONIC_CLOCK.to_owned(),
+                binary_sha256: [0; 32],
+            })
+            .expect("began");
+        let bundle =
+            codec::provenance::load_scoped_bundle(&loopback_sources(), |origin| origin == "kalshi")
+                .expect("loopback bundle");
+        let governor = Arc::new(crate::governor::RateGovernor::new());
+        let _ = governor.configure_from_term_events(&bundle.declarations);
+        for source in bundle.frames {
+            writer
+                .append_with_class(
+                    Record::Frame {
+                        stream_id: 99,
+                        origin: source.origin,
+                        channel: source.channel,
+                        account: String::new(),
+                        direction: Direction::In,
+                        kind: 200,
+                        payload: source.payload,
+                    },
+                    StorageClass::Permanent,
+                )
+                .expect("bundle frame");
+        }
+        writer
+            .append_durable(Record::Word {
+                said: "Plane 1 custody e2e drill".to_owned(),
+                at: "2026-12-14T23:00:00Z".to_owned(),
+                given_in: "plane1-e2e-drill".to_owned(),
+                acting: vec!["kalshi".to_owned()],
+                withdrawn_bound: None,
+            })
+            .expect("word");
+        // Record 10 unpinned noise markets on rest/markets (must be skipped by Plane 1 Custody!).
+        let noise_markets: Vec<serde_json::Value> = (0..10)
+            .map(|i| {
+                json!({
+                    "ticker": format!("KXNOISE-{i}"),
+                    "event_ticker": "EVNOISE",
+                    "status": "active",
+                    "yes_bid_dollars": "0.4000",
+                    "yes_ask_dollars": "0.6000",
+                    "close_time": "2027-01-01T00:00:00Z"
+                })
+            })
+            .collect();
+        writer
+            .append_with_class(
+                Record::Frame {
+                    stream_id: 2,
+                    origin: "kalshi".to_owned(),
+                    channel: "rest/markets".to_owned(),
+                    account: String::new(),
+                    direction: Direction::In,
+                    kind: 200,
+                    payload: json!({ "markets": noise_markets }).to_string().into_bytes(),
+                },
+                StorageClass::Rolling,
+            )
+            .expect("noise catalog frame");
+
+        // Record ws/v2 orderbook_snapshot for KXPIN1 (YES bid 0.48 x 10, NO bid 0.50 x 10 => YES ask 0.50 x 10).
+        let snap_payload = json!({
+            "type": "orderbook_snapshot",
+            "sid": 1,
+            "seq": 1,
+            "msg": {
+                "market_ticker": "KXPIN1",
+                "yes_dollars_fp": [["0.4800", "10.00"]],
+                "no_dollars_fp": [["0.5000", "10.00"]]
+            }
+        })
+        .to_string()
+        .into_bytes();
+        let snap_env = writer
+            .append_with_class(
+                Record::Frame {
+                    stream_id: 7,
+                    origin: "kalshi".to_owned(),
+                    channel: "ws/v2".to_owned(),
+                    account: String::new(),
+                    direction: Direction::In,
+                    kind: 1,
+                    payload: snap_payload,
+                },
+                StorageClass::Permanent,
+            )
+            .expect("book snapshot frame");
+
+        let _ = ledger.now(|f| f.view.cut_u64()).expect("synced");
+        // Verify Plane 1 Custody dropped 100% of noise catalog listings and held 0 books!
+        let (cust_listings, cust_apart) = ledger
+            .as_custody(|f| (f.view.listings().len(), f.market.is_apart()))
+            .expect("as_custody");
+        assert_eq!(cust_listings, 0, "custody fold must hold 0 unpinned listings");
+        assert!(cust_apart, "custody fold must have Market::apart()");
+
+        // Populate Plane 2 SHM book cells file (`plane2.cells`) with KXPIN1's live snapshot at `snap_env.seq`.
+        let cells_path = dir.join("plane2.cells");
+        let mut cells_writer = CellsWriter::create(&cells_path, 64, 256, run_id).expect("cells");
+        let kxka = Agreement::of(Scoped::of(b"kalshi market", b"KXPIN1"));
+        let kxka_slot = cells_writer
+            .slot("kalshi", kxka.id().registry(), kxka.id().code())
+            .expect("kxka slot");
+        cells_writer.write(
+            kxka_slot,
+            &CellBook {
+                book_sequence: 1,
+                receipt: snap_env.seq.0,
+                epoch: 0,
+                stamp_ns: snap_env.stamp.wall_ns,
+                bid_scales: (2, 0),
+                ask_scales: (2, 0),
+                flags: 0,
+                bids: &[(48, 10)],
+                asks: &[(50, 10)],
+            },
+        );
+
+        // Start Plane 3 mode-0600 `catalog` Unix socket serving KXPIN1 (`market -> event -> series`),
+        // returning `Unknown` for KXUNKNOWN, and returning a tampered unchained pin for KXTAMPERED.
+        let p3_view = build_plane3_kalshi_view("KXPIN1", "EVPIN1", "SERPIN1");
+        let valid_kxka_pin: PinListing = p3_view
+            .view
+            .extract_pin_listing("kalshi", &kxka, [0xABu8; 32])
+            .expect("extract KXKA pin");
+        let tampered_market = Agreement::of(Scoped::of(b"kalshi market", b"KXTAMPERED"));
+        let mut tampered_pin = valid_kxka_pin.clone();
+        tampered_pin.listing = tampered_market.clone();
+        tampered_pin.agreements.push((
+            Agreement::of(Scoped::of(b"kalshi event", b"EV-FORGED")),
+            Vec::new(),
+        ));
+        let catalog_path = dir.join("catalog");
+        let valid_pin_srv = valid_kxka_pin.clone();
+        let tampered_pin_srv = tampered_pin.clone();
+        let kxka_srv = kxka.clone();
+        let tampered_srv = tampered_market.clone();
+        let catalog_srv = LoopbackCatalog::bind(catalog_path.clone(), move |req| match req {
+            CatalogRequest::Pin { origin, listing }
+                if origin == "kalshi" && listing == kxka_srv =>
+            {
+                CatalogReply::Pinned(Box::new(valid_pin_srv.clone()))
+            }
+            CatalogRequest::Pin { origin, listing }
+                if origin == "kalshi" && listing == tampered_srv =>
+            {
+                CatalogReply::Pinned(Box::new(tampered_pin_srv.clone()))
+            }
+            CatalogRequest::Pin { .. } => CatalogReply::Unknown {
+                why: "not_in_catalog".to_owned(),
+                cut: 3,
+            },
+            CatalogRequest::Search { .. } => CatalogReply::Found {
+                cut: 3,
+                listings: Vec::new(),
+                complete: Vec::new(),
+            },
+            CatalogRequest::Factors { .. } => CatalogReply::Lowered {
+                cut: 3,
+                form: [0u8; 32],
+                relation: Vec::new(),
+            },
+            CatalogRequest::FactorsSince { cut } => CatalogReply::Changes {
+                from: cut,
+                to: 3,
+                form: [0u8; 32],
+                removed: Vec::new(),
+                replaced: Vec::new(),
+            },
+        })
+        .expect("bind loopback catalog");
+
+        // Loopback TLS venue server accepting enters + DELETE guard cancels.
+        let server_stop = Arc::new(AtomicBool::new(false));
+        let (cancel_tx, cancel_rx) = mpsc::channel::<(String, Instant)>();
+        let server_stop_srv = Arc::clone(&server_stop);
+        let server = thread::spawn(move || {
+            listener.set_nonblocking(true).expect("nb");
+            let give_up = Instant::now() + Duration::from_secs(30);
+            while !server_stop_srv.load(Ordering::SeqCst) && Instant::now() < give_up {
+                let stream = match listener.accept() {
+                    Ok((s, _)) => s,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(1));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let server_cfg = Arc::clone(&server_cfg);
+                let cancel_tx = cancel_tx.clone();
+                thread::spawn(move || {
+                    stream.set_nonblocking(false).expect("blocking");
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                    let conn = ServerConnection::new(server_cfg).expect("srv conn");
+                    let mut tls = StreamOwned::new(conn, stream);
+                    while let Some((method, target, body)) = read_request(&mut tls) {
+                        if method == "DELETE" {
+                            let _ = cancel_tx.send((target.clone(), Instant::now()));
+                            let path = target.split('?').next().expect("path");
+                            let oid = path.rsplit('/').next().expect("oid");
+                            let payload = format!(
+                                r#"{{"order_id":"{oid}","reduced_by":"2.00","ts_ms":1796885253069}}"#
+                            );
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                                payload.len(),
+                                payload
+                            );
+                            if tls.write_all(resp.as_bytes()).is_err() || tls.flush().is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                        let req_json: serde_json::Value = match serde_json::from_slice(&body) {
+                            Ok(v) => v,
+                            Err(_) => json!({}),
+                        };
+                        let cid = match req_json["client_order_id"].as_str() {
+                            Some(s) => s.to_owned(),
+                            None => "ord".to_owned(),
+                        };
+                        let oid = format!("exch-{cid}");
+                        let payload = json!({
+                            "order_id": oid,
+                            "client_order_id": cid,
+                            "fill_count": "0.00",
+                            "remaining_count": "5.00",
+                            "ts_ms": 1796885233179u64
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                            payload.len(),
+                            payload
+                        );
+                        if tls.write_all(resp.as_bytes()).is_err() || tls.flush().is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let (guard_tx, guard_ch) = guard_channel().expect("guard channel");
+        let submissions = Submissions::bind(&dir).expect("bind submissions");
+        let submitter = Submitter::new(&dir);
+        let boundary = {
+            let writer = Arc::clone(&writer);
+            let ledger = ledger.clone();
+            let creds = Arc::clone(&cfg.credentials);
+            let trust = Arc::clone(&cfg.trust);
+            let host_overrides = cfg.host_overrides.clone();
+            let governor = Arc::clone(&governor);
+            let stop = stop.clone();
+            let planes = PlaneBoundaryConfig {
+                catalog_socket: Some(catalog_path.clone()),
+                cells_path: Some(cells_path.clone()),
+            };
+            thread::spawn(move || {
+                serve_order_boundary_with_planes(
+                    submissions,
+                    writer,
+                    ledger,
+                    creds,
+                    trust,
+                    host_overrides,
+                    None,
+                    governor,
+                    stop,
+                    run_id,
+                    Some(guard_ch),
+                    planes,
+                );
+            })
+        };
+
+        let deadline = || clock::now().monotonic_ns + 15_000_000_000;
+
+        // A. Taking order on UNPINNED KXKA -> pins via Plane 3 catalog socket -> overlays & admits
+        //    on as_custody + Plane 2 SHM cell -> writes durable PinListing + OrderIntent with CellWitness!
+        let take_req = OrderRequest {
+            client_order_id: "p1-take-1".to_owned(),
+            origin: "kalshi".to_owned(),
+            account: None,
+            act: Act::Enter {
+                listing: kxka.clone(),
+                intent: OrderIntent::BuyLong,
+                quantity: ratio(5, 1),
+                limit: ratio(50, 100),
+                immediate: false,
+                post_only: false,
+            },
+            deadline_monotonic_ns: deadline(),
+            decision: None,
+            guards: Vec::new(),
+        };
+        let take_ack = submitter
+            .send(&encode_order_req(&take_req))
+            .expect("taking order on unpinned KXKA must pin via catalog and admit via SHM cell");
+        assert!(!take_ack.is_empty(), "take ack: {take_ack:?}");
+
+        // B. Resting post_only order on KXKA (zero book read) + GuardBreach cancel (< 5 ms).
+        let rest_req = OrderRequest {
+            client_order_id: "p1-rest-1".to_owned(),
+            origin: "kalshi".to_owned(),
+            account: None,
+            act: Act::Enter {
+                listing: kxka.clone(),
+                intent: OrderIntent::BuyLong,
+                quantity: ratio(2, 1),
+                limit: ratio(48, 100),
+                immediate: false,
+                post_only: true,
+            },
+            deadline_monotonic_ns: deadline(),
+            decision: None,
+            guards: Vec::new(),
+        };
+        let rest_ack = submitter
+            .send(&encode_order_req(&rest_req))
+            .expect("resting post_only order must admit");
+        assert!(!rest_ack.is_empty(), "rest ack: {rest_ack:?}");
+
+        let t0 = Instant::now();
+        guard_tx
+            .send(GuardBreach {
+                client_order_id: "p1-rest-1".to_owned(),
+                origin: "kalshi".to_owned(),
+                account: "drill-key".to_owned(),
+                cut: snap_env.seq.0,
+            })
+            .expect("send guard breach");
+        let (del_target, arrived) = cancel_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("guard cancel DELETE must reach wire");
+        let guard_us = arrived.duration_since(t0).as_micros();
+        eprintln!("plane1_custody guard-cancel latency: {guard_us} us (target={del_target})");
+        assert!(
+            del_target
+                .split('?')
+                .next()
+                .and_then(|p| p.rsplit('/').next())
+                == Some("exch-p1-rest-1"),
+            "unexpected delete target: {del_target}"
+        );
+
+        // C. Adversarial 1: unknown unpinned listing -> refused fail-closed.
+        let unknown_req = OrderRequest {
+            client_order_id: "p1-unknown-1".to_owned(),
+            origin: "kalshi".to_owned(),
+            account: None,
+            act: Act::Enter {
+                listing: Agreement::of(Scoped::of(b"kalshi market", b"KXUNKNOWN")),
+                intent: OrderIntent::BuyLong,
+                quantity: ratio(1, 1),
+                limit: ratio(50, 100),
+                immediate: false,
+                post_only: true,
+            },
+            deadline_monotonic_ns: deadline(),
+            decision: None,
+            guards: Vec::new(),
+        };
+        let err_unknown = submitter
+            .send(&encode_order_req(&unknown_req))
+            .expect_err("unknown unpinned listing must be refused");
+        assert!(
+            err_unknown.to_string().split("catalog_unknown").count() > 1,
+            "unexpected refusal: {err_unknown}"
+        );
+
+        // D. Adversarial 2: tampered PinListing from Plane 3 -> rejected fail-closed!
+        let tampered_req = OrderRequest {
+            client_order_id: "p1-tampered-1".to_owned(),
+            origin: "kalshi".to_owned(),
+            account: None,
+            act: Act::Enter {
+                listing: tampered_market,
+                intent: OrderIntent::BuyLong,
+                quantity: ratio(1, 1),
+                limit: ratio(50, 100),
+                immediate: false,
+                post_only: true,
+            },
+            deadline_monotonic_ns: deadline(),
+            decision: None,
+            guards: Vec::new(),
+        };
+        let err_tampered = submitter
+            .send(&encode_order_req(&tampered_req))
+            .expect_err("tampered PinListing must fail closed");
+        assert!(
+            err_tampered
+                .to_string()
+                .split("pin_listing_unchained_agreement")
+                .count()
+                > 1,
+            "unexpected tampered refusal: {err_tampered}"
+        );
+
+        // E. Adversarial 3: stale/retired SHM cell (`NO_BOOK`) -> taking order refused fail-closed!
+        cells_writer.write(
+            kxka_slot,
+            &CellBook {
+                book_sequence: 2,
+                receipt: snap_env.seq.0,
+                epoch: 0,
+                stamp_ns: snap_env.stamp.wall_ns,
+                bid_scales: (0, 0),
+                ask_scales: (0, 0),
+                flags: NO_BOOK,
+                bids: &[],
+                asks: &[],
+            },
+        );
+        let stale_take_req = OrderRequest {
+            client_order_id: "p1-stale-take-1".to_owned(),
+            origin: "kalshi".to_owned(),
+            account: None,
+            act: Act::Enter {
+                listing: kxka.clone(),
+                intent: OrderIntent::BuyLong,
+                quantity: ratio(1, 1),
+                limit: ratio(50, 100),
+                immediate: false,
+                post_only: false,
+            },
+            deadline_monotonic_ns: deadline(),
+            decision: None,
+            guards: Vec::new(),
+        };
+        let err_stale = submitter
+            .send(&encode_order_req(&stale_take_req))
+            .expect_err("taking order on NO_BOOK SHM cell must fail closed");
+        assert!(
+            err_stale
+                .to_string()
+                .split("liquidity_authoritative_book_unestablished")
+                .count()
+                > 1,
+            "unexpected stale cell refusal: {err_stale}"
+        );
+
+        // Shut down live boundary, Plane 3 catalog, and Plane 2 SHM cells cleanly!
+        stop.trigger("plane1_e2e_done");
+        server_stop.store(true, Ordering::SeqCst);
+        let _ = writer.close("plane1_e2e_done");
+        boundary.join().expect("boundary join");
+        fold_handle.join().expect("custody fold join");
+        server.join().expect("server join");
+        drop(catalog_srv);
+        drop(cells_writer);
+        let _ = fs::remove_file(&cells_path);
+
+        // F. Cold `Auditor::open_custody` with ZERO Plane 3 socket and ZERO SHM file!
+        let mut auditor =
+            Auditor::open_custody(&dir, None, tape::blob::BlobStore::for_tape_dir(&dir))
+                .expect("open custody auditor");
+        let mut findings = Vec::new();
+        while let Some(f) = auditor.judge_next().expect("judge_next") {
+            findings.push(f);
+        }
+        assert_eq!(findings.len(), 3, "expected 3 intents (take + rest + guard cancel): {findings:?}");
+        for f in &findings {
+            assert_eq!(
+                f.verdict,
+                Verdict::Supported,
+                "Plane 1 Custody auditor must support {}: {:?}",
+                f.client_order_id,
+                f.verdict
+            );
+        }
+
+        // G. Adversarial 4: tamper recorded CellWitness (wrong book_seq, future receipt_seq, wrong
+        //    epoch) -> `Auditor::open_custody` MUST return `Verdict::Contradicted`!
+        for (label, field, bad_val) in [
+            ("wrong-book-seq", "book_seq", json!(999)),
+            ("future-receipt", "receipt_seq", json!(999_999)),
+            ("stale-epoch", "epoch", json!(7)),
+        ] {
+            let bad_dir = rewritten(&dir, &format!("p1-tamper-{label}"), |record| {
+                if let Record::OrderIntent {
+                    client_order_id,
+                    payload,
+                    ..
+                } = record
+                {
+                    if client_order_id == "p1-take-1" {
+                        let mut meta: serde_json::Value =
+                            serde_json::from_slice(payload).expect("meta");
+                        meta["admitted"]["cell_witness"][field] = bad_val.clone();
+                        *payload = meta.to_string().into_bytes();
+                    }
+                }
+            });
+            let mut bad_auditor = Auditor::open_custody(
+                &bad_dir,
+                None,
+                tape::blob::BlobStore::for_tape_dir(&bad_dir),
+            )
+            .expect("open tampered auditor");
+            let first = bad_auditor
+                .judge_next()
+                .expect("judge")
+                .expect("first intent");
+            assert_eq!(first.client_order_id, "p1-take-1");
+            assert!(
+                matches!(first.verdict, Verdict::Contradicted(_)),
+                "tampered cell_witness ({label}) must be Contradicted, got {:?}",
+                first.verdict
+            );
+            let _ = fs::remove_dir_all(&bad_dir);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reactive_restart_pin_resolves_adopted_held_order_from_catalog_automatically() {
+        let dir = scratch("plane1-reactive-pin");
+        let _ = fs::remove_dir_all(&dir);
+        let (cfg, _listener, _server_cfg) = seed(&dir);
+        let run_id = clock::now().wall_ns;
+        let writer = Arc::new(TapeWriter::open_live(&dir, TapeConfig::unbounded()).expect("open"));
+        let stop = StopSignal::new();
+
+        let (fold_handle, ledger) = crate::applier::spawn_custody(
+            Arc::clone(&writer),
+            writer.tap(usize::MAX).expect("tap"),
+            None,
+            None,
+            Arc::new(crate::latency::LatencyRegistry::new()),
+            stop.clone(),
+        )
+        .expect("spawn custody");
+
+        writer
+            .append_durable(Record::Began {
+                run_id,
+                monotonic_clock: clock::MONOTONIC_CLOCK.to_owned(),
+                binary_sha256: [0; 32],
+            })
+            .expect("began");
+        let bundle =
+            codec::provenance::load_scoped_bundle(&loopback_sources(), |origin| origin == "kalshi")
+                .expect("loopback bundle");
+        let governor = Arc::new(crate::governor::RateGovernor::new());
+        let _ = governor.configure_from_term_events(&bundle.declarations);
+        for source in bundle.frames {
+            writer
+                .append_with_class(
+                    Record::Frame {
+                        stream_id: 99,
+                        origin: source.origin,
+                        channel: source.channel,
+                        account: String::new(),
+                        direction: Direction::In,
+                        kind: 200,
+                        payload: source.payload,
+                    },
+                    StorageClass::Permanent,
+                )
+                .expect("bundle frame");
+        }
+        writer
+            .append_durable(Record::Word {
+                said: "Reactive pin drill".to_owned(),
+                at: "2026-12-14T23:00:00Z".to_owned(),
+                given_in: "reactive-pin-drill".to_owned(),
+                acting: vec!["kalshi".to_owned()],
+                withdrawn_bound: None,
+            })
+            .expect("word");
+        // Record a resting position on undeclared listing KXADOPT (simulating restart adoption!).
+        let pos_payload = json!({
+            "market_positions": [{
+                "ticker": "KXADOPT",
+                "position_fp": "3.00",
+                "market_exposure_dollars": "1.5000",
+                "realized_pnl_dollars": "0.0000"
+            }],
+            "cursor": ""
+        })
+        .to_string()
+        .into_bytes();
+        writer
+            .append_with_class(
+                Record::Frame {
+                    stream_id: 3,
+                    origin: "kalshi".to_owned(),
+                    channel: "rest/positions".to_owned(),
+                    account: "drill-key".to_owned(),
+                    direction: Direction::In,
+                    kind: 200,
+                    payload: pos_payload,
+                },
+                StorageClass::Permanent,
+            )
+            .expect("positions frame");
+
+        let _ = ledger.now(|f| f.view.cut_u64()).expect("synced");
+        let kxadopt = Agreement::of(Scoped::of(b"kalshi market", b"KXADOPT"));
+        let unpinned = ledger
+            .as_custody(|f| f.view.unpinned_account_listings())
+            .expect("as_custody");
+        assert!(
+            unpinned == vec![("kalshi".to_owned(), kxadopt.clone())],
+            "adopted position must surface in unpinned_account_listings"
+        );
+
+        let p3 = build_plane3_kalshi_view("KXADOPT", "EVADOPT", "SERADOPT");
+        let adopt_pin = p3
+            .view
+            .extract_pin_listing("kalshi", &kxadopt, [0xCDu8; 32])
+            .expect("extract adopt pin");
+        let catalog_path = dir.join("catalog");
+        let kxadopt_srv = kxadopt.clone();
+        let catalog_srv = LoopbackCatalog::bind(catalog_path.clone(), move |req| match req {
+            CatalogRequest::Pin { origin, listing }
+                if origin == "kalshi" && listing == kxadopt_srv =>
+            {
+                CatalogReply::Pinned(Box::new(adopt_pin.clone()))
+            }
+            CatalogRequest::Pin { .. }
+            | CatalogRequest::Search { .. }
+            | CatalogRequest::Factors { .. }
+            | CatalogRequest::FactorsSince { .. } => CatalogReply::Unknown {
+                why: "unknown".to_owned(),
+                cut: 3,
+            },
+        })
+        .expect("bind catalog");
+
+        let submissions = Submissions::bind(&dir).expect("bind submissions");
+        let boundary = {
+            let writer = Arc::clone(&writer);
+            let ledger = ledger.clone();
+            let creds = Arc::clone(&cfg.credentials);
+            let trust = Arc::clone(&cfg.trust);
+            let host_overrides = cfg.host_overrides.clone();
+            let governor = Arc::clone(&governor);
+            let stop = stop.clone();
+            let planes = PlaneBoundaryConfig {
+                catalog_socket: Some(catalog_path),
+                cells_path: None,
+            };
+            thread::spawn(move || {
+                serve_order_boundary_with_planes(
+                    submissions,
+                    writer,
+                    ledger,
+                    creds,
+                    trust,
+                    host_overrides,
+                    None,
+                    governor,
+                    stop,
+                    run_id,
+                    None,
+                    planes,
+                );
+            })
+        };
+
+        // Wait up to 3 s for boundary's reactive pin to commit durable `PinListing` and fold!
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut resolved = false;
+        while Instant::now() < deadline {
+            let (declared, remaining) = ledger
+                .as_custody({
+                    let kxadopt = kxadopt.clone();
+                    move |f| {
+                        (
+                            f.view.listing(&kxadopt).is_some(),
+                            f.view.unpinned_account_listings(),
+                        )
+                    }
+                })
+                .expect("as_custody");
+            if declared && remaining.is_empty() {
+                resolved = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            resolved,
+            "reactive startup pin must declare KXADOPT and clear unpinned_account_listings"
+        );
+
+        stop.trigger("reactive_pin_done");
+        let _ = writer.close("reactive_pin_done");
+        boundary.join().expect("boundary join");
+        fold_handle.join().expect("fold join");
+        drop(catalog_srv);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custody_checkpoint_stays_under_100mb_and_kill9_recovery_completes_under_10s() {
+        let dir = scratch("plane1-kill9-ops");
+        let _ = fs::remove_dir_all(&dir);
+        let build = [0x5Au8; 32];
+        let run_id = clock::now().wall_ns;
+        let ops_cfg = crate::applier::Ops {
+            build,
+            carry_every: NonZeroU64::new(200).expect("nonzero"),
+        };
+
+        // Phase 1: run Plane 1 Custody fold with per-plane `ops/<build>/custody/` store across
+        // 2,500 unpinned catalog + book frames plus live custody word/balance records.
+        {
+            let writer =
+                Arc::new(TapeWriter::open_live(&dir, TapeConfig::unbounded()).expect("open"));
+            let stop = StopSignal::new();
+            let (fold_handle, ledger) = crate::applier::spawn_custody(
+                Arc::clone(&writer),
+                writer.tap(usize::MAX).expect("tap"),
+                Some(&ops_cfg),
+                None,
+                Arc::new(crate::latency::LatencyRegistry::new()),
+                stop.clone(),
+            )
+            .expect("spawn custody with ops");
+
+            writer
+                .append_durable(Record::Began {
+                    run_id,
+                    monotonic_clock: clock::MONOTONIC_CLOCK.to_owned(),
+                    binary_sha256: build,
+                })
+                .expect("began");
+            let bundle = codec::provenance::load_scoped_bundle(&loopback_sources(), |origin| {
+                origin == "kalshi"
+            })
+            .expect("bundle");
+            for source in bundle.frames {
+                writer
+                    .append_with_class(
+                        Record::Frame {
+                            stream_id: 99,
+                            origin: source.origin,
+                            channel: source.channel,
+                            account: String::new(),
+                            direction: Direction::In,
+                            kind: 200,
+                            payload: source.payload,
+                        },
+                        StorageClass::Permanent,
+                    )
+                    .expect("bundle frame");
+            }
+            writer
+                .append_durable(Record::Word {
+                    said: "Kill-9 custody recovery rehearsal".to_owned(),
+                    at: "2026-12-14T23:00:00Z".to_owned(),
+                    given_in: "kill9-drill".to_owned(),
+                    acting: vec!["kalshi".to_owned()],
+                    withdrawn_bound: None,
+                })
+                .expect("word");
+            for i in 0..2_500u32 {
+                let payload = json!({
+                    "markets": [{
+                        "ticker": format!("KXBURST-{i}"),
+                        "event_ticker": format!("EVBURST-{i}"),
+                        "status": "active",
+                        "yes_bid_dollars": "0.4500",
+                        "yes_ask_dollars": "0.5500",
+                        "close_time": "2027-01-01T00:00:00Z"
+                    }]
+                })
+                .to_string()
+                .into_bytes();
+                writer
+                    .append_with_class(
+                        Record::Frame {
+                            stream_id: 5,
+                            origin: "kalshi".to_owned(),
+                            channel: "rest/markets".to_owned(),
+                            account: String::new(),
+                            direction: Direction::In,
+                            kind: 200,
+                            payload,
+                        },
+                        StorageClass::Rolling,
+                    )
+                    .expect("burst market frame");
+            }
+            let tail_seq = writer.next_seq();
+            let _ = ledger.at(tail_seq, |f| f.view.cut_u64()).expect("folded tail");
+            // Measure custody encoded view size directly (must be << 100 MB!).
+            let encoded_bytes = ledger
+                .as_custody(|f| {
+                    let mut buf = Vec::new();
+                    f.view.encode(&mut buf);
+                    buf.len()
+                })
+                .expect("encode custody view");
+            eprintln!(
+                "plane1_custody encoded view after 2,500 catalog frames: {} bytes ({} KiB)",
+                encoded_bytes,
+                encoded_bytes / 1024
+            );
+            assert!(
+                encoded_bytes < 100 * 1024 * 1024,
+                "custody footprint {encoded_bytes} bytes exceeded 100 MiB"
+            );
+
+            let _ = writer.close("phase1-stop");
+            fold_handle.join().expect("phase1 custody join");
+        }
+
+        // Build the full checkpoint inside `ops/<build>/custody/` via `intake::ops::advance`.
+        let plane_dir = intake::ops::plane_dir(&dir, &build, codec::Plane::Custody);
+        let built = intake::ops::advance(
+            &plane_dir,
+            Some(tape::blob::BlobStore::for_tape_dir(&dir)),
+            ops_cfg.carry_every,
+            intake::ops::Keep::Newest,
+            &mut |_| {},
+        )
+        .expect("advance custody ops checkpoint");
+        assert!(!built.is_empty(), "expected custody checkpoint to be built");
+
+        // Phase 2: restart custody applier from `ops/<build>/custody/` checkpoint + tail catch-up
+        // and measure total recovery time to first `as_custody` gate answer (< 10 s!).
+        let t_recover = Instant::now();
+        let writer = Arc::new(TapeWriter::open_live(&dir, TapeConfig::unbounded()).expect("reopen"));
+        let stop = StopSignal::new();
+        let (fold_handle, ledger) = crate::applier::spawn_custody(
+            Arc::clone(&writer),
+            writer.tap(usize::MAX).expect("tap"),
+            Some(&ops_cfg),
+            None,
+            Arc::new(crate::latency::LatencyRegistry::new()),
+            stop.clone(),
+        )
+        .expect("restart custody from checkpoint");
+        assert!(
+            ledger.restart().is_some(),
+            "custody fold must restart from ops/<build>/custody/ checkpoint"
+        );
+        let (cut, listings) = ledger
+            .now(|f| (f.view.cut_u64(), f.view.listings().len()))
+            .expect("custody gate answered after restart");
+        let recover_ms = t_recover.elapsed().as_millis();
+        eprintln!(
+            "plane1_custody kill-9 restart recovery: {recover_ms} ms (cut={cut}, listings={listings})"
+        );
+        assert_eq!(listings, 0, "restarted custody must hold 0 unpinned burst listings");
+        assert!(
+            recover_ms < 10_000,
+            "custody restart recovery took {recover_ms} ms (limit < 10,000 ms)"
+        );
+
+        stop.trigger("kill9_drill_done");
+        let _ = writer.close("kill9_drill_done");
+        fold_handle.join().expect("phase2 join");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1133,6 +1133,14 @@ impl Fold {
         fold
     }
 
+    /// Construct a Plane 1 Custody fold that verifies and retains each named governing body at its
+    /// recorded cut while dropping public books and unpinned catalog listings in O(1).
+    pub fn custody_with_blob_store(blob_store: BlobStore) -> Self {
+        let mut fold = Self::custody();
+        fold.blob_store = Some(blob_store);
+        fold
+    }
+
     /// Attach or replace the content-addressed [`BlobStore`] checked on governing headers.
     pub fn set_blob_store(&mut self, blob_store: BlobStore) {
         self.blob_store = Some(blob_store);
@@ -1395,6 +1403,63 @@ impl Fold {
     /// [`View`]. Equivalent to `self.take_projected(env, |_| true)`.
     pub fn take(&mut self, env: &Envelope) -> FoldOutcome {
         self.take_projected(env, |_| true)
+    }
+
+    /// Take one receipt strictly for `plane`, consulting [`Codecs::plane`] / [`Codecs::sent_plane`]
+    /// before decoding any frame. Receipts routed exclusively to other planes advance the cut and
+    /// clock in O(1) without decoding payloads.
+    pub fn take_for_plane(&mut self, env: &Envelope, plane: codec::Plane) -> FoldOutcome {
+        if let Record::Frame {
+            origin,
+            channel,
+            direction,
+            payload,
+            ..
+        } = &env.record
+        {
+            if channel != codec::DECLARATIONS {
+                let codecs = self.codecs();
+                if codecs.binding(origin, channel).is_ok() {
+                    let place = match direction {
+                        Direction::In => codecs.plane(origin, channel, payload),
+                        Direction::Out => codecs.sent_plane(origin, channel, payload),
+                    };
+                    if let Ok(place) = place {
+                        if !place.has(plane) {
+                            let cut = env.seq.0;
+                            let stamp = Stamp {
+                                wall_ns: env.stamp.wall_ns,
+                                monotonic_ns: env.stamp.monotonic_ns,
+                            };
+                            self.count.records += 1;
+                            self.folded.view.advance(cut, stamp);
+                            return FoldOutcome {
+                                trade: None,
+                                reportable: None,
+                                cut,
+                                stamp,
+                                transition: Transition {
+                                    cut,
+                                    stamp,
+                                    ops: vec![Op::Advance],
+                                },
+                                events: Vec::new(),
+                                observations: Vec::new(),
+                                bulletins: Vec::new(),
+                                decode_error: None,
+                                forecast_receipt: None,
+                                latency: Vec::new(),
+                                routes: Vec::new(),
+                                requests: Vec::new(),
+                                stated_by: None,
+                                public: false,
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        self.take(env)
     }
 
     /// Fold one envelope through the exact same canonical session decoder, cut/stamp advancement,

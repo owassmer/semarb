@@ -881,6 +881,11 @@ impl Publisher {
         &self.fold
     }
 
+    /// Ensure the underlying fold's view has Plane 1 Custody mode set.
+    pub fn set_custody_only(&mut self, custody_only: bool) {
+        self.fold.folded_mut().view.set_custody_only(custody_only);
+    }
+
     pub(crate) fn fold_mut(&mut self) -> &mut Fold {
         &mut self.fold
     }
@@ -976,6 +981,18 @@ impl Publisher {
     pub fn take(&mut self, env: &Envelope) -> io::Result<Arc<Published>> {
         let receipt = Receipt::of(&env.record);
         let outcome = self.fold.take(env);
+        self.publish(receipt, outcome)
+    }
+
+    /// Fold one receipt strictly for `plane` ([`Fold::take_for_plane`]), skipping non-matching
+    /// frame decodes in O(1), and publish its step.
+    pub fn take_for_plane(
+        &mut self,
+        env: &Envelope,
+        plane: codec::Plane,
+    ) -> io::Result<Arc<Published>> {
+        let receipt = Receipt::of(&env.record);
+        let outcome = self.fold.take_for_plane(env, plane);
         self.publish(receipt, outcome)
     }
 

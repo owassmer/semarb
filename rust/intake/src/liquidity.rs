@@ -8,13 +8,220 @@ use codec::order_wire::{decode_order_wire, OrderQtyWire};
 use exact::certificate::Verdict;
 use exact::instant::UtcInstant;
 use exact::liquidity::RouteUse;
-use exact::num::{Cmp, Mag, Sign, Q};
-use exact::schema::Side;
+use exact::name::Agreement;
+use exact::num::{Cmp, Mag, PosMag, Sign, Q};
+use exact::schema::{BookExtent, BookLevel, Side};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tape::record::Seq;
+use tape::shm::cells::{CellRead, NO_BOOK, NO_SEQUENCE, NOT_INTEGER, OVERFLOW};
 use view::liquidity::{
     check_inventory_uses, reserved_uses_with_extra, RecordedLiquidityReservation, RecordedRouteUse,
 };
+use view::{Event, OriginState, Stamp};
+
+// classified(wire_fact): base-10 decimal radix for tape::shm::cells fixed-point book levels
+const DECIMAL_BASE: u128 = 10;
+
+/// Witness recording the exact Plane 2 shared-memory book cell read at taking-order admission,
+/// persisted in `OrderIntent` so `capture::orders::audit::Auditor` verifies it strictly from tape
+/// with zero live SHM dependency.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CellWitness {
+    pub slot: u32,
+    pub book_seq: u64,
+    pub receipt_seq: u64,
+    pub epoch: u64,
+    pub flags: u8,
+}
+
+/// Convert one fixed-point `(units, scale)` decimal from [`CellRead`] into an exact rational `Q`.
+pub fn scaled_i64_to_q(units: i64, scale: u8) -> Result<Q, String> {
+    let denom = DECIMAL_BASE
+        .checked_pow(u32::from(scale))
+        .ok_or_else(|| format!("liquidity_cell_scale_overflow:{scale}"))?;
+    let denom = PosMag::from_mag(Mag::from_u128(denom))
+        .ok_or_else(|| "liquidity_cell_zero_denom".to_owned())?;
+    let sign = if units < 0 { Sign::Neg } else { Sign::Pos };
+    Ok(Q::from_ratio(sign, Mag::from_u64(units.unsigned_abs()), denom))
+}
+
+/// Project one Plane 2 shared-memory [`CellRead`] into a single-listing [`view::Market`] so the
+/// exact canonical [`view::liquidity::LiquidityInventory`] and `exact::liquidity` verifier judge
+/// taking orders against the exact same law with zero duplicated liquidity math.
+pub fn cell_read_to_market(
+    origin: &str,
+    listing: &Agreement,
+    cell: &CellRead,
+) -> Result<view::Market, String> {
+    if (cell.flags & NO_BOOK) != 0 {
+        return Err("liquidity_authoritative_book_unestablished".to_owned());
+    }
+    if (cell.flags & NOT_INTEGER) != 0 {
+        return Err("liquidity_cell_not_integer".to_owned());
+    }
+    let mut bids = Vec::with_capacity(cell.bids.len());
+    for &(price, qty) in &cell.bids {
+        bids.push(BookLevel {
+            price: scaled_i64_to_q(price, cell.bid_scales.0)?,
+            qty: scaled_i64_to_q(qty, cell.bid_scales.1)?,
+        });
+    }
+    let mut asks = Vec::with_capacity(cell.asks.len());
+    for &(price, qty) in &cell.asks {
+        asks.push(BookLevel {
+            price: scaled_i64_to_q(price, cell.ask_scales.0)?,
+            qty: scaled_i64_to_q(qty, cell.ask_scales.1)?,
+        });
+    }
+    let sequence = if (cell.flags & NO_SEQUENCE) != 0 {
+        None
+    } else {
+        Some(cell.book_sequence)
+    };
+    let mut market = view::Market::default();
+    let event = Event::BookSnapshot {
+        origin: origin.to_owned(),
+        stream_id: 0,
+        listing: listing.clone(),
+        extent: BookExtent::Full,
+        bids,
+        asks,
+        sequence,
+    };
+    let stamp = Stamp {
+        wall_ns: cell.stamp_ns,
+        monotonic_ns: cell.stamp_ns,
+    };
+    let state = OriginState {
+        epoch: cell.epoch,
+        in_maintenance: false,
+    };
+    market.apply_delivery(cell.receipt, stamp, &event, sequence.is_some(), None, |_| state);
+    Ok(market)
+}
+
+/// Convert a [`view::SocketBook`] replayed from tape into its exact [`CellRead`] representation,
+/// matching `intake::lane`'s shared-memory cell publisher bit-for-bit so `Auditor` replays taking
+/// orders against the exact same fixed-point book projection.
+pub fn socket_book_to_cell_read(book: &view::SocketBook, depth: usize) -> CellRead {
+    let (book_sequence, unsequenced) = match book.last_sequence {
+        Some(sequence) => (sequence, 0),
+        None => (0, NO_SEQUENCE),
+    };
+    match (book.bids.units(), book.asks.units()) {
+        (Some((bid_price, bid_qty, bids)), Some((ask_price, ask_qty, asks))) => {
+            let mut raw_bids: Vec<(i64, i64)> = bids.take(depth + 1).collect();
+            let mut raw_asks: Vec<(i64, i64)> = asks.take(depth + 1).collect();
+            let overflow = if raw_bids.len() > depth || raw_asks.len() > depth {
+                raw_bids.truncate(depth);
+                raw_asks.truncate(depth);
+                OVERFLOW
+            } else {
+                0
+            };
+            CellRead {
+                seq: 0,
+                book_sequence,
+                receipt: book.cut,
+                epoch: book.epoch,
+                stamp_ns: book.updated_at.wall_ns,
+                bid_scales: (bid_price, bid_qty),
+                ask_scales: (ask_price, ask_qty),
+                flags: overflow | unsequenced,
+                bids: raw_bids,
+                asks: raw_asks,
+            }
+        }
+        (None, _) | (_, None) => CellRead {
+            seq: 0,
+            book_sequence,
+            receipt: book.cut,
+            epoch: book.epoch,
+            stamp_ns: book.updated_at.wall_ns,
+            bid_scales: (0, 0),
+            ask_scales: (0, 0),
+            flags: NOT_INTEGER | unsequenced,
+            bids: Vec::new(),
+            asks: Vec::new(),
+        },
+    }
+}
+
+/// Verify taking-order displayed liquidity strictly from one Plane 2 shared-memory [`CellRead`]
+/// against custody [`view::View`] terms and existing/pending reservations (zero universe `Market`,
+/// zero `View` clone). Passive `post_only` orders return zero uses and `None` witness.
+pub fn admit_wire_liquidity_from_cell(
+    folded: &view::Folded,
+    origin: &str,
+    body: &Value,
+    at: &UtcInstant,
+    slot: u32,
+    cell: &CellRead,
+    extra: &[(view::ReserveKey, &RecordedLiquidityReservation)],
+) -> Result<(CheckedLiquidity, Option<CellWitness>), String> {
+    let view = &folded.view;
+    let wire = decode_order_wire(origin, body, folded).map_err(str::to_owned)?;
+    let listing = view
+        .resolved_listing_by_code(origin, &wire.listing_code)
+        .ok_or("liquidity_listing_unestablished")?;
+    if wire.post_only {
+        return Ok((
+            CheckedLiquidity {
+                reservation: RecordedLiquidityReservation {
+                    cut: view.cut_u64(),
+                    uses: Vec::new(),
+                },
+                evidence_seqs: Vec::new(),
+            },
+            None,
+        ));
+    }
+    let origin_state = view.origin_state(origin);
+    if origin_state.in_maintenance {
+        return Err("liquidity_origin_in_maintenance".to_owned());
+    }
+    if cell.epoch != origin_state.epoch {
+        return Err("liquidity_cell_stale_epoch".to_owned());
+    }
+    let local_market = cell_read_to_market(origin, &listing.agreement, cell)?;
+    let inventory = view::liquidity::LiquidityInventory::for_orders_with_market(
+        view,
+        &local_market,
+        at,
+        std::iter::once((origin.to_owned(), listing.agreement)).chain(extra.iter().flat_map(
+            |(_, r)| {
+                r.uses
+                    .iter()
+                    .map(|u| (u.native.origin.clone(), u.native.listing.clone()))
+            },
+        )),
+    );
+    let held = reserved_uses_with_extra(view, &inventory, extra)
+        .map_err(|e| format!("liquidity_reservation_binding:{e:?}"))?;
+    let (proposed, mut result) = project(folded, &inventory, origin, body)?;
+    match check_inventory_uses(&inventory.resources, &inventory.routes, &held, &proposed) {
+        Verdict::Established { .. } => {}
+        Verdict::Refuted { .. } => return Err("liquidity_capacity_exceeded".to_owned()),
+        Verdict::Rejected { .. } => return Err("liquidity_inventory_rejected".to_owned()),
+    }
+    let receipt_seq = Seq(cell.receipt);
+    if !result.evidence_seqs.contains(&receipt_seq) {
+        result.evidence_seqs.push(receipt_seq);
+        result.evidence_seqs.sort_unstable();
+    }
+    Ok((
+        result,
+        Some(CellWitness {
+            slot,
+            book_seq: cell.book_sequence,
+            receipt_seq: cell.receipt,
+            epoch: cell.epoch,
+            flags: cell.flags,
+        }),
+    ))
+}
 
 pub struct CheckedLiquidity {
     pub reservation: RecordedLiquidityReservation,

@@ -22,7 +22,7 @@ use tape::blob::BlobStore;
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const USAGE: &str =
-    "order_audit TAPE [--archive DIR] [--blob-dir DIR] [--stop-file PATH] [--follow]";
+    "order_audit TAPE [--archive DIR] [--blob-dir DIR] [--stop-file PATH] [--follow] [--custody]";
 
 /// The tape directory's changes: a write to a file in it, or a file created in or moved into it.
 #[cfg(target_os = "linux")]
@@ -72,10 +72,15 @@ impl Changes {
 fn run() -> Result<ExitCode, String> {
     let mut args = env::args().skip(1);
     let tape = PathBuf::from(args.next().ok_or_else(|| USAGE.to_owned())?);
-    let (mut archive, mut blobs, mut stop_file, mut follow) = (None, None, None, false);
+    let (mut archive, mut blobs, mut stop_file, mut follow, mut custody) =
+        (None, None, None, false, false);
     while let Some(flag) = args.next() {
         if flag == "--follow" {
             follow = true;
+            continue;
+        }
+        if flag == "--custody" {
+            custody = true;
             continue;
         }
         let value = args.next().ok_or_else(|| format!("{flag} needs a value\n{USAGE}"))?;
@@ -92,8 +97,12 @@ fn run() -> Result<ExitCode, String> {
     };
     // The watch begins before the first read, so nothing written after that read is missed.
     let mut changes = if follow { Some(Changes::of(&tape)?) } else { None };
-    let mut auditor = Auditor::open(&tape, archive.as_deref(), blobs)
-        .map_err(|err| format!("open {}: {err}", tape.display()))?;
+    let mut auditor = if custody {
+        Auditor::open_custody(&tape, archive.as_deref(), blobs)
+    } else {
+        Auditor::open(&tape, archive.as_deref(), blobs)
+    }
+    .map_err(|err| format!("open {}: {err}", tape.display()))?;
     loop {
         let Some(finding) = auditor.judge_next()? else {
             match &mut changes {

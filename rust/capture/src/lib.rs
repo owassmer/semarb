@@ -816,10 +816,14 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
         }
         let tws_cfg = config.tws.clone();
         let gov = Arc::clone(&rate_governor);
+        let planes = orders::PlaneBoundaryConfig {
+            catalog_socket: Some(config.directory.join("catalog")),
+            cells_path: config.bus.as_ref().map(|b| b.ring.with_extension("cells")),
+        };
         match thread::Builder::new()
             .name("order-boundary".to_owned())
             .spawn(move || {
-                orders::serve_order_boundary(
+                orders::serve_order_boundary_with_planes(
                     submissions,
                     w,
                     ledger,
@@ -831,6 +835,7 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
                     s,
                     run_id,
                     None,
+                    planes,
                 );
             }) {
             Ok(h) => handles.push(h),

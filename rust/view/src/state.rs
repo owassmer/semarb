@@ -1961,7 +1961,7 @@ impl View {
         }
         referenced
             .into_iter()
-            .filter(|(_, key)| !self.listings.contains_key(key))
+            .filter(|(_, key)| !key.1.is_empty() && !self.listings.contains_key(key))
             .map(|(origin, (reg, code))| (origin, Agreement::of(Scoped::of(&reg, &code))))
             .collect()
     }

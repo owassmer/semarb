@@ -396,6 +396,14 @@ impl Ledger {
         self.at(Seq(0), read)
     }
 
+    /// Read Plane 1 Custody state directly without waiting on universe catalog or market folds.
+    pub fn as_custody<R: Send + 'static>(
+        &self,
+        read: impl FnOnce(&view::Folded) -> R + Send + 'static,
+    ) -> Result<R, Ended> {
+        self.as_folded(read)
+    }
+
     /// [`Ledger::at`] everything sequenced before this call.
     pub fn now<R: Send + 'static>(
         &self,
@@ -649,6 +657,277 @@ pub fn spawn(
         })
         .map_err(|err| format!("spawn applier: {err}"))?;
     Ok((handle, ledger))
+}
+
+/// Start a dedicated Plane 1 Custody fold (`Fold::custody_with_blob_store` + `Codecs::plane`
+/// filtering strictly to `codec::Plane::Custody`) with an optional per-plane ops store under
+/// `ops/<build>/custody/` (`intake::ops::plane_dir`).
+///
+/// Never decodes public market books or unpinned catalog frames, keeps resident state bounded
+/// (`< 100 MB`), and answers [`Ledger::as_custody`] / [`Ledger::now`] without waiting behind
+/// universe market traffic.
+pub fn spawn_custody(
+    writer: Arc<TapeWriter>,
+    tap: Tap,
+    ops: Option<&Ops>,
+    guards: Option<(Arc<GuardBook>, mpsc::Receiver<GuardBreach>)>,
+    latency: Arc<LatencyRegistry>,
+    stop: StopSignal,
+) -> Result<(JoinHandle<()>, Ledger), String> {
+    let blobs = writer.blob_store();
+    let (mut publisher, store, restart, progress) = match ops {
+        Some(ops) => {
+            let plane_dir = ops::plane_dir(&writer.dir(), &ops.build, codec::Plane::Custody);
+            let started = std::time::Instant::now();
+            let restarted = ops::restore_dir(
+                &plane_dir,
+                Some(blobs.clone()),
+                tap.first().0,
+                |cut| begins_run(&writer.dir(), cut),
+            );
+            let (mut publisher, restart) = match restarted {
+                Ok(Some(restored)) => {
+                    println!(
+                        "capture: custody fold restarts from {} checkpoint at {} (+{} steps) in {} ms, tail from {}",
+                        plane_dir.display(),
+                        restored.checkpoint,
+                        restored.applied,
+                        started.elapsed().as_millis(),
+                        restored.next
+                    );
+                    let restart = Restart {
+                        checkpoint: restored.checkpoint,
+                        applied: restored.applied,
+                        next: restored.next,
+                        carried: restored.carried,
+                    };
+                    (restored.publisher, Some(restart))
+                }
+                Ok(None) => (Publisher::new(Fold::custody_with_blob_store(blobs.clone())), None),
+                Err(why) => {
+                    eprintln!(
+                        "capture: custody ops store {} cannot restart ({why}); folding custody plane from start",
+                        plane_dir.display()
+                    );
+                    (Publisher::new(Fold::custody_with_blob_store(blobs.clone())), None)
+                }
+            };
+            publisher.set_custody_only(true);
+            let store = Store::open_dir(&plane_dir, publisher.taken())
+                .map_err(|err| format!("open custody ops store: {err}"))?;
+            let (steps, taken) = mpsc::sync_channel(STORE_QUEUE);
+            let progress = Progress {
+                stored: Arc::new(AtomicU64::new(publisher.taken())),
+            };
+            let shared = progress.clone();
+            let keeping = thread::Builder::new()
+                .name("ops-custody".to_owned())
+                .spawn(move || keep(store, taken, shared))
+                .map_err(|err| format!("spawn custody ops store: {err}"))?;
+            let marks = Marks {
+                every: ops.carry_every.get(),
+                since: 0,
+            };
+            (publisher, Some((steps, marks, keeping)), restart, Some(progress))
+        }
+        None => (
+            Publisher::new(Fold::custody_with_blob_store(blobs)),
+            None,
+            None,
+            None,
+        ),
+    };
+    let (reads, asked) = mpsc::channel();
+    let undecoded = Arc::new(Mutex::new(Undecoded::default()));
+    let (guards, breaches) = if let Some((book, rx)) = guards {
+        (book, rx)
+    } else {
+        GuardBook::new()
+    };
+    let ledger = Ledger {
+        reads,
+        nudge: tap.nudger(),
+        writer: Arc::clone(&writer),
+        undecoded: Arc::clone(&undecoded),
+        restart,
+        progress,
+        guards,
+        breaches: Arc::new(Mutex::new(Some(breaches))),
+    };
+    let handle = thread::Builder::new()
+        .name("applier-custody".to_owned())
+        .spawn(move || {
+            let lag = Lag {
+                registry: latency,
+                series: BTreeMap::new(),
+            };
+            let (steps, marks, threads) = match store {
+                Some((steps, marks, threads)) => (Some(steps), Some(marks), Some(threads)),
+                None => (None, None, None),
+            };
+            if let Err(reason) =
+                follow_custody(&mut publisher, &writer, tap, &asked, lag, &undecoded, steps, marks)
+            {
+                eprintln!("capture: applier-custody: {reason}");
+                stop.trigger("applier_custody_failed");
+            }
+            if let Some(thread) = threads {
+                if thread.join().is_err() {
+                    eprintln!("capture: custody ops store thread panicked");
+                }
+            }
+        })
+        .map_err(|err| format!("spawn applier-custody: {err}"))?;
+    Ok((handle, ledger))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn follow_custody(
+    publisher: &mut Publisher,
+    writer: &TapeWriter,
+    mut tap: Tap,
+    asked: &mpsc::Receiver<Read>,
+    mut lag: Lag,
+    undecoded: &Mutex<Undecoded>,
+    mut store: Option<mpsc::SyncSender<ToStore>>,
+    mut marks: Option<Marks>,
+) -> Result<(), String> {
+    let mut waiting: Vec<Read> = Vec::new();
+    let answer_custody = |waiting: &mut Vec<Read>, publisher: &Publisher| {
+        let taken = publisher.taken();
+        if waiting.iter().all(|read| read.through > taken) {
+            return;
+        }
+        let folded = publisher.folded();
+        for read in std::mem::take(waiting) {
+            if read.through <= taken {
+                match read.run {
+                    Run::View(run) => run(&folded.view),
+                    Run::Folded(run) => run(folded),
+                }
+            } else {
+                waiting.push(read);
+            }
+        }
+    };
+    let mut apply_one = |env: &Envelope, live: bool, publisher: &mut Publisher| -> Result<(), String> {
+        let published = publisher
+            .take_for_plane(env, codec::Plane::Custody)
+            .map_err(|err| format!("custody fold {:?}: {err}", env.seq))?;
+        undecoded
+            .lock()
+            .expect("undecoded poisoned")
+            .note(env, published.step.decode_error.as_ref());
+        if live {
+            lag.record(env);
+        }
+        if let Some(ref tx) = store {
+            let count = Counted::of(publisher.fold().count(), &published.step.receipt);
+            let mut carried = None;
+            if let Some(ref mut m) = marks {
+                let is_stopped = matches!(env.record, Record::Stopped { .. });
+                m.since += 1;
+                if is_stopped || m.since >= m.every {
+                    m.since = 0;
+                    let mut buf = Vec::new();
+                    if publisher.fold().carried(&mut buf).is_ok() {
+                        carried = Some(buf);
+                    }
+                }
+            }
+            if tx.try_send(ToStore::Step(Arc::clone(&published), count)).is_err() {
+                store = None;
+            } else if let Some(bytes) = carried {
+                if tx
+                    .try_send(ToStore::Carried {
+                        cut: env.seq.0,
+                        carried: bytes,
+                    })
+                    .is_err()
+                {
+                    store = None;
+                }
+            }
+        }
+        Ok(())
+    };
+
+    // 1. Catch up through all receipts already on disk before `tap.first()`, collecting pending
+    //    `as_custody` reads on every step so reads never starve behind catch-up.
+    let first = tap.first().0;
+    if publisher.taken() < first {
+        let mut reader = TapeReader::open_at(&writer.dir(), Seq(publisher.taken()))
+            .map_err(|err| format!("open tape for custody catch-up: {err}"))?;
+        while publisher.taken() < first {
+            let Some(env) = reader
+                .read_next()
+                .map_err(|err| format!("read custody catch-up: {err}"))?
+            else {
+                break;
+            };
+            if env.seq.0 >= first {
+                break;
+            }
+            apply_one(&env, false, publisher)?;
+            waiting.extend(asked.try_iter());
+            answer_custody(&mut waiting, publisher);
+        }
+    }
+    waiting.extend(asked.try_iter());
+    answer_custody(&mut waiting, publisher);
+
+    // 2. Follow live receipts from `tap` (reading from disk on `Taken::Spilled` and rejoining).
+    loop {
+        match tap.take() {
+            Taken::Receipt(env) => {
+                apply_one(&env, true, publisher)?;
+                waiting.extend(asked.try_iter());
+                answer_custody(&mut waiting, publisher);
+            }
+            Taken::Nudged => {
+                waiting.extend(asked.try_iter());
+                answer_custody(&mut waiting, publisher);
+            }
+            Taken::Spilled(at) => {
+                while matches!(writer.published_cut(), Ok(cut) if cut <= at) && !tap.ended() {
+                    thread::sleep(ARCHIVE_WAIT);
+                }
+                let mut reader = TapeReader::open_at(&writer.dir(), at)
+                    .map_err(|err| format!("reopen custody tape after spill at {at:?}: {err}"))?;
+                let mut rejoin: Option<Seq> = None;
+                loop {
+                    if let Some(until) = rejoin {
+                        if reader.next_seq() >= until {
+                            break;
+                        }
+                    }
+                    match reader
+                        .read_next()
+                        .map_err(|err| format!("read custody tape after spill: {err}"))?
+                    {
+                        Some(env) => {
+                            apply_one(&env, true, publisher)?;
+                            waiting.extend(asked.try_iter());
+                            answer_custody(&mut waiting, publisher);
+                        }
+                        None if rejoin.is_none() => {
+                            rejoin = Some(tap.rejoin());
+                        }
+                        None => {
+                            if tap.ended() {
+                                break;
+                            }
+                            thread::sleep(ARCHIVE_WAIT);
+                        }
+                    }
+                }
+            }
+            Taken::Ended => break,
+        }
+    }
+    waiting.extend(asked.try_iter());
+    answer_custody(&mut waiting, publisher);
+    Ok(())
 }
 
 /// Run every waiting read whose cut the fold has reached: each read of the view alone on the
