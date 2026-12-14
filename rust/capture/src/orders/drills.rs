@@ -3073,3 +3073,127 @@ mod guard_cancel_drills {
         let _ = fs::remove_dir_all(&forged_target);
     }
 }
+
+#[cfg(test)]
+mod custody_recovered_audit_drills {
+    use super::*;
+
+    fn write_custody_wal(dir: &std::path::Path, env: &tape::record::Envelope) {
+        let mut framed = tape::record::encode_envelope(env).expect("encode wal env");
+        let digest = tape::blob::sha256_bytes(&framed);
+        framed.extend_from_slice(&digest);
+        fs::write(dir.join("write_ahead"), framed).expect("write write_ahead");
+    }
+
+    #[test]
+    fn auditor_marks_write_ahead_recovered_intent_crash_recovered_and_contradicts_forged_or_unrecovered_cuts(
+    ) {
+        // 1. Seed a normal Kalshi drill tape with custody, terms, balance, and book.
+        let dir = scratch("audit-crash-recovered");
+        let (_cfg, _listener, _srv) = seed(&dir);
+        let next_seq = {
+            let mut r = TapeReader::open(&dir).expect("read seed");
+            let mut n = 0u64;
+            while r.read_next().expect("next").is_some() {
+                n += 1;
+            }
+            n
+        };
+
+        // 2. Simulate an abrupt crash where transient market frames `next_seq..next_seq+25` never
+        //    reached disk, while an OrderIntent admitted at cut `next_seq + 20` and sequenced at
+        //    `original_seq = next_seq + 25` WAS durably synced in `write_ahead`.
+        let original_seq = next_seq + 25;
+        let admitted_cut = next_seq + 20;
+        let now = tape::clock::now();
+        let meta = json!({
+            "method": "POST",
+            "target": "/trade-api/v2/portfolio/events/orders",
+            "body": {
+                "client_order_id": "crashed-ord",
+                "ticker": "KXKA",
+                "side": "bid",
+                "count": "5.00",
+                "price": "0.5000",
+                "time_in_force": "good_till_canceled",
+                "self_trade_prevention_type": "taker_at_cross"
+            },
+            "admitted": super::super::audit::Reading {
+                cut: admitted_cut,
+                wall_ns: now.wall_ns,
+                monotonic_ns: now.monotonic_ns,
+                host: "localhost:443".to_owned(),
+                broker_client: None,
+            }
+        });
+        let wal_env = tape::record::Envelope {
+            seq: tape::record::Seq(original_seq),
+            stamp: now,
+            record: Record::OrderIntent {
+                client_order_id: "crashed-ord".to_owned(),
+                origin: "kalshi".to_owned(),
+                account: "drill-key".to_owned(),
+                asset: "USD".to_owned(),
+                worst_debit: "3.00".to_owned(),
+                worst_loss: "3.00".to_owned(),
+                deadline_monotonic_ns: now.monotonic_ns + 5_000_000_000,
+                payload: meta.to_string().into_bytes(),
+            },
+        };
+        write_custody_wal(&dir, &wal_env);
+
+        // Reopen tape -> `take_custody` recovers the intent at `tape_seq == next_seq` and commits
+        // `RetentionRecord::CustodyRecovered { tape_seq: next_seq, original_seq }`.
+        {
+            let w = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("reopen recover");
+            assert_eq!(w.next_seq(), tape::record::Seq(next_seq + 1));
+            w.close("after-crash-recovery").expect("close");
+        }
+
+        // Positive control: Auditor emits non-halting `Verdict::CrashRecovered` (since
+        // `reading.cut > tape_seq` and `reading.cut <= original_seq` per `CustodyRecovered`).
+        let findings = audited(&dir);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].client_order_id, "crashed-ord");
+        assert_eq!(findings[0].intent, tape::record::Seq(next_seq));
+        assert_eq!(findings[0].verdict, Verdict::CrashRecovered);
+
+        // Adversarial control 1: forging `reading.cut = original_seq + 1` (> original_seq!) on a
+        // crash-recovered tape MUST fail closed as `Verdict::Contradicted`.
+        let forged_above_orig = scratch("audit-crash-forged-orig");
+        let (_cfg2, _l2, _s2) = seed(&forged_above_orig);
+        let mut forged_env = wal_env.clone();
+        if let Record::OrderIntent { payload, .. } = &mut forged_env.record {
+            let mut m: serde_json::Value = serde_json::from_slice(payload).expect("meta");
+            m["admitted"]["cut"] = json!(original_seq + 1);
+            *payload = m.to_string().into_bytes();
+        }
+        write_custody_wal(&forged_above_orig, &forged_env);
+        {
+            let w = TapeWriter::open(&forged_above_orig, TapeConfig::unbounded()).expect("reopen");
+            w.close("forged-orig").expect("close");
+        }
+        let forged_findings = audited(&forged_above_orig);
+        assert_eq!(forged_findings.len(), 1);
+        assert!(
+            matches!(forged_findings[0].verdict, Verdict::Contradicted(_)),
+            "reading.cut > original_seq must be Contradicted, got {:?}",
+            forged_findings[0].verdict
+        );
+
+        // Adversarial control 2: an intent appended normally (NO `CustodyRecovered` retention
+        // record!) with `reading.cut > env.seq.0` MUST remain `Verdict::Contradicted`.
+        let unrecovered = rewritten(&dir, "audit-unrecovered-high-cut", |_| {});
+        let unrec_findings = audited(&unrecovered);
+        assert_eq!(unrec_findings.len(), 1);
+        assert!(
+            matches!(unrec_findings[0].verdict, Verdict::Contradicted(_)),
+            "unrecovered intent with reading.cut > env.seq.0 must be Contradicted, got {:?}",
+            unrec_findings[0].verdict
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&forged_above_orig);
+        let _ = fs::remove_dir_all(&unrecovered);
+    }
+}

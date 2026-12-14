@@ -45,8 +45,10 @@ use crate::segment::{
 };
 use crate::sha256::hash_file;
 
+// classified(measured_machine): measured segment rotation size balancing zstd compression and fsync latency
 /// Default rotation threshold for permanent ledger segments (`64 MiB` uncompressed).
 pub const DEFAULT_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
+// classified(measured_machine): measured rolling segment cap keeping peak columnar compaction RSS under 1.5 GiB
 /// Default rotation threshold for compacted rolling market-data segments (`512 MiB` uncompressed
 /// ≈ 45s of live multi-venue traffic → ~19–22 MiB after `SACOL001` columnar compaction, keeping
 /// background compaction peak RSS under ~1.5 GiB while preserving ~70% RFQ create→delete matching).
@@ -1023,7 +1025,16 @@ impl TapeWriter {
         let mut taken=0u64;
         for env in held {
             if env.seq>=next {
-                self.append_inner(env.record,StorageClass::Permanent,true,&[],None)?;
+                let actual=self.append_inner(env.record,StorageClass::Permanent,true,&[],None)?;
+                if env.seq>actual.seq {
+                    let rec=RetentionRecord::CustodyRecovered {
+                        tape_seq: actual.seq,
+                        original_seq: env.seq,
+                    };
+                    let mut guard=self.inner.lock().expect("tape mutex poisoned");
+                    append_retention_durable(dir,&mut guard.retention_writer,&rec)?;
+                    guard.retention.apply(rec)?;
+                }
                 taken+=1;
             }
         }
@@ -2031,7 +2042,8 @@ pub fn compact_retention_manifest(dir: &Path) -> io::Result<RetentionCompactionS
             | RetentionRecord::EvidenceRangePin { .. }
             | RetentionRecord::PromotedEnvelope(_)
             | RetentionRecord::SegmentPruned { .. }
-            | RetentionRecord::TornTailDropped { .. }) => kept_non_sealed.push(other),
+            | RetentionRecord::TornTailDropped { .. }
+            | RetentionRecord::CustodyRecovered { .. }) => kept_non_sealed.push(other),
         }
     }
 
@@ -2908,6 +2920,13 @@ impl TapeReader {
         };
         reader.refresh_retention()?;
         Ok(reader)
+    }
+
+    /// If the record at `seq` was recovered from the crash-safe custody `write_ahead` file at a
+    /// lower tape sequence than the one it held before the crash, return its pre-crash sequence.
+    pub fn custody_original_seq(&mut self, seq: Seq) -> io::Result<Option<Seq>> {
+        self.refresh_retention()?;
+        Ok(self.retention.custody_recovered.get(&seq).copied())
     }
 
     fn rolling_capped(&self) -> bool {
@@ -5059,6 +5078,95 @@ mod tests {
         let w3 = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("reopen after compact");
         assert_eq!(w3.next_seq(), Seq(9));
         w3.close("done").expect("done");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn take_custody_records_custody_recovered_when_write_ahead_seq_exceeds_reopened_tape_seq() {
+        let dir = fresh_dir("custody_recovered");
+        // 1. Seed a normal tape with records 0..=2 (`next_seq == 3`).
+        {
+            let w = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("seed open");
+            for i in 0u64..3 {
+                w.append_durable(Record::Stopped {
+                    reason: format!("seed-{i}"),
+                })
+                .expect("seed record");
+            }
+            w.close("seed").expect("seed close");
+        }
+        // 2. Simulate an abrupt crash where transient market frames 3..=9 never reached disk,
+        //    while an OrderIntent at original seq 10 WAS durably synced in `write_ahead`.
+        {
+            let (mut custody, held) = crate::custody::Custody::open(&dir).expect("open custody");
+            assert!(held.is_empty());
+            custody
+                .append(&Envelope {
+                    seq: Seq(10),
+                    stamp: crate::clock::Stamp {
+                        wall_ns: 100,
+                        monotonic_ns: 100,
+                    },
+                    record: Record::OrderIntent {
+                        client_order_id: "crashed-ord".to_owned(),
+                        origin: "kalshi".to_owned(),
+                        account: "acct".to_owned(),
+                        asset: "USD".to_owned(),
+                        worst_debit: "1.00".to_owned(),
+                        worst_loss: "1.00".to_owned(),
+                        deadline_monotonic_ns: 200,
+                        payload: b"{}".to_vec(),
+                    },
+                })
+                .expect("write custody wal");
+            // Also include an already-persisted record (seq 1 < next_seq 3) and an equal-seq
+            // record (seq 11 -> re-sequenced to 4 < 11).
+            custody
+                .append(&Envelope {
+                    seq: Seq(1),
+                    stamp: crate::clock::Stamp {
+                        wall_ns: 10,
+                        monotonic_ns: 10,
+                    },
+                    record: Record::Stopped {
+                        reason: "already-on-tape".to_owned(),
+                    },
+                })
+                .expect("write old wal");
+        }
+        // 3. Reopen: `w.close("seed")` wrote Seq(3), so `take_custody` recovers seq 10 onto tape
+        //    seq 4 (`next_seq == 5`) and commits CustodyRecovered { tape_seq: 4, original_seq: 10 }.
+        {
+            let w2 = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("recover open");
+            assert_eq!(w2.next_seq(), Seq(5));
+            w2.close("recovered").expect("close recovered");
+        }
+        let mut reader = TapeReader::open(&dir).expect("open reader");
+        assert_eq!(reader.custody_original_seq(Seq(0)).expect("q0"), None);
+        assert_eq!(reader.custody_original_seq(Seq(3)).expect("q3"), None);
+        assert_eq!(
+            reader.custody_original_seq(Seq(4)).expect("q4"),
+            Some(Seq(10)),
+            "recovered record must carry its pre-crash original_seq"
+        );
+        assert_eq!(reader.custody_original_seq(Seq(5)).expect("q5"), None);
+        let mut recs = Vec::new();
+        while let Some(env) = reader.read_next().expect("read") {
+            recs.push(env);
+        }
+        assert_eq!(recs.len(), 6, "3 seed + 1 seed-close + 1 recovered + 1 close");
+        assert_eq!(recs[4].seq, Seq(4));
+        assert!(matches!(
+            &recs[4].record,
+            Record::OrderIntent { client_order_id, .. } if client_order_id == "crashed-ord"
+        ));
+        // Compaction MUST preserve CustodyRecovered metadata across VerifiedPrefix collapse.
+        compact_retention_manifest(&dir).expect("compact preserves custody_recovered");
+        let mut reader2 = TapeReader::open(&dir).expect("reopen after compact");
+        assert_eq!(
+            reader2.custody_original_seq(Seq(4)).expect("q4 after compact"),
+            Some(Seq(10))
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

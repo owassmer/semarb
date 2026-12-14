@@ -355,6 +355,13 @@ pub enum RetentionRecord {
         ledgers: Vec<SealedSegmentSummary>,
         markets: Vec<SealedSegmentSummary>,
     },
+    /// Records that a durable custody `write_ahead` record originally sequenced at `original_seq`
+    /// was recovered onto the permanent ledger at `tape_seq < original_seq` after transient market
+    /// frames sequenced ahead of the disk thread were lost in an abrupt crash.
+    CustodyRecovered {
+        tape_seq: Seq,
+        original_seq: Seq,
+    },
 }
 
 /// Reconstructed in-memory view of `retention.zst`.
@@ -374,6 +381,9 @@ pub struct RetentionState {
     pub verified_prefix_through: Option<u64>,
     pub prefix_ledgers: BTreeMap<u64, SealedSegmentSummary>,
     pub prefix_markets: BTreeMap<u64, SealedSegmentSummary>,
+    /// Mapping `tape_seq -> original_seq` for custody `write_ahead` records re-sequenced after
+    /// an abrupt crash dropped unpersisted market frames ahead of the archive thread.
+    pub custody_recovered: BTreeMap<Seq, Seq>,
 }
 
 impl RetentionState {
@@ -626,6 +636,33 @@ impl RetentionState {
                 }
                 self.verified_prefix_through = Some(covered_through_seq);
             }
+            RetentionRecord::CustodyRecovered {
+                tape_seq,
+                original_seq,
+            } => {
+                if original_seq <= tape_seq {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "invalid CustodyRecovered original_seq {} <= tape_seq {}",
+                            original_seq.0, tape_seq.0
+                        ),
+                    ));
+                }
+                if let Some(&prev) = self.custody_recovered.get(&tape_seq) {
+                    if prev != original_seq {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "conflicting CustodyRecovered original_seq for tape_seq {}: {} vs {}",
+                                tape_seq.0, prev.0, original_seq.0
+                            ),
+                        ));
+                    }
+                } else {
+                    self.custody_recovered.insert(tape_seq, original_seq);
+                }
+            }
         }
         Ok(())
     }
@@ -671,15 +708,16 @@ impl RetentionState {
 }
 
 const RTAG_EVIDENCE_PIN: u8 = 1;
-const RTAG_PROMOTED_ENVELOPE: u8 = 2;
-const RTAG_SEGMENT_PRUNED: u8 = 3;
-const RTAG_TORN_TAIL_DROPPED: u8 = 4;
-const RTAG_LEDGER_SEGMENT_SEALED: u8 = 5;
-const RTAG_MARKET_SEGMENT_SEALED: u8 = 6;
-const RTAG_EVIDENCE_RANGE_PIN: u8 = 7;
-const RTAG_LEDGER_SEGMENT_SEALED_V2: u8 = 8;
-const RTAG_MARKET_SEGMENT_SEALED_V2: u8 = 9;
-const RTAG_VERIFIED_PREFIX: u8 = 10;
+const RTAG_PROMOTED_ENVELOPE: u8 = 2; // classified(wire_fact): SemArb tape retention record tag v1
+const RTAG_SEGMENT_PRUNED: u8 = 3; // classified(wire_fact): SemArb tape retention record tag v1
+const RTAG_TORN_TAIL_DROPPED: u8 = 4; // classified(wire_fact): SemArb tape retention record tag v1
+const RTAG_LEDGER_SEGMENT_SEALED: u8 = 5; // classified(wire_fact): SemArb tape retention record tag v1
+const RTAG_MARKET_SEGMENT_SEALED: u8 = 6; // classified(wire_fact): SemArb tape retention record tag v1
+const RTAG_EVIDENCE_RANGE_PIN: u8 = 7; // classified(wire_fact): SemArb tape retention record tag v1
+const RTAG_LEDGER_SEGMENT_SEALED_V2: u8 = 8; // classified(wire_fact): SemArb tape retention record tag v1
+const RTAG_MARKET_SEGMENT_SEALED_V2: u8 = 9; // classified(wire_fact): SemArb tape retention record tag v1
+const RTAG_VERIFIED_PREFIX: u8 = 10; // classified(wire_fact): SemArb tape retention record tag v1
+const RTAG_CUSTODY_RECOVERED: u8 = 11; // classified(wire_fact): SemArb tape retention record tag v1
 
 fn put_uvarint(out: &mut Vec<u8>, mut v: u64) {
     loop {
@@ -724,7 +762,9 @@ fn encode_runs_delta_varint(out: &mut Vec<u8>, runs: &[SeqRun]) -> io::Result<()
     Ok(())
 }
 
+// classified(measured_machine): wire decode cap on pinned sequence count per retention record
 const MAX_PIN_SEQS: usize = 1_048_576;
+// classified(measured_machine): wire decode cap on sequence-run count per retention record
 const MAX_SEQ_RUNS: usize = 1_048_576;
 
 fn put_u32(out: &mut Vec<u8>, v: u32) {
@@ -877,7 +917,8 @@ pub fn encode_retention_body(rec: &RetentionRecord) -> io::Result<Vec<u8>> {
                 | RetentionRecord::PromotedEnvelope(_)
                 | RetentionRecord::SegmentPruned { .. }
                 | RetentionRecord::TornTailDropped { .. }
-                | RetentionRecord::VerifiedPrefix { .. } => unreachable!(),
+                | RetentionRecord::VerifiedPrefix { .. }
+                | RetentionRecord::CustodyRecovered { .. } => unreachable!(),
             };
             body.push(rtag);
             put_u64(&mut body, *segment_index);
@@ -920,6 +961,20 @@ pub fn encode_retention_body(rec: &RetentionRecord) -> io::Result<Vec<u8>> {
                 put_u64(&mut body, s.min_seq);
                 put_u64(&mut body, s.max_seq);
             }
+        }
+        RetentionRecord::CustodyRecovered {
+            tape_seq,
+            original_seq,
+        } => {
+            if original_seq <= tape_seq {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "CustodyRecovered original_seq must exceed tape_seq",
+                ));
+            }
+            body.push(RTAG_CUSTODY_RECOVERED);
+            put_u64(&mut body, tape_seq.0);
+            put_u64(&mut body, original_seq.0);
         }
     }
     if body.len() > MAX_ENVELOPE_BYTES {
@@ -1329,6 +1384,20 @@ pub fn decode_retention_body(body: &[u8]) -> io::Result<RetentionRecord> {
                 markets,
             }
         }
+        RTAG_CUSTODY_RECOVERED => {
+            let tape_seq = Seq(cur.u64()?);
+            let original_seq = Seq(cur.u64()?);
+            if original_seq <= tape_seq {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "CustodyRecovered original_seq <= tape_seq",
+                ));
+            }
+            RetentionRecord::CustodyRecovered {
+                tape_seq,
+                original_seq,
+            }
+        }
         other => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1506,5 +1575,51 @@ mod tests {
         corrupt_v2.extend_from_slice(&2u32.to_le_bytes());
         corrupt_v2.extend_from_slice(&[5, 5, 0, 2]); // second run has delta=0 -> overlap at 10!
         assert!(decode_retention_body(&corrupt_v2).is_err());
+    }
+
+    #[test]
+    fn custody_recovered_round_trips_and_rejects_non_decreasing_or_conflicting_sequences() {
+        let rec = RetentionRecord::CustodyRecovered {
+            tape_seq: Seq(12),
+            original_seq: Seq(87),
+        };
+        let encoded = encode_retention_body(&rec).expect("encode custody recovered");
+        assert_eq!(encoded[0], RTAG_CUSTODY_RECOVERED);
+        assert_eq!(
+            decode_retention_body(&encoded).expect("decode custody recovered"),
+            rec
+        );
+
+        let mut state = RetentionState::default();
+        state.apply(rec.clone()).expect("apply once");
+        state.apply(rec).expect("idempotent re-apply");
+        assert_eq!(state.custody_recovered.get(&Seq(12)), Some(&Seq(87)));
+
+        // Adversarial: conflicting original_seq for same tape_seq fails closed.
+        assert!(state
+            .apply(RetentionRecord::CustodyRecovered {
+                tape_seq: Seq(12),
+                original_seq: Seq(99),
+            })
+            .is_err());
+
+        // Adversarial: original_seq <= tape_seq fails on encode, decode, and apply.
+        for bad in [
+            RetentionRecord::CustodyRecovered {
+                tape_seq: Seq(12),
+                original_seq: Seq(12),
+            },
+            RetentionRecord::CustodyRecovered {
+                tape_seq: Seq(12),
+                original_seq: Seq(5),
+            },
+        ] {
+            assert!(encode_retention_body(&bad).is_err());
+            assert!(state.apply(bad).is_err());
+        }
+        let mut raw_bad = vec![RTAG_CUSTODY_RECOVERED];
+        raw_bad.extend_from_slice(&12u64.to_le_bytes());
+        raw_bad.extend_from_slice(&12u64.to_le_bytes());
+        assert!(decode_retention_body(&raw_bad).is_err());
     }
 }

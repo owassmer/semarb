@@ -52,6 +52,12 @@ pub struct Reading {
 pub enum Verdict {
     /// The recording at the intent's cut admits the order as the intent states it.
     Supported,
+    /// The intent was recovered from the durable custody `write_ahead` log after an abrupt crash
+    /// dropped transient market records behind it (`reading.cut > tape_seq` and
+    /// `reading.cut <= original_seq` as certified by `RetentionRecord::CustodyRecovered`).
+    /// Non-halting: the pre-crash cut cannot be replayed because those transient frames never
+    /// reached disk, while the original sequence bound is verified against retention metadata.
+    CrashRecovered,
     /// It does not: the reason `admit` refuses, or the field on which the two differ.
     Contradicted(String),
     /// The intent records no reading. It was written before readings were recorded.
@@ -291,6 +297,13 @@ impl Auditor {
         };
         let is_guard_cancel = meta.get("guard_cancel").and_then(Value::as_bool) == Some(true);
         if reading.cut > env.seq.0 {
+            let orig = self
+                .scan
+                .custody_original_seq(env.seq)
+                .map_err(|err| format!("read custody recovery record at {:?}: {err}", env.seq))?;
+            if orig.is_some_and(|o| reading.cut <= o.0) {
+                return Ok(finding(Verdict::CrashRecovered));
+            }
             return Ok(finding(Verdict::Contradicted(format!(
                 "admitted at cut {}, outside {}..={}",
                 reading.cut,

@@ -4,11 +4,13 @@ use std::io;
 
 use crate::clock::Stamp;
 
+// classified(measured_machine): bounded single-envelope memory cap preventing untrusted OOM allocation
 /// Maximum encoded size of any single record body (64 MiB).
 pub const MAX_ENVELOPE_BYTES: usize = 64 * 1024 * 1024;
 
 /// The canonical economic JSON stored directly in a permanent record.
 pub const ECONOMIC_INLINE_SCHEMA: u16 = 1;
+// classified(wire_fact): SemArb tape economic-record binary schema discriminator v2
 /// The same complete JSON stored as an immutable blob, with a fixed-width reference on tape.
 pub const ECONOMIC_BLOB_SCHEMA: u16 = 2;
 
@@ -43,8 +45,10 @@ impl EconomicBlobRef {
         })
     }
 }
+// classified(measured_machine): wire decode cap on acting-origin count per Word record
 /// Maximum number of acting origins in a `Word` record.
 const MAX_ACTING_COUNT: usize = 1024;
+// classified(measured_machine): wire decode cap on probability cells per Forecast record
 /// Maximum number of probability cells in a `Forecast` record.
 const MAX_FORECAST_PROBS: usize = 64;
 
@@ -166,15 +170,15 @@ pub struct Envelope {
 }
 
 const TAG_BEGAN: u8 = 1;
-const TAG_FRAME: u8 = 2;
-const TAG_ORDER_INTENT: u8 = 3;
-const TAG_ORDER_OUTCOME: u8 = 4;
-const TAG_FORECAST: u8 = 5;
-const TAG_WORD: u8 = 6;
-const TAG_STOPPED: u8 = 7;
-const TAG_ECONOMIC_DECISION: u8 = 8;
-const TAG_FORECAST_V2: u8 = 9;
-const TAG_MANDATE: u8 = 10;
+const TAG_FRAME: u8 = 2; // classified(wire_fact): SemArb tape record tag v1
+const TAG_ORDER_INTENT: u8 = 3; // classified(wire_fact): SemArb tape record tag v1
+const TAG_ORDER_OUTCOME: u8 = 4; // classified(wire_fact): SemArb tape record tag v1
+const TAG_FORECAST: u8 = 5; // classified(wire_fact): SemArb tape record tag v1
+const TAG_WORD: u8 = 6; // classified(wire_fact): SemArb tape record tag v1
+const TAG_STOPPED: u8 = 7; // classified(wire_fact): SemArb tape record tag v1
+const TAG_ECONOMIC_DECISION: u8 = 8; // classified(wire_fact): SemArb tape record tag v1
+const TAG_FORECAST_V2: u8 = 9; // classified(wire_fact): SemArb tape record tag v1
+const TAG_MANDATE: u8 = 10; // classified(wire_fact): SemArb tape record tag v1
 
 fn put_u16(out: &mut Vec<u8>, val: u16) {
     out.extend_from_slice(&val.to_le_bytes());

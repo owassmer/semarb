@@ -106,6 +106,7 @@ fn run() -> Result<ExitCode, String> {
         };
         let (verdict, reason) = match &finding.verdict {
             Verdict::Supported => ("supported", None),
+            Verdict::CrashRecovered => ("crash_recovered", None),
             Verdict::Contradicted(reason) => ("contradicted", Some(reason.as_str())),
             Verdict::Unrecorded => ("unrecorded", None),
         };
