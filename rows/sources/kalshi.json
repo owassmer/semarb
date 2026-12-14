@@ -1543,8 +1543,7 @@
       },
       "rule": {
         "kind": "cash_history_streams",
-        "supports_genesis_from_api": false,
-        "required_streams": [
+        "history_streams": [
           "rest/fills",
           "rest/historical_fills",
           "rest/subaccount_transfers",
@@ -1660,7 +1659,7 @@
             "require_auth": true,
             "auth_only": true,
             "priority": "live_discovery",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": false, "stamp_genesis": false },
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": false, "stamp_complete": false },
             "every_n_cycles": 1,
             "phase_offset": 0
           },
@@ -1671,11 +1670,11 @@
             "require_auth": true,
             "auth_only": true,
             "priority": "live_discovery",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": false, "stamp_genesis": false },
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": false, "stamp_complete": false },
             "every_n_cycles": 1,
             "phase_offset": 0
           },
-          {"channel": "rest/orders_open", "path": "/trade-api/v2/portfolio/orders?status=resting", "host_kind": "primary", "require_auth": true, "auth_only": true, "priority": "live_discovery", "pagination": {"kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": false, "stamp_genesis": false}, "every_n_cycles": 1, "phase_offset": 0, "states_whole_set": "open order"},
+          {"channel": "rest/orders_open", "path": "/trade-api/v2/portfolio/orders?status=resting", "host_kind": "primary", "require_auth": true, "auth_only": true, "priority": "live_discovery", "pagination": {"kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": false, "stamp_complete": false}, "every_n_cycles": 1, "phase_offset": 0, "states_whole_set": "open order"},
           {
             "channel": "rest/order_groups",
             "path": "/trade-api/v2/portfolio/order_groups",
@@ -1749,7 +1748,7 @@
             "require_auth": false,
             "auth_only": false,
             "priority": "live_discovery",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": false, "stamp_genesis": false },
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": false, "stamp_complete": false },
             "every_n_cycles": 1,
             "phase_offset": 0,
             "extract_governing_urls": true,
@@ -1763,7 +1762,7 @@
             "require_auth": false,
             "auth_only": false,
             "priority": "live_discovery",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": false, "stamp_genesis": false },
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": false, "stamp_complete": false },
             "every_n_cycles": 30,
             "phase_offset": 0,
             "extract_governing_urls": true,
@@ -1791,7 +1790,7 @@
               "cursor_field": "cursor",
               "limit": 200,
               "full_walk_once": false,
-              "stamp_genesis": false
+              "stamp_complete": false
             },
             "every_n_cycles": 1,
             "phase_offset": 0,
@@ -1817,7 +1816,7 @@
               "cursor_field": "cursor",
               "limit": 200,
               "full_walk_once": false,
-              "stamp_genesis": false
+              "stamp_complete": false
             },
             "every_n_cycles": 1,
             "phase_offset": 0,
@@ -1831,7 +1830,7 @@
             "require_auth": false,
             "auth_only": false,
             "priority": "live_discovery",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": false, "stamp_genesis": false },
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": false, "stamp_complete": false },
             "every_n_cycles": 1,
             "phase_offset": 0,
             "extract_governing_urls": true,
@@ -1860,7 +1859,7 @@
               "cursor_field": "cursor",
               "limit": 200,
               "full_walk_once": false,
-              "stamp_genesis": false
+              "stamp_complete": false
             },
             "every_n_cycles": 1,
             "phase_offset": 0,
@@ -1874,11 +1873,11 @@
             "require_auth": true,
             "auth_only": true,
             "priority": "history_backfill",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 100, "full_walk_once": false, "stamp_genesis": false },
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 100, "full_walk_once": false, "stamp_complete": false },
             "every_n_cycles": 1,
             "phase_offset": 0
           },
-          {"channel": "rest/intra_exchange_instance_transfers", "path": "/trade-api/v2/portfolio/intra_exchange_instance_transfers", "host_kind": "primary", "require_auth": true, "auth_only": true, "priority": "history_backfill", "pagination": {"kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 100, "full_walk_once": false, "stamp_genesis": false}, "every_n_cycles": 1, "phase_offset": 0},
+          {"channel": "rest/intra_exchange_instance_transfers", "path": "/trade-api/v2/portfolio/intra_exchange_instance_transfers", "host_kind": "primary", "require_auth": true, "auth_only": true, "priority": "history_backfill", "pagination": {"kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 100, "full_walk_once": false, "stamp_complete": false}, "every_n_cycles": 1, "phase_offset": 0},
           {
             "channel": "rest/fills",
             "path": "/trade-api/v2/portfolio/fills",
@@ -1886,7 +1885,7 @@
             "require_auth": true,
             "auth_only": true,
             "priority": "history_backfill",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": false, "stamp_genesis": false },
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": false, "stamp_complete": false },
             "every_n_cycles": 1,
             "phase_offset": 0
           },
@@ -1897,7 +1896,7 @@
             "require_auth": true,
             "auth_only": true,
             "priority": "history_backfill",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": false, "stamp_genesis": false },
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": false, "stamp_complete": false },
             "every_n_cycles": 1,
             "phase_offset": 0
           },
@@ -1908,7 +1907,7 @@
             "require_auth": true,
             "auth_only": true,
             "priority": "history_backfill",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 100, "full_walk_once": false, "stamp_genesis": false },
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 100, "full_walk_once": false, "stamp_complete": false },
             "every_n_cycles": 1,
             "phase_offset": 0
           },
@@ -1919,7 +1918,7 @@
             "require_auth": true,
             "auth_only": true,
             "priority": "history_backfill",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 100, "full_walk_once": false, "stamp_genesis": false },
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 100, "full_walk_once": false, "stamp_complete": false },
             "every_n_cycles": 1,
             "phase_offset": 0
           },
@@ -1930,7 +1929,7 @@
             "require_auth": true,
             "auth_only": true,
             "priority": "history_backfill",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 100, "full_walk_once": false, "stamp_genesis": false },
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 100, "full_walk_once": false, "stamp_complete": false },
             "every_n_cycles": 1,
             "phase_offset": 0
           },
@@ -1952,7 +1951,7 @@
             "require_auth": true,
             "auth_only": true,
             "priority": "history_backfill",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": false, "stamp_genesis": false },
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": false, "stamp_complete": false },
             "every_n_cycles": 20,
             "phase_offset": 0
           },
@@ -1963,7 +1962,7 @@
             "require_auth": true,
             "auth_only": true,
             "priority": "history_backfill",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": false, "stamp_genesis": false },
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": false, "stamp_complete": false },
             "every_n_cycles": 20,
             "phase_offset": 0
           },
@@ -1974,7 +1973,7 @@
             "require_auth": true,
             "auth_only": true,
             "priority": "history_backfill",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": false, "stamp_genesis": false },
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": false, "stamp_complete": false },
             "every_n_cycles": 20,
             "phase_offset": 0
           },
@@ -1993,7 +1992,7 @@
                 { "channel": "rest/historical_positions", "array": "market_positions", "fields": ["ticker", "market_ticker"] }
               ]
             },
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 100, "full_walk_once": false, "stamp_genesis": false },
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 100, "full_walk_once": false, "stamp_complete": false },
             "every_n_cycles": 20,
             "phase_offset": 0
           },
@@ -2004,7 +2003,7 @@
             "require_auth": false,
             "auth_only": false,
             "priority": "history_backfill",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "next_cursor", "limit": 1000, "full_walk_once": false, "stamp_genesis": false },
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "next_cursor", "limit": 1000, "full_walk_once": false, "stamp_complete": false },
             "every_n_cycles": 10,
             "phase_offset": 0,
             "dedup_unchanged": true
@@ -2052,7 +2051,7 @@
             "require_auth": false,
             "auth_only": false,
             "priority": "live_discovery",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": true, "stamp_genesis": false },
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": true, "stamp_complete": false },
             "every_n_cycles": 20,
             "phase_offset": 0,
             "dedup_unchanged": true
@@ -2064,7 +2063,7 @@
             "require_auth": false,
             "auth_only": false,
             "priority": "history_backfill",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 500, "full_walk_once": true, "stamp_genesis": false },
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 500, "full_walk_once": true, "stamp_complete": false },
             "every_n_cycles": 30,
             "phase_offset": 0,
             "dedup_unchanged": true
@@ -2076,7 +2075,7 @@
             "require_auth": false,
             "auth_only": false,
             "priority": "history_backfill",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 2000, "full_walk_once": true, "stamp_genesis": false },
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 2000, "full_walk_once": true, "stamp_complete": false },
             "every_n_cycles": 60,
             "phase_offset": 1,
             "dedup_unchanged": true
@@ -2101,7 +2100,7 @@
             "require_auth": false,
             "auth_only": false,
             "priority": "history_backfill",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": true, "stamp_genesis": false },
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": true, "stamp_complete": false },
             "every_n_cycles": 60,
             "phase_offset": 0,
             "extract_governing_urls": true,
@@ -2114,7 +2113,7 @@
             "require_auth": false,
             "auth_only": false,
             "priority": "history_backfill",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": true, "stamp_genesis": false },
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": true, "stamp_complete": false },
             "every_n_cycles": 60,
             "phase_offset": 1,
             "extract_governing_urls": true,
@@ -2127,7 +2126,7 @@
             "require_auth": false,
             "auth_only": false,
             "priority": "history_backfill",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": true, "stamp_genesis": false },
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": true, "stamp_complete": false },
             "every_n_cycles": 120,
             "phase_offset": 1,
             "extract_governing_urls": true,
@@ -2140,7 +2139,7 @@
             "require_auth": false,
             "auth_only": false,
             "priority": "history_backfill",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 1000, "full_walk_once": true, "stamp_genesis": false },
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 1000, "full_walk_once": true, "stamp_complete": false },
             "every_n_cycles": 120,
             "phase_offset": 2,
             "extract_governing_urls": true,
@@ -2153,7 +2152,7 @@
             "require_auth": true,
             "auth_only": true,
             "priority": "history_backfill",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 100, "full_walk_once": false, "stamp_genesis": false },
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 100, "full_walk_once": false, "stamp_complete": false },
             "every_n_cycles": 60,
             "phase_offset": 3,
             "states_whole_set": "open rfq"

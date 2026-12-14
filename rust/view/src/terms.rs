@@ -772,11 +772,12 @@ pub struct SharedBookMirrorRule {
 pub struct CashHistorySpec {
     /// The private snapshot that starts an ordered roster/history traversal.
     pub balance_stream: Option<String>,
-    pub supports_genesis_from_api: bool,
-    pub required_streams: Vec<String>,
-    /// Exact unfiltered endpoint paths governed by the coverage assertion. Pagination controls
-    /// may be appended; arbitrary account/type/market/time filters cannot establish inception.
+    /// The streams of the account's postings: its fills, transfers, settlements and the like.
+    pub history_streams: Vec<String>,
+    /// The exact endpoint path each named stream is walked at. Pagination controls may be
+    /// appended to it; nothing else may.
     pub unfiltered_paths: BTreeMap<String, String>,
+    /// The stream whose completed walk states the account's whole inventory of positions.
     pub position_inventory_stream: Option<String>,
 }
 
@@ -813,9 +814,9 @@ pub enum PaginationSpec {
         /// If `true`, walk all pages once at startup (then page 1 incrementally); otherwise walk
         /// all pages every scheduled cycle.
         full_walk_once: bool,
-        /// If `true`, stamp `FRAME_KIND_HISTORY_COMPLETE` on the final EOF page of the unbroken
-        /// genesis walk.
-        stamp_genesis: bool,
+        /// If `true`, stamp `FRAME_KIND_HISTORY_COMPLETE` on the final EOF page of an unbroken
+        /// whole walk.
+        stamp_complete: bool,
     },
     Offset {
         limit: usize,
@@ -834,7 +835,7 @@ pub enum PaginationSpec {
         cursor_param: String,
         cursor_path: Vec<String>,
         limit: u32,
-        stamp_genesis: bool,
+        stamp_complete: bool,
     },
 }
 

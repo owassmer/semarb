@@ -464,7 +464,7 @@ fn a_completed_walk_identity_replayed_with_other_pages_is_refused() {
 }
 
 #[test]
-fn only_streams_witnessing_inception_require_query_free_base_paths() {
+fn a_history_declaration_names_its_streams_and_each_walks_an_absolute_path() {
     let mut profile: serde_json::Value =
         serde_json::from_slice(include_bytes!("../../../rows/sources/kalshi.json")).unwrap();
     let index = profile["terms"]
@@ -485,42 +485,27 @@ fn only_streams_witnessing_inception_require_query_free_base_paths() {
         )
     };
     let original = load(&profile).unwrap();
-    assert!(!original.supports_genesis_from_api);
-    // Kalshi names rest/positions (settlement_status=all) as its positions inventory: a witness
-    // of inception, so genesis from the API is refused while that walk carries a query, and
-    // admitted once no witness does.
-    assert_eq!(original.position_inventory_stream.as_deref(), Some("rest/positions"));
-    profile["terms"][index]["rule"]["supports_genesis_from_api"] = json!(true);
+    // Kalshi names rest/positions (settlement_status=all) as its positions inventory, and its
+    // fills among the streams of the account's postings.
     assert_eq!(
-        load(&profile).unwrap_err().detail,
-        "inception forbids query filters on rest/positions"
+        original.position_inventory_stream.as_deref(),
+        Some("rest/positions")
     );
-    profile["terms"][index]["rule"]
-        .as_object_mut()
-        .unwrap()
-        .remove("position_inventory_stream");
-    let enabled = load(&profile).unwrap();
-    assert!(enabled.supports_genesis_from_api);
+    assert!(original.history_streams.iter().any(|stream| stream == "rest/fills"));
     assert_eq!(
-        enabled.unfiltered_paths["rest/positions"],
+        original.unfiltered_paths["rest/positions"],
         "/trade-api/v2/portfolio/positions?settlement_status=all"
     );
-    assert_eq!(enabled.unfiltered_paths, original.unfiltered_paths);
-
-    for field in ["balance_stream", "position_inventory_stream"] {
-        let mut witness = profile.clone();
-        witness["terms"][index]["rule"][field] = json!("rest/positions");
-        assert_eq!(
-            load(&witness).unwrap_err().detail,
-            "inception forbids query filters on rest/positions"
-        );
-    }
-    let mut filtered = profile.clone();
-    filtered["terms"][index]["rule"]["unfiltered_paths"]["rest/fills"] =
-        json!("/trade-api/v2/portfolio/fills?ticker=ONE");
+    // A declaration that does not name its history streams is refused, and so is a path that
+    // is not absolute.
+    let mut unnamed = profile.clone();
+    unnamed["terms"][index]["rule"]
+        .as_object_mut()
+        .unwrap()
+        .remove("history_streams");
     assert_eq!(
-        load(&filtered).unwrap_err().detail,
-        "inception forbids query filters on rest/fills"
+        load(&unnamed).unwrap_err().detail,
+        "cash_history_streams missing history_streams"
     );
     profile["terms"][index]["rule"]["unfiltered_paths"]["rest/positions"] =
         json!("positions?settlement_status=all");

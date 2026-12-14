@@ -948,8 +948,7 @@
       },
       "rule": {
         "kind": "cash_history_streams",
-        "supports_genesis_from_api": true,
-        "required_streams": ["flex/statement"],
+        "history_streams": ["flex/statement"],
         "unfiltered_paths": {
           "flex/statement": "/AccountManagement/FlexWebService/GetStatement"
         },

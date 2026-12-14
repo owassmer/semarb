@@ -892,7 +892,7 @@ pub(crate) fn run_rest_manifest_poller(
             );
         }
     }
-    let mut genesis_done: Vec<bool> = vec![false; manifest.rest_endpoints.len()];
+    let mut walked_whole: Vec<bool> = vec![false; manifest.rest_endpoints.len()];
     let mut live_keys = LifecycleKeys::default();
     let listens = manifest.rest_endpoints.iter().any(|ep| {
         ep.key_query.as_ref().is_some_and(|q| q.lifecycle.is_some())
@@ -1074,14 +1074,14 @@ pub(crate) fn run_rest_manifest_poller(
                     has_next_field,
                     end_cursor,
                     full_walk_once,
-                    stamp_genesis,
+                    stamp_complete,
                 } => {
                     for base_path in paths {
-                        let full_walk = *stamp_genesis || !*full_walk_once || !genesis_done[ep_idx];
+                        let full_walk = *stamp_complete || !*full_walk_once || !walked_whole[ep_idx];
                         // A walk whose endpoint states a whole set is recorded request by request,
-                        // as a genesis walk is, so the fold knows where it began.
+                        // as a stamped walk is, so the fold knows where it began.
                         let whole_set = ep.states_whole_set.is_some();
-                        let record_walk = *stamp_genesis
+                        let record_walk = *stamp_complete
                             || (whole_set && full_walk)
                             || (ep.require_auth && full_walk);
                         let history_walk_id =
@@ -1182,7 +1182,7 @@ pub(crate) fn run_rest_manifest_poller(
                             // The last page of a full walk that reached genesis, or of one whose
                             // endpoint states a whole set, is stamped complete.
                             let reached_genesis =
-                                (*stamp_genesis || whole_set) && full_walk && page_eof;
+                                (*stamp_complete || whole_set) && full_walk && page_eof;
                             let kind = if reached_genesis {
                                 FRAME_KIND_HISTORY_COMPLETE
                             } else {
@@ -1209,7 +1209,7 @@ pub(crate) fn run_rest_manifest_poller(
                             if page_eof {
                                 walk_completed_cleanly = true;
                                 if full_walk {
-                                    genesis_done[ep_idx] = true;
+                                    walked_whole[ep_idx] = true;
                                 }
                                 break;
                             }
@@ -1230,7 +1230,7 @@ pub(crate) fn run_rest_manifest_poller(
                     array_field,
                     full_walk_once,
                 } => {
-                    let full_walk = !*full_walk_once || !genesis_done[ep_idx];
+                    let full_walk = !*full_walk_once || !walked_whole[ep_idx];
                     let mut offset: usize = 0;
                     let mut page_num: usize = 0;
                     let mut walk_completed_cleanly = false;
@@ -1296,7 +1296,7 @@ pub(crate) fn run_rest_manifest_poller(
                         if page_len < *limit {
                             walk_completed_cleanly = true;
                             if full_walk {
-                                genesis_done[ep_idx] = true;
+                                walked_whole[ep_idx] = true;
                             }
                             break;
                         }
@@ -1384,7 +1384,7 @@ pub(crate) fn run_rest_manifest_poller(
                         }
                     }
                 }
-                PaginationSpec::PerAccountWallet {path_template,cursor_param,cursor_path,limit,stamp_genesis} => {
+                PaginationSpec::PerAccountWallet {path_template,cursor_param,cursor_path,limit,stamp_complete} => {
                     let Some((parent,wallets))=&roster else{continue};
                     let walk_id=format!("{origin}:{stream_id}:{ep_idx}:{}",clock::now().wall_ns);
                     let mut page=0usize;
@@ -1408,7 +1408,7 @@ pub(crate) fn run_rest_manifest_poller(
                             if status!=200 {log_http_status_once(&mut err_log_seen,&origin,&ep.channel,status,path_template);break 'wallet;}
                             let Ok((_,body))=gunzip_strict(resp) else{break 'wallet};
                             let continuation=serde_json::from_slice::<Value>(&body).map_err(|_|"invalid wallet response").and_then(|val|intake::wallets::next(&val,cursor_path,cursor.as_deref(),*limit,unit));
-                            let kind=if *stamp_genesis && i+1==wallets.len() && matches!(continuation,Ok(None)){FRAME_KIND_HISTORY_COMPLETE}else{status};
+                            let kind=if *stamp_complete && i+1==wallets.len() && matches!(continuation,Ok(None)){FRAME_KIND_HISTORY_COMPLETE}else{status};
                             if !record_http_body(pool.arrived(), &writer,&stop,stream_id,&origin,&ep.channel,&account,kind,body){return;}
                             match continuation {
                                 Ok(Some(c)) if seen.insert(c.clone())=>cursor=Some(c),

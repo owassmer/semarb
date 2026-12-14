@@ -1137,7 +1137,7 @@ mod tests {
                 if rule["governing_roots"].as_array().is_some_and(|roots| !roots.is_empty()) {
                     channels.push(sources::GOVERNING_ROOT_CHANNEL);
                 }
-                for key in ["required_streams"] {
+                for key in ["history_streams"] {
                     for c in rule[key].as_array().into_iter().flatten() {
                         channels.extend(c.as_str());
                     }

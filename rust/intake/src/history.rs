@@ -611,7 +611,7 @@ impl HistoryCompiler {
             let at = utc_from_wall_ns(env.stamp.wall_ns);
             if !view
                 .cash_history_spec(origin, &at)
-                .is_some_and(|spec| spec.required_streams.iter().any(|s| s == channel))
+                .is_some_and(|spec| spec.history_streams.iter().any(|s| s == channel))
             {
                 return Ok(Vec::new());
             }

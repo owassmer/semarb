@@ -1664,7 +1664,7 @@ record!(ContractSpecRule { is_binary, full_payout, settlement_currency, trading_
 record!(OrderEndpointConfig { transport, default_host, ack_channel, idempotency_body_keys, endpoints });
 record!(RateQuotaSpec { permits_per_sec, burst, cancel_reserve });
 record!(SharedBookMirrorRule { canonical_suffix, mirror_suffix, full_payout });
-record!(CashHistorySpec { balance_stream, supports_genesis_from_api, required_streams, unfiltered_paths, position_inventory_stream });
+record!(CashHistorySpec { balance_stream, history_streams, unfiltered_paths, position_inventory_stream });
 record!(FeedManifestSpec { unauthenticated_ws_messages_per_sec, rest_host, public_rest_host, poll_interval_secs, rest_endpoints, ws_streams, brokerage_session, governing_roots, ntp_servers });
 record!(CapitalEnvironmentSpec { statement_entity, hosts, domain });
 record!(Window { run_id, began, stream, roster, request, id, end });
@@ -1737,10 +1737,10 @@ choice!(FeedPriority {
 });
 choice!(PaginationSpec {
     0 => Single,
-    1 => Cursor { cursor_param, cursor_field, limit, eof_field, has_next_field, end_cursor, full_walk_once, stamp_genesis },
+    1 => Cursor { cursor_param, cursor_field, limit, eof_field, has_next_field, end_cursor, full_walk_once, stamp_complete },
     2 => Offset { limit, array_field, full_walk_once },
     3 => PageToken { token_param, token_field },
-    4 => PerAccountWallet { path_template, cursor_param, cursor_path, limit, stamp_genesis },
+    4 => PerAccountWallet { path_template, cursor_param, cursor_path, limit, stamp_complete },
 });
 choice!(SymbolExtractSpec {
     0 => NestedEventMarkets { events_field, markets_field, symbol_field },

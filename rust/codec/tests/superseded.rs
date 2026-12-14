@@ -123,6 +123,18 @@ fn the_recorders_rows_name_the_grammar_each_binary_wrote_its_declarations_in() {
         Codecs::declarations_as_of(&last_before_declared_subscriptions).expect("the rows parse"),
         change("ws-subscribe-declared")
     );
+    // Release daf22f25's recorder (tape-20261214T1737Z) and release 29cd6034's recorder:
+    // declared subscribe messages, before history-streams.
+    for hex in [
+        "fc5cd99d60c52421e8c0e3b9454385237efc1622b053141b4130df14aa942f80",
+        "8387fd2011b1d5e5938627cd35f2c1a514e7303273823af298fa42abfd68c5a3",
+    ] {
+        let before_history_streams = digest(hex);
+        assert_eq!(
+            Codecs::declarations_as_of(&before_history_streams).expect("the rows parse"),
+            change("history-streams")
+        );
+    }
     assert_eq!(
         Codecs::declarations_as_of(&[7u8; 32]).expect("the rows parse"),
         None

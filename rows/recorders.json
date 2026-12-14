@@ -4504,6 +4504,16 @@
       "binary_sha256": "b57f9a1549c5c3f0dbd05ac9dda9a9050cbfdb148354fb05aced4e771e04bfcd",
       "declarations_before": "ws-subscribe-declared",
       "witness": "capture built at 9a0a3dcb (gate-1 CI bins hash to this digest, and so does the capture of release 9a0a3dcb staged on probe-2 on 2026-12-14): the recorder of the tapes that release records. 9a0a3dcb is the parent of 752ed8df and f0d07c0e, so its rows/sources state each socket's subscription as an envelope grammar and its channels, as 23b3c437's do: its declarations are written after b569f5ff and before the declared subscribe messages."
+    },
+    {
+      "binary_sha256": "fc5cd99d60c52421e8c0e3b9454385237efc1622b053141b4130df14aa942f80",
+      "declarations_before": "history-streams",
+      "witness": "capture built at daf22f25 (gate-1 CI bins hash to this digest): the recorder of tape-20261214T1737Z on probe-2. Its declarations use the declared subscribe messages (f0d07c0e) and still carry supports_genesis_from_api, required_streams, and stamp_genesis before history-streams."
+    },
+    {
+      "binary_sha256": "8387fd2011b1d5e5938627cd35f2c1a514e7303273823af298fa42abfd68c5a3",
+      "declarations_before": "history-streams",
+      "witness": "capture built at 29cd6034 (gate-1 CI bins hash to this digest): the custody write-ahead release cut on 2026-12-14. Its declarations use the declared subscribe messages (f0d07c0e) and still carry supports_genesis_from_api, required_streams, and stamp_genesis before history-streams."
     }
   ],
   "schema_version": 1

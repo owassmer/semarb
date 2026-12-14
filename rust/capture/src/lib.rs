@@ -577,7 +577,7 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
                 if let VenueTermRule::CashHistoryStreams(history)=&term.rule {
                     if let Some(anchor)=&history.balance_stream {
                         let mut order=vec![anchor.clone()];
-                        for ch in history.position_inventory_stream.iter().chain(&history.required_streams){
+                        for ch in history.position_inventory_stream.iter().chain(&history.history_streams){
                             if !order.contains(ch){order.push(ch.clone());}
                         }
                         cycles.insert(term.origin.clone(),order);

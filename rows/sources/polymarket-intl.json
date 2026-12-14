@@ -83,7 +83,7 @@
             "require_auth": false,
             "auth_only": false,
             "priority": "live_discovery",
-            "pagination": { "kind": "cursor", "cursor_param": "next_cursor", "cursor_field": "next_cursor", "limit": 1000, "end_cursor": "LTE=", "full_walk_once": false, "stamp_genesis": false },
+            "pagination": { "kind": "cursor", "cursor_param": "next_cursor", "cursor_field": "next_cursor", "limit": 1000, "end_cursor": "LTE=", "full_walk_once": false, "stamp_complete": false },
             "every_n_cycles": 10,
             "phase_offset": 1,
             "dedup_unchanged": true,

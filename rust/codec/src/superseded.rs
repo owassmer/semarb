@@ -45,6 +45,10 @@ pub const CHANGES: &[Change] = &[
         commit: "ws-subscribe-declared",
         read: ws_subscription_as_messages,
     },
+    Change {
+        commit: "history-streams",
+        read: history_and_completion_by_name,
+    },
 ];
 
 /// The place in [`CHANGES`] of the change `commit` made.
@@ -265,6 +269,36 @@ fn ws_subscription_as_messages(doc: &mut Value) -> Result<(), DecodeError> {
                 subscribe.insert("symbols".to_owned(), Value::Array(symbols));
             }
             stream.insert("subscribe".to_owned(), Value::Object(subscribe));
+        }
+    }
+    Ok(())
+}
+
+/// history-streams: with every account reconciled from its trading inception, a history
+/// declaration no longer says whether the API reaches inception (`supports_genesis_from_api`,
+/// which this build does not read), names the streams of the account's postings
+/// `history_streams` (before, `required_streams`: required for inception coverage), and a walk's
+/// pagination says its last page is stamped complete with `stamp_complete` (before,
+/// `stamp_genesis`). The same values, under the names of what they now mean.
+fn history_and_completion_by_name(doc: &mut Value) -> Result<(), DecodeError> {
+    for rule in rules(doc) {
+        rule.remove("supports_genesis_from_api");
+        if let Some(streams) = rule.remove("required_streams") {
+            rule.insert("history_streams".to_owned(), streams);
+        }
+        let endpoints = rule
+            .get_mut("rest_endpoints")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten();
+        for endpoint in endpoints {
+            let Some(pagination) = endpoint.get_mut("pagination").and_then(Value::as_object_mut)
+            else {
+                continue;
+            };
+            if let Some(stamped) = pagination.remove("stamp_genesis") {
+                pagination.insert("stamp_complete".to_owned(), stamped);
+            }
         }
     }
     Ok(())

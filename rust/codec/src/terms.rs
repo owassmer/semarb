@@ -1307,36 +1307,26 @@ fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
             }))
         }
         "cash_history_streams" => {
-            let supports_genesis_from_api = obj
-                .get("supports_genesis_from_api")
-                .and_then(Value::as_bool)
-                .ok_or_else(|| {
-                    DecodeError::new(
-                        origin,
-                        "venue/terms",
-                        "cash_history_streams missing supports_genesis_from_api",
-                    )
-                })?;
             let arr = obj
-                .get("required_streams")
+                .get("history_streams")
                 .and_then(Value::as_array)
                 .ok_or_else(|| {
                     DecodeError::new(
                         origin,
                         "venue/terms",
-                        "cash_history_streams missing required_streams",
+                        "cash_history_streams missing history_streams",
                     )
                 })?;
-            let mut required_streams = Vec::with_capacity(arr.len());
+            let mut history_streams = Vec::with_capacity(arr.len());
             for sv in arr {
                 let s = sv.as_str().ok_or_else(|| {
                     DecodeError::new(
                         origin,
                         "venue/terms",
-                        "required_streams entries must be strings",
+                        "history_streams entries must be strings",
                     )
                 })?;
-                required_streams.push(s.to_owned());
+                history_streams.push(s.to_owned());
             }
             let named_stream = |value: &Value, error: &str| {
                 value
@@ -1349,13 +1339,6 @@ fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
                 .get("balance_stream")
                 .map(|v| named_stream(v, "invalid account history anchor"))
                 .transpose()?;
-            if balance_stream.is_some() && !supports_genesis_from_api {
-                return Err(DecodeError::new(
-                    origin,
-                    "venue/terms",
-                    "invalid account history anchor",
-                ));
-            }
             let position_inventory_stream = obj
                 .get("position_inventory_stream")
                 .filter(|v| !v.is_null())
@@ -1377,27 +1360,12 @@ fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
                                 "history requires an absolute path",
                             )
                         })?;
-                    // The same declaration also names ancillary walks, such as
-                    // Kalshi positions with settlement_status=all.
-                    if supports_genesis_from_api
-                        && path.split_once('?').is_some()
-                        && (required_streams.contains(channel)
-                            || balance_stream.as_ref() == Some(channel)
-                            || position_inventory_stream.as_ref() == Some(channel))
-                    {
-                        return Err(DecodeError::new(
-                            origin,
-                            "venue/terms",
-                            format!("inception forbids query filters on {channel}"),
-                        ));
-                    }
                     unfiltered_paths.insert(channel.clone(), path.to_owned());
                 }
             }
             Ok(VenueTermRule::CashHistoryStreams(CashHistorySpec {
                 balance_stream,
-                supports_genesis_from_api,
-                required_streams,
+                history_streams,
                 unfiltered_paths,
                 position_inventory_stream,
             }))
@@ -1996,8 +1964,8 @@ fn parse_feed_manifest(
                     };
                     let full_walk_once =
                         pg.get("full_walk_once").and_then(Value::as_bool) == Some(true);
-                    let stamp_genesis =
-                        pg.get("stamp_genesis").and_then(Value::as_bool) == Some(true);
+                    let stamp_complete =
+                        pg.get("stamp_complete").and_then(Value::as_bool) == Some(true);
                     PaginationSpec::Cursor {
                         cursor_param,
                         cursor_field,
@@ -2006,7 +1974,7 @@ fn parse_feed_manifest(
                         has_next_field,
                         end_cursor,
                         full_walk_once,
-                        stamp_genesis,
+                        stamp_complete,
                     }
                 }
                 "offset" => {
@@ -2094,14 +2062,14 @@ fn parse_feed_manifest(
                     let limit = u32::try_from(limit_u64).map_err(|_| {
                         DecodeError::new(origin, "venue/terms", "per_account_wallet limit overflow")
                     })?;
-                    let stamp_genesis =
-                        pg.get("stamp_genesis").and_then(Value::as_bool) == Some(true);
+                    let stamp_complete =
+                        pg.get("stamp_complete").and_then(Value::as_bool) == Some(true);
                     PaginationSpec::PerAccountWallet {
                         path_template,
                         cursor_param,
                         cursor_path,
                         limit,
-                        stamp_genesis,
+                        stamp_complete,
                     }
                 }
                 other => {
@@ -2356,7 +2324,7 @@ fn parse_feed_manifest(
                     && batch_size.get() == 1
                     && path.rsplit_once('/').is_some_and(|(_, segment)| segment == format!("{{{parameter}}}"));
                 let page_query = matches!(pagination, PaginationSpec::Cursor {
-                    stamp_genesis: false, full_walk_once: false, ..
+                    stamp_complete: false, full_walk_once: false, ..
                 });
                 if parameter.is_empty() || !parameter.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
                     || require_auth || extract_wallet_uuids || extract_symbols.is_some()
