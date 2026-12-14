@@ -1372,3 +1372,130 @@ fn a_requested_issue_is_the_every_change_issue_at_the_asked_delays_and_chance() 
     assert!(!every_fills.is_empty());
     assert_eq!(fills(&mut asked, &asked_rows), every_fills);
 }
+
+#[test]
+fn terms_cache_hits_on_book_updates_and_invalidates_immediately_on_account_tier_change() {
+    let (mut f, t) = coinbase_book();
+    let listing = f
+        .view()
+        .resolved_listing_by_code("coinbase", "BTC-USD")
+        .unwrap()
+        .agreement;
+    let ask = f
+        .folded()
+        .market
+        .book("coinbase", &listing)
+        .unwrap()
+        .asks
+        .first()
+        .unwrap()
+        .clone();
+    let mut panel = Fold::new(vec![1], Routes::default()).unwrap();
+    let first_rows = panel.step(f.folded(), &t).unwrap();
+    assert!(!first_rows.is_empty());
+    let key = ("coinbase".to_owned(), view::scoped_key(listing.id()));
+    let cached_epoch = panel
+        .windows
+        .get(&key)
+        .unwrap()
+        .cached_terms
+        .as_ref()
+        .unwrap()
+        .origin_epoch;
+
+    // 1. A subsequent book update keeps the exact same cache epoch (cache hit).
+    let book_t = Transition {
+        cut: t.cut + 1,
+        stamp: view::Stamp {
+            wall_ns: t.stamp.wall_ns + 1,
+            monotonic_ns: t.stamp.monotonic_ns + 1,
+        },
+        ops: vec![Op::Apply {
+            event: Event::BookUpdates {
+                origin: "coinbase".into(),
+                stream_id: 1,
+                listing: listing.clone(),
+                updates: vec![LevelUpdate {
+                    side: Side::Sell,
+                    price: ask.price.clone(),
+                    qty: ask.qty.add(&Q::one()),
+                    op: LevelOp::SetLevel,
+                }],
+                sequence: Some(25),
+            },
+            sequenced: true,
+            sending_wall_ns: None,
+        }],
+    };
+    f.folded_mut().apply_transition(&book_t);
+    let second_rows = panel.step(f.folded(), &book_t).unwrap();
+    assert!(!second_rows.is_empty());
+    assert_eq!(
+        panel
+            .windows
+            .get(&key)
+            .unwrap()
+            .cached_terms
+            .as_ref()
+            .unwrap()
+            .origin_epoch,
+        cached_epoch
+    );
+
+    // 2. An AccountTerms update changing the taker fee rate bumps origin_epoch immediately and
+    // re-prices fills at the new fee rate rather than serving stale cached terms.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows");
+    let data = std::fs::read(
+        root.join("evidence/fixtures/coinbase/account/rest_transaction_summary.json"),
+    )
+    .unwrap();
+    let frame: serde_json::Value = serde_json::from_slice(&data).unwrap();
+    let mut payload = frame["payload"].clone();
+    rewrite(&mut payload, "taker_fee_rate", "0.001");
+    let tier_t = feed_account(
+        &mut f,
+        "coinbase".into(),
+        "rest/transaction_summary".into(),
+        "account".into(),
+        serde_json::to_vec(&payload).unwrap(),
+        200,
+    );
+    panel.step(f.folded(), &tier_t).unwrap();
+    let after_tier_t = Transition {
+        cut: tier_t.cut + 1,
+        stamp: view::Stamp {
+            wall_ns: tier_t.stamp.wall_ns + 1,
+            monotonic_ns: tier_t.stamp.monotonic_ns + 1,
+        },
+        ops: vec![Op::Apply {
+            event: Event::BookUpdates {
+                origin: "coinbase".into(),
+                stream_id: 1,
+                listing,
+                updates: vec![LevelUpdate {
+                    side: Side::Sell,
+                    price: ask.price,
+                    qty: ask.qty,
+                    op: LevelOp::SetLevel,
+                }],
+                sequence: Some(26),
+            },
+            sequenced: true,
+            sending_wall_ns: None,
+        }],
+    };
+    f.folded_mut().apply_transition(&after_tier_t);
+    panel.step(f.folded(), &after_tier_t).unwrap();
+    assert!(
+        panel
+            .windows
+            .get(&key)
+            .unwrap()
+            .cached_terms
+            .as_ref()
+            .unwrap()
+            .origin_epoch
+            > cached_epoch,
+        "AccountTerms fee-tier change must immediately invalidate cached window terms"
+    );
+}

@@ -611,6 +611,28 @@ fn listing_stopped(view: &View, origin: &str, listing: &Agreement) -> bool {
         (None, _) => true,
     }
 }
+/// Resolved launch terms for one listing at one `(extent, global_epoch, origin_epoch, targets)`
+/// coordinate, avoiding repeated scans of `View::venue_terms` across unchanged book ticks while
+/// staying 100% exact under exhaustive `Op`/`Event` invalidation and timestamp boundaries.
+#[derive(Clone)]
+struct ResolvedLaunch {
+    venue: Result<Arc<Venue>, String>,
+    lot: PosQ,
+    tick: PosQ,
+    admits_sell: bool,
+    conditions: view::terms::OrderConditions,
+}
+
+#[derive(Clone)]
+struct CachedTerms {
+    global_epoch: u64,
+    origin_epoch: u64,
+    targets: Vec<(Key, u64)>,
+    extent: BookExtent,
+    close: Option<exact::instant::UtcInstant>,
+    resolved: Result<ResolvedLaunch, String>,
+}
+
 struct Window {
     extent: BookExtent,
     stream: u64,
@@ -621,6 +643,7 @@ struct Window {
     // The venue's terms for this listing as last resolved, and its least fill.
     venue: Option<Arc<Venue>>,
     lot: Option<PosQ>,
+    cached_terms: Option<CachedTerms>,
     // Every open trial in the order it was issued, and each one's next delay
     // by the instant it falls due: a book change touches only what is due.
     trials: BTreeMap<u64, Trial>,
@@ -722,6 +745,17 @@ pub struct Fold {
     // Whether `step` automatically issues counterfactual orders on every book change (`Fold::new`)
     // or only when explicitly asked via `Fold::request` (`Fold::on_request`).
     auto_issue: bool,
+    // Exhaustive-epoch invalidation state for `Window::cached_terms`:
+    // bumped only on events/timestamps that can change `resolve_venue_terms`, mirror bindings,
+    // `OrderConditions`, or retirement status — never on book/trade/tick/balance polls.
+    global_terms_epoch: u64,
+    origin_terms_epoch: BTreeMap<String, u64>,
+    agreement_epoch: BTreeMap<Key, u64>,
+    term_boundaries: Vec<exact::instant::UtcInstant>,
+    cited_term_sources: BTreeSet<Key>,
+    last_account_terms: BTreeMap<(String, String, Key), Vec<exact::schema::Param>>,
+    last_maintenance: BTreeMap<String, bool>,
+    account_count: usize,
 }
 impl Fold {
     fn build(horizons: Vec<u64>, routes: Routes, auto_issue: bool) -> Result<Self, String> {
@@ -761,6 +795,14 @@ impl Fold {
             overlapping: true,
             arrival_only: false,
             auto_issue,
+            global_terms_epoch: 0,
+            origin_terms_epoch: BTreeMap::new(),
+            agreement_epoch: BTreeMap::new(),
+            term_boundaries: Vec::new(),
+            cited_term_sources: BTreeSet::new(),
+            last_account_terms: BTreeMap::new(),
+            last_maintenance: BTreeMap::new(),
+            account_count: 0,
         })
     }
     pub fn new(horizons: Vec<u64>, routes: Routes) -> Result<Self, String> {
@@ -873,6 +915,7 @@ impl Fold {
                         depth,
                         venue: resolved_venue,
                         lot: Some(lot),
+                        cached_terms: None,
                         trials: BTreeMap::new(),
                         due: BTreeSet::new(),
                         own: BTreeMap::new(),
@@ -1209,6 +1252,262 @@ impl Fold {
         )
     }
 
+    fn origin_epoch(&self, origin: &str) -> u64 {
+        let mut e = 0;
+        if let Some(&v) = self.origin_terms_epoch.get(origin) {
+            e = v;
+        }
+        e
+    }
+
+    fn key_epoch(&self, key: &Key) -> u64 {
+        let mut e = 0;
+        if let Some(&v) = self.agreement_epoch.get(key) {
+            e = v;
+        }
+        e
+    }
+
+    fn cache_valid(
+        &self,
+        cached: &CachedTerms,
+        origin: &str,
+        extent: BookExtent,
+        now: &exact::instant::UtcInstant,
+    ) -> bool {
+        if cached.extent != extent
+            || cached.global_epoch != self.global_terms_epoch
+            || cached.origin_epoch != self.origin_epoch(origin)
+        {
+            return false;
+        }
+        if let Some(close) = &cached.close {
+            if !now.strictly_before(close) {
+                return false;
+            }
+        }
+        for (k, e) in &cached.targets {
+            if self.key_epoch(k) != *e {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn note_terms_invalidation(&mut self, view: &View, op: &Op) {
+        let now_utc = view.current_utc();
+        let mut note_boundary = |ts: &exact::instant::UtcInstant| {
+            if now_utc.as_ref().is_none_or(|now| now.strictly_before(ts)) {
+                self.term_boundaries.push(ts.clone());
+            }
+        };
+        match op {
+            Op::Advance
+            | Op::RetireSubscription { .. }
+            | Op::RetireStreamBooks { .. }
+            | Op::RetireSessionBooks
+            | Op::Observation(_)
+            | Op::DecisionReceipt { .. }
+            | Op::OrderEntered { .. }
+            | Op::LiquidityReservation { .. }
+            | Op::BindEntry { .. }
+            | Op::RetireKeeperStream { .. }
+            | Op::HistoryRevision { .. } => {}
+            Op::KeeperDelivery(_) => {
+                self.global_terms_epoch += 1;
+            }
+            Op::DesignateAccount { origin, .. } => {
+                *self.origin_terms_epoch.entry(origin.clone()).or_default() += 1;
+            }
+            Op::Apply { event, .. } => match event {
+                Event::BookSnapshot { .. }
+                | Event::BookUpdates { .. }
+                | Event::TradePrint { .. }
+                | Event::RfqSignal { .. }
+                | Event::StreamTick { .. }
+                | Event::OfficialRelease { .. }
+                | Event::ClockReading { .. }
+                | Event::BalanceAttested { .. }
+                | Event::PositionAttested { .. }
+                | Event::CashPosting { .. }
+                | Event::AccountEvidence { .. }
+                | Event::PositionEvidence { .. }
+                | Event::Fill { .. }
+                | Event::OrderState { .. }
+                | Event::AccountSourceServed { .. }
+                | Event::OrderSubmitted { .. }
+                | Event::OrderDispatched { .. }
+                | Event::ForecastIssued { .. }
+                | Event::AccountLifecycle { .. } => {}
+                Event::ListingDeclared { listing, .. }
+                | Event::Determination { listing, .. }
+                | Event::SettlementFinalized { listing } => {
+                    *self
+                        .agreement_epoch
+                        .entry(scoped_key(listing.id()))
+                        .or_default() += 1;
+                }
+                Event::AgreementTerms { agreement, .. } => {
+                    *self
+                        .agreement_epoch
+                        .entry(scoped_key(agreement.id()))
+                        .or_default() += 1;
+                }
+                Event::LifecycleSignal {
+                    target,
+                    effective_at,
+                    ..
+                } => {
+                    *self
+                        .agreement_epoch
+                        .entry(scoped_key(target.id()))
+                        .or_default() += 1;
+                    if let Some(ts) = effective_at {
+                        note_boundary(ts);
+                    }
+                }
+                Event::AccountTerms {
+                    replace_scope,
+                    origin,
+                    account,
+                    scope,
+                    params,
+                } => {
+                    let slot = (origin.clone(), account.clone(), scoped_key(scope.id()));
+                    let changed = if *replace_scope {
+                        match self.last_account_terms.get(&slot) {
+                            Some(prev) if prev == params => false,
+                            _ => {
+                                self.last_account_terms.insert(slot, params.clone());
+                                true
+                            }
+                        }
+                    } else {
+                        self.last_account_terms.remove(&slot);
+                        true
+                    };
+                    if changed {
+                        *self.origin_terms_epoch.entry(origin.clone()).or_default() += 1;
+                    }
+                }
+                Event::Maintenance { origin, active } => {
+                    if self.last_maintenance.get(origin) != Some(active) {
+                        self.last_maintenance.insert(origin.clone(), *active);
+                        *self.origin_terms_epoch.entry(origin.clone()).or_default() += 1;
+                    }
+                }
+                Event::VenueTermDeclared(rec) => {
+                    if !matches!(rec.rule, view::VenueTermRule::RestingReward(_)) {
+                        self.global_terms_epoch += 1;
+                        if matches!(
+                            rec.rule,
+                            view::VenueTermRule::SharedBookMirror(_)
+                                | view::VenueTermRule::CapitalEnvironment(_)
+                        ) {
+                            for cite in &rec.provenance {
+                                self.cited_term_sources
+                                    .insert(scoped_key(cite.version.source.id()));
+                            }
+                        }
+                        if let Some(ts) = &rec.effective_from {
+                            note_boundary(ts);
+                        }
+                        if let Some(ts) = &rec.effective_until {
+                            note_boundary(ts);
+                        }
+                    }
+                }
+                Event::SourceServed { source, .. } | Event::SourceUnavailable { source, .. } => {
+                    if self.cited_term_sources.contains(&scoped_key(source.id())) {
+                        self.global_terms_epoch += 1;
+                    }
+                }
+                Event::WordStated { .. } => {
+                    self.global_terms_epoch += 1;
+                }
+            },
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_launch(
+        &self,
+        folded: &Folded,
+        listing_id: &Agreement,
+        book_cut: u64,
+        extent: BookExtent,
+        key: &Market,
+        now: &exact::instant::UtcInstant,
+    ) -> CachedTerms {
+        let view = &folded.view;
+        let global_epoch = self.global_terms_epoch;
+        let origin_epoch = self.origin_epoch(&key.0);
+        let mut target_keys: Vec<Key> = vec![key.1.clone()];
+        let mut close: Option<exact::instant::UtcInstant> = None;
+        let resolved = (|| -> Result<ResolvedLaunch, String> {
+            let listing = view.listing(listing_id).ok_or("no declaration")?;
+            for p in &listing.params {
+                if let exact::schema::ParamValue::Agreement { agreement } = &p.value {
+                    let ak = scoped_key(agreement.id());
+                    if !target_keys.contains(&ak) {
+                        target_keys.push(ak);
+                    }
+                }
+            }
+            if let view::state::ScheduledTradingClose::Declared(c) =
+                listing.scheduled_trading_close()
+            {
+                close = Some(c);
+            }
+            match extent {
+                BookExtent::Full => {
+                    let execution = folded
+                        .execution_book(&key.0, listing_id, now)
+                        .ok_or("retired or disputed book")?;
+                    if execution.mirror.is_some() || execution.authority.cut != book_cut {
+                        return Err("mirror is not additional physical capacity".into());
+                    }
+                }
+                BookExtent::Top => {
+                    if listing_stopped(view, &key.0, listing_id) {
+                        return Err("retired or disputed book".into());
+                    }
+                    if view
+                        .shared_book_mirror_binding(&key.0, listing_id, now)
+                        .map_err(|_| "retired or disputed book")?
+                        .is_some()
+                    {
+                        return Err("mirror is not additional physical capacity".into());
+                    }
+                }
+            }
+            let (venue, lot, tick, units, admits_sell) = Self::venue(view, &key.0, listing_id)?;
+            let conditions = view::terms::OrderConditions::read(&listing, &units)?;
+            Ok(ResolvedLaunch {
+                venue: venue.map(Arc::new),
+                lot,
+                tick,
+                admits_sell,
+                conditions,
+            })
+        })();
+        let targets = target_keys
+            .into_iter()
+            .map(|k| {
+                let e = self.key_epoch(&k);
+                (k, e)
+            })
+            .collect();
+        CachedTerms {
+            global_epoch,
+            origin_epoch,
+            targets,
+            extent,
+            close,
+            resolved,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn launch_with(
         &mut self,
@@ -1224,32 +1523,31 @@ impl Fold {
         out: &mut Vec<Emitted>,
     ) -> Result<(), String> {
         let view = &folded.view;
-        let listing = view.listing(listing_id).ok_or("no declaration")?;
         let now = view.current_utc().ok_or("no as-of clock")?;
-        match extent {
-            BookExtent::Full => {
-                let execution = folded
-                    .execution_book(&key.0, listing_id, &now)
-                    .ok_or("retired or disputed book")?;
-                if execution.mirror.is_some() || execution.authority.cut != book_cut {
-                    return Err("mirror is not additional physical capacity".into());
+        let cached_hit = self
+            .windows
+            .get(key)
+            .and_then(|w| w.cached_terms.as_ref())
+            .filter(|c| self.cache_valid(c, &key.0, extent, &now))
+            .map(|c| c.resolved.clone());
+        let resolved = match cached_hit {
+            Some(r) => r?,
+            None => {
+                let fresh = self.resolve_launch(folded, listing_id, book_cut, extent, key, &now);
+                let out_res = fresh.resolved.clone();
+                if let Some(w) = self.windows.get_mut(key) {
+                    w.cached_terms = Some(fresh);
                 }
+                out_res?
             }
-            BookExtent::Top => {
-                if listing_stopped(view, &key.0, listing_id) {
-                    return Err("retired or disputed book".into());
-                }
-                if view
-                    .shared_book_mirror_binding(&key.0, listing_id, &now)
-                    .map_err(|_| "retired or disputed book")?
-                    .is_some()
-                {
-                    return Err("mirror is not additional physical capacity".into());
-                }
-            }
-        }
-        let (venue, lot, tick, units, sell) = Self::venue(view, &key.0, listing_id)?;
-        let conditions = view::terms::OrderConditions::read(&listing, &units)?;
+        };
+        let ResolvedLaunch {
+            venue,
+            lot,
+            tick,
+            admits_sell: sell,
+            conditions,
+        } = resolved;
         let last_print = self.last.get(key).cloned();
         let covered = self.live.contains(&key.0);
         if let Some(&last_h) = horizons.last() {
@@ -1262,7 +1560,7 @@ impl Fold {
             last_print,
         });
         w.venue = match venue {
-            Ok(venue) => Some(Arc::new(venue)),
+            Ok(venue) => Some(venue),
             Err(reason) => {
                 *self.unpriced.entry(reason).or_default() += 1;
                 None
@@ -1480,6 +1778,7 @@ impl Fold {
             depth: depth.clone(),
             venue: None,
             lot: None,
+            cached_terms: None,
             trials: BTreeMap::new(),
             due: BTreeSet::new(),
             own: BTreeMap::new(),
@@ -1692,6 +1991,7 @@ impl Fold {
             depth: depth.clone(),
             venue: None,
             lot: None,
+            cached_terms: None,
             trials: BTreeMap::new(),
             due: BTreeSet::new(),
             own: BTreeMap::new(),
@@ -1740,10 +2040,26 @@ impl Fold {
         }
         let mut out = Vec::new();
         let now = t.stamp.monotonic_ns;
+        let accounts = view.accounts().len();
+        if accounts != self.account_count {
+            self.account_count = accounts;
+            self.global_terms_epoch += 1;
+        }
+        if !self.term_boundaries.is_empty() {
+            if let Some(now_utc) = view.current_utc() {
+                let before = self.term_boundaries.len();
+                self.term_boundaries
+                    .retain(|ts| now_utc.strictly_before(ts));
+                if self.term_boundaries.len() != before {
+                    self.global_terms_epoch += 1;
+                }
+            }
+        }
         let mut updates = BTreeMap::new();
         let mut notices = BTreeMap::new();
         let mut lifecycles = BTreeMap::new();
         for op in &t.ops {
+            self.note_terms_invalidation(view, op);
             if let Op::RetireSessionBooks = op {
                 out.extend(self.interrupt(t.cut));
             }

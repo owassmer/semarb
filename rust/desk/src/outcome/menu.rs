@@ -392,6 +392,11 @@ fn bind_leg(
     Ok((leg, m.lot.clone(), uses))
 }
 
+/// A working order paired with its compiled settlement terms when it is a claim.
+type BoundWorking = (Working, Option<Arc<Settlement>>);
+/// One independent scope's inputs for parallel menu construction.
+type ScopeJob = (Vec<usize>, Vec<usize>, Vec<BoundWorking>);
+
 /// Disjoint sets over market indices.
 struct Components {
     parent: Vec<usize>,
@@ -467,6 +472,56 @@ fn surplus_basket(
     use proposer::bracket::{solve_tier1_bracket, BookLevel as BracketLevel, InstrumentBook};
     if claim_books.is_empty() {
         return Ok(None);
+    }
+    // Exact weak-duality fast-out for a single-claim scope: any long position earns at most
+    // `min_w payoff(w) - min_l (ask_l + fee_floor_l)` per unit and any short position earns at
+    // most `max_l (bid_l - fee_floor_l) - max_w payoff(w)` per unit. Skipping the rational simplex
+    // LP when neither side can be strictly positive is mathematically equivalent to solving it.
+    if claim_books.len() == 1 {
+        let m = claim_books[0];
+        let ci = domain
+            .claim_index(&m.origin, &m.key)
+            .ok_or("bracket book's claim is not in its scope's worlds")?;
+        let settlement = m.settlement.as_ref().ok_or("a bracket instrument is a claim")?;
+        let mut p_min: Option<Q> = None;
+        let mut p_max: Option<Q> = None;
+        for world in &domain.worlds {
+            if matches!(world.resolutions[ci], Resolution::VoidRefund) {
+                continue;
+            }
+            let p = unit_payoff(settlement, &world.resolutions[ci])?;
+            p_min = Some(match p_min {
+                None => p.clone(),
+                Some(cur) if p.compare(&cur) == Cmp::Less => p.clone(),
+                Some(cur) => cur,
+            });
+            p_max = Some(match p_max {
+                None => p,
+                Some(cur) if p.compare(&cur) == Cmp::Greater => p,
+                Some(cur) => cur,
+            });
+        }
+        if let (Some(p_min), Some(p_max)) = (p_min, p_max) {
+            let mut long_possible = false;
+            for l in &m.asks {
+                let f = fee_floor(m, &l.price)?;
+                if l.price.add(&f).compare(&p_min) == Cmp::Less {
+                    long_possible = true;
+                }
+            }
+            let mut short_possible = false;
+            if m.admits_sell {
+                for l in &m.bids {
+                    let f = fee_floor(m, &l.price)?;
+                    if l.price.sub(&f).compare(&p_max) == Cmp::Greater {
+                        short_possible = true;
+                    }
+                }
+            }
+            if !long_possible && !short_possible {
+                return Ok(None);
+            }
+        }
     }
     let mut books = Vec::with_capacity(claim_books.len());
     let mut columns = Vec::with_capacity(claim_books.len());
@@ -669,18 +724,32 @@ pub fn resolution_of(outcome: &NormativeOutcome) -> Option<Resolution> {
 /// System One's certified factors over a scope's claims, each restricted to the claims the scope
 /// holds: a factor's rows projected onto them (what they allow of those claims, whatever the
 /// claims the scope does not hold resolve to), and a combination kept where its legs and the
-/// combination are all held.
+/// combination are all held. Uses a pre-built `factors_by_claim` index so each scope visits only
+/// the factors touching its own claims in O(|scope|) rather than scanning all factors.
 fn scope_factors(
     lowered: &LoweredJointRelation,
+    factors_by_claim: &BTreeMap<Key, Vec<usize>>,
     claims: &[ClaimEntry],
     refusals: &mut BTreeMap<String, u64>,
 ) -> Result<Vec<ScopeFactor>, String> {
+    let mut candidate_factors: BTreeSet<usize> = BTreeSet::new();
+    for c in claims {
+        if let Some(indices) = factors_by_claim.get(&c.listing) {
+            for &fi in indices {
+                candidate_factors.insert(fi);
+            }
+        }
+    }
+    if candidate_factors.is_empty() {
+        return Ok(Vec::new());
+    }
     let index = |claim: &ClaimKey| {
         let key = claim_key(claim);
         claims.iter().position(|c| c.listing == key)
     };
-    let mut out = Vec::new();
-    for factor in &lowered.factors {
+    let mut out = Vec::with_capacity(candidate_factors.len());
+    for fi in candidate_factors {
+        let factor = &lowered.factors[fi];
         let held: Vec<(usize, usize)> = factor
             .claims
             .iter()
@@ -806,13 +875,14 @@ impl Scoped {
         lap("books", &mut timing);
         // Claim nodes: books first, then held claims and working orders with no book.
         let mut nodes: Vec<Node> = (0..markets.len()).map(Node::Book).collect();
-        let book_of = |origin: &str, key: &Key| {
-            markets.iter().position(|m| m.origin == origin && &m.key == key)
-        };
+        let mut book_index: BTreeMap<(String, Key), usize> = BTreeMap::new();
+        for (i, m) in markets.iter().enumerate() {
+            book_index.insert((m.origin.clone(), m.key.clone()), i);
+        }
         let mut holding_node = Vec::with_capacity(bankroll.holdings.len());
         for (h, held) in bankroll.holdings.iter().enumerate() {
-            match book_of(&held.origin, &held.holding.listing) {
-                Some(i) => holding_node.push(i),
+            match book_index.get(&(held.origin.clone(), held.holding.listing.clone())) {
+                Some(&i) => holding_node.push(i),
                 None => {
                     nodes.push(Node::Held(h));
                     holding_node.push(nodes.len() - 1);
@@ -828,8 +898,8 @@ impl Scoped {
                     continue;
                 }
             };
-            let node = match book_of(&leg.origin, &leg.listing) {
-                Some(i) => i,
+            let node = match book_index.get(&(leg.origin.clone(), leg.listing.clone())) {
+                Some(&i) => i,
                 None => {
                     nodes.push(Node::Working(o));
                     nodes.len() - 1
@@ -908,49 +978,146 @@ impl Scoped {
             }
         }
         lap("coupling", &mut timing);
+        let mut factors_by_claim: BTreeMap<Key, Vec<usize>> = BTreeMap::new();
+        for (fi, factor) in lowered.factors.iter().enumerate() {
+            for claim in &factor.claims {
+                let list = factors_by_claim.entry(claim_key(claim)).or_default();
+                if list.last() != Some(&fi) {
+                    list.push(fi);
+                }
+            }
+        }
         let mut members: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for i in 0..n {
             let root = comps.find(i);
             members.entry(root).or_default().push(i);
         }
+        let mut holdings_by_root: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (h, &node) in holding_node.iter().enumerate() {
+            holdings_by_root.entry(comps.find(node)).or_default().push(h);
+        }
+        let mut working_by_root: BTreeMap<usize, Vec<BoundWorking>> = BTreeMap::new();
+        for (node, w, s) in working {
+            working_by_root
+                .entry(comps.find(node))
+                .or_default()
+                .push((w, s));
+        }
 
-        let mut menus = Vec::new();
-        for scope in members.into_values() {
-            let books: Vec<usize> = scope
-                .iter()
-                .filter_map(|&i| match nodes[i] {
-                    Node::Book(b) => Some(b),
-                    Node::Held(_) | Node::Working(_) => None,
+        let scope_jobs: Vec<ScopeJob> = members
+                .into_iter()
+                .map(|(root, scope)| {
+                    let books: Vec<usize> = scope
+                        .iter()
+                        .filter_map(|&i| match nodes[i] {
+                            Node::Book(b) => Some(b),
+                            Node::Held(_) | Node::Working(_) => None,
+                        })
+                        .collect();
+                    let mut holdings = Vec::new();
+                    if let Some(v) = holdings_by_root.remove(&root) {
+                        holdings = v;
+                    }
+                    let mut scope_working = Vec::new();
+                    if let Some(v) = working_by_root.remove(&root) {
+                        scope_working = v;
+                    }
+                    (books, holdings, scope_working)
                 })
                 .collect();
-            let holdings: Vec<usize> = (0..bankroll.holdings.len())
-                .filter(|&h| scope.contains(&holding_node[h]))
-                .collect();
-            let scope_working: Vec<(Working, Option<Arc<Settlement>>)> = working
-                .iter()
-                .filter(|(node, _, _)| scope.contains(node))
-                .map(|(_, w, s)| (w.clone(), s.clone()))
-                .collect();
-            match Self::scope_menu(
-                view,
-                bankroll,
-                lowered,
-                &markets,
-                &books,
-                holdings,
-                scope_working,
-                &routes,
-                &now,
-                cut,
-                &at,
-                chain,
-                &inventory,
-                &reserved,
-                &mut refusals,
-                reward_anchors,
-            ) {
-                Ok(menu) => menus.push(menu),
-                Err(reason) => *refusals.entry(format!("scope: {reason}")).or_default() += 1,
+
+        // Build independent scopes in parallel when the universe has many scopes, merging menus
+        // and refusals back in exact deterministic scope order.
+        let mut threads = 1usize;
+        if let Ok(n) = std::thread::available_parallelism() {
+            threads = n.get();
+        }
+        // classified(measured_machine): parallel thread dispatch threshold avoids spawning overhead on tiny cuts
+        let parallel_threshold = 64usize;
+        let mut menus = Vec::with_capacity(scope_jobs.len());
+        if threads > 1 && scope_jobs.len() >= parallel_threshold {
+            let chunk_size = scope_jobs.len().div_ceil(threads);
+            let mut results: Vec<(Vec<Menu>, BTreeMap<String, u64>)> = std::thread::scope(|s| {
+                let mut handles = Vec::new();
+                for chunk in scope_jobs.chunks(chunk_size) {
+                    let view_ref = view;
+                    let lowered_ref = lowered;
+                    let factors_ref = &factors_by_claim;
+                    let markets_ref = &markets;
+                    let routes_ref = &routes;
+                    let now_ref = &now;
+                    let at_ref = &at;
+                    let inventory_ref = &inventory;
+                    let reserved_ref = &reserved;
+                    handles.push(s.spawn(move || {
+                        let mut local_menus = Vec::with_capacity(chunk.len());
+                        let mut local_refusals: BTreeMap<String, u64> = BTreeMap::new();
+                        for (books, holdings, scope_working) in chunk {
+                            match Self::scope_menu(
+                                view_ref,
+                                bankroll,
+                                lowered_ref,
+                                factors_ref,
+                                markets_ref,
+                                books,
+                                holdings.clone(),
+                                scope_working.clone(),
+                                routes_ref,
+                                now_ref,
+                                cut,
+                                at_ref,
+                                chain,
+                                inventory_ref,
+                                reserved_ref,
+                                &mut local_refusals,
+                                reward_anchors,
+                            ) {
+                                Ok(menu) => local_menus.push(menu),
+                                Err(reason) => {
+                                    *local_refusals
+                                        .entry(format!("scope: {reason}"))
+                                        .or_default() += 1
+                                }
+                            }
+                        }
+                        (local_menus, local_refusals)
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("scope builder thread panicked"))
+                    .collect()
+            });
+            for (local_menus, local_refusals) in results.drain(..) {
+                menus.extend(local_menus);
+                for (reason, count) in local_refusals {
+                    *refusals.entry(reason).or_default() += count;
+                }
+            }
+        } else {
+            for (books, holdings, scope_working) in scope_jobs {
+                match Self::scope_menu(
+                    view,
+                    bankroll,
+                    lowered,
+                    &factors_by_claim,
+                    &markets,
+                    &books,
+                    holdings,
+                    scope_working,
+                    &routes,
+                    &now,
+                    cut,
+                    &at,
+                    chain,
+                    &inventory,
+                    &reserved,
+                    &mut refusals,
+                    reward_anchors,
+                ) {
+                    Ok(menu) => menus.push(menu),
+                    Err(reason) => *refusals.entry(format!("scope: {reason}")).or_default() += 1,
+                }
             }
         }
         lap("scopes", &mut timing);
@@ -997,10 +1164,11 @@ impl Scoped {
         view: &View,
         bankroll: &BankrollState,
         lowered: &LoweredJointRelation,
+        factors_by_claim: &BTreeMap<Key, Vec<usize>>,
         markets: &[LiveBook],
         scope: &[usize],
         holdings: Vec<usize>,
-        working: Vec<(Working, Option<Arc<Settlement>>)>,
+        working: Vec<BoundWorking>,
         routes: &BTreeMap<NativeRouteKey, u64>,
         now: &exact::instant::UtcInstant,
         cut: u64,
@@ -1035,7 +1203,7 @@ impl Scoped {
                 add(&mut claims, claim_entry(view, &w.leg.origin, &w.leg.listing, venue, s));
             }
         }
-        let factors = scope_factors(lowered, &claims, refusals)?;
+        let factors = scope_factors(lowered, factors_by_claim, &claims, refusals)?;
         let bounds = Self::asset_bounds(bankroll, books.iter().copied());
         let domain = WorldDomain::compile(claims, &factors, &bounds)
             .map_err(|e| format!("world domain: {e}"))?;

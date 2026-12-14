@@ -583,12 +583,6 @@ impl Tally {
         step: &intake::FoldOutcome,
     ) -> Result<(), String> {
         self.one.apply_transition(view, &step.events)?;
-        if let Some(kept) = &mut self.kept {
-            let (scope, changed) = self.one.take_changed()?;
-            if !scope.is_empty() {
-                kept.replace(&scope, changed);
-            }
-        }
         for event in &step.events {
             if let Err(reason) = self.obs.observe(event) {
                 return Err(format!("observation head: {reason}"));
@@ -627,12 +621,16 @@ impl Tally {
     fn evidence(&mut self) -> Result<Evidence, String> {
         let lowered = match &mut self.kept {
             Some(kept) => {
+                let (scope, changed) = self.one.take_changed()?;
+                if !scope.is_empty() {
+                    kept.replace(&scope, changed);
+                }
                 self.one.state_current(kept);
                 clone_lowered(kept)
             }
             None => {
                 let lowered = self.one.lowered()?;
-                let _ = self.one.take_changed()?;
+                self.one.track_changes();
                 let copy = clone_lowered(&lowered);
                 self.kept = Some(lowered);
                 copy

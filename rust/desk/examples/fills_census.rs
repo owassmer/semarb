@@ -74,6 +74,7 @@ fn main() -> Result<(), String> {
                 spent[2].as_secs_f64(),
                 spent[3].as_secs_f64(),
             );
+            let _ = std::io::Write::flush(&mut std::io::stdout());
         }
     }
     // The kinds with the most orders counted, and the least a whole fill of each can be at a
