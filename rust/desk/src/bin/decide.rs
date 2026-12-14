@@ -60,10 +60,11 @@ use reading::semantic::{
     egraph::{LoweredClaim, LoweredJointRelation, LoweredReading},
     live::SystemOne,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     fs::File,
     io::{BufWriter, Write},
     path::{Path, PathBuf},
@@ -118,24 +119,47 @@ fn current_rss_mib() -> u64 {
 }
 
 /// What the desk's earlier decisions say of its capital: each established `(origin, account)`
-/// pool's opening total numeraire equity (liquid cash plus held-position principal basis) and the
-/// earliest time, so a second venue completing its opening walk or unwinding existing inventory
-/// back to cash never registers as fake trading profit.
+/// pool's opening total numeraire equity (liquid cash + open-order reserves + held-position
+/// principal basis) and the earliest time, so a second venue completing its opening walk,
+/// cancelling resting working orders, or unwinding existing inventory back to cash never
+/// registers as fake trading profit.
+type AccountEquity = BTreeMap<(String, String), Q>;
+
 #[derive(Clone, Default)]
 struct Ledger {
-    opening: BTreeMap<(String, String), Q>,
+    opening: AccountEquity,
     first_ns: Option<Q>,
 }
 
-fn account_equity(bankroll: &BankrollState) -> BTreeMap<(String, String), Q> {
+fn account_equity(view: &View, bankroll: &BankrollState) -> AccountEquity {
     let mut eq: BTreeMap<(String, String), Q> = BTreeMap::new();
+    let mut pool_rates: BTreeMap<(String, String, Key), Q> = BTreeMap::new();
     for pool in &bankroll.pools {
+        pool_rates.insert(
+            (pool.origin.clone(), pool.account.clone(), pool.asset.clone()),
+            pool.numeraire_rate.clone(),
+        );
         let cash = pool.available_cash.mul(&pool.numeraire_rate);
         if cash.is_positive() {
             let entry = eq
                 .entry((pool.origin.clone(), pool.account.clone()))
                 .or_insert_with(Q::zero);
             *entry = entry.add(&cash);
+        }
+    }
+    for ((origin, account, _), reserve) in view.open_reserves() {
+        if !reserve.worst_debit.is_positive() {
+            continue;
+        }
+        let asset_key = scoped_key(reserve.asset.id());
+        if let Some(rate) = pool_rates.get(&(origin.clone(), account.clone(), asset_key)) {
+            let reserved = reserve.worst_debit.mul(rate);
+            if reserved.is_positive() {
+                let entry = eq
+                    .entry((origin.clone(), account.clone()))
+                    .or_insert_with(Q::zero);
+                *entry = entry.add(&reserved);
+            }
         }
     }
     for held in &bankroll.holdings {
@@ -150,13 +174,15 @@ fn account_equity(bankroll: &BankrollState) -> BTreeMap<(String, String), Q> {
 }
 
 impl Ledger {
-    /// Note a decision's established pools/holdings and time (nanoseconds of the UTC clock).
-    fn note(&mut self, bankroll: &BankrollState, at_ns: &Q) {
+    /// Note a decision's established per-account total numeraire equity and time (UTC ns).
+    fn note(&mut self, equity: &AccountEquity, at_ns: &Q) {
         let mut added = false;
-        for (key, equity) in account_equity(bankroll) {
-            if equity.is_positive() {
-                if let std::collections::btree_map::Entry::Vacant(e) = self.opening.entry(key) {
-                    e.insert(equity);
+        for (key, value) in equity {
+            if value.is_positive() {
+                if let std::collections::btree_map::Entry::Vacant(e) =
+                    self.opening.entry(key.clone())
+                {
+                    e.insert(value.clone());
                     added = true;
                 }
             }
@@ -169,7 +195,7 @@ impl Ledger {
     /// The realized log growth per second from the baseline of the currently established accounts
     /// to their current total numeraire equity at `at_ns`, at its lower enclosure; zero before any
     /// and never below zero.
-    fn rate(&self, bankroll: &BankrollState, at_ns: &Q) -> Result<Q, String> {
+    fn rate(&self, equity: &AccountEquity, at_ns: &Q) -> Result<Q, String> {
         let Some(first_ns) = &self.first_ns else {
             return Ok(Q::zero());
         };
@@ -177,10 +203,9 @@ impl Ledger {
         if !elapsed.is_positive() {
             return Ok(Q::zero());
         }
-        let current = account_equity(bankroll);
         let mut total_now = Q::zero();
         let mut baseline = Q::zero();
-        for (key, eq_now) in &current {
+        for (key, eq_now) in equity {
             if !eq_now.is_positive() {
                 continue;
             }
@@ -249,7 +274,7 @@ fn menu_digest(scoped: &Scoped) -> [u8; 32] {
 struct Made {
     record: Value,
     requests: Vec<OrderRequest>,
-    bankroll: BankrollState,
+    equity: AccountEquity,
     at_ns: Q,
     /// Seconds each stage took: no fact of the tape, so never in the record.
     timing: Value,
@@ -259,11 +284,32 @@ fn ratio(q: &Q) -> String {
     format_ratio(q)
 }
 
+/// One batch of live System One events applied lazily at `at_cut` (`at_cut >= to`) so
+/// `SystemOne` never blocks the ring-drain hot loop while preserving exact `decide replay` parity.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct S1Batch {
+    from: u64,
+    to: u64,
+    at_cut: u64,
+}
+
+/// One lazy chunk of `SystemOne` view-resume listings/determinations drained after a gap at
+/// `gap_to`, applied against `view` at `at_cut`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct S1ResumeBatch {
+    gap_to: u64,
+    count: u64,
+    at_cut: u64,
+}
+
 /// Borrowed view of `Evidence` so `live()` and `shadow()` decide with zero deep-clones of
 /// `LoweredJointRelation` (40k+ factors), `Fills`, and `Rewards`.
 struct EvidenceRef<'a> {
     cut: u64,
     gaps: &'a [(u64, u64)],
+    s1_deferred_mode: bool,
+    s1_deferred: &'a [S1Batch],
+    s1_resume: &'a [S1ResumeBatch],
     lowered: &'a LoweredJointRelation,
     census: Value,
     obs: &'a ObservationHead,
@@ -277,6 +323,9 @@ impl Evidence {
         EvidenceRef {
             cut: self.cut,
             gaps: &self.gaps,
+            s1_deferred_mode: self.s1_deferred_mode,
+            s1_deferred: &self.s1_deferred,
+            s1_resume: &self.s1_resume,
             lowered: &self.lowered,
             census: self.census.clone(),
             obs: &self.obs,
@@ -311,7 +360,8 @@ fn decide_at(
         return Ok(None);
     }
     let cash = bankroll.total_liquid_numeraire()?.to_q();
-    let rate = ledger.rate(&bankroll, &at_ns)?;
+    let equity = account_equity(&view.view, &bankroll);
+    let rate = ledger.rate(&equity, &at_ns)?;
     let mut rates = BTreeMap::new();
     for pool in &bankroll.pools {
         rates.insert((pool.origin.clone(), pool.asset.clone()), rate.clone());
@@ -388,6 +438,9 @@ fn decide_at(
         "cut": evidence.cut,
         "gaps": evidence.gaps,
         "counts": hex(&evidence.digest),
+        "s1_mode": if evidence.s1_deferred_mode { "deferred" } else { "sync" },
+        "s1_deferred": evidence.s1_deferred,
+        "s1_resume": evidence.s1_resume,
     });
     // The rate each pool's capital was priced at, where it is not the ledger's.
     let mut capital: BTreeMap<String, String> = BTreeMap::new();
@@ -417,7 +470,7 @@ fn decide_at(
     Ok(Some(Made {
         record,
         requests,
-        bankroll,
+        equity,
         at_ns,
         timing,
     }))
@@ -766,6 +819,9 @@ struct Evidence {
     /// Stretches of records `[from, to)` the tally did not take: it resumed at `to` from the
     /// view as it stood there.
     gaps: Vec<(u64, u64)>,
+    s1_deferred_mode: bool,
+    s1_deferred: Vec<S1Batch>,
+    s1_resume: Vec<S1ResumeBatch>,
     lowered: LoweredJointRelation,
     census: Value,
     obs: ObservationHead,
@@ -775,10 +831,69 @@ struct Evidence {
     digest: [u8; 32],
 }
 
-/// Everything that is counted beside the view, off the path that follows the ring: System One's
-/// incremental fold (`ce70fac7`), the observation head over published fixing series, the markout
-/// fold (at measured arrival delays only), the marginal + settlement-conditioned fill counts, and
-/// the counts of what a resting quote retains of its reward at each program's anchor.
+fn is_s1_event(event: &view::Event) -> bool {
+    matches!(
+        event,
+        view::Event::StreamTick { .. }
+            | view::Event::ListingDeclared { .. }
+            | view::Event::AgreementTerms { .. }
+            | view::Event::Determination { .. }
+            | view::Event::SettlementFinalized { .. }
+            | view::Event::SourceServed { .. }
+    )
+}
+
+fn cmp_mag(a: &exact::num::Mag, b: &exact::num::Mag) -> std::cmp::Ordering {
+    a.limb_len().cmp(&b.limb_len()).then_with(|| {
+        for i in (0..a.limb_len()).rev() {
+            let ord = a.limb_at(i).cmp(&b.limb_at(i));
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        std::cmp::Ordering::Equal
+    })
+}
+
+/// Build the exact deterministic sorted queue of `SystemOne::read_view` listings and
+/// determinations in ~10 ms without blocking the hot ring loop for minutes during catalog bursts.
+fn build_s1_resume_queue(view: &View) -> Result<VecDeque<view::Event>, String> {
+    let mut order: Vec<(exact::num::Mag, u8, Agreement)> = Vec::new();
+    for l in view.resolved_listings() {
+        let Some(first) = l.records.iter().min_by(|a, b| cmp_mag(a, b)).cloned() else {
+            return Err("a listing the view holds by no record".into());
+        };
+        order.push((first, 0, l.agreement));
+    }
+    for fix in view.payout_fixes().values() {
+        order.push((fix.record.clone(), 1, fix.listing.clone()));
+    }
+    order.sort_by(|a, b| {
+        cmp_mag(&a.0, &b.0)
+            .then(a.1.cmp(&b.1))
+            .then_with(|| a.2.id().registry().cmp(b.2.id().registry()))
+            .then_with(|| a.2.id().code().cmp(b.2.id().code()))
+    });
+    let mut queue = VecDeque::with_capacity(order.len());
+    for (_, kind, listing) in order {
+        if kind == 0 {
+            queue.push_back(view::Event::ListingDeclared {
+                listing,
+                constituting_source: exact::name::Source::of(Name::of(b"", b"")),
+                params: Vec::new(),
+                legs: Vec::new(),
+            });
+        } else {
+            queue.push_back(view::Event::SettlementFinalized { listing });
+        }
+    }
+    Ok(queue)
+}
+
+/// Everything that is counted beside the view: System One's incremental fold (`ce70fac7`, either
+/// synchronous for `shadow` or time-sliced off the ring-drain loop for `live`), the observation
+/// head over published fixing series, the markout fold (at measured arrival delays only), the
+/// size-octave marginal + settlement-conditioned fill counts, and resting-quote reward counts.
 struct Tally {
     one: SystemOne,
     kept: Option<LoweredJointRelation>,
@@ -787,6 +902,13 @@ struct Tally {
     fills: Fills,
     rewards: Rewards,
     gaps: Vec<(u64, u64)>,
+    /// Whether `live()`'s time-sliced deferred `SystemOne` queue is active.
+    s1_deferred_mode: bool,
+    s1_queue: VecDeque<(u64, Vec<view::Event>)>,
+    s1_resume_queue: VecDeque<view::Event>,
+    s1_resume_gap: Option<u64>,
+    s1_deferred: Vec<S1Batch>,
+    s1_resume_log: Vec<S1ResumeBatch>,
     /// The next record to take.
     cut: u64,
 }
@@ -841,6 +963,14 @@ fn clone_lowered(r: &LoweredJointRelation) -> LoweredJointRelation {
 
 impl Tally {
     fn new() -> Result<Self, String> {
+        Self::with_s1_mode(false)
+    }
+
+    fn new_live() -> Result<Self, String> {
+        Self::with_s1_mode(true)
+    }
+
+    fn with_s1_mode(s1_deferred_mode: bool) -> Result<Self, String> {
         Ok(Self {
             one: SystemOne::new(SYSTEM_ONE)?,
             kept: None,
@@ -854,11 +984,17 @@ impl Tally {
             fills: Fills::default(),
             rewards: Rewards::default(),
             gaps: Vec::new(),
+            s1_deferred_mode,
+            s1_queue: VecDeque::new(),
+            s1_resume_queue: VecDeque::new(),
+            s1_resume_gap: None,
+            s1_deferred: Vec::new(),
+            s1_resume_log: Vec::new(),
             cut: 0,
         })
     }
 
-    /// Take one step, after the view has taken it.
+    /// Take one step synchronously (used by `shadow` and synchronous `replay`).
     fn step(
         &mut self,
         env: &tape::record::Envelope,
@@ -866,6 +1002,36 @@ impl Tally {
         step: &intake::FoldOutcome,
     ) -> Result<(), String> {
         self.one.apply_transition(view, &step.events)?;
+        self.step_fast_only(env, view, step)
+    }
+
+    /// Take one step on the live ring-drain hot loop: runs only µs-scale tallies (`obs`, `routes`,
+    /// `markout`, `fills`, `rewards`) and queues any `SystemOne` events onto `s1_queue` so
+    /// 200k-listing catalog bursts can never wrap the 1 GiB ring.
+    fn step_live(
+        &mut self,
+        env: &tape::record::Envelope,
+        view: &Folded,
+        step: &intake::FoldOutcome,
+    ) -> Result<(), String> {
+        let s1_events: Vec<view::Event> = step
+            .events
+            .iter()
+            .filter(|e| is_s1_event(e))
+            .cloned()
+            .collect();
+        if !s1_events.is_empty() {
+            self.s1_queue.push_back((step.cut, s1_events));
+        }
+        self.step_fast_only(env, view, step)
+    }
+
+    fn step_fast_only(
+        &mut self,
+        env: &tape::record::Envelope,
+        view: &Folded,
+        step: &intake::FoldOutcome,
+    ) -> Result<(), String> {
         for event in &step.events {
             if let Err(reason) = self.obs.observe(event) {
                 return Err(format!("observation head: {reason}"));
@@ -882,15 +1048,15 @@ impl Tally {
         Ok(())
     }
 
-    /// Resume at record `to` from `view` as it stands there, the records since the last one
-    /// taken not having been: System One is read from the view (every listing and determination
-    /// it holds, in the order of the records that established them), the counts stand, and the
-    /// orders and quotes followed across the gap are let go.
+    /// Resume synchronously (used by synchronous `replay` and tests).
     fn resume(&mut self, view: &View, to: u64) -> Result<(), String> {
         let mut one = SystemOne::new(SYSTEM_ONE)?;
         one.read_view(view)?;
         self.one = one;
         self.kept = None;
+        self.s1_queue.clear();
+        self.s1_resume_queue.clear();
+        self.s1_resume_gap = None;
         self.panel.interrupt(to);
         self.fills.interrupt();
         self.rewards.interrupt();
@@ -898,6 +1064,126 @@ impl Tally {
             self.gaps.push((self.cut, to));
         }
         self.cut = to;
+        Ok(())
+    }
+
+    /// Non-blocking gap resume for `live()`: queues `view`'s listings and determinations in ~10 ms
+    /// so `drain_s1_budget` processes them in 50 ms slices without ever wrapping the ring.
+    fn resume_deferred(&mut self, view: &View, to: u64) -> Result<(), String> {
+        self.one = SystemOne::new(SYSTEM_ONE)?;
+        self.kept = None;
+        self.s1_queue.clear();
+        self.s1_resume_queue = build_s1_resume_queue(view)?;
+        self.s1_resume_gap = if self.s1_resume_queue.is_empty() {
+            None
+        } else {
+            Some(to)
+        };
+        self.panel.interrupt(to);
+        self.fills.interrupt();
+        self.rewards.interrupt();
+        if to > self.cut {
+            self.gaps.push((self.cut, to));
+        }
+        self.cut = to;
+        Ok(())
+    }
+
+    fn has_s1_backlog(&self) -> bool {
+        !self.s1_resume_queue.is_empty() || !self.s1_queue.is_empty()
+    }
+
+    /// Drain queued `SystemOne` work for at most `budget` against `view` at `view.cut_u64()`,
+    /// recording at most one `S1ResumeBatch` and one `S1Batch` for exact `decide replay` parity.
+    fn drain_s1_budget(&mut self, view: &View, budget: Duration) -> Result<bool, String> {
+        let view_cut = view.cut_u64();
+        let deadline = Instant::now() + budget;
+        let mut progressed = false;
+        if let Some(gap_to) = self.s1_resume_gap {
+            let mut taken = 0u64;
+            while Instant::now() < deadline {
+                let Some(ev) = self.s1_resume_queue.pop_front() else {
+                    break;
+                };
+                self.one.apply_transition(view, std::slice::from_ref(&ev))?;
+                taken += 1;
+            }
+            if taken > 0 {
+                self.s1_resume_log.push(S1ResumeBatch {
+                    gap_to,
+                    count: taken,
+                    at_cut: view_cut,
+                });
+                progressed = true;
+            }
+            if self.s1_resume_queue.is_empty() {
+                self.s1_resume_gap = None;
+            } else {
+                return Ok(progressed);
+            }
+        }
+        let mut batch: Option<(u64, u64)> = None;
+        while Instant::now() < deadline {
+            let Some((seq, events)) = self.s1_queue.pop_front() else {
+                break;
+            };
+            self.one.apply_transition(view, &events)?;
+            batch = Some(match batch {
+                Some((from, _)) => (from, seq),
+                None => (seq, seq),
+            });
+            progressed = true;
+        }
+        if let Some((from, to)) = batch {
+            self.s1_deferred.push(S1Batch {
+                from,
+                to,
+                at_cut: view_cut,
+            });
+        }
+        Ok(progressed)
+    }
+
+    /// Apply one exact recorded `S1ResumeBatch` during `decide replay`.
+    fn replay_s1_resume(&mut self, view: &View, batch: &S1ResumeBatch) -> Result<(), String> {
+        if self.s1_resume_gap != Some(batch.gap_to) {
+            return Err(format!(
+                "s1 resume batch for gap {} does not match active resume {:?}",
+                batch.gap_to, self.s1_resume_gap
+            ));
+        }
+        for _ in 0..batch.count {
+            let ev = self
+                .s1_resume_queue
+                .pop_front()
+                .ok_or("s1 resume batch exceeds queued view items")?;
+            self.one.apply_transition(view, std::slice::from_ref(&ev))?;
+        }
+        self.s1_resume_log.push(batch.clone());
+        if self.s1_resume_queue.is_empty() {
+            self.s1_resume_gap = None;
+        }
+        Ok(())
+    }
+
+    /// Apply one exact recorded `S1Batch` during `decide replay`.
+    fn replay_s1_batch(&mut self, view: &View, batch: &S1Batch) -> Result<(), String> {
+        while let Some(&(seq, _)) = self.s1_queue.front() {
+            if seq > batch.to {
+                break;
+            }
+            let Some((seq, events)) = self.s1_queue.pop_front() else {
+                break;
+            };
+            if seq < batch.from {
+                return Err(format!(
+                    "s1 deferred batch {}-{} skipped queued cut {seq}",
+                    batch.from, batch.to
+                ));
+            }
+            self.one.apply_transition(view, &events)?;
+        }
+        self.s1_deferred.push(batch.clone());
         Ok(())
     }
 
@@ -951,6 +1237,9 @@ impl Tally {
         Ok(EvidenceRef {
             cut: self.cut,
             gaps: &self.gaps,
+            s1_deferred_mode: self.s1_deferred_mode,
+            s1_deferred: &self.s1_deferred,
+            s1_resume: &self.s1_resume_log,
             lowered,
             census,
             obs: &self.obs,
@@ -968,6 +1257,9 @@ impl Tally {
         Ok(Evidence {
             cut: self.cut,
             gaps: self.gaps.clone(),
+            s1_deferred_mode: self.s1_deferred_mode,
+            s1_deferred: self.s1_deferred.clone(),
+            s1_resume: self.s1_resume_log.clone(),
             lowered,
             census,
             obs: self.obs.snapshot(),
@@ -1190,7 +1482,7 @@ struct SubmitJob {
 struct SubmitterSlot {
     pending: Option<SubmitJob>,
     idle: bool,
-    recorded_ledger: Option<(BankrollState, Q)>,
+    recorded_ledger: Option<(AccountEquity, Q)>,
     stopped: Option<String>,
 }
 
@@ -1238,7 +1530,7 @@ fn submitter_loop(
                             "reply": orders.send_within(&bytes, job.timeout).map_err(|e| e.to_string()),
                         }));
                     }
-                    recorded_ledger = Some((made.bankroll, made.at_ns));
+                    recorded_ledger = Some((made.equity, made.at_ns));
                 }
                 let line = json!({
                     "decision": made.record,
@@ -1279,13 +1571,13 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         .blob_store();
     let mut follower =
         Follower::attach(&ring, Replica::new(Some(blobs))).map_err(|e| format!("ring: {e}"))?;
-    let mut tally = Tally::new()?;
+    let mut tally = Tally::new_live()?;
     let mut behind = if follower.resumes_at() > 0 {
         let target = follower.resumes_at();
         follower.resume(Replica::new(None));
         let replica = rebuild_for_tally(&tape, target, &mut tally.rewards, &mut tally.obs)?;
         follower.resume(replica);
-        tally.resume(follower.view(), target)?;
+        tally.resume_deferred(follower.view(), target)?;
         open_behind(&tape, target)?
     } else {
         open_behind(&tape, 0)?
@@ -1320,12 +1612,15 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     let mut took = Duration::from_secs(1);
     let mut chain: Option<[u8; 32]> = None;
     let mut moved = false;
+    // classified(measured_machine): 50 ms SystemOne slice keeps ring drain >400x inside 20s 1 GiB ring capacity
+    let s1_slice = Duration::from_millis(50);
+    let mut last_decided_cut = 0u64;
     loop {
         loop {
             match follower.poll().map_err(|s| format!("ring stopped: {s:?}"))? {
                 Followed::Step(applied) => {
                     let env = record_at(&mut behind, applied.outcome.cut)?;
-                    tally.step(&env, follower.folded(), &applied.outcome)?;
+                    tally.step_live(&env, follower.folded(), &applied.outcome)?;
                     chain = Some(applied.chain);
                     moved = true;
                 }
@@ -1335,7 +1630,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                     let replica =
                         rebuild_for_tally(&tape, target, &mut tally.rewards, &mut tally.obs)?;
                     follower.resume(replica);
-                    tally.resume(follower.view(), target)?;
+                    tally.resume_deferred(follower.view(), target)?;
                     behind = open_behind(&tape, target)?;
                     chain = None;
                     moved = false;
@@ -1343,14 +1638,19 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 Followed::Level => break,
             }
         }
+        // Drain up to 50 ms of queued System One work only at a strictly newer view cut than the
+        // last emitted decision, guaranteeing monotonic exact replay parity with zero ring stalls.
+        if follower.view().cut_u64() > last_decided_cut && tally.has_s1_backlog() {
+            tally.drain_s1_budget(follower.view(), s1_slice)?;
+        }
         let (lock, cvar) = &*slot;
         let submitter_idle = {
             let mut guard = lock.lock().map_err(|_| "the submitter lock is poisoned")?;
             if let Some(reason) = &guard.stopped {
                 return Err(format!("the submitter stopped: {reason}"));
             }
-            if let Some((bankroll, at_ns)) = guard.recorded_ledger.take() {
-                ledger.note(&bankroll, &at_ns);
+            if let Some((equity, at_ns)) = guard.recorded_ledger.take() {
+                ledger.note(&equity, &at_ns);
             }
             guard.idle && guard.pending.is_none()
         };
@@ -1379,6 +1679,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 match result {
                     Ok(None) => {}
                     Ok(Some(made)) => {
+                        last_decided_cut = cut;
                         let mut guard =
                             lock.lock().map_err(|_| "the submitter lock is poisoned")?;
                         guard.pending = Some(SubmitJob {
@@ -1402,10 +1703,13 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 moved = false;
             }
         }
+        if tally.has_s1_backlog() && follower.view().cut_u64() > last_decided_cut {
+            continue;
+        }
         match follower.wait().map_err(|s| format!("ring stopped: {s:?}"))? {
             Followed::Step(applied) => {
                 let env = record_at(&mut behind, applied.outcome.cut)?;
-                tally.step(&env, follower.folded(), &applied.outcome)?;
+                tally.step_live(&env, follower.folded(), &applied.outcome)?;
                 chain = Some(applied.chain);
                 moved = true;
             }
@@ -1415,7 +1719,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 let replica =
                     rebuild_for_tally(&tape, target, &mut tally.rewards, &mut tally.obs)?;
                 follower.resume(replica);
-                tally.resume(follower.view(), target)?;
+                tally.resume_deferred(follower.view(), target)?;
                 behind = open_behind(&tape, target)?;
                 chain = None;
                 moved = false;
@@ -1499,7 +1803,7 @@ fn shadow(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 None
             }
             Ok(Some(made)) => {
-                ledger.note(&made.bankroll, &made.at_ns);
+                ledger.note(&made.equity, &made.at_ns);
                 decided += 1;
                 Some(json!({
                     "decision": made.record,
@@ -1522,11 +1826,13 @@ fn shadow(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     Ok(())
 }
 
-/// The evidence a recorded decision cites: the cut it was read at, the tally's gaps then, and
-/// the digest of its counts.
+/// The evidence a recorded decision cites: the cut it was read at, the tally's gaps then,
+/// deferred System One schedules, and the digest of its counts.
 struct Cited {
     at: u64,
     gaps: Vec<(u64, u64)>,
+    s1_deferred: Vec<S1Batch>,
+    s1_resume: Vec<S1ResumeBatch>,
     counts: String,
 }
 
@@ -1545,11 +1851,13 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             }
         }
     }
-    // The evidence each cites: the cut it was read at, the gaps of the tally that read it, and
-    // the digest of its counts. The tally's gaps only grow, so the last decision's are all of
-    // them, and each decision's are those that end at or before its evidence's cut.
+    // The evidence each cites: the cut it was read at, the gaps and deferred S1 schedules of the
+    // tally that read it, and the digest of its counts. Each list only grows monotonically.
     let mut cited: BTreeMap<u64, Cited> = BTreeMap::new();
     let mut gaps: Vec<(u64, u64)> = Vec::new();
+    let mut s1_deferred_mode = false;
+    let mut all_s1_deferred: Vec<S1Batch> = Vec::new();
+    let mut all_s1_resume: Vec<S1ResumeBatch> = Vec::new();
     for (cut, bytes) in &recorded {
         let record: Value = serde_json::from_slice(bytes).map_err(|e| format!("decision at {cut}: {e}"))?;
         let evidence = record.get("evidence").ok_or_else(|| format!("the decision at {cut} cites no evidence"))?;
@@ -1559,11 +1867,63 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         )
         .map_err(|e| format!("evidence gaps at {cut}: {e}"))?;
         let counts = evidence.get("counts").and_then(Value::as_str).ok_or("evidence without its counts")?;
+        let mode = match evidence.get("s1_mode").and_then(Value::as_str) {
+            Some("deferred") => true,
+            Some("sync") | None => false,
+            Some(other) => return Err(format!("unknown evidence s1_mode {other:?} at {cut}")),
+        };
+        if !cited.is_empty() && mode != s1_deferred_mode {
+            return Err(format!("the decision at {cut} changed s1_mode mid-tape"));
+        }
+        s1_deferred_mode = mode;
+        let stated_deferred: Vec<S1Batch> = match evidence.get("s1_deferred") {
+            Some(v) => serde_json::from_value(v.clone())
+                .map_err(|e| format!("evidence s1_deferred at {cut}: {e}"))?,
+            None => Vec::new(),
+        };
+        let stated_resume: Vec<S1ResumeBatch> = match evidence.get("s1_resume") {
+            Some(v) => serde_json::from_value(v.clone())
+                .map_err(|e| format!("evidence s1_resume at {cut}: {e}"))?,
+            None => Vec::new(),
+        };
         if stated.len() < gaps.len() || stated[..gaps.len()] != gaps[..] {
             return Err(format!("the decision at {cut} states gaps its predecessors' do not begin"));
         }
+        if stated_deferred.len() < all_s1_deferred.len()
+            || stated_deferred[..all_s1_deferred.len()] != all_s1_deferred[..]
+        {
+            return Err(format!(
+                "the decision at {cut} states s1_deferred its predecessors' do not begin"
+            ));
+        }
+        if stated_resume.len() < all_s1_resume.len()
+            || stated_resume[..all_s1_resume.len()] != all_s1_resume[..]
+        {
+            return Err(format!(
+                "the decision at {cut} states s1_resume its predecessors' do not begin"
+            ));
+        }
         gaps = stated.clone();
-        cited.insert(*cut, Cited { at, gaps: stated, counts: counts.to_owned() });
+        all_s1_deferred = stated_deferred.clone();
+        all_s1_resume = stated_resume.clone();
+        cited.insert(
+            *cut,
+            Cited {
+                at,
+                gaps: stated,
+                s1_deferred: stated_deferred,
+                s1_resume: stated_resume,
+                counts: counts.to_owned(),
+            },
+        );
+    }
+    let mut resume_at_cut: BTreeMap<u64, Vec<S1ResumeBatch>> = BTreeMap::new();
+    for batch in &all_s1_resume {
+        resume_at_cut.entry(batch.at_cut).or_default().push(batch.clone());
+    }
+    let mut defer_at_cut: BTreeMap<u64, Vec<S1Batch>> = BTreeMap::new();
+    for batch in &all_s1_deferred {
+        defer_at_cut.entry(batch.at_cut).or_default().push(batch.clone());
     }
     let wanted: std::collections::BTreeSet<u64> = cited.values().map(|c| c.at).collect();
     let mut read: BTreeMap<u64, Evidence> = BTreeMap::new();
@@ -1572,7 +1932,7 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     let mut compiler = Compiler::default();
     let mut ledger = Ledger::default();
     let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
-    let mut tally = Tally::new()?;
+    let mut tally = Tally::with_s1_mode(s1_deferred_mode)?;
     let mut gap_agreements: BTreeMap<Key, (Agreement, Vec<exact::schema::Param>)> = BTreeMap::new();
     let mut checked = 0u64;
     let mut pending = recorded.iter().peekable();
@@ -1583,7 +1943,23 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         // The tally as the recorded one ran: resumed from the view where a gap of its ended.
         if gaps.iter().any(|(_, to)| *to == seq) {
             tally.rewards.resolve_declarations(fold.view(), &gap_agreements);
-            tally.resume(fold.view(), seq)?;
+            if s1_deferred_mode {
+                tally.resume_deferred(fold.view(), seq)?;
+            } else {
+                tally.resume(fold.view(), seq)?;
+            }
+        }
+        if s1_deferred_mode {
+            if let Some(batches) = resume_at_cut.remove(&seq) {
+                for batch in &batches {
+                    tally.replay_s1_resume(fold.view(), batch)?;
+                }
+            }
+            if let Some(batches) = defer_at_cut.remove(&seq) {
+                for batch in &batches {
+                    tally.replay_s1_batch(fold.view(), batch)?;
+                }
+            }
         }
         if wanted.contains(&seq) {
             read.insert(seq, tally.evidence()?);
@@ -1595,9 +1971,21 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             let recorded: Value =
                 serde_json::from_slice(bytes).map_err(|e| format!("decision at {cut}: {e}"))?;
             let chain = chain_of(&recorded)?;
-            let Cited { at, gaps: stated, counts } = cited.get(*cut).ok_or("a decision without its evidence")?;
-            let evidence = read.get(at).ok_or_else(|| format!("the evidence the decision at {cut} cites was never read"))?;
-            if evidence.gaps != *stated || hex(&evidence.digest) != *counts {
+            let Cited {
+                at,
+                gaps: stated,
+                s1_deferred: stated_deferred,
+                s1_resume: stated_resume,
+                counts,
+            } = cited.get(*cut).ok_or("a decision without its evidence")?;
+            let evidence = read
+                .get(at)
+                .ok_or_else(|| format!("the evidence the decision at {cut} cites was never read"))?;
+            if evidence.gaps != *stated
+                || evidence.s1_deferred != *stated_deferred
+                || evidence.s1_resume != *stated_resume
+                || hex(&evidence.digest) != *counts
+            {
                 return Err(format!("the evidence the decision at {cut} cites is not the tape's count"));
             }
             let made = decide_at(fold.folded(), &mut compiler, evidence.as_ref(), &mut kinds, chain, &ledger, 0)?
@@ -1605,7 +1993,7 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             if made.record != recorded {
                 return Err(format!("the decision recorded at cut {cut} differs from its replay"));
             }
-            ledger.note(&made.bankroll, &made.at_ns);
+            ledger.note(&made.equity, &made.at_ns);
             checked += 1;
             pending.next();
         }
@@ -1621,6 +2009,8 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                     return Err(format!("observation head replay gap: {reason}"));
                 }
             }
+        } else if s1_deferred_mode {
+            tally.step_live(&env, fold.folded(), &step)?;
         } else {
             tally.step(&env, fold.folded(), &step)?;
         }
@@ -1692,6 +2082,7 @@ mod tests {
         dir: &Path,
         gap_mode: Option<bool>,
         tamper_digest: bool,
+        deferred_s1: bool,
     ) -> Result<u64, String> {
         let _ = std::fs::remove_dir_all(dir);
         let ring = dir.with_extension("ring");
@@ -1862,24 +2253,42 @@ mod tests {
             );
             chain = applied.chain;
         }
-        let mut tally = Tally::new()?;
+        let mut tally = Tally::with_s1_mode(deferred_s1)?;
         if let Some(target) = gap_before {
             let replica = rebuild_for_tally(dir, target, &mut tally.rewards, &mut tally.obs)?;
             let mut f = Follower::attach(&ring, replica).map_err(|e| format!("attach gap: {e}"))?;
-            tally.resume(f.view(), target)?;
-            let mut behind = TapeReader::open(dir).map_err(|e| format!("behind: {e}"))?;
+            if deferred_s1 {
+                tally.resume_deferred(f.view(), target)?;
+            } else {
+                tally.resume(f.view(), target)?;
+            }
+            let mut behind = open_behind(dir, target)?;
             while let Followed::Step(applied) = f.poll().map_err(|s| format!("poll gap: {s:?}"))? {
                 let env = record_at(&mut behind, applied.outcome.cut)?;
-                tally.step(&env, f.folded(), &applied.outcome)?;
+                if deferred_s1 {
+                    tally.step_live(&env, f.folded(), &applied.outcome)?;
+                } else {
+                    tally.step(&env, f.folded(), &applied.outcome)?;
+                }
+            }
+            if deferred_s1 {
+                tally.drain_s1_budget(f.view(), Duration::from_secs(5))?;
             }
         } else {
-            let mut behind = TapeReader::open(dir).map_err(|e| format!("behind: {e}"))?;
+            let mut behind = open_behind(dir, 0)?;
             let mut f = Follower::attach(&ring, Replica::new(Some(blobs)))
                 .map_err(|e| format!("attach straight: {e}"))?;
             assert_eq!(f.resumes_at(), 0, "straight test ring must not wrap");
             while let Followed::Step(applied) = f.poll().map_err(|s| format!("poll straight: {s:?}"))? {
                 let env = record_at(&mut behind, applied.outcome.cut)?;
-                tally.step(&env, f.folded(), &applied.outcome)?;
+                if deferred_s1 {
+                    tally.step_live(&env, f.folded(), &applied.outcome)?;
+                } else {
+                    tally.step(&env, f.folded(), &applied.outcome)?;
+                }
+            }
+            if deferred_s1 {
+                tally.drain_s1_budget(f.view(), Duration::from_secs(5))?;
             }
         }
 
@@ -1963,16 +2372,33 @@ mod tests {
     #[test]
     fn live_tally_evidence_and_gap_rebuilds_replay_byte_identical_and_reject_tampering() {
         let d_straight = scratch("straight");
-        write_recorded_tape_and_decision(&d_straight, None, false).expect("write straight");
+        write_recorded_tape_and_decision(&d_straight, None, false, false).expect("write straight");
         let mut args = BTreeMap::new();
         args.insert("--tape".into(), d_straight.display().to_string());
         replay(args).expect("straight replay must pass");
         let _ = std::fs::remove_dir_all(&d_straight);
 
+        // Live time-sliced deferred System One mode (straight burst + mid-tape deferred resume):
+        // ring-drain never blocks on System One and replay matches bit-for-bit.
+        let d_def = scratch("deferred-straight");
+        write_recorded_tape_and_decision(&d_def, None, false, true).expect("write deferred straight");
+        let mut args = BTreeMap::new();
+        args.insert("--tape".into(), d_def.display().to_string());
+        replay(args).expect("deferred straight replay must pass");
+        let _ = std::fs::remove_dir_all(&d_def);
+
+        let d_def_gap = scratch("deferred-gap");
+        write_recorded_tape_and_decision(&d_def_gap, Some(true), false, true)
+            .expect("write deferred gap");
+        let mut args = BTreeMap::new();
+        args.insert("--tape".into(), d_def_gap.display().to_string());
+        replay(args).expect("deferred gap replay must pass");
+        let _ = std::fs::remove_dir_all(&d_def_gap);
+
         // Mid-tape gap skipping declarations up to `inc_seq`: rebuild_for_tally recovers
         // RestingReward rules and step reads the PMUS fixture, matching the exact decision & digest.
         let d_gap = scratch("gap");
-        write_recorded_tape_and_decision(&d_gap, Some(false), false).expect("write gap");
+        write_recorded_tape_and_decision(&d_gap, Some(false), false, false).expect("write gap");
         let mut args = BTreeMap::new();
         args.insert("--tape".into(), d_gap.display().to_string());
         replay(args).expect("gap replay must pass");
@@ -1981,7 +2407,8 @@ mod tests {
         // Mid-tape gap skipping BOTH declarations AND the incentive record itself:
         // rebuild_for_tally recovers all 7 programs during 0..target and replay matches identically.
         let d_gap_all = scratch("gap-all");
-        write_recorded_tape_and_decision(&d_gap_all, Some(true), false).expect("write gap all");
+        write_recorded_tape_and_decision(&d_gap_all, Some(true), false, false)
+            .expect("write gap all");
         let mut args = BTreeMap::new();
         args.insert("--tape".into(), d_gap_all.display().to_string());
         replay(args).expect("gap-all replay must pass");
@@ -1989,7 +2416,8 @@ mod tests {
 
         // Adversarial control: tampering with the evidence count digest must fail replay.
         let d_tamper = scratch("tamper");
-        let cut = write_recorded_tape_and_decision(&d_tamper, Some(false), true).expect("write tamper");
+        let cut = write_recorded_tape_and_decision(&d_tamper, Some(false), true, true)
+            .expect("write tamper");
         let mut args = BTreeMap::new();
         args.insert("--tape".into(), d_tamper.display().to_string());
         let err = replay(args).expect_err("tampered evidence digest must fail replay");
@@ -2002,14 +2430,17 @@ mod tests {
     }
 
     #[test]
-    fn ledger_ignores_new_venue_onboarding_and_measures_real_growth() {
+    fn ledger_ignores_new_venue_onboarding_working_cancels_and_measures_real_growth() {
         use desk::outcome::world::PoolAccount;
         let usd = numeraire();
+        let usd_asset = exact::name::Asset::of(Name::of(b"asset", b"USD"));
         let mut ledger = Ledger::default();
         let t0 = Q::from_u64(1_000_000_000_000);
         let t1 = Q::from_u64(1_001_000_000_000);
+        let t1b = Q::from_u64(1_002_000_000_000);
         let t2 = Q::from_u64(4_600_000_000_000);
         let q = |n: u64, d: u64| Q::from_u64_ratio(Sign::Pos, n, PosMag::from_u64(d).unwrap());
+        let empty_view = View::default();
 
         let kalshi_only = BankrollState::new(
             usd.clone(),
@@ -2025,12 +2456,33 @@ mod tests {
             Vec::new(),
         )
         .unwrap();
-        ledger.note(&kalshi_only, &t0);
-        assert!(ledger.rate(&kalshi_only, &t0).unwrap().is_zero());
+        let eq0 = account_equity(&empty_view, &kalshi_only);
+        ledger.note(&eq0, &t0);
+        assert!(ledger.rate(&eq0, &t0).unwrap().is_zero());
 
-        // PMUS finishes its opening history walk 1s later ($130.92): must yield rate == 0,
-        // NOT 311%/second fake profit.
-        let both_venues = BankrollState::new(
+        // PMUS finishes its opening history walk 1s later ($130.92 liquid + $23.68 open reserve
+        // on resting orders): must yield rate == 0, NOT 311%/second fake profit.
+        let mut folded_with_reserve = Folded::default();
+        let stamp = view::Stamp {
+            monotonic_ns: 1,
+            wall_ns: 1,
+        };
+        let submit_ev = view::Event::OrderSubmitted {
+            client_order_id: "ord-1".into(),
+            origin: "polymarket-us".into(),
+            account: "p0".into(),
+            asset: usd_asset,
+            worst_debit: q(2368, 100),
+            worst_loss: q(2368, 100),
+            order_intent: Some(OrderIntent::BuyLong),
+            listing: None,
+            body_sha256: None,
+            body_bytes: 0,
+            governing_term_sources: Vec::new(),
+        };
+        folded_with_reserve.apply(1, stamp, &submit_ev);
+
+        let both_venues_reserved = BankrollState::new(
             usd.clone(),
             vec![
                 kalshi_only.pools[0].clone(),
@@ -2047,12 +2499,38 @@ mod tests {
             Vec::new(),
         )
         .unwrap();
+        let eq1 = account_equity(&folded_with_reserve.view, &both_venues_reserved);
         assert!(
-            ledger.rate(&both_venues, &t1).unwrap().is_zero(),
+            ledger.rate(&eq1, &t1).unwrap().is_zero(),
             "second venue establishing must never create fake trading growth"
         );
-        ledger.note(&both_venues, &t1);
-        assert!(ledger.rate(&both_venues, &t1).unwrap().is_zero());
+        ledger.note(&eq1, &t1);
+        assert!(ledger.rate(&eq1, &t1).unwrap().is_zero());
+
+        // Cancelling the $23.68 resting orders releases $23.68 into available_cash ($154.60) and
+        // clears the open reserve: total account equity is unchanged, so rate must remain 0.
+        let after_cancel = BankrollState::new(
+            usd.clone(),
+            vec![
+                kalshi_only.pools[0].clone(),
+                PoolAccount {
+                    origin: "polymarket-us".into(),
+                    account: "p0".into(),
+                    asset: usd.clone(),
+                    available_cash: q(15460, 100),
+                    numeraire_rate: Q::one(),
+                    maintenance_floor: Q::zero(),
+                },
+            ],
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        let eq_cancel = account_equity(&empty_view, &after_cancel);
+        assert!(
+            ledger.rate(&eq_cancel, &t1b).unwrap().is_zero(),
+            "cancelling resting working orders must never create fake trading growth"
+        );
 
         // Realized +$10 profit across established pools over 3600s produces positive rate.
         let grown = BankrollState::new(
@@ -2063,7 +2541,7 @@ mod tests {
                     origin: "polymarket-us".into(),
                     account: "p0".into(),
                     asset: usd,
-                    available_cash: q(14092, 100),
+                    available_cash: q(16460, 100),
                     numeraire_rate: Q::one(),
                     maintenance_floor: Q::zero(),
                 },
@@ -2072,7 +2550,8 @@ mod tests {
             Vec::new(),
         )
         .unwrap();
-        assert!(ledger.rate(&grown, &t2).unwrap().is_positive());
+        let eq2 = account_equity(&empty_view, &grown);
+        assert!(ledger.rate(&eq2, &t2).unwrap().is_positive());
     }
 
     fn test_binary_venue_and_settlement(
