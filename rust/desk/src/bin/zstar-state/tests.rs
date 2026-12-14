@@ -137,7 +137,6 @@ fn chronology_and_launcher() {
     assert!(args("2", "3").is_ok());
 }
 #[test]
-#[ignore = "requires the pinned public reader"]
 fn preflight_real_notices_never_updates_or_publishes() -> Result<(), Box<dyn std::error::Error>> {
     let reader = PathBuf::from(std::env::var("SEMARB_TEST_READER")?);
     let root = std::env::temp_dir().join(format!("audit-{}", tape::clock::now().monotonic_ns));
@@ -190,6 +189,33 @@ fn preflight_real_notices_never_updates_or_publishes() -> Result<(), Box<dyn std
         .as_object()
         .unwrap()
         .is_empty());
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+/// Training steps on the observed events of the prefix with no comparison against holding in it
+/// (ACCEPTANCE E1): the same recording the preflight differentiates is learned from, the reader
+/// with it, and the step is checkpointed.
+#[test]
+fn training_steps_on_observed_events_without_a_decision_comparison(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let reader = PathBuf::from(std::env::var("SEMARB_TEST_READER")?);
+    let root = std::env::temp_dir().join(format!("learn-{}", tape::clock::now().monotonic_ns));
+    fs::create_dir(&root)?;
+    let offset = recording(&root.join("tape"), true)?;
+    let mut learn = options(&root, &reader, "learn", offset);
+    learn.through = Some(learn.end);
+    learn.reads = None;
+    replay::run(learn)?;
+    let report: Value = serde_json::from_slice(&fs::read(root.join("learn.json"))?)?;
+    assert_eq!(report["economic_decisions"], 0);
+    assert_eq!(report["steps"], 1);
+    assert_eq!(report["training_examples"], 2);
+    assert_eq!(report["reader_gradient_batches"], 1);
+    assert!(report["grad_norm_last"].as_f64().is_some_and(|g| g > 0.0));
+    assert!(report["checkpoint_sha256"]
+        .as_array()
+        .is_some_and(|digest| !digest.is_empty()));
+    assert!(root.join("world.pack").exists());
     fs::remove_dir_all(root)?;
     Ok(())
 }

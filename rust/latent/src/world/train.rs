@@ -189,6 +189,9 @@ impl Trainer {
 
     /// Learn from the same public prefix in a single backward pass and
     /// optimizer step. Never treat a missing semantic label as a negative.
+    /// A step takes every observed event in the prefix (trajectories, settlements, fills,
+    /// reader supervision): an identified comparison against holding joins the step when one
+    /// exists and is never a condition of it (ACCEPTANCE E1).
     pub fn fit_joint(
         &mut self,
         through: u64,
@@ -199,7 +202,6 @@ impl Trainer {
         if rate <= 0. || !rate.is_finite() {
             return Err("invalid training step".into());
         }
-        if !examples.iter().any(|e|matches!(&e.target,Target::Decision(d) if d.identified()&&d.compatible.contains(&false))){return Err("no identified policy comparison against hold; inspect without updating".into())}
         let (stats, gradients) = self.differentiate(through, examples, semantics)?;
         match self.cached.get_mut() {
             Ok(slot) => {
