@@ -503,7 +503,19 @@ fn only_streams_witnessing_inception_require_query_free_base_paths() {
     };
     let original = load(&profile).unwrap();
     assert!(!original.supports_genesis_from_api);
+    // Kalshi names rest/positions (settlement_status=all) as its positions inventory: a witness
+    // of inception, so genesis from the API is refused while that walk carries a query, and
+    // admitted once no witness does.
+    assert_eq!(original.position_inventory_stream.as_deref(), Some("rest/positions"));
     profile["terms"][index]["rule"]["supports_genesis_from_api"] = json!(true);
+    assert_eq!(
+        load(&profile).unwrap_err().detail,
+        "inception forbids query filters on rest/positions"
+    );
+    profile["terms"][index]["rule"]
+        .as_object_mut()
+        .unwrap()
+        .remove("position_inventory_stream");
     let enabled = load(&profile).unwrap();
     assert!(enabled.supports_genesis_from_api);
     assert_eq!(

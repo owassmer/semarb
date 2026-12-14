@@ -292,17 +292,34 @@ fn decode_balance(channel: &str, account: &str, val: &Value) -> Result<Vec<Event
                 .ok_or_else(|| DecodeError::new(ORIGIN, channel, "invalid updated_ts"))?,
         )),
     };
+    // GetBalanceResponse states the member's available balance (balance, balance_dollars), and
+    // GetBalance says "Balance only changes on fills, settlements and transfers" (kalshi_openapi
+    // c0d6c41f): a resting order does not move it, so it is also the cash total every posting
+    // explains. Kalshi states no hold figure, so none is stated. Its portfolio value is the
+    // positions' value, a stated figure kept as a parameter.
+    let mut params = Vec::new();
+    if let Some(value) = val
+        .get("portfolio_value_dollars")
+        .filter(|value| !value.is_null())
+    {
+        params.push(term_param(
+            b"portfolio_value",
+            ParamValue::Scalar {
+                value: parse_q_value(ORIGIN, channel, "portfolio_value_dollars", value)?,
+            },
+        ));
+    }
     let mut events = vec![Event::BalanceAttested {
         origin: ORIGIN.to_owned(),
         account: account.to_owned(),
         asset: usd_asset(),
         total_cash: Some(bal.clone()),
         available: Some(bal),
-        hold: Some(Q::zero()),
+        hold: None,
         net_liquidation: None,
         as_of,
         includes: None,
-        params: Vec::new(),
+        params,
     }];
     if let Some(breakdown) = val.get("balance_breakdown").and_then(Value::as_array) {
         for entry in breakdown {
