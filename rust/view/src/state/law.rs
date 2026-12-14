@@ -77,7 +77,8 @@ pub struct CashLaw {
     /// opening's, before any).
     pub(super) through: Option<u64>,
     pub(super) explained: Option<Q>,
-    /// The statement the postings do not explain: the law stops there.
+    /// The first statement since the last explained one that the postings do not explain: the
+    /// account is pending from there until a later statement is explained.
     pub(super) stopped: Option<u64>,
     /// How many times the fold derived this state over the ledger because a step did not
     /// decide it. Its growth against the account's records is the law's cost.
@@ -238,9 +239,7 @@ impl CashLaw {
             None => Vec::new(),
         };
         for cut in later {
-            if !law.walk(ledger, cut) {
-                break;
-            }
+            law.walk(ledger, cut);
         }
         law
     }
@@ -258,8 +257,11 @@ impl CashLaw {
         }
     }
 
-    /// One statement after the opening: explained, it is where the next one starts from;
-    /// unexplained, the law stops at it.
+    /// One statement after the opening. Explained by the last explained figure and every
+    /// posting after the opening received since, it is where the next one starts from, and the
+    /// account is established at it. Unexplained, the account is pending at it, until a later
+    /// statement is explained: one that arrives ahead of the posting it reflects, or behind one
+    /// it does not, is followed by one that reflects exactly what was received before it.
     fn walk(&mut self, ledger: &AccountLedger, cut: u64) -> bool {
         let (Some(previous), Some(later)) =
             (self.explained.as_ref(), ledger.cash_attestations.get(&cut))
@@ -280,9 +282,12 @@ impl CashLaw {
         )) {
             self.explained = Some(later.total_cash.clone());
             self.through = Some(cut);
+            self.stopped = None;
             true
         } else {
-            self.stopped = Some(cut);
+            if self.stopped.is_none() {
+                self.stopped = Some(cut);
+            }
             false
         }
     }
@@ -308,9 +313,7 @@ impl CashLaw {
         }
         match self.opening {
             Some(_) => {
-                if self.stopped.is_none() {
-                    self.walk(ledger, cut);
-                }
+                self.walk(ledger, cut);
                 true
             }
             None => {
@@ -502,10 +505,12 @@ impl CashLaw {
     }
 
     /// The law's verdict on the account's cash (ACCEPTANCE B2): each total stated after the
-    /// opening is the one before plus the postings after the opening received between the two,
-    /// so every total is the opening's plus every posting since. A total they do not explain
-    /// leaves the account pending (the posting that explains it has not arrived, or the account
-    /// moved without one), never refuted, since nothing states the postings are complete.
+    /// opening that the account is established at is the last such total plus the postings
+    /// after the opening received between the two, so it is the opening's plus every posting
+    /// since. A total they do not explain leaves the account pending (the posting that explains
+    /// it has not arrived, the statement was made before a posting already received, or the
+    /// account moved without one), never refuted, since nothing states the postings are
+    /// complete; it is pending until the venue states a total they do explain.
     /// Nothing before the opening is a condition. Where it does not hold: the verdict, and the
     /// step.
     pub(super) fn verdict(

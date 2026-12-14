@@ -337,3 +337,60 @@ fn a_desks_fee_term_whose_cited_document_is_not_retained_is_refused() {
     };
     assert_eq!(id, format!("comm:{TRADE}"));
 }
+
+#[test]
+fn a_total_the_postings_do_not_explain_is_pending_until_the_venue_states_one_they_do() {
+    // The venue states its total after the fill more than once. With only the first of those
+    // a cent lower, the account is pending at it (a statement that does not reflect what was
+    // received before it) and established again at the next, which the postings explain.
+    let real = fold(&records());
+    let totals: Vec<u64> = ledger(real.view())
+        .cash_attestations
+        .iter()
+        .filter(|(_, attested)| attested.total_cash == q(5843, 100))
+        .map(|(cut, _)| *cut)
+        .collect();
+    eprintln!("totals after the fill at cuts {totals:?}");
+    let (first, second) = match totals.as_slice() {
+        [first, second, ..] => (*first, *second),
+        [] | [_] => panic!("the venue states the total after the fill more than once"),
+    };
+    let mut records = records();
+    let mut lowered = 0;
+    for envelope in &mut records {
+        if envelope.seq.0 >= second {
+            continue;
+        }
+        if let Record::Frame { origin, payload, .. } = &mut envelope.record {
+            if origin == "ibkr" {
+                lowered += replace(payload, b"58.43", b"58.42");
+            }
+        }
+    }
+    assert!(lowered > 0, "the first total after the fill");
+    let upto: Vec<Envelope> = records
+        .iter()
+        .filter(|envelope| envelope.seq.0 < second)
+        .cloned()
+        .collect();
+    let pending = fold(&upto);
+    let view = pending.view();
+    let account = ledger(view);
+    assert!(!established(view, account));
+    let Some(view::PoolCause::Unexplained(unexplained)) =
+        view.pool_cause("ibkr", &account.account, &account.asset)
+    else {
+        panic!("an unexplained total");
+    };
+    assert_eq!(unexplained.cut, first);
+    assert!(unexplained.stated == q(5842, 100));
+    let resolved = fold(&records);
+    let view = resolved.view();
+    let account = ledger(view);
+    assert!(established(view, account), "the next total is explained");
+    assert!(view.pool_cause("ibkr", &account.account, &account.asset).is_none());
+    assert!(matches!(
+        view.check_opening_cash(account),
+        Verdict::Established { checked } if checked == q(5843, 100)
+    ));
+}
