@@ -1443,9 +1443,14 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
     }
 
     // Watchdog loop on main thread: checks stop file every 25ms, disk floor every 2s, and emits
-    // permanent `B3` lock-free latency histograms every 60s.
+    // permanent `B3` lock-free latency histograms at 10s and 20s after the feeds start and then
+    // every 60s. The two early reports state each connection's round trip (tcp_rtt) within
+    // seconds of a start, which is what a follower that labels fills at their round trip
+    // (decide's markout) needs before it can price anything on a fresh tape.
     let mut last_disk_check: Option<Instant> = None;
-    let mut last_latency_emit = Instant::now();
+    // classified(measured_machine): the first latency report 10 s after the feeds start, once their connections have stated round trips
+    let mut next_latency_emit = Instant::now() + Duration::from_secs(10);
+    let mut latency_reports: u32 = 0;
     let mut statvfs_errors: u32 = 0;
     while !stop.is_stopped() {
         if let Some(path) = &config.stop_file {
@@ -1460,8 +1465,12 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
         if let Some(lag) = writer.archive_lag() {
             latency_registry.record_ns("tape", "sequence_to_archive", lag.ns);
         }
-        if last_latency_emit.elapsed() >= Duration::from_secs(60) {
-            last_latency_emit = Instant::now();
+        if Instant::now() >= next_latency_emit {
+            latency_reports = latency_reports.wrapping_add(1);
+            // classified(measured_machine): two reports 10 s apart at a start, then one a minute as before
+            let early = latency_reports < 2;
+            // classified(measured_machine): 10 s between the early reports, 60 s after them
+            next_latency_emit = Instant::now() + Duration::from_secs(if early { 10 } else { 60 });
             if let Some(payload) = latency_registry.drain_report_json() {
                 let _ = tape_sink.enqueue(
                     clock::now(),
