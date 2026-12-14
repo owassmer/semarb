@@ -137,6 +137,67 @@ fn a_retired_listing_declared_again_keeps_what_the_fold_read_of_it() -> Result<(
     same_relation(&lowered, &one.lowered()?)
 }
 
+/// Kalshi's declarations as a recorder that kept no copy of the documents they cite writes them:
+/// the declarations alone, none of the documents. Then each reply. With `prior`, System One
+/// compiles each listing's terms from that pinned archive.
+fn folded_without_documents(
+    replies: &[(&str, &[u8])],
+    prior: Option<std::sync::Arc<reading::archive::Prior>>,
+) -> (view::Folded, SystemOne) {
+    let mut view = view::Folded::default();
+    let mut one = SystemOne::new("system-one test").expect("a version");
+    if let Some(p) = prior {
+        one = one.with_prior(p);
+    }
+    let dir = codec::terms::locate_sources_dir().expect("rows/sources");
+    for f in codec::provenance::load_scoped_bundle(&dir, |_| false)
+        .expect("the declarations")
+        .frames
+    {
+        if f.channel != codec::DECLARATIONS {
+            continue;
+        }
+        frame(&mut view, &mut one, &f.origin, &f.channel, &f.payload);
+    }
+    for (channel, reply) in replies {
+        frame(&mut view, &mut one, "kalshi", channel, reply);
+    }
+    (view, one)
+}
+
+/// A recording whose recorder kept no copy of the documents Kalshi's settlement terms cite: its
+/// declarations alone, then the real combinations reply. Without the archive no listing's terms
+/// compile, so no combination is a certified function of its legs, and each listing is counted by
+/// why. With the pinned archive the desk possessed before Ashburn (the one CI pins), both
+/// combinations are, and the relation lowers exactly as when the recording carries the documents.
+#[test]
+fn a_recording_without_its_cited_documents_compiles_through_the_pinned_archive() -> Result<(), String> {
+    use reading::archive::Prior;
+    let dir = std::path::PathBuf::from(
+        std::env::var_os("SEMARB_PRIOR")
+            .ok_or("SEMARB_PRIOR names the pinned pre-tape issuer archive directory")?,
+    );
+    // Possessed before Ashburn's first record; every fold here is later.
+    let prior = std::sync::Arc::new(Prior::open(&dir, 1_797_021_389_566_796_016)?);
+    let replies: [(&str, &[u8]); 1] = [("rest/markets", COMBINATIONS.as_bytes())];
+
+    // Adversarial: no archive, so no witness for any settlement term.
+    let (_, bare) = folded_without_documents(&replies, None);
+    let census = bare.census();
+    assert_eq!(census.combination_factors, 0);
+    assert_eq!(
+        census.undeclared.get("its terms do not compile: absent settlement source"),
+        Some(&census.listings),
+        "{:?}",
+        census.undeclared
+    );
+
+    let (_, pinned) = folded_without_documents(&replies, Some(prior));
+    assert_eq!(pinned.census().combination_factors, 2);
+    let (_, whole) = folded(COMBINATIONS.as_bytes());
+    same_relation(&whole.lowered()?, &pinned.lowered()?)
+}
+
 /// What one contract of each market paid, from the reply.
 fn paid(reply: &Value) -> BTreeMap<ClaimKey, Q> {
     reply["markets"]
@@ -763,10 +824,11 @@ fn a_lessons_score_reference_and_spread_are_its_objective_read_three_ways() -> R
         at(10)
     );
     // Each operator that reads a slot is an edge of its own, so the untrained reader already holds
-    // a lesson's alternatives apart: on these lessons the spread at init is about 0.04 nats at the
-    // tenth percentile and 0.11 at the median, where one composed target per program gave 7e-4.
-    let tight = spreads.iter().filter(|s| **s < 1e-2).count();
-    assert!(tight * 10 <= spreads.len(), "{tight} of {} lessons held within 0.01 nats at init", spreads.len());
+    // a lesson's alternatives apart. Over three draws of the untrained heads on these lessons the
+    // spread at init was 0.024 to 0.113 nats at the tenth percentile, where one composed target per
+    // program held every lesson under 7.6e-4.
+    let tight = spreads.iter().filter(|s| **s < 1e-3).count();
+    assert!(tight * 10 <= spreads.len(), "{tight} of {} lessons held within 0.001 nats at init", spreads.len());
     Ok(())
 }
 

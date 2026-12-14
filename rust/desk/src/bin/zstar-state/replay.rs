@@ -1354,6 +1354,9 @@ pub(super) fn run(options: Options) -> Result<(), String> {
         Some(p) => Compiler::historical(Arc::clone(p)),
         None => Compiler::default(),
     };
+    // System One compiles each listing's terms with the same pinned archive: a recording that
+    // kept no copy of the documents they cite otherwise states no certified factor.
+    let one_prior = prior.clone();
     let mut history = History::with_blobs(
         initial,
         move |digest| blobs.get_verified(digest).map_err(|e| e.to_string()),
@@ -1390,6 +1393,9 @@ pub(super) fn run(options: Options) -> Result<(), String> {
         one: {
             // Its factors become joint labels as they change, from the first transition on.
             let mut one = SystemOne::new("system one fold")?;
+            if let Some(p) = &one_prior {
+                one = one.with_prior(Arc::clone(p));
+            }
             one.track_changes();
             one
         },

@@ -60,6 +60,7 @@ use crate::align::tokens;
 use crate::corpus::Document;
 use crate::formula::synthesis::{Narrowing, Source, Trial, VersionSpace};
 use crate::formula::{Awards, Bindings, Clock, Flow, FlowKey, Graph, Requirement, ValueExpr};
+use crate::archive::Prior;
 use crate::outcome::{Compiler, Settlement};
 use crate::quantity::quantity;
 use crate::safetensors::hex;
@@ -80,6 +81,26 @@ type Parent = (String, String);
 /// One declared text of the listings of one form: the digest of their construction and
 /// agreements, the text's parameter, and which of a listing's texts of that parameter it is.
 type TextFamily = ([u8; 32], String, usize);
+/// Per text family of a listing, the spans of its fills at the slots that do not name the
+/// observation (none where its text is held unaligned).
+type Signature = BTreeMap<TextFamily, Option<Vec<Range<usize>>>>;
+
+/// The spans of a listing's fills in one text family at the slots that do not name the
+/// observation: what its verbatim key keeps out of that text. None where the text is held
+/// unaligned, or the family states no slot that names it.
+fn kept_spans(fills: Option<&[Range<usize>]>, observing: Option<&Vec<bool>>) -> Option<Vec<Range<usize>>> {
+    match (fills, observing) {
+        (Some(fills), Some(observing)) => Some(
+            fills
+                .iter()
+                .zip(observing)
+                .filter(|(_, names)| !**names)
+                .map(|(fill, _)| fill.clone())
+                .collect(),
+        ),
+        (None, Some(_) | None) | (Some(_), None) => None,
+    }
+}
 
 /// The kinds of declared value, in the order a family holds them.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -761,6 +782,11 @@ struct Listed {
 impl Listed {
     /// The text families its declared texts are members of.
     fn families(&self) -> Vec<TextFamily> {
+        // A combination read by its legs' function reads no observation of its own texts, so it
+        // is filed in no text family.
+        if self.combination.is_some() {
+            return Vec::new();
+        }
         families_of(self.form, &self.read)
             .into_iter()
             .map(|(key, _)| key)
@@ -924,6 +950,9 @@ pub struct SystemOne {
     /// The verbatim observation each listing was last read with: a change to one of its families
     /// restates it only where it moves that.
     verbatim_of: BTreeMap<ClaimKey, String>,
+    /// What each of those observations was computed from beyond the listing's fixed texts
+    /// ([`SystemOne::verbatim_signature`]): a realignment that leaves it as it was moves nothing.
+    verbatim_signed: BTreeMap<ClaimKey, Signature>,
     anchors: BTreeMap<(String, Parent), ClaimKey>,
     /// For each issuer and kind of agreement: settled pairs under one agreement, and how many
     /// stated two values.
@@ -1014,6 +1043,7 @@ impl SystemOne {
             verbatim: BTreeMap::new(),
             fixed_on: BTreeMap::new(),
             verbatim_of: BTreeMap::new(),
+            verbatim_signed: BTreeMap::new(),
             anchors: BTreeMap::new(),
             counts: BTreeMap::new(),
             stated_under: BTreeMap::new(),
@@ -1046,6 +1076,16 @@ impl SystemOne {
     pub fn with_reader(mut self, reader: Box<dyn Weigh + Send>) -> Self {
         self.reader = Some(reader);
         self.weighed.clear();
+        self
+    }
+
+    /// A fold of a recording whose recorder kept no copy of the documents its settlement terms
+    /// cite: each listing's terms compile with their witnesses from `prior`, the pinned archive
+    /// of the issuers' documents possessed before the recording ([`Compiler::historical`]).
+    /// Without it such a recording compiles no declared program and no combination's function,
+    /// so it states no certified factor.
+    pub fn with_prior(mut self, prior: Arc<Prior>) -> Self {
+        self.compiler = Compiler::historical(prior);
         self
     }
 
@@ -1235,7 +1275,7 @@ impl SystemOne {
                     .listings
                     .get(&claim)
                     .map(|l| (l.read.clone(), l.written.clone()));
-                self.restate_listing(view, &agreement, &claim, fresh)?;
+                self.restate_listing(view, &agreement, &claim, fresh, None)?;
             }
         }
         Ok(())
@@ -1438,8 +1478,10 @@ impl SystemOne {
                 return Err(format!("a listing whose name is not UTF-8: {why:?}"));
             }
         };
-        let fresh = match view.listing(agreement) {
-            Some(listing) => match read(&listing, &mut |name, value| {
+        // The listing as the view holds it, made once: read here, and restated with it below.
+        let held = view.listing(agreement);
+        let fresh = match &held {
+            Some(listing) => match read(listing, &mut |name, value| {
                 intern(&mut self.names, &mut self.values, name, value)
             }) {
                 Ok(r) => Some(r),
@@ -1497,7 +1539,7 @@ impl SystemOne {
             .get(&claim)
             .map(|l| (l.read.clone(), l.written.clone()));
         if old != fresh {
-            self.restate_listing(view, agreement, &claim, fresh)?;
+            self.restate_listing(view, agreement, &claim, fresh, held)?;
         }
         // Every other listing of a family that gained a coordinate, read again.
         for member in newly {
@@ -1510,17 +1552,21 @@ impl SystemOne {
     }
 
     /// Replace what the fold holds of one listing with `fresh` (or withdraw it), and restate it.
+    /// `held` is the listing as the view holds it where the caller already made it; otherwise it is
+    /// made here, once.
     fn restate_listing(
         &mut self,
         view: &View,
         agreement: &exact::name::Agreement,
         claim: &ClaimKey,
         fresh: Option<(Read, Vec<Written>)>,
+        held: Option<Listing>,
     ) -> Result<(), String> {
         let mut touched: BTreeSet<ClauseId> = BTreeSet::new();
         let mut rebuild: BTreeSet<String> = BTreeSet::new();
         if let Some(previous) = self.listings.remove(claim) {
             self.verbatim_of.remove(claim);
+            self.verbatim_signed.remove(claim);
             let clause = previous.read.clause()?;
             if let Some(set) = self.by_clause.get_mut(&clause) {
                 set.remove(claim);
@@ -1577,14 +1623,16 @@ impl SystemOne {
         if let Some((read, written)) = fresh {
             self.unread.remove(claim);
             let construction = read.construction(&written);
-            if let Some(listing) = view.listing(agreement) {
+            // The listing as the view holds it, made once for everything here that reads it.
+            let held = held.or_else(|| view.listing(agreement));
+            if let Some(listing) = &held {
                 self.observed.listed(
                     claim,
                     &read.pool,
                     &construction,
                     &read.text,
                     &read.numerals,
-                    &listing,
+                    listing,
                 );
             }
             self.pools
@@ -1595,7 +1643,7 @@ impl SystemOne {
                 self.naming.entry(source.clone()).or_default().insert(claim.clone());
             }
             let governing = self.governing_pages(view, &read);
-            let evidence = match view.listing(agreement) {
+            let evidence = match &held {
                 Some(listing) => match listing.records.iter().max_by(|a, b| by_mag(a, b)) {
                     Some(r) => r.clone(),
                     None => return Err("a listing the view holds by no record".into()),
@@ -1650,22 +1698,26 @@ impl SystemOne {
                 c.literals = Some(shared);
             }
             let form = form_of(&construction, &read);
-            let compiled = match view.listing(agreement) {
-                Some(listing) => match self.compiler.compile(view, &listing) {
-                    Ok(settlement) => declared_program(&settlement)?,
-                    Err(why) => Err(format!("its terms do not compile: {why}")),
-                },
+            // Its terms compiled once: its declared program, and a combination's program over the
+            // legs it declares, both from the one settlement.
+            let settlement = match &held {
+                Some(listing) => self
+                    .compiler
+                    .compile(view, listing)
+                    .map_err(|why| format!("its terms do not compile: {why}")),
                 None => Err("retired".into()),
             };
-            let combination = if read.legs.is_empty() {
-                None
-            } else {
-                let misses = match read.scalars.iter().find(|(name, _)| name == ALLOWED_LEG_MISSES) {
-                    Some((_, m)) => m.clone(),
-                    None => Q::zero(),
-                };
-                match view.listing(agreement).map(|l| self.compiler.compile(view, &l)) {
-                    Some(Ok(settlement)) => match (payout_key(&settlement.asset), settlement.witnesses.first()) {
+            let compiled = match &settlement {
+                Ok(settled) => declared_program(settled)?,
+                Err(why) => Err(why.clone()),
+            };
+            let combination = match (&settlement, read.legs.is_empty()) {
+                (Ok(settled), false) => {
+                    let misses = match read.scalars.iter().find(|(name, _)| name == ALLOWED_LEG_MISSES) {
+                        Some((_, m)) => m.clone(),
+                        None => Q::zero(),
+                    };
+                    match (payout_key(&settled.asset), settled.witnesses.first()) {
                         (Ok(key), Some(witness)) => Some(combination_program(
                             &read.legs,
                             &misses,
@@ -1673,9 +1725,9 @@ impl SystemOne {
                             witness.passages.to_vec(),
                         )?),
                         (Ok(_), None) | (Err(_), Some(_) | None) => None,
-                    },
-                    Some(Err(_)) | None => None,
+                    }
                 }
+                (Ok(_), true) | (Err(_), true | false) => None,
             };
             let declared = match compiled {
                 Ok(program) => {
@@ -1690,7 +1742,9 @@ impl SystemOne {
             if let Some(c) = self.constructions.get_mut(&construction) {
                 c.contradicted.remove(claim);
             }
-            let texts = families_of(form, &read);
+            // A combination read by its legs' function names no observation in its own texts: it
+            // is filed in no text family, so no sibling's alignment ever restates it.
+            let texts = if combination.is_some() { Vec::new() } else { families_of(form, &read) };
             let fields = read.fields.clone();
             self.listings.insert(
                 claim.clone(),
@@ -2216,15 +2270,20 @@ impl SystemOne {
         restates.iter().map(|r| !r).collect()
     }
 
-    /// The clauses of those of `members` whose verbatim observation is not the one they were last
-    /// read with.
-    fn rekeyed(&self, members: &[ClaimKey]) -> Result<BTreeSet<ClauseId>, String> {
+    /// The clauses of those of `members` whose verbatim observation the text family under `key`
+    /// may have moved: whose spans kept from that family are not the ones they were last read with.
+    /// Only that family changed, so only its part of each signature is compared, and the family and
+    /// which of its slots name the observation are looked up once.
+    fn rekeyed(&self, key: &TextFamily, members: &[ClaimKey]) -> Result<BTreeSet<ClauseId>, String> {
+        let family = self.aligned.family(key);
+        let observing = self.observing.get(key);
         let mut touched = BTreeSet::new();
         for m in members {
             let Some(listed) = self.listings.get(m) else {
                 continue;
             };
-            if self.verbatim_of.get(m) != Some(&self.verbatim_key(m, listed)) {
+            let now = kept_spans(family.and_then(|f| f.fills(m)), observing);
+            if self.verbatim_signed.get(m).and_then(|s| s.get(key)) != Some(&now) {
                 touched.insert(listed.read.clause()?);
             }
         }
@@ -2255,7 +2314,7 @@ impl SystemOne {
         } else {
             self.observing.remove(key);
         }
-        self.rekeyed(&members)
+        self.rekeyed(key, &members)
     }
 
     /// The strikes of a family's construction changed: where that changes which of its slots name
@@ -2273,7 +2332,23 @@ impl SystemOne {
             return Ok(BTreeSet::new());
         }
         self.observing.insert(key.clone(), observing);
-        self.rekeyed(&members)
+        self.rekeyed(key, &members)
+    }
+
+    /// What [`Self::verbatim_key`] reads of a listing beyond its own fixed texts and form: per
+    /// text family, the spans of the fills at the slots that do not name the observation, or none
+    /// where the text is held unaligned. Equal signatures give one key, so a realignment that
+    /// leaves a listing's signature as it was needs neither its key nor its restatement.
+    fn verbatim_signature(&self, claim: &ClaimKey, listed: &Listed) -> Signature {
+        let mut out = Signature::new();
+        for (family, _) in families_of(listed.form, &listed.read) {
+            let kept = kept_spans(
+                self.aligned.family(&family).and_then(|f| f.fills(claim)),
+                self.observing.get(&family),
+            );
+            out.insert(family, kept);
+        }
+        out
     }
 
     /// A listing's observation, from its texts alone: its form, and each of its texts less what it
@@ -2526,6 +2601,8 @@ impl SystemOne {
         // By its texts: the first listing read with the same verbatim observation.
         let key = self.verbatim_key(claim, listed);
         self.verbatim_of.insert(claim.clone(), key.clone());
+        let signature = self.verbatim_signature(claim, listed);
+        self.verbatim_signed.insert(claim.clone(), signature);
         let anchor = self.verbatim.entry(key).or_insert_with(|| claim.clone()).clone();
         if anchor != *claim {
             if let Some(a) = self.listings.get(&anchor) {

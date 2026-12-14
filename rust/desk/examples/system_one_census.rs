@@ -68,6 +68,27 @@ fn main() -> Result<(), String> {
     };
     let mut desk = Intake::with_blob_store(blobs);
     let mut one = SystemOne::new("system-one census")?;
+    // A recording whose recorder kept no copy of the documents its settlement terms cite compiles
+    // them from the pinned archive possessed before it, as zstar-state's --prior takes it:
+    // SEMARB_PRIOR names the archive, SEMARB_PRIOR_SHA256 its pin's digest and
+    // SEMARB_PRIOR_BEFORE_NS the recording's boundary.
+    let mut prior_sha256: Option<String> = None;
+    let mut prior: Option<std::sync::Arc<reading::archive::Prior>> = None;
+    if let Some(dir) = std::env::var_os("SEMARB_PRIOR") {
+        let before: u64 = std::env::var("SEMARB_PRIOR_BEFORE_NS")
+            .map_err(|_| "SEMARB_PRIOR needs SEMARB_PRIOR_BEFORE_NS")?
+            .parse()
+            .map_err(|_| "SEMARB_PRIOR_BEFORE_NS is a count of nanoseconds")?;
+        let stated = std::env::var("SEMARB_PRIOR_SHA256").map_err(|_| "SEMARB_PRIOR needs SEMARB_PRIOR_SHA256")?;
+        let opened = std::sync::Arc::new(reading::archive::Prior::open(Path::new(&dir), before)?);
+        let digest: String = opened.digest().iter().map(|b| format!("{b:02x}")).collect();
+        if digest != stated {
+            return Err(format!("the prior archive's pin is {digest}, not {stated}"));
+        }
+        one = one.with_prior(std::sync::Arc::clone(&opened));
+        prior = Some(opened);
+        prior_sha256 = Some(digest);
+    }
     // A third argument stops the fold after that many records.
     let limit: Option<u64> = match std::env::args().nth(3) {
         Some(n) => Some(n.parse().map_err(|_| "a record count")?),
@@ -232,7 +253,11 @@ fn main() -> Result<(), String> {
     }
     // D4 on the declared path: each determined listing whose declared terms compile a measured
     // program, evaluated at the value the venue states it settled on, against what it paid.
-    let mut compiler = reading::outcome::Compiler::default();
+    // With the same archive System One compiled with, where one is given.
+    let mut compiler = match &prior {
+        Some(p) => reading::outcome::Compiler::historical(std::sync::Arc::clone(p)),
+        None => reading::outcome::Compiler::default(),
+    };
     let mut declared = BTreeMap::<String, usize>::new();
     let mut declared_violations: Vec<Value> = Vec::new();
     for fix in view.payout_fixes().values() {
@@ -320,6 +345,7 @@ fn main() -> Result<(), String> {
         "{}",
         json!({
             "tape": path.to_string_lossy(),
+            "prior_sha256": prior_sha256,
             "cut": view.cut_u64(),
             "view_listings": listings,
             "determinations_in_view": view.payout_fixes().len(),
