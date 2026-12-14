@@ -174,7 +174,9 @@ struct Run {
     active: BTreeMap<ActionId, actions::Experiment>,
     /// System One, folded on every transition: what it reads of each listing, and the lessons
     /// each settlement teaches its reader.
-    one: SystemOne,
+    /// System One, where the run writes its labels: the joint label of each factor of rows it
+    /// states, and the lessons its settlements teach. A run without it labels each claim alone.
+    one: Option<SystemOne>,
     /// Lessons waiting for the cut they may train at.
     waiting: Vec<(u64, Arc<Lesson>)>,
     /// The venue each listing was declared by.
@@ -514,9 +516,12 @@ impl Run {
     /// by this cut: queued while it is inside the training prefix, scored prospectively by the
     /// trained reader after it.
     fn fold_system_one(&mut self, view: &view::View, t: &Transition) -> Result<(), String> {
+        let Some(one) = &mut self.one else {
+            return Ok(());
+        };
         let started = std::time::Instant::now();
-        self.one.apply_transition(view, t.events())?;
-        for lesson in self.one.take_lessons() {
+        one.apply_transition(view, t.events())?;
+        for lesson in one.take_lessons() {
             let usable = lesson_usable(&lesson)?;
             self.waiting.push((usable, Arc::new(lesson)));
         }
@@ -543,7 +548,10 @@ impl Run {
     /// counted and not taken.
     fn joint_rows(&mut self, folded: &view::Folded, t: &Transition) -> Result<(), String> {
         let view = &folded.view;
-        let changed = self.one.take_changed_before_settlement()?;
+        let changed = match &mut self.one {
+            Some(one) => one.take_changed_before_settlement()?,
+            None => return Ok(()),
+        };
         let key_of = |c: &reading::semantic::egraph::ClaimKey| -> Key {
             (c.registry.as_bytes().to_vec(), c.code.as_bytes().to_vec())
         };
@@ -1365,6 +1373,17 @@ pub(super) fn run(options: Options) -> Result<(), String> {
     if options.audit_recall {
         history.audit_recall();
     }
+    let one = if options.system_one {
+        // Its factors become joint labels as they change, from the first transition on.
+        let mut one = SystemOne::new("system one fold")?;
+        if let Some(p) = &one_prior {
+            one = one.with_prior(Arc::clone(p));
+        }
+        one.track_changes();
+        Some(one)
+    } else {
+        None
+    };
     let mut run = Run {
         panel,
         table: Table::default(),
@@ -1390,15 +1409,7 @@ pub(super) fn run(options: Options) -> Result<(), String> {
         fixing: BTreeMap::new(),
         listing_read: BTreeMap::new(),
         fixed: BTreeSet::new(),
-        one: {
-            // Its factors become joint labels as they change, from the first transition on.
-            let mut one = SystemOne::new("system one fold")?;
-            if let Some(p) = &one_prior {
-                one = one.with_prior(Arc::clone(p));
-            }
-            one.track_changes();
-            one
-        },
+        one,
         waiting: Vec::new(),
         declared_by: BTreeMap::new(),
         natives: BTreeMap::new(),
@@ -1516,30 +1527,31 @@ pub(super) fn run(options: Options) -> Result<(), String> {
     run.report.action_refusals = run.panel.refusals;
     run.report.censored +=
         u64::try_from(run.fixing.len() + run.listing_read.len()).map_err(|_| "unresolved count")?;
-    let census = run.one.census();
     let count = |n: usize| u64::try_from(n).map_err(|_| "a census count");
-    for (name, n) in [
-        ("listings", census.listings),
-        ("determinations", census.determinations),
-        ("trials", census.trials),
-        ("constructions", census.constructions),
-        ("explained_constructions", census.explained_constructions),
-        ("readings", census.readings),
-        ("declared_readings", census.declared_readings),
-        ("tick_zero_readings", census.tick_zero_readings),
-        ("weighed_readings", census.weighed_readings),
-        ("unweighed_readings", census.unweighed_readings),
-        ("without_candidates", census.without_candidates),
-        ("without_program", census.without_program),
-        ("unexplained", census.unexplained),
-        ("contradicted", census.contradicted),
-        ("governing_pages", census.governing_pages),
-        ("waiting_lessons", run.waiting.len()),
-    ] {
-        run.report.system_one.insert(name.into(), count(n)?);
-    }
-    for (task, n) in census.lessons {
-        run.report.system_one.insert(format!("lessons {task}"), count(n)?);
+    if let Some(census) = run.one.as_ref().map(SystemOne::census) {
+        for (name, n) in [
+            ("listings", census.listings),
+            ("determinations", census.determinations),
+            ("trials", census.trials),
+            ("constructions", census.constructions),
+            ("explained_constructions", census.explained_constructions),
+            ("readings", census.readings),
+            ("declared_readings", census.declared_readings),
+            ("tick_zero_readings", census.tick_zero_readings),
+            ("weighed_readings", census.weighed_readings),
+            ("unweighed_readings", census.unweighed_readings),
+            ("without_candidates", census.without_candidates),
+            ("without_program", census.without_program),
+            ("unexplained", census.unexplained),
+            ("contradicted", census.contradicted),
+            ("governing_pages", census.governing_pages),
+            ("waiting_lessons", run.waiting.len()),
+        ] {
+            run.report.system_one.insert(name.into(), count(n)?);
+        }
+        for (task, n) in census.lessons {
+            run.report.system_one.insert(format!("lessons {task}"), count(n)?);
+        }
     }
     if let Some(mut writer) = run.writer {
         writer.flush().map_err(|e| e.to_string())?;

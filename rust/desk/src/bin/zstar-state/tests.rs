@@ -135,7 +135,62 @@ fn options(root: &Path, reader: &Path, run: &str, offset: u64) -> Options {
         rows: None,
         sample: None,
         readings: None,
+        system_one: true,
     }
+}
+/// A run without System One writes the panel's labels exactly as a run with it does: System One
+/// states the joint labels and the lessons, and nothing else of the run reads it. The run without
+/// it teaches no lesson and states no System One census.
+#[test]
+fn a_run_without_system_one_writes_the_panels_labels_alike() -> Result<(), Box<dyn std::error::Error>> {
+    use latent::world::{dataset, Target};
+    let reader = PathBuf::from(std::env::var("SEMARB_TEST_READER")?);
+    let root = std::env::temp_dir().join(format!("system-one-{}", tape::clock::now().monotonic_ns));
+    fs::create_dir(&root)?;
+    let offset = recording(&root.join("tape"), true)?;
+    type Labelled = (Vec<String>, u64, Value);
+    let labelled = |system_one: bool| -> Result<Labelled, Box<dyn std::error::Error>> {
+        let name = if system_one { "with" } else { "without" };
+        let mut run = options(&root, &reader, name, offset);
+        run.reads = None;
+        run.checkpoint = PathBuf::new();
+        run.rows = Some((root.join(name), 1));
+        run.system_one = system_one;
+        replay::run(run)?;
+        let report: Value = serde_json::from_slice(&fs::read(root.join(format!("{name}.json")))?)?;
+        let set = dataset::Reader::open(&root.join(name))?;
+        let (mut labels, mut taught) = (Vec::new(), 0);
+        for segment in 0..set.extent().segments {
+            for row in set.segment(segment)? {
+                let usable = row.example.usable;
+                match &row.example.target {
+                    Target::Scalar { query, value, .. } => labels.push(format!(
+                        "{} at {} usable {usable}: {}",
+                        super::score::label(query),
+                        query.observation.cut,
+                        value.to_bits()
+                    )),
+                    Target::Fill { query, filled } => labels.push(format!(
+                        "{} at {} usable {usable}: filled {}",
+                        super::score::label(query),
+                        query.observation.cut,
+                        filled.compare(&exact::num::Q::zero()) == exact::num::Cmp::Greater
+                    )),
+                    Target::Reading(_) | Target::Native { .. } => taught += 1,
+                    Target::Decision(_) => return Err("a decision this recording does not hold".into()),
+                }
+            }
+        }
+        Ok((labels, taught, report))
+    };
+    let (with, _, _) = labelled(true)?;
+    let (without, taught, report) = labelled(false)?;
+    assert!(!with.is_empty(), "the panel labels this recording");
+    assert_eq!(with, without, "the panel's labels, alike");
+    assert_eq!(taught, 0, "no lesson and no joint label without System One");
+    assert_eq!(report["system_one"], serde_json::json!({}));
+    fs::remove_dir_all(&root)?;
+    Ok(())
 }
 /// A declaration this build cannot read stops the run at its cut, with its reason, and does not
 /// run on with no venue terms for its origin. The declaration is IBKR's as release 64fc5d55

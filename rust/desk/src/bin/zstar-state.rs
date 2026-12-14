@@ -79,6 +79,10 @@ struct Options {
     /// earlier run of the same weights read them, kept there where this run reads them. Only for
     /// runs whose weights do not change (`examples`, `serve`).
     readings: Option<PathBuf>,
+    /// Whether the run folds System One and writes the labels it states: each factor of rows's
+    /// joint label, and the lessons settlements teach (`--system-one false` labels each claim
+    /// alone and teaches nothing, and runs at the cost of the panel and the history alone).
+    system_one: bool,
 }
 #[derive(Clone, Copy)]
 struct SampleOptions {
@@ -166,6 +170,11 @@ impl Options {
             );
         }
         let device = optional(&mut fields, "--device", "flex");
+        let system_one = match optional(&mut fields, "--system-one", "true").as_str() {
+            "true" => true,
+            "false" => false,
+            other => return Err(format!("--system-one takes true or false, not {other}")),
+        };
         let audit_recall = match optional(&mut fields, "--audit-recall", "false").as_str() {
             "true" => true,
             "false" => false,
@@ -211,6 +220,7 @@ impl Options {
             rows,
             sample,
             readings,
+            system_one,
         };
         for (flag, d) in [
             ("--width", &mut options.architecture.width),
