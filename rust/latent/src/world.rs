@@ -44,13 +44,18 @@ pub enum Measure {
     Fill,
     Entry,
     Exit,
-    /// Conditional response surface, evaluated before the outcome at each
-    /// hypothesized fill. Never pass a realized fraction to an unconditional read.
-    ConditionalMid {
+    /// The bid at the horizon given a hypothesized fill of the order, evaluated before the
+    /// outcome. Never pass a realized fraction to an unconditional read.
+    BidGiven {
+        fraction: f32,
+    },
+    /// The ask at the horizon given a hypothesized fill of the order. The two sides of the
+    /// conditional response are read separately; neither is collapsed onto their midpoint.
+    AskGiven {
         fraction: f32,
     },
 }
-pub const MEASURES: usize = Measure::ConditionalMid { fraction: 0.0 }.index() + 1;
+pub const MEASURES: usize = Measure::AskGiven { fraction: 0.0 }.index() + 1;
 impl Measure {
     pub const fn index(self) -> usize {
         match self {
@@ -61,7 +66,8 @@ impl Measure {
             Measure::Fill => 4,
             Measure::Entry => 5,
             Measure::Exit => 6,
-            Measure::ConditionalMid { .. } => 7,
+            Measure::BidGiven { .. } => 7,
+            Measure::AskGiven { .. } => 8,
         }
     }
 }
@@ -72,8 +78,8 @@ pub struct Query {
     pub horizon_ns: u64,
     pub action: Option<Intervention>,
 }
-// classified(measured_machine): fixed query feature vector width (27 slots in Query::encode)
-const QUERY: usize = 27;
+// classified(measured_machine): fixed query feature vector width (30 slots in Query::encode)
+const QUERY: usize = 30;
 impl Query {
     pub fn bounded(&self) -> Option<f32> {
         if self.measure == Measure::Settlement {
@@ -82,17 +88,37 @@ impl Query {
             None
         }
     }
-    pub fn base_fraction(&self) -> Result<Option<f32>, String> {
-        let Some(limit) = self.bounded() else {
-            return Ok(None);
-        };
-        if !limit.is_finite() || limit <= 0. {
-            return Err("invalid public award bound".into());
+    /// What the market states now on this read's own terms: the read's own side of the quote,
+    /// or for a settlement both sides, each as stated. No read is centred on their midpoint,
+    /// and a read with no quote has no anchor.
+    pub fn anchors(&self) -> [Option<f32>; 2] {
+        match self.measure {
+            Measure::Bid | Measure::BidGiven { .. } => [self.observation.bid, None],
+            Measure::Ask | Measure::AskGiven { .. } => [self.observation.ask, None],
+            Measure::Print => [self.observation.last_print, None],
+            Measure::Settlement => [self.observation.bid, self.observation.ask],
+            Measure::Entry | Measure::Exit | Measure::Fill => [None, None],
         }
-        Ok(Some(match self.center() {
-            Some(c) => (c / limit).clamp(0., 1.),
-            None => 0.5,
-        }))
+    }
+    /// Each anchor in the units the head adds it in: the log-odds of its share of a bounded
+    /// award (an endpoint quote is not a logical certainty), or the read's own scale.
+    pub fn anchor_terms(&self) -> Result<[Option<f32>; 2], String> {
+        let [first, second] = self.anchors();
+        if first.is_none() && second.is_none() {
+            return Ok([None, None]);
+        }
+        let scale = self.scale()?;
+        let bounded = self.bounded();
+        let term = |anchor: Option<f32>| {
+            anchor.map(|a| match bounded {
+                Some(limit) => {
+                    let p = (a / limit).clamp(f32::EPSILON, 1. - f32::EPSILON);
+                    (p / (1. - p)).ln()
+                }
+                None => a / scale,
+            })
+        };
+        Ok([term(first), term(second)])
     }
     fn encode(&self) -> Result<[f32; QUERY], String> {
         let mut x = [0.; QUERY];
@@ -104,12 +130,19 @@ impl Query {
             Measure::Fill => 4,
             Measure::Exit => 5,
             Measure::Entry => 26,
-            Measure::ConditionalMid { fraction } => {
+            Measure::BidGiven { fraction } => {
                 if !(0.0..=1.0).contains(&fraction) {
                     return Err("invalid hypothetical fill".into());
                 }
                 x[7] = fraction;
                 6
+            }
+            Measure::AskGiven { fraction } => {
+                if !(0.0..=1.0).contains(&fraction) {
+                    return Err("invalid hypothetical fill".into());
+                }
+                x[7] = fraction;
+                27
             }
         };
         x[i] = 1.;
@@ -135,24 +168,24 @@ impl Query {
             }] = 1.;
         } else if matches!(
             self.measure,
-            Measure::Fill | Measure::Entry | Measure::Exit | Measure::ConditionalMid { .. }
+            Measure::Fill
+                | Measure::Entry
+                | Measure::Exit
+                | Measure::BidGiven { .. }
+                | Measure::AskGiven { .. }
         ) {
             return Err("action required".into());
         }
-        if let Some(center) = self.center() {
+        let [first, second] = self.anchors();
+        if let Some(anchor) = first {
             x[23] = 1.;
-            x[24] = center / self.scale()?;
+            x[24] = anchor / self.scale()?;
+        }
+        if let Some(anchor) = second {
+            x[28] = 1.;
+            x[29] = anchor / self.scale()?;
         }
         Ok(x)
-    }
-    pub fn center(&self) -> Option<f32> {
-        match self.measure {
-            Measure::Bid => self.observation.bid,
-            Measure::Ask => self.observation.ask,
-            Measure::Entry | Measure::Exit | Measure::Fill => None,
-            Measure::Print => self.observation.last_print,
-            Measure::Settlement | Measure::ConditionalMid { .. } => self.observation.midpoint(),
-        }
     }
     pub fn scale(&self) -> Result<f32, String> {
         if let Some(full) = self.bounded() {
@@ -192,7 +225,10 @@ impl Query {
                 .observation
                 .settlement_scale
                 .ok_or("settlement read lacks compiled outcome scale")?,
-            Measure::Bid | Measure::Ask | Measure::ConditionalMid { .. } => self
+            Measure::Bid
+            | Measure::Ask
+            | Measure::BidGiven { .. }
+            | Measure::AskGiven { .. } => self
                 .observation
                 .scale()
                 .ok_or("continuous read lacks compiled or observed quotation scale")?,
@@ -283,4 +319,86 @@ pub fn device(name: &str) -> Result<Device, String> {
         );
     }
     Err(format!("unsupported device {name} in this build"))
+}
+#[cfg(test)]
+mod tests {
+    use super::history::{F, TOUCH};
+    use super::*;
+    use view::Stamp;
+
+    fn observation(bid: Option<f32>, ask: Option<f32>, payout_limit: Option<f32>) -> Arc<Observation> {
+        Arc::new(Observation {
+            cut: 1,
+            at: Stamp {
+                wall_ns: 1,
+                monotonic_ns: 1,
+            },
+            listing: (b"test".to_vec(), b"anchors".to_vec()),
+            origin: "test".into(),
+            book_seq: Some(1),
+            sources: Vec::new(),
+            missing_sources: 0,
+            bid,
+            ask,
+            last_print: None,
+            payout_limit,
+            settlement_scale: payout_limit,
+            reference_scale: None,
+            latest: Arc::new([0.; F]),
+            related: Arc::new([0.; F]),
+            declaration: Arc::new([0.; F]),
+            variance: Arc::new([0.; F]),
+            filtered: Arc::new(Vec::new()),
+            filtered_grad: Arc::new(Vec::new()),
+            filter_rates: Arc::new(Vec::new()),
+            own: Arc::new([0.; F]),
+            touch: [0.; TOUCH],
+        })
+    }
+    fn read(observation: &Arc<Observation>, measure: Measure) -> Query {
+        Query {
+            observation: observation.clone(),
+            measure,
+            horizon_ns: 1,
+            action: None,
+        }
+    }
+
+    /// Each read is anchored on what the market states for that read: a bid read on the bid,
+    /// an ask read on the ask, a settlement on both sides as stated. No read is anchored on
+    /// their midpoint, so a move of one side moves only the reads on that side.
+    #[test]
+    fn a_read_is_anchored_on_its_own_side_and_a_settlement_on_both() {
+        let quoted = observation(Some(0.40), Some(0.46), Some(1.));
+        let wider = observation(Some(0.40), Some(0.60), Some(1.));
+        assert_eq!(read(&quoted, Measure::Bid).anchors(), [Some(0.40), None]);
+        assert_eq!(read(&quoted, Measure::Ask).anchors(), [Some(0.46), None]);
+        assert_eq!(read(&quoted, Measure::Settlement).anchors(), [Some(0.40), Some(0.46)]);
+        assert_eq!(read(&quoted, Measure::Bid).anchors(), read(&wider, Measure::Bid).anchors());
+        assert_ne!(read(&quoted, Measure::Ask).anchors(), read(&wider, Measure::Ask).anchors());
+        // An unbounded read's anchor is stated in the read's own scale, and in price it is the
+        // side itself whatever that scale is: the ask moving rescales a bid read's term, and
+        // moves its anchor not at all.
+        for observation in [&quoted, &wider] {
+            let bid = read(observation, Measure::BidGiven { fraction: 1. });
+            let [Some(term), None] = bid.anchor_terms().expect("terms") else {
+                panic!("a bid read has one anchor");
+            };
+            assert!((term * bid.scale().expect("scale") - 0.40).abs() < 1e-6);
+        }
+        // A bounded settlement takes each side as the log-odds of its share of the award.
+        let [Some(bid), Some(ask)] = read(&quoted, Measure::Settlement)
+            .anchor_terms()
+            .expect("terms")
+        else {
+            panic!("a two-sided quote anchors a settlement on both sides");
+        };
+        assert!((bid - (0.40f32 / 0.60).ln()).abs() < 1e-6);
+        assert!((ask - (0.46f32 / 0.54).ln()).abs() < 1e-6);
+        // One side stated is one anchor, and no quote is no anchor: nothing stands in for it.
+        let one_sided = observation(None, Some(0.46), Some(1.));
+        assert_eq!(read(&one_sided, Measure::Settlement).anchors(), [None, Some(0.46)]);
+        assert_eq!(read(&one_sided, Measure::Bid).anchors(), [None, None]);
+        assert_eq!(read(&one_sided, Measure::Bid).anchor_terms(), Ok([None, None]));
+    }
 }

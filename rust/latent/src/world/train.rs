@@ -286,8 +286,6 @@ impl Trainer {
                         if !(0.0..=full).contains(&y) {
                             return Err("fix outside registered support".into());
                         }
-                    } else if let Some(base) = query.center() {
-                        y -= base;
                     }
                     y /= query.scale()?;
                     if !y.is_finite() {

@@ -346,12 +346,17 @@ impl Run {
                 .map(|s| json!([scoped_key(s.version.source.id()), s.version.digest.bytes()]))
                 .collect();
             let order=query.action.as_ref().map(|a|json!({"buy":a.side==exact::schema::Side::Buy,"limit":intake::order_wire::format_ratio(&a.price),"quantity":intake::order_wire::format_ratio(&a.quantity),"arrival_ns":a.arrival_ns,"immediate":a.immediate,"post_only":a.post_only,"basis":format!("{:?}",a.basis)}));
-            let conditional = if let Measure::ConditionalMid { fraction } = query.measure {
-                Some(fraction)
-            } else {
-                None
+            let conditional = match query.measure {
+                Measure::BidGiven { fraction } | Measure::AskGiven { fraction } => Some(fraction),
+                Measure::Bid
+                | Measure::Ask
+                | Measure::Print
+                | Measure::Settlement
+                | Measure::Fill
+                | Measure::Entry
+                | Measure::Exit => None,
             };
-            let body = json!({"mean":p.mean,"deviation":p.deviation,"df":p.df,"fill":p.fill,"market":query.center(),"table":table,"horizon_ns":query.horizon_ns,"action":order,"action_id":id,"conditional_fraction":conditional});
+            let body = json!({"mean":p.mean,"deviation":p.deviation,"df":p.df,"fill":p.fill,"market":query.anchors(),"table":table,"horizon_ns":query.horizon_ns,"action":order,"action_id":id,"conditional_fraction":conditional});
             // This is a spool, never a receipt. Only a sequencer acknowledgment
             // can turn it into a prospective live read.
             let row = json!({"scope":[o.listing],"kind":label(query),"evidence":o.cut,"book":o.book_seq,"trained_through":self.report.trained_through,"weights_sha256":self.report.checkpoint_sha256,"lineage":lineage,"missing_sources":o.missing_sources,"body":body});

@@ -31,8 +31,10 @@ pub struct Score {
     df_min: Option<f64>,
     df_max: Option<f64>,
     heavy_tail_count: u64,
-    market: Pair,
-    bounded_mean: Pair,
+    /// The model beside each side of the quote the read is anchored on, on identical
+    /// populations: the read's own side first, and a settlement's ask second.
+    market: [Pair; 2],
+    bounded_mean: [Pair; 2],
     bounded_n: u64,
     bounded_sum_squared_error: f64,
     bounded_log_score: f64,
@@ -107,7 +109,8 @@ pub fn label(q: &Query) -> String {
         Measure::Fill => "fill",
         Measure::Entry => "entry",
         Measure::Exit => "exit",
-        Measure::ConditionalMid { .. } => "conditional_mid",
+        Measure::BidGiven { .. } => "conditional_bid",
+        Measure::AskGiven { .. } => "conditional_ask",
     };
     let mut name = format!("{}:{kind}:{}", q.observation.origin, q.horizon_ns);
     if let Some(a) = &q.action {
@@ -133,7 +136,10 @@ impl Report {
         s.observed += 1;
         s.sum_absolute_error += err.abs();
         s.sum_squared_error += err * err;
-        s.market.add(target, mean, q.center());
+        let anchors = q.anchors();
+        for (pair, anchor) in s.market.iter_mut().zip(anchors) {
+            pair.add(target, mean, anchor);
+        }
         if let Some(full) = q.bounded() {
             let p = (mean / f64::from(full)).clamp(f64::EPSILON, 1. - f64::EPSILON);
             let normalized = target / f64::from(full);
@@ -143,8 +149,9 @@ impl Report {
             s.bounded_n += 1;
             s.bounded_sum_squared_error += (normalized - p).powi(2);
             s.bounded_log_score -= normalized * p.ln() + (1. - normalized) * (1. - p).ln();
-            s.bounded_mean
-                .add(normalized, p, q.center().map(|c| c / full));
+            for (pair, anchor) in s.bounded_mean.iter_mut().zip(anchors) {
+                pair.add(normalized, p, anchor.map(|c| c / full));
+            }
         }
         s.table.add(target, mean, table);
         if let Some(probs) = p.fill {

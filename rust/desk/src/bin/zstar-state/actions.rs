@@ -97,8 +97,10 @@ impl Run {
                             Measure::Fill,
                             Measure::Bid,
                             Measure::Ask,
-                            Measure::ConditionalMid { fraction: 0. },
-                            Measure::ConditionalMid { fraction: 1. },
+                            Measure::BidGiven { fraction: 0. },
+                            Measure::BidGiven { fraction: 1. },
+                            Measure::AskGiven { fraction: 0. },
+                            Measure::AskGiven { fraction: 1. },
                             Measure::Entry,
                             Measure::Exit,
                         ] {
@@ -160,7 +162,7 @@ impl Run {
                 if case.action.horizons.binary_search(&h).is_err() {
                     return Err("non-registered delay on scheduled observation".into());
                 }
-                let debit = case.pending(h, Measure::Entry, 5);
+                let debit = case.pending(h, Measure::Entry, 7);
                 let p = case.pending(h, Measure::Fill, 0);
                 let fraction = if filled.is_zero() {
                     0.
@@ -195,19 +197,18 @@ impl Run {
                 let b = case.pending(h, Measure::Bid, 1);
                 let a = case.pending(h, Measure::Ask, 2);
                 let conditional = case.fraction.map(|fraction| {
-                    let mut p = case.pending(
-                        h,
-                        Measure::ConditionalMid { fraction },
-                        if fraction == 0. { 3 } else { 4 },
-                    );
+                    let slots = if fraction == 0. { [3, 5] } else { [4, 6] };
+                    let mut given_bid = case.pending(h, Measure::BidGiven { fraction }, slots[0]);
+                    let mut given_ask = case.pending(h, Measure::AskGiven { fraction }, slots[1]);
                     // The response at an intermediate realized fraction was not separately
                     // published. It can supervise training but is not a prospective score.
                     if fraction > 0. && fraction < 1. {
-                        p.estimate = None;
+                        given_bid.estimate = None;
+                        given_ask.estimate = None;
                     }
-                    p
+                    [given_bid, given_ask]
                 });
-                let closure = case.pending(h, Measure::Exit, 6);
+                let closure = case.pending(h, Measure::Exit, 8);
                 if case.action.horizons.last() == Some(&h) {
                     self.active.remove(&row.action);
                 }
@@ -220,16 +221,18 @@ impl Run {
                 let ask = ask.as_ref().map(value).transpose()?;
                 self.reveal(b, seq, bid)?;
                 self.reveal(a, seq, ask)?;
-                if let Some(p) = conditional {
-                    if p.estimate.is_none()
+                // Each side of the quote after the fill is its own label, as observed.
+                if let Some([given_bid, given_ask]) = conditional {
+                    if given_bid.estimate.is_none()
                         && self
                             .report
                             .trained_through
-                            .is_some_and(|c| p.query.observation.cut > c)
+                            .is_some_and(|c| given_bid.query.observation.cut > c)
                     {
                         self.report.conditional_partial += 1;
                     } else {
-                        self.reveal(p, seq, bid.zip(ask).map(|(b, a)| b * 0.5 + a * 0.5))?;
+                        self.reveal(given_bid, seq, bid)?;
+                        self.reveal(given_ask, seq, ask)?;
                     }
                 }
             }

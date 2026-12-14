@@ -176,7 +176,7 @@ impl World {
             intervention: linear(F, width, d),
             query: linear(QUERY, width, d),
             combine: linear(2 * width, width, d),
-            output: linear(width, 8, d),
+            output: linear(width, 9, d),
             award: linear(8, width, d),
             term: linear(4, width, d),
             member: linear(width * 2, width, d),
@@ -361,20 +361,37 @@ impl World {
         let y = self
             .output
             .forward(gelu(self.combine.forward(Tensor::cat(vec![z, act], 1))));
-        // Endpoint quotes are not logical certainties. The market enters as an
-        // offset on the log-odds scale. Missing quotes have no offset.
-        let mut prior = Vec::with_capacity(qs.len());
+        // The market enters each read as an offset on the read's own terms: its own side of the
+        // quote, and for a settlement both sides, each as stated. How much of each side a
+        // settlement takes is the model's (column 8), never a typed half. Where one side is
+        // absent the other is taken whole, and a read with no quote has no offset.
+        let n = qs.len();
+        let mut first = Vec::with_capacity(n);
+        let mut second = Vec::with_capacity(n);
+        let mut both = Vec::with_capacity(n);
+        let mut sole = Vec::with_capacity(n);
+        let mut on_odds = Vec::with_capacity(n);
         for query in qs {
-            prior.push(match query.base_fraction()? {
-                Some(x) => {
-                    let p = x.clamp(f32::EPSILON, 1. - f32::EPSILON);
-                    (p / (1. - p)).ln()
-                }
-                None => 0.,
-            });
+            let (a, b, two, one) = match query.anchor_terms()? {
+                [Some(a), Some(b)] => (a, b, 1., 0.),
+                [Some(a), None] | [None, Some(a)] => (a, 0., 0., 1.),
+                [None, None] => (0., 0., 0., 0.),
+            };
+            first.push(a);
+            second.push(b);
+            both.push(two);
+            sole.push(one);
+            on_odds.push(f32::from(query.bounded().is_some()));
         }
-        let odds = y.clone().narrow(1, 6, 1)
-            + Tensor::<2>::from_data(TensorData::new(prior, [qs.len(), 1]), &d);
+        let column = |x: Vec<f32>| Tensor::<2>::from_data(TensorData::new(x, [n, 1]), &d);
+        let (first, on_odds) = (column(first), column(on_odds));
+        let share = sigmoid(y.clone().narrow(1, 8, 1));
+        let anchor = (share.clone() * first.clone()
+            + share.neg().add_scalar(1.) * column(second))
+            * column(both)
+            + first * column(sole);
+        let odds = y.clone().narrow(1, 6, 1) + anchor.clone() * on_odds.clone();
+        let location = y.clone().narrow(1, 0, 1) + anchor * on_odds.neg().add_scalar(1.);
         let measure_idx: Vec<i64> = qs.iter().map(|q| index_of(q.measure.index())).collect();
         let base_df = self
             .tail_df
@@ -386,11 +403,11 @@ impl World {
             .reshape([qs.len(), 1]);
         // Positive learned Student-t degrees of freedom over (0, inf) with no variance floor.
         let nu = softplus(base_df + y.clone().narrow(1, 7, 1)).add_scalar(f32::EPSILON);
-        // Columns: [0] standardized residual, [1] log Student-t scale, [2..5] fill logits,
+        // Columns: [0] standardized location, [1] log Student-t scale, [2..5] fill logits,
         // [5] partial-fill mean fraction, [6] bounded settlement log-odds, [7] learned df (>0).
         Ok(Tensor::cat(
             vec![
-                y.clone().narrow(1, 0, 1),
+                location,
                 // Smooth positive scale. Numerical precision is not an economic floor.
                 softplus(y.clone().narrow(1, 1, 1))
                     .add_scalar(f32::EPSILON)
@@ -460,9 +477,6 @@ impl World {
                 } else {
                     let scale = q.scale()?;
                     let mut mean = x[0] * scale;
-                    if let Some(c) = q.center() {
-                        mean += c;
-                    }
                     let (deviation, df) = if let Some(full) = q.bounded() {
                         let prob = if x[6] >= 0. {
                             1. / (1. + (-x[6]).exp())

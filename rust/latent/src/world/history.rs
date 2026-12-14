@@ -139,9 +139,6 @@ pub struct Observation {
 // classified(measured_machine): fixed book-touch feature vector width (36 slots in History::observe)
 pub(super) const TOUCH: usize = 36;
 impl Observation {
-    pub fn midpoint(&self) -> Option<f32> {
-        Some(self.bid? * 0.5 + self.ask? * 0.5)
-    }
     /// Positive quotation/award scale of this observation strictly from compiled settlement
     /// terms or observed wire quotes/prints, never a fabricated constant or name spelling.
     pub fn scale(&self) -> Option<f32> {
@@ -477,9 +474,10 @@ impl History {
             }
             if let (Some(b), Some(a)) = (bid, ask) {
                 touch[34] = 1.;
-                let mid = (b + a) * 0.5;
-                if mid.abs() > 0. {
-                    touch[35] = (a - b) / mid.abs();
+                // The spread on the quote's own scale, the larger side.
+                let widest = b.abs().max(a.abs());
+                if widest > 0. {
+                    touch[35] = (a - b) / widest;
                 }
             }
             let live_quote = match (bid, ask) {

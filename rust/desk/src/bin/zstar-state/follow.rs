@@ -536,7 +536,7 @@ impl FollowState {
                     "deviation": p.deviation,
                     "df": p.df,
                     "fill": p.fill,
-                    "market": q.center(),
+                    "market": q.anchors(),
                     "horizon_ns": q.horizon_ns,
                 });
                 let row = json!({

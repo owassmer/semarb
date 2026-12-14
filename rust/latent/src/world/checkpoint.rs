@@ -8,7 +8,7 @@ use std::{
     io::{Read, Write},
     path::Path,
 };
-const HEADER: &[u8] = b"semarb world 3\n";
+const HEADER: &[u8] = b"semarb world 4\n";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Lineage {
     pub architecture: super::Architecture,
