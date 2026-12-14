@@ -13,7 +13,7 @@ mod law;
 mod position_law;
 mod pool;
 pub use claims::{Claim, Claims};
-pub use law::{CashFigure, CashLaw};
+pub use law::{CashFigure, CashLaw, CheckedPosting};
 pub use position_law::{PositionFigure, PositionLaw};
 pub use pool::{PoolCause, Unexplained};
 mod recovery;
@@ -23,10 +23,8 @@ use recovery::Held;
 
 use exact::certificate::{check_cancel_relief, RejectReason, Verdict};
 use exact::conservation::{
-    check_posting_term,
-    check_posting_uniqueness, conservation_admits, releasable_after_reconciliation, sum_postings,
-    Occurrence, PostingKey, PostingTerm,
-    TermPosting,
+    check_posting_term, conservation_admits, releasable_after_reconciliation, sum_postings,
+    Occurrence, PostingTerm, TermPosting,
 };
 use exact::cumulative::{cumulative, Cumulative};
 use exact::funding::{established_or_lower, funded, less_debits, Funded, FundingInvalid};
@@ -3025,6 +3023,42 @@ impl View {
         (params, records, obligations)
     }
 
+    /// Every agreement key visited by [`Self::inherit`] starting from `agreement`: the agreement
+    /// itself plus every transitive parent agreement currently linked in `self.listings` or
+    /// `self.agreements`. Used by [`CashLaw`] to invalidate only the post-opening postings whose
+    /// listing or ancestor terms changed.
+    pub(super) fn agreement_lineage_keys(&self, agreement: &Agreement) -> Vec<Key> {
+        let root = scoped_key(agreement.id());
+        let mut visited: Vec<Key> = vec![root.clone()];
+        let mut queue: VecDeque<Key> = VecDeque::new();
+        queue.push_back(root);
+        while let Some(pk) = queue.pop_front() {
+            if let Some(entry) = self.agreements.get(&pk) {
+                for p in &entry.params {
+                    if let stored::Value::Agreement(parent) = &p.value {
+                        let next = self.names.key(*parent);
+                        if !visited.iter().any(|k| k == &next) {
+                            visited.push(next.clone());
+                            queue.push_back(next);
+                        }
+                    }
+                }
+            }
+            if let Some(listing) = self.listings.get(&pk) {
+                for p in &listing.params {
+                    if let stored::Value::Agreement(parent) = &p.value {
+                        let next = self.names.key(*parent);
+                        if !visited.iter().any(|k| k == &next) {
+                            visited.push(next.clone());
+                            queue.push_back(next);
+                        }
+                    }
+                }
+            }
+        }
+        visited
+    }
+
     /// The declared params of `agreement`, an agreement that is not a listing (a series, an
     /// event, a collection): its own terms, then its stated parents', resolved as a listing's are.
     /// None when the view holds no terms stated on it.
@@ -4813,8 +4847,15 @@ impl View {
             Statement,
             Posting(&'a str),
             Link(&'a str),
+            SeparateCommission { trade: &'a str, posting: &'a str },
+            Occurrence(u64),
+            PostingTerm(u64),
+            SettlementClaim,
+            Fill { trade: &'a str, order: &'a str },
             Order(&'a str),
             Submissions,
+            Agreement { key: Key, code: Option<&'a [u8]> },
+            Terms,
             Rest,
         }
         let ledger_key = |origin: &String, account: &String, asset: &Asset| {
@@ -4859,10 +4900,35 @@ impl View {
                     Brought::Link(&inputs.posting_id),
                 ),
                 AccountFact::PostingCause { posting_id, .. }
-                | AccountFact::ExecutionPosting { posting_id, .. }
-                | AccountFact::SeparateCommission { posting_id, .. } => (
+                | AccountFact::ExecutionPosting { posting_id, .. } => (
                     vec![ledger_key(origin, account, asset)],
                     Brought::Link(posting_id),
+                ),
+                AccountFact::SeparateCommission {
+                    trade_id,
+                    posting_id,
+                } => (
+                    vec![ledger_key(origin, account, asset)],
+                    Brought::SeparateCommission {
+                        trade: trade_id,
+                        posting: posting_id,
+                    },
+                ),
+                AccountFact::Occurrence { occurrence } => (
+                    vec![ledger_key(origin, account, asset)],
+                    Brought::Occurrence(occurrence.id),
+                ),
+                AccountFact::OccurrenceSource { occurrence_id, .. } => (
+                    vec![ledger_key(origin, account, asset)],
+                    Brought::Occurrence(*occurrence_id),
+                ),
+                AccountFact::PostingTerm { term, .. } => (
+                    vec![ledger_key(origin, account, asset)],
+                    Brought::PostingTerm(term.id),
+                ),
+                AccountFact::SettlementClaim(_) => (
+                    vec![ledger_key(origin, account, asset)],
+                    Brought::SettlementClaim,
                 ),
                 AccountFact::HeldOrder { .. } => (
                     self.accounts
@@ -4877,12 +4943,8 @@ impl View {
                 | AccountFact::WalletLeg { .. }
                 | AccountFact::AttestationSource { .. }
                 | AccountFact::OrderAddress { .. }
-                | AccountFact::OccurrenceSource { .. }
-                | AccountFact::Occurrence { .. }
-                | AccountFact::PostingTerm { .. }
                 | AccountFact::OrderCancellation { .. }
-                | AccountFact::OrderPostingClosure { .. }
-                | AccountFact::SettlementClaim(_) => {
+                | AccountFact::OrderPostingClosure { .. } => {
                     (vec![ledger_key(origin, account, asset)], Brought::Rest)
                 }
             },
@@ -4906,16 +4968,105 @@ impl View {
                     .collect(),
                 Brought::Submissions,
             ),
+            Event::Fill {
+                origin,
+                account,
+                asset,
+                trade_id,
+                order_id,
+                ..
+            } => (
+                vec![ledger_key(origin, account, asset)],
+                Brought::Fill {
+                    trade: trade_id,
+                    order: order_id,
+                },
+            ),
+            Event::AccountSourceServed {
+                origin, account, ..
+            }
+            | Event::AccountTerms {
+                origin, account, ..
+            }
+            | Event::AccountLifecycle {
+                origin, account, ..
+            } => {
+                let matching: Vec<AccountKey> = self
+                    .accounts
+                    .iter()
+                    .filter(|((o, a, _), ledger)| {
+                        o == origin && a == account && !ledger.law.after.is_empty()
+                    })
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                if matching.is_empty() {
+                    return;
+                }
+                (matching, Brought::Terms)
+            }
+            Event::VenueTermDeclared(rec) => {
+                let matching: Vec<AccountKey> = self
+                    .accounts
+                    .iter()
+                    .filter(|((o, _, _), ledger)| {
+                        *o == rec.origin && !ledger.law.after.is_empty()
+                    })
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                if matching.is_empty() {
+                    return;
+                }
+                (matching, Brought::Terms)
+            }
+            Event::SourceServed { .. } => {
+                let matching: Vec<AccountKey> = self
+                    .accounts
+                    .iter()
+                    .filter(|(_, ledger)| !ledger.law.after.is_empty())
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                if matching.is_empty() {
+                    return;
+                }
+                (matching, Brought::Terms)
+            }
+            Event::ListingDeclared { listing, .. } => {
+                let key = scoped_key(listing.id());
+                let code = listing.id().code();
+                let matching: Vec<AccountKey> = self
+                    .accounts
+                    .iter()
+                    .filter(|(_, ledger)| {
+                        !ledger.law.after.is_empty()
+                            && (ledger.law.by_agreement.contains_key(&key)
+                                || ledger.law.by_code.contains_key(code))
+                    })
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                if matching.is_empty() {
+                    return;
+                }
+                (matching, Brought::Agreement { key, code: Some(code) })
+            }
+            Event::AgreementTerms { agreement, .. } => {
+                let key = scoped_key(agreement.id());
+                let matching: Vec<AccountKey> = self
+                    .accounts
+                    .iter()
+                    .filter(|(_, ledger)| {
+                        !ledger.law.after.is_empty() && ledger.law.by_agreement.contains_key(&key)
+                    })
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                if matching.is_empty() {
+                    return;
+                }
+                (matching, Brought::Agreement { key, code: None })
+            }
             Event::PositionAttested {
                 origin, account, ..
             }
             | Event::PositionEvidence {
-                origin, account, ..
-            }
-            | Event::AccountSourceServed {
-                origin, account, ..
-            }
-            | Event::Fill {
                 origin, account, ..
             } => (
                 self.accounts
@@ -4928,13 +5079,8 @@ impl View {
             Event::ClockReading { .. } | Event::WordStated { .. } => {
                 (self.accounts.keys().cloned().collect(), Brought::Rest)
             }
-            // No record of an account's cash.
-            Event::ListingDeclared { .. }
-            | Event::AgreementTerms { .. }
-            | Event::AccountTerms { .. }
-            | Event::AccountLifecycle { .. }
-            | Event::VenueTermDeclared(_)
-            | Event::BookSnapshot { .. }
+            // No record of an account's cash or posting terms.
+            Event::BookSnapshot { .. }
             | Event::BookUpdates { .. }
             | Event::TradePrint { .. }
             | Event::RfqSignal { .. }
@@ -4943,7 +5089,6 @@ impl View {
             | Event::StreamTick { .. }
             | Event::OfficialRelease { .. }
             | Event::LifecycleSignal { .. }
-            | Event::SourceServed { .. }
             | Event::SourceUnavailable { .. }
             | Event::Maintenance { .. }
             | Event::OrderDispatched { .. }
@@ -4961,25 +5106,74 @@ impl View {
                 continue;
             };
             let (custody, clock) = self.law_basis(&ledger.origin);
+            let conflicts_unchanged = law.has_conflicts == !ledger.conflicts.is_empty();
             let stepped = !law.stale
+                && conflicts_unchanged
                 && law.custody == custody
-                && if !reconciled.is_empty() {
-                    reconciled
-                        .iter()
-                        .filter(|(_, is_new)| *is_new)
-                        .all(|(id, _)| law.posting_received(self, ledger, id, clock))
-                        && reconciled
+                && {
+                    let base = if !reconciled.is_empty() {
+                        let ok = reconciled
                             .iter()
-                            .all(|(id, _)| law.posting_linked(self, ledger, id, clock))
-                } else {
-                    match brought {
-                        Brought::Statement => law.statement_received(ledger, cut),
-                        Brought::Posting(id) => law.posting_received(self, ledger, id, clock),
-                        Brought::Link(id) => law.posting_linked(self, ledger, id, clock),
-                        Brought::Order(order) => law.order_stated(self, ledger, order),
-                        Brought::Submissions => law.submissions_changed(self, ledger),
-                        Brought::Rest => true,
-                    }
+                            .filter(|(_, is_new)| *is_new)
+                            .all(|(id, _)| law.posting_received(self, ledger, id, clock))
+                            && reconciled
+                                .iter()
+                                .all(|(id, _)| law.posting_linked(self, ledger, id, clock));
+                        if ok {
+                            law.refresh_unapplied_claims(ledger);
+                            if let Brought::Fill { trade, order } = &brought {
+                                law.refresh_trade(self, ledger, trade);
+                                law.refresh_order(self, ledger, order);
+                            }
+                        }
+                        ok
+                    } else {
+                        match &brought {
+                            Brought::Statement => law.statement_received(ledger, cut),
+                            Brought::Posting(id) => law.posting_received(self, ledger, id, clock),
+                            Brought::Link(id) => law.posting_linked(self, ledger, id, clock),
+                            Brought::SeparateCommission { trade, posting } => {
+                                let ok = law.posting_linked(self, ledger, posting, clock);
+                                if ok {
+                                    law.refresh_trade(self, ledger, trade);
+                                }
+                                ok
+                            }
+                            Brought::Occurrence(occ) => {
+                                law.seen = law::Seen::of(ledger);
+                                law.refresh_occurrence(self, ledger, *occ);
+                                true
+                            }
+                            Brought::PostingTerm(term_id) => {
+                                law.seen = law::Seen::of(ledger);
+                                law.refresh_term(self, ledger, *term_id);
+                                true
+                            }
+                            Brought::SettlementClaim => {
+                                law.seen = law::Seen::of(ledger);
+                                law.refresh_unapplied_claims(ledger);
+                                true
+                            }
+                            Brought::Fill { trade, order } => {
+                                law.seen = law::Seen::of(ledger);
+                                law.refresh_trade(self, ledger, trade);
+                                law.refresh_order(self, ledger, order);
+                                true
+                            }
+                            Brought::Order(order) => law.order_stated(self, ledger, order),
+                            Brought::Submissions => law.submissions_changed(self, ledger),
+                            Brought::Agreement { key, code } => {
+                                law.refresh_agreement(self, ledger, key, *code);
+                                true
+                            }
+                            Brought::Terms => {
+                                law.refresh_all_terms(self, ledger);
+                                true
+                            }
+                            Brought::Rest => true,
+                        }
+                    };
+                    base
                 }
                 && law.current(ledger, custody, clock);
             if !stepped {
@@ -5138,7 +5332,6 @@ impl View {
         let law = self.cash_law(ledger);
         let (_, clock) = self.law_basis(&ledger.origin);
         law.verdict(ledger, clock)?;
-        let own = &law.own;
         let Some(opening) = law.opening else {
             return Err(Box::new((
                 Verdict::Rejected {
@@ -5160,76 +5353,9 @@ impl View {
             )));
         }
         // What the law checks is the account's change since its opening: every posting after
-        // it, each by the term that governs it. Nothing before the opening is a condition.
-        let after = law.after(ledger);
-        let mut applications = Vec::new();
-        for (id, posting) in &after {
-            if let Some(evidence) = ledger.posting_terms.get(*id) {
-                applications.push(PostingKey {
-                    occurrence_id: evidence.occurrence_id,
-                    term_id: evidence.term_id,
-                });
-            }
-            if ledger.order_fee_inputs.contains_key(*id) && own.contains(*id) {
-                match self.desk_fee_key(ledger, id) {
-                    Ok(key) => applications.push(key),
-                    Err(reason) => {
-                        return Err(Box::new((
-                            Verdict::Rejected { reason },
-                            PoolCause::Posting {
-                                id: (*id).clone(),
-                                amount: posting.amount.clone(),
-                            },
-                        )))
-                    }
-                }
-            }
-        }
-        match check_posting_uniqueness(&applications) {
-            Verdict::Established { .. } => {}
-            Verdict::Rejected { reason } => {
-                return Err(Box::new((Verdict::Rejected { reason }, PoolCause::DuplicateApplication)))
-            }
-            Verdict::Refuted {
-                kind,
-                loc,
-                violation,
-            } => {
-                return Err(Box::new((
-                    Verdict::Refuted {
-                        kind,
-                        loc,
-                        violation,
-                    },
-                    PoolCause::DuplicateApplication,
-                )))
-            }
-        }
-        for (id, posting) in &after {
-            let check = self.check_recorded_posting(ledger, id, &posting.amount);
-            if !conservation_admits(&check) {
-                return Err(Box::new((
-                    check,
-                    PoolCause::Posting {
-                        id: (*id).clone(),
-                        amount: posting.amount.clone(),
-                    },
-                )));
-            }
-        }
-        if ledger
-            .settlement_claims
-            .values()
-            .any(|claim| claim.applied_cash.is_none() && claim.received_cut > opening)
-        {
-            return Err(Box::new((
-                Verdict::Rejected {
-                    reason: RejectReason::PostingTermMissing,
-                },
-                PoolCause::SettlementUnapplied,
-            )));
-        }
-        Ok(())
+        // it, each by the term that governs it, and every post-opening settlement claim applied.
+        // Read in O(1) from the stepped state kept on `CashLaw` (`terms_verdict`).
+        law.terms_verdict(self, ledger)
     }
 
     fn check_recorded_posting(&self, ledger: &AccountLedger, id: &str, amount: &Q) -> Verdict<Q> {
@@ -8525,7 +8651,7 @@ crate::encoding::record!(PositionLedger { listing, postings, received, attestati
 crate::encoding::record!(AccountPositions { positions, inventory, inventory_cut, snapshots, latest_posting_cut, last_quantity_change, execution_span, conflicts, posting_terms, occurrences, occurrence_sources, posting_inputs, evidence_cut, published_posting_terms, postings_held, attestations_held, law });
 crate::encoding::record!(PostingEvidence { occurrence_id, term_id, order_id });
 crate::encoding::record!(AccountLedger { origin, account, asset, postings, fills, orders, order_cancellations, attested_total_cash, last_total_change, attested_available, attested_hold, attested_net_liquidation, attested_cut, attested_stamp, available_cut, available_stamp, hold_cut, hold_stamp, net_liquidation_cut, net_liquidation_stamp, attestation_sources, cash_attestations, conflicts, posting_terms, occurrences, occurrence_sources, posting_inputs, evidence_cut, published_posting_terms, settlement_claims, order_fee_inputs, execution_postings, separate_commissions, physical_fills, wallet_legs, recourse, law, claims });
-crate::encoding::record!(CashLaw { seen, stale, custody, clock, clock_read, orders, own, received, first, opening, after, through, explained, stopped, last, figure, never, derived });
+crate::encoding::record!(CashLaw { seen, stale, has_conflicts, custody, clock, clock_read, orders, own, received, first, opening, after, through, explained, stopped, last, figure, never, checked, key_counts, duplicate_keys, key_failures, term_failures, by_order, by_trade, by_occurrence, by_term, by_agreement, by_code, unapplied_claims, derived });
 crate::encoding::record!(ClockBound { custody_wall_ns, bound_ns });
 crate::encoding::record!(SourceRevision { version, version_tag, published_at, effective_at, observed_at, observed_cut, record, supersedes, content_type, body, body_len, body_stored });
 crate::encoding::record!(NormativeConflict { source, competing, detected_cut });

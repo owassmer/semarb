@@ -720,3 +720,139 @@ fn positions_open_at_the_first_inventory_after_custody_and_each_later_one_is_exp
     inventory(&mut view, 5, "4");
     assert!(pending(&view.check_account_positions("control", "account")));
 }
+
+/// Post-opening posting terms, occurrence sources, and application-key uniqueness step
+/// incrementally inside `CashLaw` without re-deriving over the whole ledger, and a duplicate
+/// `(occurrence_id, term_id)` is refused immediately in `O(1)` while matching full derivation
+/// after every event.
+#[test]
+fn post_opening_terms_and_uniqueness_step_incrementally_without_re_deriving() {
+    let mut view = admitted_account();
+    let doc = source();
+    let doc_ver = doc.version().clone();
+    view.apply(2, stamp(), &doc.into_event());
+    let term = PostingTerm {
+        id: 700,
+        input_count: 1,
+        expression: ScalarExpr::Input { name: 0 },
+    };
+    fact_at(
+        &mut view,
+        3,
+        AccountFact::PostingTerm {
+            term: term.clone(),
+            source: doc_ver,
+        },
+    );
+    measured_clock(&mut view, 4, T0);
+    let derived_before = view
+        .account("control", "account", &usd())
+        .expect("ledger")
+        .law
+        .derived;
+
+    let mut running = q("10");
+    let mut cut = 10u64;
+    for i in 1u64..=25 {
+        let pid = format!("post-{i}");
+        let delta = q("1");
+        running = running.add(&delta);
+        // Posting arrives BEFORE its cause & occurrence (initially term_failed = true).
+        view.apply(
+            cut,
+            stamp(),
+            &Event::CashPosting {
+                origin: "control".to_owned(),
+                account: "account".to_owned(),
+                asset: usd(),
+                posting_id: pid.clone(),
+                amount: delta.clone(),
+                kind: "credit".to_owned(),
+                effective_at: Some(view::terms::utc_from_wall_ns(T0 + SECOND * i)),
+                order: None,
+            },
+        );
+        balance_at(&mut view, cut + 1, running.clone());
+        assert!(view.check_laws().is_ok());
+        assert!(matches!(
+            view.check_pool_conservation("control", "account", &usd()),
+            Verdict::Rejected {
+                reason: RejectReason::PostingTermMissing
+            }
+        ));
+        // Now PostingCause arrives, followed by Occurrence + OccurrenceSource: transitions to
+        // Established via stepped refresh with zero CashLaw re-derivations.
+        fact_at(
+            &mut view,
+            cut + 2,
+            AccountFact::PostingCause {
+                posting_id: pid,
+                occurrence_id: 1_000 + i,
+                term_id: term.id,
+                order_id: None,
+            },
+        );
+        assert!(view.check_laws().is_ok());
+        fact_at(
+            &mut view,
+            cut + 3,
+            AccountFact::Occurrence {
+                occurrence: Occurrence {
+                    id: 1_000 + i,
+                    inputs: vec![delta],
+                },
+            },
+        );
+        assert!(view.check_laws().is_ok());
+        assert!(matches!(
+            view.check_pool_conservation("control", "account", &usd()),
+            Verdict::Established { .. }
+        ));
+        cut += 10;
+    }
+    let derived_after = view
+        .account("control", "account", &usd())
+        .expect("ledger")
+        .law
+        .derived;
+    assert_eq!(
+        derived_after, derived_before,
+        "25 post-opening postings + causes + occurrences must step with zero full derivations"
+    );
+
+    // Adversarial: a second distinct posting reusing `(occurrence_id=1001, term_id=700)` trips
+    // `DuplicatePosting` immediately in O(1) and matches `CashLaw::derive`.
+    running = running.add(&q("1"));
+    view.apply(
+        cut,
+        stamp(),
+        &Event::CashPosting {
+            origin: "control".to_owned(),
+            account: "account".to_owned(),
+            asset: usd(),
+            posting_id: "dup-post".to_owned(),
+            amount: q("1"),
+            kind: "credit".to_owned(),
+            effective_at: Some(view::terms::utc_from_wall_ns(T0 + SECOND * 30)),
+            order: None,
+        },
+    );
+    balance_at(&mut view, cut + 1, running);
+    fact_at(
+        &mut view,
+        cut + 2,
+        AccountFact::PostingCause {
+            posting_id: "dup-post".to_owned(),
+            occurrence_id: 1_001,
+            term_id: term.id,
+            order_id: None,
+        },
+    );
+    assert!(view.check_laws().is_ok());
+    assert!(matches!(
+        view.check_pool_conservation("control", "account", &usd()),
+        Verdict::Rejected {
+            reason: RejectReason::DuplicatePosting
+        }
+    ));
+}

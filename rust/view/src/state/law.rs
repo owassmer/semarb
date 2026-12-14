@@ -20,7 +20,7 @@ use exact::conservation::{
 use exact::num::Q;
 
 use super::{
-    place_bounded, AccountLedger, ClockBound, ClockBounds, Placement, PoolCause, Stated,
+    place_bounded, AccountLedger, ClockBound, ClockBounds, Key, Placement, PoolCause, Stated,
     Unexplained, View,
 };
 
@@ -34,10 +34,15 @@ pub struct Seen {
     pub posting_inputs: usize,
     pub posting_terms: usize,
     pub execution_postings: usize,
+    pub occurrences: usize,
+    pub published_posting_terms: usize,
+    pub settlement_claims: usize,
+    pub separate_commissions: usize,
+    pub fills: usize,
 }
 
 impl Seen {
-    fn of(ledger: &AccountLedger) -> Self {
+    pub(super) fn of(ledger: &AccountLedger) -> Self {
         Self {
             postings: ledger.postings.len(),
             statements: ledger.cash_attestations.len(),
@@ -45,8 +50,31 @@ impl Seen {
             posting_inputs: ledger.posting_inputs.len(),
             posting_terms: ledger.posting_terms.len(),
             execution_postings: ledger.execution_postings.len(),
+            occurrences: ledger.occurrences.len(),
+            published_posting_terms: ledger.published_posting_terms.len(),
+            settlement_claims: ledger.settlement_claims.len(),
+            separate_commissions: ledger.separate_commissions.len(),
+            fills: ledger.fills.len(),
         }
     }
+}
+
+/// Stepped per-posting term and uniqueness check state for one posting in [`CashLaw::after`].
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct CheckedPosting {
+    /// Uniqueness keys `(occurrence_id, term_id)` contributed by this posting (0, 1, or 2).
+    pub keys: Vec<(u64, u64)>,
+    /// True if `desk_fee_key` returned `Err` for this desk-submitted fee posting.
+    pub key_failed: bool,
+    /// True if `check_recorded_posting` was not admitted (`!conservation_admits`).
+    pub term_failed: bool,
+    /// Reverse-index dependencies for $O(1)$ incremental refresh on arriving records.
+    pub order_id: Option<String>,
+    pub trade_id: Option<String>,
+    pub occurrence_ids: Vec<u64>,
+    pub term_id: Option<u64>,
+    pub agreements: Vec<Key>,
+    pub code: Option<Vec<u8>>,
 }
 
 /// The law's state for one cash ledger.
@@ -55,6 +83,8 @@ pub struct CashLaw {
     pub(super) seen: Seen,
     /// A record the state read was restated or withdrawn: nothing below is read until derived.
     pub(super) stale: bool,
+    /// Whether `ledger.conflicts` was non-empty when the state last checked posting terms.
+    pub(super) has_conflicts: bool,
     /// Where custody of the origin began, as the state read it.
     pub(super) custody: Option<u64>,
     /// The clock bound the placements that read one were made under.
@@ -89,6 +119,25 @@ pub struct CashLaw {
     /// the cut each was first stated at. A later explained total re-establishes the account;
     /// these stay named.
     pub never: BTreeSet<u64>,
+    /// Stepped term and uniqueness verdict for every posting in `after`.
+    pub(super) checked: BTreeMap<String, CheckedPosting>,
+    /// Multiplicity of each `(occurrence_id, term_id)` application key across `checked`.
+    pub(super) key_counts: BTreeMap<(u64, u64), u64>,
+    /// Distinct keys in `key_counts` with count >= 2 (`O(1)` uniqueness verdict).
+    pub(super) duplicate_keys: u64,
+    /// Postings in `after` whose `desk_fee_key` returned `Err`.
+    pub(super) key_failures: BTreeSet<String>,
+    /// Postings in `after` whose `check_recorded_posting` was not admitted.
+    pub(super) term_failures: BTreeSet<String>,
+    /// Reverse indexes from dependencies to postings in `after`.
+    pub(super) by_order: BTreeMap<String, BTreeSet<String>>,
+    pub(super) by_trade: BTreeMap<String, BTreeSet<String>>,
+    pub(super) by_occurrence: BTreeMap<u64, BTreeSet<String>>,
+    pub(super) by_term: BTreeMap<u64, BTreeSet<String>>,
+    pub(super) by_agreement: BTreeMap<Key, BTreeSet<String>>,
+    pub(super) by_code: BTreeMap<Vec<u8>, BTreeSet<String>>,
+    /// Count of settlement claims received after `opening` with `applied_cash.is_none()`.
+    pub(super) unapplied_claims: u64,
     /// How many times the fold derived this state over the ledger because a step did not
     /// decide it. Its growth against the account's records is the law's cost.
     pub derived: u64,
@@ -122,15 +171,18 @@ impl CashLaw {
         clock: Option<ClockBound>,
     ) -> bool {
         !self.stale
+            && self.has_conflicts == !ledger.conflicts.is_empty()
             && self.seen == Seen::of(ledger)
             && self.custody == custody
             && (!self.clock_read || self.clock == clock)
     }
 
-    /// What the law holds: the opening, the postings after it, and where the walk stands. Two
-    /// states that agree here give every reader the same answer.
+    /// What the law holds: the opening, the postings after it, where the walk stands, and the
+    /// stepped per-posting term and uniqueness verdicts. Two states that agree here give every
+    /// reader the same answer.
     pub(super) fn same(&self, other: &Self) -> bool {
-        self.custody == other.custody
+        self.has_conflicts == other.has_conflicts
+            && self.custody == other.custody
             && self.own == other.own
             && self.received == other.received
             && self.first == other.first
@@ -141,6 +193,19 @@ impl CashLaw {
             && self.stopped == other.stopped
             && self.figure == other.figure
             && self.never == other.never
+            && self.key_counts == other.key_counts
+            && self.duplicate_keys == other.duplicate_keys
+            && self.key_failures == other.key_failures
+            && self.term_failures == other.term_failures
+            && self.unapplied_claims == other.unapplied_claims
+            && self.checked.len() == other.checked.len()
+            && self.checked.iter().all(|(id, entry)| {
+                other.checked.get(id).is_some_and(|rhs| {
+                    entry.keys == rhs.keys
+                        && entry.key_failed == rhs.key_failed
+                        && entry.term_failed == rhs.term_failed
+                })
+            })
     }
 
     fn desk(&mut self, view: &View, ledger: &AccountLedger, id: &str) -> bool {
@@ -200,6 +265,7 @@ impl CashLaw {
         let (custody, clock) = view.law_basis(&ledger.origin);
         let mut law = Self {
             seen: Seen::of(ledger),
+            has_conflicts: !ledger.conflicts.is_empty(),
             custody,
             ..Self::default()
         };
@@ -262,7 +328,382 @@ impl CashLaw {
         for cut in later {
             law.walk(ledger, cut);
         }
+        law.refresh_all_terms(view, ledger);
         law
+    }
+
+    fn uncheck_posting(&mut self, id: &str) {
+        let Some(old) = self.checked.remove(id) else {
+            return;
+        };
+        for key in &old.keys {
+            if let Some(count) = self.key_counts.get_mut(key) {
+                if *count == 2 && self.duplicate_keys > 0 {
+                    self.duplicate_keys -= 1;
+                }
+                if *count <= 1 {
+                    self.key_counts.remove(key);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+        self.key_failures.remove(id);
+        self.term_failures.remove(id);
+        let drop_id = |map: &mut BTreeMap<String, BTreeSet<String>>, k: &str| {
+            if let Some(set) = map.get_mut(k) {
+                set.remove(id);
+                if set.is_empty() {
+                    map.remove(k);
+                }
+            }
+        };
+        if let Some(order) = &old.order_id {
+            drop_id(&mut self.by_order, order);
+        }
+        if let Some(trade) = &old.trade_id {
+            drop_id(&mut self.by_trade, trade);
+        }
+        for occ in &old.occurrence_ids {
+            if let Some(set) = self.by_occurrence.get_mut(occ) {
+                set.remove(id);
+                if set.is_empty() {
+                    self.by_occurrence.remove(occ);
+                }
+            }
+        }
+        if let Some(term) = old.term_id {
+            if let Some(set) = self.by_term.get_mut(&term) {
+                set.remove(id);
+                if set.is_empty() {
+                    self.by_term.remove(&term);
+                }
+            }
+        }
+        for agreement in &old.agreements {
+            if let Some(set) = self.by_agreement.get_mut(agreement) {
+                set.remove(id);
+                if set.is_empty() {
+                    self.by_agreement.remove(agreement);
+                }
+            }
+        }
+        if let Some(code) = &old.code {
+            if let Some(set) = self.by_code.get_mut(code) {
+                set.remove(id);
+                if set.is_empty() {
+                    self.by_code.remove(code);
+                }
+            }
+        }
+    }
+
+    pub(super) fn refresh_posting(&mut self, view: &View, ledger: &AccountLedger, id: &str) {
+        self.uncheck_posting(id);
+        let Some(posting) = ledger.postings.get(id) else {
+            return;
+        };
+        if !self.after.contains(&(posting.cut, id.to_owned())) {
+            return;
+        }
+        let mut keys = Vec::new();
+        let mut key_failed = false;
+        if let Some(evidence) = ledger.posting_terms.get(id) {
+            keys.push((evidence.occurrence_id, evidence.term_id));
+        }
+        if ledger.order_fee_inputs.contains_key(id) && self.own.contains(id) {
+            match view.desk_fee_key(ledger, id) {
+                Ok(key) => keys.push((key.occurrence_id, key.term_id)),
+                Err(_) => key_failed = true,
+            }
+        }
+        let term_failed =
+            !conservation_admits(&view.check_recorded_posting(ledger, id, &posting.amount));
+
+        let order_id = ledger
+            .order_fee_inputs
+            .get(id)
+            .map(|inputs| inputs.order_id.clone())
+            .or_else(|| ledger.posting_order_id(id).map(str::to_owned));
+        let trade_id = ledger
+            .order_fee_inputs
+            .get(id)
+            .map(|inputs| inputs.record_id.clone())
+            .or_else(|| {
+                ledger
+                    .execution_postings
+                    .get(id)
+                    .map(|(_, trade)| trade.clone())
+            });
+        let mut occurrence_ids = Vec::new();
+        let mut push_occ = |occ: u64| {
+            if !occurrence_ids.contains(&occ) {
+                occurrence_ids.push(occ);
+            }
+        };
+        if let Some(evidence) = ledger.posting_terms.get(id) {
+            push_occ(evidence.occurrence_id);
+        }
+        if let Some(inputs) = ledger.order_fee_inputs.get(id) {
+            push_occ(inputs.occurrence_id);
+        }
+        if let Some(inputs) = ledger.posting_inputs.get(id) {
+            push_occ(inputs.occurrence_id);
+        }
+        let term_id = ledger.posting_terms.get(id).map(|evidence| evidence.term_id);
+        let mut agreements = Vec::new();
+        let mut push_lineage = |agreement: &exact::name::Agreement| {
+            for k in view.agreement_lineage_keys(agreement) {
+                if !agreements.contains(&k) {
+                    agreements.push(k);
+                }
+            }
+        };
+        if let Some(inputs) = ledger.posting_inputs.get(id) {
+            push_lineage(&inputs.listing);
+        }
+        let code = ledger.order_fee_inputs.get(id).map(|inputs| {
+            push_lineage(&inputs.listing);
+            let raw_code = inputs.listing.id().code();
+            if let Ok(code_str) = std::str::from_utf8(raw_code) {
+                if let Some(resolved) = view.resolved_listing_by_code(&ledger.origin, code_str) {
+                    push_lineage(&resolved.agreement);
+                }
+            }
+            raw_code.to_vec()
+        });
+
+        for key in &keys {
+            let entry = self.key_counts.entry(*key).or_insert(0);
+            *entry += 1;
+            if *entry == 2 {
+                self.duplicate_keys += 1;
+            }
+        }
+        if key_failed {
+            self.key_failures.insert(id.to_owned());
+        }
+        if term_failed {
+            self.term_failures.insert(id.to_owned());
+        }
+        if let Some(order) = &order_id {
+            self.by_order
+                .entry(order.clone())
+                .or_default()
+                .insert(id.to_owned());
+        }
+        if let Some(trade) = &trade_id {
+            self.by_trade
+                .entry(trade.clone())
+                .or_default()
+                .insert(id.to_owned());
+        }
+        for occ in &occurrence_ids {
+            self.by_occurrence
+                .entry(*occ)
+                .or_default()
+                .insert(id.to_owned());
+        }
+        if let Some(term) = term_id {
+            self.by_term
+                .entry(term)
+                .or_default()
+                .insert(id.to_owned());
+        }
+        for agreement in &agreements {
+            self.by_agreement
+                .entry(agreement.clone())
+                .or_default()
+                .insert(id.to_owned());
+        }
+        if let Some(c) = &code {
+            self.by_code
+                .entry(c.clone())
+                .or_default()
+                .insert(id.to_owned());
+        }
+        self.checked.insert(
+            id.to_owned(),
+            CheckedPosting {
+                keys,
+                key_failed,
+                term_failed,
+                order_id,
+                trade_id,
+                occurrence_ids,
+                term_id,
+                agreements,
+                code,
+            },
+        );
+    }
+
+    pub(super) fn refresh_order(&mut self, view: &View, ledger: &AccountLedger, order_id: &str) {
+        let Some(ids) = self.by_order.get(order_id) else {
+            return;
+        };
+        let ids: Vec<String> = ids.iter().cloned().collect();
+        for id in ids {
+            self.refresh_posting(view, ledger, &id);
+        }
+    }
+
+    pub(super) fn refresh_posting_and_order(
+        &mut self,
+        view: &View,
+        ledger: &AccountLedger,
+        id: &str,
+    ) {
+        let old_order = self
+            .checked
+            .get(id)
+            .and_then(|entry| entry.order_id.clone());
+        let new_order = ledger
+            .order_fee_inputs
+            .get(id)
+            .map(|inputs| inputs.order_id.clone());
+        self.refresh_posting(view, ledger, id);
+        if let Some(order) = old_order {
+            self.refresh_order(view, ledger, &order);
+        }
+        if let Some(order) = new_order {
+            self.refresh_order(view, ledger, &order);
+        }
+    }
+
+    pub(super) fn refresh_trade(&mut self, view: &View, ledger: &AccountLedger, trade_id: &str) {
+        let Some(ids) = self.by_trade.get(trade_id) else {
+            return;
+        };
+        let ids: Vec<String> = ids.iter().cloned().collect();
+        for id in ids {
+            self.refresh_posting_and_order(view, ledger, &id);
+        }
+    }
+
+    pub(super) fn refresh_occurrence(&mut self, view: &View, ledger: &AccountLedger, occ: u64) {
+        let Some(ids) = self.by_occurrence.get(&occ) else {
+            return;
+        };
+        let ids: Vec<String> = ids.iter().cloned().collect();
+        for id in ids {
+            self.refresh_posting_and_order(view, ledger, &id);
+        }
+    }
+
+    pub(super) fn refresh_term(&mut self, view: &View, ledger: &AccountLedger, term_id: u64) {
+        let Some(ids) = self.by_term.get(&term_id) else {
+            return;
+        };
+        let ids: Vec<String> = ids.iter().cloned().collect();
+        for id in ids {
+            self.refresh_posting(view, ledger, &id);
+        }
+    }
+
+    pub(super) fn refresh_agreement(
+        &mut self,
+        view: &View,
+        ledger: &AccountLedger,
+        agreement: &Key,
+        code: Option<&[u8]>,
+    ) {
+        let mut ids: BTreeSet<String> = BTreeSet::new();
+        if let Some(set) = self.by_agreement.get(agreement) {
+            ids.extend(set.iter().cloned());
+        }
+        if let Some(c) = code {
+            if let Some(set) = self.by_code.get(c) {
+                ids.extend(set.iter().cloned());
+            }
+        }
+        for id in ids {
+            self.refresh_posting_and_order(view, ledger, &id);
+        }
+    }
+
+    pub(super) fn refresh_unapplied_claims(&mut self, ledger: &AccountLedger) {
+        self.unapplied_claims = match self.opening {
+            Some(opening) => u64::try_from(
+                ledger
+                    .settlement_claims
+                    .values()
+                    .filter(|claim| claim.applied_cash.is_none() && claim.received_cut > opening)
+                    .count(),
+            )
+            .expect("claim count fits u64"),
+            None => 0,
+        };
+    }
+
+    pub(super) fn refresh_all_terms(&mut self, view: &View, ledger: &AccountLedger) {
+        self.checked.clear();
+        self.key_counts.clear();
+        self.duplicate_keys = 0;
+        self.key_failures.clear();
+        self.term_failures.clear();
+        self.by_order.clear();
+        self.by_trade.clear();
+        self.by_occurrence.clear();
+        self.by_term.clear();
+        self.by_agreement.clear();
+        self.by_code.clear();
+        let ids: Vec<String> = self.after.iter().map(|(_, id)| id.clone()).collect();
+        for id in ids {
+            self.refresh_posting(view, ledger, &id);
+        }
+        self.refresh_unapplied_claims(ledger);
+    }
+
+    /// `O(1)` stepped verdict for every post-opening posting's term, uniqueness, and settlement
+    /// claim coverage (exact equivalence with the whole-ledger walk in `View::conserved_ledger`).
+    pub(super) fn terms_verdict(
+        &self,
+        view: &View,
+        ledger: &AccountLedger,
+    ) -> Result<(), Box<(Verdict<Q>, PoolCause)>> {
+        if let Some(id) = self.key_failures.first() {
+            if let Some(posting) = ledger.postings.get(id) {
+                if let Err(reason) = view.desk_fee_key(ledger, id) {
+                    return Err(Box::new((
+                        Verdict::Rejected { reason },
+                        PoolCause::Posting {
+                            id: id.clone(),
+                            amount: posting.amount.clone(),
+                        },
+                    )));
+                }
+            }
+        }
+        if self.duplicate_keys > 0 {
+            return Err(Box::new((
+                Verdict::Rejected {
+                    reason: RejectReason::DuplicatePosting,
+                },
+                PoolCause::DuplicateApplication,
+            )));
+        }
+        if let Some(id) = self.term_failures.first() {
+            if let Some(posting) = ledger.postings.get(id) {
+                let check = view.check_recorded_posting(ledger, id, &posting.amount);
+                return Err(Box::new((
+                    check,
+                    PoolCause::Posting {
+                        id: id.clone(),
+                        amount: posting.amount.clone(),
+                    },
+                )));
+            }
+        }
+        if self.unapplied_claims > 0 {
+            return Err(Box::new((
+                Verdict::Rejected {
+                    reason: RejectReason::PostingTermMissing,
+                },
+                PoolCause::SettlementUnapplied,
+            )));
+        }
+        Ok(())
     }
 
     /// The postings after the opening received between the last explained statement and the one
@@ -404,6 +845,7 @@ impl CashLaw {
                 }
                 self.opening = Some(cut);
                 self.explained = Some(attested.total_cash.clone());
+                self.refresh_unapplied_claims(ledger);
                 true
             }
         }
@@ -458,6 +900,7 @@ impl CashLaw {
             Some(Placement::Within) => true,
             Some(Placement::After) => {
                 self.after.insert((posting.cut, id.to_owned()));
+                self.refresh_posting_and_order(view, ledger, id);
                 true
             }
             Some(Placement::Unplaced) => posting.amount.is_zero(),
@@ -486,6 +929,7 @@ impl CashLaw {
         let was = self.own.contains(id);
         let own = self.desk(view, ledger, id);
         if was == own {
+            self.refresh_posting_and_order(view, ledger, id);
             return true;
         }
         if own {
@@ -507,6 +951,7 @@ impl CashLaw {
         let before = self.place(ledger, id, was, &at, clock);
         let after = self.place(ledger, id, own, &at, clock);
         if before == after {
+            self.refresh_posting_and_order(view, ledger, id);
             return true;
         }
         // Its place changed: a statement already walked, or the one the law stopped at, may
@@ -517,10 +962,15 @@ impl CashLaw {
         match after {
             Some(Placement::After) => {
                 self.after.insert((posting.cut, id.to_owned()));
+                self.refresh_posting_and_order(view, ledger, id);
                 true
             }
             Some(Placement::Within) => {
                 self.after.remove(&(posting.cut, id.to_owned()));
+                self.uncheck_posting(id);
+                if let Some(inputs) = ledger.order_fee_inputs.get(id) {
+                    self.refresh_order(view, ledger, &inputs.order_id);
+                }
                 true
             }
             Some(Placement::Unplaced) | None => false,
@@ -528,12 +978,17 @@ impl CashLaw {
     }
 
     /// The venue restated order `order`. False where that changes whether it is the desk's.
-    pub(super) fn order_stated(&self, view: &View, ledger: &AccountLedger, order: &str) -> bool {
-        self.seen == Seen::of(ledger)
-            && self
+    pub(super) fn order_stated(&mut self, view: &View, ledger: &AccountLedger, order: &str) -> bool {
+        if self.seen != Seen::of(ledger)
+            || !self
                 .orders
                 .get(order)
                 .is_none_or(|desk| *desk == view.desk_submitted(ledger, order))
+        {
+            return false;
+        }
+        self.refresh_order(view, ledger, order);
+        true
     }
 
     /// The desk's submissions on the account changed. False where an order a posting names
@@ -648,5 +1103,6 @@ impl CashLaw {
     }
 }
 
-crate::encoding::record!(Seen { postings, statements, fee_inputs, posting_inputs, posting_terms, execution_postings });
+crate::encoding::record!(Seen { postings, statements, fee_inputs, posting_inputs, posting_terms, execution_postings, occurrences, published_posting_terms, settlement_claims, separate_commissions, fills });
+crate::encoding::record!(CheckedPosting { keys, key_failed, term_failed, order_id, trade_id, occurrence_ids, term_id, agreements, code });
 crate::encoding::record!(CashFigure { start, back_to, total, short });
