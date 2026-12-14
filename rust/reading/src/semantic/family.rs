@@ -2,12 +2,15 @@
 //! field each difference writes, as a function of the family's members alone.
 //!
 //! A **family** is the set of members a caller files under one key: texts the caller holds to be
-//! stated in one form (for the fold, the listings its construction finder groups). Its
-//! **representative** is the member whose text has the least SHA-256 digest (between members with
-//! one text, the least id), so the set fixes it whatever order the members came in. Every member
-//! is aligned to the representative's text: the longest common subsequence of their tokens
-//! ([`crate::align::tokens`], compared by their bytes), each tie broken one fixed way, so an
-//! alignment is a function of the two texts. Where they differ (the representative's tokens the
+//! stated in one form (for the fold, one declared text of the listings a construction declares
+//! under the same agreements). Its **representative** is the member whose text has the least
+//! SHA-256 digest (between members with one text, the least id), so the set fixes it whatever
+//! order the members came in. Every member is aligned to the representative's text, token by token
+//! ([`crate::align::tokens`], compared by their bytes): their common head is matched token for
+//! token, then their common tail, and between the two the longest common subsequence, each tie
+//! broken one fixed way. Matching a common head or tail never costs a match, so an alignment keeps
+//! as many matches as any, and it is a function of the two texts; siblings that differ in a few
+//! places align in time near their length. Where they differ (the representative's tokens the
 //! member leaves unmatched, or the member's tokens between two matches) is a **difference**,
 //! placed among the representative's tokens.
 //!
@@ -18,22 +21,23 @@
 //! knows what a number, a date or a name is: a slot is wherever members differ.
 //!
 //! Which declared field a slot writes is a **choice** the members narrow by co-variation. Over the
-//! members that declare a field, the distinct pairs of the slot's fill and the field's value are
-//! compared, and the field stays compatible while each fill goes with one value and each value
-//! with one fill. That is evidence, not proof, and `none` (the slot writes no declared field) is
-//! never ruled out. A field's support is how many distinct pairs it rests on.
+//! members that declare a field, the slot's fills and the field's values are paired, and the field
+//! stays compatible while each fill goes with one value and each value with one fill. That is
+//! evidence, not proof, and `none` (the slot writes no declared field) is never ruled out. A field's
+//! support is how many distinct pairs it rests on.
 //!
 //! Every part of a family (representative, alignments, slots, fills, choices) is a function of its
 //! set of members, so the same members make the same family in any order of arrival
 //! (`ACCEPTANCE.md` D1). An arrival aligns one text, unless it becomes the representative, which
-//! one of n members does with probability 1/n, and then every member is aligned again. Fills and
-//! pairs are derived again for every member only when the slots change, and otherwise for the
-//! member that came or went. A member whose alignment table would exceed the bound its families
-//! were made with is held unaligned: it fills no slot, pairs with no field, and is counted.
+//! one of n members does with probability 1/n, and then every member is aligned again. A field one
+//! member has paired against the one-to-one stays ruled out while members only arrive, so a family
+//! keeps no pairs for it; a departure, or a change of the slots, pairs every member again. A member
+//! whose alignment table would exceed the bound its families were made with is held unaligned: it
+//! fills no slot, pairs with no field, and is counted.
 
-use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
+use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
@@ -41,15 +45,18 @@ use crate::align::tokens;
 
 // classified(estimated_band): one alignment's table held to 16 MiB of 4-byte cells, two texts of about 2,048 tokens each; Kalshi's rules texts run to a few hundred
 /// The most cells one alignment's table may hold, the bound the fold makes its families with. A
-/// member whose table against the representative would hold more is held unaligned.
+/// member whose table against the representative, between their common head and tail, would hold
+/// more is held unaligned.
 pub const ALIGNMENT_CELLS: usize = 1 << 22;
 
 /// One member as its caller states it: its id, its text, and the value of each field it declares.
+/// The text and the fields are shared, so a caller that files one listing in several families
+/// holds each of them once.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Member<M, V> {
     pub id: M,
-    pub text: String,
-    pub fields: BTreeMap<String, V>,
+    pub text: Arc<str>,
+    pub fields: Arc<BTreeMap<String, V>>,
 }
 
 /// A slot of a family's template: the representative's tokens it spans (none, where only other
@@ -90,14 +97,15 @@ pub struct FamilyDelta<M> {
     pub choices: BTreeMap<usize, BTreeMap<String, usize>>,
 }
 
-/// The distinct pairs of one slot's fill and one field's value, each with how many members state
-/// it.
-struct Relation<V> {
-    by_fill: BTreeMap<Vec<u8>, BTreeMap<V, usize>>,
-    by_value: BTreeMap<V, BTreeMap<Vec<u8>, usize>>,
+/// The pairs of one slot's fills and one field's values, while each fill goes with one value and
+/// each value with one fill: each fill with its value and how many members state the pair, and
+/// each value with its fill.
+struct Pairing<V> {
+    by_fill: BTreeMap<Vec<u8>, (V, usize)>,
+    by_value: BTreeMap<V, Vec<u8>>,
 }
 
-impl<V: Ord + Clone> Relation<V> {
+impl<V: Ord + Clone> Pairing<V> {
     fn new() -> Self {
         Self {
             by_fill: BTreeMap::new(),
@@ -105,64 +113,52 @@ impl<V: Ord + Clone> Relation<V> {
         }
     }
 
-    fn add(&mut self, fill: &[u8], value: &V) {
-        *self
-            .by_fill
-            .entry(fill.to_vec())
-            .or_default()
-            .entry(value.clone())
-            .or_insert(0) += 1;
-        *self
-            .by_value
-            .entry(value.clone())
-            .or_default()
-            .entry(fill.to_vec())
-            .or_insert(0) += 1;
+    /// State the pair once more; false where it breaks the one-to-one.
+    fn add(&mut self, fill: &[u8], value: &V) -> bool {
+        if let Some((held, count)) = self.by_fill.get_mut(fill) {
+            if *held != *value {
+                return false;
+            }
+            *count += 1;
+            return true;
+        }
+        if self.by_value.contains_key(value) {
+            return false;
+        }
+        self.by_fill.insert(fill.to_vec(), (value.clone(), 1));
+        self.by_value.insert(value.clone(), fill.to_vec());
+        true
     }
 
-    fn remove(&mut self, fill: &[u8], value: &V) -> Result<(), String> {
-        lower(&mut self.by_fill, fill, value)?;
-        lower(&mut self.by_value, value, fill)
-    }
-
-    /// Each fill goes with one value, and each value with one fill.
-    fn one_to_one(&self) -> bool {
-        self.by_fill.values().all(|values| values.len() == 1)
-            && self.by_value.values().all(|fills| fills.len() == 1)
-    }
-
-    /// How many distinct pairs it holds.
+    /// How many distinct pairs it rests on.
     fn support(&self) -> usize {
-        self.by_fill.values().map(BTreeMap::len).sum()
-    }
-
-    fn is_empty(&self) -> bool {
-        self.by_fill.is_empty()
+        self.by_fill.len()
     }
 }
 
-/// Take one statement of the pair `(a, b)` out of `map`, and every entry that leaves empty.
-fn lower<A, B, KA, KB>(
-    map: &mut BTreeMap<A, BTreeMap<B, usize>>,
-    a: &KA,
-    b: &KB,
-) -> Result<(), String>
-where
-    A: Ord + Borrow<KA>,
-    B: Ord + Borrow<KB>,
-    KA: Ord + ?Sized,
-    KB: Ord + ?Sized,
-{
-    let inner = map.get_mut(a).ok_or("a pair the relation does not hold")?;
-    let count = inner.get_mut(b).ok_or("a pair the relation does not hold")?;
-    *count -= 1;
-    if *count == 0 {
-        inner.remove(b);
+/// One slot's pairing with each declared field: none for a field some member paired against the
+/// one-to-one.
+type Pairings<V> = BTreeMap<String, Option<Pairing<V>>>;
+
+/// Pair `field`'s `value` with one slot's `fill`.
+fn pair<V: Ord + Clone>(pairings: &mut Pairings<V>, field: &str, fill: &[u8], value: &V) {
+    if let Some(held) = pairings.get_mut(field) {
+        if held.as_mut().is_some_and(|pairing| !pairing.add(fill, value)) {
+            *held = None;
+        }
+        return;
     }
-    if inner.is_empty() {
-        map.remove(a);
-    }
-    Ok(())
+    let mut pairing = Pairing::new();
+    pairing.add(fill, value);
+    pairings.insert(field.to_owned(), Some(pairing));
+}
+
+/// One slot's compatible fields, with the distinct pairs each rests on.
+fn choice<V: Ord + Clone>(pairings: &Pairings<V>) -> BTreeMap<String, usize> {
+    pairings
+        .iter()
+        .filter_map(|(field, pairing)| pairing.as_ref().map(|p| (field.clone(), p.support())))
+        .collect()
 }
 
 /// Take one member's statement of `key` out of `counts`, and the entry if that leaves it empty.
@@ -177,38 +173,88 @@ fn lower_count(counts: &mut BTreeMap<(usize, usize), usize>, key: (usize, usize)
     Ok(())
 }
 
-/// The longest common subsequence of two texts' tokens, compared by their bytes, as the matched
-/// (`a`, `b`) token pairs in order. Equal heads match, and of two ways that keep as many matches,
-/// `a`'s token is passed over first, so the result is a function of the two texts. `None` when its
-/// table would hold more than `cells` cells.
+/// A text's tokens, as their byte ranges.
+fn spans(text: &str) -> Vec<Range<usize>> {
+    tokens(text).into_iter().map(|token| token.span).collect()
+}
+
+/// A member's alignment to the representative: how many tokens their common head and their
+/// common tail each match, token for token, and the (representative, own) token pairs matched
+/// between the two.
+#[derive(Clone)]
+struct Alignment {
+    head: usize,
+    tail: usize,
+    middle: Vec<(usize, usize)>,
+}
+
+impl Alignment {
+    /// The representative's own: each of its `len` tokens matched to itself.
+    fn itself(len: usize) -> Self {
+        Self {
+            head: len,
+            tail: 0,
+            middle: Vec::new(),
+        }
+    }
+
+    /// Every matched (representative, own) token pair, in order, of a representative of
+    /// `rep_len` tokens and a member of `own_len`.
+    fn pairs(&self, rep_len: usize, own_len: usize) -> Vec<(usize, usize)> {
+        let mut out: Vec<(usize, usize)> = (0..self.head).map(|k| (k, k)).collect();
+        out.extend(self.middle.iter().copied());
+        out.extend((0..self.tail).map(|k| (rep_len - self.tail + k, own_len - self.tail + k)));
+        out
+    }
+}
+
+/// How two texts' tokens align, compared by their bytes: their common head token for token, then
+/// their common tail, and between the two the longest common subsequence, in which equal heads
+/// match and, of two ways that keep as many matches, `a`'s token is passed over first. The result
+/// is a function of the two texts. `None` when the table between the head and the tail would hold
+/// more than `cells` cells.
 fn align(
     a_text: &[u8],
     a: &[Range<usize>],
     b_text: &[u8],
     b: &[Range<usize>],
     cells: usize,
-) -> Option<Vec<(usize, usize)>> {
-    let width = b.len().checked_add(1)?;
-    let size = a.len().checked_add(1)?.checked_mul(width)?;
+) -> Option<Alignment> {
+    let same = |i: usize, j: usize| a_text[a[i].clone()] == b_text[b[j].clone()];
+    let mut head = 0;
+    while head < a.len() && head < b.len() && same(head, head) {
+        head += 1;
+    }
+    let mut tail = 0;
+    while head + tail < a.len()
+        && head + tail < b.len()
+        && same(a.len() - 1 - tail, b.len() - 1 - tail)
+    {
+        tail += 1;
+    }
+    let (n, m) = (a.len() - head - tail, b.len() - head - tail);
+    let width = m.checked_add(1)?;
+    let size = n.checked_add(1)?.checked_mul(width)?;
     if size > cells {
         return None;
     }
-    // table[i * width + j]: how many matches the tokens a[i..] and b[j..] keep.
+    // table[i * width + j]: how many matches a's and b's tokens from head + i and head + j keep
+    // before the tail.
     let mut table: Vec<u32> = vec![0; size];
-    for (i, ai) in a.iter().enumerate().rev() {
-        for (j, bj) in b.iter().enumerate().rev() {
-            table[i * width + j] = if a_text[ai.clone()] == b_text[bj.clone()] {
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            table[i * width + j] = if same(head + i, head + j) {
                 table[(i + 1) * width + j + 1] + 1
             } else {
                 table[(i + 1) * width + j].max(table[i * width + j + 1])
             };
         }
     }
-    let mut out = Vec::new();
+    let mut middle = Vec::new();
     let (mut i, mut j) = (0, 0);
-    while i < a.len() && j < b.len() {
-        if a_text[a[i].clone()] == b_text[b[j].clone()] {
-            out.push((i, j));
+    while i < n && j < m {
+        if same(head + i, head + j) {
+            middle.push((head + i, head + j));
             i += 1;
             j += 1;
         } else if table[(i + 1) * width + j] >= table[i * width + j + 1] {
@@ -217,7 +263,7 @@ fn align(
             j += 1;
         }
     }
-    Some(out)
+    Some(Alignment { head, tail, middle })
 }
 
 /// Where a member's text differs from the representative's, as places among the representative's
@@ -285,15 +331,6 @@ fn fill(matches: &[(usize, usize)], own: &[Range<usize>], (start, end): (usize, 
     span(own, first, last)
 }
 
-/// Each slot's compatible fields, with the distinct pairs each rests on.
-fn choice<V: Ord + Clone>(relations: &BTreeMap<String, Relation<V>>) -> BTreeMap<String, usize> {
-    relations
-        .iter()
-        .filter(|(_, relation)| relation.one_to_one())
-        .map(|(field, relation)| (field.clone(), relation.support()))
-        .collect()
-}
-
 /// The slots whose choice differs between `before` and `after`, as they are after.
 fn changed(
     before: &[BTreeMap<String, usize>],
@@ -309,15 +346,31 @@ fn changed(
 
 /// A member as its family holds it.
 struct Held<V> {
-    text: String,
+    text: Arc<str>,
     digest: [u8; 32],
-    tokens: Vec<Range<usize>>,
-    fields: BTreeMap<String, V>,
-    /// Its alignment to the representative: the (representative, own) token pairs it matches, in
-    /// order. None while it is held unaligned.
-    matches: Option<Vec<(usize, usize)>>,
+    /// How many tokens its text has.
+    length: usize,
+    fields: Arc<BTreeMap<String, V>>,
+    /// Its alignment to the representative; none while it is held unaligned.
+    aligned: Option<Alignment>,
     /// Its fill of each slot, a byte range of its own text, while it is aligned.
     fills: Vec<Range<usize>>,
+}
+
+/// Pair each field a member declares with its fill of each slot.
+fn pair_member<V: Ord + Clone>(pairings: &mut [Pairings<V>], held: &Held<V>) -> Result<(), String> {
+    for (k, range) in held.fills.iter().enumerate() {
+        let bytes = held
+            .text
+            .as_bytes()
+            .get(range.clone())
+            .ok_or("a fill outside its member's text")?;
+        let slot = pairings.get_mut(k).ok_or("a slot the family does not have")?;
+        for (field, value) in held.fields.iter() {
+            pair(slot, field, bytes, value);
+        }
+    }
+    Ok(())
 }
 
 /// One family: its members, its template and its choices.
@@ -330,8 +383,8 @@ pub struct Family<M, V> {
     differences: BTreeMap<(usize, usize), usize>,
     /// The union of the differences.
     slots: Vec<(usize, usize)>,
-    /// For each slot, each declared field's pairs with its fills.
-    relations: Vec<BTreeMap<String, Relation<V>>>,
+    /// For each slot, its pairing with each declared field.
+    pairings: Vec<Pairings<V>>,
 }
 
 impl<M: Ord + Clone, V: Ord + Clone> Family<M, V> {
@@ -341,7 +394,7 @@ impl<M: Ord + Clone, V: Ord + Clone> Family<M, V> {
             order: BTreeSet::new(),
             differences: BTreeMap::new(),
             slots: Vec::new(),
-            relations: Vec::new(),
+            pairings: Vec::new(),
         }
     }
 
@@ -350,10 +403,16 @@ impl<M: Ord + Clone, V: Ord + Clone> Family<M, V> {
         self.order.first().map(|(_, id)| id)
     }
 
+    /// Every member's id, in order.
+    pub fn ids(&self) -> impl Iterator<Item = &M> {
+        self.members.keys()
+    }
+
     /// The template: the representative, and its tokens and bytes at each slot.
     pub fn template(&self) -> Option<Template<M>> {
         let id = self.representative()?;
         let rep = self.members.get(id)?;
+        let tokens = spans(&rep.text);
         Some(Template {
             representative: id.clone(),
             slots: self
@@ -361,7 +420,7 @@ impl<M: Ord + Clone, V: Ord + Clone> Family<M, V> {
                 .iter()
                 .map(|&(start, end)| Slot {
                     tokens: start..end,
-                    bytes: span(&rep.tokens, start, end),
+                    bytes: span(&tokens, start, end),
                 })
                 .collect(),
         })
@@ -370,13 +429,13 @@ impl<M: Ord + Clone, V: Ord + Clone> Family<M, V> {
     /// A member's fill of each slot, while it is held aligned.
     pub fn fills(&self, id: &M) -> Option<&[Range<usize>]> {
         let held = self.members.get(id)?;
-        held.matches.as_ref().map(|_| held.fills.as_slice())
+        held.aligned.as_ref().map(|_| held.fills.as_slice())
     }
 
     /// Each slot's compatible fields, with the distinct pairs each rests on. `none` is always a
     /// candidate and is not listed.
     pub fn choices(&self) -> Vec<BTreeMap<String, usize>> {
-        self.relations.iter().map(choice).collect()
+        self.pairings.iter().map(choice).collect()
     }
 
     /// How many members the family holds.
@@ -388,7 +447,7 @@ impl<M: Ord + Clone, V: Ord + Clone> Family<M, V> {
     pub fn unaligned(&self) -> usize {
         self.members
             .values()
-            .filter(|held| held.matches.is_none())
+            .filter(|held| held.aligned.is_none())
             .count()
     }
 
@@ -400,7 +459,7 @@ impl<M: Ord + Clone, V: Ord + Clone> Family<M, V> {
             fills: self
                 .members
                 .iter()
-                .map(|(id, held)| (id.clone(), held.matches.as_ref().map(|_| held.fills.clone())))
+                .map(|(id, held)| (id.clone(), held.aligned.as_ref().map(|_| held.fills.clone())))
                 .collect(),
             choices: self.choices().into_iter().enumerate().collect(),
         })
@@ -413,12 +472,27 @@ impl<M: Ord + Clone, V: Ord + Clone> Family<M, V> {
             .members
             .get(id)
             .ok_or("a representative the family does not hold")?;
-        Ok(rep.tokens.len())
+        Ok(rep.length)
     }
 
-    /// Member `id`'s matches against the representative; none past the bound. The representative
-    /// matches itself token for token.
-    fn alignment(&self, id: &M, cells: usize) -> Result<Option<Vec<(usize, usize)>>, String> {
+    /// The representative's tokens.
+    fn rep_tokens(&self) -> Result<Vec<Range<usize>>, String> {
+        let id = self.representative().ok_or("a family with no members")?;
+        let rep = self
+            .members
+            .get(id)
+            .ok_or("a representative the family does not hold")?;
+        Ok(spans(&rep.text))
+    }
+
+    /// Member `id`'s alignment to the representative, whose tokens are `rep_tokens`; none past the
+    /// bound. The representative matches itself token for token.
+    fn aligned_to(
+        &self,
+        rep_tokens: &[Range<usize>],
+        id: &M,
+        cells: usize,
+    ) -> Result<Option<Alignment>, String> {
         let rep_id = self.representative().ok_or("a family with no members")?;
         let rep = self
             .members
@@ -429,13 +503,13 @@ impl<M: Ord + Clone, V: Ord + Clone> Family<M, V> {
             .get(id)
             .ok_or("a member the family does not hold")?;
         if rep_id == id {
-            return Ok(Some((0..own.tokens.len()).map(|k| (k, k)).collect()));
+            return Ok(Some(Alignment::itself(own.length)));
         }
         Ok(align(
             rep.text.as_bytes(),
-            &rep.tokens,
+            rep_tokens,
             own.text.as_bytes(),
-            &own.tokens,
+            &spans(&own.text),
             cells,
         ))
     }
@@ -444,34 +518,35 @@ impl<M: Ord + Clone, V: Ord + Clone> Family<M, V> {
     fn arrive(&mut self, member: Member<M, V>, cells: usize) -> Result<FamilyDelta<M>, String> {
         let Member { id, text, fields } = member;
         let digest: [u8; 32] = Sha256::digest(text.as_bytes()).into();
-        let spans = tokens(&text).into_iter().map(|token| token.span).collect();
+        let length = spans(&text).len();
         self.order.insert((digest, id.clone()));
         self.members.insert(
             id.clone(),
             Held {
                 text,
                 digest,
-                tokens: spans,
+                length,
                 fields,
-                matches: None,
+                aligned: None,
                 fills: Vec::new(),
             },
         );
         if self.representative() == Some(&id) {
             return self.realign(cells);
         }
-        let matches = self.alignment(&id, cells)?;
+        let aligned = self.aligned_to(&self.rep_tokens()?, &id, cells)?;
         let rep_len = self.rep_len()?;
         let held = self
             .members
             .get_mut(&id)
             .ok_or("a member the family does not hold")?;
-        if let Some(matches) = &matches {
-            for place in differences(matches, rep_len, held.tokens.len()) {
+        if let Some(alignment) = &aligned {
+            let own_len = held.length;
+            for place in differences(&alignment.pairs(rep_len, own_len), rep_len, own_len) {
                 *self.differences.entry(place).or_insert(0) += 1;
             }
         }
-        held.matches = matches;
+        held.aligned = aligned;
         let slots = union(&self.differences);
         if slots != self.slots {
             self.slots = slots;
@@ -496,12 +571,12 @@ impl<M: Ord + Clone, V: Ord + Clone> Family<M, V> {
             return Ok(None);
         };
         self.order.remove(&(held.digest, id.clone()));
+        let mut gone = BTreeMap::new();
+        gone.insert(id.clone(), None);
         if self.members.is_empty() {
             self.differences.clear();
             self.slots.clear();
-            self.relations.clear();
-            let mut gone = BTreeMap::new();
-            gone.insert(id.clone(), None);
+            self.pairings.clear();
             return Ok(Some(FamilyDelta {
                 template: TemplateChange::Gone,
                 fills: gone,
@@ -513,8 +588,9 @@ impl<M: Ord + Clone, V: Ord + Clone> Family<M, V> {
             delta.fills.insert(id.clone(), None);
             return Ok(Some(delta));
         }
-        if let Some(matches) = &held.matches {
-            for place in differences(matches, rep_len?, held.tokens.len()) {
+        if let Some(alignment) = &held.aligned {
+            let rep_len = rep_len?;
+            for place in differences(&alignment.pairs(rep_len, held.length), rep_len, held.length) {
                 lower_count(&mut self.differences, place)?;
             }
         }
@@ -525,27 +601,10 @@ impl<M: Ord + Clone, V: Ord + Clone> Family<M, V> {
             delta.fills.insert(id.clone(), None);
             return Ok(Some(delta));
         }
+        // The slots stand, and so does every other member's fill of them; only the pairings are
+        // derived again without it, since a field it alone ruled out is compatible again.
         let before = self.choices();
-        if held.matches.is_some() {
-            for (k, range) in held.fills.iter().enumerate() {
-                let bytes = &held.text.as_bytes()[range.clone()];
-                let relations = self
-                    .relations
-                    .get_mut(k)
-                    .ok_or("a slot the family does not have")?;
-                for (field, value) in &held.fields {
-                    let relation = relations
-                        .get_mut(field)
-                        .ok_or("a field the slot does not pair")?;
-                    relation.remove(bytes, value)?;
-                    if relation.is_empty() {
-                        relations.remove(field);
-                    }
-                }
-            }
-        }
-        let mut gone = BTreeMap::new();
-        gone.insert(id.clone(), None);
+        self.repair()?;
         Ok(Some(FamilyDelta {
             template: TemplateChange::Same,
             fills: gone,
@@ -555,39 +614,41 @@ impl<M: Ord + Clone, V: Ord + Clone> Family<M, V> {
 
     /// Member `id`'s fills under the slots as they are, and its pairs with each declared field.
     fn fill_one(&mut self, id: &M) -> Result<Option<Vec<Range<usize>>>, String> {
+        let rep_len = self.rep_len()?;
         let held = self
             .members
             .get_mut(id)
             .ok_or("a member the family does not hold")?;
-        let Some(matches) = &held.matches else {
+        let Some(alignment) = &held.aligned else {
             held.fills = Vec::new();
             return Ok(None);
         };
+        let matches = alignment.pairs(rep_len, held.length);
+        let own = spans(&held.text);
         held.fills = self
             .slots
             .iter()
-            .map(|&slot| fill(matches, &held.tokens, slot))
+            .map(|&slot| fill(&matches, &own, slot))
             .collect();
-        for (k, range) in held.fills.iter().enumerate() {
-            let bytes = &held.text.as_bytes()[range.clone()];
-            let relations = self
-                .relations
-                .get_mut(k)
-                .ok_or("a slot the family does not have")?;
-            for (field, value) in &held.fields {
-                relations
-                    .entry(field.clone())
-                    .or_insert_with(Relation::new)
-                    .add(bytes, value);
+        pair_member(&mut self.pairings, held)?;
+        Ok(Some(held.fills.clone()))
+    }
+
+    /// Every slot's pairings, derived again from every aligned member's fills.
+    fn repair(&mut self) -> Result<(), String> {
+        self.pairings = self.slots.iter().map(|_| BTreeMap::new()).collect();
+        for held in self.members.values() {
+            if held.aligned.is_some() {
+                pair_member(&mut self.pairings, held)?;
             }
         }
-        Ok(Some(held.fills.clone()))
+        Ok(())
     }
 
     /// Every member's fills and every slot's pairs, derived again from the alignments held; the
     /// whole family is stated.
     fn refill(&mut self) -> Result<FamilyDelta<M>, String> {
-        self.relations = self.slots.iter().map(|_| BTreeMap::new()).collect();
+        self.pairings = self.slots.iter().map(|_| BTreeMap::new()).collect();
         let ids: Vec<M> = self.members.keys().cloned().collect();
         for id in &ids {
             self.fill_one(id)?;
@@ -598,20 +659,22 @@ impl<M: Ord + Clone, V: Ord + Clone> Family<M, V> {
     /// Every member aligned to the representative again, as when the representative changes.
     fn realign(&mut self, cells: usize) -> Result<FamilyDelta<M>, String> {
         let rep_len = self.rep_len()?;
+        let rep_tokens = self.rep_tokens()?;
         let ids: Vec<M> = self.members.keys().cloned().collect();
         let mut counted = BTreeMap::new();
         for id in &ids {
-            let matches = self.alignment(id, cells)?;
+            let aligned = self.aligned_to(&rep_tokens, id, cells)?;
             let held = self
                 .members
                 .get_mut(id)
                 .ok_or("a member the family does not hold")?;
-            if let Some(matches) = &matches {
-                for place in differences(matches, rep_len, held.tokens.len()) {
+            if let Some(alignment) = &aligned {
+                let own_len = held.length;
+                for place in differences(&alignment.pairs(rep_len, own_len), rep_len, own_len) {
                     *counted.entry(place).or_insert(0) += 1;
                 }
             }
-            held.matches = matches;
+            held.aligned = aligned;
         }
         self.differences = counted;
         self.slots = union(&self.differences);
@@ -685,17 +748,20 @@ impl<K: Ord + Clone, M: Ord + Clone, V: Ord + Clone> Families<K, M, V> {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::sync::Arc;
 
     use super::{FamilyDelta, Families, Member, TemplateChange, ALIGNMENT_CELLS};
 
     fn member(id: &str, text: &str, fields: &[(&str, &str)]) -> Member<String, String> {
         Member {
             id: id.to_owned(),
-            text: text.to_owned(),
-            fields: fields
-                .iter()
-                .map(|(field, value)| ((*field).to_owned(), (*value).to_owned()))
-                .collect(),
+            text: Arc::from(text),
+            fields: Arc::new(
+                fields
+                    .iter()
+                    .map(|(field, value)| ((*field).to_owned(), (*value).to_owned()))
+                    .collect(),
+            ),
         }
     }
 
@@ -859,6 +925,23 @@ mod tests {
     }
 
     #[test]
+    fn a_field_one_member_ruled_out_is_compatible_again_when_it_leaves() {
+        let members = vec![
+            member("t59", "Will the high be above 59° on Dec 10?", &[("floor strike", "59")]),
+            member("t61", "Will the high be above 61° on Dec 10?", &[("floor strike", "59")]),
+            member("t63", "Will the high be above 63° on Dec 10?", &[("floor strike", "63")]),
+        ];
+        let mut families = built(&members, ALIGNMENT_CELLS);
+        families
+            .remove(&key(), &"t61".to_owned())
+            .expect("a held member leaves");
+        let family = families.family(&key()).expect("the family holds members");
+        let mut expected = BTreeMap::new();
+        expected.insert("floor strike".to_owned(), 2);
+        assert_eq!(family.choices(), vec![expected]);
+    }
+
+    #[test]
     fn a_number_written_otherwise_than_declared_still_covaries() {
         let members = vec![
             member("a", "Will Kyle Monangai rush for over 1,000 yards this season?", &[("line", "1000")]),
@@ -892,10 +975,34 @@ mod tests {
     }
 
     #[test]
+    fn a_shared_head_and_tail_align_without_the_table() {
+        // Three long texts that differ in one word: the table between their common head and tail
+        // is one token by one, so a bound of four cells aligns all three.
+        let words: Vec<String> = (0..300).map(|k| format!("clause{k}")).collect();
+        let text = |word: &str| format!("{} {word} {}", words[..150].join(" "), words[150..].join(" "));
+        let members = vec![
+            member("a", &text("alpha"), &[("line", "1")]),
+            member("b", &text("beta"), &[("line", "2")]),
+            member("c", &text("gamma"), &[("line", "3")]),
+        ];
+        let families = built(&members, 4);
+        let family = families.family(&key()).expect("the family holds members");
+        assert_eq!(family.unaligned(), 0);
+        let template = family.template().expect("a template");
+        assert_eq!(template.slots.len(), 1);
+        let gamma = text("gamma");
+        let fills = family.fills(&"c".to_owned()).expect("an aligned member");
+        assert_eq!(&gamma[fills[0].clone()], "gamma");
+        let mut expected = BTreeMap::new();
+        expected.insert("line".to_owned(), 3);
+        assert_eq!(family.choices(), vec![expected]);
+    }
+
+    #[test]
     fn a_member_past_the_bound_is_held_unaligned_and_counted() {
         let members = vec![
             member("a", "a b c", &[("x", "1")]),
-            member("b", "a b d", &[("x", "2")]),
+            member("b", "d b e", &[("x", "2")]),
         ];
         let families = built(&members, 4);
         let family = families.family(&key()).expect("the family holds members");

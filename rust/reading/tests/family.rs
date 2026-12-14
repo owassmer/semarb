@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use reading::semantic::family::{Families, FamilyDelta, Member, ALIGNMENT_CELLS};
 use serde_json::Value;
@@ -73,8 +74,8 @@ fn family_of(markets: &[Market]) -> Families<String, String, String> {
                 key(),
                 Member {
                     id: m.code.clone(),
-                    text: m.rules.clone(),
-                    fields: m.fields.clone(),
+                    text: Arc::from(m.rules.as_str()),
+                    fields: Arc::new(m.fields.clone()),
                 },
             )
             .expect("a market is filed");
