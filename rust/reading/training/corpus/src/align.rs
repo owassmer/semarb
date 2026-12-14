@@ -43,6 +43,7 @@ use crate::{count, digest, hex, id, subject_key, Shard};
 /// How an inline text's version bytes become its text layer: they are the layer, UTF-8, one page.
 pub const INLINE: &str = "inline-utf8";
 
+// classified(objective_output): a support lists its first ten deviations and refuting pairs beside their exact counts (SCHEMA.md, Choices)
 const KEEP: usize = 10;
 const QUESTION: &str = "Which declared field's value does this slot of the template write?";
 const PARTITION: &str = "A slot writes the value of at most one declared field of its subject, so exactly one candidate holds; none means the slot writes no declared field's value.";
@@ -454,6 +455,7 @@ impl Slot {
         compatible.push(none.clone());
         candidates.push(Alternative { id: none, states: None, support: None });
         let changed: Vec<(&String, &BTreeSet<String>)> =
+            // classified(objective_output): a value written two or more ways is a precision change (SCHEMA.md, Choices)
             self.writings.iter().filter(|(_, written)| written.len() >= 2).collect();
         Choice {
             id: choice,
@@ -754,6 +756,7 @@ impl Miner {
                 if !rendering_fields.is_empty() {
                     self.stats.occurrences_rendering_a_field += 1;
                 }
+                // classified(objective_output): the statistic counts occurrences that render two or more fields
                 if rendering_fields.len() >= 2 {
                     self.stats.occurrences_rendering_two_or_more_fields += 1;
                 }

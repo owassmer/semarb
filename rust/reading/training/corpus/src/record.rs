@@ -16,8 +16,8 @@
 
 use serde::{Deserialize, Serialize};
 
-/// The shard schema these records follow.
 // classified(wire_fact): the shard schema these records serialize, stated in SCHEMA.md
+/// The shard schema these records follow.
 pub const SCHEMA: u32 = 4;
 
 /// A receipt on a tape: the frame's place on its tape (`seq`), the recorder's stamp (`wall_ns`),

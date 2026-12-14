@@ -8,8 +8,11 @@
 //! standard time to the first Sunday of November at 02:00 local daylight time, the rule in force
 //! since 2007.
 
+// classified(wire_fact): a second is 10^9 nanoseconds (SI)
 pub const SECOND_NS: i128 = 1_000_000_000;
+// classified(wire_fact): an hour of UTC civil time is 3,600 seconds; POSIX time counts no leap second (POSIX.1-2017 4.16)
 pub const HOUR_NS: i128 = 3_600 * SECOND_NS;
+// classified(wire_fact): a day of POSIX time is 24 hours (POSIX.1-2017 4.16)
 pub const DAY_NS: i128 = 24 * HOUR_NS;
 
 /// A clock zone, by the abbreviation a text writes.
@@ -22,6 +25,7 @@ pub struct Zone {
     pub us_daylight: bool,
 }
 
+// classified(venue_cited): US standard time zones and their offsets (15 U.S.C. 261) and daylight time (15 U.S.C. 260a), as venue rules write them
 static ZONES: [Zone; 14] = [
     Zone { name: "UTC", standard_hours: 0, us_daylight: false },
     Zone { name: "GMT", standard_hours: 0, us_daylight: false },
@@ -51,6 +55,7 @@ pub fn zone(word: &str) -> Option<&'static Zone> {
 
 /// Days from 1970-01-01 to a date.
 pub fn days_from_civil(year: i128, month: i128, day: i128) -> i128 {
+    // classified(wire_fact): the proleptic Gregorian computus counts January and February with the year before (days_from_civil)
     let y = if month <= 2 { year - 1 } else { year };
     let era = y.div_euclid(400);
     let yoe = y - era * 400;
@@ -69,7 +74,9 @@ pub fn civil_from_days(days: i128) -> (i128, i128, i128) {
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
     let day = doy - (153 * mp + 2) / 5 + 1;
+    // classified(wire_fact): the proleptic Gregorian computus, the inverse of days_from_civil: March is month 0 of its year
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    // classified(wire_fact): January and February belong to the computus year after (civil_from_days)
     let year = yoe + era * 400 + i128::from(month <= 2);
     (year, month, day)
 }

@@ -81,6 +81,7 @@ pub struct Run {
     pub pattern: String,
 }
 
+// classified(wire_fact): the Gregorian months by English name and number (Unicode CLDR, locale en, gregorian months)
 const MONTHS: [(&str, i64, bool); 24] = [
     ("January", 1, true),
     ("February", 2, true),
@@ -174,6 +175,7 @@ impl<'a> Reader<'a> {
             if digits == 4 {
                 return Some((j + 1, Written::Date { year: Some(n), month, day: None }));
             }
+            // classified(wire_fact): a Gregorian day of the month is 1-31, written in at most two digits
             if digits > 2 || !(1..=31).contains(&n) {
                 return None;
             }
@@ -194,6 +196,7 @@ impl<'a> Reader<'a> {
             return Some((k, Written::Date { year: None, month, day: Some(n) }));
         }
         let (n, digits) = self.integer(i)?;
+        // classified(wire_fact): a Gregorian day of the month is 1-31, written in at most two digits
         if digits <= 2 && (1..=31).contains(&n) {
             if let Some((month, _)) = self.word(i + 1).and_then(month_named) {
                 if let Some((year, 4)) = self.integer(i + 2) {
@@ -210,16 +213,20 @@ impl<'a> Reader<'a> {
         if digits == 4
             && self.mark(i + 1, "-")
             && self.mark(i + 3, "-")
+            // classified(wire_fact): ISO 8601 calendar dates write the month and day in two digits
             && b_digits <= 2
+            // classified(wire_fact): ISO 8601 calendar dates write the month and day in two digits
             && c_digits <= 2
             && (1..=12).contains(&b)
             && (1..=31).contains(&c)
         {
             return Some((i + 5, Written::Date { year: Some(n), month: b, day: Some(c) }));
         }
+        // classified(wire_fact): a US numeric date writes month and day in at most two digits (MM/DD/YYYY)
         if digits <= 2
             && self.mark(i + 1, "/")
             && self.mark(i + 3, "/")
+            // classified(wire_fact): a US numeric date writes month and day in at most two digits (MM/DD/YYYY)
             && b_digits <= 2
             && c_digits == 4
             && (1..=12).contains(&n)
@@ -254,6 +261,7 @@ impl<'a> Reader<'a> {
 
     fn time_at(&self, i: usize) -> Option<(usize, Written)> {
         let (hour, digits) = self.integer(i)?;
+        // classified(wire_fact): an hour of the clock is written in at most two digits
         if digits > 2 {
             return None;
         }
@@ -263,6 +271,7 @@ impl<'a> Reader<'a> {
         let mut clock = false;
         if self.mark(j, ":") && self.adjacent(i, j) && self.adjacent(j, j + 1) {
             let (m, m_digits) = self.integer(j + 1)?;
+            // classified(wire_fact): a clock's minutes are 00-59, two digits (ISO 8601)
             if m_digits != 2 || m > 59 {
                 return None;
             }
@@ -271,6 +280,7 @@ impl<'a> Reader<'a> {
             j += 2;
             if self.mark(j, ":") && self.adjacent(j - 1, j) && self.adjacent(j, j + 1) {
                 if let Some((s, 2)) = self.integer(j + 1) {
+                    // classified(wire_fact): a clock's seconds are 00-59 outside a leap second, which POSIX time does not count
                     if s <= 59 {
                         second = s;
                         j += 2;
@@ -292,6 +302,7 @@ impl<'a> Reader<'a> {
                 }
             }
             None => {
+                // classified(wire_fact): a 24-hour clock's hours are 00-23 (ISO 8601)
                 if !clock || hour > 23 {
                     return None;
                 }

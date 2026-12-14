@@ -22,8 +22,8 @@ use crate::harvest::{self, Item, Stretch, Summary};
 use crate::record::Receipt;
 use crate::{hex, Out, Sha};
 
-/// The spool format `write` and `write_items` write and every reader requires.
 // classified(wire_fact): the spool format this module writes, stated in SCHEMA.md
+/// The spool format `write` and `write_items` write and every reader requires.
 pub const FORMAT: u64 = 3;
 
 fn manifest(dir: &Path) -> Result<serde_json::Value, String> {
