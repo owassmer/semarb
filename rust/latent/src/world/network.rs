@@ -268,10 +268,11 @@ impl Coder {
             self.text_code
                 .forward(pool_texts(&self.reader, &self.pool, groups, &self.device)?),
         )?;
-        codes
-            .chunks_exact(CODE)
-            .map(|c| c.try_into().map_err(|_| "code of the wrong width".to_owned()))
-            .collect()
+        let (whole, rest) = codes.as_chunks::<CODE>();
+        if !rest.is_empty() || whole.len() != groups.len() {
+            return Err("codes of the wrong width".into());
+        }
+        Ok(whole.to_vec())
     }
 }
 /// Cross-attention from a row's own tokens to the tokens of the subjects bearing on it
