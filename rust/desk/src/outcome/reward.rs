@@ -635,6 +635,28 @@ pub fn counts(program: &Program, own: &Walk, other: &Walk) -> bool {
     !program.both_sides || other.reaches
 }
 
+/// Coarse 2-tier price-level stratification (`true` for tail quotes `<= 10 ticks`, e.g., 1–10¢
+/// deep LIP bids; `false` for active body markets `> 10 ticks`). Keeps sample counts dense right
+/// after startup while preventing 50¢ ATM fills from contaminating deep LIP fill-risk bounds.
+fn is_tail_price(price: &Q, tick: &PosQ) -> bool {
+    // classified(measured_machine): ten venue ticks separates extreme tail LIP bids from active body markets
+    let tail_ticks = 10u64;
+    let ticks = price.over(Sign::Pos, tick).floored().floor;
+    match word(&ticks) {
+        Some(v) => v <= tail_ticks,
+        None => false,
+    }
+}
+
+/// One active reward program's anchor price and concave sizing knee (`S / m`: matching the
+/// competing book's score for 50% pool share, raised where needed to clear `minimum_payout` over
+/// the remaining period, and capped at `target_size` where declared).
+#[derive(Clone, PartialEq, Eq)]
+pub struct AnchorQuote {
+    pub limit: Q,
+    pub knee_size: Option<Q>,
+}
+
 /// A kind of resting quote: a reward law's coordinate.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Kind {
@@ -642,6 +664,8 @@ pub struct Kind {
     pub buy: bool,
     /// The horizon: two to this many seconds.
     pub octave: u32,
+    /// True for tail quotes (`<= 10 ticks`) so deep LIP bids never pool with active ATM markets.
+    pub tail_price: bool,
     /// Ask less bid when the quote joined the touch, where both were quoted.
     pub spread: Option<String>,
 }
@@ -661,6 +685,7 @@ pub struct Count {
 struct Window {
     start_ns: u64,
     price: Q,
+    tail_price: bool,
     scores: Q,
     spread: Option<String>,
     last_ns: u64,
@@ -755,9 +780,45 @@ impl Rewards {
         self.refused.clear();
     }
 
+    /// Record one declaration event (`VenueTermDeclared` or `AgreementTerms`) without touching
+    /// `View` yet, so checkpoint-resumed `live` (scanning `ops::LedgerReader`) and `replay`
+    /// resolve the exact same set of declarations against the view at the gap end cut.
+    pub fn note_declaration_event(
+        &mut self,
+        event: &Event,
+        agreements: &mut BTreeMap<Key, (exact::name::Agreement, Vec<Param>)>,
+    ) {
+        if let Event::VenueTermDeclared(record) = event {
+            if let VenueTermRule::RestingReward(spec) = &record.rule {
+                self.rules
+                    .insert(spec.program_registry.as_bytes().to_vec(), (**spec).clone());
+            }
+        }
+        if let Event::AgreementTerms { agreement, params } = event {
+            let key = scoped_key(agreement.id());
+            agreements.insert(key, (agreement.clone(), params.clone()));
+        }
+    }
+
+    /// Resolve every collected agreement against `view` at the resume cut in deterministic key
+    /// order, matching `live` checkpoint resumes and `replay` gaps bit-for-bit.
+    pub fn resolve_declarations(
+        &mut self,
+        view: &View,
+        agreements: &BTreeMap<Key, (exact::name::Agreement, Vec<Param>)>,
+    ) {
+        self.waiting.clear();
+        self.programs.clear();
+        self.of_market.clear();
+        self.ticks.clear();
+        self.refused.clear();
+        for (agreement, params) in agreements.values() {
+            self.read(view, agreement, params);
+        }
+    }
+
     /// Apply only declaration events from `step` (resting-reward rules, agreement terms, and
-    /// listings), skipping book scoring. Used during gap rebuilds and replay gaps so declared
-    /// programs remain identical across live and replay without double-counting windows.
+    /// listings), skipping book scoring. Used during steady-state observation.
     pub fn observe_declarations(&mut self, view: &View, step: &intake::FoldOutcome) {
         for event in &step.events {
             if let Event::VenueTermDeclared(record) = event {
@@ -1021,7 +1082,7 @@ impl Rewards {
                 (&ask_walk, &bid_walk, asks, &bid_walk.best)
             };
             let counted = counts(program, own, other);
-            let mut closed: Vec<(u32, bool, u128, Option<String>)> = Vec::new();
+            let mut closed: Vec<(u32, bool, bool, u128, Option<String>)> = Vec::new();
             let windows = self.open.entry((origin.to_owned(), id.clone(), buy)).or_default();
             let mut octave = 0u32;
             while let Some(horizon) = horizon_ns(octave) {
@@ -1045,7 +1106,13 @@ impl Rewards {
                         w.last_ns = upto;
                     }
                     if end.is_some_and(|end| end <= now_ns) {
-                        closed.push((octave, w.filled, w.integral / u128::from(horizon), w.spread.clone()));
+                        closed.push((
+                            octave,
+                            w.tail_price,
+                            w.filled,
+                            w.integral / u128::from(horizon),
+                            w.spread.clone(),
+                        ));
                         ended = true;
                     } else {
                         // The opposite quote at the quote's price may have filled it.
@@ -1077,6 +1144,7 @@ impl Rewards {
                         windows[slot] = Some(Window {
                             start_ns: now_ns,
                             price: anchor.clone(),
+                            tail_price: is_tail_price(anchor, tick),
                             scores: own.scores.clone(),
                             spread: spread.clone(),
                             last_ns: now_ns,
@@ -1088,7 +1156,7 @@ impl Rewards {
                 }
                 octave += 1;
             }
-            for (octave, filled, retained, spread) in closed {
+            for (octave, tail_price, filled, retained, spread) in closed {
                 let next = u64::try_from(self.kinds.len()).expect("a count of kinds");
                 let count = self
                     .kinds
@@ -1096,6 +1164,7 @@ impl Rewards {
                         origin: origin.to_owned(),
                         buy,
                         octave,
+                        tail_price,
                         spread,
                     })
                     .or_insert(Count {
@@ -1114,17 +1183,23 @@ impl Rewards {
         }
     }
 
-    /// Anchor prices of active resting-reward programs on `view`, keyed by `(origin, market, buy)`.
-    /// `Scoped::from_view` includes these beside `[touch, touch + 1 tick]` so Kalshi's 1/5-target
-    /// reference bids (multiplier 1.0) compete directly in `decide`'s menu.
-    pub fn anchors(&self, view: &Folded) -> BTreeMap<(String, Key, bool), Vec<Q>> {
-        let mut out: BTreeMap<(String, Key, bool), Vec<Q>> = BTreeMap::new();
+    /// Anchor prices and concave sizing knees of active resting-reward programs on `view`, keyed
+    /// by `(origin, market, buy)`. `Scoped::from_view` includes these beside `[touch, touch + 1 tick]`
+    /// sized to the pool's concave efficiency knee `S / m` rather than saturating a thin pool with
+    /// 100% of cash.
+    pub fn anchors(&self, view: &Folded) -> BTreeMap<(String, Key, bool), Vec<AnchorQuote>> {
+        let mut out: BTreeMap<(String, Key, bool), Vec<AnchorQuote>> = BTreeMap::new();
         let Some(now) = view.current_utc().map(|at| at.ticks_ns().to_q()) else {
             return out;
         };
         if self.of_market.is_empty() {
             return out;
         }
+        let Some(per_second) = PosMag::from_u64(NS_PER_SECOND).map(PosQ::whole) else {
+            return out;
+        };
+        // classified(measured_machine): 4x minimum_payout headroom lets concave-knee quotes clear payout floor even under early Chernoff retention bounds (~0.25)
+        let payout_headroom = Q::from_u64(4);
         for cell in view.market.cells() {
             let Some(book) = &cell.book else {
                 continue;
@@ -1142,16 +1217,63 @@ impl Rewards {
                 let Some(program) = self.programs.get(id) else {
                     continue;
                 };
-                if !program.active(&now) {
+                let Some((_, _, effective_end_ns)) = program.window_at(&now) else {
                     continue;
-                }
+                };
+                let left = effective_end_ns.sub(&now).over(Sign::Pos, &per_second);
+                let period_pool = program
+                    .side_snapshot_at(&now)
+                    .mul(&left)
+                    .over(Sign::Pos, &program.snapshot_seconds);
                 for (buy, levels) in [(true, &bids), (false, &asks)] {
                     let w = walk(program, &tick, buy, levels);
-                    if let Some(anchor) = w.anchor {
-                        let prices = out.entry((cell.origin.clone(), market.clone(), buy)).or_default();
-                        if !prices.contains(&anchor) {
-                            prices.push(anchor);
+                    let Some(anchor) = w.anchor.clone() else {
+                        continue;
+                    };
+                    let m = multiplier(program, &tick, buy, levels, &w, &anchor);
+                    let knee_size = positive(&m).and_then(|m_pos| {
+                        let base_knee = w.scores.over(Sign::Pos, &m_pos);
+                        let mut q_target = base_knee.clone();
+                        if program.minimum_payout.is_positive() {
+                            let target_payout = payout_headroom.mul(&program.minimum_payout);
+                            if period_pool.compare(&target_payout) == Cmp::Greater {
+                                if let Some(denom) = positive(&period_pool.sub(&target_payout)) {
+                                    let floor_q = base_knee
+                                        .mul(&target_payout)
+                                        .over(Sign::Pos, &denom);
+                                    if floor_q.compare(&q_target) == Cmp::Greater {
+                                        q_target = floor_q;
+                                    }
+                                }
+                            } else {
+                                // Small remaining pool: leave uncapped (full pool headroom) so the
+                                // quote can still clear minimum_payout if feasible.
+                                return None;
+                            }
                         }
+                        if program.target.is_positive()
+                            && q_target.compare(&program.target) == Cmp::Greater
+                        {
+                            q_target = program.target.clone();
+                        }
+                        q_target.is_positive().then_some(q_target)
+                    });
+                    let entry = out
+                        .entry((cell.origin.clone(), market.clone(), buy))
+                        .or_default();
+                    if let Some(existing) = entry.iter_mut().find(|a| a.limit == anchor) {
+                        if let (Some(cur), Some(new_q)) = (&existing.knee_size, &knee_size) {
+                            if new_q.compare(cur) == Cmp::Greater {
+                                existing.knee_size = knee_size;
+                            }
+                        } else if existing.knee_size.is_none() {
+                            existing.knee_size = knee_size;
+                        }
+                    } else {
+                        entry.push(AnchorQuote {
+                            limit: anchor,
+                            knee_size,
+                        });
                     }
                 }
             }
@@ -1291,6 +1413,7 @@ impl Rewards {
                         origin: leg.origin.clone(),
                         buy,
                         octave,
+                        tail_price: is_tail_price(&leg.limit, &tick),
                         spread: spread.clone(),
                     };
                     octave += 1;
@@ -1532,6 +1655,7 @@ mod tests {
             origin: "control".into(),
             buy,
             octave,
+            tail_price: is_tail_price(&q(50, 100), &cent()),
             spread: Some(format_ratio(&q(2, 100))),
         };
         let one_second = rewards.kinds.get(&kind(true, 0)).unwrap();
@@ -1546,6 +1670,11 @@ mod tests {
         let offers: u64 = rewards.kinds.iter().filter(|(k, _)| !k.buy).map(|(_, c)| c.filled).sum();
         let bids_filled: u64 = rewards.kinds.iter().filter(|(k, _)| k.buy).map(|(_, c)| c.filled).sum();
         assert!(offers > 0 && bids_filled == 0);
+        // Deep 1-10c LIP bids sit in the tail_price tier, isolated from 50c ATM markets.
+        assert!(is_tail_price(&q(1, 100), &cent()));
+        assert!(is_tail_price(&q(2, 100), &cent()));
+        assert!(is_tail_price(&q(10, 100), &cent()));
+        assert!(!is_tail_price(&q(50, 100), &cent()));
     }
 
     fn pmus_spec() -> RestingRewardSpec {

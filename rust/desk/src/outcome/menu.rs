@@ -3,6 +3,7 @@
 //! displayed depth each act takes.
 use super::{
     opposite,
+    reward::AnchorQuote,
     world::{BankrollState, ClaimEntry, ScopeFactor, WorldDomain},
     Course, Leg, Order, Position, Posting, Resolution,
 };
@@ -809,7 +810,7 @@ impl Scoped {
         lowered: &LoweredJointRelation,
         chain: [u8; 32],
         bankroll: &BankrollState,
-        reward_anchors: &BTreeMap<(String, Key, bool), Vec<Q>>,
+        reward_anchors: &BTreeMap<(String, Key, bool), Vec<AnchorQuote>>,
     ) -> Result<Self, String> {
         let now = view.current_utc().ok_or("missing view clock")?;
         let at = view.last_stamp().ok_or("missing view stamp")?;
@@ -1177,7 +1178,7 @@ impl Scoped {
         inventory: &Arc<LiquidityInventory>,
         reserved: &Arc<Vec<RouteUse>>,
         refusals: &mut BTreeMap<String, u64>,
-        reward_anchors: &BTreeMap<(String, Key, bool), Vec<Q>>,
+        reward_anchors: &BTreeMap<(String, Key, bool), Vec<AnchorQuote>>,
     ) -> Result<Menu, String> {
         let books: Vec<&LiveBook> = scope.iter().map(|&i| &markets[i]).collect();
         let mut claims: Vec<ClaimEntry> = Vec::new();
@@ -1229,19 +1230,31 @@ impl Scoped {
                     refuse("unwind: the venue takes no sale here".into());
                     continue;
                 }
-                let levels = if exit == Side::Buy { &m.asks } else { &m.bids };
+                if conditions.limit_mode(false, true).is_err() {
+                    refuse("unwind: immediate orders refused by venue".into());
+                    continue;
+                }
+                let (levels, round) = if exit == Side::Buy {
+                    (&m.asks, Rounding::Up)
+                } else {
+                    (&m.bids, Rounding::Down)
+                };
                 let mut available = Q::zero();
                 for level in levels {
                     available = available.add(&level.qty);
                     let qty = held.holding.quantity.min(&available);
-                    let Opt::Some { value: count } = least_fills(&qty, &m.lot) else {
-                        refuse("unwind: off the least-fill grid".into());
-                        break;
+                    let limit = round.apply(&m.tick, &level.price);
+                    let range = match conditions.lots(&m.lot, &limit, &qty) {
+                        Ok(range) => range,
+                        Err(reason) => {
+                            refuse(format!("unwind: lot range: {reason}"));
+                            break;
+                        }
                     };
-                    if !count.is_positive() {
+                    if !range.contains(&range.last) {
                         continue;
                     }
-                    match bind_leg(m, exit, LimitMode::IOC, level.price.clone(), lot_mul(&m.lot, &count), true, routes)
+                    match bind_leg(m, exit, LimitMode::IOC, limit, lot_mul(&m.lot, &range.last), true, routes)
                         .and_then(|(leg, lot, uses)| {
                             Alternative::orders(ActKind::UnwindPosition, vec![leg], vec![lot], uses)
                         }) {
@@ -1317,20 +1330,26 @@ impl Scoped {
                     continue;
                 };
                 let touch = round.apply(&m.tick, &front.price);
-                let mut candidate_limits = vec![touch.clone()];
+                let mut candidate_limits: Vec<(Q, Option<Q>)> = vec![(touch.clone(), None)];
                 let inside = touch.add(&inward);
-                if !candidate_limits.contains(&inside) {
-                    candidate_limits.push(inside);
+                if !candidate_limits.iter().any(|(l, _)| *l == inside) {
+                    candidate_limits.push((inside, None));
                 }
-                if let Some(anchors) = reward_anchors.get(&(m.origin.clone(), m.key.clone(), side == Side::Buy)) {
+                if let Some(anchors) =
+                    reward_anchors.get(&(m.origin.clone(), m.key.clone(), side == Side::Buy))
+                {
                     for a in anchors {
-                        let aligned = round.apply(&m.tick, a);
-                        if !candidate_limits.contains(&aligned) {
-                            candidate_limits.push(aligned);
+                        let aligned = round.apply(&m.tick, &a.limit);
+                        if let Some(existing) =
+                            candidate_limits.iter_mut().find(|(l, _)| *l == aligned)
+                        {
+                            existing.1 = a.knee_size.clone();
+                        } else {
+                            candidate_limits.push((aligned, a.knee_size.clone()));
                         }
                     }
                 }
-                for limit in candidate_limits {
+                for (limit, knee_size) in candidate_limits {
                     if !limit.is_positive() {
                         continue;
                     }
@@ -1370,7 +1389,8 @@ impl Scoped {
                         &PosQ::one(),
                         &proposer::qmath::q_div(&cash, &per_lot).map_err(|e| e.to_string())?,
                     );
-                    let range = match conditions.lots(&m.lot, &limit, &lot_mul(&m.lot, &most)) {
+                    let max_qty = lot_mul(&m.lot, &most);
+                    let range = match conditions.lots(&m.lot, &limit, &max_qty) {
                         Ok(range) => range,
                         Err(reason) => {
                             refuse(format!("quote: lot range: {reason}"));
@@ -1380,7 +1400,17 @@ impl Scoped {
                     if !most.is_positive() || !range.contains(&range.last) {
                         continue;
                     }
-                    match bind_leg(m, side, mode, limit, lot_mul(&m.lot, &range.last), false, routes)
+                    let chosen_lots = match &knee_size {
+                        Some(knee) if knee.is_positive() => {
+                            let knee_lots = Rounding::Up.apply(
+                                &PosQ::one(),
+                                &knee.over(exact::num::Sign::Pos, &m.lot),
+                            );
+                            knee_lots.max(&range.first).min(&range.last)
+                        }
+                        Some(_) | None => range.last,
+                    };
+                    match bind_leg(m, side, mode, limit, lot_mul(&m.lot, &chosen_lots), false, routes)
                         .and_then(|(leg, lot, uses)| {
                             Alternative::orders(ActKind::PassiveQuote, vec![leg], vec![lot], uses)
                         }) {

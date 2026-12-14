@@ -34,6 +34,53 @@ use view::{scoped_key, Event, Folded, Key, View};
 
 // classified(wire_fact): five one-sided bounds per fill kind (1 marginal + 4 outcome-conditioned)
 const JOINT_BOUNDS_PER_KIND: u64 = 5;
+// classified(measured_machine): predictable power-of-two size floors span 2^-10 (~0.001) to 2^20 (1,048,576) lots
+const MIN_SIZE_OCTAVE: i32 = -10;
+// classified(measured_machine): upper cap on power-of-two size floor octave (2^20 = 1,048,576 lots)
+const MAX_SIZE_OCTAVE: i32 = 20;
+
+/// Exact power of two `2^k` in `Q` for `k ∈ [MIN_SIZE_OCTAVE, MAX_SIZE_OCTAVE]`.
+fn pow2_q(k: i32) -> Q {
+    let shift = k.unsigned_abs();
+    let mag = 1u64 << shift;
+    if k >= 0 {
+        Q::from_u64(mag)
+    } else {
+        Q::from_u64_ratio(Sign::Pos, 1, PosMag::from_u64(mag).expect("positive power of two"))
+    }
+}
+
+/// Largest integer `k ∈ [MIN_SIZE_OCTAVE, MAX_SIZE_OCTAVE]` such that `2^k <= q`, or `None` when
+/// `q < 2^MIN_SIZE_OCTAVE`. Predictable at order issue time so every trial in bucket `k` has
+/// `quantity >= 2^k` and thin 1-lot books can never poison multi-lot fill laws.
+fn size_octave_floor(q: &Q) -> Option<i32> {
+    if !q.is_positive() {
+        return None;
+    }
+    if q.compare(&Q::one()) != Cmp::Less {
+        let mut best = 0i32;
+        for k in 1..=MAX_SIZE_OCTAVE {
+            if pow2_q(k).compare(q) != Cmp::Greater {
+                best = k;
+            } else {
+                break;
+            }
+        }
+        Some(best)
+    } else {
+        (MIN_SIZE_OCTAVE..0)
+            .rev()
+            .find(|&k| pow2_q(k).compare(q) != Cmp::Greater)
+    }
+}
+
+/// Smallest integer `k ∈ [MIN_SIZE_OCTAVE, MAX_SIZE_OCTAVE]` such that `2^k >= q`.
+fn size_octave_ceil(q: &Q) -> Option<i32> {
+    if !q.is_positive() {
+        return None;
+    }
+    (MIN_SIZE_OCTAVE..=MAX_SIZE_OCTAVE).find(|&k| pow2_q(k).compare(q) != Cmp::Less)
+}
 
 /// A kind of order: a fill law's coordinate.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -47,6 +94,8 @@ pub struct Kind {
     pub through: Option<String>,
     /// Ask less bid at issue, where both were quoted.
     pub spread: Option<String>,
+    /// Predictable power-of-two lower bound on order quantity (`quantity >= 2^min_size_octave`).
+    pub min_size_octave: i32,
 }
 
 /// What has been counted of one kind: marginal arrival fills, plus settlement-conditioned fill
@@ -135,6 +184,7 @@ impl Fills {
                                 baseline.ask.as_ref(),
                             ),
                             spread: spread(baseline.bid.as_ref(), baseline.ask.as_ref()),
+                            min_size_octave: 0,
                         },
                         arrival_ns,
                         quantity: action.quantity.clone(),
@@ -165,29 +215,39 @@ impl Fills {
                 if label.censored {
                     return;
                 }
-                let next = u64::try_from(self.kinds.len()).expect("a count of kinds");
+                let Some(top_k) = size_octave_floor(&open.quantity) else {
+                    return;
+                };
+                let bot_k = if top_k >= 0 { 0 } else { top_k };
                 let filled_whole = *filled == open.quantity;
-                let count = self.kinds.entry(open.kind.clone()).or_insert_with(|| Count {
-                    first: next,
-                    labels: 0,
-                    whole: 0,
-                    paid_labels: 0,
-                    paid_whole: 0,
-                    unpaid_labels: 0,
-                    unpaid_whole: 0,
-                    least: open.quantity.clone(),
-                });
-                count.labels += 1;
-                if filled_whole {
-                    count.whole += 1;
+                for k in bot_k..=top_k {
+                    let kind = Kind {
+                        min_size_octave: k,
+                        ..open.kind.clone()
+                    };
+                    let next = u64::try_from(self.kinds.len()).expect("a count of kinds");
+                    let count = self.kinds.entry(kind.clone()).or_insert_with(|| Count {
+                        first: next,
+                        labels: 0,
+                        whole: 0,
+                        paid_labels: 0,
+                        paid_whole: 0,
+                        unpaid_labels: 0,
+                        unpaid_whole: 0,
+                        least: open.quantity.clone(),
+                    });
+                    count.labels += 1;
+                    if filled_whole {
+                        count.whole += 1;
+                    }
+                    count.least = count.least.min(&open.quantity);
+                    // Record at most one arrival trial per `(listing, kind)` to grade on final settlement.
+                    self.pending_settlement
+                        .entry(open.listing.clone())
+                        .or_default()
+                        .entry(kind)
+                        .or_insert(filled_whole);
                 }
-                count.least = count.least.min(&open.quantity);
-                // Record at most one arrival trial per `(listing, kind)` to grade on final settlement.
-                self.pending_settlement
-                    .entry(open.listing)
-                    .or_default()
-                    .entry(open.kind)
-                    .or_insert(filled_whole);
             }
         }
     }
@@ -248,7 +308,7 @@ impl Fills {
     /// A digest of every count: the kinds in order, each with what was counted of it.
     pub fn digest(&self) -> [u8; 32] {
         let mut h = crate::markout::Sha256::new();
-        h.update(b"semarb:fill-counts:v2");
+        h.update(b"semarb:fill-counts:v3");
         h.update(self.unmeasured.to_le_bytes());
         for (kind, count) in &self.kinds {
             crate::markout::field(&mut h, format!("{kind:?}").as_bytes());
@@ -312,22 +372,43 @@ impl Fills {
                         Some((bid, ask)) => (bid.clone(), ask.clone()),
                         None => (None, None),
                     };
-                    let kind = Kind {
+                    let base_kind = Kind {
                         origin: leg.origin.clone(),
                         buy,
                         immediate: true,
                         post_only: leg.mode.post_only,
                         through: through(buy, &leg.limit, bid.as_ref(), ask.as_ref()),
                         spread: spread(bid.as_ref(), ask.as_ref()),
+                        min_size_octave: 0,
                     };
-                    let Some(count) = self.kinds.get(&kind) else {
-                        refuse("fill law: no order of this kind has been labelled at its arrival");
-                        continue;
-                    };
-                    if leg.quantity.compare(&count.least) == Cmp::Greater {
+                    let Some(need_k) = size_octave_ceil(&leg.quantity) else {
                         refuse("fill law: larger than every order of its kind counted");
                         continue;
+                    };
+                    // Find the smallest predictable size bucket `k >= need_k` present (so `count.least >= 2^k >= leg.quantity`).
+                    let mut chosen: Option<&Count> = None;
+                    let mut any_for_base = false;
+                    for k in MIN_SIZE_OCTAVE..=MAX_SIZE_OCTAVE {
+                        let probe = Kind {
+                            min_size_octave: k,
+                            ..base_kind.clone()
+                        };
+                        if let Some(c) = self.kinds.get(&probe) {
+                            any_for_base = true;
+                            if k >= need_k && leg.quantity.compare(&c.least) != Cmp::Greater {
+                                chosen = Some(c);
+                                break;
+                            }
+                        }
                     }
+                    let Some(count) = chosen else {
+                        refuse(if any_for_base {
+                            "fill law: larger than every order of its kind counted"
+                        } else {
+                            "fill law: no order of this kind has been labelled at its arrival"
+                        });
+                        continue;
+                    };
                     let share = (count.first + 1) * (count.first + 2);
                     let alpha = risk
                         .over(
@@ -525,5 +606,20 @@ mod tests {
             "adverse selection puts P(fill|paid) strictly below P(fill|!paid)"
         );
         assert!(q_neg_hi.compare(&Q::one()) != Cmp::Greater);
+    }
+
+    #[test]
+    fn size_octaves_prevent_one_lot_trials_from_poisoning_multi_lot_fill_laws() {
+        assert_eq!(size_octave_floor(&Q::from_u64(1)), Some(0));
+        assert_eq!(size_octave_floor(&Q::from_u64(50)), Some(5));
+        assert_eq!(size_octave_ceil(&Q::from_u64(25)), Some(5));
+        assert_eq!(size_octave_ceil(&q(5, 100)), Some(-4));
+        assert_eq!(size_octave_floor(&q(5, 100)), Some(-5));
+        // 50-lot trials populate k = 0..=5; a 1-lot trial populates k = 0 only,
+        // leaving k = 5 (`least = 50 >= 25`) intact for a 25-lot unwind while still
+        // refusing a 500-lot order (`need_k = 9`).
+        assert!(pow2_q(5).compare(&Q::from_u64(25)) != Cmp::Less);
+        assert!(pow2_q(5).compare(&Q::from_u64(50)) != Cmp::Greater);
+        assert!(pow2_q(5).compare(&Q::from_u64(500)) == Cmp::Less);
     }
 }
