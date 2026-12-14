@@ -896,7 +896,8 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
                 continue;
             }
             let has_init = !ws_spec.global_channels.is_empty()
-                || (has_creds && !ws_spec.authed_channels.is_empty());
+                || (has_creds && !ws_spec.authed_channels.is_empty())
+                || matches!(&ws_spec.grammar, WsSubscribeGrammar::Template { fixed_topics, .. } if !fixed_topics.is_empty());
             let has_sym = ws_spec.uses_discovered_symbols
                 && match &ws_spec.grammar {
                     WsSubscribeGrammar::JsonCmdParams {
@@ -910,6 +911,7 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
                     | WsSubscribeGrammar::TypedChannelEnvelope {
                         symbol_channels, ..
                     } => !symbol_channels.is_empty(),
+                    WsSubscribeGrammar::Template { symbol_topics, .. } => !symbol_topics.is_empty(),
                 };
             if !has_init && !has_sym {
                 continue;

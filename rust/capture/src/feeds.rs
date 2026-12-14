@@ -65,8 +65,59 @@ fn subscription_wait(grammar: &WsSubscribeGrammar) -> Duration {
     match grammar {
         WsSubscribeGrammar::JsonCmdParams { .. } => WS_IDLE_RECONNECT,
         WsSubscribeGrammar::NestedSubscribeObject { .. }
-        | WsSubscribeGrammar::TypedChannelEnvelope { .. } => WS_UNCORRELATED_SEND_INTERVAL,
+        | WsSubscribeGrammar::TypedChannelEnvelope { .. }
+        | WsSubscribeGrammar::Template { .. } => WS_UNCORRELATED_SEND_INTERVAL,
     }
+}
+
+/// A declared subscribe message with the connection's command number and one message's topics
+/// filled in where it holds the whole strings `"$id"` and `"$topics"`.
+fn template_message(message: &str, id: u64, topics: &[Value]) -> Result<String, String> {
+    fn fill(value: Value, id: u64, topics: &[Value]) -> Value {
+        match value {
+            Value::String(text) if text == "$id" => json!(id),
+            Value::String(text) if text == "$topics" => Value::Array(topics.to_vec()),
+            Value::Array(items) => Value::Array(items.into_iter().map(|item| fill(item, id, topics)).collect()),
+            Value::Object(members) => {
+                Value::Object(members.into_iter().map(|(key, member)| (key, fill(member, id, topics))).collect())
+            }
+            leaf @ (Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_)) => leaf,
+        }
+    }
+    let template: Value = serde_json::from_str(message).map_err(|e| format!("ws template message: {e}"))?;
+    Ok(fill(template, id, topics).to_string())
+}
+
+/// A declared topic: a symbol topic with its symbol filled in where it holds the whole string
+/// `"$symbol"`, and each `{"$join": separator, "parts": [...]}` it holds as its parts joined by
+/// the separator; a fixed topic as declared.
+fn template_topic(topic: &str, symbol: Option<&str>) -> Result<Value, String> {
+    fn fill(value: Value, symbol: Option<&str>) -> Result<Value, String> {
+        match value {
+            Value::String(text) if text == "$symbol" => symbol.map(|s| json!(s)).ok_or_else(|| "a fixed topic names $symbol".to_owned()),
+            Value::Object(members) if members.contains_key("$join") => {
+                let separator = members.get("$join").and_then(Value::as_str).ok_or("a $join names its separator")?.to_owned();
+                let parts = members.get("parts").and_then(Value::as_array).ok_or("a $join lists its parts")?;
+                let mut pieces = Vec::with_capacity(parts.len());
+                for part in parts {
+                    let Value::String(piece) = fill(part.clone(), symbol)? else {
+                        return Err("a $join joins strings".into());
+                    };
+                    pieces.push(piece);
+                }
+                Ok(json!(pieces.join(&separator)))
+            }
+            Value::Array(items) => items.into_iter().map(|item| fill(item, symbol)).collect::<Result<Vec<_>, _>>().map(Value::Array),
+            Value::Object(members) => members
+                .into_iter()
+                .map(|(key, member)| fill(member, symbol).map(|filled| (key, filled)))
+                .collect::<Result<serde_json::Map<_, _>, _>>()
+                .map(Value::Object),
+            leaf @ (Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_)) => Ok(leaf),
+        }
+    }
+    let template: Value = serde_json::from_str(topic).map_err(|e| format!("ws template topic: {e}"))?;
+    fill(template, symbol)
 }
 const HTTP_OK_FRAME_KIND: u16 = 200;
 
@@ -1355,6 +1406,25 @@ fn send_ws_init(
     budget: &Messages,
     cmd_id: &mut u64,
 ) -> Result<(), String> {
+    if let WsSubscribeGrammar::Template { message, fixed_topics, .. } = &spec.grammar {
+        // The topics a template subscribes at connect, chunk_size to a message.
+        let topics = fixed_topics
+            .iter()
+            .map(|topic| template_topic(topic, None))
+            .collect::<Result<Vec<_>, _>>()?;
+        for chunk in topics.chunks(spec.chunk_size.max(1)) {
+            if let Some(key) = &budget.key {
+                governor
+                    .acquire(key, Priority::LiveDiscovery, stop, Some(Instant::now() + CONNECT_TIMEOUT))
+                    .map_err(|e| format!("ws init quota: {e:?}"))?;
+            }
+            let text = template_message(message, *cmd_id, chunk)?;
+            *cmd_id += 1;
+            ws.send_text_nonblocking_safe(&text).map_err(|e| format!("ws send init: {e}"))?;
+            record_ws_out(sink, stop, stream_id, origin, &spec.channel, account, text.into_bytes());
+        }
+        return Ok(());
+    }
     let mut channels: Vec<&str> = spec.global_channels.iter().map(String::as_str).collect();
     if authed {
         for ch in &spec.authed_channels {
@@ -1476,6 +1546,8 @@ fn send_ws_init(
             }
             Ok(())
         }
+        // A template's topics went out above, before the channel lists, which it does not use.
+        WsSubscribeGrammar::Template { .. } => Ok(()),
     }
 }
 
@@ -1661,7 +1733,7 @@ fn sync_ws_symbol_diff(
     }
     if !to_add.is_empty() {
         let channels_per_chunk = match &spec.grammar {
-            WsSubscribeGrammar::JsonCmdParams { .. } => 1usize,
+            WsSubscribeGrammar::JsonCmdParams { .. } | WsSubscribeGrammar::Template { .. } => 1usize,
             WsSubscribeGrammar::NestedSubscribeObject {
                 symbol_channels, ..
             }
@@ -1680,6 +1752,35 @@ fn sync_ws_symbol_diff(
     }
 
     match &spec.grammar {
+        WsSubscribeGrammar::Template { message, symbol_topics, .. } => {
+            if symbol_topics.is_empty() {
+                return Ok(SyncStep::Current);
+            }
+            let Some(chunk) = to_add.chunks(chunk_size).next() else {
+                return Ok(SyncStep::Current);
+            };
+            if let Some(wait) = budget.delay(governor) {
+                return Ok(SyncStep::Wait(wait));
+            }
+            // Every symbol topic for every symbol of the chunk, in one message.
+            let mut topics = Vec::with_capacity(chunk.len() * symbol_topics.len());
+            for symbol in chunk {
+                for topic in symbol_topics {
+                    topics.push(template_topic(topic, Some(symbol))?);
+                }
+            }
+            let text = template_message(message, *cmd_id, &topics)?;
+            *cmd_id += 1;
+            *subs_sent += 1;
+            ws.send_text_nonblocking_safe(&text).map_err(|e| format!("ws send add: {e}"))?;
+            record_ws_out(sink, stop, stream_id, origin, &spec.channel, account, text.into_bytes());
+            budget.sent = 0;
+            budget.chunk.clear();
+            for symbol in chunk {
+                subscribed.insert(symbol.clone());
+            }
+            Ok(SyncStep::Sent)
+        }
         WsSubscribeGrammar::JsonCmdParams {
             symbol_field,
             symbol_channels,
@@ -1845,6 +1946,21 @@ struct LiveWsConn {
     seen_first_in: bool,
     last_activity: Instant,
     last_ping: Instant,
+    /// When the application keepalive a template declares was last sent.
+    last_keepalive: Instant,
+}
+
+/// Send the application keepalive a stream's template declares, once its interval has passed.
+fn send_keepalive(conn: &mut LiveWsConn, spec: &WsStreamSpec, now: Instant) -> Result<(), ()> {
+    let WsSubscribeGrammar::Template { keepalive: Some((text, every)), .. } = &spec.grammar else {
+        return Ok(());
+    };
+    if now.duration_since(conn.last_keepalive) < Duration::from_secs(*every) {
+        return Ok(());
+    }
+    conn.ws.send_text_nonblocking_safe(text).map_err(|_| ())?;
+    conn.last_keepalive = now;
+    Ok(())
 }
 
 struct ReactorSlot {
@@ -1972,6 +2088,7 @@ fn dial_nonblocking_ws(
         seen_first_in: false,
         last_activity: now,
         last_ping: now,
+        last_keepalive: now,
     })
 }
 
@@ -2554,7 +2671,9 @@ pub fn run_dynamic_ws_pool(
         for slot in &mut slots {
             let mut drop_conn = false;
             if let Some(ref mut c) = slot.conn {
-                if now_liveness.duration_since(c.last_activity) >= WS_IDLE_RECONNECT {
+                if now_liveness.duration_since(c.last_activity) >= WS_IDLE_RECONNECT
+                    || send_keepalive(c, &spec, now_liveness).is_err()
+                {
                     drop_conn = true;
                 } else if now_liveness.duration_since(c.last_ping) >= WS_PING_INTERVAL {
                     if c.ws.send_ping_nonblocking_safe(&[]).is_err() {
@@ -2794,7 +2913,9 @@ pub fn run_sharded_ws_worker(
                     Err(_) => break,
                 }
             } else {
-                if conn.last_activity.elapsed() >= WS_IDLE_RECONNECT {
+                if conn.last_activity.elapsed() >= WS_IDLE_RECONNECT
+                    || send_keepalive(&mut conn, &spec, Instant::now()).is_err()
+                {
                     break;
                 }
                 if conn.last_ping.elapsed() >= WS_PING_INTERVAL {
@@ -3688,7 +3809,39 @@ pub fn run_ibkr_flex_worker(
 mod tests {
     use super::{
         append_query_param, ends_with_bytes, flex_error_is_retryable, shard_of_symbol,
+        template_message, template_topic,
     };
+
+    /// A declared subscribe template fills its whole-string placeholders and nothing else, for the
+    /// topic shapes the venues take: Deribit's channel names joined with dots, OKX's objects of a
+    /// channel and an instrument, Polymarket's bare asset ids. A fixed topic names no symbol.
+    #[test]
+    fn a_subscribe_template_fills_its_placeholders_whole() {
+        use serde_json::{json, Value};
+        let deribit = template_topic(r#"{"$join":".","parts":["book","$symbol","100ms"]}"#, Some("BTC-PERPETUAL")).unwrap();
+        assert_eq!(deribit, json!("book.BTC-PERPETUAL.100ms"));
+        let okx = template_topic(r#"{"channel":"books","instId":"$symbol"}"#, Some("BTC-USDT-SWAP")).unwrap();
+        assert_eq!(okx, json!({"channel":"books","instId":"BTC-USDT-SWAP"}));
+        let polymarket = template_topic(r#""$symbol""#, Some("71342451366688283247716639261306854450946257631229180124192467578996080703008")).unwrap();
+        assert_eq!(polymarket, json!("71342451366688283247716639261306854450946257631229180124192467578996080703008"));
+        assert_eq!(template_topic(r#""deribit_price_index.btc_usd""#, None).unwrap(), json!("deribit_price_index.btc_usd"));
+        assert!(template_topic(r#""$symbol""#, None).is_err());
+        let message = template_message(
+            r#"{"jsonrpc":"2.0","id":"$id","method":"public/subscribe","params":{"channels":"$topics"}}"#,
+            7,
+            &[deribit],
+        )
+        .unwrap();
+        let sent: Value = serde_json::from_str(&message).unwrap();
+        assert_eq!(
+            sent,
+            json!({"jsonrpc":"2.0","id":7,"method":"public/subscribe","params":{"channels":["book.BTC-PERPETUAL.100ms"]}})
+        );
+        // A string that merely holds a placeholder is the venue's text and is left as it is.
+        let kept = template_message(r#"{"note":"$topics are filled","args":"$topics"}"#, 1, &[okx]).unwrap();
+        let kept: Value = serde_json::from_str(&kept).unwrap();
+        assert_eq!(kept["note"], json!("$topics are filled"));
+    }
 
     #[test]
     fn lifecycle_parent_lookup_retries_missing_children_and_survives_inflight_corrections() {

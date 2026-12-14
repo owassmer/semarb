@@ -277,6 +277,16 @@ struct OperatorDecl {
     provenance: Vec<Value>,
 }
 
+/// Whether a JSON value holds the whole string `token` anywhere within it.
+fn holds_token(value: &Value, token: &str) -> bool {
+    match value {
+        Value::String(text) => text == token,
+        Value::Array(items) => items.iter().any(|item| holds_token(item, token)),
+        Value::Object(members) => members.values().any(|member| holds_token(member, token)),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+    }
+}
+
 /// A name the observation form takes from a registry: printable, not empty, no outer space.
 fn observation_name(text: &str) -> bool {
     !text.is_empty() && text.trim() == text && !text.chars().any(char::is_control)
@@ -2268,6 +2278,59 @@ fn parse_feed_manifest(
                         grammar_obj.get("empty_symbol_channels"),
                     )?,
                 },
+                Some("template") => {
+                    // The venue's own message, with the whole strings "$id" and "$topics" where
+                    // capture fills them.
+                    let message = grammar_obj.get("message").filter(|m| m.is_object()).ok_or_else(|| {
+                        DecodeError::new(origin, "venue/terms", "ws template states no message object")
+                    })?;
+                    if !holds_token(message, "$topics") {
+                        return Err(DecodeError::new(origin, "venue/terms", "ws template message holds no \"$topics\""));
+                    }
+                    let topics = |key: &str, symbol: bool| -> Result<Vec<String>, DecodeError> {
+                        let items = match grammar_obj.get(key) {
+                            None => return Ok(Vec::new()),
+                            Some(Value::Array(items)) => items,
+                            Some(_) => {
+                                return Err(DecodeError::new(origin, "venue/terms", format!("ws template {key} is not a list")))
+                            }
+                        };
+                        // A symbol topic names its symbol as the whole string "$symbol", alone or
+                        // among the parts of a {"$join": separator, "parts": [...]}; a fixed
+                        // topic names none.
+                        if items.iter().any(|topic| holds_token(topic, "$symbol") != symbol) {
+                            return Err(DecodeError::new(
+                                origin,
+                                "venue/terms",
+                                format!("ws template {key}: a symbol topic names \"$symbol\" and a fixed one does not"),
+                            ));
+                        }
+                        Ok(items.iter().map(Value::to_string).collect())
+                    };
+                    let keepalive = match grammar_obj.get("keepalive") {
+                        None => None,
+                        Some(stated) => {
+                            let text = stated.get("text").and_then(Value::as_str).filter(|t| !t.is_empty());
+                            let every = stated.get("every_secs").and_then(Value::as_u64).filter(|s| *s > 0);
+                            match (text, every) {
+                                (Some(text), Some(every)) => Some((text.to_owned(), every)),
+                                _ => {
+                                    return Err(DecodeError::new(
+                                        origin,
+                                        "venue/terms",
+                                        "a ws template keepalive states its text and every_secs",
+                                    ))
+                                }
+                            }
+                        }
+                    };
+                    WsSubscribeGrammar::Template {
+                        message: message.to_string(),
+                        fixed_topics: topics("fixed_topics", false)?,
+                        symbol_topics: topics("symbol_topics", true)?,
+                        keepalive,
+                    }
+                }
                 Some("typed_channel_envelope") => WsSubscribeGrammar::TypedChannelEnvelope {
                     symbol_field: req_str("symbol_field")?,
                     symbol_channels: parse_str_array(

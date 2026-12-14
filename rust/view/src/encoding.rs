@@ -1693,6 +1693,7 @@ choice!(WsSubscribeGrammar {
     0 => JsonCmdParams { symbol_field, symbol_channels, symbol_requires_auth, delete_action, extra_params, server_shard },
     1 => NestedSubscribeObject { type_field, symbol_field, symbol_channels, empty_symbol_channels },
     2 => TypedChannelEnvelope { symbol_field, symbol_channels },
+    3 => Template { message, fixed_topics, symbol_topics, keepalive },
 });
 record!(ContractDiscoveryQuery { symbol, sec_type, exchange, currency, right, expand_options, canonical_suffix_filter, subscribe_depth, subscribe_top, whatif_preview, whatif_bag_spread });
 choice!(GoverningRootKind {

@@ -880,6 +880,19 @@ pub enum WsSubscribeGrammar {
         symbol_field: String,
         symbol_channels: Vec<String>,
     },
+    /// The venue's own subscribe message as its source declares it: JSON in which capture fills
+    /// the string `"$id"` with the connection's command number and the string `"$topics"` with
+    /// one message's topics. Topics are JSON values: `fixed_topics` are sent at connect, and each
+    /// discovered symbol adds every one of `symbol_topics` with `{symbol}` replaced in each string
+    /// it holds, `chunk_size` symbols to a message. The venue numbers no subscription, so a
+    /// symbol set that changes reconnects. Where the venue asks for an application keepalive,
+    /// `keepalive` is its text and the seconds between sends.
+    Template {
+        message: String,
+        fixed_topics: Vec<String>,
+        symbol_topics: Vec<String>,
+        keepalive: Option<(String, u64)>,
+    },
 }
 
 /// Declarative WebSocket stream entry inside [`FeedManifestSpec`].
