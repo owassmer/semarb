@@ -930,6 +930,28 @@ pub fn reserved_uses(
             });
         }
     }
+    // The desk's own resting size is in the depth its book displays. An open order of the
+    // desk's occupies the level it rests at by what remains of it, so that much of the level is
+    // not depth to take: it is a use of the route that displays it, no more than the level
+    // shows. A level the inventory does not hold displays nothing to exclude.
+    for resting in view.resting_orders() {
+        let native = NativeRouteKey {
+            origin: resting.key.0.clone(),
+            listing: resting.listing,
+            side: flip(resting.side),
+            price: resting.price,
+        };
+        let Some(route) = inventory.route(&native) else {
+            continue;
+        };
+        let Some(displayed) = inventory.route_capacity(route.id) else {
+            continue;
+        };
+        uses.push(RouteUse {
+            route_id: route.id,
+            quantity: resting.quantity.min(&displayed.capacity),
+        });
+    }
     Ok(uses)
 }
 
@@ -1420,6 +1442,97 @@ mod tests {
             },
         );
         assert!(reserved_uses(&view, &after).expect("not sent").is_empty());
+    }
+
+    /// Enter a resting order of the desk's on X_YES as its write-ahead record states it: the
+    /// submission with its intent and listing, its quantity and limit, and a reservation that
+    /// takes no displayed depth.
+    fn rest(view: &mut crate::Folded, client: &str, intent: crate::OrderIntent, limit: &str, cut: u64) -> ReserveKey {
+        let key = ("venue".to_owned(), "account".to_owned(), client.to_owned());
+        view.apply(
+            cut,
+            stamp(cut),
+            &Event::OrderSubmitted {
+                client_order_id: key.2.clone(),
+                origin: key.0.clone(),
+                account: key.1.clone(),
+                asset: Asset::of(Scoped::of(b"asset", b"USD")),
+                worst_debit: q("2"),
+                worst_loss: q("2"),
+                order_intent: Some(intent),
+                listing: Some(agreement("X_YES")),
+                body_sha256: Some(crate::source::sha256_digest(client.as_bytes())),
+                body_bytes: 1,
+                governing_term_sources: Vec::new(),
+            },
+        );
+        view.record_order_limit(key.clone(), cut, q("2"), q(limit))
+            .expect("the order's quantity and limit");
+        view.record_liquidity_reservation(
+            key.clone(),
+            RecordedLiquidityReservation {
+                cut,
+                uses: Vec::new(),
+            },
+        )
+        .expect("a resting order takes no displayed depth");
+        key
+    }
+
+    /// The venue's record of the resting buy of 2 at 0.6 entered as `client`.
+    fn stated(view: &mut crate::Folded, client: &str, filled: &str, terminal: bool, cut: u64) {
+        view.apply(
+            cut,
+            stamp(cut),
+            &Event::OrderState {
+                origin: "venue".to_owned(),
+                account: "account".to_owned(),
+                asset: Asset::of(Scoped::of(b"asset", b"USD")),
+                listing: agreement("X_YES"),
+                order_id: format!("venue-{client}"),
+                client_order_id: client.to_owned(),
+                side: Side::Buy,
+                intent: crate::OrderIntent::BuyLong,
+                limit: q("0.6"),
+                qty: q("2"),
+                filled: Some(q(filled)),
+                terminal,
+                status: "stated".to_owned(),
+            },
+        );
+    }
+
+    #[test]
+    fn the_desks_own_resting_size_is_a_use_of_the_level_that_displays_it() {
+        use crate::OrderIntent;
+        // X_YES shows 3 bid at 0.6 and 8 offered at 0.7.
+        let mut view = setup(false);
+        let bid = key("X_YES", Side::Sell, "0.6");
+        let offer = key("X_YES", Side::Buy, "0.7");
+        // A buy of 2 resting at 0.6 is 2 of the 3 a seller would hit there.
+        rest(&mut view, "bid", OrderIntent::BuyLong, "0.6", 30);
+        let inventory = inventory(&view);
+        let uses = reserved_uses(&view, &inventory).expect("uses");
+        let bid_route = inventory.route(&bid).expect("the bid level").id;
+        assert!(uses == vec![RouteUse { route_id: bid_route, quantity: q("2") }]);
+        // A sale opening a short rests in the asks at its limit, whatever its intent.
+        rest(&mut view, "offer", OrderIntent::SellShort, "0.7", 31);
+        let uses = reserved_uses(&view, &inventory).expect("uses");
+        let offer_route = inventory.route(&offer).expect("the ask level").id;
+        assert!(uses.contains(&RouteUse { route_id: offer_route, quantity: q("2") }));
+        assert_eq!(uses.len(), 2);
+        // What the venue has filled no longer rests: 1 of the bid's 2.
+        stated(&mut view, "bid", "1", false, 32);
+        let uses = reserved_uses(&view, &inventory).expect("uses");
+        assert!(uses.contains(&RouteUse { route_id: bid_route, quantity: q("1") }));
+        // An order the venue states ended rests nowhere.
+        stated(&mut view, "bid", "1", true, 33);
+        let uses = reserved_uses(&view, &inventory).expect("uses");
+        assert!(uses == vec![RouteUse { route_id: offer_route, quantity: q("2") }]);
+        // An order resting where the book displays no level excludes nothing.
+        let mut elsewhere = setup(false);
+        rest(&mut elsewhere, "deep", OrderIntent::BuyLong, "0.55", 30);
+        assert!(reserved_uses(&elsewhere, &inventory).expect("uses").is_empty());
     }
 
     fn key_for_reserve() -> NativeRouteKey {

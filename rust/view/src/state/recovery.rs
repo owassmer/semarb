@@ -3,6 +3,18 @@
 use super::*;
 use exact::conservation::{closed_shortfall, remaining_commitment};
 
+/// An open order of the desk's as it rests on a book ([`View::resting_orders`]).
+#[derive(Clone, PartialEq, Eq)]
+pub struct Resting {
+    pub key: ReserveKey,
+    pub listing: Agreement,
+    /// The side of the listing's book it rests on: a buy in its bids, a sell in its asks.
+    pub side: Side,
+    pub price: Q,
+    /// What the venue has not filled of it.
+    pub quantity: Q,
+}
+
 /// The venue's statement of one open order that custody holds (`AccountFact::HeldOrder`).
 pub(super) struct Held<'a> {
     pub order_id: &'a str,
@@ -343,6 +355,62 @@ impl View {
             );
             self.recoveries.submitted.contains_key(&key) && !self.recoveries.held.contains(&key)
         })
+    }
+
+    /// Every open order of the desk's, entered or held, that rests on a book: where, and how much
+    /// of it the venue has not filled. An order the desk entered rests on its listing's own book
+    /// on its own side at its limit, as its write-ahead record states them. An order custody
+    /// holds is read from the venue's record of it, and only a buy: a venue's record of a sell
+    /// states its limit on the listing's book at one venue and on the complementary side at
+    /// another, so it names no level here.
+    pub fn resting_orders(&self) -> Vec<Resting> {
+        let mut resting = Vec::new();
+        for (key, reserve) in &self.open_reserves {
+            let Some(listing) = reserve.listing.as_ref() else {
+                continue;
+            };
+            let stated = self.posting_order(key).and_then(|order_id| {
+                self.account(&key.0, &key.1, &reserve.asset)?
+                    .orders
+                    .get(order_id)
+            });
+            if stated.is_some_and(|order| order.terminal) {
+                continue;
+            }
+            let (side, price, quantity) = if self.recoveries.held.contains(key) {
+                match stated {
+                    Some(order) if order.side == Side::Buy => {
+                        (Side::Buy, order.limit.clone(), order.qty.clone())
+                    }
+                    Some(_) | None => continue,
+                }
+            } else {
+                let (Some(intent), Some((quantity, limit))) =
+                    (reserve.order_intent, self.recoveries.limits.get(key))
+                else {
+                    continue;
+                };
+                let side = match intent {
+                    OrderIntent::BuyLong | OrderIntent::BuyShort => Side::Buy,
+                    OrderIntent::SellLong | OrderIntent::SellShort => Side::Sell,
+                };
+                (side, limit.clone(), quantity.clone())
+            };
+            let remaining = match stated.and_then(|order| order.filled.as_ref()) {
+                Some(filled) => quantity.sub(filled),
+                None => quantity,
+            };
+            if remaining.is_positive() {
+                resting.push(Resting {
+                    key: key.clone(),
+                    listing: listing.clone(),
+                    side,
+                    price,
+                    quantity: remaining,
+                });
+            }
+        }
+        resting
     }
 
     /// The reserve under `key` is of an order custody holds because the venue states it open

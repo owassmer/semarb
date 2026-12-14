@@ -14,7 +14,7 @@ pub use law::CashLaw;
 pub use pool::{PoolCause, Unexplained};
 mod recovery;
 mod stored;
-pub use recovery::{CapitalRelease, ClaimCash};
+pub use recovery::{CapitalRelease, ClaimCash, Resting};
 use recovery::Held;
 
 use exact::certificate::{check_cancel_relief, RejectReason, Verdict};
