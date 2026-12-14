@@ -632,3 +632,55 @@ def test_ci_py_brings_the_workers_integration_up_to_the_merge_queue(tmp_path: Pa
     _git(origin, "push", "-q", "--force", str(mirror), "integration/one-state")
     assert "diverged" in ci.sync_integration(local, url)
     assert _git(local, "rev-parse", "integration/one-state") == ahead
+
+
+def test_parse_nextest_log_names_every_test_that_did_not_pass_whatever_its_status(tmp_path: Path) -> None:
+    runner = _load("ci_runner")
+    # 86e3b279's real log (gate-1, 01:34Z): four tests FAILed and two hung until the run was
+    # killed, which nextest reports as SIGTERM, beside 3,000 lines of passes and SLOW progress.
+    real = ROOT / "tests" / "fixtures" / "nextest" / "86e3b279_two_tests_killed.log"
+    parsed = runner.parse_nextest_log(real)
+    assert parsed["summary"] == "Summary [ 787.508s] 675 tests run: 669 passed, 6 failed, 15 skipped"
+    assert parsed["parsed"] == 675
+    assert parsed["unaccounted"] == 0
+    statuses = sorted(f.split(" ", 1)[0] for f in parsed["failed"])
+    assert statuses == ["FAIL", "FAIL", "FAIL", "FAIL", "SIGTERM", "SIGTERM"]
+    assert any("capture::bus a_follower_of_captures_ring_holds_the_state" in f for f in parsed["failed"])
+    assert parsed["slowest"][0]["status"] == "SIGTERM" and parsed["slowest"][0]["seconds"] == 787.359
+
+    # A test ended at rust/.config/nextest.toml's bound, as nextest 0.9.152 printed it on gate-1.
+    bounded = tmp_path / "bounded.log"
+    bounded.write_text(
+        "\n".join(
+            [
+                "        PASS [   0.004s] (1/2) bound t::quick",
+                "        SLOW [>  1.000s] (───) bound t::hangs",
+                " TERMINATING [>  3.000s] (───) bound t::hangs",
+                "     TIMEOUT [   3.005s] (2/2) bound t::hangs",
+                "     Summary [   3.007s] 2 tests run: 1 passed, 1 timed out, 0 skipped",
+                "     TIMEOUT [   3.005s] (2/2) bound t::hangs",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    parsed = runner.parse_nextest_log(bounded)
+    assert parsed["parsed"] == 2
+    assert parsed["failed"] == ["TIMEOUT [3.00s] bound t::hangs"]
+    assert parsed["unaccounted"] == 0
+
+    # A summary that counts more tests not passed than the log names says so.
+    short = tmp_path / "short.log"
+    short.write_text(
+        "        PASS [   0.004s] (1/3) a t::one\n     Summary [   1.000s] 3 tests run: 1 passed, 2 failed, 0 skipped\n",
+        encoding="utf-8",
+    )
+    assert runner.parse_nextest_log(short)["unaccounted"] == 2
+
+
+def test_the_workspace_bounds_every_test_at_the_checks_bar() -> None:
+    import tomllib
+
+    config = tomllib.loads((ROOT / "rust" / ".config" / "nextest.toml").read_text(encoding="utf-8"))
+    slow = config["profile"]["default"]["slow-timeout"]
+    assert slow["period"] == "30s" and slow["terminate-after"] == 4

@@ -323,7 +323,14 @@ def print_verdict(verdict: dict[str, Any], *, cached: bool = False) -> None:
                 if isinstance(details, dict):
                     failed = details.get("failed") or []
                     for f in failed[:10]:
-                        print(f"        FAIL: {f}")
+                        print(f"        not passed: {f}")
+                    if len(failed) > 10:
+                        print(f"        ... and {len(failed) - 10} more not passed (gate-1:{step.get('log', '')})")
+                    if details.get("unaccounted"):
+                        print(
+                            f"        {details['unaccounted']} more counted as not passed by the summary "
+                            f"and named nowhere in the log (gate-1:{step.get('log', '')})"
+                        )
                     slowest = details.get("slowest") or []
                     if slowest:
                         top = ", ".join(f"{s['seconds']:.1f}s {s['test'].split()[-1]}" for s in slowest[:5])

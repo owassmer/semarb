@@ -299,9 +299,56 @@ def lane_outcome(lanes: dict[str, dict[str, Any]], stop: LaneStop) -> dict[str, 
     }
 
 
+def _status_line(line: str) -> tuple[str, float, str] | None:
+    """One test's outcome as nextest prints it, `STATUS [ 1.234s] (i/n) binary test`, as
+    (status, seconds, test). The status is whatever word nextest gives (PASS, FAIL, LEAK,
+    TIMEOUT, SIGTERM, SIGKILL, SIGSEGV and any it adds), with a retry's `TRY n` before it.
+    A progress line (`SLOW [>60.000s]`) and anything else is not an outcome."""
+    open_bracket = line.find(" [")
+    close_bracket = line.find("]")
+    if open_bracket <= 0 or close_bracket < open_bracket:
+        return None
+    words = line[:open_bracket].split()
+    if not words or not all(w.replace("-", "").isalnum() and w == w.upper() for w in words):
+        return None
+    duration = line[open_bracket + 2 : close_bracket].strip()
+    if not duration.endswith("s") or duration.startswith(">"):
+        return None
+    try:
+        seconds = float(duration[:-1])
+    except ValueError:
+        return None
+    rest = line[close_bracket + 1 :].strip()
+    if rest.startswith("("):
+        close_paren = rest.find(")")
+        if close_paren > 0:
+            rest = rest[close_paren + 1 :].strip()
+    return words[-1], seconds, rest
+
+
+def _summary_counts(summary: str) -> tuple[int, int] | None:
+    """(run, passed) from `Summary [ 787.508s] 675 tests run: 669 passed, 6 failed, ...`."""
+    _, sep, counts = summary.partition("] ")
+    if not sep:
+        return None
+    run_part, sep, rest = counts.partition(" tests run: ")
+    if not sep:
+        run_part, sep, rest = counts.partition(" test run: ")
+    passed_part = rest.split(",", 1)[0].removesuffix(" passed")
+    if not sep or not run_part.strip().isdigit() or not passed_part.strip().isdigit():
+        return None
+    return int(run_part), int(passed_part)
+
+
 def parse_nextest_log(log_path: Path) -> dict[str, Any]:
+    """Every test outcome in a nextest log, its slowest tests, and its summary line.
+
+    Each outcome nextest reports is taken with its own status word, so a test killed by a signal
+    or a timeout is named like a failure is. The tests the summary counts as run and not passed
+    are checked against those named: any it counts that the log does not name are `unaccounted`.
+    """
     if not log_path.is_file():
-        return {"parsed": 0, "failed": [], "slowest": [], "summary": ""}
+        return {"parsed": 0, "failed": [], "slowest": [], "summary": "", "unaccounted": 0}
     text = log_path.read_text(encoding="utf-8", errors="replace")
     summary_line = ""
     body = text
@@ -317,35 +364,18 @@ def parse_nextest_log(log_path: Path) -> dict[str, Any]:
     rows: list[tuple[float, str, str]] = []
     failed: list[str] = []
     for raw in body.splitlines():
-        line = raw.strip()
-        if not line:
+        outcome = _status_line(raw.strip())
+        if outcome is None:
             continue
-        status = None
-        for prefix in ("PASS [", "FAIL [", "LEAK ["):
-            if line.startswith(prefix):
-                status = prefix[:4]
-                break
-        if status is None:
-            continue
-        close_bracket = line.find("]")
-        if close_bracket < 0:
-            continue
-        dur_str = line[len(status) + 2 : close_bracket].strip()
-        if not dur_str.endswith("s"):
-            continue
-        try:
-            dur = float(dur_str[:-1])
-        except ValueError:
-            continue
-        rest = line[close_bracket + 1 :].strip()
-        if rest.startswith("("):
-            close_paren = rest.find(")")
-            if close_paren > 0:
-                rest = rest[close_paren + 1 :].strip()
+        status, dur, rest = outcome
         rows.append((dur, status, rest))
         if status != "PASS":
             failed.append(f"{status} [{dur:.2f}s] {rest}")
 
+    # LEAK is a pass that left handles open, so the summary counts it as passed.
+    not_passed = sum(1 for _, status, _ in rows if status not in ("PASS", "LEAK"))
+    counts = _summary_counts(summary_line)
+    unaccounted = max(0, counts[0] - counts[1] - not_passed) if counts else 0
     rows.sort(reverse=True)
     slowest = [{"seconds": round(sec, 3), "status": st, "test": name} for sec, st, name in rows[:12]]
     return {
@@ -353,6 +383,7 @@ def parse_nextest_log(log_path: Path) -> dict[str, Any]:
         "failed": failed,
         "slowest": slowest,
         "summary": summary_line,
+        "unaccounted": unaccounted,
     }
 
 

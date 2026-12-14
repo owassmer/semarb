@@ -1,0 +1,819 @@
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+   Compiling view v0.0.0 (/fast/ci-work/rust/view)
+   Compiling codec v0.0.0 (/fast/ci-work/rust/codec)
+   Compiling reading v0.0.0 (/fast/ci-work/rust/reading)
+   Compiling intake v0.0.0 (/fast/ci-work/rust/intake)
+   Compiling latent v0.0.0 (/fast/ci-work/rust/latent)
+   Compiling capture v0.0.0 (/fast/ci-work/rust/capture)
+   Compiling desk v0.0.0 (/fast/ci-work/rust/desk)
+   Compiling corpus v0.0.0 (/fast/ci-work/rust/reading/training/corpus)
+    Finished `release` profile [optimized] target(s) in 1m 18s
+────────────
+ Nextest run ID ed1d18b5-6fc0-4102-b0cd-d42727db6bc2 with nextest profile: default
+    Starting 675 tests across 77 binaries (15 tests skipped)
+        PASS [   0.042s] (  1/675) capture feeds::details::tests::catalog_walk_is_paced_route_aware_and_independent_of_market_lines
+        PASS [   0.047s] (  2/675) capture applier::tests::a_refused_receipt_is_its_own_origins_gap_until_the_next_run
+        PASS [   0.034s] (  3/675) capture feeds::details::tests::chain_walk_preserves_routes_classes_expirations_and_unspecified_rights
+        PASS [   0.034s] (  4/675) capture decisions::tests::blob_submission_syncs_original_bytes_before_recording_exact_reference
+        PASS [   0.048s] (  5/675) capture decisions::tests::blob_request_preserves_full_length_and_rejects_invalid_reference_or_evidence
+        PASS [   0.044s] (  6/675) capture accounts::selections_are_exact_and_unambiguous
+        PASS [   0.034s] (  7/675) capture decisions::tests::blob_submission_requires_one_matching_top_level_cut_and_complete_json
+        PASS [   0.049s] (  8/675) capture decisions::tests::blob_submission_rejects_missing_corrupt_or_wrong_length_payload_without_a_record
+        PASS [   0.048s] (  9/675) capture decisions::tests::record_endpoint_accepts_prior_cut_and_refuses_orders_or_future_evidence
+        PASS [   0.058s] ( 10/675) capture feeds::details::tests::page_replacement_and_error_preserve_other_sources
+        PASS [   0.058s] ( 11/675) capture feeds::lines::tests::spare_lines_cycle_while_pins_keep_their_request_ids
+        PASS [   0.058s] ( 12/675) capture feeds::lines::tests::reallocation_cancels_first_and_never_revives_late_replies
+        PASS [   0.033s] ( 13/675) capture feeds::tests::template_and_suffix_helpers_are_exact
+        PASS [   0.067s] ( 14/675) capture feeds::tests::only_changed_slots_resync_and_empty_sources_release_their_own_symbols
+        PASS [   0.033s] ( 15/675) capture feeds::tests::ws_dial_priority_and_subscription_ack_detection_are_protocol_general
+        PASS [   0.033s] ( 16/675) capture feeds::tests::symbol_bus_range_slots_stay_stable_and_version_monotonic
+        PASS [   0.067s] ( 17/675) capture feeds::tests::flex_error_retry_policy_handles_documented_transient_codes_only
+        PASS [   0.033s] ( 18/675) capture feeds::tests::shard_of_symbol_partitions_deterministically_without_overlap
+        PASS [   0.051s] ( 19/675) capture feeds::lines::tests::broker_close_frees_a_reserved_line_at_the_zoned_instant
+        PASS [   0.061s] ( 20/675) capture feeds::tests::lifecycle_parent_lookup_retries_missing_children_and_survives_inflight_corrections
+        PASS [   0.069s] ( 21/675) capture feeds::tests::archive_market_batches_refresh_from_the_native_walk
+        PASS [   0.069s] ( 22/675) capture feeds::tests::a_catalog_page_is_recorded_exactly_when_it_tells_the_state_something_new
+        PASS [   0.073s] ( 23/675) capture feeds::tests::independent_catalogue_walks_on_one_channel_keep_spot_and_open_futures
+        PASS [   0.077s] ( 24/675) capture feeds::lines::tests::live_refusal_releases_only_the_rejected_request
+        PASS [   0.076s] ( 25/675) capture feeds::tests::append_query_param_handles_bare_and_existing_query_paths
+        PASS [   0.043s] ( 26/675) capture feeds::tests::symbol_bus_multi_source_union_and_ws_lifecycle_tick_zero_push
+        PASS [   0.015s] ( 27/675) capture governing::tests::http_date_parser_matches_rfc7231_exact_nanos
+        PASS [   0.015s] ( 28/675) capture nofile_tests::raise_nofile_limit_exceeds_legacy_256_floor
+        PASS [   0.019s] ( 29/675) capture latency::tests::latency_histogram_16_subbins_preserves_monotonicity_and_6pct_precision
+        PASS [   0.042s] ( 30/675) capture governor::tests::loads_declarative_rate_quotas_for_all_four_venues_from_sources_json
+        PASS [   0.045s] ( 31/675) capture governor::tests::websocket_message_cost_is_shared_across_sockets_not_the_rest_or_upgrade_bucket
+        PASS [   0.051s] ( 32/675) capture governor::tests::header_between_preview_and_write_preempts_even_an_urgent_grant
+        PASS [   0.063s] ( 33/675) capture governor::tests::stop_signal_aborts_blocked_waiter_promptly
+        PASS [   0.063s] ( 34/675) capture governor::tests::cancel_hedge_preempts_backfill_and_uses_reserved_headroom
+        PASS [   0.059s] ( 35/675) capture orders::drills::a_word_that_states_an_amount_is_refused_at_load
+        PASS [   0.065s] ( 36/675) capture governor::tests::http_429_and_zero_remaining_headers_throttle_without_deadlocking_cancel
+        PASS [   0.026s] ( 37/675) capture orders::http::tests::completion_backpressure_is_shared_and_credit_reusable
+        PASS [   0.056s] ( 38/675) capture orders::drills::excess_partial_client_gets_no_permission_and_consumes_no_wal_slot
+        PASS [   0.089s] ( 39/675) capture governor::tests::public_ws_pool_dials_cannot_starve_private_authenticated_ws_dials
+        PASS [   0.031s] ( 40/675) capture receipt_stamp_tests::a_receipt_is_stamped_when_the_kernel_received_it_and_its_wait_is_stated_beside
+        PASS [   0.052s] ( 41/675) capture orders::tests::a_word_is_taken_only_where_each_acting_feed_reads_a_production_host
+        PASS [   0.100s] ( 42/675) capture orders::drills::constructed_loopback_statement_requires_inception_scope_and_the_real_balance_source
+        PASS [   0.047s] ( 43/675) capture orders::tests::kalshi_rfq_quote_bounds_handle_target_cost_leverage_and_non_integer_lots
+        PASS [   0.137s] ( 44/675) capture governing::tests::governing_worker_fetches_verifies_sha256_closes_obligation_and_handles_ordered_amendment_and_404
+        PASS [   0.056s] ( 45/675) capture::kalshi_demo_drill cancellation_evidence_preserves_partial_unknown_and_late_execution_exposure
+        PASS [   0.096s] ( 46/675) capture orders::tests::tws_transport_matches_only_decisive_order_frames
+        PASS [   0.205s] ( 47/675) capture governing::tests::governing_root_html_index_crawls_allowed_scope_and_persists_index_and_pdfs
+        PASS [   0.073s] ( 48/675) capture::kalshi_demo_drill replay_reviewer_kalshi_demo_capture_through_our_stack
+        PASS [   0.042s] ( 49/675) capture::order_ipc incomplete_local_frames_neither_block_nor_exchange_bytes
+        PASS [   0.078s] ( 50/675) capture::kalshi_demo_drill replay_rust_custodian_kalshi_demo_capture_through_our_stack
+        PASS [   0.009s] ( 51/675) codec codecs::tests::a_declaration_binds_readers_by_channel_and_nothing_by_name
+        PASS [   0.189s] ( 52/675) capture governing::tests::governing_root_s3_list_v2_paginates_encodes_spaces_and_persists_blobs
+        PASS [   0.039s] ( 53/675) capture::order_ipc the_boundary_serves_across_mixed_batches_and_an_undecoded_frame
+        PASS [   0.010s] ( 54/675) codec codecs::tests::a_grammar_compares_whole_tokens_and_binds_one_parameter
+        PASS [   0.018s] ( 55/675) codec codecs::tests::every_channel_a_checked_in_declaration_records_is_bound
+        PASS [   0.031s] ( 56/675) codec codecs::tests::a_declared_message_is_read_by_its_name_alone
+        PASS [   0.047s] ( 57/675) codec codecs::tests::a_run_recorded_before_declarations_stated_it_is_read_by_this_builds_statement
+        PASS [   0.013s] ( 58/675) codec codecs::tests::the_recorder_table_parses_and_rejects_rows_without_witnesses
+        PASS [   0.081s] ( 59/675) capture::run c1_wire_order_bounds_real_pmus_buy_short_coinbase_kalshi_and_declarative_venues
+        PASS [   0.011s] ( 60/675) codec coinbase::tests::decode_cfm_sweeps_handles_empty_pending_403_and_rejects_malformed
+        PASS [   0.053s] ( 61/675) codec codecs::tests::every_declared_endpoint_is_public_exactly_when_it_is_fetched_without_credentials
+        PASS [   0.053s] ( 62/675) codec codecs::tests::two_matching_grammars_are_refused_not_ranked
+        PASS [   0.040s] ( 63/675) codec coinbase::tests::decode_fcm_balance_prevents_spot_double_counting_and_routes_cde_fills
+        PASS [   0.016s] ( 64/675) codec global_discovery::tests::global_discovery_decoders_parse_real_ashburn_wire_payloads_losslessly
+        PASS [   0.018s] ( 65/675) codec gzip::tests::crc32_matches_ieee_check_vector
+        PASS [   0.053s] ( 66/675) codec coinbase::tests::product_assets_and_unified_book_are_separate_names
+        PASS [   0.006s] ( 67/675) codec gzip::tests::decode_deflate_zlib_and_raw_and_rejects_corrupt
+        PASS [   0.009s] ( 68/675) codec ibkr::tests::archived_preview_requires_matching_native_request_and_is_never_an_order
+        PASS [   0.016s] ( 69/675) codec gzip::tests::decode_gzip_stored_and_dynamic_and_multimember_and_rejects_corrupt
+        PASS [   0.018s] ( 70/675) codec ibkr::tests::buying_power_and_settled_cash_are_private_per_currency_on_both_wire_paths
+        PASS [   0.011s] ( 71/675) codec ibkr::tests::decode_flex_statement_reproduces_live_ibkr_59_usd_and_rejects_fail_xml
+        PASS [   0.007s] ( 72/675) codec ibkr::tests::last_trade_uses_the_exchange_zone_and_requires_a_unique_instant
+        PASS [   0.012s] ( 73/675) codec ibkr::tests::native_depth_shifts_aggregate_rows_and_preserve_the_base
+        PASS [   0.006s] ( 74/675) codec ibkr::tests::native_top_requires_live_type_and_uses_tickprice_embedded_size
+        PASS [   0.006s] ( 75/675) codec ibkr::tests::only_requested_reportable_single_sale_is_external_evidence
+        PASS [   0.006s] ( 76/675) codec ibkr::tests::ported_ibkr_tws_grammar_decodes_all_21_archived_fixtures_and_roundtrips_requests
+        PASS [   0.006s] ( 77/675) codec ibkr::tests::question_time_distinguishes_noon_midnight_and_folded_hours
+        PASS [   0.006s] ( 78/675) codec ibkr::tests::strike_is_optional_signed_and_scoped_to_the_underlier
+        PASS [   0.009s] ( 79/675) codec ibkr::tests::tws_error_codes_317_1100_2110_1101_1102_invalidate_session_books_cleanly
+        PASS [   0.444s] ( 80/675) capture governing::tests::governing_root_html_index_fails_closed_on_http_403_without_retrying
+        PASS [   0.052s] ( 81/675) codec ibkr_public::tests::discovery_index_is_not_a_governing_revision
+        PASS [   0.496s] ( 82/675) capture feeds::ibkr_public::tests::public_calendar_coverage
+        PASS [   0.006s] ( 83/675) codec kalshi_margin_sbe::tests::decodes_margin_snapshot_delta_trade_ticker_and_rejects_trailing_bytes
+        PASS [   0.058s] ( 84/675) codec ibkr_public::tests::quote_changes_are_receipts_not_amendments
+        PASS [   0.037s] ( 85/675) codec kalshi::live_data_and_overflow_tests::decode_live_data_game_stats_extracts_pbp_events_and_nested_plays
+        PASS [   0.026s] ( 86/675) codec kalshi::live_data_and_overflow_tests::kalshi_ws_code_25_overflow_decodes_cleanly_while_other_errors_fail_closed
+        PASS [   0.020s] ( 87/675) codec kalshi_sbe::tests::decodes_sbe_trade_orderbook_delta_and_cfbenchmarks_5hz_exactly
+        PASS [   0.295s] ( 88/675) capture::run streaming_tls_http_aborts_under_one_second_on_stop
+        PASS [   0.042s] ( 89/675) codec kalshi_margin_sbe::tests::exact_ieee754_bits_to_q_handles_exact_dyadics_negative_zero_and_nan
+        PASS [   0.046s] ( 90/675) codec kalshi_margin_sbe::tests::margin_sbe_template_table_matches_archived_xml_schema_bijection
+        PASS [   0.043s] ( 91/675) codec kalshi_sbe::tests::private_sbe_records_preserve_subaccounts_across_cash_orders_and_positions
+        PASS [   0.028s] ( 92/675) codec kalshi_sbe::tests::sbe_rfq_and_quote_preserve_combo_legs_misses_budget_and_both_sides
+        PASS [   0.031s] ( 93/675) codec kalshi_sbe::tests::sbe_schema_table_matches_archived_kalshi_xml_bijectively
+        PASS [   0.029s] ( 94/675) codec liquidity::tests::arbitrary_exact_fractions_round_trip_and_ambiguous_encodings_are_refused
+        PASS [   0.025s] ( 95/675) codec liquidity::tests::full_source_identity_survives_wal_and_future_source_is_refused
+        PASS [   0.014s] ( 96/675) codec message::scan::tests::every_token_keeps_its_place_in_the_payload
+        PASS [   0.018s] ( 97/675) codec message::scan::tests::a_strings_text_resolves_its_escapes_and_its_span_stays_the_bytes_written
+        PASS [   0.006s] ( 98/675) codec message::scan::tests::scalars_and_empty_containers_are_texts
+        PASS [   0.025s] ( 99/675) codec num::tests::json_number_parses_without_f64_rounding
+        PASS [   0.027s] (100/675) codec message::scan::tests::what_is_not_one_json_text_is_refused
+        PASS [   0.051s] (101/675) codec order_wire::tests::exact_wire_preserves_fractional_ticks_and_rejects_nondecimal_amounts
+        PASS [   0.062s] (102/675) codec message::scan::tests::nesting_is_followed_without_the_call_stack
+        PASS [   0.034s] (103/675) codec order_wire::tests::kalshi_rfq_quote_wire_bounds_target_cost_leverage_and_enforces_leg_misses
+        PASS [   0.062s] (104/675) codec order_wire::tests::encode_order_submission_roundtrips_through_decode_order_wire_across_all_4_venues
+        PASS [   0.040s] (105/675) codec pmus::tests::decodes_real_pmus_rfq_created_fixture_with_13_combo_legs_and_cash_order_qty
+        PASS [   0.020s] (106/675) codec pmus::tests::nested_public_membership_is_not_settlement_authority
+        PASS [   0.011s] (107/675) codec sources::tests::compact_and_legacy_governing_records_preserve_one_source_revision
+        PASS [   0.038s] (108/675) codec pmus::tests::push_pmus_market_preserves_asset_price_terms_separates_settlement_and_refuses_positional_inversion
+        PASS [   0.018s] (109/675) codec sources::tests::governing_root_summary_decoder_accepts_valid_and_rejects_mismatch
+        PASS [   0.023s] (110/675) codec sources::tests::governing_records_reject_corrupt_inline_bytes_and_invalid_lengths
+        PASS [   0.020s] (111/675) codec sources::tests::real_archived_ludlow_s3_xml_parses_all_283_keys_and_manifests_verify_provenance
+        PASS [   0.031s] (112/675) codec sources::tests::html_href_encodes_spaces_without_double_encoding_and_script_strip_detects_real_status_change
+        PASS [   0.056s] (113/675) codec sources::tests::html_href_extractor_resolves_relative_root_absolute_and_ignores_scripts_comments
+        PASS [   0.030s] (114/675) codec tests::coinbase_l2_batch_and_size_in_quote_and_ibkr_cancel_summary_work
+        PASS [   0.041s] (115/675) codec sources::tests::s3_list_v2_xml_parses_real_spaces_commas_entities_and_pagination
+        PASS [   0.018s] (116/675) codec tests::decodes_new_kalshi_predictions_and_margin_endpoints_and_manifest_provenance
+        PASS [   0.042s] (117/675) codec tests::expanded_kalshi_pmus_coinbase_and_ibkr_codecs_decode_cleanly_with_correct_rolling_classes
+        PASS [   0.042s] (118/675) codec tests::history_complete_frame_kind_is_disjoint_from_protocol_kinds
+        PASS [   0.533s] (119/675) codec codecs::tests::a_frame_is_public_only_where_its_declaration_states_it
+        PASS [   0.056s] (120/675) codec tests::kalshi_live_cfbenchmarks_stringified_data_order_groups_and_limits
+        PASS [   0.191s] (121/675) codec provenance::tests::a_bundle_is_every_cited_document_or_a_refusal_naming_the_one_missing
+        PASS [   0.061s] (122/675) codec tests::kalshi_orders_respect_action_and_side_and_pmus_short_side_inverts
+        PASS [   0.046s] (123/675) codec tests::kalshi_push_market_lossless_constituting_terms_stated_underlying_and_non_leakage_invariance
+        PASS [   0.066s] (124/675) codec tests::kalshi_push_market_emits_lifecycle_signal_for_null_payout_finalized_markets
+        PASS [   0.018s] (125/675) codec::agreement_terms native_activity_currency_terms_reach_the_same_declared_listing
+        PASS [   0.027s] (126/675) codec tests::kalshi_ws_lifecycle_milestone_and_cfb_decode_without_drops
+        PASS [   0.052s] (127/675) codec tests::kalshi_session_decoder_respects_use_yes_price_subscription_on_real_fixture
+        PASS [   0.066s] (128/675) codec tests::mixed_channel_classification_keeps_permanent_and_error_frames_out_of_rolling_store
+        PASS [   0.065s] (129/675) codec::agreement_terms same_agreement_terms_preserve_catalog_and_book_evidence_and_reject_conflicts
+        PASS [   0.560s] (130/675) codec ibkr::tests::forecast_answers_require_the_current_scoped_publication_and_preserve_disagreement
+        PASS [   0.038s] (131/675) codec::contract_authority order_size_bounds_and_modes_follow_product_updates_in_their_native_units
+        PASS [   0.836s] (132/675) codec codecs::tests::governing_documents_are_public_by_the_bundle_or_by_how_they_were_fetched
+        PASS [   1.095s] (133/675) capture orders::drills::custodian_replays_prior_reserves_enforces_allowlist_and_closes_cleanly
+        PASS [   0.011s] (134/675) codec::declared_messages a_pmus_balance_change_attests_the_balance_after_it_and_posts_nothing
+        PASS [   0.033s] (135/675) codec::declared_messages a_pmus_balance_snapshot_is_read_by_the_same_declaration
+        PASS [   1.160s] (136/675) capture governing::tests::governing_url_cache_concurrent_writes_stay_atomic_and_http_429_backs_off_cleanly
+        PASS [   0.056s] (137/675) codec::declared_messages archived_positions_are_account_terms_stating_every_field_of_the_schema
+        PASS [   0.052s] (138/675) codec::declared_messages coinbase_accounts_state_available_hold_and_their_sum
+        PASS [   0.005s] (139/675) codec::declared_messages every_declared_parameter_cites_its_own_token
+        PASS [   0.009s] (140/675) codec::declared_messages pmus_balances_state_the_figures_the_page_states_and_compute_none
+        PASS [   0.011s] (141/675) codec::declared_messages the_declared_kalshi_market_states_what_the_hand_reader_states
+        PASS [   0.017s] (142/675) codec::declared_messages the_declared_terms_are_the_checkouts_declarations
+        PASS [   0.451s] (143/675) codec::contract_authority lifecycle_declaration_supplies_the_same_economic_inputs_as_the_catalogue
+        PASS [   0.007s] (144/675) codec::declared_messages what_a_record_holds_is_kept_as_written_or_refused_never_guessed
+        PASS [   0.016s] (145/675) codec::denomination absent_currency_does_not_inherit_the_only_cash_precision_currency
+        PASS [   0.014s] (146/675) codec::denomination conflicting_publisher_currencies_reject_the_entire_frame
+        PASS [   0.118s] (147/675) codec::declared_messages every_declared_record_and_message_cites_a_passage_of_an_archived_document
+        PASS [   0.104s] (148/675) codec::declared_messages the_scanner_reads_every_recorded_fixture_as_serde_json_does
+        PASS [   0.032s] (149/675) codec::denomination native_trade_and_order_prices_preserve_currency_and_reject_disagreement
+        PASS [   0.041s] (150/675) codec::denomination native_catalog_and_both_book_transports_preserve_publisher_currency
+        PASS [   0.592s] (151/675) codec::contract_authority independent_close_disagreement_prevents_execution_and_fixing_join
+        PASS [   1.377s] (152/675) capture orders::drills::an_order_request_reaches_the_venue_as_the_wire_its_terms_state
+        PASS [   0.603s] (153/675) codec::contract_authority futures_order_bounds_count_contracts_and_price_their_underlying_units
+        PASS [   0.036s] (154/675) codec::mirror_sources citation_digest_without_bytes_wrong_source_and_corrupted_body_cannot_license_mirror
+        PASS [   0.052s] (155/675) codec::mirror_sources amendment_or_unordered_source_conflict_invalidates_a_previous_mirror_binding
+        PASS [   0.031s] (156/675) codec::native_currency kalshi_fixed_point_dollar_notional_retains_the_published_us_dollar_unit
+        PASS [   0.028s] (157/675) codec::source_documents governing_fetch_and_raw_source_frames_share_one_verified_revision
+        PASS [   0.056s] (158/675) codec::mirror_sources mirror_identity_requires_the_declared_source_namespace
+        PASS [   0.604s] (159/675) codec::contract_authority issued_clock_and_shared_fixing_require_the_current_product_schedule
+        PASS [   0.008s] (160/675) corpus align::tests::a_repeated_clause_is_one_observation_under_two_subjects
+        PASS [   0.042s] (161/675) codec::source_documents posting_law_requires_its_named_document_and_can_retain_a_historical_revision
+        PASS [   0.010s] (162/675) corpus align::tests::a_strike_slot_narrows_to_the_fields_that_render_or_determine_it
+        PASS [   0.023s] (163/675) corpus align::tests::a_fee_and_a_strike_printing_one_value_are_two_equalities_and_no_choice
+        PASS [   0.031s] (164/675) corpus align::tests::a_deviation_is_kept_and_nothing_is_usable_before_the_second_observation
+        PASS [   0.046s] (165/675) codec::source_documents raw_document_frames_restore_exact_governing_bytes
+        PASS [   1.357s] (166/675) capture::order_ipc idle_submission_roundtrip
+        PASS [   0.704s] (167/675) codec::contract_authority asset_trading_ends_at_the_window_only_with_current_issuer_evidence
+        PASS [   0.043s] (168/675) corpus align::tests::check_refuses_a_shard_whose_quote_is_not_its_bytes
+        PASS [   0.036s] (169/675) corpus civil::tests::days_round_trip_and_the_epoch_is_a_thursday
+        PASS [   0.015s] (170/675) corpus civil::tests::eastern_time_keeps_daylight_saving_time_and_eastern_standard_time_does_not
+        PASS [   0.005s] (171/675) corpus tokens::tests::a_numeral_is_exact_and_a_minus_after_a_digit_is_a_range_dash
+        PASS [   0.034s] (172/675) corpus tokens::tests::numerals_words_and_marks_are_cut_at_their_boundaries
+        PASS [   0.039s] (173/675) corpus values::tests::a_rule_reads_as_a_number_a_time_and_a_date
+        PASS [   0.104s] (174/675) corpus cases::tests::an_amendment_is_a_revision_and_a_determination_with_no_declaration_is_no_case
+        PASS [   0.044s] (175/675) corpus values::tests::a_text_names_its_zones_and_utc_is_always_one
+        PASS [   0.223s] (176/675) codec::mirror_sources archived_pdf_is_loaded_and_bound_to_the_native_mirror_law
+        PASS [   0.137s] (177/675) corpus cases::tests::a_determination_is_a_case_of_the_declaration_in_force_and_finalizing_it_supersedes_it
+        PASS [   0.052s] (178/675) corpus values::tests::dates_and_times_are_read_in_their_other_writings
+        PASS [   0.020s] (179/675) desk keeper_projection_tests::export_public_from_last_began_keeps_only_post_restart_session
+        PASS [   0.569s] (180/675) codec::contract_authority product_session_is_distinct_from_expiry_and_spot_uses_its_own_quote_grid
+        PASS [   0.047s] (181/675) desk keeper_projection_tests::began_after_stopped_clears_stopped_reason
+        PASS [   0.009s] (182/675) desk keeper_projection_tests::public_projection_uses_the_wire_envelope_not_nested_or_missing_tags
+        PASS [   0.174s] (183/675) corpus cases::tests::a_spool_refuses_items_off_its_tape_or_its_cut_clock
+        PASS [   0.008s] (184/675) desk markout::bound::tests::a_long_run_of_hits_earns_a_bound_near_but_below_one
+        PASS [   0.160s] (185/675) corpus documents::tests::a_served_text_is_one_layer_with_the_lineage_its_issuer_stated
+        PASS [   0.043s] (186/675) desk markout::bound::tests::sparse_bets_distinguish_no_success_from_low_power
+        PASS [   0.747s] (187/675) codec::contract_authority ordinary_expiration_and_earlier_actual_closure_are_both_retained
+        PASS [   1.523s] (188/675) capture::run a_word_given_for_another_tape_opens_no_submission_socket
+        PASS [   0.050s] (189/675) desk markout::bound::tests::a_rare_hit_survives_rounding_and_dense_trials_keep_the_stronger_bet
+        PASS [   0.028s] (190/675) desk markout::latency::tests::no_reply_and_noncausal_stamp_have_no_arrival_credit
+        PASS [   0.236s] (191/675) corpus cases::tests::a_listing_declared_on_one_tape_and_determined_on_the_next_is_one_case
+        PASS [   0.017s] (192/675) desk markout::latency::tests::paired_clocks_not_half_round_trips
+        PASS [   1.780s] (193/675) capture::fill_replay real_recorded_fills_exact_fee_equality_and_live_gate_replay
+        PASS [   0.008s] (194/675) desk::bin/zstar-state tests::chronology_and_launcher
+        PASS [   1.370s] (195/675) codec provenance::tests::account_citations_never_enter_public_bundles_or_exports
+        PASS [   0.576s] (196/675) codec::mirror_sources recorded_source_bundle_decodes_original_bytes_without_a_reader_filesystem_import
+        PASS [   0.029s] (197/675) evidence tests::a_path_parts_at_its_last_separator
+        PASS [   0.039s] (198/675) evidence tests::every_committed_pin_is_a_length_and_a_sha256
+        PASS [   0.036s] (199/675) evidence tests::hex_is_lowercase_two_digits_a_byte
+        PASS [   0.032s] (200/675) exact amount::tests::a_fee_over_a_fraction_of_the_payout_is_an_amount
+        PASS [   0.048s] (201/675) evidence tests::pins_without_files_are_refused
+        PASS [   0.479s] (202/675) desk keeper_projection_tests::a_previous_run_or_another_origin_is_not_a_current_balance
+        PASS [   0.020s] (203/675) exact amount::tests::an_expression_that_reads_an_input_with_no_unit_has_no_dimension
+        PASS [   0.027s] (204/675) exact amount::tests::the_value_for_a_zero_divisor_needs_the_quotient_s_shape
+        PASS [   0.033s] (205/675) exact amount::tests::one_less_a_price_has_no_dimension
+        PASS [   0.023s] (206/675) exact amount::tests::what_is_compared_and_what_is_chosen_each_need_one_shape
+        PASS [   0.007s] (207/675) exact amount::tests::zero_is_of_every_dimension
+        PASS [   0.005s] (208/675) exact certificate::tests::unbounded_tail_ray_with_short_fill_refutes_under_budget
+        PASS [   0.005s] (209/675) exact certificate::tests::wash_fill_pays_both_order_sides_flat_ticket_fee
+        PASS [   0.005s] (210/675) exact conservation::attested::tests::a_balance_after_a_recorded_fill_holds_and_so_does_the_one_before_it
+        PASS [   0.515s] (211/675) desk keeper_projection_tests::export_public_tape_excludes_all_private_and_custody_records_and_maps_lineage
+        PASS [   0.029s] (212/675) exact certificate::tests::fractional_partial_fill_exposure_catches_verifier_counterexample_and_correlates_worlds
+        PASS [   0.030s] (213/675) exact certificate::tests::grow_step_verifies_martingale_and_wealth_recursion
+        PASS [   0.013s] (214/675) exact conservation::attested::tests::a_fill_missing_from_the_stream_is_its_own_residual
+        PASS [   0.006s] (215/675) exact conservation::attested::tests::a_named_last_posting_cuts_exactly
+        PASS [   0.005s] (216/675) exact conservation::attested::tests::another_clock_places_nothing
+        PASS [   0.006s] (217/675) exact conservation::attested::tests::coverage_and_conflict_come_first
+        PASS [   0.007s] (218/675) exact conservation::attested::tests::unordered_tied_postings_leave_it_pending
+        PASS [   0.005s] (219/675) exact conservation::release_requires_both_posted_slack_and_attributed_available_cash
+        PASS [   0.005s] (220/675) exact cumulative::tests::a_missing_fill_is_a_difference_with_both_numbers
+        PASS [   0.005s] (221/675) exact cumulative::tests::a_state_not_terminal_reports_order_open
+        PASS [   0.007s] (222/675) exact cumulative::tests::a_terminal_order_s_filled_quantity_is_its_fills_sum
+        PASS [   0.005s] (223/675) exact cumulative::tests::a_terminal_state_stating_no_filled_quantity_reports_missing_stated_filled
+        PASS [   0.005s] (224/675) exact cumulative::tests::an_order_canceled_unfilled_agrees_with_no_fills
+        PASS [   0.006s] (225/675) exact fees::tests::cash_reconciliation_requires_established_window
+        PASS [   0.029s] (226/675) exact conservation::attested::tests::the_last_change_inside_the_balance_second_is_resolved_by_its_prefix
+        PASS [   0.005s] (227/675) exact fees::tests::order_accumulator_rounds_sum_once
+        PASS [   0.005s] (228/675) exact fees::tests::pmus_per_price_evaluator_enforces_global_cumulative_cap_and_matches_archival_orders
+        PASS [   0.005s] (229/675) exact fees::tests::worst_fill_fee_refuses_empty_and_invalid_schedules
+        PASS [   0.024s] (230/675) exact fees::tests::kalshi_quadratic_taker_fee_matches_exact_schedule
+        PASS [   0.014s] (231/675) exact funding::established_tests::debits_since_the_established_balance_lower_it_and_credits_do_not_raise_it
+        PASS [   0.033s] (232/675) exact fees::tests::forecastex_cme_and_coinbase_fees_are_exact
+        PASS [   0.060s] (233/675) exact conservation::recourse_closure_follows_directed_cycles_without_importing_unrelated_cash
+        PASS [   0.016s] (234/675) exact funding::established_tests::the_lesser_of_the_established_and_the_latest_balance_funds
+        PASS [   0.015s] (235/675) exact funding::tests::binary_order_debit_matches_buy_and_sell_symmetry
+        PASS [   0.008s] (236/675) exact funding::tests::binary_ticket_and_fill_roles_share_one_reservation
+        PASS [   0.020s] (237/675) exact funding::tests::binary_order_debit_rejects_non_up_empty_and_out_of_range
+        PASS [   0.011s] (238/675) exact funding::tests::conversion_thresholds_distinguish_exact_and_strict_coverage
+        PASS [   0.027s] (239/675) exact funding::tests::a_quantity_off_the_grid_of_least_fills_shows_no_bound
+        PASS [   0.012s] (240/675) exact funding::tests::delivery_reserves_both_assets_and_charges_each_ticket_once
+        PASS [   0.004s] (241/675) exact funding::tests::native_quantity_and_limit_notional_use_distinct_units
+        PASS [   0.006s] (242/675) exact funding::tests::funded_enforces_the_balance_and_rejects_negatives_and_missing_inputs
+        PASS [   0.032s] (243/675) exact funding::tests::flat_ticket_charges_once_per_nonempty_order_and_zero_on_empty
+        PASS [   0.029s] (244/675) exact funding::tests::paid_award_scales_the_quote_once_and_cannot_write_an_uncovered_right
+        PASS [   0.006s] (245/675) exact funding::tests::the_worst_partition_is_lean_s_value
+        PASS [   0.005s] (246/675) exact instant::tests::a_straddling_interval_is_not_within_a_window
+        PASS [   0.044s] (247/675) exact funding::tests::off_tick_limit_uses_lipschitz_bound_and_never_under_reserves
+        PASS [   0.653s] (248/675) desk keeper_projection_tests::keeper_only_projection_matches_full_reconcile_while_skipping_public_mve_catalog
+        PASS [   0.026s] (249/675) exact funding::tests::sale_price_improvement_needs_same_fill_netting_or_a_hard_fee_cap
+        PASS [   0.013s] (250/675) exact instant::tests::order_is_of_intervals
+        PASS [   0.013s] (251/675) exact instant::tests::an_end_past_a_word_is_its_true_end
+        PASS [   0.056s] (252/675) exact funding::tests::pmus_off_grid_price_improvement_never_under_reserves
+        PASS [   0.580s] (253/675) desk markout::tests::depth_deterioration_does_not_become_a_paid_fill_or_a_gap_loss
+        PASS [   0.015s] (254/675) exact instant::tests::the_epoch_is_one_instant_among_the_others
+        PASS [   0.008s] (255/675) exact liquidity::tests::mirror_aliases_share_one_capacity_across_scopes_and_reservations
+        PASS [   0.017s] (256/675) exact liquidity::tests::conflicting_observations_and_missing_source_identity_are_rejected
+        PASS [   0.014s] (257/675) exact liquidity::tests::duplicated_inventory_never_creates_extra_depth
+        PASS [   0.007s] (258/675) exact liquidity::tests::missing_routes_and_nonpositive_conversions_are_rejected
+        PASS [   0.013s] (259/675) exact liquidity::tests::units_and_native_route_caps_are_both_enforced
+        PASS [   0.011s] (260/675) exact name::tests::a_code_is_a_name_only_in_its_registry
+        PASS [   0.011s] (261/675) exact name::tests::the_bytes_are_read_back_as_written
+        PASS [   0.020s] (262/675) exact liquidity::tests::repeated_native_uses_are_added_and_negative_uses_cannot_cancel_them
+        PASS [   0.031s] (263/675) exact liquidity::tests::independent_resources_keep_independent_observation_times_and_capacities
+        PASS [   0.008s] (264/675) exact payout::tests::a_release_is_one_instant_so_deadlines_in_order_cut_time_once
+        PASS [   0.021s] (265/675) exact name::tests::a_name_read_twice_is_one_name
+        PASS [   0.011s] (266/675) exact payout::tests::a_settled_value_at_the_threshold_pays_no_on_both_products
+        PASS [   0.012s] (267/675) exact payout::tests::both_sides_of_one_listing_share_its_review_and_its_formula
+        PASS [   0.016s] (268/675) exact payout::tests::products_that_break_a_rule_are_refused_at_their_first_fault
+        PASS [   0.626s] (269/675) desk outcome::tests::a_claim_pays_its_award_at_settlement_and_closing_it_returns_its_collateral
+        PASS [   0.024s] (270/675) exact payout::tests::each_form_s_sides_pay_one_dollar_together_in_every_world
+        PASS [   0.023s] (271/675) exact payout::tests::kalshi_yes_and_forecastex_no_pay_one_dollar_where_bls_releases_the_month_in_time
+        PASS [   0.019s] (272/675) exact payout::tests::the_comparator_and_the_tape_decide_the_cells
+        PASS [   0.005s] (273/675) exact unit::tests::a_price_is_not_a_probability_and_neither_is_a_fraction
+        PASS [   0.020s] (274/675) exact unit::tests::a_price_is_a_fraction_only_over_a_payout
+        PASS [   0.006s] (275/675) exact unit::tests::a_price_times_a_quantity_is_an_amount
+        PASS [   0.005s] (276/675) exact unit::tests::a_shape_is_its_powers
+        PASS [   0.005s] (277/675) exact unit::tests::a_spot_price_is_one_asset_for_another
+        PASS [   0.006s] (278/675) exact unit::tests::the_scale_is_a_multiplier
+        PASS [   0.005s] (279/675) exact::acceptance_c1 c1_clearing_partial_fill_pools_cancel_transfer_voi_and_lp
+        PASS [   0.034s] (280/675) exact payout::tests::positions_are_paid_together_by_their_sizes_and_a_determination_s_stated_sum
+        PASS [   0.007s] (281/675) exact::acceptance_c1 c1_global_payoff_infima_full_line_and_multi_basis_controls
+        PASS [   0.014s] (282/675) exact::acceptance_c1 c1_tier1_bracket_positive_and_adversarial_controls
+        PASS [   0.028s] (283/675) exact unit::tests::dividing_by_a_price_gives_contracts
+        PASS [   0.019s] (284/675) exact::acceptance_c1 c1_tier2_credal_causal_coupling_and_hard_solvency_controls
+        PASS [   0.038s] (285/675) exact unit::tests::a_ratio_and_a_count_are_pure_and_leave_a_shape_as_it_was
+        PASS [   0.038s] (286/675) exact unit::tests::contracts_of_two_listings_are_two_dimensions
+        PASS [   0.043s] (287/675) exact unit::tests::two_assets_are_two_dimensions
+        PASS [   0.018s] (288/675) exact::amount a_quadratic_fee_rounded_up_to_the_cent
+        PASS [   0.026s] (289/675) exact::amount an_aggregation_over_legs
+        PASS [   0.028s] (290/675) exact::amount a_quotient_states_its_value_at_zero
+        PASS [   0.042s] (291/675) exact::amount a_fee_by_the_contract
+        PASS [   0.024s] (292/675) exact::amount rounding_modes_on_positive_and_negative_halves
+        PASS [   0.060s] (293/675) exact::acceptance_c1 c1_kernel_verification_p999_latency_in_microseconds
+        PASS [   0.029s] (294/675) exact::arithmetic a_divisor_is_not_zero
+        PASS [   0.038s] (295/675) exact::amount an_order_s_fees_summed_then_rounded_up
+        PASS [   0.014s] (296/675) exact::arithmetic a_false_case_is_found_false
+        PASS [   0.028s] (297/675) exact::arithmetic minus_is_the_difference_where_it_is_natural
+        PASS [   0.027s] (298/675) exact::circuit inactive_is_not_zero_and_unknown_is_not_false
+        PASS [   0.033s] (299/675) exact::circuit all_operators_match_total_scalar_algebra_and_only_boundary_fractions_are_bounded
+        PASS [   0.030s] (300/675) exact::circuit rejects_foreign_slots_wrong_units_and_nonflat_untaken_arms
+        PASS [   0.044s] (301/675) exact::arithmetic a_number_has_one_value
+        PASS [   0.031s] (302/675) exact::circuit repeated_shared_subtrees_are_not_expanded
+        PASS [   0.028s] (303/675) exact::conservation coverage_is_required_and_nonzero_cash_residuals_fail_in_both_directions
+        PASS [   0.777s] (304/675) desk outcome::tests::an_exchange_posts_both_assets_at_execution_and_an_unfilled_order_posts_nothing
+        PASS [   0.107s] (305/675) exact::arithmetic every_case_agrees_with_python
+        PASS [   2.537s] (306/675) capture governing::tests::governing_root_html_index_paginates_horizontally_preserves_referrers_and_tracks_mutable_status_revisions
+        PASS [   0.045s] (307/675) exact::conservation prefix_funding_and_release_cover_remaining_postings
+        PASS [   0.955s] (308/675) desk markout::bound::tests::partial_hit_inversion_respects_the_stake
+        PASS [   0.907s] (309/675) desk::shadow_fees taker_fee_prefixes_use_quantity_order_not_page_order_or_tied_time
+        PASS [   0.006s] (310/675) exact::decimal a_zero_has_no_sign
+        PASS [   0.006s] (311/675) exact::decimal an_integer_wider_than_a_word_is_exact
+        PASS [   0.031s] (312/675) exact::decimal a_source_of_plain_decimals_writes_no_exponent
+        PASS [   0.010s] (313/675) exact::decimal digits_denote_their_rational
+        PASS [   0.039s] (314/675) exact::decimal seventeen_places_are_kept
+        PASS [   0.072s] (315/675) exact::decimal fraction_digits_are_read_however_many
+        PASS [   0.033s] (316/675) exact::decimal the_exponent_is_held_to_what_the_source_is_stated_to_write
+        PASS [   0.006s] (317/675) exact::decimal the_same_number_written_other_ways_is_the_same_number
+        PASS [   0.006s] (318/675) exact::growth_certificate auxiliary_lift_coordinates_are_not_outcomes
+        PASS [   0.005s] (319/675) exact::growth_certificate costs_are_recomputed_and_reference_is_not_candidate_wealth
+        PASS [   0.006s] (320/675) exact::growth_certificate forged_probability_and_portfolio_duals_are_refuted
+        PASS [   0.006s] (321/675) exact::growth_certificate gap_and_projected_probability_are_checked
+        PASS [   0.005s] (322/675) exact::growth_certificate nonlinear_control_is_checked_on_the_returned_runtime_bracket
+        PASS [   0.005s] (323/675) exact::growth_certificate zero_probability_does_not_remove_a_solvency_world
+        PASS [   0.005s] (324/675) exact::history_partition backdated_change_must_be_consistent_even_after_full_cover
+        PASS [   0.057s] (325/675) exact::decimal what_is_not_a_numeral_is_not_read_as_a_number
+        PASS [   0.043s] (326/675) exact::history_partition explicit_empty_requires_coverage_and_validity_not_consecutive_receipts
+        PASS [   0.031s] (327/675) exact::incremental no_omitted_edges_and_failures_do_not_publish
+        PASS [   1.306s] (328/675) desk markout::tests::a_receipt_that_leaves_the_full_book_standing_does_not_end_its_paths
+        PASS [   1.455s] (329/675) desk markout::tests::accounts_charged_alike_price_one_order_and_accounts_charged_differently_do_not
+        PASS [   0.006s] (330/675) exact::incremental starting_matrix_and_all_unpriced_coordinates_are_bound
+        PASS [   0.005s] (331/675) exact::instant a_count_and_a_date_of_one_instant_agree
+        PASS [   0.165s] (332/675) exact::incremental simultaneous_repricing_resizing_and_basis_switches
+        PASS [   0.334s] (333/675) exact::incremental signed_incidence_cross_terms_and_untouched_cells
+        PASS [   0.005s] (334/675) exact::instant a_second_is_nanoseconds_and_no_finer
+        PASS [   0.028s] (335/675) exact::instant a_count_is_a_whole_number_of_nanoseconds
+        PASS [   0.007s] (336/675) exact::instant a_year_of_any_size_is_read
+        PASS [   0.028s] (337/675) exact::instant a_date_alone_is_the_start_of_its_day
+        PASS [   0.013s] (338/675) exact::instant a_second_of_sixty_is_no_instant_of_this_scale
+        PASS [   0.037s] (339/675) exact::instant an_offset_is_applied
+        PASS [   0.037s] (340/675) exact::instant before_the_epoch_is_negative
+        PASS [   0.038s] (341/675) exact::instant every_day_of_some_years_agrees_with_walking
+        PASS [   0.006s] (342/675) exact::instant the_count_of_days_agrees_with_walking_the_calendar
+        PASS [   0.005s] (343/675) exact::instant the_end_of_a_day_is_the_start_of_the_next
+        PASS [   0.005s] (344/675) exact::instant the_epoch_and_two_dates_everyone_knows
+        PASS [   0.005s] (345/675) exact::logarithm domain_and_identity
+        PASS [   0.006s] (346/675) exact::logarithm dyadic_identity_and_negative_exponent_reverse_endpoints
+        PASS [   0.011s] (347/675) exact::logarithm enclosures_contain_independent_log_brackets
+        PASS [   0.006s] (348/675) exact::logarithm normalization_keeps_the_exact_input_and_boundary
+        PASS [   0.006s] (349/675) exact::logarithm tolerance_depends_on_the_dyadic_exponent
+        PASS [   0.054s] (350/675) exact::instant numbers_with_a_field_outside_its_range_are_no_instant
+        PASS [   0.058s] (351/675) exact::instant past_a_word_of_nanoseconds_is_an_instant
+        PASS [   0.021s] (352/675) exact::policy_certificate a_profitable_unreachable_recurrent_class_cannot_supply_the_lower_rate
+        PASS [   0.027s] (353/675) exact::logarithm zero_terms_tiny_large_dyadic_negatives_and_high_precision_controls
+        PASS [   0.015s] (354/675) exact::policy_certificate a_single_policy_cannot_switch_to_the_best_act_in_each_hidden_law
+        PASS [   0.041s] (355/675) exact::policy_certificate a_fixed_native_fee_cannot_be_compounded_as_a_proportional_fee
+        PASS [   0.016s] (356/675) exact::policy_certificate a_successor_must_have_the_actual_normalized_pool_allocation
+        PASS [   0.008s] (357/675) exact::policy_certificate after_cost_gain_is_derived_and_time_normalized
+        PASS [   0.008s] (358/675) exact::policy_certificate mutually_exclusive_outcomes_may_instantiate_the_same_occurrence_differently
+        PASS [   0.036s] (359/675) exact::policy_certificate distinct_terms_may_apply_to_one_occurrence
+        PASS [   0.022s] (360/675) exact::policy_certificate native_balance_states_preserve_fixed_fees_without_inventing_repeated_growth
+        PASS [   0.046s] (361/675) exact::policy_certificate fixed_cash_rounding_is_not_an_exact_normalized_template
+        PASS [   0.031s] (362/675) exact::policy_certificate one_occurrence_has_one_input_vector_across_its_joint_outcome_pools
+        PASS [   0.970s] (363/675) exact::conservation complementary_claims_keep_their_cash_entitlement_at_zero_net_quantity
+        PASS [   0.035s] (364/675) exact::policy_certificate one_term_identifier_cannot_change_expression_between_alternative_outcomes
+        PASS [   0.030s] (365/675) exact::policy_certificate probabilities_and_durations_are_checked_before_admission
+        PASS [   0.007s] (366/675) exact::policy_certificate unobserved_state_information_cannot_change_decision_weights
+        PASS [   0.032s] (367/675) exact::policy_certificate reported_cash_cannot_replace_published_term_evaluation
+        PASS [   1.016s] (368/675) exact::conservation binary_claim_roles_reject_undeclared_domains_and_inconsistent_directions
+        PASS [   0.033s] (369/675) exact::policy_certificate upper_witness_and_declared_gap_are_checked
+        PASS [   0.050s] (370/675) exact::policy_certificate the_same_term_cannot_apply_to_the_same_occurrence_twice_in_one_pool
+        PASS [   0.021s] (371/675) exact::policy_certificate zero_probability_does_not_remove_an_intermediate_margin_call
+        PASS [   0.049s] (372/675) exact::policy_certificate two_state_flow_and_elapsed_time_give_a_policy_bracket
+        PASS [   0.012s] (373/675) exact::quotient two_word_dividends_match_independent_native_arithmetic
+        PASS [   0.005s] (374/675) exact::sparse rectangular_sparse_products_match_independent_hand_calculation
+        PASS [   0.007s] (375/675) exact::sparse sparse_growth_keeps_zero_probability_solvency_worlds
+        PASS [   0.007s] (376/675) exact::sparse sparse_lp_checks_actual_objectives_and_all_implicit_zero_coordinates
+        PASS [   0.031s] (377/675) exact::sparse nonlinear_sparse_control_matches_proved_dense_bracket_and_refutes_forgery
+        PASS [   0.036s] (378/675) exact::sparse full_dimension_control_does_not_allocate_a_dense_matrix
+        PASS [   0.041s] (379/675) exact::sparse duplicate_unordered_and_out_of_dimension_coefficients_are_rejected
+        PASS [   0.032s] (380/675) intake fold::tests::a_latency_report_is_its_rows_and_a_row_short_of_a_field_is_refused
+        PASS [   0.042s] (381/675) intake execution::tests::order_identity_binds_solution_roster_and_position
+        PASS [   1.103s] (382/675) exact::conservation native_claim_payoffs_and_recorded_principal_cash_agree
+        PASS [   0.025s] (383/675) intake forecast::tests::rational_wire_is_exact
+        PASS [   1.117s] (384/675) exact::conservation filled_executions_still_require_cash_for_unposted_fees
+        PASS [   0.011s] (385/675) intake transport::tests::transport_advances_without_event_or_prediction
+        PASS [   0.041s] (386/675) intake transport::tests::rejects_malformed_private_receipts_even_when_projected
+        PASS [   1.162s] (387/675) exact::conservation a_recorded_fee_rebate_does_not_discharge_unconfirmed_future_debits
+        PASS [   1.085s] (388/675) exact::conservation real_pmus_execution_principals_are_reproduced_from_quantity_and_price
+        PASS [   1.101s] (389/675) exact::conservation real_pmus_fills_and_resolutions_reconstruct_the_empty_position_inventory
+        PASS [   0.255s] (390/675) exact::quotient word_boundary_and_carry_across_equal_leading_limbs
+        PASS [   1.236s] (391/675) exact::conservation nonlinear_principal_cannot_be_established_by_two_endpoint_prices
+        PASS [   1.860s] (392/675) desk::bin/zstar-state tests::follow_options_and_bus_gap_resync_parity
+        PASS [   1.320s] (393/675) exact::conservation native_resolutions_move_claim_value_to_cash_without_counting_it_twice
+        PASS [   3.794s] (394/675) capture::fill_replay gate_endpoint_and_contract_term_mutations_break_and_recover
+        PASS [   1.237s] (395/675) exact::history_partition complete_overlaps_and_omissions_across_retained_executions
+        PASS [   0.473s] (396/675) intake::accounts coinbase_usd_account_reconciles_end_to_end_to_zero_residual
+        PASS [   0.663s] (397/675) intake forecast::delivery_tests::ticket_uses_the_physical_book_at_the_exclusive_pricing_cut
+        PASS [   0.718s] (398/675) intake forecast::delivery_tests::standalone_exchange_has_a_unit_law_and_a_real_action_deadline
+        PASS [   0.765s] (399/675) intake::accounts ibkr_tws_v228_fixture_attests_orthogonal_balances_end_to_end
+        PASS [   1.163s] (400/675) intake fold::tests::take_projected_matches_take_pointwise_and_advances_cut_when_filtered
+        PASS [   1.377s] (401/675) intake::accounts keeper::current_funds_and_original_cash_are_independent_and_survive_restart
+        PASS [   0.035s] (402/675) intake::accounts session_environment_stream_book_retirement_and_flex_cash_report_controls
+        PASS [   1.489s] (403/675) intake::accounts kalshi_capture_reconciles_end_to_end_with_witnessed_opening_and_canceled_order
+        PASS [   1.064s] (404/675) intake::accounts order_intent_projects_four_way_intent_wire_digest_and_governing_term_sources_into_reserve
+        PASS [   0.013s] (405/675) intake::book_lane public_market_metadata_and_halt_cannot_narrow_to_book_only
+        PASS [   0.013s] (406/675) intake::book_lane roster_is_a_dirty_superset_not_authority
+        PASS [   1.497s] (407/675) intake::accounts keeper::roster_replacement_reprices_and_cannot_reuse_inflight_request_ids
+        PASS [   0.037s] (408/675) intake::book_lane scalar_fidelity_and_duplicate_fields
+        PASS [   0.663s] (409/675) intake::accounts private_documentary_evidence_isolated_from_governing_lineages_and_pmus_price_range_close_distinct
+        PASS [   0.042s] (410/675) intake::book_lane sealed_receipts_preserve_global_order_socket_identity_and_retirement
+        PASS [   0.035s] (411/675) intake::delivery receipt_qualified_trade_prints_exclude_blocks_and_preserve_both_clocks
+        PASS [   0.034s] (412/675) intake::delivery subscription_sequence_is_not_a_listing_sequence
+        PASS [   0.038s] (413/675) intake::delivery withdrawn_symbols_need_a_new_subscription_and_snapshot
+        PASS [   1.857s] (414/675) intake::accounts keeper::maintained_connection_reuses_only_the_roster_and_reacquires_every_report
+        PASS [   0.507s] (415/675) intake::accounts typed_order_intent_and_forecast_roundtrip_preserve_reserves_across_replay
+        PASS [   1.966s] (416/675) intake::accounts keeper::overlapping_execution_windows_extend_unchanged_state_without_moving_the_statement
+        PASS [   0.024s] (417/675) intake::history_coverage only_streams_witnessing_inception_require_query_free_base_paths
+        PASS [   0.492s] (418/675) intake::history_coverage complete_inventory_covers_zero_closed_positions_and_later_ambiguous_law_revokes_admission
+        PASS [   0.582s] (419/675) intake::history_coverage complete_native_empty_portfolio_and_history_establish_a_whole_account
+        PASS [   0.950s] (420/675) intake::accounts shared_book_mirror_deduplicates_only_when_licensed_by_source_rule_and_preserves_replay
+        PASS [   0.750s] (421/675) intake::history_coverage both_native_activity_walks_agree_on_every_aggressor_execution
+        PASS [   0.404s] (422/675) intake::history_coverage source_scope_and_unbroken_request_cursor_chain_establish_cash_coverage
+        PASS [   2.498s] (423/675) intake::accounts keeper::terminal_354_withdraws_only_the_bound_quote_even_during_positions
+        PASS [   0.006s] (424/675) latent discovery::tests::typed_and_framed
+        PASS [   0.545s] (425/675) intake::history_coverage replacement_cannot_erase_offsetting_postings_or_restore_a_superseded_walk
+        PASS [   0.006s] (426/675) latent number::tests::a_rational_enters_by_its_value
+        PASS [   0.006s] (427/675) latent number::tests::an_offset_is_signed
+        PASS [   0.005s] (428/675) latent number::tests::the_logarithm_of_a_power_of_two_is_its_exponent
+        PASS [   0.006s] (429/675) latent subject::tests::private_position_snapshots_have_no_predictive_subject
+        PASS [   0.046s] (430/675) latent number::tests::a_float_holds_a_whole_number_below_two_to_the_twenty_four_exactly
+        PASS [   0.481s] (431/675) intake::history_coverage wallets::all_wallet_pages_and_fills_bind_the_account_snapshot
+        PASS [   0.025s] (432/675) latent world::decision::tests::losing_world_still_needs_funding_and_clock
+        PASS [   0.006s] (433/675) latent world::history::tests::rtrl_filter_gradient_matches_finite_difference
+        PASS [   0.004s] (434/675) latent world::tests::a_read_is_anchored_on_its_own_side_and_a_settlement_on_both
+        PASS [   0.028s] (435/675) proposer growth::clairvoyance::tests::already_profitable_without_a_signal_is_not_information
+        PASS [   0.037s] (436/675) latent world::decision::tests::score_elicits_ratio_of_expectations_and_is_not_an_oracle_winner
+        PASS [   0.031s] (437/675) latent world::train::tests::student_t_nll_and_ln_gamma_match_exact_values_and_gradients
+        PASS [   0.019s] (438/675) proposer sparse_portfolio::joint_tests::incremental_negative_rhs_and_infeasibility
+        PASS [   0.052s] (439/675) proposer sparse_portfolio::joint_tests::harmonic_reference_preserves_the_weighted_cut_upper
+        PASS [   0.005s] (440/675) proposer sparse_portfolio::joint_tests::joint_sparse_certificate_matches_independent_dense_route
+        PASS [   0.053s] (441/675) proposer sparse_portfolio::joint_tests::joint_search_mixes_tied_laws_and_keeps_post_grid_gap
+        PASS [   0.087s] (442/675) proposer sparse_portfolio::joint_tests::incremental_dual_matches_every_cold_dense_optimum
+        PASS [   0.047s] (443/675) proposer sparse_portfolio::joint_tests::rational_projection_restores_a_coupled_source_constraint
+        PASS [   0.018s] (444/675) proposer::acceptance_c1 c1_proposer_delegates_all_checks_with_zero_shadowed_verifiers
+        PASS [   0.510s] (445/675) intake::history_coverage wallets::delivered_assets_follow_the_wallet_and_the_native_order_total
+        PASS [   0.007s] (446/675) proposer::acceptance_c1 identification::growth_pruning_cannot_erase_a_hedge_or_borrow_a_law
+        PASS [   0.069s] (447/675) proposer sparse_portfolio::joint_tests::zero_probability_row_still_prevents_ruin
+        PASS [   0.007s] (448/675) proposer::acceptance_c1 identification::no_execution_equal_levels_and_time_scaling
+        PASS [   0.007s] (449/675) proposer::acceptance_c1 identification::recorded_partial_and_one_quantum_have_very_different_break_even_masses
+        PASS [   0.045s] (450/675) proposer::acceptance_c1 c1_recorded_148_aggregate_baskets_under_conditional_at_most_one_stress
+        PASS [   0.004s] (451/675) proposer::acceptance_c1 recorded::conversion::a_binding_intermediate_charge_can_be_attainable
+        PASS [   2.906s] (452/675) intake::accounts keeper::requested_coordinates_are_complete_or_separate
+        PASS [   0.034s] (453/675) proposer::acceptance_c1 recorded::conversion::exact_sizing_matches_the_whole_attainable_terminal_lattice
+        PASS [   0.033s] (454/675) proposer::acceptance_c1 recorded::conversion::potentials_cover_every_edge_and_wealth_controls_the_lot_choice
+        PASS [   0.037s] (455/675) proposer::acceptance_c1 recorded::frontier::cash_inverse_covers_the_interior_and_checks_both_witnesses
+        PASS [   0.047s] (456/675) proposer::acceptance_c1 recorded::frontier::interior_intervention_is_worse_than_every_settlement_vertex
+        PASS [   0.011s] (457/675) proposer::acceptance_c1 recorded::frontier::only_the_maximum_face_can_remove_a_possible_unbounded_delay
+        PASS [   0.033s] (458/675) proposer::acceptance_c1 recorded::frontier::one_adverse_recovery_measure_prices_all_tickets_and_book_aliases
+        PASS [   0.089s] (459/675) proposer::acceptance_c1 recorded::frontier::adverse_joint_execution_reaches_the_sharp_boundary
+        PASS [   0.012s] (460/675) proposer::acceptance_c1 recorded::partial_fill_marginals_and_licensed_restrictions_have_different_rates
+        PASS [   0.015s] (461/675) proposer::acceptance_c1 recorded::joint_row_binds_all_programs_without_vacuous_laws
+        PASS [   0.060s] (462/675) proposer::acceptance_c1 recorded::frontier::shared_law_contrast_can_win_when_uniform_extremes_cross
+        PASS [   0.075s] (463/675) proposer::acceptance_c1 recorded::sequence::an_ex_ante_gain_cannot_spend_a_command_declined_after_the_signal
+        PASS [   0.042s] (464/675) proposer::acceptance_c1 recorded::sequence::no_truncation_no_lookahead_no_zero_mass_waiver
+        PASS [   0.040s] (465/675) proposer::acceptance_c1 recorded::sequence::successor_value_changes_the_first_action_without_reselecting_the_law
+        PASS [   0.235s] (466/675) proposer::acceptance_c1 recorded::conversion::fee_threshold_and_optimal_size_are_different_questions
+        PASS [   0.020s] (467/675) proposer::acceptance_c1 recorded::successor::worse_paid_read_hidden_policy_and_foreign_inventory_do_not_become_value
+        PASS [   3.223s] (468/675) intake::accounts keeper::no_cross_session_account_request_or_unrequested_empty_inventory
+        PASS [   0.007s] (469/675) proposer::continuing_recovery initial_distribution_mixes_before_dividing_and_distinguishes_transient_clocks
+        PASS [   0.006s] (470/675) proposer::continuing_recovery periodic_class_has_nonstationary_entry_bias
+        PASS [   0.168s] (471/675) proposer::acceptance_c1 recorded::sequence::deterministic_first_command_is_priced_against_hold_with_every_successor_covered
+        PASS [   0.037s] (472/675) proposer::acceptance_c1 yes_mode_must_not_be_complemented_again
+        PASS [   0.024s] (473/675) proposer::continuing_recovery recurring_unbounded_clocks_tend_to_zero_from_the_correct_side
+        PASS [   0.012s] (474/675) proposer::controls credal_grow_kr_escrow_bss_universal_mixture_and_toxicity_controls
+        PASS [   0.009s] (475/675) proposer::controls pillar1_simplex_l2_expr_fees_dual_forgery_cegis_calendar_and_put_strip
+        PASS [   0.017s] (476/675) proposer::continuing_recovery unreachable_ruin_bad_clock_and_hidden_menus_are_rejected
+        PASS [   0.006s] (477/675) proposer::controls pillars_2_3_4_6_8_execution_tranche_100x_treasury_and_segregated_funding
+        PASS [   0.119s] (478/675) proposer::acceptance_c1 recorded::successor::charge_is_paid_once_and_the_informed_policy_survives_outer_stress_only_above_its_cut
+        PASS [   0.018s] (479/675) proposer::controls qmath_pinsker_wide_isqrt_and_exact_ln_brackets
+        PASS [   0.033s] (480/675) proposer::controls pillars_2_3_4_5_8_growth_dinkelbach_semi_markov_fill_tilt_kelly_and_voi
+        PASS [   0.020s] (481/675) proposer::factor_support frustrated_cycle_leaves_a_gap_and_does_not_manufacture_a_world
+        PASS [   0.069s] (482/675) proposer::controls pillars_1_7_9_replication_factor_graph_dealership_handelman_and_pbox
+        PASS [   0.041s] (483/675) proposer::factor_support coupled_support_prices_without_cartesian_materialization
+        PASS [   0.010s] (484/675) proposer::information whole_law_and_censoring_constraints_survive_the_signal_split
+        PASS [   0.070s] (485/675) proposer::controls suite_7_semantic_clauses_to_world_sets_brackets_and_reading_voi
+        PASS [   1.552s] (486/675) intake::history_coverage eof_filtered_requests_missing_pages_and_missing_source_cannot_establish_inception
+        PASS [   0.051s] (487/675) proposer::information contingent_policy_prices_the_read_and_the_cost_in_nats
+        PASS [   0.044s] (488/675) proposer::interval_cover every_level_and_overlaid_signed_strip_counts
+        PASS [   0.028s] (489/675) proposer::interval_cover exact_lot_coverage_cannot_skip_the_missing_side_of_a_split
+        PASS [   0.018s] (490/675) proposer::interval_cover forecast_vectors_preserve_gross_units_and_ordinary_atoms
+        PASS [   0.010s] (491/675) proposer::policy_certificate comparing_only_vertex_rates_misses_an_interior_reversal
+        PASS [   0.031s] (492/675) proposer::interval_cover omitted_point_disjoint_domain_and_nonmonotone_review
+        PASS [   0.045s] (493/675) proposer::interval_cover mirrors_existing_reservations_and_general_shared_limits_are_not_free_depth
+        PASS [   0.039s] (494/675) proposer::interval_cover native_asks_before_and_after_per_contract_debit
+        PASS [   0.030s] (495/675) proposer::policy_certificate crossed_laws_mix_complete_decisions_not_positions_or_marginal_returns
+        PASS [   0.006s] (496/675) proposer::policy_certificate proposer_cycles_through_both_states_and_counts_elapsed_time
+        PASS [   0.005s] (497/675) proposer::policy_certificate proposer_returns_an_admitted_after_cost_time_normalized_policy
+        PASS [   0.005s] (498/675) proposer::portfolio actual_nonaffine_charge_is_in_lower_while_relaxation_stays_upper
+        PASS [   0.005s] (499/675) proposer::portfolio correlated_portfolio_gets_one_joint_bracket
+        PASS [   0.035s] (500/675) proposer::policy_certificate proposer_evaluates_one_candidate_under_both_whole_laws
+        PASS [   0.018s] (501/675) proposer::portfolio separate_cash_pools_do_not_duplicate_shared_depth
+        PASS [   0.043s] (502/675) proposer::policy_certificate proposer_keeps_the_losing_recurrent_class_in_its_lower_bound
+        PASS [   0.015s] (503/675) proposer::prefix reject_bad_unit_corrupt_evidence_and_bankrupt_prefix_on_null_branch
+        PASS [   0.020s] (504/675) proposer::prefix cash_draw_is_not_maintenance_or_sum_of_exclusive_outcomes
+        PASS [   0.011s] (505/675) proposer::prefix timing_separates_otherwise_identical_cash_totals
+        PASS [   0.005s] (506/675) proposer::scan a_bracket_past_its_budget_is_refused
+        PASS [   0.005s] (507/675) proposer::scan a_ladder_priced_out_of_order_is_bought_wide_and_sold_narrow
+        PASS [   0.005s] (508/675) proposer::scan a_room_too_small_for_a_whole_set_is_no_plan
+        PASS [   0.040s] (509/675) proposer::scan buying_every_yes_is_a_plan_only_where_exactly_one_settles_yes
+        PASS [   0.048s] (510/675) proposer::scan an_event_whose_bids_sum_past_one_is_sold_whole
+        PASS [   0.012s] (511/675) proposer::scan each_statement_allows_its_worlds
+        PASS [   0.057s] (512/675) proposer::scan bids_summing_below_one_are_no_plan
+        PASS [   0.013s] (513/675) proposer::scan the_room_sizes_the_plan
+        PASS [   0.012s] (514/675) proposer::sparse_portfolio sparse_native_rows_match_independent_dense_solver_including_degeneracy
+        PASS [   0.022s] (515/675) proposer::sparse_portfolio missing_slack_or_unbounded_native_ray_is_an_error
+        PASS [   0.032s] (516/675) reading corpus::retained_blob_tests::blob_loader_checks_the_complete_recorded_document_length
+        PASS [   0.009s] (517/675) reading encoder::tests::head_chunks_divide_heads_and_respect_budget
+        PASS [   0.034s] (518/675) reading encoder::tests::buckets_are_the_positions_near_zero_and_logarithmic_beyond
+        PASS [   0.427s] (519/675) proposer::acceptance_c1 sensitivity::all_recorded_levels_cross_both_faces_and_rebind_the_full_cut
+        PASS [   0.040s] (520/675) reading encoder::tests::the_gather_tables_hold_each_pair_s_bucket
+        PASS [   0.007s] (521/675) reading encoder::tests::the_log_s_constants_are_the_configuration_s
+        PASS [   0.008s] (522/675) reading governance::supervision::tests::compatible_support_is_a_single_event_not_a_target_per_alternative
+        PASS [   0.007s] (523/675) reading governance::tests::split_only_at_checkpoint_capacity_and_include_the_tail
+        PASS [   0.007s] (524/675) reading pdf::geometry::tests::scanned_page_without_glyphs_is_explicitly_flagged
+        PASS [   0.007s] (525/675) reading pdf::geometry::tests::xy_cut_unscrambles_interleaved_two_column_stream_and_flags_divergence
+        PASS [   0.007s] (526/675) reading safetensors::tests::each_mismatch_is_refused_for_its_own_reason
+        PASS [   0.007s] (527/675) reading safetensors::tests::each_tensor_reads_back_as_written
+        PASS [   0.006s] (528/675) reading semantic::egraph::tests::lossless_local_collapse_and_strict_gamma_vs_k_lowering
+        PASS [   0.015s] (529/675) reading semantic::egraph::tests::catala_override_and_open_world_aggregate_prevent_silent_zero_reversal
+        PASS [   0.762s] (530/675) proposer::acceptance_c1 c1_real_recorded_multi_level_l2_books_with_real_quadratic_fees
+        PASS [   0.281s] (531/675) proposer::policy_certificate native_release_separates_clock_uncertainty_from_compounding
+        PASS [   0.030s] (532/675) reading semantic::egraph::tests::strata_noninterference_dbsp_order_invariance_and_cone_isolation_hold
+        PASS [   1.778s] (533/675) intake::history_coverage live_and_archive_walks_reconcile_overlapping_kalshi_fills_once
+        PASS [   0.014s] (534/675) reading semantic::intervention::tests::amendment_choice_excludes_unchanged_fields_and_preserves_calibrated_null
+        PASS [   0.007s] (535/675) reading semantic::intervention::tests::diff_spans_expands_numeric_and_multibyte_utf8_tokens_cleanly
+        PASS [   0.178s] (536/675) proposer::sparse_portfolio full_source_scale_retains_every_native_column_and_row
+        PASS [   0.034s] (537/675) reading semantic::graph::tests::distinguishing_strips_only_edges_common_to_every_alternative
+        PASS [   0.049s] (538/675) reading semantic::execution::tests::execution_bridge_refutes_wrong_boundary_prunes_shared_edges_and_separates_survivors
+        PASS [   0.032s] (539/675) reading semantic::index::tests::hierarchical_routing_matches_exhaustive_scan_and_prunes_subtrees_across_branching_factors
+        PASS [   0.008s] (540/675) reading semantic::train::tests::prospective_family_split_is_deterministic_disjoint_and_validates_inputs
+        PASS [   0.031s] (541/675) reading semantic::shard::tests::multi_tape_cut_ns_revisions_and_adversarial_clock_controls
+        PASS [   1.087s] (542/675) intake::history_coverage wallets::no_partial_foreign_or_repeated_wallet_closes_the_roster
+        PASS [   0.022s] (543/675) reading::formula curves_agreeing_on_open_intervals_still_separate_at_an_exact_tie
+        PASS [   0.106s] (544/675) reading semantic::model::tests::subgraph_composer_is_permutation_invariant_across_all_orderings
+        PASS [   0.016s] (545/675) reading::formula equal_marginals_do_not_license_independent_readings_and_version_space_tracks_conflicts
+        PASS [   0.112s] (546/675) reading source_text::issuer_workbook_keeps_the_column_and_both_compressed_members
+        PASS [   0.040s] (547/675) reading::formula incomparable_clocks_and_oblique_polyhedral_faces
+        PASS [   0.163s] (548/675) reading semantic::model::tests::span_encoder_relational_and_equivalence_heads_differentiate_cleanly
+        PASS [   0.091s] (549/675) reading::induce exact_solutions_must_respect_the_whole_cited_obligation
+        PASS [   0.126s] (550/675) reading::induce a_conflicting_label_requires_withdrawal
+        PASS [   0.148s] (551/675) reading::induce order_of_evidence_cannot_resolve_an_unobserved_boundary
+        PASS [   0.306s] (552/675) reading::archive retained_primary_sources_are_read_by_their_version
+        PASS [   0.918s] (553/675) proposer::interval_cover every_small_grid_matches_independent_enumeration
+        PASS [   3.936s] (554/675) intake::accounts keeper::updates_cannot_hide_changed_cash_or_borrow_incomplete_reports
+        PASS [   0.016s] (555/675) reading::rules_and_pdfs corpus_from_view_with_loader_verifies_blob_digests_and_rejects_tampering
+        PASS [   0.044s] (556/675) reading::rules_and_pdfs archived_kalshi_pdf_extracts_sections_clauses_and_valid_citations
+        PASS [   0.016s] (557/675) reading::rules_and_pdfs kalshi_market_event_series_pdf_chain_and_governs_push_closure_hold
+        PASS [   0.487s] (558/675) reading::induce inventory_is_joint_zero_is_distinct_from_inactivity
+        PASS [   0.006s] (559/675) tape blob::tests::blob_put_dedup_verify_and_tamper_rejection
+        PASS [   0.006s] (560/675) tape clock::tests::monotonic_clock_never_steps_backward
+        PASS [   0.006s] (561/675) tape record::economic_decision_tests::archived_decision_reference_preserves_digest_and_full_payload_length
+        PASS [   0.006s] (562/675) tape record::economic_decision_tests::decision_roundtrip_preserves_exact_payload_and_prior_cut
+        PASS [   0.079s] (563/675) reading::rules_and_pdfs invalid_later_page_does_not_publish_the_successful_prefix
+        PASS [   0.008s] (564/675) tape record::economic_decision_tests::forecast_legacy_and_manifest_blob_roundtrip_preserve_wire_compatibility
+        PASS [   0.028s] (565/675) tape retention::tests::seq_runs_tail_fast_path_out_of_order_merge_and_merge_disjoint_controls
+        PASS [   0.054s] (566/675) tape retention::tests::retention_range_pin_and_sealed_v2_v1_wire_compatibility_and_rejections
+        PASS [   0.026s] (567/675) tape sha256::tests::matches_fips_180_4_vectors
+        PASS [   0.005s] (568/675) tape shm::tests::a_lapped_reader_is_told_exactly_what_it_missed_and_resumes_at_the_present
+        PASS [   0.004s] (569/675) tape shm::tests::a_reader_attached_at_the_oldest_retained_record_takes_everything_the_ring_still_holds
+        PASS [   0.005s] (570/675) tape shm::tests::a_reader_takes_every_record_in_order_across_the_wrap
+        PASS [   0.010s] (571/675) tape shm::tests::a_reader_in_another_thread_sleeps_until_published_and_sees_the_same_bytes
+        PASS [   0.550s] (572/675) reading::outcome physical_principal_is_not_a_terminal_payment
+        PASS [   0.007s] (573/675) tape store::tests::append_batch_stamped_round_trips_mixed_classes_in_exact_order
+        PASS [   0.862s] (574/675) reading spool::tests::spooled_partitions_match_full_view_and_are_invariant_to_batch_size
+        PASS [   0.013s] (575/675) tape store::tests::append_durable_with_prefix_pins_intervening_receipts_survives_pruning_and_advances_watermark
+        PASS [   0.017s] (576/675) tape store::tests::columnar_compaction_is_bit_exact_across_all_wire_classes_o1_reopen_and_rejects_tamper
+        PASS [   0.018s] (577/675) tape store::tests::compact_retention_manifest_backfills_unsealed_segments_and_never_creates_straddling_prefix
+        PASS [   0.018s] (578/675) tape store::tests::compact_retention_manifest_deduplicates_sealed_receipts_and_preserves_exact_reopen
+        PASS [   0.043s] (579/675) tape store::tests::crash_between_rolling_sync_and_ledger_commit_preserves_durable_prefix
+        PASS [   0.073s] (580/675) tape store::tests::ledger_segment_sealed_receipts_enable_o1_reopen_and_reject_size_tampering
+        PASS [   0.052s] (581/675) tape store::tests::live_delivery_while_archive_mutex_is_held
+        PASS [   0.032s] (582/675) tape store::tests::open_at_run_seeks_began_across_multiple_runs_and_rejects_non_began_cut
+        PASS [   0.034s] (583/675) tape store::tests::open_with_rolling_limit_reads_entire_ledger_past_rolling_cap
+        PASS [   0.831s] (584/675) reading::outcome grade_asset_dispute_and_withdrawal_are_not_interchangeable
+        PASS [   0.043s] (585/675) tape store::tests::pruning_preserves_permanent_ledger_promotes_pinned_evidence_and_archives_with_sha256
+        PASS [   0.036s] (586/675) tape store::tests::publication_matches_every_returned_cut_without_a_later_write
+        PASS [   0.026s] (587/675) tape store::tests::publication_never_overtakes_another_store_during_rotation
+        PASS [   0.007s] (588/675) tape store::tests::torn_tail_crash_recovery_repairs_both_stores_without_bricking_reader_or_reusing_seq
+        PASS [   0.031s] (589/675) tape store::tests::stream_id_base_advances_monotonically_across_restarts_and_legacy_reopens
+        PASS [   0.045s] (590/675) tape store::tests::uncertain_write_blocks_append_until_explicit_recovery_rotates_cleanly
+        PASS [   0.007s] (591/675) tape submission::tests::incomplete_read_keeps_deadline_and_payload
+        PASS [   0.038s] (592/675) tape store::tests::write_rotate_recover_and_read_roundtrip_including_large_unclosed_blocks
+        PASS [   0.031s] (593/675) tape submission::tests::submission_roundtrip_waits_for_explicit_reply
+        PASS [   0.125s] (594/675) tape::live_order a_tap_holds_every_receipt_from_its_first_in_order_however_far_behind
+        PASS [   0.069s] (595/675) tape::live_order a_tap_joins_the_sequenced_prefix_exactly_once
+        PASS [   0.312s] (596/675) tape store::tests::the_archive_lag_read_from_another_thread_never_counts_a_receipt_written_before_it_is_sequenced
+        PASS [   1.494s] (597/675) reading encoder::tests::padded_batch_matches_single_sequence_forward_and_gradients
+        PASS [   0.030s] (598/675) view encoding::tests::a_form_that_is_not_the_types_is_refused_and_nothing_past_its_end_is_read
+        PASS [   0.025s] (599/675) view encoding::tests::a_transition_comes_back_equal
+        PASS [   0.034s] (600/675) view encoding::tests::exact_numbers_come_back_equal_through_their_own_constructors
+        PASS [   0.045s] (601/675) view encoding::tests::an_order_request_comes_back_equal_and_a_cut_short_one_is_refused
+        PASS [   1.208s] (602/675) reading::outcome option_report_and_multiplier_belong_to_the_same_declared_series
+        PASS [   0.056s] (603/675) view encoding::tests::integers_come_back_equal_at_every_width_of_their_form
+        PASS [   0.039s] (604/675) view liquidity::tests::active_empty_book_is_distinct_from_missing_or_retired_book
+        PASS [   0.045s] (605/675) view liquidity::tests::asynchronous_alias_uses_one_authoritative_asymmetric_book_and_keeps_native_buy
+        PASS [   0.020s] (606/675) view liquidity::tests::derived_native_buy_does_not_require_alias_callback_and_payoffs_do_not_merge_books
+        PASS [   0.014s] (607/675) view liquidity::tests::reservations_survive_reindexing_and_generation_changes_and_only_safe_refusals_release
+        PASS [   0.020s] (608/675) view liquidity::tests::uncited_and_competing_mirror_laws_are_obligations_not_independent_alias_capacity
+        PASS [   0.060s] (609/675) view liquidity::tests::query_boundary_retires_late_snapshots_and_canonical_retirement_retires_aliases
+        PASS [   0.065s] (610/675) view liquidity::tests::full_book_lineage_keeps_every_delta_and_a_real_snapshot_replaces_the_base
+        PASS [   0.057s] (611/675) view liquidity::tests::reservation_conflicts_and_missing_records_do_not_disappear_after_new_market_data
+        PASS [   3.210s] (612/675) intake::history_coverage original_pages_and_manifest_bind_history_but_not_all_fee_causes
+        PASS [   0.031s] (613/675) view state::stored::tests::a_parameter_comes_back_whole_and_equal_names_are_one_number
+        PASS [   0.037s] (614/675) view state::tests::a_finalized_listing_keeps_its_books_until_each_feed_stops_carrying_them
+        PASS [   0.014s] (615/675) view state::tests::a_word_names_acting_origins_and_reserves_survive_wire_uncertainty_and_terminal_fills
+        PASS [   0.061s] (616/675) view liquidity::tests::zero_cash_reserve_disappearance_does_not_release_accepted_liquidity
+        PASS [   0.042s] (617/675) view state::tests::a_contradiction_in_one_accounts_custody_refuses_that_accounts_orders_only
+        PASS [   0.007s] (618/675) view state::tests::account_terms_and_account_lifecycle_never_leak_into_public_agreements_or_listings
+        PASS [   0.007s] (619/675) view state::tests::fifo_parent_precedence_disputed_source_and_monotone_determinations
+        PASS [   0.005s] (620/675) view state::tests::full_books_and_top_quotes_are_orthogonal_and_atomic_batches_work
+        PASS [   0.021s] (621/675) view state::tests::account_source_served_isolates_private_frames_from_governing_lineages_and_serves_conservation
+        PASS [   0.005s] (622/675) view state::tests::orthogonal_streams_official_releases_lifecycle_book_retirement_and_clock_truth
+        PASS [   0.005s] (623/675) view state::tests::published_socket_moves_once_and_carries_its_own_lineage
+        PASS [   0.005s] (624/675) view state::tests::scheduled_trading_close_distinguishes_declared_conflicting_absent_and_window_end
+        PASS [   0.007s] (625/675) view state::tests::settlement_claim_separates_buy_short_from_sell_long_and_rejects_standalone_fabrication
+        PASS [   0.025s] (626/675) view state::tests::maintenance_blocks_books_while_active_and_resumes_when_cleared
+        PASS [   0.034s] (627/675) view state::tests::kalshi_terminal_before_fills_keeps_the_reserve
+        PASS [   0.012s] (628/675) view state::tests::the_latest_word_names_the_acting_origins_and_cancel_relief_survives_a_shortfall
+        PASS [   0.034s] (629/675) view state::tests::retained_source_requires_original_bytes_despite_blob_storage_flag
+        PASS [   0.025s] (630/675) view state::tests::windowed_reconciliation_refuses_unestablished_opening
+        PASS [   0.027s] (631/675) view::conservation a_refuted_continuation_transition_halts_affected_admission_without_releasing_reserve
+        PASS [   0.057s] (632/675) view state::tests::non_terminal_partial_fill_never_releases_buying_power_reserve_on_balance_read
+        PASS [   0.006s] (633/675) view::conservation completion_identity_conflicts_preserve_the_original_evidence_and_refuse_funding
+        PASS [   0.017s] (634/675) view::conservation completion_identities_are_scoped_to_origin_account_and_asset
+        PASS [   0.037s] (635/675) view::conservation cash_coverage_follows_backfill_and_is_invalidated_by_new_offsetting_postings
+        PASS [   0.011s] (636/675) view::conservation distinct_keeper_ids_cannot_post_one_term_on_one_occurrence_twice
+        PASS [   0.028s] (637/675) view::conservation closure_is_retained_until_reconciliation_and_never_omits_a_linked_posting
+        PASS [   0.017s] (638/675) view::conservation keeper_snapshots_share_the_native_conservation_attestation
+        PASS [   0.019s] (639/675) view::conservation native_position_inventory_pins_each_attestation_and_has_separate_coverage
+        PASS [   0.016s] (640/675) view::conservation positive_admission_needs_every_evidence_coordinate_and_detects_both_residual_signs
+        PASS [   0.017s] (641/675) view::conservation split_funds_require_history_covering_each_reported_coordinate
+        PASS [   0.007s] (642/675) view::reserves_across_words refusal_tombstone_and_later_positive_evidence
+        PASS [   0.005s] (643/675) view::reserves_across_words reserves_belong_to_their_pools_and_no_word_moves_them
+        PASS [   0.006s] (644/675) view::source_documents a_body_with_another_digest_cannot_close_retained_source_evidence
+        PASS [   0.022s] (645/675) view::conservation source_bytes_and_the_same_attestation_cut_are_required_without_erasing_old_versions
+        PASS [   0.006s] (646/675) view::source_documents a_digest_observation_does_not_establish_document_retention
+        PASS [   0.006s] (647/675) view::source_documents document_hash_uses_the_retained_bytes
+        PASS [   0.009s] (648/675) view::source_documents replay_retains_each_source_version_and_its_source_identity
+        PASS [   0.009s] (649/675) wire tcp::tests::a_connection_that_has_exchanged_bytes_has_a_round_trip_and_a_non_connection_has_none
+        PASS [   0.034s] (650/675) wire http1::tests::fragmented_reply_errors_do_not_turn_into_partial_acceptance
+        PASS [   0.042s] (651/675) wire http1::tests::every_response_split_preserves_progress_and_one_final_head
+        PASS [   0.042s] (652/675) wire http1::tests::find_delimiters_and_crlf_checks_work
+        PASS [   4.750s] (653/675) intake::accounts pmus_71_page_capture_reconciles_end_to_end_to_zero_residual
+        PASS [   0.025s] (654/675) wire tws::tests::forwarded_session_requires_private_directory_and_preserves_wire_protocol
+        PASS [   0.006s] (655/675) wire ws::tests::sec_websocket_accept_matches_rfc6455_vector
+        PASS [   0.052s] (656/675) wire tcp::tests::a_read_says_when_the_kernel_received_its_bytes_and_not_when_they_were_drained
+        PASS [   0.036s] (657/675) wire write::tests::pre_write_refusal_is_distinct_from_partial_write
+        PASS [   0.156s] (658/675) wire ws::tests::bounded_turns_preserve_wire_order_and_defer_trailing_errors
+        PASS [   0.276s] (659/675) wire sign::tests::ed25519_rsa_and_es256_jwt_signatures_verify
+        PASS [   0.868s] (660/675) tape::live_order a_stalled_tap_loses_nothing_and_costs_the_tap_beside_it_nothing
+        PASS [   5.425s] (661/675) intake::accounts live_vs_replay_equivalence_on_real_four_venue_tapes
+        PASS [   1.712s] (662/675) tape shm::tests::a_reader_the_writer_keeps_lapping_is_never_handed_a_record_that_was_written_over
+        PASS [   1.946s] (663/675) tape store::tests::a_stalled_disk_delays_the_archive_and_refuses_no_receipt
+        PASS [   6.456s] (664/675) intake::accounts keeper::retained_statement_and_current_reports_confirm_the_same_account_state
+        PASS [   6.074s] (665/675) intake::accounts permanent_history_survives_rolling_pruning_restart_and_torn_tails_on_real_four_venue_data
+        PASS [   3.060s] (666/675) reading::pdf_geometry all_archived_governing_pdfs_reconstruct_geometrically_with_explicit_diagnostics
+        PASS [   3.149s] (667/675) reading::semantic_index lossless_hierarchical_routing_across_all_15_real_archived_pdfs_matches_exhaustive_scan
+        PASS [  13.049s] (668/675) desk keeper_projection_tests::keeper_projection_reconstructs_settlements_even_when_the_discharge_arrives_first
+        PASS [   7.697s] (669/675) reading source_text::publication_endpoints_are_compiler_passages
+        FAIL [  20.157s] (670/675) capture orders::drills::a_reply_the_decoder_refuses_closes_its_origin_to_new_orders_for_the_run
+  stdout ───
+
+    running 1 test
+    capture: tape /tmp/sa-cap-order-undecoded-1090873-116467 first envelope sha256 ad4d1732a02d670e2199974215e1290cbaeb3fed1917cb4abf78e27cb5351c24
+    test orders::drills::a_reply_the_decoder_refuses_closes_its_origin_to_new_orders_for_the_run ... FAILED
+
+    failures:
+
+    failures:
+        orders::drills::a_reply_the_decoder_refuses_closes_its_origin_to_new_orders_for_the_run
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 56 filtered out; finished in 20.14s
+
+  stderr ───
+
+    thread 'orders::drills::a_reply_the_decoder_refuses_closes_its_origin_to_new_orders_for_the_run' (1090898) panicked at capture/src/orders/drills.rs:39:9:
+    order socket did not bind
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        FAIL [  20.168s] (671/675) capture orders::drills::loopback_order_boundary_fault_injection_drill
+  stdout ───
+
+    running 1 test
+    capture: tape /tmp/sa-cap-loopback-drill-1090894-100526 first envelope sha256 ad4d1732a02d670e2199974215e1290cbaeb3fed1917cb4abf78e27cb5351c24
+    test orders::drills::loopback_order_boundary_fault_injection_drill ... FAILED
+
+    failures:
+
+    failures:
+        orders::drills::loopback_order_boundary_fault_injection_drill
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 56 filtered out; finished in 20.15s
+
+  stderr ───
+
+    thread 'orders::drills::loopback_order_boundary_fault_injection_drill' (1090907) panicked at capture/src/orders/drills.rs:39:9:
+    order socket did not bind
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        FAIL [  20.147s] (672/675) capture orders::drills::persistent_order_http_pool_reuses_live_socket_and_replaces_idle_closed_socket_pre_write
+  stdout ───
+
+    running 1 test
+    capture: tape /tmp/sa-cap-order-keepalive-1090911-154290 first envelope sha256 ad4d1732a02d670e2199974215e1290cbaeb3fed1917cb4abf78e27cb5351c24
+    test orders::drills::persistent_order_http_pool_reuses_live_socket_and_replaces_idle_closed_socket_pre_write ... FAILED
+
+    failures:
+
+    failures:
+        orders::drills::persistent_order_http_pool_reuses_live_socket_and_replaces_idle_closed_socket_pre_write
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 56 filtered out; finished in 20.14s
+
+  stderr ───
+
+    thread 'orders::drills::persistent_order_http_pool_reuses_live_socket_and_replaces_idle_closed_socket_pre_write' (1090914) panicked at capture/src/orders/drills.rs:39:9:
+    order socket did not bind
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        FAIL [  20.220s] (673/675) capture orders::drills::bounded_response_custody
+  stdout ───
+
+    running 1 test
+    capture: tape /tmp/sa-cap-reverse-1090879-499539 first envelope sha256 ad4d1732a02d670e2199974215e1290cbaeb3fed1917cb4abf78e27cb5351c24
+    test orders::drills::bounded_response_custody ... FAILED
+
+    failures:
+
+    failures:
+        orders::drills::bounded_response_custody
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 56 filtered out; finished in 20.20s
+
+  stderr ───
+
+    thread 'orders::drills::bounded_response_custody' (1090895) panicked at capture/src/orders/drills.rs:39:9:
+    order socket did not bind
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        SLOW [> 60.000s] (───────) capture::bus a_follower_of_captures_ring_holds_the_state_a_decoding_fold_of_the_tape_holds
+        SLOW [> 60.000s] (───────) capture::bus a_read_of_the_one_state_runs_when_the_fold_has_reached_its_cut_and_not_before
+        SLOW [>120.000s] (───────) capture::bus a_follower_of_captures_ring_holds_the_state_a_decoding_fold_of_the_tape_holds
+        SLOW [>120.000s] (───────) capture::bus a_read_of_the_one_state_runs_when_the_fold_has_reached_its_cut_and_not_before
+        SLOW [>180.000s] (───────) capture::bus a_follower_of_captures_ring_holds_the_state_a_decoding_fold_of_the_tape_holds
+        SLOW [>180.000s] (───────) capture::bus a_read_of_the_one_state_runs_when_the_fold_has_reached_its_cut_and_not_before
+        SLOW [>240.000s] (───────) capture::bus a_follower_of_captures_ring_holds_the_state_a_decoding_fold_of_the_tape_holds
+        SLOW [>240.000s] (───────) capture::bus a_read_of_the_one_state_runs_when_the_fold_has_reached_its_cut_and_not_before
+        SLOW [>300.000s] (───────) capture::bus a_follower_of_captures_ring_holds_the_state_a_decoding_fold_of_the_tape_holds
+        SLOW [>300.000s] (───────) capture::bus a_read_of_the_one_state_runs_when_the_fold_has_reached_its_cut_and_not_before
+        SLOW [>360.000s] (───────) capture::bus a_follower_of_captures_ring_holds_the_state_a_decoding_fold_of_the_tape_holds
+        SLOW [>360.000s] (───────) capture::bus a_read_of_the_one_state_runs_when_the_fold_has_reached_its_cut_and_not_before
+        SLOW [>420.000s] (───────) capture::bus a_follower_of_captures_ring_holds_the_state_a_decoding_fold_of_the_tape_holds
+        SLOW [>420.000s] (───────) capture::bus a_read_of_the_one_state_runs_when_the_fold_has_reached_its_cut_and_not_before
+        SLOW [>480.000s] (───────) capture::bus a_follower_of_captures_ring_holds_the_state_a_decoding_fold_of_the_tape_holds
+        SLOW [>480.000s] (───────) capture::bus a_read_of_the_one_state_runs_when_the_fold_has_reached_its_cut_and_not_before
+        SLOW [>540.000s] (───────) capture::bus a_follower_of_captures_ring_holds_the_state_a_decoding_fold_of_the_tape_holds
+        SLOW [>540.000s] (───────) capture::bus a_read_of_the_one_state_runs_when_the_fold_has_reached_its_cut_and_not_before
+        SLOW [>600.000s] (───────) capture::bus a_follower_of_captures_ring_holds_the_state_a_decoding_fold_of_the_tape_holds
+        SLOW [>600.000s] (───────) capture::bus a_read_of_the_one_state_runs_when_the_fold_has_reached_its_cut_and_not_before
+        SLOW [>660.000s] (───────) capture::bus a_follower_of_captures_ring_holds_the_state_a_decoding_fold_of_the_tape_holds
+        SLOW [>660.000s] (───────) capture::bus a_read_of_the_one_state_runs_when_the_fold_has_reached_its_cut_and_not_before
+        SLOW [>720.000s] (───────) capture::bus a_follower_of_captures_ring_holds_the_state_a_decoding_fold_of_the_tape_holds
+        SLOW [>720.000s] (───────) capture::bus a_read_of_the_one_state_runs_when_the_fold_has_reached_its_cut_and_not_before
+        SLOW [>780.000s] (───────) capture::bus a_follower_of_captures_ring_holds_the_state_a_decoding_fold_of_the_tape_holds
+        SLOW [>780.000s] (───────) capture::bus a_read_of_the_one_state_runs_when_the_fold_has_reached_its_cut_and_not_before
+  Cancelling due to signal: 2 tests still running
+     SIGTERM [ 787.359s] (674/675) capture::bus a_follower_of_captures_ring_holds_the_state_a_decoding_fold_of_the_tape_holds
+  stdout ───
+
+    running 1 test
+    capture: tape /tmp/sa-cap-bus-tape-1090920-230574 first envelope sha256 aec48277e1a20ca4101017b10094fc32d2bbb0407eca3796b47c49545ee09b90
+    test a_follower_of_captures_ring_holds_the_state_a_decoding_fold_of_the_tape_holds has been running for over 60 seconds
+
+    (test aborted with signal 15: SIGTERM)
+
+     SIGTERM [ 787.353s] (675/675) capture::bus a_read_of_the_one_state_runs_when_the_fold_has_reached_its_cut_and_not_before
+  stdout ───
+
+    running 1 test
+    test a_read_of_the_one_state_runs_when_the_fold_has_reached_its_cut_and_not_before has been running for over 60 seconds
+
+    (test aborted with signal 15: SIGTERM)
+
+────────────
+     Summary [ 787.508s] 675 tests run: 669 passed, 6 failed, 15 skipped
+        FAIL [  20.157s] (670/675) capture orders::drills::a_reply_the_decoder_refuses_closes_its_origin_to_new_orders_for_the_run
+        FAIL [  20.168s] (671/675) capture orders::drills::loopback_order_boundary_fault_injection_drill
+        FAIL [  20.147s] (672/675) capture orders::drills::persistent_order_http_pool_reuses_live_socket_and_replaces_idle_closed_socket_pre_write
+        FAIL [  20.220s] (673/675) capture orders::drills::bounded_response_custody
+     SIGTERM [ 787.359s] (674/675) capture::bus a_follower_of_captures_ring_holds_the_state_a_decoding_fold_of_the_tape_holds
+     SIGTERM [ 787.353s] (675/675) capture::bus a_read_of_the_one_state_runs_when_the_fold_has_reached_its_cut_and_not_before
+error: test run failed
