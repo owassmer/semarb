@@ -2,6 +2,7 @@
 //! action-conditional reads and optimizer. A query never changes the history.
 //! Numeric outputs are estimates, not settlement programs or certified cash.
 mod checkpoint;
+pub mod dataset;
 pub mod decision;
 mod history;
 mod memory;

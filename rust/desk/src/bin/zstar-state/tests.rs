@@ -113,6 +113,7 @@ fn options(root: &Path, reader: &Path, run: &str, offset: u64) -> Options {
         batch: 2,
         rate: 0.00001,
         resume: None,
+        rows: None,
     }
 }
 #[test]
@@ -222,6 +223,94 @@ fn training_steps_on_observed_events_without_a_decision_comparison(
         .as_array()
         .is_some_and(|digest| !digest.is_empty()));
     assert!(root.join("world.pack").exists());
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+/// `examples` writes every label the recording matures as a row, and trains on none: the set
+/// holds exactly the labels a preflight of the same recording counts and differentiates, it
+/// says it is complete through the cut read, and a step takes its rows as it takes the fold's.
+#[test]
+fn examples_writes_every_matured_label_as_a_row_a_step_takes(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use latent::world::{dataset, Target, Trainer};
+    let reader = PathBuf::from(std::env::var("SEMARB_TEST_READER")?);
+    let root = std::env::temp_dir().join(format!("rows-{}", tape::clock::now().monotonic_ns));
+    fs::create_dir(&root)?;
+    let offset = recording(&root.join("tape"), true)?;
+    let mut audit = options(&root, &reader, "audit", offset);
+    audit.inspect = true;
+    audit.through = Some(audit.end);
+    audit.reads = None;
+    let end = audit.end;
+    replay::run(audit)?;
+    let audited: Value = serde_json::from_slice(&fs::read(root.join("audit.json"))?)?;
+
+    let mut write = options(&root, &reader, "rows", offset);
+    write.reads = None;
+    write.checkpoint = PathBuf::new();
+    write.rows = Some((root.join("set"), 1));
+    let architecture = write.architecture;
+    replay::run(write)?;
+    let report: Value = serde_json::from_slice(&fs::read(root.join("rows.json"))?)?;
+    for field in ["steps", "training_examples", "predictions", "issued_to_file"] {
+        assert_eq!(report[field], 0, "{field}");
+    }
+    assert!(report["checkpoint_sha256"].is_null());
+    assert_eq!(report["targets"], audited["targets"]);
+    assert_eq!(report["lessons"], audited["lessons"]);
+    assert_eq!(report["rows"], serde_json::json!([2, 2]));
+
+    let set = dataset::Reader::open(&root.join("set"))?;
+    assert_eq!(
+        set.extent(),
+        &dataset::Extent {
+            segments: 2,
+            rows: 2,
+            complete: Some(end)
+        }
+    );
+    assert_eq!(set.origin().checkpoint, None);
+    assert_eq!(set.origin().through, None);
+    let mut examples = Vec::new();
+    let mut kinds = std::collections::BTreeMap::<String, u64>::new();
+    for segment in 0..2 {
+        for row in set.segment(segment)? {
+            let kind = match &row.example.target {
+                Target::Scalar { query, .. } | Target::Fill { query, .. } => {
+                    super::score::label(query)
+                }
+                Target::Reading(lesson) => lesson.choice.task.clone(),
+                Target::Native { .. } | Target::Decision(_) => {
+                    panic!("a target this recording does not teach")
+                }
+            };
+            *kinds.entry(kind).or_default() += 1;
+            assert!(row.example.usable <= end);
+            examples.push(row.example);
+        }
+    }
+    let mut counted = std::collections::BTreeMap::<String, u64>::new();
+    for field in ["targets", "lessons"] {
+        for (kind, n) in audited[field].as_object().unwrap() {
+            *counted.entry(kind.clone()).or_default() += n.as_u64().unwrap();
+        }
+    }
+    assert_eq!(kinds, counted);
+    assert_eq!(audited["differentiated"], 2);
+    // The rows, read back from disk, are examples the step takes: the same two the preflight
+    // differentiated in the fold's own loop.
+    let trainer = Trainer::new(&reader, latent::world::device("flex")?, architecture)?;
+    let stats = trainer.inspect(end, &examples)?;
+    assert_eq!(stats.examples, 2);
+    assert!(stats.loss.is_finite());
+    assert!(stats.grad_norm > 0.0);
+    assert!(stats.reader_updated);
+    // A set is written once: a second run on its directory is refused before it reads a frame.
+    let mut again = options(&root, &reader, "again", offset);
+    again.reads = None;
+    again.checkpoint = PathBuf::new();
+    again.rows = Some((root.join("set"), 1));
+    assert!(replay::run(again).is_err());
     fs::remove_dir_all(root)?;
     Ok(())
 }

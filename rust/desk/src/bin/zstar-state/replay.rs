@@ -8,6 +8,7 @@ use latent::world::{Basis, Intervention};
 #[path = "actions.rs"]
 mod actions;
 use exact::name::Agreement;
+use latent::world::dataset;
 use latent::world::{
     device, lesson_usable, record_seq, value, Estimate, Example, History, Learned, Lesson,
     Measure, Observation, Processor, Query, Target, Trainer,
@@ -61,13 +62,15 @@ struct WorkerTotals {
     grad_norm_max: f32,
 }
 
-type WorkerHandle = JoinHandle<Result<(Box<Trainer>, WorkerTotals), String>>;
+type WorkerHandle = JoinHandle<Result<Box<Trainer>, String>>;
 
 enum Engine {
     Direct(Box<Trainer>),
     Pipeline {
         tx: Option<SyncSender<(u64, Vec<Example>)>>,
-        rx_learned: Receiver<Learned>,
+        /// What each step learned and what it cost, as the worker finishes it: the report states
+        /// a run's steps and loss while it runs, not only once its worker is joined.
+        rx_learned: Receiver<(Learned, WorkerTotals)>,
         in_flight: usize,
         handle: Option<WorkerHandle>,
     },
@@ -82,36 +85,36 @@ fn run_batch(
     totals: &mut WorkerTotals,
 ) -> Result<(), String> {
     let started = std::time::Instant::now();
-    let stats = if inspect {
-        let mut observations = BTreeSet::new();
-        let mut sources = BTreeSet::new();
-        for e in queue {
-            let mut count_obs = |o: &Arc<Observation>| {
-                observations.insert(Arc::as_ptr(o));
-                for t in &o.sources {
+    let mut observations = BTreeSet::new();
+    let mut sources = BTreeSet::new();
+    for e in queue {
+        let mut count_obs = |o: &Arc<Observation>| {
+            observations.insert(Arc::as_ptr(o));
+            for t in &o.sources {
+                totals.source_uses += 1;
+                if sources.insert(t.key) {
+                    totals.tokens += u64::try_from(t.tokens.len()).expect("physical tokens");
+                }
+            }
+        };
+        match &e.target {
+            Target::Scalar { query, .. } | Target::Fill { query, .. } => {
+                count_obs(&query.observation)
+            }
+            Target::Native { domain, .. } => domain.scope.iter().for_each(count_obs),
+            Target::Decision(case) => case.domain().scope.iter().for_each(count_obs),
+            Target::Reading(lesson) => {
+                for text in lesson.bodies.values() {
                     totals.source_uses += 1;
-                    if sources.insert(t.key) {
-                        totals.tokens += u64::try_from(t.tokens.len()).expect("physical tokens");
-                    }
-                }
-            };
-            match &e.target {
-                Target::Scalar { query, .. } | Target::Fill { query, .. } => {
-                    count_obs(&query.observation)
-                }
-                Target::Native { domain, .. } => domain.scope.iter().for_each(count_obs),
-                Target::Decision(case) => case.domain().scope.iter().for_each(count_obs),
-                Target::Reading(lesson) => {
-                    for text in lesson.bodies.values() {
-                        totals.source_uses += 1;
-                        totals.tokens += u64::try_from(text.len()).map_err(|_| "text length")?;
-                    }
+                    totals.tokens += u64::try_from(text.len()).map_err(|_| "text length")?;
                 }
             }
         }
-        totals.distinct_observations_per_batch +=
-            u64::try_from(observations.len()).map_err(|_| "batch size")?;
-        totals.source_encodings += u64::try_from(sources.len()).map_err(|_| "source count")?;
+    }
+    totals.distinct_observations_per_batch +=
+        u64::try_from(observations.len()).map_err(|_| "batch size")?;
+    totals.source_encodings += u64::try_from(sources.len()).map_err(|_| "source count")?;
+    let stats = if inspect {
         let before = model.lineage().clone();
         let stats = model.inspect(through, queue)?;
         if &before != model.lineage() {
@@ -148,6 +151,9 @@ struct Run {
     report: Report,
     queue: Vec<Example>,
     writer: Option<BufWriter<File>>,
+    /// The set of examples this run writes every matured label to, in place of training on it
+    /// or scoring it (`examples`).
+    rows: Option<dataset::Writer>,
     previous: Option<u64>,
     next_book: BTreeMap<(String, Key, u64), [Pending; 2]>,
     next_print: BTreeMap<(String, Key, u64), Pending>,
@@ -246,7 +252,8 @@ impl Run {
                 drop(tx);
                 let wait_start = std::time::Instant::now();
                 let mut latest = None;
-                for learned in rx_learned {
+                for (learned, totals) in rx_learned {
+                    self.merge_totals(totals);
                     latest = Some(learned);
                 }
                 let joined = handle
@@ -254,11 +261,10 @@ impl Run {
                     .join()
                     .map_err(|_| "training worker panicked".to_owned())?;
                 self.report.gpu_wait_ns += wait_start.elapsed().as_nanos();
-                let (model, totals) = joined?;
+                let model = joined?;
                 if let Some(learned) = latest {
                     self.history.set_learned(learned)?;
                 }
-                self.merge_totals(totals);
                 self.engine = Engine::Direct(model);
             }
         }
@@ -276,6 +282,7 @@ impl Run {
     }
     fn flush_batch(&mut self, through: u64, batch: Vec<Example>) -> Result<(), String> {
         let mut updated = None;
+        let mut finished = None;
         let mut failed_send = false;
         match &mut self.engine {
             Engine::Pipeline {
@@ -287,9 +294,10 @@ impl Run {
                 let wait_start = std::time::Instant::now();
                 if *in_flight > 0 {
                     match rx_learned.recv() {
-                        Ok(learned) => {
+                        Ok((learned, totals)) => {
                             *in_flight -= 1;
                             updated = Some(learned);
+                            finished = Some(totals);
                         }
                         Err(_) => {
                             failed_send = true;
@@ -320,6 +328,9 @@ impl Run {
                 self.merge_totals(totals);
                 updated = Some(learned);
             }
+        }
+        if let Some(totals) = finished {
+            self.merge_totals(totals);
         }
         if failed_send {
             self.drain_pipeline()?;
@@ -417,7 +428,16 @@ impl Run {
             return Ok(());
         }
         *self.report.targets.entry(label(&p.query)).or_default() += 1;
-        if self.options.through.is_some_and(|c| usable <= c) {
+        if let Some(rows) = &mut self.rows {
+            let example = Example {
+                usable,
+                target: Target::Scalar {
+                    query: p.query,
+                    value: y,
+                },
+            };
+            rows.write(&example, p.table)?;
+        } else if self.options.through.is_some_and(|c| usable <= c) {
             self.queue.push(Example {
                 usable,
                 target: Target::Scalar {
@@ -469,7 +489,13 @@ impl Run {
             .lessons
             .entry(lesson.choice.task.clone())
             .or_default() += 1;
-        if self.options.through.is_some_and(|c| usable <= c) {
+        if let Some(rows) = &mut self.rows {
+            let example = Example {
+                usable,
+                target: Target::Reading(lesson),
+            };
+            rows.write(&example, None)?;
+        } else if self.options.through.is_some_and(|c| usable <= c) {
             self.queue.push(Example {
                 usable,
                 target: Target::Reading(lesson),
@@ -773,11 +799,12 @@ pub(super) fn run(options: Options) -> Result<(), String> {
         prior_sha256: prior_digest,
         ..Report::default()
     };
-    let resume = if options.through.is_some() {
+    let resume = if options.through.is_some() || options.rows.is_some() {
         options.resume.as_ref()
     } else {
         Some(&options.checkpoint)
     };
+    let mut resumed = None;
     let model = if let Some(checkpoint) = resume {
         let (trainer, digest) = Trainer::resume(&options.reader, device, checkpoint)?;
         let c = trainer.lineage().through.ok_or("checkpoint without cut")?;
@@ -787,7 +814,8 @@ pub(super) fn run(options: Options) -> Result<(), String> {
         if trainer.lineage().prior != prior_digest {
             return Err("checkpoint prior archive differs from requested --prior".into());
         }
-        if options.through.is_none() {
+        resumed = Some(digest);
+        if options.through.is_none() && options.rows.is_none() {
             report.checkpoint_sha256 = Some(digest);
             report.trained_through = Some(c);
             report.prefix_sha256 = Some(trainer.lineage().prefix);
@@ -802,6 +830,14 @@ pub(super) fn run(options: Options) -> Result<(), String> {
     let previous = model.lineage().through;
     let previous_prefix = model.lineage().prefix;
     let initial = model.learned()?;
+    let rows = match &options.rows {
+        Some((dir, per_segment)) => Some(dataset::Writer::create(
+            dir,
+            model.origin(resumed),
+            *per_segment,
+        )?),
+        None => None,
+    };
     report.learned_timescales_s = initial.rates.iter().map(|r| 1.0 / *r).collect();
     report.learned_tail_df = model.tail_df_base()?;
     let processor = Processor::load(&options.reader).map_err(|e| e.to_string())?;
@@ -809,11 +845,11 @@ pub(super) fn run(options: Options) -> Result<(), String> {
         let inspect = options.inspect;
         let rate = options.rate;
         let (tx, rx) = mpsc::sync_channel::<(u64, Vec<Example>)>(1);
-        let (tx_learned, rx_learned) = mpsc::channel::<Learned>();
+        let (tx_learned, rx_learned) = mpsc::channel::<(Learned, WorkerTotals)>();
         let mut worker_model = Box::new(model);
-        let handle = thread::spawn(move || -> Result<(Box<Trainer>, WorkerTotals), String> {
-            let mut totals = WorkerTotals::default();
+        let handle = thread::spawn(move || -> Result<Box<Trainer>, String> {
             for (through, batch) in rx {
+                let mut totals = WorkerTotals::default();
                 run_batch(
                     &mut worker_model,
                     inspect,
@@ -823,11 +859,11 @@ pub(super) fn run(options: Options) -> Result<(), String> {
                     &mut totals,
                 )?;
                 let learned = worker_model.learned()?;
-                if tx_learned.send(learned).is_err() {
+                if tx_learned.send((learned, totals)).is_err() {
                     break;
                 }
             }
-            Ok((worker_model, totals))
+            Ok(worker_model)
         });
         Engine::Pipeline {
             tx: Some(tx),
@@ -879,7 +915,9 @@ pub(super) fn run(options: Options) -> Result<(), String> {
         report,
         queue: Vec::new(),
         writer,
-        previous,
+        // A set holds every label of its recording, those its weights have trained on included.
+        previous: if rows.is_some() { None } else { previous },
+        rows,
         next_book: BTreeMap::new(),
         next_print: BTreeMap::new(),
         snapshots: BTreeMap::new(),
@@ -952,6 +990,9 @@ pub(super) fn run(options: Options) -> Result<(), String> {
         // Every run states its progress at each power-of-two cut: a long training run that dies
         // has said what it had learned and what it had cost up to then.
         if desk.view().cut_u64().is_power_of_two() {
+            if let Some(rows) = &run.rows {
+                run.report.rows = Some((rows.segments()?, rows.rows()));
+            }
             run.report.recall = recall_census(&run.history)?;
             eprintln!(
                 "{}",
@@ -996,6 +1037,10 @@ pub(super) fn run(options: Options) -> Result<(), String> {
     }
     if let Some(mut writer) = run.writer {
         writer.flush().map_err(|e| e.to_string())?;
+    }
+    if let Some(rows) = run.rows {
+        let extent = rows.finish(run.options.end)?;
+        run.report.rows = Some((extent.segments, extent.rows));
     }
     let file = create(&run.options.report)?;
     serde_json::to_writer_pretty(file, &run.report).map_err(|e| e.to_string())?;

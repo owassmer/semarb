@@ -1,0 +1,1473 @@
+//! Examples on disk: every label a recording matured, written once, so that a step reads rows
+//! at the speed of the device and not at the speed of the fold that made them.
+//!
+//! A row is an [`Example`] exactly as the trainer takes it (its target, with every observation
+//! the target reads, and the cut it may train at) and, for a fill, the count table's read of the
+//! same order at issue: what a learned read has to beat. Nothing is derived on the way in or out:
+//! the bytes of a row decode to an example the step computes the same loss on.
+//!
+//! Rows are written in the order their labels matured, in segments. A segment is one file,
+//! whole in itself: a header naming the weights whose recall and codes its observations carry,
+//! then each text once, each observation once, each row, and a seal over all of it. A segment
+//! exists under its name only once sealed, so a run that stops leaves a prefix of whole
+//! segments and says so; [`Writer::finish`] states the set complete.
+//!
+//! An observation's neighbours and their codes are those the weights named in the header
+//! recalled and coded at the observation's cut, as they are for a row trained in the fold's own
+//! loop. A set is rewritten under newer weights to refresh them.
+use super::{
+    decision::Comparison,
+    history::{Features, Neighbor, Observation, Text, F, TOUCH},
+    memory::{Code, CODE},
+    Award, Basis, Example, Intervention, Lesson, Measure, Native, Query, Target,
+};
+use crate::number::NUMBER;
+use exact::{
+    name::{Scoped, Source},
+    num::{Mag, PosMag, Q, Sign},
+    schema::{Digest, Side, SourceVersion},
+};
+use reading::semantic::graph::{BindingTarget, ByteSpan, GraphChoice, TypedEdge};
+use sha2::{Digest as _, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use view::Stamp;
+
+const MAGIC: &[u8] = b"semarb examples 1\n";
+const COMPLETE: &str = "complete";
+const SEALED: &str = "examples";
+const OPEN: &str = "partial";
+
+/// The weights whose recall and codes a set's observations carry, and the tokenizer its texts
+/// were tokenized by.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Origin {
+    /// The reader's weights file the lineage began from.
+    pub initial: [u8; 32],
+    pub tokenizer: [u8; 32],
+    pub config: [u8; 32],
+    /// The checkpoint the weights were resumed from, where they were; otherwise they are the
+    /// lineage's first, as initialized.
+    pub checkpoint: Option<[u8; 32]>,
+    pub steps: u64,
+    /// The last cut whose labels those weights have trained on, where they have trained. A row
+    /// observed at or before it is not out of sample for them, nor for any weights that came of
+    /// them: its neighbours were recalled and coded with what later labels taught.
+    pub through: Option<u64>,
+}
+
+/// One label: the example, and the count table's read of a fill at issue where it had one.
+pub struct Row {
+    pub example: Example,
+    pub table: Option<f32>,
+}
+
+/// What a set holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Extent {
+    pub segments: u64,
+    pub rows: u64,
+    /// Whether its writer finished: the rows are every label of the recording it read, to the
+    /// cut it read through. A set without this is a prefix a writer was still extending or
+    /// stopped in.
+    pub complete: Option<u64>,
+}
+
+fn io(path: &Path, e: std::io::Error) -> String {
+    format!("{}: {e}", path.display())
+}
+fn len(n: usize) -> Result<u64, String> {
+    u64::try_from(n).map_err(|_| "a length past 64 bits".to_owned())
+}
+
+// ---- writing a value ----
+
+fn put_u64(out: &mut Vec<u8>, x: u64) {
+    out.extend_from_slice(&x.to_le_bytes());
+}
+fn put_len(out: &mut Vec<u8>, n: usize) -> Result<(), String> {
+    put_u64(out, len(n)?);
+    Ok(())
+}
+fn put_bool(out: &mut Vec<u8>, x: bool) {
+    out.push(u8::from(x));
+}
+fn put_f32(out: &mut Vec<u8>, x: f32) {
+    out.extend_from_slice(&x.to_bits().to_le_bytes());
+}
+fn put_floats(out: &mut Vec<u8>, xs: &[f32]) {
+    for x in xs {
+        put_f32(out, *x);
+    }
+}
+fn put_bytes(out: &mut Vec<u8>, x: &[u8]) -> Result<(), String> {
+    put_len(out, x.len())?;
+    out.extend_from_slice(x);
+    Ok(())
+}
+fn put_opt<T>(
+    out: &mut Vec<u8>,
+    x: Option<&T>,
+    put: impl FnOnce(&mut Vec<u8>, &T) -> Result<(), String>,
+) -> Result<(), String> {
+    match x {
+        None => {
+            out.push(0);
+            Ok(())
+        }
+        Some(x) => {
+            out.push(1);
+            put(out, x)
+        }
+    }
+}
+fn put_opt_u64(out: &mut Vec<u8>, x: Option<u64>) -> Result<(), String> {
+    put_opt(out, x.as_ref(), |out, x| {
+        put_u64(out, *x);
+        Ok(())
+    })
+}
+fn put_opt_f32(out: &mut Vec<u8>, x: Option<f32>) -> Result<(), String> {
+    put_opt(out, x.as_ref(), |out, x| {
+        put_f32(out, *x);
+        Ok(())
+    })
+}
+fn put_bools(out: &mut Vec<u8>, xs: &[bool]) -> Result<(), String> {
+    put_len(out, xs.len())?;
+    for x in xs {
+        put_bool(out, *x);
+    }
+    Ok(())
+}
+fn put_float_list(out: &mut Vec<u8>, xs: &[f32]) -> Result<(), String> {
+    put_len(out, xs.len())?;
+    put_floats(out, xs);
+    Ok(())
+}
+fn put_mag(out: &mut Vec<u8>, x: &Mag) -> Result<(), String> {
+    let limbs = x.limb_len();
+    put_len(out, limbs)?;
+    for i in 0..limbs {
+        put_u64(out, x.limb_at(i));
+    }
+    Ok(())
+}
+fn put_q(out: &mut Vec<u8>, x: &Q) -> Result<(), String> {
+    match x {
+        Q::Zero => {
+            out.push(0);
+            Ok(())
+        }
+        Q::Of { sign, size } => {
+            out.push(match sign {
+                Sign::Pos => 1,
+                Sign::Neg => 2,
+            });
+            put_mag(out, size.numer().as_mag())?;
+            put_mag(out, size.denom().as_mag())
+        }
+    }
+}
+fn put_span(out: &mut Vec<u8>, x: &ByteSpan) -> Result<(), String> {
+    put_len(out, x.start)?;
+    put_len(out, x.end)
+}
+fn put_binding(out: &mut Vec<u8>, x: &BindingTarget) -> Result<(), String> {
+    match x {
+        BindingTarget::Span { layer, bytes } => {
+            out.push(0);
+            put_bytes(out, layer.as_bytes())?;
+            put_span(out, bytes)
+        }
+        BindingTarget::Descriptor(text) => {
+            out.push(1);
+            put_bytes(out, text.as_bytes())
+        }
+        BindingTarget::Null => {
+            out.push(2);
+            Ok(())
+        }
+        BindingTarget::Composed { head, parts } => {
+            out.push(3);
+            put_bytes(out, head.as_bytes())?;
+            put_len(out, parts.len())?;
+            for (role, part) in parts {
+                put_bytes(out, role.as_bytes())?;
+                put_binding(out, part)?;
+            }
+            Ok(())
+        }
+    }
+}
+fn put_lesson(out: &mut Vec<u8>, x: &Lesson) -> Result<(), String> {
+    put_mag(out, &x.evidence)?;
+    put_mag(out, &x.record)?;
+    put_bytes(out, x.choice.id.as_bytes())?;
+    put_bytes(out, x.choice.task.as_bytes())?;
+    put_len(out, x.choice.alternatives.len())?;
+    for alternative in &x.choice.alternatives {
+        put_len(out, alternative.len())?;
+        for edge in alternative {
+            put_bytes(out, edge.source_layer.as_bytes())?;
+            put_span(out, &edge.source_bytes)?;
+            put_bytes(out, edge.relation.as_bytes())?;
+            put_binding(out, &edge.target)?;
+        }
+    }
+    put_bools(out, &x.choice.compatible)?;
+    put_len(out, x.bodies.len())?;
+    for (layer, body) in &x.bodies {
+        put_bytes(out, layer.as_bytes())?;
+        put_bytes(out, body.as_bytes())?;
+    }
+    Ok(())
+}
+fn put_award(out: &mut Vec<u8>, x: &Award) -> Result<(), String> {
+    put_opt(out, x.amount.as_ref(), put_q)?;
+    put_opt_u64(out, x.due_after_ns)?;
+    put_bool(out, x.asset_matches_quote);
+    put_len(out, x.terms.len())?;
+    for term in &x.terms {
+        put_q(out, term)?;
+    }
+    Ok(())
+}
+fn put_measure(out: &mut Vec<u8>, x: Measure) {
+    match x {
+        Measure::Bid => out.push(0),
+        Measure::Ask => out.push(1),
+        Measure::Print => out.push(2),
+        Measure::Settlement => out.push(3),
+        Measure::Fill => out.push(4),
+        Measure::Entry => out.push(5),
+        Measure::Exit => out.push(6),
+        Measure::BidGiven { fraction } => {
+            out.push(7);
+            put_f32(out, fraction);
+        }
+        Measure::AskGiven { fraction } => {
+            out.push(8);
+            put_f32(out, fraction);
+        }
+    }
+}
+fn put_intervention(out: &mut Vec<u8>, x: &Intervention) -> Result<(), String> {
+    put_bool(out, x.side == Side::Buy);
+    put_q(out, &x.price)?;
+    put_q(out, &x.quantity)?;
+    put_opt_u64(out, x.arrival_ns)?;
+    put_bool(out, x.immediate);
+    put_bool(out, x.post_only);
+    out.push(match x.basis {
+        Basis::Displayed => 0,
+        Basis::TradedThrough => 1,
+        Basis::Venue => 2,
+    });
+    put_u64(out, x.one_in);
+    Ok(())
+}
+
+// ---- reading a value ----
+
+struct Cursor<'a> {
+    bytes: &'a [u8],
+}
+impl<'a> Cursor<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+        let (head, rest) = self
+            .bytes
+            .split_at_checked(n)
+            .ok_or("a segment shorter than its records")?;
+        self.bytes = rest;
+        Ok(head)
+    }
+    fn array<const N: usize>(&mut self) -> Result<[u8; N], String> {
+        self.take(N)?
+            .try_into()
+            .map_err(|_| "a field of the wrong width".to_owned())
+    }
+    fn u8(&mut self) -> Result<u8, String> {
+        Ok(self.array::<1>()?[0])
+    }
+    fn u64(&mut self) -> Result<u64, String> {
+        Ok(u64::from_le_bytes(self.array()?))
+    }
+    /// A count of things each at least one byte wide: never more than the bytes left, so a
+    /// corrupt count cannot ask for memory the segment does not hold.
+    fn count(&mut self) -> Result<usize, String> {
+        let n = usize::try_from(self.u64()?).map_err(|_| "a count past this machine's")?;
+        if n > self.bytes.len() {
+            return Err("a count past the segment's end".into());
+        }
+        Ok(n)
+    }
+    fn usize(&mut self) -> Result<usize, String> {
+        usize::try_from(self.u64()?).map_err(|_| "a number past this machine's".to_owned())
+    }
+    fn bool(&mut self) -> Result<bool, String> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            other => Err(format!("{other} where a truth value stands")),
+        }
+    }
+    fn f32(&mut self) -> Result<f32, String> {
+        Ok(f32::from_bits(u32::from_le_bytes(self.array()?)))
+    }
+    fn floats<const N: usize>(&mut self) -> Result<[f32; N], String> {
+        let mut xs = [0.; N];
+        for x in &mut xs {
+            *x = self.f32()?;
+        }
+        Ok(xs)
+    }
+    fn bytes(&mut self) -> Result<&'a [u8], String> {
+        let n = self.count()?;
+        self.take(n)
+    }
+    fn string(&mut self) -> Result<String, String> {
+        String::from_utf8(self.bytes()?.to_vec()).map_err(|_| "text that is not UTF-8".to_owned())
+    }
+    fn opt<T>(
+        &mut self,
+        take: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<Option<T>, String> {
+        match self.u8()? {
+            0 => Ok(None),
+            1 => take(self).map(Some),
+            other => Err(format!("{other} where presence stands")),
+        }
+    }
+    fn list<T>(
+        &mut self,
+        mut take: impl FnMut(&mut Self) -> Result<T, String>,
+    ) -> Result<Vec<T>, String> {
+        let n = self.count()?;
+        let mut xs = Vec::with_capacity(n);
+        for _ in 0..n {
+            xs.push(take(self)?);
+        }
+        Ok(xs)
+    }
+    fn mag(&mut self) -> Result<Mag, String> {
+        let limbs = self.list(Self::u64)?;
+        let n = limbs.len();
+        let mag = Mag::from_limbs(limbs);
+        if mag.limb_len() != n {
+            return Err("a number written with zero limbs at its top".into());
+        }
+        Ok(mag)
+    }
+    fn q(&mut self) -> Result<Q, String> {
+        let sign = match self.u8()? {
+            0 => return Ok(Q::Zero),
+            1 => Sign::Pos,
+            2 => Sign::Neg,
+            other => return Err(format!("{other} where a sign stands")),
+        };
+        let numer = self.mag()?;
+        let denom = PosMag::from_mag(self.mag()?).ok_or("a ratio over zero")?;
+        match Q::from_ratio(sign, numer, denom) {
+            Q::Zero => Err("a signed ratio that is zero".into()),
+            q @ Q::Of { .. } => Ok(q),
+        }
+    }
+    fn span(&mut self) -> Result<ByteSpan, String> {
+        let start = self.usize()?;
+        let end = self.usize()?;
+        ByteSpan::new(start, end)
+    }
+    fn binding(&mut self) -> Result<BindingTarget, String> {
+        match self.u8()? {
+            0 => Ok(BindingTarget::Span {
+                layer: self.string()?,
+                bytes: self.span()?,
+            }),
+            1 => Ok(BindingTarget::Descriptor(self.string()?)),
+            2 => Ok(BindingTarget::Null),
+            3 => Ok(BindingTarget::Composed {
+                head: self.string()?,
+                parts: self.list(|c| Ok((c.string()?, c.binding()?)))?,
+            }),
+            other => Err(format!("{other} where a binding target's kind stands")),
+        }
+    }
+    fn lesson(&mut self) -> Result<Lesson, String> {
+        let evidence = self.mag()?;
+        let record = self.mag()?;
+        let id = self.string()?;
+        let task = self.string()?;
+        let alternatives = self.list(|c| {
+            c.list(|c| {
+                Ok(TypedEdge {
+                    source_layer: c.string()?,
+                    source_bytes: c.span()?,
+                    relation: c.string()?,
+                    target: c.binding()?,
+                })
+            })
+        })?;
+        let compatible = self.list(Self::bool)?;
+        let mut bodies = BTreeMap::new();
+        for _ in 0..self.count()? {
+            let layer = self.string()?;
+            if bodies.insert(layer, self.string()?).is_some() {
+                return Err("a lesson with one layer twice".into());
+            }
+        }
+        Ok(Lesson {
+            evidence,
+            record,
+            choice: GraphChoice {
+                id,
+                task,
+                alternatives,
+                compatible,
+            },
+            bodies,
+        })
+    }
+    fn award(&mut self) -> Result<Award, String> {
+        Ok(Award {
+            amount: self.opt(Self::q)?,
+            due_after_ns: self.opt(Self::u64)?,
+            asset_matches_quote: self.bool()?,
+            terms: self.list(Self::q)?,
+        })
+    }
+    fn measure(&mut self) -> Result<Measure, String> {
+        match self.u8()? {
+            0 => Ok(Measure::Bid),
+            1 => Ok(Measure::Ask),
+            2 => Ok(Measure::Print),
+            3 => Ok(Measure::Settlement),
+            4 => Ok(Measure::Fill),
+            5 => Ok(Measure::Entry),
+            6 => Ok(Measure::Exit),
+            7 => Ok(Measure::BidGiven {
+                fraction: self.f32()?,
+            }),
+            8 => Ok(Measure::AskGiven {
+                fraction: self.f32()?,
+            }),
+            other => Err(format!("{other} where a measure stands")),
+        }
+    }
+    fn intervention(&mut self) -> Result<Intervention, String> {
+        Ok(Intervention {
+            side: if self.bool()? { Side::Buy } else { Side::Sell },
+            price: self.q()?,
+            quantity: self.q()?,
+            arrival_ns: self.opt(Self::u64)?,
+            immediate: self.bool()?,
+            post_only: self.bool()?,
+            basis: match self.u8()? {
+                0 => Basis::Displayed,
+                1 => Basis::TradedThrough,
+                2 => Basis::Venue,
+                other => return Err(format!("{other} where a fill's basis stands")),
+            },
+            one_in: self.u64()?,
+        })
+    }
+}
+
+// ---- a segment ----
+
+fn put_origin(out: &mut Vec<u8>, origin: &Origin, segment: u64) -> Result<(), String> {
+    out.extend_from_slice(MAGIC);
+    // The widths every observation is written at: a build with other widths reads none of it.
+    for width in [F, TOUCH, NUMBER, CODE] {
+        put_len(out, width)?;
+    }
+    out.extend_from_slice(&origin.initial);
+    out.extend_from_slice(&origin.tokenizer);
+    out.extend_from_slice(&origin.config);
+    put_opt(out, origin.checkpoint.as_ref(), |out, digest| {
+        out.extend_from_slice(digest);
+        Ok(())
+    })?;
+    put_u64(out, origin.steps);
+    put_opt_u64(out, origin.through)?;
+    put_u64(out, segment);
+    Ok(())
+}
+fn take_origin(c: &mut Cursor<'_>) -> Result<(Origin, u64), String> {
+    if c.take(MAGIC.len())? != MAGIC {
+        return Err("not a segment of examples".into());
+    }
+    for width in [F, TOUCH, NUMBER, CODE] {
+        if c.usize()? != width {
+            return Err("a segment written at other widths than this build's".into());
+        }
+    }
+    let origin = Origin {
+        initial: c.array()?,
+        tokenizer: c.array()?,
+        config: c.array()?,
+        checkpoint: c.opt(Cursor::array)?,
+        steps: c.u64()?,
+        through: c.opt(Cursor::u64)?,
+    };
+    Ok((origin, c.u64()?))
+}
+
+/// A segment being written: each text and each observation once, by the place it first came.
+struct Open {
+    body: Vec<u8>,
+    texts: BTreeMap<[u8; 32], (u64, Text)>,
+    /// By address. Each observation is held here while the segment is open, so no other can
+    /// come to stand at its address.
+    observations: BTreeMap<usize, (u64, Arc<Observation>)>,
+    rows: u64,
+}
+impl Open {
+    fn new(origin: &Origin, segment: u64) -> Result<Self, String> {
+        let mut body = Vec::new();
+        put_origin(&mut body, origin, segment)?;
+        Ok(Self {
+            body,
+            texts: BTreeMap::new(),
+            observations: BTreeMap::new(),
+            rows: 0,
+        })
+    }
+    /// The text's place in the segment, written at its first use. One key is one text: a
+    /// second text under a key already written is refused.
+    fn text(&mut self, text: &Text) -> Result<u64, String> {
+        if let Some((place, held)) = self.texts.get(&text.key) {
+            if held.version != text.version || held.tokens != text.tokens {
+                return Err("two texts under one key".into());
+            }
+            return Ok(*place);
+        }
+        let place = len(self.texts.len())?;
+        self.body.push(1);
+        let id = text.version.source.id();
+        put_bytes(&mut self.body, id.registry())?;
+        put_bytes(&mut self.body, id.code())?;
+        self.body.extend_from_slice(text.version.digest.bytes());
+        self.body.extend_from_slice(&text.key);
+        put_len(&mut self.body, text.tokens.len())?;
+        for token in text.tokens.iter() {
+            self.body.extend_from_slice(&token.to_le_bytes());
+        }
+        self.texts.insert(text.key, (place, text.clone()));
+        Ok(place)
+    }
+    fn texts(&mut self, texts: &[Text]) -> Result<Vec<u64>, String> {
+        texts.iter().map(|t| self.text(t)).collect()
+    }
+    /// The observation's place in the segment, written at its first use.
+    fn observation(&mut self, o: &Arc<Observation>) -> Result<u64, String> {
+        let address = Arc::as_ptr(o).addr();
+        if let Some((place, _)) = self.observations.get(&address) {
+            return Ok(*place);
+        }
+        let sources = self.texts(&o.sources)?;
+        let statements = self.texts(&o.statements)?;
+        let place = len(self.observations.len())?;
+        let out = &mut self.body;
+        out.push(2);
+        put_u64(out, o.cut);
+        put_u64(out, o.at.wall_ns);
+        put_u64(out, o.at.monotonic_ns);
+        put_bytes(out, &o.listing.0)?;
+        put_bytes(out, &o.listing.1)?;
+        put_bytes(out, o.origin.as_bytes())?;
+        put_opt_u64(out, o.book_seq)?;
+        for places in [&sources, &statements] {
+            put_len(out, places.len())?;
+            for place in places {
+                put_u64(out, *place);
+            }
+        }
+        put_len(out, o.missing_sources)?;
+        for quote in [
+            o.bid,
+            o.ask,
+            o.last_print,
+            o.payout_limit,
+            o.settlement_scale,
+            o.reference_scale,
+        ] {
+            put_opt_f32(out, quote)?;
+        }
+        for features in [&o.latest, &o.declaration, &o.variance, &o.own] {
+            put_floats(out, features.as_slice());
+        }
+        put_floats(out, &o.touch);
+        for filter in [&o.filtered, &o.filtered_grad] {
+            put_len(out, filter.len())?;
+            for features in filter.iter() {
+                put_floats(out, features);
+            }
+        }
+        put_float_list(out, &o.filter_rates)?;
+        put_len(out, o.neighbors.len())?;
+        for neighbor in o.neighbors.iter() {
+            put_len(out, neighbor.kind)?;
+            put_opt(out, neighbor.code.as_ref(), |out, code| {
+                put_floats(out, code);
+                Ok(())
+            })?;
+            put_bool(out, neighbor.declared);
+            put_floats(out, &neighbor.latest);
+            put_floats(out, &neighbor.age);
+        }
+        self.observations.insert(address, (place, Arc::clone(o)));
+        Ok(place)
+    }
+    fn query(&mut self, query: &Query) -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        put_u64(&mut out, self.observation(&query.observation)?);
+        put_measure(&mut out, query.measure);
+        put_u64(&mut out, query.horizon_ns);
+        put_opt(&mut out, query.action.as_ref(), put_intervention)?;
+        Ok(out)
+    }
+    fn native(&mut self, domain: &Native) -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        put_len(&mut out, domain.scope.len())?;
+        for o in &domain.scope {
+            put_u64(&mut out, self.observation(o)?);
+        }
+        put_len(&mut out, domain.outcomes.len())?;
+        for outcome in &domain.outcomes {
+            put_len(&mut out, outcome.len())?;
+            for award in outcome {
+                put_award(&mut out, award)?;
+            }
+        }
+        Ok(out)
+    }
+    /// Everything the row reads is written before the row, so a reader meets no place it has
+    /// not been given.
+    fn row(&mut self, example: &Example, table: Option<f32>) -> Result<(), String> {
+        let mut row = Vec::new();
+        put_u64(&mut row, example.usable);
+        put_opt_f32(&mut row, table)?;
+        match &example.target {
+            Target::Decision(comparison) => {
+                row.push(0);
+                row.extend_from_slice(&comparison.menu);
+                put_u64(&mut row, comparison.observed_through);
+                row.extend(self.native(&comparison.domain)?);
+                put_bools(&mut row, &comparison.compatible)?;
+                put_float_list(&mut row, &comparison.contrast)?;
+                put_float_list(&mut row, &comparison.elapsed)?;
+                put_len(&mut row, comparison.actions)?;
+            }
+            Target::Scalar { query, value } => {
+                row.push(1);
+                row.extend(self.query(query)?);
+                put_f32(&mut row, *value);
+            }
+            Target::Fill { query, filled } => {
+                row.push(2);
+                row.extend(self.query(query)?);
+                put_q(&mut row, filled)?;
+            }
+            Target::Native { domain, compatible } => {
+                row.push(3);
+                row.extend(self.native(domain)?);
+                put_bools(&mut row, compatible)?;
+            }
+            Target::Reading(lesson) => {
+                row.push(4);
+                put_lesson(&mut row, lesson)?;
+            }
+        }
+        self.body.push(3);
+        self.body.extend(row);
+        self.rows += 1;
+        Ok(())
+    }
+    /// The segment's bytes, sealed: an end mark, its row count, and the digest of all before it.
+    fn seal(mut self) -> ([u8; 32], Vec<u8>) {
+        self.body.push(0);
+        put_u64(&mut self.body, self.rows);
+        let digest: [u8; 32] = Sha256::digest(&self.body).into();
+        self.body.extend_from_slice(&digest);
+        (digest, self.body)
+    }
+}
+
+fn take_floats_list<const N: usize>(c: &mut Cursor<'_>) -> Result<Vec<[f32; N]>, String> {
+    c.list(Cursor::floats::<N>)
+}
+fn place<T: Clone>(held: &[T], c: &mut Cursor<'_>, what: &str) -> Result<T, String> {
+    let at = c.usize()?;
+    held.get(at)
+        .cloned()
+        .ok_or_else(|| format!("{what} the segment has not given"))
+}
+fn take_text(c: &mut Cursor<'_>) -> Result<Text, String> {
+    let registry = c.bytes()?;
+    let code = c.bytes()?;
+    let digest = Digest::from_bytes(&c.array::<32>()?).ok_or("a digest of the wrong width")?;
+    let key = c.array()?;
+    let tokens = c.list(|c| Ok(u32::from_le_bytes(c.array()?)))?;
+    Ok(Text {
+        version: SourceVersion {
+            source: Source::of(Scoped::of(registry, code)),
+            digest,
+        },
+        key,
+        tokens: Arc::new(tokens),
+    })
+}
+fn take_observation(c: &mut Cursor<'_>, texts: &[Text]) -> Result<Observation, String> {
+    let cut = c.u64()?;
+    let at = Stamp {
+        wall_ns: c.u64()?,
+        monotonic_ns: c.u64()?,
+    };
+    let listing = (c.bytes()?.to_vec(), c.bytes()?.to_vec());
+    let origin = c.string()?;
+    let book_seq = c.opt(Cursor::u64)?;
+    let sources = c.list(|c| place(texts, c, "a text"))?;
+    let statements = c.list(|c| place(texts, c, "a text"))?;
+    let missing_sources = c.usize()?;
+    let bid = c.opt(Cursor::f32)?;
+    let ask = c.opt(Cursor::f32)?;
+    let last_print = c.opt(Cursor::f32)?;
+    let payout_limit = c.opt(Cursor::f32)?;
+    let settlement_scale = c.opt(Cursor::f32)?;
+    let reference_scale = c.opt(Cursor::f32)?;
+    let latest: Features = c.floats()?;
+    let declaration: Features = c.floats()?;
+    let variance: Features = c.floats()?;
+    let own: Features = c.floats()?;
+    let touch = c.floats()?;
+    let filtered = take_floats_list::<F>(c)?;
+    let filtered_grad = take_floats_list::<F>(c)?;
+    let filter_rates = c.list(Cursor::f32)?;
+    let neighbors = c.list(|c| {
+        Ok(Neighbor {
+            kind: c.usize()?,
+            code: c.opt(|c| -> Result<Code, String> { c.floats() })?,
+            declared: c.bool()?,
+            latest: c.floats()?,
+            age: c.floats()?,
+        })
+    })?;
+    Ok(Observation {
+        cut,
+        at,
+        listing,
+        origin,
+        book_seq,
+        sources,
+        missing_sources,
+        bid,
+        ask,
+        last_print,
+        payout_limit,
+        settlement_scale,
+        reference_scale,
+        latest: Arc::new(latest),
+        neighbors: Arc::new(neighbors),
+        statements,
+        declaration: Arc::new(declaration),
+        variance: Arc::new(variance),
+        filtered: Arc::new(filtered),
+        filtered_grad: Arc::new(filtered_grad),
+        filter_rates: Arc::new(filter_rates),
+        own: Arc::new(own),
+        touch,
+    })
+}
+fn take_query(c: &mut Cursor<'_>, observations: &[Arc<Observation>]) -> Result<Query, String> {
+    Ok(Query {
+        observation: place(observations, c, "an observation")?,
+        measure: c.measure()?,
+        horizon_ns: c.u64()?,
+        action: c.opt(Cursor::intervention)?,
+    })
+}
+fn take_native(c: &mut Cursor<'_>, observations: &[Arc<Observation>]) -> Result<Native, String> {
+    Ok(Native {
+        scope: c.list(|c| place(observations, c, "an observation"))?,
+        outcomes: c.list(|c| c.list(Cursor::award))?,
+    })
+}
+fn take_row(c: &mut Cursor<'_>, observations: &[Arc<Observation>]) -> Result<Row, String> {
+    let usable = c.u64()?;
+    let table = c.opt(Cursor::f32)?;
+    let target = match c.u8()? {
+        0 => Target::Decision(Arc::new(Comparison {
+            menu: c.array()?,
+            observed_through: c.u64()?,
+            domain: take_native(c, observations)?,
+            compatible: c.list(Cursor::bool)?,
+            contrast: c.list(Cursor::f32)?,
+            elapsed: c.list(Cursor::f32)?,
+            actions: c.usize()?,
+        })),
+        1 => Target::Scalar {
+            query: take_query(c, observations)?,
+            value: c.f32()?,
+        },
+        2 => Target::Fill {
+            query: take_query(c, observations)?,
+            filled: c.q()?,
+        },
+        3 => Target::Native {
+            domain: take_native(c, observations)?,
+            compatible: c.list(Cursor::bool)?,
+        },
+        4 => Target::Reading(Arc::new(c.lesson()?)),
+        other => return Err(format!("{other} where a target's kind stands")),
+    };
+    Ok(Row {
+        example: Example { usable, target },
+        table,
+    })
+}
+
+/// A sealed segment's rows, its origin and its place in its set, once its seal is checked.
+fn open_segment(bytes: &[u8]) -> Result<(Origin, u64, [u8; 32], Vec<Row>), String> {
+    let (body, seal) = bytes
+        .split_last_chunk::<32>()
+        .ok_or("a segment shorter than its seal")?;
+    let digest: [u8; 32] = Sha256::digest(body).into();
+    if &digest != seal {
+        return Err("a segment that is not what its seal says".into());
+    }
+    let mut c = Cursor { bytes: body };
+    let (origin, segment) = take_origin(&mut c)?;
+    let mut texts = Vec::new();
+    let mut observations = Vec::new();
+    let mut rows = Vec::new();
+    loop {
+        match c.u8()? {
+            0 => break,
+            1 => texts.push(take_text(&mut c)?),
+            2 => observations.push(Arc::new(take_observation(&mut c, &texts)?)),
+            3 => rows.push(take_row(&mut c, &observations)?),
+            other => return Err(format!("{other} where a record's kind stands")),
+        }
+    }
+    if c.u64()? != len(rows.len())? || !c.bytes.is_empty() {
+        return Err("a segment whose end does not state its rows".into());
+    }
+    Ok((origin, segment, digest, rows))
+}
+
+fn segment_name(segment: u64, extension: &str) -> String {
+    format!("{segment:012}.{extension}")
+}
+/// What a finished set states: its segments in order by digest, its rows, the cut it read
+/// through.
+fn complete_bytes(segments: &[[u8; 32]], rows: u64, through: u64) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    out.extend_from_slice(MAGIC);
+    put_u64(&mut out, rows);
+    put_u64(&mut out, through);
+    put_len(&mut out, segments.len())?;
+    for digest in segments {
+        out.extend_from_slice(digest);
+    }
+    let seal: [u8; 32] = Sha256::digest(&out).into();
+    out.extend_from_slice(&seal);
+    Ok(out)
+}
+/// Write `bytes` under `name` in `dir` so that the name holds all of them or does not exist.
+fn publish(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
+    let partial = dir.join(format!("{name}.{OPEN}"));
+    let path = dir.join(name);
+    let mut file = fs::File::create(&partial).map_err(|e| io(&partial, e))?;
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| io(&partial, e))?;
+    fs::rename(&partial, &path).map_err(|e| io(&path, e))
+}
+
+/// Writes a set of examples into a directory it makes.
+pub struct Writer {
+    dir: PathBuf,
+    origin: Origin,
+    rows_per_segment: u64,
+    open: Open,
+    sealed: Vec<[u8; 32]>,
+    rows: u64,
+}
+impl Writer {
+    /// A set in `dir`, which must not exist: a set is written once, by one writer.
+    pub fn create(dir: &Path, origin: Origin, rows_per_segment: u64) -> Result<Self, String> {
+        if rows_per_segment == 0 {
+            return Err("a segment of no rows".into());
+        }
+        fs::create_dir(dir).map_err(|e| io(dir, e))?;
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            open: Open::new(&origin, 0)?,
+            origin,
+            rows_per_segment,
+            sealed: Vec::new(),
+            rows: 0,
+        })
+    }
+    pub fn rows(&self) -> u64 {
+        self.rows
+    }
+    /// The segments sealed so far.
+    pub fn segments(&self) -> Result<u64, String> {
+        len(self.sealed.len())
+    }
+    pub fn write(&mut self, example: &Example, table: Option<f32>) -> Result<(), String> {
+        self.open.row(example, table)?;
+        self.rows += 1;
+        if self.open.rows == self.rows_per_segment {
+            self.seal()?;
+        }
+        Ok(())
+    }
+    fn seal(&mut self) -> Result<(), String> {
+        let segment = len(self.sealed.len())?;
+        let next = Open::new(&self.origin, segment + 1)?;
+        let (digest, bytes) = std::mem::replace(&mut self.open, next).seal();
+        publish(&self.dir, &segment_name(segment, SEALED), &bytes)?;
+        self.sealed.push(digest);
+        Ok(())
+    }
+    /// Seal what is open and state the set complete through `through`, the last cut its
+    /// writer read.
+    pub fn finish(mut self, through: u64) -> Result<Extent, String> {
+        if self.open.rows > 0 {
+            self.seal()?;
+        }
+        publish(
+            &self.dir,
+            COMPLETE,
+            &complete_bytes(&self.sealed, self.rows, through)?,
+        )?;
+        Ok(Extent {
+            segments: len(self.sealed.len())?,
+            rows: self.rows,
+            complete: Some(through),
+        })
+    }
+}
+
+/// A set of examples on disk, read a segment at a time in the order written.
+pub struct Reader {
+    dir: PathBuf,
+    origin: Origin,
+    extent: Extent,
+    digests: Option<Vec<[u8; 32]>>,
+}
+impl Reader {
+    /// The set in `dir`: its sealed segments, numbered from zero with none missing, and whether
+    /// its writer finished. A finished set is held to what its writer stated of it.
+    pub fn open(dir: &Path) -> Result<Self, String> {
+        let mut segments = 0u64;
+        while dir.join(segment_name(segments, SEALED)).is_file() {
+            segments += 1;
+        }
+        let named = fs::read_dir(dir)
+            .map_err(|e| io(dir, e))?
+            .map(|entry| entry.map(|e| e.file_name()).map_err(|e| io(dir, e)))
+            .collect::<Result<Vec<_>, _>>()?;
+        let sealed = named
+            .iter()
+            .filter(|name| Path::new(name).extension().is_some_and(|x| x == SEALED))
+            .count();
+        if len(sealed)? != segments {
+            return Err("a set with a segment missing from its order".into());
+        }
+        if segments == 0 {
+            return Err("a set with no sealed segment".into());
+        }
+        let first = dir.join(segment_name(0, SEALED));
+        let origin = open_segment(&fs::read(&first).map_err(|e| io(&first, e))?)?.0;
+        let stated = dir.join(COMPLETE);
+        let (complete, digests, rows) = if stated.is_file() {
+            let bytes = fs::read(&stated).map_err(|e| io(&stated, e))?;
+            let (body, seal) = bytes
+                .split_last_chunk::<32>()
+                .ok_or("a statement shorter than its seal")?;
+            let digest: [u8; 32] = Sha256::digest(body).into();
+            if &digest != seal {
+                return Err("a statement that is not what its seal says".into());
+            }
+            let mut c = Cursor { bytes: body };
+            if c.take(MAGIC.len())? != MAGIC {
+                return Err("not a statement of a set of examples".into());
+            }
+            let rows = c.u64()?;
+            let through = c.u64()?;
+            let digests = c.list(Cursor::array::<32>)?;
+            if !c.bytes.is_empty() || len(digests.len())? != segments {
+                return Err("a finished set that is not the segments its writer stated".into());
+            }
+            (Some(through), Some(digests), Some(rows))
+        } else {
+            (None, None, None)
+        };
+        let mut reader = Self {
+            dir: dir.to_path_buf(),
+            origin,
+            extent: Extent {
+                segments,
+                rows: 0,
+                complete,
+            },
+            digests,
+        };
+        // The rows of a prefix are counted from its segments; a finished set states them, and
+        // each segment read is held to the digest stated for it.
+        reader.extent.rows = match rows {
+            Some(rows) => rows,
+            None => {
+                let mut rows = 0;
+                for segment in 0..segments {
+                    rows += len(reader.segment(segment)?.len())?;
+                }
+                rows
+            }
+        };
+        Ok(reader)
+    }
+    pub fn origin(&self) -> &Origin {
+        &self.origin
+    }
+    pub fn extent(&self) -> &Extent {
+        &self.extent
+    }
+    /// The rows of one segment, in the order written.
+    pub fn segment(&self, segment: u64) -> Result<Vec<Row>, String> {
+        let path = self.dir.join(segment_name(segment, SEALED));
+        let bytes = fs::read(&path).map_err(|e| io(&path, e))?;
+        let (origin, stated, digest, rows) =
+            open_segment(&bytes).map_err(|why| format!("{}: {why}", path.display()))?;
+        if origin != self.origin || stated != segment {
+            return Err(format!("{}: a segment of another set", path.display()));
+        }
+        if let Some(digests) = &self.digests {
+            let at = usize::try_from(segment).map_err(|_| "a segment past this machine's")?;
+            if digests.get(at) != Some(&digest) {
+                return Err(format!(
+                    "{}: not the segment its set's writer stated",
+                    path.display()
+                ));
+            }
+        }
+        Ok(rows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn origin() -> Origin {
+        Origin {
+            initial: [1; 32],
+            tokenizer: [2; 32],
+            config: [3; 32],
+            checkpoint: Some([4; 32]),
+            steps: 7,
+            through: Some(2),
+        }
+    }
+    fn text(key: u8, tokens: &[u32]) -> Text {
+        Text {
+            version: SourceVersion {
+                source: Source::of(Scoped::of(b"registry", b"code")),
+                digest: Digest::from_bytes(&[key; 32]).expect("32 bytes"),
+            },
+            key: [key; 32],
+            tokens: Arc::new(tokens.to_vec()),
+        }
+    }
+    fn features(seed: f32) -> Features {
+        let mut x = [0.; F];
+        let mut value = seed;
+        for slot in &mut x {
+            *slot = value;
+            value += 0.25;
+        }
+        x
+    }
+    fn observation(cut: u64, sources: Vec<Text>, statements: Vec<Text>) -> Arc<Observation> {
+        Arc::new(Observation {
+            cut,
+            at: Stamp {
+                wall_ns: 10 + cut,
+                monotonic_ns: 20 + cut,
+            },
+            listing: (b"venue".to_vec(), b"listing".to_vec()),
+            origin: "venue".into(),
+            book_seq: Some(cut),
+            sources,
+            missing_sources: 2,
+            bid: Some(0.40),
+            ask: None,
+            last_print: Some(-0.0),
+            payout_limit: Some(1.),
+            settlement_scale: Some(1.),
+            reference_scale: None,
+            latest: Arc::new(features(1.)),
+            neighbors: Arc::new(vec![
+                Neighbor {
+                    kind: 3,
+                    code: Some([0.5; CODE]),
+                    declared: true,
+                    latest: features(2.),
+                    age: [1., -2., f32::NAN],
+                },
+                Neighbor {
+                    kind: 0,
+                    code: None,
+                    declared: false,
+                    latest: features(3.),
+                    age: [0.; NUMBER],
+                },
+            ]),
+            statements,
+            declaration: Arc::new(features(4.)),
+            variance: Arc::new(features(5.)),
+            filtered: Arc::new(vec![features(6.), features(7.)]),
+            filtered_grad: Arc::new(vec![features(8.), features(9.)]),
+            filter_rates: Arc::new(vec![0.1, 0.01]),
+            own: Arc::new(features(10.)),
+            touch: [0.125; TOUCH],
+        })
+    }
+    fn wide() -> Q {
+        // A ratio whose numerator needs more than one limb.
+        Q::from_ratio(
+            Sign::Neg,
+            Mag::from_limbs(vec![5, 9]),
+            PosMag::from_u64(7).expect("seven is not zero"),
+        )
+    }
+    fn order(basis: Basis) -> Intervention {
+        Intervention {
+            side: Side::Sell,
+            price: Q::from_u64_ratio(Sign::Pos, 41, PosMag::from_u64(100).expect("not zero")),
+            quantity: Q::from_u64(3),
+            arrival_ns: Some(1_000),
+            immediate: false,
+            post_only: true,
+            basis,
+            one_in: 6,
+        }
+    }
+    fn lesson() -> Lesson {
+        let span = |start, end| ByteSpan::new(start, end).expect("a span");
+        Lesson {
+            evidence: Mag::from_u64(5),
+            record: Mag::from_u64(9),
+            choice: GraphChoice {
+                id: "choice".into(),
+                task: "determination reading".into(),
+                alternatives: vec![
+                    vec![TypedEdge {
+                        source_layer: "rules".into(),
+                        source_bytes: span(0, 4),
+                        relation: "pays on".into(),
+                        target: BindingTarget::Composed {
+                            head: "above".into(),
+                            parts: vec![
+                                ("left".into(), BindingTarget::Span {
+                                    layer: "rules".into(),
+                                    bytes: span(5, 9),
+                                }),
+                                ("right".into(), BindingTarget::Descriptor("term: floor".into())),
+                            ],
+                        },
+                    }],
+                    vec![TypedEdge {
+                        source_layer: "rules".into(),
+                        source_bytes: span(0, 4),
+                        relation: "pays on".into(),
+                        target: BindingTarget::Null,
+                    }],
+                ],
+                compatible: vec![true, false],
+            },
+            bodies: BTreeMap::from([("rules".to_owned(), "Pays above the floor.".to_owned())]),
+        }
+    }
+    /// One example of every kind of target, over two observations that share a text.
+    fn examples() -> Vec<(Example, Option<f32>)> {
+        let shared = text(1, &[7, 8, 9]);
+        let first = observation(3, vec![shared.clone(), text(2, &[1])], vec![shared.clone()]);
+        let second = observation(4, vec![shared], Vec::new());
+        let query = |o: &Arc<Observation>, measure, action| Query {
+            observation: Arc::clone(o),
+            measure,
+            horizon_ns: 1_000_000_000,
+            action,
+        };
+        let domain = Native {
+            scope: vec![Arc::clone(&first), Arc::clone(&first)],
+            outcomes: vec![
+                vec![
+                    Award {
+                        amount: Some(wide()),
+                        due_after_ns: Some(5),
+                        asset_matches_quote: true,
+                        terms: vec![Q::Zero, Q::from_u64(2)],
+                    },
+                    Award {
+                        amount: None,
+                        due_after_ns: None,
+                        asset_matches_quote: false,
+                        terms: Vec::new(),
+                    },
+                ],
+                vec![
+                    Award {
+                        amount: Some(Q::Zero),
+                        due_after_ns: None,
+                        asset_matches_quote: true,
+                        terms: Vec::new(),
+                    },
+                    Award {
+                        amount: Some(Q::from_u64(1)),
+                        due_after_ns: None,
+                        asset_matches_quote: true,
+                        terms: Vec::new(),
+                    },
+                ],
+            ],
+        };
+        let targets = vec![
+            (
+                Target::Scalar {
+                    query: query(&first, Measure::Bid, None),
+                    value: 0.41,
+                },
+                None,
+            ),
+            (
+                Target::Scalar {
+                    query: query(
+                        &first,
+                        Measure::AskGiven { fraction: 0.5 },
+                        Some(order(Basis::TradedThrough)),
+                    ),
+                    value: 0.47,
+                },
+                None,
+            ),
+            (
+                Target::Fill {
+                    query: query(&second, Measure::Fill, Some(order(Basis::Displayed))),
+                    filled: Q::from_u64(2),
+                },
+                Some(0.25),
+            ),
+            (
+                Target::Native {
+                    domain: domain.clone(),
+                    compatible: vec![true, false],
+                },
+                None,
+            ),
+            (Target::Reading(Arc::new(lesson())), None),
+            (
+                Target::Decision(Arc::new(Comparison {
+                    menu: [9; 32],
+                    observed_through: 8,
+                    domain,
+                    compatible: vec![false, true],
+                    contrast: vec![0.5, -0.5, 0.25, 0.75],
+                    elapsed: vec![1., 2.],
+                    actions: 2,
+                })),
+                None,
+            ),
+        ];
+        let mut usable = 5;
+        targets
+            .into_iter()
+            .map(|(target, table)| {
+                usable += 1;
+                (Example { usable, target }, table)
+            })
+            .collect()
+    }
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("semarb-examples-{name}-{}", std::process::id()));
+        if dir.exists() {
+            fs::remove_dir_all(&dir).expect("clear scratch");
+        }
+        dir
+    }
+    fn written(dir: &Path, rows_per_segment: u64, finish: bool) -> Vec<(Example, Option<f32>)> {
+        let all = examples();
+        let mut writer = Writer::create(dir, origin(), rows_per_segment).expect("create");
+        for (example, table) in &all {
+            writer.write(example, *table).expect("write");
+        }
+        if finish {
+            writer.finish(99).expect("finish");
+        }
+        all
+    }
+    /// One segment's bytes of the given rows, as a writer seals them.
+    fn sealed(rows: &[(Example, Option<f32>)]) -> Vec<u8> {
+        let mut open = Open::new(&origin(), 0).expect("open");
+        for (example, table) in rows {
+            open.row(example, *table).expect("row");
+        }
+        open.seal().1
+    }
+
+    /// Every kind of target, read back, writes the bytes it was read from: nothing the row
+    /// holds is lost or altered on the way through, a not-a-number and a negative zero included.
+    /// And an observation or a text many rows read is written once and read back as one.
+    #[test]
+    fn a_row_read_back_writes_the_bytes_it_was_read_from() {
+        let all = examples();
+        let bytes = sealed(&all);
+        let (read_origin, segment, _, rows) = open_segment(&bytes).expect("sealed segment opens");
+        assert_eq!((read_origin, segment), (origin(), 0));
+        assert_eq!(rows.len(), all.len());
+        let again: Vec<(Example, Option<f32>)> =
+            rows.into_iter().map(|row| (row.example, row.table)).collect();
+        assert_eq!(sealed(&again), bytes);
+        let observation_of = |example: &Example| match &example.target {
+            Target::Scalar { query, .. } | Target::Fill { query, .. } => {
+                Arc::clone(&query.observation)
+            }
+            Target::Native { domain, .. } => Arc::clone(&domain.scope[0]),
+            Target::Decision(_) | Target::Reading(_) => panic!("a row with one observation"),
+        };
+        // The first, second and fourth rows read one observation; it comes back as one.
+        assert!(Arc::ptr_eq(&observation_of(&again[0].0), &observation_of(&again[1].0)));
+        assert!(Arc::ptr_eq(&observation_of(&again[0].0), &observation_of(&again[3].0)));
+        assert!(!Arc::ptr_eq(&observation_of(&again[0].0), &observation_of(&again[2].0)));
+        // Three texts are used five times in two observations; the segment holds each once.
+        let texts = bytes.windows(12).filter(|w| *w == [7, 0, 0, 0, 8, 0, 0, 0, 9, 0, 0, 0]).count();
+        assert_eq!(texts, 1);
+    }
+
+    /// A set is its sealed segments in order; finishing states it complete, and the rows come
+    /// back in the order written whatever the segment size.
+    #[test]
+    fn a_set_reads_back_in_order_and_says_whether_it_was_finished() {
+        // Row by row, each sealed alone: a segment is whole in itself, so an observation two
+        // segments' rows read is written in both and comes back as two.
+        let alone = |rows: Vec<(Example, Option<f32>)>| -> Vec<Vec<u8>> {
+            rows.into_iter().map(|row| sealed(&[row])).collect()
+        };
+        let whole = alone(examples());
+        for (rows_per_segment, segments) in [(1, 6), (4, 2), (6, 1), (100, 1)] {
+            let dir = scratch(&format!("order-{rows_per_segment}"));
+            let all = written(&dir, rows_per_segment, true);
+            let reader = Reader::open(&dir).expect("open");
+            assert_eq!(reader.origin(), &origin());
+            assert_eq!(
+                reader.extent(),
+                &Extent {
+                    segments,
+                    rows: 6,
+                    complete: Some(99)
+                }
+            );
+            let mut read = Vec::new();
+            for segment in 0..segments {
+                read.extend(
+                    reader
+                        .segment(segment)
+                        .expect("segment")
+                        .into_iter()
+                        .map(|row| (row.example, row.table)),
+                );
+            }
+            assert_eq!(read.len(), all.len());
+            assert!(alone(read) == whole, "rows of {rows_per_segment} to a segment");
+            fs::remove_dir_all(&dir).expect("clear");
+        }
+        // A writer that stopped leaves the segments it sealed, as a prefix: four of six rows.
+        let dir = scratch("prefix");
+        written(&dir, 4, false);
+        let reader = Reader::open(&dir).expect("open a prefix");
+        assert_eq!(
+            reader.extent(),
+            &Extent {
+                segments: 1,
+                rows: 4,
+                complete: None
+            }
+        );
+        // And a set is written once: a second writer on its directory is refused.
+        assert!(Writer::create(&dir, origin(), 4).is_err());
+        fs::remove_dir_all(&dir).expect("clear");
+    }
+
+    /// Whatever is not the bytes a writer sealed is refused: a changed byte, a cut-short file,
+    /// a segment moved to another place, a missing segment, a finished set with a segment
+    /// replaced by another sealed one.
+    #[test]
+    fn altered_cut_short_misplaced_and_missing_segments_are_refused() {
+        let dir = scratch("refused");
+        written(&dir, 2, true);
+        let path = |segment| dir.join(segment_name(segment, SEALED));
+        let original = fs::read(path(1)).expect("read");
+        let reader = Reader::open(&dir).expect("open");
+        assert!(reader.segment(1).is_ok());
+
+        let mut changed = original.clone();
+        let middle = changed.len() / 2;
+        changed[middle] ^= 1;
+        fs::write(path(1), &changed).expect("write");
+        assert!(reader.segment(1).is_err());
+
+        fs::write(path(1), &original[..original.len() - 1]).expect("write");
+        assert!(reader.segment(1).is_err());
+
+        // Segment 0's bytes, whole and sealed, standing where segment 1 belongs.
+        fs::copy(path(0), path(1)).expect("copy");
+        assert!(reader.segment(1).is_err());
+
+        // A sealed segment of other rows in segment 1's place: its own seal holds, and the
+        // finished set's statement refuses it.
+        let mut other = Open::new(&origin(), 1).expect("open");
+        let rows = examples();
+        other.row(&rows[0].0, None).expect("row");
+        fs::write(path(1), other.seal().1).expect("write");
+        assert!(reader.segment(1).is_err());
+
+        fs::write(path(1), &original).expect("restore");
+        assert!(reader.segment(1).is_ok());
+        fs::remove_file(path(1)).expect("remove");
+        assert!(Reader::open(&dir).is_err());
+        fs::remove_dir_all(&dir).expect("clear");
+    }
+
+    /// One key names one text: a different text under a key the segment already holds is
+    /// refused, never written over or silently taken as the first.
+    #[test]
+    fn a_second_text_under_one_key_is_refused() {
+        let mut open = Open::new(&origin(), 0).expect("open");
+        let first = observation(1, vec![text(1, &[1, 2])], Vec::new());
+        let second = observation(2, vec![text(1, &[1, 3])], Vec::new());
+        let row = |o: &Arc<Observation>| Example {
+            usable: 9,
+            target: Target::Scalar {
+                query: Query {
+                    observation: Arc::clone(o),
+                    measure: Measure::Bid,
+                    horizon_ns: 0,
+                    action: None,
+                },
+                value: 0.,
+            },
+        };
+        open.row(&row(&first), None).expect("first");
+        assert!(open.row(&row(&second), None).is_err());
+    }
+}

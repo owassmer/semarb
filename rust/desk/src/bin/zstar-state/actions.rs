@@ -119,8 +119,10 @@ impl Run {
                     reference: BTreeMap::new(),
                     predictions: BTreeMap::new(),
                 };
-                if self.report.trained_through.is_some_and(|c| t.cut > c) {
-                    let mut qs = Vec::new();
+                // The count table's read of this order at issue, before any of its own labels:
+                // what a learned read of the same order is scored against.
+                let scored = self.report.trained_through.is_some_and(|c| t.cut > c);
+                if scored || self.rows.is_some() {
                     for h in case.action.horizons.iter() {
                         if let Some(cell) = self.table.for_action(&case.action, &baseline, *h) {
                             if cell.quantity.is_positive() {
@@ -130,6 +132,11 @@ impl Run {
                                 case.reference.insert(*h, value(&ratio)?);
                             }
                         }
+                    }
+                }
+                if scored {
+                    let mut qs = Vec::new();
+                    for h in case.action.horizons.iter() {
                         for m in [
                             Measure::Fill,
                             Measure::Bid,
@@ -209,7 +216,16 @@ impl Run {
                     return Ok(());
                 }
                 *self.report.targets.entry(label(&p.query)).or_default() += 1;
-                if self.options.through.is_some_and(|c| seq <= c) {
+                if let Some(rows) = &mut self.rows {
+                    let example = Example {
+                        usable: seq,
+                        target: Target::Fill {
+                            query: p.query,
+                            filled,
+                        },
+                    };
+                    rows.write(&example, p.table)?;
+                } else if self.options.through.is_some_and(|c| seq <= c) {
                     self.queue.push(Example {
                         usable: seq,
                         target: Target::Fill {

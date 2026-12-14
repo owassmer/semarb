@@ -116,6 +116,18 @@ impl Trainer {
     pub fn lineage(&self) -> &Lineage {
         &self.lineage
     }
+    /// What a set of examples written with these weights states of them: `checkpoint` is the
+    /// file they were resumed from, where they were.
+    pub fn origin(&self, checkpoint: Option<[u8; 32]>) -> super::dataset::Origin {
+        super::dataset::Origin {
+            initial: self.lineage.initial,
+            tokenizer: self.lineage.tokenizer,
+            config: self.lineage.config,
+            checkpoint,
+            steps: self.lineage.steps,
+            through: self.lineage.through,
+        }
+    }
     pub fn set_prior(&mut self, digest: Option<[u8; 32]>) {
         self.lineage.prior = digest;
     }

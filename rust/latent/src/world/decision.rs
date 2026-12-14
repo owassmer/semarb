@@ -156,7 +156,7 @@ pub struct Comparison {
     pub(super) compatible: Vec<bool>,
     pub(super) contrast: Vec<f32>,
     pub(super) elapsed: Vec<f32>,
-    actions: usize,
+    pub(super) actions: usize,
 }
 impl Comparison {
     fn new(

@@ -60,10 +60,13 @@ struct Options {
     batch: usize,
     rate: f64,
     resume: Option<PathBuf>,
+    /// `examples`: write every label the recording matures as a row of a set of examples in
+    /// this directory, in segments of this many rows, and train and issue nothing.
+    rows: Option<(PathBuf, u64)>,
 }
 impl Options {
     fn parse(mut args: impl Iterator<Item = String>) -> Result<Self, String> {
-        let command = args.next().ok_or("expected train or serve")?;
+        let command = args.next().ok_or("expected preflight, train, serve or examples")?;
         let mut fields = BTreeMap::new();
         while let Some(flag) = args.next() {
             let value = args.next().ok_or_else(|| format!("missing {flag} value"))?;
@@ -93,8 +96,17 @@ impl Options {
                     .parse()
                     .map_err(|_| "invalid training cut")?,
             ),
-            "serve" => None,
-            _ => return Err("expected preflight, train or serve".into()),
+            "serve" | "examples" => None,
+            _ => return Err("expected preflight, train, serve or examples".into()),
+        };
+        let rows = if command == "examples" {
+            let dir = fields.remove("--rows").map(PathBuf::from).ok_or("missing --rows")?;
+            let per_segment = optional(&mut fields, "--segment-rows", "65536")
+                .parse()
+                .map_err(|_| "invalid --segment-rows")?;
+            Some((dir, per_segment))
+        } else {
+            None
         };
         let end = fields
             .remove("--score-through")
@@ -106,7 +118,11 @@ impl Options {
         }
         let reads = fields.remove("--reads").map(PathBuf::from);
         let resume = fields.remove("--resume").map(PathBuf::from);
-        if through.is_none() && (reads.is_none() || resume.is_some()) {
+        if rows.is_some() {
+            if reads.is_some() {
+                return Err("examples issues no reads".into());
+            }
+        } else if through.is_none() && (reads.is_none() || resume.is_some()) {
             return Err("serve requires --reads and takes its weights from --checkpoint".into());
         }
         let prior = parse_prior(&mut fields)?;
@@ -140,7 +156,7 @@ impl Options {
             tape: path("--tape")?,
             reader: path("--reader")?,
             prior,
-            checkpoint: if command == "preflight" {
+            checkpoint: if command == "preflight" || rows.is_some() {
                 PathBuf::new()
             } else {
                 path("--checkpoint")?
@@ -153,6 +169,7 @@ impl Options {
             batch,
             rate,
             resume,
+            rows,
         };
         for (flag, d) in [
             ("--width", &mut options.architecture.width),
@@ -164,7 +181,9 @@ impl Options {
             ("--recall", &mut options.architecture.recall),
         ] {
             if let Some(s) = fields.remove(flag) {
-                if options.through.is_none() || options.resume.is_some() {
+                if (options.through.is_none() && options.rows.is_none())
+                    || options.resume.is_some()
+                {
                     return Err("checkpoint defines architecture".into());
                 }
                 *d = s.parse().map_err(|_| format!("invalid {flag}"))?;
